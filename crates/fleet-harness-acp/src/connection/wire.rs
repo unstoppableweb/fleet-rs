@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet, VecDeque, hash_map::Entry as MapEntry};
+use std::collections::{HashMap, VecDeque, hash_map::Entry as MapEntry};
 use std::io;
 use std::pin::pin;
 use std::sync::Arc;
@@ -10,7 +10,6 @@ use agent_client_protocol::{
 use futures::{Sink, SinkExt as _, Stream, StreamExt as _};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
@@ -29,104 +28,6 @@ pub(super) const ROUTE_INGRESS_ENTRIES: usize = 3072;
 const ROUTE_INGRESS_BYTES: usize = 16 * 1024 * 1024;
 const ROUTE_OVERFLOW: &str = "_fleet/route_overflow";
 const REPLAY_TRUNCATED: &str = "_fleet/replay_truncated";
-
-fn unique_permission_frame(line: &str) -> bool {
-    use serde::de::{Error as _, MapAccess, SeqAccess, Visitor};
-
-    #[derive(Deserialize)]
-    struct Envelope<'wire> {
-        #[serde(borrow)]
-        params: Params<'wire>,
-    }
-
-    #[derive(Deserialize)]
-    struct Params<'wire> {
-        #[serde(borrow, rename = "toolCall")]
-        tool_call: Tool<'wire>,
-    }
-
-    #[derive(Deserialize)]
-    struct Tool<'wire> {
-        #[serde(borrow, rename = "rawInput")]
-        raw_input: &'wire RawValue,
-    }
-
-    struct UniqueMembers;
-
-    impl<'de> Deserialize<'de> for UniqueMembers {
-        fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
-            decoder.deserialize_any(Self)?;
-            Ok(Self)
-        }
-    }
-
-    impl<'de> Visitor<'de> for UniqueMembers {
-        type Value = ();
-
-        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            formatter.write_str("JSON with unique object members")
-        }
-
-        fn visit_map<Members: MapAccess<'de>>(
-            self,
-            mut map: Members,
-        ) -> Result<(), Members::Error> {
-            let mut keys = HashSet::new();
-            while let Some(key) = map.next_key::<String>()? {
-                if !keys.insert(key) {
-                    return Err(Members::Error::custom("duplicate JSON object member"));
-                }
-                map.next_value::<Self>()?;
-            }
-            Ok(())
-        }
-
-        fn visit_seq<S: SeqAccess<'de>>(self, mut array: S) -> Result<(), S::Error> {
-            while array.next_element::<Self>()?.is_some() {}
-            Ok(())
-        }
-
-        fn visit_bool<E>(self, _: bool) -> Result<(), E> {
-            Ok(())
-        }
-
-        fn visit_i64<E>(self, _: i64) -> Result<(), E> {
-            Ok(())
-        }
-
-        fn visit_u64<E>(self, _: u64) -> Result<(), E> {
-            Ok(())
-        }
-
-        fn visit_f64<E>(self, _: f64) -> Result<(), E> {
-            Ok(())
-        }
-
-        fn visit_str<E>(self, _: &str) -> Result<(), E> {
-            Ok(())
-        }
-
-        fn visit_unit<E>(self) -> Result<(), E> {
-            Ok(())
-        }
-    }
-
-    serde_json::from_str::<UniqueMembers>(line).is_ok()
-        && serde_json::from_str::<Envelope<'_>>(line).is_ok_and(|envelope| {
-            envelope.params.tool_call.raw_input.get().len()
-                <= crate::translate::MAX_TOOL_INPUT_BYTES
-        })
-}
-
-fn decode_frame(line: &str) -> (TransportFrame, usize, bool) {
-    let frame = TransportFrame::parse_json(line);
-    let unique = matches!(
-        &frame,
-        TransportFrame::Single(RawJsonRpcMessage::Request(request))
-            if request.method.as_ref() == claims::PERMISSION
-    ) && unique_permission_frame(line);
-    (frame, line.len(), unique)
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonRpcNotification)]
 #[notification(method = "_fleet/route_overflow")]
@@ -424,11 +325,11 @@ pub(super) async fn drive(
         let mut reader_stop = pin!(reader_stop);
         let stopped =
             loop {
-                let (mut frame, mut size, unique_frame) = tokio::select! {
+                let (mut frame, mut size) = tokio::select! {
                     biased;
                     _ = &mut reader_stop => break true,
                     line = incoming.next() => match line {
-                        Some(Ok(line)) => decode_frame(&line),
+                        Some(Ok(line)) => (TransportFrame::parse_json(&line), line.len()),
                         Some(Err(error)) => return Ok(Err(Error::into_internal_error(error))),
                         None => break false,
                     },
@@ -457,7 +358,7 @@ pub(super) async fn drive(
                     tokio::task::consume_budget().await;
                     continue;
                 }
-                let admit = |frame, scope| ingress_claims.admit_frame(frame, scope, unique_frame);
+                let admit = |frame, scope| ingress_claims.admit_frame(frame, scope);
                 let route = ingress_claims.frame_route(&mut frame);
                 if matches!(route, Some((_, RouteIngress::DiscardReplay))) {
                     tokio::task::consume_budget().await;
@@ -776,32 +677,6 @@ mod tests {
     use tokio_util::codec::{FramedWrite, LinesCodec};
 
     const ADMISSION_BUDGET: Duration = Duration::from_secs(1);
-
-    #[test]
-    fn only_permission_requests_get_unique_frame_evidence() {
-        let params = r#"{"toolCall":{"rawInput":{"CommandLine":"printf ok"}},"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"session/request_permission"}}}"#;
-        let frame = |method: &str, id: &str| {
-            format!(r#"{{"jsonrpc":"2.0",{id}"method":"{method}","params":{params}}}"#)
-        };
-        let request_id = r#""id":1,"#;
-        let (update, _, unique) = decode_frame(&frame("session/update", ""));
-        assert!(matches!(
-            update,
-            TransportFrame::Single(RawJsonRpcMessage::Notification(_))
-        ));
-        assert!(!unique);
-        assert!(!decode_frame(&frame(claims::PERMISSION, "")).2);
-        assert!(decode_frame(&frame(r"session\/request_permission", request_id)).2);
-        let reordered = format!(
-            r#"{{"params":{params},"\u006dethod":"session/request_permission","id":1,"jsonrpc":"2.0"}}"#
-        );
-        assert!(decode_frame(&reordered).2);
-        let duplicate = reordered.replace(
-            r#""CommandLine":"printf ok""#,
-            r#""CommandLine":"printf different","CommandLine":"printf ok""#,
-        );
-        assert!(!decode_frame(&duplicate).2);
-    }
 
     fn dispatch_marker(frame: TransportFrame) -> PermissionDispatch {
         let TransportFrame::Single(RawJsonRpcMessage::Notification(marker)) = frame else {

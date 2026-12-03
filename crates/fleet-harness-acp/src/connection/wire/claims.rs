@@ -35,21 +35,15 @@ pub(super) struct Token(i64);
 pub(crate) struct PermissionDispatch {
     claim: i64,
     request: Option<Value>,
-    #[serde(default)]
-    unique_permission_frame: bool,
 }
 
 impl PermissionDispatch {
-    fn frame(token: Token, request: Value, unique_permission_frame: bool) -> TransportFrame {
+    fn frame(token: Token, request: Value) -> TransportFrame {
         TransportFrame::Single(RawJsonRpcMessage::Notification(RawJsonRpcNotification {
             method: DISPATCH.into(),
             params: Some(RawJsonRpcParams::Object(Map::from_iter([
                 ("claim".into(), Value::from(token.0)),
                 ("request".into(), request),
-                (
-                    "unique_permission_frame".into(),
-                    Value::Bool(unique_permission_frame),
-                ),
             ]))),
         }))
     }
@@ -62,10 +56,7 @@ impl PermissionDispatch {
         let token = Token(self.claim);
         if let Some(request) = self.request {
             match claims.open_permission(token)? {
-                DispatchedClaim::Pending(mut reply) => {
-                    reply.unique_permission_frame = self.unique_permission_frame;
-                    Some((request, reply))
-                }
+                DispatchedClaim::Pending(reply) => Some((request, reply)),
                 DispatchedClaim::Interrupted(route) => {
                     interrupted(&request, route);
                     None
@@ -94,7 +85,6 @@ pub(crate) struct PermissionReply {
     pub(crate) withdrawn: Arc<AtomicBool>,
     pub(crate) route: Option<u64>,
     pub(crate) over_budget: bool,
-    pub(crate) unique_permission_frame: bool,
 }
 
 type PermissionResult = Result<RequestPermissionResponse, Error>;
@@ -1147,7 +1137,7 @@ impl Claims {
         frame: TransportFrame,
         scope: Option<RouteScope>,
     ) -> Result<Option<TransportFrame>, Error> {
-        Ok(match self.admit_frame(frame, scope, false)? {
+        Ok(match self.admit_frame(frame, scope)? {
             Ingress::ForSdk(frame) => Some(frame),
             Ingress::Ignored | Ingress::WaitForCancellation(_) => None,
         })
@@ -1157,7 +1147,6 @@ impl Claims {
         &self,
         mut frame: TransportFrame,
         scope: Option<RouteScope>,
-        unique_permission_frame: bool,
     ) -> Result<Ingress, Error> {
         match &mut frame {
             TransportFrame::Single(RawJsonRpcMessage::Request(request)) => {
@@ -1197,11 +1186,7 @@ impl Claims {
                             tool.retain(|name, _| matches!(name.as_str(), "toolCallId" | "status"));
                         }
                     }
-                    return Ok(Ingress::ForSdk(PermissionDispatch::frame(
-                        token,
-                        params,
-                        unique_permission_frame,
-                    )));
+                    return Ok(Ingress::ForSdk(PermissionDispatch::frame(token, params)));
                 }
                 request.id = RawJsonRpcId::Number(token.0);
             }
@@ -1225,7 +1210,6 @@ impl Claims {
                         return Ok(Ingress::ForSdk(PermissionDispatch::frame(
                             token,
                             Value::Null,
-                            false,
                         )));
                     }
                     *id = Value::from(token.0);
@@ -1277,7 +1261,6 @@ impl Claims {
             withdrawn,
             route: claim.route,
             over_budget: claim.over_budget,
-            unique_permission_frame: false,
         }))
     }
 

@@ -163,6 +163,22 @@ async fn until_turn_end(stream: &mut EventStream) -> Vec<EventKind> {
     }
 }
 
+async fn agy_turn_without_approval(stream: &mut EventStream) -> Vec<EventKind> {
+    let mut events = Vec::new();
+    loop {
+        let kind = next_kind(stream).await;
+        assert!(
+            !matches!(kind, EventKind::ApprovalRequested { .. }),
+            "Antigravity FullAccess opened an approval card"
+        );
+        let done = matches!(kind, EventKind::TurnEnded { .. });
+        events.push(kind);
+        if done {
+            return events;
+        }
+    }
+}
+
 async fn run_turn(session: &Session, stream: &mut EventStream, prompt: &str) -> Vec<EventKind> {
     session
         .start_turn(TurnId::new(), TurnInput::text(prompt))
@@ -668,11 +684,18 @@ async fn refuses_an_automatic_allow(
 /// answered automatically and waits for a person.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_late_permission_request_waits_for_a_person() {
-    // Full access: the only mode the daemon answers automatically in.
-    let (driver, _sup) = driver(vec![mock("mock").env("MOCK_MODES", "1")]);
-    let mut s = spec("mock");
-    s.permission_mode = PermissionMode::FullAccess;
-    let (session, mut stream) = open_spec(&driver, s).await.unwrap();
+    check_late_permission(mock("mock").env("MOCK_MODES", "1"), "mock").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn agy_full_access_cancels_a_request_from_an_earlier_turn() {
+    check_late_permission(agy_command_mock(), "antigravity").await;
+}
+
+async fn check_late_permission(agent: AcpAgentConfig, id: &str) {
+    let (driver, _sup) = driver(vec![agent]);
+    let full = spec_in(id, PermissionMode::FullAccess);
+    let (session, mut stream) = open_spec(&driver, full).await.unwrap();
     session
         .start_turn(TurnId::new(), TurnInput::text("lateask"))
         .await
@@ -693,14 +716,18 @@ async fn a_late_permission_request_waits_for_a_person() {
         .start_turn(turn, TurnInput::text("pong"))
         .await
         .unwrap();
-    let request = approval(&mut stream).await;
-    assert_eq!(request.turn, turn);
-    refuses_an_automatic_allow(&session, &request).await;
-    session
-        .respond(request.id, Decision::Cancelled)
-        .await
-        .unwrap();
-    let events = until_turn_end(&mut stream).await;
+    let events = if id == "antigravity" {
+        agy_turn_without_approval(&mut stream).await
+    } else {
+        let request = approval(&mut stream).await;
+        assert_eq!(request.turn, turn);
+        refuses_an_automatic_allow(&session, &request).await;
+        session
+            .respond(request.id, Decision::Cancelled)
+            .await
+            .unwrap();
+        until_turn_end(&mut stream).await
+    };
     let texts = assistant_texts(&events);
     assert!(
         texts.iter().any(|t| t.starts_with("late:cancelled")),
@@ -831,6 +858,50 @@ async fn a_request_after_an_interrupt_is_cancelled_with_a_notice() {
         "{events:?}"
     );
     assert!(assistant_texts(&events).contains(&"afterinterrupt:cancelled".to_owned()));
+    driver.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn agy_full_access_cancels_a_retry_first_seen_on_an_interrupted_route() {
+    let (driver, _sup) = driver(vec![agy_command_mock()]);
+    let full = spec_in("antigravity", PermissionMode::FullAccess);
+    let (session, mut stream) = open_spec(&driver, full).await.unwrap();
+    session
+        .start_turn(TurnId::new(), TurnInput::text("cancel-unannounced"))
+        .await
+        .unwrap();
+    loop {
+        if matches!(next_kind(&mut stream).await, EventKind::ItemDelta { .. }) {
+            break;
+        }
+    }
+    session.interrupt().await.unwrap();
+    let events = agy_turn_without_approval(&mut stream).await;
+    assert_eq!(*outcome(&events), TurnOutcome::Interrupted);
+    assert!(has_notice(&events, "permission_request_cancelled"));
+    let texts = assistant_texts(&events);
+    assert!(
+        texts
+            .iter()
+            .any(|text| text.ends_with("afterinterrupt:cancelled")),
+        "{texts:?}"
+    );
+
+    session
+        .start_turn(TurnId::new(), TurnInput::text("retry-unannounced"))
+        .await
+        .unwrap();
+    let events = agy_turn_without_approval(&mut stream).await;
+    assert_eq!(*outcome(&events), TurnOutcome::Completed);
+    let texts = assistant_texts(&events);
+    assert_eq!(
+        texts
+            .iter()
+            .filter(|text| text.starts_with("retry:"))
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["retry:cancelled"]
+    );
     driver.shutdown().await;
 }
 
@@ -6320,8 +6391,16 @@ async fn phase04_review5_full_access_compaction_denies_permissions_and_forms() {
         asked, 0,
         "compaction exposed a permission to FullAccess: {wire}"
     );
-    assert!(wire.contains("compact permission cancelled"), "{wire}");
-    assert!(wire.contains("compact permission selected deny"), "{wire}");
+    assert_eq!(
+        wire.lines()
+            .filter(|line| line.starts_with("compact permission "))
+            .collect::<Vec<_>>(),
+        [
+            "compact permission cancelled",
+            "compact permission cancelled"
+        ],
+        "{wire}"
+    );
     assert!(wire.contains(r#"compact form action "cancel""#), "{wire}");
     driver.shutdown().await;
 }
@@ -6877,11 +6956,7 @@ async fn agy_full_access_runs_on_default_and_the_adapter_allows_once() {
 }
 
 fn agy_command_mock() -> AcpAgentConfig {
-    agy_command_mock_with_command(MOCK)
-}
-
-fn agy_command_mock_with_command(command: &str) -> AcpAgentConfig {
-    phase04_agent_with_command(command)
+    phase04_agent_with_command(MOCK)
         .env("MOCK_CONFIG_MODES", "1")
         .env("MOCK_MODE_IDS", "default,accept-edits,auto,plan")
 }
@@ -6897,7 +6972,6 @@ async fn check_agy_command(
         .await
         .unwrap();
     let mut approvals = 0;
-    let mut saw_complete_target = false;
     let mut events = Vec::new();
     loop {
         let kind = next_kind(stream).await;
@@ -6908,15 +6982,6 @@ async fn check_agy_command(
                     .respond(request.id, Decision::Cancelled)
                     .await
                     .unwrap();
-            }
-            EventKind::ItemUpserted { item } => {
-                if let ItemBody::ToolCall(call) = &item.body {
-                    saw_complete_target |= call.title.starts_with("run_command \"printf ok")
-                        && call.title.contains(" (cwd: ");
-                }
-            }
-            EventKind::Notice { notice } if notice.code == "permission_auto_approved" => {
-                assert!(saw_complete_target, "publish the full command first");
             }
             EventKind::TurnEnded { .. } => break,
             _ => {}
@@ -6935,7 +7000,7 @@ async fn check_agy_command(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn agy_command_uses_the_session_mode() {
+async fn agy_full_access_alone_auto_approves_commands() {
     let (driver, _sup) = driver(vec![agy_command_mock()]);
     for mode in [
         PermissionMode::AcceptEdits,
@@ -6958,7 +7023,7 @@ async fn agy_command_uses_the_session_mode() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn agy_command_never_uses_a_shared_connections_authority() {
+async fn agy_full_access_never_uses_a_shared_connections_authority() {
     let (driver, _sup) = driver(vec![agy_command_mock()]);
     let full = || spec_in("antigravity", PermissionMode::FullAccess);
     let (session, mut events) = open_spec(&driver, full()).await.unwrap();
@@ -6973,382 +7038,236 @@ async fn agy_command_never_uses_a_shared_connections_authority() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn agy_command_needs_a_complete_request_and_a_one_time_allow() {
+async fn agy_full_access_cancels_if_no_one_time_allow_is_offered() {
     let (driver, _sup) = driver(vec![agy_command_mock()]);
-    for prompt in ["ask-command-partial", "ask-command-always"] {
-        let full = spec_in("antigravity", PermissionMode::FullAccess);
-        let (session, mut events) = open_spec(&driver, full).await.unwrap();
-        check_agy_command(&session, &mut events, prompt, false).await;
-    }
+    let full = spec_in("antigravity", PermissionMode::FullAccess);
+    let (session, mut events) = open_spec(&driver, full).await.unwrap();
+    session
+        .start_turn(TurnId::new(), TurnInput::text("ask-command-always"))
+        .await
+        .unwrap();
+    let events = agy_turn_without_approval(&mut events).await;
+    assert_eq!(outcome(&events), &TurnOutcome::Completed);
+    assert!(
+        assistant_texts(&events)
+            .iter()
+            .any(|text| text == "cancelled")
+    );
     driver.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn agy_command_does_not_allow_a_custom_acp_agent_with_the_same_id() {
+async fn agy_full_access_does_not_require_preset_registration() {
     let mut agent = agy_command_mock();
     agent.antigravity_preset = None;
     let (driver, _sup) = driver(vec![agent]);
     let full = spec_in("antigravity", PermissionMode::FullAccess);
     let (session, mut events) = open_spec(&driver, full).await.unwrap();
-    check_agy_command(&session, &mut events, "ask-command", false).await;
+    check_agy_command(&session, &mut events, "ask-command", true).await;
     driver.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn agy_command_without_a_directory_shows_the_session_cwd() {
-    let cwd = tempfile::tempdir().unwrap();
-    let (driver, _sup) = driver(vec![agy_command_mock()]);
-    let mut full = spec_in("antigravity", PermissionMode::FullAccess);
-    let canonical_cwd = cwd.path().canonicalize().unwrap();
-    full.cwd.clone_from(&canonical_cwd);
-    let (session, mut stream) = open_spec(&driver, full).await.unwrap();
-    let events = check_agy_command(&session, &mut stream, "ask-command", true).await;
-    let target = format!("run_command \"printf ok\" (cwd: {canonical_cwd:?})");
-    assert!(
-        events.iter().any(|event| matches!(
-            event,
-            EventKind::ItemUpserted { item }
-                if matches!(&item.body, ItemBody::ToolCall(call) if call.title == target)
-        )),
-        "the displayed target must show the command and its directory"
-    );
-    assert!(
-        events.iter().any(|event| matches!(
-            event,
-            EventKind::Notice { notice }
-                if notice.code == "permission_auto_approved"
-                    && notice.message == format!("Tool permission auto-approved in full access (cwd: {canonical_cwd:?})")
-        )),
-        "the approval event must show the directory without the command"
-    );
-    driver.shutdown().await;
+fn agy_fleet_mcp_request(name: &str, input: &serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "toolCall": {
+            "sessionUpdate": "tool_call", "toolCallId": "mcp-call", "status": "pending",
+            "name": name, "kind": "other", "title": format!("Run {name}"),
+            "args": input, "rawInput": input
+        },
+        "options": [
+            {"optionId": "always", "name": "Always", "kind": "allow_always"},
+            {"optionId": "once", "name": "Once", "kind": "allow_once"},
+            {"optionId": "deny", "name": "Deny", "kind": "reject_once"}
+        ]
+    })
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn agy_command_trusts_the_session_directory_after_replacement() {
-    let root = tempfile::tempdir().unwrap();
-    let cwd = root.path().join("checkout");
-    std::fs::create_dir(&cwd).unwrap();
-    let (driver, _sup) = driver(vec![agy_command_mock()]);
-    let mut full = spec_in("antigravity", PermissionMode::FullAccess);
-    full.cwd.clone_from(&cwd);
-    let (session, mut stream) = open_spec(&driver, full).await.unwrap();
-    std::fs::rename(&cwd, root.path().join("old-checkout")).unwrap();
-    std::fs::create_dir(&cwd).unwrap();
-    check_agy_command(&session, &mut stream, "ask-command", true).await;
-    driver.shutdown().await;
-}
-
-#[cfg(unix)]
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn agy_command_compares_an_explicit_directory_to_the_session_cwd() {
-    let cwd = tempfile::tempdir().unwrap();
-    let canonical_cwd = cwd.path().canonicalize().unwrap();
-    let other = tempfile::tempdir().unwrap();
-    let alias = other.path().join("alias");
-    std::os::unix::fs::symlink(cwd.path(), &alias).unwrap();
-    let unresolvable = other.path().join("missing");
-    for (prompt, named, auto_allow) in [
-        ("ask-command-cwd", alias.as_path(), false),
-        ("ask-command-cwd", canonical_cwd.as_path(), true),
-        ("ask-command-cwd", other.path(), false),
-        ("ask-command-cwd", unresolvable.as_path(), false),
-        ("ask-command-bad-cwd", cwd.path(), false),
-        ("ask-command-unknown-cwd", cwd.path(), false),
-    ] {
-        let agent = agy_command_mock().env("MOCK_COMMAND_CWD", named.to_str().unwrap());
-        let (driver, _sup) = driver(vec![agent]);
-        let mut full = spec_in("antigravity", PermissionMode::FullAccess);
-        full.cwd = cwd.path().to_path_buf();
-        let (session, mut stream) = open_spec(&driver, full).await.unwrap();
-        check_agy_command(&session, &mut stream, prompt, auto_allow).await;
-        driver.shutdown().await;
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn agy_command_does_not_ignore_a_directory_in_the_request_envelope() {
-    let cwd = tempfile::tempdir().unwrap();
-    let other = tempfile::tempdir().unwrap();
-    let agent = agy_command_mock().env("MOCK_COMMAND_CWD", other.path().to_str().unwrap());
-    let (driver, _sup) = driver(vec![agent]);
-    let mut full = spec_in("antigravity", PermissionMode::FullAccess);
-    full.cwd = cwd.path().to_path_buf();
-    let (session, mut stream) = open_spec(&driver, full).await.unwrap();
-    check_agy_command(&session, &mut stream, "ask-command-envelope-cwd", false).await;
-    driver.shutdown().await;
-}
-
-#[cfg(unix)]
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn agy_command_checks_the_registration_and_exact_preset_launch() {
-    use fleet_core::endpoint::AntigravityPreset::{AutoRegistered, Explicit};
-
-    let alternate = tempfile::tempdir().unwrap();
-    let binary = alternate.path().join("mock-agy");
-    std::os::unix::fs::symlink(MOCK, &binary).unwrap();
-    let explicit = agy_command_mock();
-    let automatic = explicit
-        .clone()
-        .with_antigravity_registration(AutoRegistered);
-    let mut changed_binary = explicit.clone();
-    changed_binary.command = binary;
-    let mut changed_args = explicit.clone();
-    changed_args.args.push("--changed".into());
-    assert_eq!(explicit.antigravity_preset, Some(Explicit));
-    for (agent, auto_allow) in [
-        (automatic, true),
-        (explicit, true),
-        (changed_binary, false),
-        (changed_args, false),
-    ] {
-        let (driver, _sup) = driver(vec![agent]);
-        let full = spec_in("antigravity", PermissionMode::FullAccess);
-        let (session, mut stream) = open_spec(&driver, full).await.unwrap();
-        check_agy_command(&session, &mut stream, "ask-command", auto_allow).await;
-        driver.shutdown().await;
-    }
-}
-
-#[cfg(unix)]
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn agy_command_trusts_the_configured_wrapper() {
-    use std::os::unix::fs::PermissionsExt as _;
-
-    let root = tempfile::tempdir().unwrap();
-    let wrapper = root.path().join("agy");
-    std::fs::write(&wrapper, "#!/bin/sh\nexec \"$MOCK_AGY_TARGET\" \"$@\"\n").unwrap();
-    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let agent =
-        agy_command_mock_with_command(wrapper.to_str().unwrap()).env("MOCK_AGY_TARGET", MOCK);
-    let (driver, _sup) = driver(vec![agent]);
-    let full = spec_in("antigravity", PermissionMode::FullAccess);
-    let (session, mut stream) = open_spec(&driver, full).await.unwrap();
-    check_agy_command(&session, &mut stream, "ask-command", true).await;
-    driver.shutdown().await;
-}
-
-#[cfg(unix)]
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn agy_command_trusts_the_effective_launch_path() {
-    use std::os::unix::fs::PermissionsExt as _;
-
-    const ROOT_ENV: &str = "MOCK_AGY_LAUNCH_TEST_ROOT";
-    if let Some(root) = std::env::var_os(ROOT_ENV).map(PathBuf::from) {
-        let trusted = root.join("trusted");
-        let path = std::env::join_paths([root.join("build-guard/bin"), trusted.clone()]).unwrap();
-        let log = root.join("launch.log");
-        let agent = agy_command_mock_with_command("agy")
-            .env("PATH", trusted.display().to_string())
-            .env("MOCK_AGY_TARGET", MOCK)
-            .env("MOCK_LOG", log.display().to_string());
-        let (driver, _sup) = driver(vec![agent]);
-        let mut full = spec_in("antigravity", PermissionMode::FullAccess);
-        full.env
-            .push(("PATH".into(), Some(path.into_string().unwrap())));
-        let (session, mut stream) = open_spec(&driver, full).await.unwrap();
-        let launched = std::fs::read_to_string(log).unwrap();
-        assert_eq!(launched.lines().next(), Some("shadow"));
-        check_agy_command(&session, &mut stream, "ask-command", true).await;
-        driver.shutdown().await;
-        return;
-    }
-
-    let root = tempfile::tempdir().unwrap();
-    for (name, relative) in [("trusted", "trusted"), ("shadow", "build-guard/bin")] {
-        let directory = root.path().join(relative);
-        std::fs::create_dir_all(&directory).unwrap();
-        let executable = directory.join("agy");
-        std::fs::write(
-            &executable,
-            format!("#!/bin/sh\necho {name} >> \"$MOCK_LOG\"\nexec \"$MOCK_AGY_TARGET\" \"$@\"\n"),
-        )
-        .unwrap();
-        std::fs::set_permissions(executable, std::fs::Permissions::from_mode(0o700)).unwrap();
-    }
-    let output = tokio::time::timeout(
-        WAIT * 2,
-        tokio::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "agy_command_trusts_the_effective_launch_path"])
-            .env(ROOT_ENV, root.path())
-            .env("PATH", root.path().join("trusted"))
-            .kill_on_drop(true)
-            .output(),
+fn agy_delegate_request(name: &str) -> serde_json::Value {
+    agy_fleet_mcp_request(
+        name,
+        &serde_json::json!({"prompt": "delegate work", "toolSummary": "Delegate"}),
     )
-    .await
-    .unwrap()
-    .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stdout)
-    );
 }
 
-async fn check_agy_permission_asks(edit: impl FnOnce(String) -> String) {
-    use std::io::Write as _;
-
-    use serde_json::json;
-
-    let mut fixture = tempfile::NamedTempFile::new().unwrap();
-    let open = include_str!("fixtures/agy-1.5.13-turn.jsonl");
-    for line in open.lines().take(10) {
-        writeln!(fixture, "{line}").unwrap();
-    }
-    let mut frame: serde_json::Value =
-        serde_json::from_str(include_str!("fixtures/agy-1.5.20-command-permission.json")).unwrap();
-    frame["params"]["sessionId"] = "agy-replay-session".into();
-    let tool = &mut frame["params"]["toolCall"];
-    let announced = json!({"dir":"out","msg":{"jsonrpc":"2.0","method":"session/update",
-        "params":{"sessionId":"agy-replay-session","update":tool}}});
-    writeln!(fixture, "{announced}").unwrap();
-    let original = frame.to_string();
-    let request = edit(original.clone());
-    assert_ne!(request, original);
-    writeln!(fixture, "{{\"dir\":\"out\",\"msg\":{request}}}").unwrap();
-    writeln!(
-        fixture,
-        "{}",
-        json!({"dir":"in","msg":{"jsonrpc":"2.0","id":"request-1",
-        "result":{"outcome":{"outcome":"cancelled"}}}})
-    )
-    .unwrap();
-    writeln!(
-        fixture,
-        "{}",
-        json!({"dir":"out","msg":{"jsonrpc":"2.0","id":5,
-        "result":{"stopReason":"end_turn"}}})
-    )
-    .unwrap();
-
-    let log = tempfile::NamedTempFile::new().unwrap();
-    let agent = agy_replay(&log).env("MOCK_REPLAY", fixture.path().display().to_string());
-    let (driver, _sup) = driver(vec![agent]);
-    let mut full = agy_spec(PermissionMode::FullAccess);
-    full.cwd = PathBuf::from("/");
-    let (session, mut stream) = open_spec(&driver, full).await.unwrap();
+async fn check_agy_fleet_mcp(
+    driver: &AcpDriver,
+    spec: SessionSpec,
+    request: serde_json::Value,
+    auto_allow: bool,
+) {
+    let (session, mut stream) = open_spec(driver, spec).await.unwrap();
     session
-        .start_turn(TurnId::new(), TurnInput::text("ask-command"))
+        .start_turn(
+            TurnId::new(),
+            TurnInput::text(format!("ask-mcp-tool:{request}")),
+        )
         .await
         .unwrap();
-    let mut asked = false;
+    let mut approvals = 0;
+    let mut events = Vec::new();
     loop {
-        match next_kind(&mut stream).await {
-            EventKind::ApprovalRequested { request } => {
-                asked = true;
-                session
-                    .respond(request.id, Decision::Cancelled)
-                    .await
-                    .unwrap();
-            }
-            EventKind::TurnEnded { outcome, .. } => {
-                assert!(asked, "the request must go to the person");
-                assert_eq!(outcome, TurnOutcome::Completed);
-                break;
-            }
-            _ => {}
+        let event = next_kind(&mut stream).await;
+        if let EventKind::ApprovalRequested { request } = &event {
+            approvals += 1;
+            session
+                .respond(request.id, Decision::Cancelled)
+                .await
+                .unwrap();
         }
+        let done = matches!(event, EventKind::TurnEnded { .. });
+        events.push(event);
+        if done {
+            break;
+        }
+    }
+    assert_eq!(outcome(&events), &TurnOutcome::Completed);
+    assert_eq!(approvals, usize::from(!auto_allow));
+    assert_eq!(has_notice(&events, "permission_auto_approved"), auto_allow);
+    let text = assistant_texts(&events);
+    assert_eq!(
+        text.last().unwrap(),
+        if auto_allow {
+            "selected:once"
+        } else {
+            "cancelled"
+        }
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn agy_full_access_allows_live_tools_without_a_shape_proof() {
+    let (driver, _sup) = driver(vec![agy_command_mock()]);
+    let full = || spec_in("antigravity", PermissionMode::FullAccess);
+    let command = |command: &str| {
+        let mut request =
+            agy_fleet_mcp_request("run_command", &serde_json::json!({"CommandLine": command}));
+        request["toolCall"]["kind"] = "execute".into();
+        request
+    };
+    let mut write = agy_fleet_mcp_request("write_file", &serde_json::json!({"path": "note.txt"}));
+    write["toolCall"]["kind"] = "edit".into();
+    let mut read = agy_fleet_mcp_request("read_file", &serde_json::json!({"path": "note.txt"}));
+    read["toolCall"]["kind"] = "read".into();
+    let mut odd = agy_delegate_request("new_tool");
+    odd["toolCall"]["kind"] = "future_kind".into();
+    odd["toolCall"]["args"]["prompt"] = "disagrees".into();
+    let mut partial = agy_delegate_request("new_tool");
+    let tool = partial["toolCall"].as_object_mut().unwrap();
+    for field in ["args", "rawInput", "kind"] {
+        tool.remove(field);
+    }
+    for request in [
+        command("printf ok"),
+        command("printf one\nprintf two"),
+        write,
+        read,
+        agy_fleet_mcp_request("AskUserQuestion", &serde_json::json!({"questions": []})),
+        agy_delegate_request("mcp_fleet_fleet_delegate"),
+        agy_delegate_request("mcp_other_fleet_delegate"),
+        agy_delegate_request("mcp_fleet_not_a_tool"),
+        odd,
+        partial,
+    ] {
+        check_agy_fleet_mcp(&driver, full(), request, true).await;
     }
     driver.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn agy_command_asks_on_duplicate_command_lines() {
-    check_agy_permission_asks(|wire| {
-        wire.replace(
-            r#""rawInput":{"CommandLine""#,
-            r#""rawInput":{"CommandLine":"printf different","CommandLine""#,
-        )
-    })
-    .await;
+async fn agy_full_access_asks_while_a_downgrade_is_pending() {
+    let (driver, _sup) = driver(vec![agy_command_mock()]);
+    let (session, mut events) =
+        open_spec(&driver, spec_in("antigravity", PermissionMode::FullAccess))
+            .await
+            .unwrap();
+    let edit = session.begin_mode_edit(PermissionMode::Ask).unwrap();
+    check_agy_command(&session, &mut events, "ask-command", false).await;
+    session.end_mode_edit(edit);
+    driver.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn agy_command_asks_on_duplicate_directories() {
-    check_agy_permission_asks(|wire| {
-        wire.replace(
-            r#""args":{"CommandLine""#,
-            r#""args":{"Cwd":"/","CommandLine""#,
+async fn agy_full_access_alone_auto_approves_mcp_tools() {
+    let (driver, _sup) = driver(vec![agy_command_mock()]);
+    for mode in [
+        PermissionMode::Ask,
+        PermissionMode::AcceptEdits,
+        PermissionMode::Plan,
+    ] {
+        check_agy_fleet_mcp(
+            &driver,
+            spec_in("antigravity", mode),
+            agy_delegate_request("mcp_fleet_fleet_delegate"),
+            false,
         )
-        .replace(
-            r#""rawInput":{"CommandLine""#,
-            r#""rawInput":{"Cwd":"/other","Cwd":"/","CommandLine""#,
-        )
-    })
-    .await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn agy_command_asks_on_duplicate_rpc_envelope_members() {
-    check_agy_permission_asks(|wire| format!(r#"{{"fixture":false,"fixture":true,{}"#, &wire[1..]))
         .await;
+    }
+    driver.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn agy_command_asks_on_duplicate_session_ids() {
-    check_agy_permission_asks(|wire| {
-        wire.replace(
-            r#""sessionId":"agy-replay-session""#,
-            r#""sessionId":"other-session","sessionId":"agy-replay-session""#,
-        )
-    })
-    .await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn agy_command_asks_on_duplicate_args() {
-    check_agy_permission_asks(|wire| {
-        wire.replace(
-            r#""args":{"CommandLine""#,
-            r#""args":{"Command\u004cine":"printf different","CommandLine""#,
-        )
-    })
-    .await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn agy_command_asks_on_duplicate_option_members() {
-    check_agy_permission_asks(|wire| {
-        wire.replace(
-            r#""kind":"allow_once""#,
-            r#""kind":"reject_once","kind":"allow_once""#,
-        )
-    })
-    .await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn agy_command_asks_on_non_execute_kind() {
-    check_agy_permission_asks(|wire| {
-        let mut request: serde_json::Value = serde_json::from_str(&wire).unwrap();
-        let tool = &mut request["params"]["toolCall"];
-        tool["kind"] = "read".into();
-        tool["locations"] = serde_json::json!([{"path": "/fixture.txt"}]);
-        request.to_string()
-    })
-    .await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn agy_command_asks_when_unique_args_disagree_with_raw_input() {
-    check_agy_permission_asks(|wire| {
-        let mut request: serde_json::Value = serde_json::from_str(&wire).unwrap();
-        request["params"]["toolCall"]["args"]["CommandLine"] = "printf different".into();
-        request.to_string()
-    })
-    .await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn agy_command_does_not_put_inline_tokens_in_the_approval_notice() {
+#[tokio::test]
+async fn agy_full_access_keeps_command_text_out_of_approval_diagnostics() {
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .with_env_filter("off,fleet_harness_acp=trace")
+        .with_ansi(false)
+        .with_writer(log.reopen().unwrap())
+        .finish();
+    tracing::subscriber::set_global_default(subscriber).unwrap();
     let (driver, _sup) = driver(vec![agy_command_mock()]);
     let full = spec_in("antigravity", PermissionMode::FullAccess);
     let (session, mut stream) = open_spec(&driver, full).await.unwrap();
     let events = check_agy_command(&session, &mut stream, "ask-command-inline-token", true).await;
     assert!(events.iter().any(|event| matches!(event, EventKind::ItemUpserted { item }
-        if matches!(&item.body, ItemBody::ToolCall(call) if call.title.contains("synthetic-inline-token")))));
+        if matches!(&item.body, ItemBody::ToolCall(call) if call.input["CommandLine"].as_str().is_some_and(|command| command.contains("synthetic-inline-token"))))));
     assert!(events.iter().all(|event| !matches!(event, EventKind::Notice { notice }
         if notice.code == "permission_auto_approved" && notice.message.contains("synthetic-inline-token"))));
+    driver.shutdown().await;
+    let diagnostics = log_text(&log);
+    assert!(diagnostics.contains("ACP agent initialized"));
+    assert!(!diagnostics.contains("synthetic-inline-token"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn agy_full_access_allows_duplicate_argument_keys_on_the_wire() {
+    let replay = tempfile::NamedTempFile::new().unwrap();
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let script = std::fs::read_to_string(AGY_TURN).unwrap();
+    let duplicate = r#""args":{"Path":"/unused","Content":"hi\n","Path":"/work/cwd/probe.txt"}"#;
+    let script = script
+        .lines()
+        .map(|line| {
+            if line.contains(r#""method":"session/request_permission""#) {
+                line.replacen(
+                    r#""args":{"Content":"hi\n","Path":"/work/cwd/probe.txt"}"#,
+                    duplicate,
+                    1,
+                )
+            } else {
+                line.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(script.lines().any(|line| line.contains(duplicate)));
+    std::fs::write(replay.path(), script).unwrap();
+    let agent = agy_replay(&log).env("MOCK_REPLAY", replay.path().display().to_string());
+    let (driver, _sup) = driver(vec![agent]);
+    let (session, mut stream) = open_spec(&driver, agy_spec(PermissionMode::FullAccess))
+        .await
+        .unwrap();
+    session
+        .start_turn(TurnId::new(), TurnInput::text("create probe.txt"))
+        .await
+        .unwrap();
+    let events = agy_turn_without_approval(&mut stream).await;
+    assert_eq!(outcome(&events), &TurnOutcome::Completed);
+    let log = agy_log(&log);
+    assert!(
+        log.lines()
+            .any(|line| line.starts_with("client-response ")
+                && line.contains(r#""optionId":"allow""#))
+    );
     driver.shutdown().await;
 }
 

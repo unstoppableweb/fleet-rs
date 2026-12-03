@@ -168,6 +168,16 @@ fn tool_id(prefix: &str) -> String {
     format!("{prefix}-{}", NEXT.fetch_add(1, Ordering::Relaxed))
 }
 
+#[derive(
+    Clone, Debug, serde::Deserialize, serde::Serialize, agent_client_protocol::JsonRpcRequest,
+)]
+#[request(
+    method = "session/request_permission",
+    response = agent_client_protocol::v1::schema::RequestPermissionResponse
+)]
+#[serde(transparent)]
+struct RawPermissionRequest(serde_json::Value);
+
 fn outcome_name(outcome: &RequestPermissionOutcome) -> String {
     match outcome {
         RequestPermissionOutcome::Selected(sel) => format!("selected:{}", sel.option_id.0),
@@ -1346,26 +1356,7 @@ async fn script(
                 chunk(&format!("changed:{}", outcome_name(&response.outcome))),
             )?;
         }
-        "ask-command"
-        | "ask-command-partial"
-        | "ask-command-always"
-        | "ask-command-cwd"
-        | "ask-command-bad-cwd"
-        | "ask-command-unknown-cwd"
-        | "ask-command-inline-token"
-        | "ask-command-envelope-cwd" => {
-            use agent_client_protocol::v1::schema::RequestPermissionResponse;
-            #[derive(
-                Clone,
-                Debug,
-                serde::Deserialize,
-                serde::Serialize,
-                agent_client_protocol::JsonRpcRequest,
-            )]
-            #[request(method = "session/request_permission", response = RequestPermissionResponse)]
-            #[serde(transparent)]
-            struct RawCommandRequest(serde_json::Value);
-
+        "ask-command" | "ask-command-always" | "ask-command-inline-token" => {
             let invalid_fixture = || {
                 agent_client_protocol::Error::internal_error()
                     .data("invalid recorded Antigravity command permission")
@@ -1393,36 +1384,28 @@ async fn script(
                         .raw_input(tool["rawInput"].clone()),
                 ),
             )?;
-            let named_cwd = || {
-                std::env::var("MOCK_COMMAND_CWD")
-                    .map_err(|_| invalid_fixture())
-                    .map(serde_json::Value::String)
-            };
-            match text {
-                "ask-command-partial" => {
-                    tool["rawInput"]
-                        .as_object_mut()
-                        .ok_or_else(invalid_fixture)?
-                        .remove("CommandLine");
-                }
-                "ask-command-cwd" => tool["rawInput"]["Cwd"] = named_cwd()?,
-                "ask-command-bad-cwd" => tool["rawInput"]["Cwd"] = false.into(),
-                "ask-command-unknown-cwd" => tool["rawInput"]["WorkingDirectory"] = named_cwd()?,
-                "ask-command-inline-token" => {
-                    tool["rawInput"]["CommandLine"] =
-                        "printf ok --token=synthetic-inline-token".into();
-                }
-                _ => {}
+            if text == "ask-command-inline-token" {
+                tool["rawInput"]["CommandLine"] = "printf ok --token=synthetic-inline-token".into();
             }
             tool["args"] = tool["rawInput"].clone();
             if text == "ask-command-always" {
                 params["options"][0]["kind"] = "allow_always".into();
             }
-            if text == "ask-command-envelope-cwd" {
-                params["cwd"] = named_cwd()?;
-            }
             let response = cx
-                .send_request(RawCommandRequest(params))
+                .send_request(RawPermissionRequest(params))
+                .block_task()
+                .await?;
+            notify(cx, id, chunk(&outcome_name(&response.outcome)))?;
+        }
+        request if request.starts_with("ask-mcp-tool:") => {
+            let invalid = |_| agent_client_protocol::Error::invalid_params();
+            let mut params: serde_json::Value =
+                serde_json::from_str(&request["ask-mcp-tool:".len()..]).map_err(invalid)?;
+            params["sessionId"] = id.to_string().into();
+            let update = serde_json::from_value(params["toolCall"].clone()).map_err(invalid)?;
+            notify(cx, id, update)?;
+            let response = cx
+                .send_request(RawPermissionRequest(params))
                 .block_task()
                 .await?;
             notify(cx, id, chunk(&outcome_name(&response.outcome)))?;
@@ -1537,18 +1520,23 @@ async fn script(
                 SessionUpdate::ToolCall(ToolCall::new("tr", "Late after reply")),
             )?;
         }
-        "askdup" | "cancelask" | "askhuge" | "longid" => {
-            let tool = if text == "longid" {
-                "L".repeat(300)
-            } else {
-                tool_id("tx")
+        "askdup" | "cancelask" | "cancel-unannounced" | "retry-unannounced" | "askhuge"
+        | "longid" => {
+            let tool = match text {
+                "longid" => "L".repeat(300),
+                "cancel-unannounced" | "retry-unannounced" => "interrupted-tool".to_owned(),
+                _ => tool_id("tx"),
             };
-            notify(
-                cx,
-                id,
-                SessionUpdate::ToolCall(ToolCall::new(tool.clone(), "Edit")),
-            )?;
-            if text == "cancelask" {
+            if text == "cancel-unannounced" {
+                notify(cx, id, chunk("ready to interrupt"))?;
+            } else {
+                notify(
+                    cx,
+                    id,
+                    SessionUpdate::ToolCall(ToolCall::new(tool.clone(), "Edit")),
+                )?;
+            }
+            if matches!(text, "cancelask" | "cancel-unannounced") {
                 token.cancelled().await;
             }
             let mut fields = ToolCallUpdateFields::new();
@@ -1578,12 +1566,13 @@ async fn script(
             };
             let tag = match text {
                 "askdup" => "dup",
-                "cancelask" => "afterinterrupt",
+                "cancelask" | "cancel-unannounced" => "afterinterrupt",
+                "retry-unannounced" => "retry",
                 "askhuge" => "huge",
                 _ => "longid",
             };
             notify(cx, id, chunk(&format!("{tag}:{outcome}")))?;
-            if text == "cancelask" {
+            if matches!(text, "cancelask" | "cancel-unannounced") {
                 return Ok(StopReason::Cancelled);
             }
         }

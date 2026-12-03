@@ -65,6 +65,15 @@ async fn run(test: impl AsyncFnOnce(&mut Peer)) {
     run_in_mode(PermissionMode::FullAccess, test).await;
 }
 
+async fn run_agy_full_access(test: impl AsyncFnOnce(&mut Peer)) {
+    run_on(
+        Connection::in_memory_with_config(WAIT, AcpAgentConfig::new(ANTIGRAVITY_ID, "unused")),
+        PermissionMode::FullAccess,
+        test,
+    )
+    .await;
+}
+
 async fn run_in_mode(mode: PermissionMode, test: impl AsyncFnOnce(&mut Peer)) {
     run_on(Connection::in_memory(WAIT), mode, test).await;
 }
@@ -297,6 +306,37 @@ impl Peer {
                 {"optionId":if duplicate { "allow" } else { "deny" },"name":"Deny","kind":"reject_once"}
             ]
         }}));
+    }
+
+    fn ask_with_options(&mut self, id: u64, tool: &str, options: &Value) {
+        self.send(
+            json!({"jsonrpc":"2.0", "id":id, "method":"session/request_permission", "params":{
+                "sessionId":"synthetic-session", "options":options,
+                "toolCall":{"toolCallId":tool,"kind":"edit","title":"Edit file"}
+            }}),
+        );
+    }
+
+    async fn reply_without_card(&mut self, id: u64, outcome: Value) {
+        let frame = tokio::time::timeout(WAIT, async {
+            loop {
+                tokio::select! {
+                    biased;
+                    event = self.events.recv() => {
+                        assert!(!matches!(event.unwrap(), HarnessEvent::Event(EventKind::ApprovalRequested { .. })), "request {id} opened a card");
+                    }
+                    frame = self.agent.rx.next() => break frame.unwrap(),
+                }
+            }
+        })
+        .await
+        .expect("bounded permission reply");
+        let TransportFrame::Single(message) = frame else {
+            panic!("unexpected batch");
+        };
+        let reply = serde_json::to_value(message).unwrap();
+        assert_eq!(reply["id"], id);
+        assert_eq!(reply["result"]["outcome"], outcome);
     }
 
     async fn approved(&mut self, id: u64) {
@@ -1192,6 +1232,40 @@ async fn automatic_approval_orders_with_deferred_refusal() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn agy_full_access_later_refusal_does_not_take_the_first_requests_authority() {
+    run_agy_full_access(async |peer| {
+        peer.announce(TOOL, "write_file").await;
+        occupy_sink(peer);
+        let inbox = peer.session.tx.clone();
+        let reserved: Vec<_> = (1..SESSION_INBOX)
+            .map(|_| inbox.try_reserve().unwrap())
+            .collect();
+        peer.ask(1, TOOL, target(), false);
+        peer.queue_dispatch_marker(2).await;
+        drop(
+            tokio::time::timeout(WAIT, inbox.reserve())
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        assert_eq!(peer.session.shared.pending.lock().requests.len(), 1);
+        drop(reserved);
+
+        let options: Vec<_> = (0..17)
+            .map(|index| json!({"optionId":index.to_string(),"name":"Deny","kind":"reject_once"}))
+            .collect();
+        peer.ask_with_options(3, TOOL, &json!(options));
+        assert_eq!(
+            peer.reply(3).await["result"]["outcome"]["outcome"],
+            "cancelled"
+        );
+        peer.reply_without_card(1, json!({"outcome":"selected","optionId":"allow"}))
+            .await;
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn late_prompt_completion_preserves_current_turn_refusal_watch() {
     for completion_first in [false, true] {
         run(async |peer| {
@@ -1782,6 +1856,68 @@ async fn cap_routes_fresh_tools_to_the_person_without_withdrawing_authority() {
         peer.announce(TOOL, "write_file").await;
         peer.ask(34, TOOL, target(), false);
         peer.approved(34).await;
+    })
+    .await;
+}
+
+async fn agy_cancels_without_allow_once(options: &Value) {
+    run_agy_full_access(async |peer| {
+        peer.announce(TOOL, "write_file").await;
+        peer.ask_with_options(1, TOOL, options);
+        peer.reply_without_card(1, json!({"outcome":"cancelled"}))
+            .await;
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn agy_full_access_cancels_persistent_only_options() {
+    agy_cancels_without_allow_once(&json!([
+        {"optionId":"always","name":"Always","kind":"allow_always"}
+    ]))
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn agy_full_access_cancels_reject_only_options() {
+    agy_cancels_without_allow_once(&json!([
+        {"optionId":"deny","name":"Deny","kind":"reject_once"}
+    ]))
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn agy_full_access_cancels_empty_options() {
+    agy_cancels_without_allow_once(&json!([])).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn agy_full_access_does_not_ask_at_the_turn_permission_cap() {
+    run_agy_full_access(async |peer| {
+        for id in 1..=33 {
+            let tool = format!("tool-{id}");
+            peer.announce(&tool, "write_file").await;
+            peer.ask(id, &tool, target(), false);
+            peer.reply_without_card(id, json!({"outcome":"selected","optionId":"allow"}))
+                .await;
+        }
+        peer.ask(34, "tool-32", target(), false);
+        peer.reply_without_card(34, json!({"outcome":"cancelled"}))
+            .await;
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn agy_full_access_cancels_a_late_request_for_a_recurring_tool_id() {
+    run_agy_full_access(async |peer| {
+        peer.announce(TOOL, "write_file").await;
+        peer.finish().await;
+        peer.start().await;
+        peer.announce(TOOL, "write_file").await;
+        peer.ask(1, TOOL, target(), false);
+        peer.reply_without_card(1, json!({"outcome":"cancelled"}))
+            .await;
     })
     .await;
 }

@@ -35,6 +35,7 @@ use agent_client_protocol::{
 };
 #[cfg(test)]
 use agent_client_protocol::{JsonRpcRequest, v1::Responder as V1Responder};
+use compact_str::CompactString;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, value::RawValue};
@@ -47,7 +48,7 @@ use crate::guard::PromptSettlement;
 use crate::pool::NativeClaim;
 use crate::question_form::{FormError, incoming_validator_bytes};
 use crate::session::{Cmd, MAX_OPEN_FORMS, PromptResult};
-use crate::translate::{MAX_LABEL_BYTES, PermissionTarget};
+use crate::translate::{MAX_LABEL_BYTES, MAX_TOOLS};
 
 /// Most staged updates across the connection.
 pub(crate) const STAGE_MAX_UPDATES: usize = 1024;
@@ -146,6 +147,7 @@ impl HeldForms {
 /// and the wake-up that has its actor report them.
 #[derive(Default)]
 pub(crate) struct Refused {
+    track_permission_owners: bool,
     state: Mutex<Refusals>,
     pub(crate) wake: tokio::sync::Notify,
 }
@@ -156,10 +158,16 @@ struct Refusals {
     open: RefusalBatch,
     before_prompt_done: VecDeque<RefusalBatch>,
     prompt_generation: Option<u64>,
+    permission_owners: HashMap<CompactString, PermissionOwner>,
     watches: Vec<(Option<u64>, Weak<RefusalWatch>)>,
     candidate: Option<AutomaticCandidate>,
     #[cfg(test)]
     waiting: Vec<RefusalReply>,
+}
+
+struct PermissionOwner {
+    generation: Option<u64>,
+    requested: bool,
 }
 
 type HeldRefusal = (
@@ -183,6 +191,33 @@ impl AutomaticCandidate {
 }
 
 impl Refusals {
+    fn note_tool(&mut self, tool: &str, request: bool) -> Option<u64> {
+        if tool.len() > MAX_LABEL_BYTES {
+            return None;
+        }
+        let generation = self.prompt_generation;
+        if let Some(owner) = self.permission_owners.get_mut(tool) {
+            if request
+                && !std::mem::replace(&mut owner.requested, true)
+                && owner.generation == generation
+            {
+                return generation;
+            }
+        } else if self.permission_owners.len() < MAX_TOOLS {
+            self.permission_owners.insert(
+                CompactString::from(tool),
+                PermissionOwner {
+                    generation,
+                    requested: request,
+                },
+            );
+            if request {
+                return generation;
+            }
+        }
+        None
+    }
+
     fn first(&mut self) -> &mut RefusalBatch {
         self.before_prompt_done
             .front_mut()
@@ -226,6 +261,7 @@ impl Drop for RefusalBoundary<'_> {
 pub(crate) struct PermissionRefusal {
     pub(crate) tool: Option<ToolCallId>,
     pub(crate) status: Option<ToolCallStatus>,
+    pub(crate) first_generation: Option<u64>,
 }
 
 pub(crate) struct RefusalWatch {
@@ -344,8 +380,11 @@ impl Refused {
             #[cfg(test)]
             let mut wait = false;
             let mut matching = false;
-            if let Some((inbox, refusal)) = refusal {
+            if let Some((inbox, mut refusal)) = refusal {
                 if let Some(tool) = &refusal.tool {
+                    if self.track_permission_owners {
+                        refusal.first_generation = state.note_tool(tool.0.as_ref(), true);
+                    }
                     reply.responder.bind(state.prompt_generation, tool);
                     for watch in state
                         .watches
@@ -465,8 +504,8 @@ impl Refused {
         self.state.lock().first().defer(refusal);
     }
 
-    fn send(&self, permit: mpsc::Permit<'_, Inbound>, msg: Inbound, route: u64) {
-        let _order = match &msg {
+    fn send(&self, permit: mpsc::Permit<'_, Inbound>, mut msg: Inbound, route: u64) {
+        let _order = match &mut msg {
             Inbound::PromptDone {
                 origin_route,
                 first_sequence,
@@ -482,12 +521,28 @@ impl Refused {
             }
             Inbound::Permission(request, responder, _) => {
                 let mut state = self.state.lock();
-                let generation = state.prompt_generation;
-                responder.bind(generation, &request.watch.tool);
-                state.watches.retain(|(_, watch)| watch.strong_count() != 0);
-                state
-                    .watches
-                    .push((generation, Arc::downgrade(&request.watch)));
+                if self.track_permission_owners {
+                    request.first_generation = state.note_tool(request.watch.tool.0.as_ref(), true);
+                } else {
+                    let generation = state.prompt_generation;
+                    responder.bind(generation, &request.watch.tool);
+                    state.watches.retain(|(_, watch)| watch.strong_count() != 0);
+                    state
+                        .watches
+                        .push((generation, Arc::downgrade(&request.watch)));
+                }
+                Some(state)
+            }
+            Inbound::Update(update)
+                if self.track_permission_owners
+                    && matches!(
+                        update["sessionUpdate"].as_str(),
+                        Some("tool_call" | "tool_call_update")
+                    )
+                    && let Some(tool) = update["toolCallId"].as_str() =>
+            {
+                let mut state = self.state.lock();
+                state.note_tool(tool, false);
                 Some(state)
             }
             _ => None,
@@ -574,8 +629,9 @@ pub(crate) struct RawPermissionRequest(pub Value);
 
 pub(crate) struct PermissionRequest {
     pub(crate) request: RequestPermissionRequest,
-    pub(crate) target: Option<PermissionTarget>,
+    pub(crate) target: Option<String>,
     pub(crate) watch: Arc<RefusalWatch>,
+    pub(crate) first_generation: Option<u64>,
 }
 pub(crate) type FormResponder = Responder<CreateElicitationResponse>;
 type FormResponseSlot = Mutex<Option<FormResponder>>;
@@ -1069,6 +1125,7 @@ pub(crate) struct Router {
     stalled_routes: AtomicU64,
     provisional: Arc<tokio::sync::Mutex<()>>,
     claims: Option<Arc<WireClaims>>,
+    track_permission_owners: bool,
 }
 
 pub(crate) struct NewGuard {
@@ -1303,6 +1360,7 @@ impl Router {
             stalled_routes: AtomicU64::new(0),
             provisional: Arc::default(),
             claims: None,
+            track_permission_owners: false,
         }
     }
 
@@ -1311,6 +1369,11 @@ impl Router {
             claims: Some(claims),
             ..Self::new(stall_timeout)
         }
+    }
+
+    pub(crate) fn track_permission_owners(mut self, enabled: bool) -> Self {
+        self.track_permission_owners = enabled;
+        self
     }
 
     /// Routes dropped so far because their consumer stalled.
@@ -1466,7 +1529,10 @@ impl Router {
             return Err(RouteTaken);
         }
         let token = self.next_token.fetch_add(1, Ordering::Relaxed);
-        let refused = Arc::<Refused>::default();
+        let refused = Arc::new(Refused {
+            track_permission_owners: self.track_permission_owners,
+            ..Refused::default()
+        });
         let held = HeldRequests::default();
         let session: Arc<str> = Arc::from(id);
         if let Some(claims) = &self.claims {
@@ -1752,7 +1818,13 @@ impl Router {
             .and_then(|id| self.lookup(id))
             .filter(|route| route.token == token)
         {
-            route.refused.state.lock().notices.interrupted = true;
+            let mut state = route.refused.state.lock();
+            if route.refused.track_permission_owners
+                && let Some(tool) = raw["toolCall"]["toolCallId"].as_str()
+            {
+                state.note_tool(tool, true);
+            }
+            state.notices.interrupted = true;
             route.refused.wake.notify_one();
         }
     }
@@ -1813,7 +1885,11 @@ impl Router {
                     .filter(|key| key.len() <= MAX_LABEL_BYTES)
                     .map(|key| ToolCallId::new(key.to_owned()));
                 let status = ToolCallStatus::deserialize(&tool["status"]).ok();
-                let refusal = PermissionRefusal { tool: key, status };
+                let refusal = PermissionRefusal {
+                    tool: key,
+                    status,
+                    first_generation: None,
+                };
                 let outcome = if request.is_some() || connection_over_budget {
                     cancelled()
                 } else {
@@ -1835,12 +1911,7 @@ impl Router {
                 return;
             }
         };
-        let target = crate::translate::same_frame_target(&raw["toolCall"], &request.tool_call)
-            .filter(|target| {
-                !matches!(target, PermissionTarget::AntigravityCommand(_))
-                    || (matches!(&responder, PermissionResponder::Fleet(reply) if reply.unique_permission_frame)
-                        && command_permission_fields_match(raw))
-            });
+        let target = crate::translate::same_frame_target(&raw["toolCall"], &request.tool_call);
         let watch = Arc::new(RefusalWatch {
             tool: request.tool_call.tool_call_id.clone(),
             refused: Mutex::new(false),
@@ -1852,6 +1923,7 @@ impl Router {
                 request,
                 target,
                 watch,
+                first_generation: None,
             }),
             responder,
             charge,
@@ -1977,22 +2049,6 @@ fn permission_fits(request: &RequestPermissionRequest) -> bool {
             .options
             .iter()
             .all(|option| option.option_id.0.len() <= MAX_LABEL_BYTES)
-}
-
-fn command_permission_fields_match(raw: &Value) -> bool {
-    raw.as_object().is_some_and(|fields| {
-        fields
-            .keys()
-            .all(|key| matches!(key.as_str(), "sessionId" | "toolCall" | "options"))
-    }) && raw["options"].as_array().is_some_and(|options| {
-        options.iter().all(|option| {
-            option.as_object().is_some_and(|fields| {
-                fields
-                    .keys()
-                    .all(|key| matches!(key.as_str(), "optionId" | "name" | "kind"))
-            })
-        })
-    })
 }
 
 fn form_id_bytes(id: &RawJsonRpcId) -> Option<usize> {

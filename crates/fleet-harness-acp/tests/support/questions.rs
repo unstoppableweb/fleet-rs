@@ -866,13 +866,13 @@ async fn check_answer(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn accepts_recorded_agy_form() {
+async fn agy_full_access_waits_for_an_answer_to_a_recorded_form() {
     let log = tempfile::NamedTempFile::new().unwrap();
     let (driver, _sup) = driver(vec![recorded_agent(
         std::path::Path::new(AGY_QUESTION),
         &log,
     )]);
-    let (session, mut stream) = open_spec(&driver, agy_spec(PermissionMode::Ask))
+    let (session, mut stream) = open_spec(&driver, agy_spec(PermissionMode::FullAccess))
         .await
         .unwrap();
     session
@@ -894,6 +894,12 @@ async fn accepts_recorded_agy_form() {
             .map(|option| option.label.as_str())
             .collect::<Vec<_>>(),
         ["Red", "Blue"]
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), until_turn_end(&mut stream))
+            .await
+            .is_err(),
+        "the turn must wait for the person's answer"
     );
     assert!(!agy_log(&log).contains("client-response"));
     let id = request.id;
