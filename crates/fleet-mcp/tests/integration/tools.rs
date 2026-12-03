@@ -3543,7 +3543,7 @@ async fn steer_wait_reports_an_existing_blocking_approval() {
     std::fs::write(
         env.paths.home.join("config.toml"),
         format!(
-            "[codex]\nbinary = {}\n[claude]\nenabled = false\n",
+            "[agents.build]\nenabled = false\n[codex]\nbinary = {}\n[claude]\nenabled = false\n",
             serde_json::to_string(&binary).unwrap()
         ),
     )

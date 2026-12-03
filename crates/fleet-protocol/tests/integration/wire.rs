@@ -475,6 +475,50 @@ fn daemon_status_caller_views_are_optional_and_additive() {
 }
 
 #[test]
+fn daemon_status_build_error_is_optional_and_old_clients_ignore_it() {
+    #[derive(Deserialize)]
+    #[serde(tag = "type", content = "data", rename_all = "snake_case")]
+    enum LegacyResponse {
+        DaemonStatus {
+            daemon: DaemonInfo,
+            epoch: Epoch,
+            counters: DaemonCounters,
+        },
+    }
+
+    let mut status = all_responses()
+        .into_iter()
+        .find_map(|response| match response {
+            ResponseBody::DaemonStatus(status) => Some(status),
+            _ => None,
+        })
+        .expect("daemon status sample");
+    let older = serde_json::to_value(&status).unwrap();
+    assert!(older.get("agent_build_error").is_none());
+    assert_eq!(
+        serde_json::from_value::<DaemonStatus>(older)
+            .unwrap()
+            .agent_build_error,
+        None
+    );
+
+    status.agent_build_error = Some("Ferric startup check failed".into());
+    let response = ResponseBody::DaemonStatus(status.clone());
+    round_trip(&response);
+    for codec in CODECS {
+        let frame = Frame::encode_message(codec, &response).unwrap();
+        let LegacyResponse::DaemonStatus {
+            daemon,
+            epoch,
+            counters,
+        } = frame.decode_message().unwrap();
+        assert_eq!(daemon, status.daemon);
+        assert_eq!(epoch, status.epoch);
+        assert_eq!(counters, status.counters);
+    }
+}
+
+#[test]
 fn canopy_web_link_debug_redacts_all_nested_wire_carriers() {
     let url = format!(
         "https://canopy.example/api/v1/desktop-app/auth-link/consume?token={}",

@@ -2606,6 +2606,55 @@ async fn authentication_required_is_surfaced_with_the_listed_methods() {
     driver.shutdown().await;
 }
 
+#[tokio::test]
+async fn ferric_failure_refuses_acp_before_spawning() {
+    let (driver, _supervisor) = driver(vec![mock("mock")]);
+    let mut spec = spec("mock");
+    spec.check_open = Some(Arc::new(|| {
+        Err(HarnessError::Unavailable("ferric setup required".into()))
+    }));
+    let (sink, _events) = channel(16);
+    let result = driver.open(spec, sink).await;
+    let process_count = driver.process_count();
+    driver.shutdown().await;
+    assert!(matches!(result, Err(HarnessError::Unavailable(_))));
+    assert_eq!(process_count, 0, "started an agent despite the refusal");
+}
+
+#[tokio::test]
+async fn ferric_failure_refuses_acp_retry_after_authentication() {
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let agent = mock("mock")
+        .env("MOCK_AUTH", "1")
+        .env("MOCK_LOG", log.path().display().to_string())
+        .auth_method("key");
+    let (driver, _supervisor) = driver(vec![agent]);
+    let mut spec = spec("mock");
+    let path = log.path().to_path_buf();
+    spec.check_open = Some(Arc::new(move || {
+        if std::fs::read_to_string(&path)?
+            .lines()
+            .any(|line| line == "authenticate")
+        {
+            return Err(HarnessError::Unavailable("ferric setup required".into()));
+        }
+        Ok(())
+    }));
+    let (sink, _events) = channel(16);
+    let result = driver.open(spec, sink).await;
+    driver.shutdown().await;
+    let requests = std::fs::read_to_string(log.path()).unwrap();
+    assert!(requests.lines().any(|line| line == "authenticate"));
+    assert_eq!(
+        requests
+            .lines()
+            .filter(|line| *line == "session/new")
+            .count(),
+        1
+    );
+    assert!(matches!(result, Err(HarnessError::Unavailable(_))));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn permission_mode_and_model_are_applied_through_session_options() {
     let log = tempfile::NamedTempFile::new().unwrap();

@@ -35,6 +35,7 @@ use std::time::Duration;
 use compact_str::CompactString;
 use fleet_core::model::PermissionMode;
 use fleet_harness::endpoint::GatewayEnvBinding;
+use fleet_harness::spi::{OpenCheck, check_admission};
 use fleet_harness::{EventSink, HarnessError, ModelChoiceFence};
 use fleet_proc::{ShutdownLadder, Supervisor};
 use parking_lot::Mutex;
@@ -559,12 +560,20 @@ impl Pool {
         }
     }
 
-    /// Reserves a slot for a session of `agent` opened in `mode` and
+    /// Reserves a slot for a session of `agent` opened in the spec's mode and
     /// launched with `env` on top of `inherited`, spawning a process only
     /// when no live, non-draining one for the key has room. `plugins` (the
     /// plugin folder the session will send, for an agent that reads it from
     /// a workspace folder) is part of the key.
     pub(crate) async fn acquire(&self, placement: Placement<'_>) -> Result<Slot, HarnessError> {
+        self.acquire_checked(placement, None).await
+    }
+
+    pub(crate) async fn acquire_checked(
+        &self,
+        placement: Placement<'_>,
+        build_check: Option<&OpenCheck>,
+    ) -> Result<Slot, HarnessError> {
         let Placement {
             agent,
             mode,
@@ -703,6 +712,7 @@ impl Pool {
                         if let Some(before_spawn) = inner.before_spawn.lock().take() {
                             before_spawn();
                         }
+                        check_admission(build_check)?;
                         let conn = Connection::spawn(
                             ConnParams {
                                 id: inner.next_id.fetch_add(1, Ordering::Relaxed),

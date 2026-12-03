@@ -48,10 +48,9 @@
 //! [canopy]
 //! origin = "https://app.unstoppable.ai" # default; staging or loopback may be set here
 //! [agents.build]                # build environment of fleet-run agents (ARCHITECTURE section 7)
-//! enabled = true                # default; false: no shim or build environment edits
-//! jobs = 8                      # CARGO_BUILD_JOBS for agents (0: leave unset)
+//! enabled = true                # default; false: no build environment edits
+//! # ferric_home = "..."         # absolute path; defaults to FERRIC_HOME or $HOME/.ferric
 //! incremental = false           # CARGO_INCREMENTAL=0 for agents (true: add no override)
-//! slots = 3                     # heavy cargo commands at once across all agents (0: no limit)
 //!
 //! [claude]
 //! enabled = true                # default
@@ -579,6 +578,7 @@ pub(crate) fn build_drivers(
     home: &Path,
     supervisor: &Supervisor,
     swept: &fleet_proc::SweepReport,
+    daemon: &DaemonConfig,
 ) -> anyhow::Result<Drivers> {
     let mut registry = DriverRegistry::new().with(Arc::new(
         FakeDriver::default().with_supervisor(supervisor.clone()),
@@ -601,10 +601,15 @@ pub(crate) fn build_drivers(
 
     if cfg.codex.enabled {
         let codex = codex_config(&cfg.codex, home, swept);
-        registry = registry.with(Arc::new(CodexDriver::with_supervisor(
-            codex,
-            supervisor.clone(),
-        )));
+        let mut driver = CodexDriver::with_supervisor(codex, supervisor.clone());
+        if let Some(check) = daemon.agent_build.open_check() {
+            driver = driver.with_guarded_discovery(
+                &daemon.agent_env,
+                &daemon.agent_build.env_inherit(),
+                check,
+            );
+        }
+        registry = registry.with(Arc::new(driver));
         names.push("codex".to_owned());
     }
 
@@ -1116,15 +1121,36 @@ mod tests {
         }
     }
 
-    #[test]
-    fn antigravity_spawn_with_the_real_build_guard_excludes_forbidden_environment() {
+    #[tokio::test]
+    async fn antigravity_spawn_with_the_real_build_guard_excludes_forbidden_environment() {
+        use std::os::unix::fs::PermissionsExt as _;
+
         use fleet_core::SessionId;
         use fleet_core::model::HarnessKind;
+        use fleet_daemon::config::AgentBuild;
         use fleet_harness::SessionSpec;
         use fleet_proc::EnvPolicy;
 
         let home = tempfile::tempdir().unwrap();
-        let cfg = parse("[acp]\nagents = [\"antigravity\"]").unwrap();
+        let ferric_home = home.path().join("ferric");
+        let bin = ferric_home.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let ferric = r#"#!/bin/sh
+case "$*" in
+  env) printf "export FERRIC_HOME='%s'\nexport PATH='/usr/bin:/bin'\n" "$FERRIC_HOME" ;;
+  'doctor --json') printf '%s\n' '[{"name":"shim","status":"ok"},{"name":"pools","status":"ok"}]' ;;
+  *) exit 2 ;;
+esac
+"#;
+        for (name, script) in [("ferric", ferric), ("cargo", "#!/bin/sh\nexit 99\n")] {
+            let path = bin.join(name);
+            std::fs::write(&path, script).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let cfg = parse(&format!(
+            "[acp]\nagents = [\"antigravity\"]\n[agents.build]\nferric_home = {ferric_home:?}"
+        ))
+        .unwrap();
         let native_home = agy_home(home.path(), false).unwrap();
         let preset = AcpAgentConfig::antigravity(
             "unused-test-binary",
@@ -1135,13 +1161,19 @@ mod tests {
         );
         let mut spec = SessionSpec::new(SessionId::new(), HarnessKind::Acp, home.path().into());
         spec.harness.agent = Some(ANTIGRAVITY_ID.into());
-        spec.env = crate::build_guard::prepare(home.path(), &cfg.agents.build).unwrap();
+        let (agent_build, env) = crate::build_guard::prepare(home.path(), &cfg.agents.build).await;
+        assert!(
+            matches!(agent_build, AgentBuild::Ferric(_)),
+            "{agent_build:?}"
+        );
+        spec.env = env;
+        spec.env_inherit = agent_build.env_inherit();
         assert!(spec.env.iter().any(|(name, value)| {
             name == "PATH"
                 && value
                     .as_ref()
                     .and_then(|path| std::env::split_paths(path).next())
-                    .is_some_and(|bin| bin == home.path().join("build-guard/bin"))
+                    .is_some_and(|entry| entry == bin)
         }));
         let expected =
             spec.env
@@ -1432,6 +1464,7 @@ mod tests {
             Path::new("/tmp/fleet-home"),
             &sup,
             &fleet_proc::SweepReport::default(),
+            &DaemonConfig::default(),
         )
         .unwrap();
         // fake + claude + acp (codex is disabled).
@@ -1476,9 +1509,27 @@ mod tests {
         let sup = Supervisor::new();
         let home = Path::new("/tmp/fleet-home");
         let preset = parse("[acp]\nagents = [\"nope\"]").unwrap();
-        assert!(build_drivers(&preset, home, &sup, &fleet_proc::SweepReport::default()).is_err());
+        assert!(
+            build_drivers(
+                &preset,
+                home,
+                &sup,
+                &fleet_proc::SweepReport::default(),
+                &DaemonConfig::default()
+            )
+            .is_err()
+        );
         let default = parse("[acp]\nagents = [\"codex-acp\"]\ndefault_agent = \"x\"").unwrap();
-        assert!(build_drivers(&default, home, &sup, &fleet_proc::SweepReport::default()).is_err());
+        assert!(
+            build_drivers(
+                &default,
+                home,
+                &sup,
+                &fleet_proc::SweepReport::default(),
+                &DaemonConfig::default()
+            )
+            .is_err()
+        );
     }
 
     #[test]

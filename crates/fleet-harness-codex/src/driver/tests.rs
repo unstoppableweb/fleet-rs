@@ -184,6 +184,26 @@ fn defaults_disable_ambient_mcp_and_map_the_permission_mode() {
 }
 
 #[test]
+fn guarded_threads_request_the_prepared_shell_path() {
+    let mut spec = spec();
+    spec.env = vec![
+        ("FERRIC_HOME".into(), Some("/ferric".into())),
+        ("PATH".into(), Some("/ferric/bin:/bin".into())),
+        ("CARGO_BUILD_JOBS".into(), Some("6".into())),
+    ];
+    let plan = plan_open(&CodexConfig::default(), &spec).unwrap();
+    assert_eq!(plan.config.0["allow_login_shell"], false);
+    assert_eq!(
+        plan.config.0["shell_environment_policy.set.PATH"],
+        "/ferric/bin:/bin"
+    );
+    assert_eq!(
+        plan.config.0["shell_environment_policy.set.CARGO_BUILD_JOBS"],
+        "6"
+    );
+}
+
+#[test]
 fn ambient_mcp_stays_enabled_when_configured_off() {
     let cfg = CodexConfig {
         disable_ambient_mcp: false,

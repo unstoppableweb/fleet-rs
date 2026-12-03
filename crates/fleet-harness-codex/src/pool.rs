@@ -46,6 +46,7 @@ use std::time::Duration;
 use fleet_core::model::PermissionMode;
 use fleet_harness::HarnessError;
 use fleet_harness::endpoint::{GatewayEnvBinding, GatewayEnvNames};
+use fleet_harness::spi::{OpenCheck, check_admission};
 use parking_lot::Mutex;
 use tokio::sync::{OnceCell, watch};
 use tokio::time::Instant;
@@ -765,14 +766,25 @@ impl Pool {
 
     /// Selects or starts a process using the current environment policy.
     pub(crate) async fn acquire(&self, profile: &SpawnProfile) -> Result<Lease, CodexError> {
-        self.acquire_for_thread(profile, None).await
+        self.acquire_inner(profile, None, || Ok(())).await
     }
 
-    pub(crate) async fn acquire_for_thread(
+    pub(crate) async fn acquire_checked(
         &self,
         profile: &SpawnProfile,
         thread: Option<&str>,
-    ) -> Result<Lease, CodexError> {
+        check: Option<&OpenCheck>,
+    ) -> Result<Lease, HarnessError> {
+        self.acquire_inner(profile, thread, || check_admission(check))
+            .await
+    }
+
+    async fn acquire_inner<E: From<CodexError>>(
+        &self,
+        profile: &SpawnProfile,
+        thread: Option<&str>,
+        check_open: impl Fn() -> Result<(), E>,
+    ) -> Result<Lease, E> {
         let inner = &self.inner;
         // One retry covers a process that died between selection and use. A
         // failed *start* is not retried: it is reported to every waiter.
@@ -789,21 +801,26 @@ impl Pool {
                 slot: slot_id,
             };
             let outcome = start
-                .get_or_init(|| async {
-                    let process = inner
-                        .connector
-                        .connect_with_env_removals(profile, inner.gateway_env_names.get())
-                        .await?;
-                    inner.spawned_total.fetch_add(1, Ordering::Relaxed);
-                    Ok(Arc::new(PooledProcess {
-                        process,
-                        stopped: OnceLock::new(),
-                        stop_result: watch::channel(None).0,
-                        retirement_cause: OnceLock::new(),
-                        leased: AtomicUsize::new(0),
-                    }))
+                .get_or_try_init(|| async {
+                    check_open()?;
+                    Ok::<_, E>(
+                        inner
+                            .connector
+                            .connect_with_env_removals(profile, inner.gateway_env_names.get())
+                            .await
+                            .map(|process| {
+                                inner.spawned_total.fetch_add(1, Ordering::Relaxed);
+                                Arc::new(PooledProcess {
+                                    process,
+                                    stopped: OnceLock::new(),
+                                    stop_result: watch::channel(None).0,
+                                    retirement_cause: OnceLock::new(),
+                                    leased: AtomicUsize::new(0),
+                                })
+                            }),
+                    )
                 })
-                .await;
+                .await?;
             match outcome {
                 Ok(process)
                     if !process.connection().is_closed() && process.stopped.get().is_none() =>
@@ -816,7 +833,7 @@ impl Pool {
                         let process = Arc::clone(process);
                         drop(release);
                         tokio::spawn(async move { process.shutdown().await });
-                        return Err(CodexError::ShuttingDown);
+                        return Err(CodexError::ShuttingDown.into());
                     }
                     process.leased.fetch_add(1, Ordering::Relaxed);
                     return Ok(Lease {
@@ -833,13 +850,11 @@ impl Pool {
                     let err = err.clone();
                     self.inner.discard(&profile_arc, slot_id);
                     drop(release);
-                    return Err(err);
+                    return Err(err.into());
                 }
             }
         }
-        Err(CodexError::Closed(Arc::from(
-            "app-server exited during startup",
-        )))
+        Err(CodexError::Closed(Arc::from("app-server exited during startup")).into())
     }
 
     fn reserve(

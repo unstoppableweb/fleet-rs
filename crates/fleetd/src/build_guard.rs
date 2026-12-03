@@ -1,332 +1,275 @@
-//! The agent build guard: `[agents.build]`, the environment fleetd gives the
-//! agent processes it spawns, and the `cargo` shim (this binary, run through
-//! a symlink named `cargo` or `cargo-clippy`).
-//!
-//! fleetd owns `$FLEET_HOME/build-guard/`: `bin/` (the shim symlinks, never
-//! on any login `PATH`), `slots/` (see [`fleet_proc::build_slots`]) and
-//! `claude-env.sh`. Only harness processes see it, through the session
-//! environment (ARCHITECTURE section 7, "Agent build guard").
+//! The ferric build environment for fleet-run agents.
 
-use std::ffi::OsString;
-use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
-use std::os::unix::process::CommandExt as _;
+use std::ffi::OsStr;
+use std::io::Write as _;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::Output;
 use std::time::Duration;
 
-use anyhow::Context as _;
-use fleet_proc::build_slots::{self, Entry, HELD_ENV, SLOT_DIR_ENV, SLOTS_ENV};
+use anyhow::{Context as _, ensure};
+use fleet_daemon::config::{AgentBuild, FerricInstall};
+use fleet_harness::agent_build::{OLD_SLOT_PREFIX, STALE_VARS, valid_path_entry};
 use serde::Deserialize;
+use tokio::process::Command;
 
-/// `[agents]`.
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct AgentsSection {
     pub(crate) build: BuildSection,
 }
 
-/// `[agents.build]`: the build environment of fleet-run agents.
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct BuildSection {
-    /// Off: agents get no build environment at all (plain cargo).
-    pub(crate) enabled: bool,
-    /// `CARGO_BUILD_JOBS` for agents (`0` = leave it unset).
-    pub(crate) jobs: u32,
-    /// False: set `CARGO_INCREMENTAL=0`. True: add no edit for this variable.
-    pub(crate) incremental: bool,
-    /// Heavy cargo commands running at once across all agents (`0` = no limit).
-    pub(crate) slots: u32,
+    enabled: bool,
+    ferric_home: Option<PathBuf>,
+    incremental: bool,
+    jobs: Option<u32>,
+    slots: Option<u32>,
 }
 
 impl Default for BuildSection {
     fn default() -> Self {
         Self {
             enabled: true,
-            jobs: 8,
+            ferric_home: None,
             incremental: false,
-            slots: 3,
+            jobs: None,
+            slots: None,
         }
     }
 }
 
-const SHIMS: [&str; 2] = ["cargo", "cargo-clippy"];
-
-fn private_dir(dir: &Path) -> std::io::Result<()> {
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)
-}
-
-/// Writes `path` whole by renaming a sibling into place, so a shim or a
-/// `claude` reading it never sees a partial file or a missing link.
-fn replace(path: &Path, write: impl FnOnce(&Path) -> std::io::Result<()>) -> std::io::Result<()> {
-    let tmp = path.with_extension("tmp");
-    let _ = std::fs::remove_file(&tmp);
-    write(&tmp)?;
-    std::fs::rename(&tmp, path)
-}
-
-fn utf8(path: &Path) -> anyhow::Result<&str> {
-    path.to_str()
-        .with_context(|| format!("{} is not UTF-8", path.display()))
-}
-
-/// Sets up `home/build-guard` and returns the session environment edits, or
-/// none when the guard is off.
-pub(crate) fn prepare(
+pub(crate) async fn prepare(
     home: &Path,
     cfg: &BuildSection,
-) -> anyhow::Result<Vec<(String, Option<String>)>> {
-    if !cfg.enabled {
-        return Ok(Vec::new());
-    }
-    let root = home.join(build_slots::DIR);
-    let bin = root.join("bin");
-    let slots = root.join("slots");
-    for dir in [&root, &bin, &slots] {
-        private_dir(dir).with_context(|| format!("create {}", dir.display()))?;
-    }
-    let exe = std::env::current_exe()
-        .and_then(std::fs::canonicalize)
-        .context("locate fleetd")?;
-    for name in SHIMS {
-        let link = bin.join(name);
-        replace(&link, |tmp| std::os::unix::fs::symlink(&exe, tmp))
-            .with_context(|| format!("link {}", link.display()))?;
-    }
-    // A smaller count than last run: the slots above it are no longer taken.
-    if let Ok(items) = std::fs::read_dir(&slots) {
-        for item in items.flatten() {
-            let index = item
-                .file_name()
-                .to_str()
-                .and_then(|n| n.strip_prefix("slot-"))
-                .and_then(|n| n.parse::<u32>().ok());
-            if index.is_some_and(|i| i >= cfg.slots) {
-                let _ = std::fs::remove_file(item.path());
-            }
+) -> (AgentBuild, Vec<(String, Option<String>)>) {
+    for (key, value) in [("jobs", cfg.jobs), ("slots", cfg.slots)] {
+        if value.is_some() {
+            tracing::warn!(
+                "[agents.build] {key} is deprecated and ignored. Configure ferric instead."
+            );
         }
     }
-    for i in 0..cfg.slots {
-        let slot = slots.join(format!("slot-{i}"));
-        std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&slot)
-            .with_context(|| format!("create {}", slot.display()))?;
+    if !cfg.enabled {
+        return (AgentBuild::Disabled, Vec::new());
     }
-    let bin_str = utf8(&bin)?;
-    // Claude's Bash tool replays a login-shell snapshot whose `export PATH`
-    // can put `~/.cargo/bin` ahead of the shim; Claude sources this file
-    // after the snapshot, before every command.
-    let env_file = root.join("claude-env.sh");
-    let quoted = bin_str.replace('\'', r"'\''");
-    replace(&env_file, |tmp| {
-        std::fs::write(tmp, format!("export PATH='{quoted}':\"$PATH\"\n"))?;
-        std::fs::set_permissions(tmp, std::fs::Permissions::from_mode(0o400))
-    })
-    .with_context(|| format!("write {}", env_file.display()))?;
 
+    let ferric_home = cfg
+        .ferric_home
+        .clone()
+        .or_else(|| std::env::var_os("FERRIC_HOME").map(PathBuf::from))
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".ferric")))
+        .unwrap_or_default();
+    match prepare_env(home, &ferric_home, cfg.incremental).await {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            let error = AgentBuild::refusal(&ferric_home, &format!("{error:#}"));
+            tracing::error!(%error, "agent session opens are disabled");
+            (AgentBuild::Unavailable(error), Vec::new())
+        }
+    }
+}
+
+async fn prepare_env(
+    home: &Path,
+    ferric_home: &Path,
+    incremental: bool,
+) -> anyhow::Result<(AgentBuild, Vec<(String, Option<String>)>)> {
+    let expected_home = ferric_home
+        .to_str()
+        .filter(|path| !path.chars().any(char::is_control) && !path.contains(':'))
+        .filter(|_| ferric_home.is_absolute())
+        .context("ferric home must be an absolute UTF-8 path usable in PATH")?;
+    let bin = ferric_home.join("bin");
+    ensure!(valid_path_entry(&bin), "invalid ferric bin path");
+    let install = FerricInstall::inspect(ferric_home)?;
     let daemon_path = std::env::var_os("PATH").unwrap_or_default();
-    let path =
-        std::env::join_paths(std::iter::once(bin.clone()).chain(
-            std::env::split_paths(&daemon_path).filter(|dir| !build_slots::is_shim_dir(dir)),
-        ))
-        .context("join PATH")?;
-    let path = path
-        .into_string()
-        .map_err(|_| anyhow::anyhow!("PATH is not UTF-8"))?;
+    let daemon_path = std::env::join_paths(
+        std::env::split_paths(&daemon_path).filter(|entry| valid_path_entry(entry)),
+    )?;
+    install.verify()?;
+    let output = invoke(ferric_home, &daemon_path, &["env"]).await?;
+    install.verify()?;
+    let doctor = invoke(ferric_home, &daemon_path, &["doctor", "--json"]).await?;
+    ensure!(output.status.success(), "ferric env did not succeed");
+    let Env {
+        home: reported_home,
+        path,
+        jobs,
+    } = parse_env(std::str::from_utf8(&output.stdout)?)?;
+    ensure!(
+        reported_home == expected_home,
+        "ferric env returned a different home"
+    );
+    check_doctor(&doctor.stdout)?;
+    ensure!(doctor.status.success(), "ferric doctor did not succeed");
+    install.verify()?;
+
+    let entries = std::env::split_paths(&path).collect::<Vec<_>>();
+    ensure!(
+        entries.iter().all(|entry| valid_path_entry(entry)),
+        "ferric PATH has an empty, relative, or old build-guard entry"
+    );
+    let path = std::env::join_paths(
+        std::iter::once(bin.clone()).chain(entries.into_iter().filter(|entry| entry != &bin)),
+    )?
+    .into_string()
+    .map_err(|_| anyhow::anyhow!("PATH is not UTF-8"))?;
+    let file = home.join("claude-env.sh");
+    write_claude_env(home, &file, expected_home, &path, jobs, incremental)?;
     let mut env = vec![
+        ("FERRIC_HOME".to_owned(), Some(reported_home)),
         ("PATH".to_owned(), Some(path)),
-        (SLOTS_ENV.to_owned(), Some(cfg.slots.to_string())),
-        (SLOT_DIR_ENV.to_owned(), Some(utf8(&slots)?.to_owned())),
-        // fleetd started from a guarded cargo must not pass the exemption on.
-        (HELD_ENV.to_owned(), None),
-        // shortcut: replaces a CLAUDE_ENV_FILE the daemon itself was given;
-        // chain to it here if someone ever relies on one.
+        (
+            "CARGO_BUILD_JOBS".to_owned(),
+            jobs.map(|jobs| jobs.to_string()),
+        ),
         (
             "CLAUDE_ENV_FILE".to_owned(),
-            Some(utf8(&env_file)?.to_owned()),
+            Some(
+                file.to_str()
+                    .context("Claude env file path is not UTF-8")?
+                    .to_owned(),
+            ),
         ),
     ];
-    if cfg.jobs > 0 {
-        env.push(("CARGO_BUILD_JOBS".to_owned(), Some(cfg.jobs.to_string())));
-    }
-    if !cfg.incremental {
+    if !incremental {
         env.push(("CARGO_INCREMENTAL".to_owned(), Some("0".to_owned())));
     }
-    Ok(env)
-}
-
-/// Runs the shim when this binary was started as `cargo` or `cargo-clippy`.
-pub(crate) fn dispatch() -> Option<ExitCode> {
-    let argv0 = std::env::args_os().next()?;
-    let name = Path::new(&argv0).file_name()?.to_str()?;
-    if name == HOLDER {
-        return Some(hold());
+    for &name in STALE_VARS {
+        env.push((name.to_owned(), None));
     }
-    SHIMS.contains(&name).then(|| shim(name))
+    env.extend(std::env::vars_os().filter_map(|(name, _)| {
+        let name = name.into_string().ok()?;
+        name.starts_with(OLD_SLOT_PREFIX).then_some((name, None))
+    }));
+    Ok((AgentBuild::Ferric(install), env))
 }
 
-/// argv0 of the process that holds a build's slot (see [`hold`]).
-const HOLDER: &str = "fleet-build-slot";
+async fn invoke(home: &Path, path: &OsStr, args: &[&str]) -> anyhow::Result<Output> {
+    let output = Command::new(home.join("bin/ferric"))
+        .args(args)
+        .env("FERRIC_HOME", home)
+        .env("PATH", path)
+        .kill_on_drop(true)
+        .output();
+    tokio::time::timeout(Duration::from_secs(10), output)
+        .await
+        .with_context(|| format!("ferric {} timed out", args.join(" ")))?
+        .with_context(|| format!("cannot run ferric {}", args.join(" ")))
+}
 
-/// Holds the slot lock it was given as stdin until its parent, the build's
-/// cargo (the shim's pid, kept across `exec`), is gone: it is then
-/// reparented and exits, and the lock goes with it. cargo and what it starts
-/// never get the descriptor, so a process a build leaves running cannot keep
-/// the slot; a holder killed with the build's process group frees it at once.
-fn hold() -> ExitCode {
-    let parent = std::env::args()
-        .nth(1)
-        .and_then(|p| p.parse::<i32>().ok())
-        .and_then(rustix::process::Pid::from_raw);
-    while parent.is_some() && rustix::process::getppid() == parent {
-        std::thread::sleep(Duration::from_millis(100));
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Health {
+    Ok,
+    Warn,
+    Fail,
+}
+
+#[derive(Deserialize)]
+struct Check {
+    name: String,
+    status: Health,
+}
+
+fn check_doctor(stdout: &[u8]) -> anyhow::Result<()> {
+    let checks: Vec<Check> = serde_json::from_slice(stdout)
+        .map_err(|_| anyhow::anyhow!("ferric doctor did not return a valid report"))?;
+    ensure!(
+        !checks
+            .iter()
+            .any(|check| matches!(check.status, Health::Fail)),
+        "ferric doctor reported a failed check"
+    );
+    for name in ["shim", "pools"] {
+        ensure!(
+            checks.iter().any(|check| check.name == name),
+            "ferric doctor report is missing the {name} check"
+        );
     }
-    ExitCode::SUCCESS
-}
-
-/// Subcommands that compile, and so take a slot. Everything else (`fmt`,
-/// `metadata`, `tree`, `--version`, ...) passes straight through.
-const HEAVY: &[&str] = &[
-    "build", "b", "check", "c", "clippy", "test", "t", "run", "r", "bench", "doc", "d", "nextest",
-    "install", "fix", "rustc", "rustdoc", "llvm-cov", "miri", "package", "publish",
-];
-
-/// cargo's global options that take a separate value.
-const VALUED: &[&str] = &["--config", "-C", "-Z", "--color"];
-
-/// The cargo subcommand in `args`, if any.
-fn subcommand(args: &[OsString]) -> Option<&str> {
-    let mut args = args.iter().filter_map(|a| a.to_str());
-    while let Some(arg) = args.next() {
-        if VALUED.contains(&arg) {
-            args.next();
-        } else if !arg.starts_with('-') && !arg.starts_with('+') {
-            return Some(arg);
-        }
-    }
-    None
-}
-
-#[expect(clippy::print_stderr, reason = "the shim's only output, for the agent")]
-fn shim(name: &str) -> ExitCode {
-    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
-    let Some(real) = real_program(name) else {
-        eprintln!("fleet: no {name} on PATH besides fleet's build-slot shim");
-        return ExitCode::from(127);
-    };
-    let command = if name == "cargo-clippy" {
-        Some("clippy")
-    } else {
-        subcommand(&args).filter(|s| HEAVY.contains(s))
-    };
-    let mut cmd = std::process::Command::new(&real);
-    cmd.args(&args);
-    if let Some(command) = command
-        && std::env::var_os(HELD_ENV).is_none()
-    {
-        match take_slot(command).and_then(|slot| slot.map(hand_over).transpose()) {
-            Ok(Some(())) => {
-                cmd.env(HELD_ENV, "1");
-            }
-            Ok(None) => {}
-            Err(error) => {
-                eprintln!("fleet: build slots unavailable ({error:#}); running without one");
-            }
-        }
-    }
-    let error = cmd.exec();
-    eprintln!("fleet: could not run {}: {error}", real.display());
-    ExitCode::from(126)
-}
-
-/// Waits for a slot (one line on stderr while it does, nothing on stdout)
-/// and returns its locked file. `None`: no limit.
-#[expect(clippy::print_stderr, reason = "the shim's only output, for the agent")]
-fn take_slot(command: &str) -> anyhow::Result<Option<std::fs::File>> {
-    let slots: usize = match std::env::var(SLOTS_ENV) {
-        Ok(n) => n.parse().context(SLOTS_ENV)?,
-        Err(_) => 0,
-    };
-    let Some(dir) = std::env::var_os(SLOT_DIR_ENV).filter(|_| slots > 0) else {
-        return Ok(None);
-    };
-    let dir = PathBuf::from(dir);
-    let entry = Entry::current(command);
-    let start = entry.pid as usize % slots;
-    let mut waiter = None;
-    let file = loop {
-        if let Some((_, file)) = build_slots::try_acquire(&dir, slots, start, &entry)? {
-            break file;
-        }
-        if waiter.is_none() {
-            eprintln!("fleet: waiting for a build slot ({slots} in use)");
-            // Only for `fleet build-slots`: a sandbox may not let it be written.
-            waiter = Some(build_slots::wait_record(&dir, &entry).ok());
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    };
-    drop(waiter);
-    Ok(Some(file))
-}
-
-/// Gives the slot to a [`hold`]er child; this process's own descriptor is
-/// close-on-exec, so the cargo it becomes does not have it.
-fn hand_over(slot: std::fs::File) -> anyhow::Result<()> {
-    std::process::Command::new(std::env::current_exe().context("locate fleetd")?)
-        .arg0(HOLDER)
-        .arg(std::process::id().to_string())
-        .stdin(slot)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .context("start the slot holder")?;
     Ok(())
 }
 
-/// The first `name` on `PATH` that is neither this binary nor in a shim
-/// directory, so the shim never runs itself and rustup proxies
-/// (`cargo +nightly`) keep working.
-fn real_program(name: &str) -> Option<PathBuf> {
-    let me = std::env::current_exe().and_then(std::fs::metadata).ok()?;
-    let path = std::env::var_os("PATH")?;
-    // Another fleet's shim (a fleetd started by an agent) would pick this one
-    // in turn, and the two would exec each other forever.
-    std::env::split_paths(&path)
-        .filter(|dir| !build_slots::is_shim_dir(dir))
-        .map(|dir| dir.join(name))
-        .find(|candidate| {
-            std::fs::metadata(candidate).is_ok_and(|m| {
-                m.is_file()
-                    && m.permissions().mode() & 0o111 != 0
-                    && (m.dev(), m.ino()) != (me.dev(), me.ino())
-            })
-        })
+struct Env {
+    home: String,
+    path: String,
+    jobs: Option<u32>,
 }
 
-#[cfg(test)]
-mod tests {
-    use std::ffi::OsStr;
-
-    use super::*;
-
-    fn sub(args: &[&str]) -> Option<String> {
-        let args: Vec<OsString> = args.iter().map(OsStr::new).map(OsStr::to_owned).collect();
-        subcommand(&args).map(str::to_owned)
-    }
-
-    #[test]
-    fn finds_the_subcommand_past_global_options() {
-        assert_eq!(sub(&["+nightly", "build"]).as_deref(), Some("build"));
-        assert_eq!(
-            sub(&["--config", "a=1", "-C", "dir", "test"]).as_deref(),
-            Some("test")
+fn parse_env(text: &str) -> anyhow::Result<Env> {
+    let mut home = None;
+    let mut path = None;
+    let mut jobs = None;
+    for line in text.lines() {
+        if line.trim_start().starts_with('#') {
+            continue;
+        }
+        let (name, value) = line
+            .strip_prefix("export ")
+            .and_then(|line| line.split_once('='))
+            .context("invalid ferric env export")?;
+        let value = value
+            .strip_prefix('\'')
+            .and_then(|value| value.strip_suffix('\''))
+            .context("ferric env value must be single-quoted")?;
+        ensure!(
+            !value.chars().any(char::is_control)
+                && !value.split(r"'\''").any(|part| part.contains('\'')),
+            "invalid ferric env quoting or control character"
         );
-        assert_eq!(sub(&["--version"]), None);
-        assert_eq!(sub(&["-q", "fmt", "--check"]).as_deref(), Some("fmt"));
+        let value = value.replace(r"'\''", "'");
+        match name {
+            "FERRIC_HOME" if home.is_none() => home = Some(value),
+            "PATH" if path.is_none() => path = Some(value),
+            "CARGO_BUILD_JOBS" if jobs.is_none() => {
+                jobs = Some(
+                    value
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|jobs| jobs.to_string() == value && *jobs > 0)
+                        .context("invalid ferric CARGO_BUILD_JOBS")?,
+                );
+            }
+            _ => anyhow::bail!("unexpected or duplicate ferric env export"),
+        }
     }
+    Ok(Env {
+        home: home.context("ferric env did not export FERRIC_HOME")?,
+        path: path.context("ferric env did not export PATH")?,
+        jobs,
+    })
+}
+
+fn write_claude_env(
+    home: &Path,
+    file: &Path,
+    ferric_home: &str,
+    path: &str,
+    jobs: Option<u32>,
+    incremental: bool,
+) -> anyhow::Result<()> {
+    let ferric_home = ferric_home.replace('\'', r"'\''");
+    let path = path.replace('\'', r"'\''");
+    let mut tmp = tempfile::NamedTempFile::new_in(home).context("create Claude env file")?;
+    writeln!(
+        tmp,
+        "export FERRIC_HOME='{ferric_home}'\nexport PATH='{path}'"
+    )?;
+    if let Some(jobs) = jobs {
+        writeln!(tmp, "export CARGO_BUILD_JOBS='{jobs}'")?;
+    } else {
+        writeln!(tmp, "unset CARGO_BUILD_JOBS")?;
+    }
+    if !incremental {
+        writeln!(tmp, "export CARGO_INCREMENTAL='0'")?;
+    }
+    writeln!(tmp, "unset {}", STALE_VARS.join(" "))?;
+    writeln!(tmp, "unset \"${{!{OLD_SLOT_PREFIX}@}}\"")?;
+    tmp.as_file()
+        .set_permissions(std::fs::Permissions::from_mode(0o400))?;
+    tmp.persist(file).context("replace Claude env file")?;
+    Ok(())
 }

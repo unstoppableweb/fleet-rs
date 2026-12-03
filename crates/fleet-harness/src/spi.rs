@@ -45,6 +45,18 @@ pub type ModelsSaved = Arc<dyn Fn(Option<&str>, &[ModelInfo]) + Send + Sync>;
 /// blocks.
 pub type ProcessHook = Arc<dyn Fn(u32) + Send + Sync>;
 
+/// Checks a daemon prerequisite at an adapter's launch or request boundary.
+/// The callback runs synchronously and must not call back into the driver.
+pub type OpenCheck = Arc<dyn Fn() -> Result<(), HarnessError> + Send + Sync>;
+
+/// Runs the configured prerequisite, if any, at the admission point.
+pub fn check_admission(check: Option<&OpenCheck>) -> Result<(), HarnessError> {
+    match check {
+        Some(check) => check(),
+        None => Ok(()),
+    }
+}
+
 /// A guarded adapter's synchronous handoff of its confirmed prompt model.
 #[derive(Debug, Clone, Copy)]
 pub enum TurnModelEvent<'a> {
@@ -123,6 +135,8 @@ pub struct SessionSpec {
     pub credential: Option<fleet_core::session_credential::SessionCredential>,
     /// Called when the process serving this session is known.
     pub on_process: Option<ProcessHook>,
+    /// Rechecks a daemon prerequisite after an adapter waits to open or send.
+    pub check_open: Option<OpenCheck>,
     /// How much of the daemon's own environment the harness process inherits.
     pub env_inherit: EnvInherit,
     /// How `resume` is applied (continue the conversation or fork it).
@@ -200,6 +214,7 @@ impl std::fmt::Debug for SessionSpec {
             .field("env_keys", &env)
             .field("credential_set", &self.credential.is_some())
             .field("on_process_set", &self.on_process.is_some())
+            .field("check_open_set", &self.check_open.is_some())
             .field("env_inherit", &self.env_inherit)
             .field("resume_mode", &self.resume_mode)
             .field("reasoning_effort", &self.reasoning_effort)
@@ -210,6 +225,11 @@ impl std::fmt::Debug for SessionSpec {
 }
 
 impl SessionSpec {
+    /// Rechecks the daemon prerequisite immediately before a launch or open request.
+    pub fn ensure_can_open(&self) -> Result<(), HarnessError> {
+        check_admission(self.check_open.as_ref())
+    }
+
     /// A minimal spec for tests: new session in `cwd`.
     #[must_use]
     pub fn new(session: SessionId, kind: HarnessKind, cwd: PathBuf) -> Self {
@@ -230,6 +250,7 @@ impl SessionSpec {
             env: Vec::new(),
             credential: None,
             on_process: None,
+            check_open: None,
             env_inherit: EnvInherit::default(),
             resume_mode: ResumeMode::default(),
             reasoning_effort: None,

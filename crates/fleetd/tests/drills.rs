@@ -68,7 +68,7 @@ fn write_config(home: &Path, extra_limits: &str) {
     std::fs::write(
         home.join("config.toml"),
         format!(
-            "[daemon.limits]\n{extra_limits}\n[claude]\nenabled = false\n[codex]\nenabled = false\n"
+            "[agents.build]\nenabled = false\n[daemon.limits]\n{extra_limits}\n[claude]\nenabled = false\n[codex]\nenabled = false\n"
         ),
     )
     .unwrap();
@@ -1129,4 +1129,4 @@ async fn a_panicking_or_timed_out_drill_reaps_its_daemon() {
     }
 }
 
-use ::tempfile as test_tempdir;
+use ::fleet_test_tempdir as test_tempdir;

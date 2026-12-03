@@ -15,6 +15,7 @@ use fleet_core::model::{
     HarnessKind, HarnessRef, ModelChoiceAttempt, ModelChoicePhase, NativeRef, Session, SessionState,
 };
 use fleet_core::{Capabilities, OperationId, Timestamp};
+use fleet_harness::agent_build::reserved_var;
 use fleet_harness::sink::{DEFAULT_SINK_CAPACITY, EventStream, channel};
 use fleet_harness::{
     CloseMode, HarnessDriver, HarnessError, ProcessHook, ResumeMode, SessionSpec,
@@ -37,6 +38,7 @@ use super::admission::Wait;
 use super::endpoint;
 use super::env::{Admitted, Claim, Env};
 use super::index::{Live, ProcessBindings};
+use crate::config::AgentBuild;
 use crate::ctx::OpenOrigin;
 use crate::error::{ServiceError, ServiceResult, UnsentCause};
 use crate::reach::SendGuard;
@@ -417,6 +419,19 @@ async fn open_session_inner(
     #[cfg(test)]
     env.starting_gate.pause(session.id).await;
 
+    let agent_build = &env.deps.config.agent_build;
+    if let Err(error) = agent_build.check_open() {
+        return fail(
+            &env,
+            handoff.map_or(session, |_| starting.clone()),
+            emitter,
+            on_failure,
+            Some(SessionState::Starting),
+            error.into(),
+        )
+        .await;
+    }
+
     let claimed_model_choice = !is_new
         && existing_acp.is_none()
         && session.model_hold.as_ref().is_some_and(|hold| hold.chosen);
@@ -513,6 +528,7 @@ async fn open_session_inner(
     if session.speed == fleet_core::SessionSpeed::Ultrafast
         && let Err(error) = super::settings::check_speed(
             &*driver,
+            agent_build,
             &session.harness,
             session.model.as_deref(),
             session.endpoint.is_some(),
@@ -577,6 +593,22 @@ async fn open_session_inner(
         .filter(|map| !map.is_empty())
         .map(|map| Arc::new(map.clone()));
     let launch_env = agent_launch_env(&env);
+    if !matches!(agent_build, AgentBuild::Disabled)
+        && endpoint
+            .as_ref()
+            .and_then(crate::endpoints::Prepared::gateway_credential_env)
+            .is_some_and(reserved_var)
+    {
+        return fail(
+            &env,
+            handoff.map_or(session, |_| starting.clone()),
+            emitter,
+            on_failure,
+            Some(SessionState::Starting),
+            ServiceError::invalid("Gateway credentials cannot use an agent build variable"),
+        )
+        .await;
+    }
     let mut gemini_route_generation = None;
     let (endpoint, route_notices) = match endpoint {
         None => (None, None),
@@ -642,6 +674,7 @@ async fn open_session_inner(
         };
         process_bindings.bind(pid);
     });
+    let check_open = agent_build.open_check();
     let spec = SessionSpec {
         session: session.id,
         parent: session.parent,
@@ -664,9 +697,10 @@ async fn open_session_inner(
         plugin_roots: plugins.roots,
         plugin_fingerprint: plugins.fingerprint,
         env: launch_env,
-        env_inherit: agent_env_inheritance(),
+        env_inherit: agent_build.env_inherit(),
         credential: Some(credential),
         on_process: Some(on_process),
+        check_open,
         resume_mode: resume_mode.clone(),
         reasoning_effort: session.reasoning_effort.clone().or(explicit.effort),
         startup_effort_check: match &first_turn {
@@ -851,13 +885,13 @@ async fn open_session_inner(
     } else {
         false
     };
+    let open_driver = async move {
+        spec.ensure_can_open()?;
+        driver.open(spec, sink).await
+    };
     let opened = if let Some(fork) = &mut fork_history {
         let permit = fork.route_permit.take();
-        Some(
-            fork.attempt
-                .open_native(&env, permit, async move { driver.open(spec, sink).await })
-                .await,
-        )
+        Some(fork.attempt.open_native(&env, permit, open_driver).await)
     } else {
         let limit = tokio::time::Instant::now() + OPEN_TIMEOUT;
         let limit = if uses_acp_journal {
@@ -868,9 +902,7 @@ async fn open_session_inner(
         if tokio::time::Instant::now() >= limit {
             None
         } else {
-            tokio::time::timeout_at(limit, driver.open(spec, sink))
-                .await
-                .ok()
+            tokio::time::timeout_at(limit, open_driver).await.ok()
         }
     };
     drop(route_permit);

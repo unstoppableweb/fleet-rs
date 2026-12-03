@@ -331,6 +331,10 @@ impl Prepared {
         self.profile.id
     }
 
+    pub(crate) fn gateway_credential_env(&self) -> Option<&str> {
+        gateway_credential_env(&self.profile)
+    }
+
     /// The profile's model renaming (requested model -> upstream id).
     #[must_use]
     pub fn model_map(&self) -> &BTreeMap<CompactString, CompactString> {

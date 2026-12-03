@@ -13,6 +13,7 @@ use fleet_core::endpoint::EndpointApi;
 use fleet_core::model::HarnessKind;
 use fleet_core::{Capabilities, EndpointId, OperationId, Timestamp};
 use fleet_harness::acp::{AcpFailure, ForkDiscard};
+use fleet_harness::agent_build::valid_path_entry;
 use fleet_harness::endpoint::{GatewayEnvNames, ResolvedAuth, ResolvedEndpoint};
 use fleet_harness::{
     AgentInfo, EventSink, HarnessDriver, HarnessError, HarnessSession, ListChanged, SessionSpec,
@@ -453,23 +454,34 @@ pub(crate) fn launch_env(
             ))?;
         env.extend(mapping.env_edits(endpoint));
     }
-    // A session `PATH` starts with fleet's build shim; an agent configured
-    // with its own `PATH` keeps it, behind the shim.
     let agent_path = agent.env.iter().find(|(k, _)| k == "PATH").map(|(_, v)| v);
-    env.extend(edits.iter().map(|(key, value)| {
-        let value = match (key.as_str(), value, agent_path) {
-            ("PATH", Some(path), Some(agent_path)) => {
-                let shims = std::env::split_paths(path)
-                    .take_while(|dir| fleet_proc::build_slots::is_shim_dir(dir));
-                std::env::join_paths(shims.chain(std::env::split_paths(agent_path)))
-                    .ok()
-                    .and_then(|p| p.into_string().ok())
-                    .or_else(|| value.clone())
+    let ferric_bin = edits
+        .iter()
+        .find(|(key, _)| key == "FERRIC_HOME")
+        .and_then(|(_, value)| value.as_deref())
+        .map(|home| std::path::Path::new(home).join("bin"));
+    for (key, value) in edits {
+        let value = match (key.as_str(), value, agent_path, ferric_bin.as_ref()) {
+            ("PATH", Some(path), Some(agent_path), Some(bin)) => {
+                let dirs: Vec<_> = std::env::split_paths(agent_path).collect();
+                if !dirs.iter().all(|entry| valid_path_entry(entry)) {
+                    return Err(HarnessError::Unavailable(
+                        "Custom ACP PATH has an empty, relative, or old build-guard entry".into(),
+                    ));
+                }
+                let dirs = dirs.into_iter().chain(std::env::split_paths(path));
+                let path = std::env::join_paths(
+                    std::iter::once(bin.clone()).chain(dirs.filter(|dir| dir != bin)),
+                )
+                .ok()
+                .and_then(|path| path.into_string().ok())
+                .ok_or_else(|| HarnessError::Unavailable("Cannot join custom ACP PATH".into()))?;
+                Some(path)
             }
             _ => value.clone(),
         };
-        (key.clone(), value)
-    }));
+        env.push((key.clone(), value));
+    }
     if gemini && let Some(endpoint) = endpoint {
         if endpoint.api != EndpointApi::Gemini || matches!(endpoint.auth, ResolvedAuth::None) {
             return Err(HarnessError::Unsupported(
@@ -821,18 +833,21 @@ impl HarnessDriver for AcpDriver {
             }
             let slot = self
                 .pool
-                .acquire(Placement {
-                    agent,
-                    mode: spec.permission_mode,
-                    env: env.clone(),
-                    inherited: inherited.clone(),
-                    plugins: session::sent_folder(&prepared),
-                    native,
-                    deadline: placement_deadline,
-                    model_choice: (agent.require_model
-                        && spec.model_hold.as_ref().is_some_and(|hold| hold.chosen))
-                    .then_some(&sink),
-                })
+                .acquire_checked(
+                    Placement {
+                        agent,
+                        mode: spec.permission_mode,
+                        env: env.clone(),
+                        inherited: inherited.clone(),
+                        plugins: session::sent_folder(&prepared),
+                        native,
+                        deadline: placement_deadline,
+                        model_choice: (agent.require_model
+                            && spec.model_hold.as_ref().is_some_and(|hold| hold.chosen))
+                        .then_some(&sink),
+                    },
+                    spec.check_open.as_ref(),
+                )
                 .await?;
             let conn = slot.connection();
             tokio::time::timeout_at(open_deadline, conn.wait_ready())

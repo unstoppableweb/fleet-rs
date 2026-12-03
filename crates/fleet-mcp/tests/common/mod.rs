@@ -60,6 +60,12 @@ impl Env {
     pub(crate) fn new() -> Self {
         let dir = tempfile::Builder::new().prefix("fm").tempdir().unwrap();
         let paths = Paths::new(dir.path().join("home"));
+        std::fs::create_dir(&paths.home).unwrap();
+        std::fs::write(
+            paths.home.join("config.toml"),
+            "[agents.build]\nenabled = false\n",
+        )
+        .unwrap();
         Self {
             _daemon: HomeGuard::new(&paths.home),
             dir,

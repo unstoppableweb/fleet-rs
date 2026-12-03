@@ -51,9 +51,10 @@ fn command(home: &Path) -> Command {
         .env_remove("FLEET_LOG")
         .env_remove("FLEET_HOME")
         // An outer fleet's agent environment (these tests may run in one).
-        .env_remove(fleet_proc::build_slots::SLOTS_ENV)
-        .env_remove(fleet_proc::build_slots::SLOT_DIR_ENV)
-        .env_remove(fleet_proc::build_slots::HELD_ENV)
+        .env("FERRIC_HOME", home.join("no-ferric"))
+        .env_remove("FLEET_BUILD_SLOTS")
+        .env_remove("FLEET_BUILD_SLOT_DIR")
+        .env_remove("FLEET_BUILD_SLOT_HELD")
         .env_remove("CLAUDE_ENV_FILE")
         .env_remove("CARGO_INCREMENTAL")
         .stdin(Stdio::null())
@@ -224,7 +225,10 @@ async fn missing_agy_keeps_the_daemon_running_and_the_preset_visible() {
         .collect();
     assert_eq!(agy_events.len(), 1);
     assert_eq!(agy_events[0]["level"], "WARN");
-    assert!(events.iter().all(|event| event["level"] != "ERROR"));
+    assert!(events.iter().all(|event| {
+        event["level"] != "ERROR"
+            || event["fields"]["message"] == "agent session opens are disabled"
+    }));
 }
 
 #[tokio::test]
@@ -325,6 +329,11 @@ async fn unsafe_antigravity_home_does_not_take_other_harnesses_offline() {
     use fleet_core::model::{HarnessKind, SessionState};
 
     let home = tempfile::tempdir().unwrap();
+    std::fs::write(
+        home.path().join("config.toml"),
+        "[agents.build]\nenabled = false\n",
+    )
+    .unwrap();
     let acp_home = home.path().join("acp");
     std::fs::create_dir(&acp_home).unwrap();
     std::fs::write(acp_home.join("antigravity"), "not a directory").unwrap();
@@ -938,7 +947,7 @@ async fn startup_releases_orphan_recheck_notices() {
 
     std::fs::write(
         home.path().join("config.toml"),
-        "[daemon.limits]\nnotice_quiet = 0\nnotice_cap = 0\n[claude]\nenabled = false\n[codex]\nenabled = false\n",
+        "[agents.build]\nenabled = false\n[daemon.limits]\nnotice_quiet = 0\nnotice_cap = 0\n[claude]\nenabled = false\n[codex]\nenabled = false\n",
     )
     .unwrap();
     let _daemon = Daemon::start_with(
@@ -973,4 +982,4 @@ async fn startup_releases_orphan_recheck_notices() {
     delivered.expect("startup did not release the orphan recheck notice");
 }
 
-use ::tempfile as test_tempdir;
+use ::fleet_test_tempdir as test_tempdir;

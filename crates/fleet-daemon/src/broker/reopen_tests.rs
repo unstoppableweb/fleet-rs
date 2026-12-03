@@ -1579,6 +1579,7 @@ struct Rig {
 struct ControlledFake {
     driver: FakeDriver,
     sinks: Mutex<HashMap<SessionId, EventSink>>,
+    probe_env: Mutex<Vec<String>>,
     fail_open: Mutex<Option<SessionId>>,
     dispatch: Mutex<Option<tokio::sync::mpsc::UnboundedSender<DispatchAttempt>>>,
     report_steer: Mutex<Option<tokio::sync::mpsc::UnboundedSender<ReportSteerAttempt>>>,
@@ -1608,6 +1609,9 @@ impl HarnessDriver for ControlledFake {
             return Err(HarnessError::Protocol("open failed in test".into()));
         }
         self.sinks.lock().insert(spec.session, sink.clone());
+        if let Some((_, Some(value))) = spec.env.iter().find(|(key, _)| key == "PROBE_ENV") {
+            self.probe_env.lock().push(value.clone());
+        }
         let dispatch = spec
             .harness
             .agent
@@ -1804,7 +1808,21 @@ async fn open_kernel_with_policy(
     clock: Option<Arc<ManualClock>>,
     antigravity_delegates: bool,
 ) -> Arc<Kernel> {
+    let agent_env = std::fs::read_to_string(home.join("probe-env"))
+        .ok()
+        .map(|value| ("PROBE_ENV".to_owned(), Some(value)))
+        .into_iter()
+        .collect();
+    let ferric = home.join("probe-ferric");
     let config = DaemonConfig {
+        agent_env,
+        agent_build: if ferric.is_dir() {
+            crate::config::AgentBuild::Ferric(
+                crate::config::FerricInstall::inspect(&ferric).unwrap(),
+            )
+        } else {
+            crate::config::AgentBuild::Disabled
+        },
         limits: limits.into(),
         fetch_interval: Duration::from_hours(24),
         antigravity_delegates,
@@ -1850,6 +1868,56 @@ fn stopped(session: SessionId) -> SessionEnd {
     }
 }
 
+#[tokio::test]
+async fn a_resumed_session_uses_the_restarted_daemons_environment() {
+    let mut rig = Rig::with_probe_env(quiet(), Some("one")).await;
+    let session = rig.root().await;
+    assert_eq!(*rig.probe.probe_env.lock(), ["one"]);
+
+    std::fs::write(rig.home.join("probe-env"), "two").unwrap();
+    rig.person_writes(session, "before restart").await;
+    assert_eq!(*rig.probe.probe_env.lock(), ["one"]);
+
+    rig.restart().await;
+    assert_eq!(*rig.probe.probe_env.lock(), ["one"]);
+    rig.person_writes(session, "after restart").await;
+    assert_eq!(*rig.probe.probe_env.lock(), ["one", "two"]);
+    rig.kernel.shutdown().await;
+}
+
+#[cfg(all(unix, feature = "test-support"))]
+#[tokio::test]
+async fn ferric_removed_during_preparation_refuses_a_harness_reopen() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let mut rig = Rig::with_probe_env(quiet(), Some("one")).await;
+    let session = rig.root().await;
+    let bin = rig.home.join("probe-ferric/bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    for name in ["ferric", "cargo"] {
+        let file = bin.join(name);
+        std::fs::write(&file, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    rig.restart().await;
+
+    let (prepared, release) = rig.kernel.sessions.reopen_prepared_pause().arm(session);
+    let kernel = Arc::clone(&rig.kernel);
+    let open = tokio::spawn(async move {
+        kernel
+            .sessions
+            .send_turn(&RequestCtx::internal(), session, TurnInput::text("reopen"))
+            .await
+    });
+    tokio::time::timeout(WAIT, prepared).await.unwrap().unwrap();
+    std::fs::remove_file(bin.join("cargo")).unwrap();
+    release.send(()).unwrap();
+    let refused = open.await.unwrap();
+    rig.kernel.shutdown().await;
+    assert!(refused.unwrap_err().message.contains("ferric setup"));
+    assert_eq!(*rig.probe.probe_env.lock(), ["one"]);
+}
+
 impl Rig {
     /// A daemon whose batching timers never fire by themselves.
     async fn new() -> Self {
@@ -1873,6 +1941,19 @@ impl Rig {
         clock: Option<Arc<ManualClock>>,
         antigravity_delegates: bool,
     ) -> Self {
+        Self::with_setup(limits, clock, antigravity_delegates, None).await
+    }
+
+    async fn with_probe_env(limits: Limits, initial_env: Option<&str>) -> Self {
+        Self::with_setup(limits, None, true, initial_env).await
+    }
+
+    async fn with_setup(
+        limits: Limits,
+        clock: Option<Arc<ManualClock>>,
+        antigravity_delegates: bool,
+        initial_env: Option<&str>,
+    ) -> Self {
         let tmp = TempDir::new().unwrap();
         let base = tmp.path().canonicalize().unwrap();
         let source = base.join("src");
@@ -1882,6 +1963,10 @@ impl Rig {
         git(&source, &["add", "."]);
         git(&source, &["commit", "-q", "-m", "initial"]);
         let home = base.join("fleet");
+        if let Some(value) = initial_env {
+            std::fs::create_dir(&home).unwrap();
+            std::fs::write(home.join("probe-env"), value).unwrap();
+        }
         let probe = Arc::new(ControlledFake::default());
         let kernel = open_kernel_with_policy(
             &home,

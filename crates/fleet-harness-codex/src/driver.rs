@@ -26,14 +26,16 @@ use fleet_core::commands::CommandSyntax;
 use fleet_core::event::{EventKind, Notice, Severity};
 use fleet_core::model::{HarnessKind, PermissionMode};
 use fleet_core::session_credential::SESSION_CREDENTIAL_ENV;
+use fleet_harness::agent_build::OLD_SLOT_PREFIX;
 use fleet_harness::endpoint::{
     CODEX_KEY_ENV, CODEX_PROVIDER_ID, GatewayEnvNames, ResolvedEndpoint, affinity_headers,
     codex_config,
 };
 use fleet_harness::sink::{EventSink, HarnessEvent};
+use fleet_harness::spi::{OpenCheck, check_admission};
 use fleet_harness::tools::{FLEET_MCP_SERVER_NAME, McpServerSpec, McpTransport, ToolHost};
 use fleet_harness::{
-    HarnessDriver, HarnessError, HarnessSession, ListChanged, ResumeMode, SessionSpec,
+    EnvInherit, HarnessDriver, HarnessError, HarnessSession, ListChanged, ResumeMode, SessionSpec,
 };
 use fleet_proc::Supervisor;
 use serde_json::{Value, json};
@@ -204,6 +206,20 @@ pub struct CodexDriver {
     pool: Pool,
     /// The cached `model/list` answer.
     catalog: Arc<ModelCatalog>,
+    discovery: Arc<ModelDiscovery>,
+}
+
+struct ModelDiscovery {
+    profile: SpawnProfile,
+    check: Option<OpenCheck>,
+}
+
+impl std::fmt::Debug for ModelDiscovery {
+    fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fmt.debug_struct("ModelDiscovery")
+            .field("profile", &self.profile)
+            .finish_non_exhaustive()
+    }
 }
 
 impl CodexDriver {
@@ -240,10 +256,29 @@ impl CodexDriver {
             pool.expect_unknown();
         }
         Self {
+            discovery: Arc::new(ModelDiscovery {
+                profile: discovery_profile(&cfg, &[], &EnvInherit::default(), false),
+                check: None,
+            }),
             cfg: Arc::new(cfg),
             pool,
             catalog: Arc::default(),
         }
+    }
+
+    /// Applies the daemon's agent build environment and prerequisite to discovery.
+    #[must_use]
+    pub fn with_guarded_discovery(
+        mut self,
+        env: &[(String, Option<String>)],
+        inherited: &EnvInherit,
+        check: OpenCheck,
+    ) -> Self {
+        self.discovery = Arc::new(ModelDiscovery {
+            profile: discovery_profile(&self.cfg, env, inherited, true),
+            check: Some(check),
+        });
+        self
     }
 
     /// The process pool (metrics, tests).
@@ -394,11 +429,13 @@ impl HarnessDriver for CodexDriver {
         };
         let lease = self
             .pool
-            .acquire_for_thread(
+            .acquire_checked(
                 &plan.process.profile(&self.cfg, &spec),
                 plan.kind.loads_thread(),
+                plan.build_check.as_ref(),
             )
             .await?;
+        spec.ensure_can_open()?;
         let conn = lease.connection().clone();
         if let Some(on_process) = &spec.on_process
             && let Some(pid) = conn.os_pid()
@@ -443,6 +480,7 @@ impl HarnessDriver for CodexDriver {
 
         let model = plan.model.clone().or(response.thread.model.clone());
         let session = CodexSession::spawn(SessionParts {
+            build_check: spec.check_open,
             lease,
             inbox,
             sink,
@@ -481,15 +519,11 @@ impl CodexDriver {
     /// Asks a pooled `codex app-server` for its models (`model/list`). The
     /// process is the one a session with default settings would use, so it
     /// is not wasted: it serves the next session, or idles out.
-    async fn fetch_models(&self) -> Result<Vec<ModelInfo>, CodexError> {
+    async fn fetch_models(&self) -> Result<Vec<ModelInfo>, HarnessError> {
+        let check = self.discovery.check.as_ref();
         let lease = self
             .pool
-            .acquire(&self.cfg.app_server_profile(
-                PermissionMode::default(),
-                Vec::new(),
-                Vec::new(),
-                EnvScope::default(),
-            ))
+            .acquire_checked(&self.discovery.profile, None, check)
             .await?;
         let conn = lease.connection();
         let catalog = self.catalog.clone();
@@ -500,7 +534,14 @@ impl CodexDriver {
                 cursor,
                 limit: Some(catalog::PAGE),
             };
-            async move { conn.request(client::MODEL_LIST, &params, timeout).await }
+            async move {
+                let slot = conn.reserve_for(client::MODEL_LIST, timeout).await?;
+                check_admission(check)?;
+                Ok(conn
+                    .submit(slot, client::MODEL_LIST, &params)?
+                    .response(timeout)
+                    .await?)
+            }
         })
         .await
     }
@@ -566,7 +607,6 @@ impl CodexDriver {
         config: ThreadConfig,
         sink: &EventSink,
     ) -> Result<OpenedThread, HarnessError> {
-        let timeout = self.cfg.request_timeout;
         let policy = plan.policy;
         // The typed field wins over persisted provider metadata; a config
         // override alone is not sufficient on Codex 0.164.
@@ -584,11 +624,8 @@ impl CodexDriver {
                         toml_literal_to_json(literal).as_str().map(str::to_owned)
                     })
             });
-        let result = match &plan.kind {
-            OpenKind::Start => {
-                let (response, inbox) = self.start_thread(conn, plan, config, None).await?;
-                return Ok(OpenedThread::plain(response, inbox));
-            }
+        let (response, inbox) = match &plan.kind {
+            OpenKind::Start => self.start_thread(conn, plan, config, None).await?,
             OpenKind::Transition {
                 source,
                 release_source,
@@ -610,23 +647,15 @@ impl CodexDriver {
                     developer_instructions: plan.developer_instructions.clone(),
                     config,
                 };
-                match conn
-                    .open_thread(client::THREAD_RESUME, &params, timeout)
-                    .await
-                {
-                    Err(err) if err.is_archived() => {
-                        // Fleet archives stopped threads; resuming one is a
-                        // deliberate "bring it back".
-                        let unarchive = ThreadIdParams {
-                            thread_id: thread_id.clone(),
-                        };
-                        conn.request::<_, Value>(client::THREAD_UNARCHIVE, &unarchive, timeout)
-                            .await?;
-                        conn.open_thread(client::THREAD_RESUME, &params, timeout)
-                            .await
-                    }
-                    other => other,
-                }
+                self.request_thread(
+                    conn,
+                    plan.build_check.as_ref(),
+                    client::THREAD_RESUME,
+                    Some(thread_id),
+                    &params,
+                    || None,
+                )
+                .await?
             }
             OpenKind::Fork {
                 thread_id,
@@ -644,35 +673,79 @@ impl CodexDriver {
                     developer_instructions: plan.developer_instructions.clone(),
                     config,
                 };
-                let fork = || ForkOpen {
-                    source: thread_id.clone(),
-                    sink: sink.clone(),
-                    extra: plan.native_extra.clone(),
-                };
-                match conn
-                    .open_fork_thread(client::THREAD_FORK, &params, timeout, fork())
-                    .await
-                {
-                    Err(err) if err.is_archived() => {
-                        // A parked source is archived too. Unarchive its
-                        // history without opening or resuming the source.
-                        conn.request::<_, Value>(
-                            client::THREAD_UNARCHIVE,
-                            &ThreadIdParams {
-                                thread_id: thread_id.clone(),
-                            },
-                            timeout,
-                        )
-                        .await?;
-                        conn.open_fork_thread(client::THREAD_FORK, &params, timeout, fork())
-                            .await
-                    }
-                    other => other,
-                }
+                self.request_thread(
+                    conn,
+                    plan.build_check.as_ref(),
+                    client::THREAD_FORK,
+                    Some(thread_id),
+                    &params,
+                    || {
+                        Some(ForkOpen {
+                            source: thread_id.clone(),
+                            sink: sink.clone(),
+                            extra: plan.native_extra.clone(),
+                        })
+                    },
+                )
+                .await?
             }
         };
-        let (response, inbox) = result.map_err(HarnessError::from)?;
         Ok(OpenedThread::plain(response, inbox))
+    }
+
+    async fn request_thread<P: serde::Serialize + ?Sized>(
+        &self,
+        conn: &Connection,
+        check: Option<&OpenCheck>,
+        method: &'static str,
+        archive_source: Option<&str>,
+        params: &P,
+        fork: impl Fn() -> Option<ForkOpen>,
+    ) -> Result<(ThreadOpenResponse, crate::connection::ThreadInbox), HarnessError> {
+        let timeout = self.cfg.request_timeout;
+        let attempt = || async {
+            let fork = fork();
+            let Some(check) = check else {
+                return Ok(if let Some(fork) = fork {
+                    conn.open_fork_thread(method, params, timeout, fork).await
+                } else {
+                    conn.open_thread(method, params, timeout).await
+                });
+            };
+            let started = tokio::time::Instant::now();
+            let slot = conn.reserve_for(method, timeout).await?;
+            check()?;
+            Ok::<_, HarnessError>(
+                conn.open_thread_with(
+                    method,
+                    params,
+                    timeout.saturating_sub(started.elapsed()),
+                    fork,
+                    Some(slot),
+                )
+                .await,
+            )
+        };
+        match attempt().await? {
+            Err(error)
+                if error.is_archived()
+                    && let Some(thread_id) = archive_source =>
+            {
+                let method = client::THREAD_UNARCHIVE;
+                let params = ThreadIdParams {
+                    thread_id: thread_id.to_owned(),
+                };
+                let started = tokio::time::Instant::now();
+                let slot = conn.reserve_for(method, timeout).await?;
+                check_admission(check)?;
+                conn.submit(slot, method, &params)?
+                    .response::<Value>(timeout.saturating_sub(started.elapsed()))
+                    .await?;
+                attempt().await?
+            }
+            other => other,
+        }
+        .map_err(CodexError::into)
     }
 
     /// `thread/start` with the plan's parameters (including the plugin roots).
@@ -696,15 +769,15 @@ impl CodexDriver {
             selected_capability_roots: (!plan.plugin_roots.is_empty())
                 .then(|| plan.plugin_roots.clone()),
         };
-        let timeout = self.cfg.request_timeout;
-        let opened = if let Some(fork) = fork {
-            conn.open_fork_thread(client::THREAD_START, &params, timeout, fork)
-                .await
-        } else {
-            conn.open_thread(client::THREAD_START, &params, timeout)
-                .await
-        };
-        opened.map_err(CodexError::into)
+        self.request_thread(
+            conn,
+            plan.build_check.as_ref(),
+            client::THREAD_START,
+            None,
+            &params,
+            || fork.clone(),
+        )
+        .await
     }
 
     /// Capability transition (see [`crate::transition`]): a new thread with
@@ -887,6 +960,7 @@ impl OpenKind {
 /// Everything derived from `(config, spec)` before touching a process.
 pub(crate) struct OpenPlan {
     process: ProcessInputs,
+    build_check: Option<OpenCheck>,
     pub kind: OpenKind,
     pub model: Option<String>,
     pub cwd: String,
@@ -1161,9 +1235,30 @@ pub(crate) fn plan_open(cfg: &CodexConfig, spec: &SessionSpec) -> Result<OpenPla
             credential.to_env_value(),
         );
     }
+    if spec
+        .env
+        .iter()
+        .any(|(name, value)| name == "FERRIC_HOME" && value.is_some())
+    {
+        clear_old_slots(&mut env, &cfg.extra_env);
+        config.set("allow_login_shell", false);
+        for (name, value) in &spec.env {
+            if matches!(
+                name.as_str(),
+                "PATH" | "FERRIC_HOME" | "CARGO_BUILD_JOBS" | "CARGO_INCREMENTAL"
+            ) && let Some(value) = value
+            {
+                config.set(
+                    format!("shell_environment_policy.set.{name}"),
+                    value.clone(),
+                );
+            }
+        }
+    }
 
     Ok(OpenPlan {
         process: ProcessInputs { overrides, env },
+        build_check: spec.check_open.clone(),
         kind,
         model,
         cwd: spec.cwd.to_string_lossy().into_owned(),
@@ -1178,6 +1273,41 @@ pub(crate) fn plan_open(cfg: &CodexConfig, spec: &SessionSpec) -> Result<OpenPla
         plugin_roots,
         native_extra,
     })
+}
+
+fn discovery_profile(
+    cfg: &CodexConfig,
+    build_env: &[(String, Option<String>)],
+    inherited: &EnvInherit,
+    guarded: bool,
+) -> SpawnProfile {
+    let mut env = build_env.to_vec();
+    if guarded {
+        clear_old_slots(&mut env, &cfg.extra_env);
+    }
+    cfg.app_server_profile(
+        PermissionMode::default(),
+        Vec::new(),
+        env,
+        EnvScope::from(inherited),
+    )
+}
+
+fn clear_old_slots(
+    env: &mut Vec<(String, Option<String>)>,
+    configured: &[(String, Option<String>)],
+) {
+    for (name, value) in env.iter_mut() {
+        if name.starts_with(OLD_SLOT_PREFIX) {
+            *value = None;
+        }
+    }
+    env.extend(
+        configured
+            .iter()
+            .filter(|(name, _)| name.starts_with(OLD_SLOT_PREFIX))
+            .map(|(name, _)| (name.clone(), None)),
+    );
 }
 
 /// `selectedCapabilityRoots` entries for the session's plugin roots. The id

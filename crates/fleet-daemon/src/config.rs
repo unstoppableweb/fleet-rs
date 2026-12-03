@@ -491,6 +491,136 @@ pub struct DaemonConfig {
     /// for every session, so pooled harness processes stay shared.
     #[serde(skip)]
     pub agent_env: Vec<(String, Option<String>)>,
+    /// Build tool readiness for harness opens. Only fleetd configures it.
+    #[serde(skip)]
+    pub agent_build: AgentBuild,
+}
+
+/// Startup state for the agent build tool.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum AgentBuild {
+    /// The caller did not enable build environment edits.
+    #[default]
+    Disabled,
+    /// The startup checks passed. Check these files again at admission.
+    Ferric(FerricInstall),
+    /// Startup could not prepare the build environment.
+    Unavailable(String),
+}
+
+/// The executable identities that fleetd approves at startup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FerricInstall {
+    home: PathBuf,
+    ferric: ExecutableIdentity,
+    cargo: ExecutableIdentity,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ExecutableIdentity {
+    path: PathBuf,
+    device: u64,
+    inode: u64,
+    size: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+impl FerricInstall {
+    /// Read the installation's executable files before running the startup checks.
+    pub fn inspect(home: &Path) -> std::io::Result<Self> {
+        Ok(Self {
+            home: home.to_owned(),
+            ferric: ExecutableIdentity::read(home, "bin/ferric")?,
+            cargo: ExecutableIdentity::read(home, "bin/cargo")?,
+        })
+    }
+
+    /// Check that both executable files still match their startup identities.
+    pub fn verify(&self) -> std::io::Result<()> {
+        for (name, approved) in [("bin/ferric", &self.ferric), ("bin/cargo", &self.cargo)] {
+            let observed = ExecutableIdentity::read(&self.home, name).map_err(|error| {
+                std::io::Error::other(format!("the build tools changed: {error}"))
+            })?;
+            if &observed != approved {
+                return Err(std::io::Error::other(format!(
+                    "the build tools changed: {name} no longer matches its startup identity"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl ExecutableIdentity {
+    fn read(home: &Path, name: &str) -> std::io::Result<Self> {
+        use std::os::unix::fs::MetadataExt as _;
+
+        use rustix::fs::{Access, access};
+
+        let unusable = || std::io::Error::other(format!("{name} is missing or not executable"));
+        let path = std::fs::canonicalize(home.join(name)).map_err(|_| unusable())?;
+        let metadata = std::fs::metadata(&path).map_err(|_| unusable())?;
+        if !metadata.is_file() || access(path.as_path(), Access::EXEC_OK).is_err() {
+            return Err(unusable());
+        }
+        Ok(Self {
+            path,
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            size: metadata.size(),
+            modified: (metadata.mtime(), metadata.mtime_nsec()),
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        })
+    }
+}
+
+impl AgentBuild {
+    /// Format an actionable, one-line error without quoting command output.
+    pub fn refusal(home: &Path, reason: &str) -> String {
+        let home = home.to_string_lossy();
+        format!(
+            "Ferric is not usable at {}: {reason}. Run `ferric setup` and restart fleetd, or set `[agents.build] enabled = false` and restart fleetd to stop Fleet from adding ferric to the agent environment. Remove ferric from the inherited PATH to use plain cargo.",
+            home.escape_debug()
+        )
+    }
+
+    pub(crate) fn check_open(&self) -> Result<(), fleet_harness::HarnessError> {
+        use fleet_harness::HarnessError;
+
+        match self {
+            Self::Disabled => Ok(()),
+            Self::Ferric(install) => install.verify().map_err(|error| {
+                HarnessError::Unavailable(Self::refusal(&install.home, &error.to_string()))
+            }),
+            Self::Unavailable(error) => Err(HarnessError::Unavailable(error.clone())),
+        }
+    }
+
+    /// Builds the prerequisite for driver process and request admission.
+    #[must_use]
+    pub fn open_check(&self) -> Option<fleet_harness::spi::OpenCheck> {
+        if matches!(self, Self::Disabled) {
+            return None;
+        }
+        let state = self.clone();
+        Some(std::sync::Arc::new(move || state.check_open()))
+    }
+
+    /// Environment inheritance for agent and discovery processes.
+    #[must_use]
+    pub fn env_inherit(&self) -> fleet_harness::EnvInherit {
+        if matches!(self, Self::Ferric(_)) {
+            fleet_harness::EnvInherit::MinimalPlus(
+                fleet_harness::agent_build::OWNER_VARS
+                    .iter()
+                    .map(|&name| name.to_owned())
+                    .collect(),
+            )
+        } else {
+            fleet_harness::EnvInherit::default()
+        }
+    }
 }
 
 /// `[daemon.plugins]`: when unpinned plugin roots are collected.
@@ -561,6 +691,7 @@ impl Default for DaemonConfig {
             claude_setting_sources: None,
             vault_keys: crate::secrets::sealed::VaultKeys::default(),
             agent_env: Vec::new(),
+            agent_build: AgentBuild::Disabled,
         }
     }
 }

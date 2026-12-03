@@ -72,6 +72,7 @@ struct ChannelConnector {
     connection: parking_lot::Mutex<Option<Connection>>,
     reap_gate: parking_lot::Mutex<Option<Arc<ReapGate>>>,
     observe_connection: parking_lot::Mutex<Option<tokio::sync::oneshot::Sender<Connection>>>,
+    close_first_while_ferric_fails: parking_lot::Mutex<Option<Arc<AtomicBool>>>,
     connects: AtomicUsize,
     inbox_capacity: usize,
     writer_queue: usize,
@@ -109,6 +110,10 @@ impl Connector for ChannelConnector {
             server.handshake_with_home(reported_home)
         );
         let connection = connection?;
+        if let Some(ready) = self.close_first_while_ferric_fails.lock().take() {
+            ready.store(false, Ordering::Relaxed);
+            connection.close("test connection closed before lease");
+        }
         *self.connection.lock() = Some(connection.clone());
         if let Some(observe) = self.observe_connection.lock().take() {
             let _ = observe.send(connection.clone());
@@ -149,6 +154,7 @@ fn rig_with(cfg: CodexConfig, inbox_capacity: usize, writer_queue: usize) -> Rig
         connection: parking_lot::Mutex::new(None),
         reap_gate: parking_lot::Mutex::new(None),
         observe_connection: parking_lot::Mutex::new(None),
+        close_first_while_ferric_fails: parking_lot::Mutex::new(None),
         connects: AtomicUsize::new(0),
         inbox_capacity,
         writer_queue,
@@ -176,6 +182,37 @@ fn spec() -> SessionSpec {
     let mut s = SessionSpec::new(SessionId::new(), HarnessKind::Codex, "/work/tree".into());
     s.model = Some("gpt-test".into());
     s
+}
+
+fn watch_ferric(spec: &mut SessionSpec) -> Arc<AtomicBool> {
+    let ready = Arc::new(AtomicBool::new(true));
+    let check = Arc::clone(&ready);
+    spec.check_open = Some(Arc::new(move || {
+        if check.load(Ordering::Relaxed) {
+            Ok(())
+        } else {
+            Err(HarnessError::Unavailable("ferric setup required".into()))
+        }
+    }));
+    ready
+}
+
+#[tokio::test]
+async fn ferric_failure_refuses_turn_on_an_open_codex_thread() {
+    let mut rig = rig(test_config());
+    let mut spec = spec();
+    let ready = watch_ferric(&mut spec);
+    let mut server = None;
+    let opened = rig.open(&mut server, spec, "ferric-thread").await;
+    ready.store(false, Ordering::Relaxed);
+    let started = opened
+        .session
+        .start_turn(TurnId::new(), TurnInput::text("probe"))
+        .await;
+    assert!(
+        matches!(started, Err(HarnessError::Unavailable(_))),
+        "{started:?}"
+    );
 }
 
 struct Opened {
@@ -2873,6 +2910,64 @@ async fn fork_unarchives_a_parked_source_and_keeps_a_distinct_conversation() {
     assert_eq!(session.native_ref().id.as_deref(), Some("new-fork"));
 }
 
+#[tokio::test]
+async fn ferric_failure_refuses_codex_resume_retry_after_unarchive() {
+    assert_ferric_refuses_retry(fleet_harness::ResumeMode::Continue, "thread/resume", false).await;
+}
+
+#[tokio::test]
+async fn ferric_failure_refuses_codex_fork_retry_after_unarchive() {
+    assert_ferric_refuses_retry(
+        fleet_harness::ResumeMode::Fork { at: None },
+        "thread/fork",
+        false,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn ferric_failure_refuses_codex_before_unarchive() {
+    assert_ferric_refuses_retry(fleet_harness::ResumeMode::Continue, "thread/resume", true).await;
+}
+
+async fn assert_ferric_refuses_retry(
+    resume_mode: fleet_harness::ResumeMode,
+    method: &str,
+    before_unarchive: bool,
+) {
+    let mut rig = rig(test_config());
+    let mut spec = spec();
+    spec.resume = Some(NativeRef {
+        id: Some("th-old".to_owned()),
+        extra: Value::Null,
+    });
+    spec.resume_mode = resume_mode;
+    let ready = watch_ferric(&mut spec);
+    let (sink, _events) = channel(16);
+    let driver = rig.driver.clone();
+    let mut open = tokio::spawn(async move { driver.open(spec, sink).await });
+    let mut server = rig.servers.recv().await.unwrap();
+    let read = server.expect("config/read").await;
+    server.reply(&read, json!({"config": {}})).await;
+    let first = server.expect(method).await;
+    if before_unarchive {
+        ready.store(false, Ordering::Relaxed);
+    }
+    server
+        .send(json!({"id": first["id"], "error": {"code": -32600,
+            "message": "session th-old is archived"}}))
+        .await;
+    if !before_unarchive {
+        let unarchive = server.expect("thread/unarchive").await;
+        ready.store(false, Ordering::Relaxed);
+        server.reply(&unarchive, json!({})).await;
+    }
+    tokio::select! {
+        result = &mut open => assert!(matches!(result, Ok(Err(HarnessError::Unavailable(_))))),
+        retry = server.recv() => panic!("unexpected retry: {retry}"),
+    }
+}
+
 struct EchoHost {
     calls: AtomicUsize,
 }
@@ -2959,6 +3054,58 @@ fn server_mut(server: &mut Server) -> &mut Server {
 }
 
 // ---- fleet tools on a resumed thread ------------------------------------
+
+#[tokio::test]
+async fn open_rechecks_prerequisites_after_waiting_for_a_thread() {
+    let rig = rig(test_config());
+    let mut spec = spec();
+    spec.resume = Some(NativeRef {
+        id: Some("th-old".to_owned()),
+        extra: serde_json::Value::Null,
+    });
+    let ready = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let check = ready.clone();
+    spec.check_open = Some(Arc::new(move || {
+        if check.load(Ordering::Relaxed) {
+            Ok(())
+        } else {
+            Err(HarnessError::Unavailable("build tool unavailable".into()))
+        }
+    }));
+    let lock = rig
+        .driver
+        .pool()
+        .lock_thread("th-old", Duration::from_secs(5))
+        .await
+        .unwrap();
+    let (sink, _events) = channel(16);
+    let mut open = std::pin::pin!(rig.driver.open(spec, sink));
+    assert!(futures::poll!(&mut open).is_pending());
+    ready.store(false, Ordering::Relaxed);
+    drop(lock);
+    let result = tokio::time::timeout(Duration::from_secs(2), open).await;
+    assert_eq!(rig.connector.connects.load(Ordering::Relaxed), 0);
+    assert!(matches!(result, Ok(Err(HarnessError::Unavailable(_)))));
+}
+
+#[tokio::test]
+async fn ferric_failure_refuses_codex_replacement_process() {
+    let mut rig = rig(test_config());
+    let mut spec = spec();
+    let ready = watch_ferric(&mut spec);
+    *rig.connector.close_first_while_ferric_fails.lock() = Some(ready);
+    let (sink, _events) = channel(16);
+    let open = rig.driver.open(spec, sink);
+    let replacement = async {
+        let _first = rig.servers.recv().await.unwrap();
+        rig.servers.recv().await.unwrap()
+    };
+    tokio::select! {
+        result = open => assert!(matches!(result, Err(HarnessError::Unavailable(_)))),
+        _ = replacement => panic!("a replacement process started despite the refusal"),
+    }
+    assert_eq!(rig.connector.connects.load(Ordering::Relaxed), 1);
+}
 
 /// Resumes thread `th-old` with `extra` and optional `tools`; returns the
 /// opened session, the process end and the `thread/resume` params.
@@ -3832,6 +3979,7 @@ fn with_command_mailbox(
         enqueue: handle.enqueue.clone(),
         compact_release: handle.compact_release.clone(),
         history: Arc::clone(&handle.history),
+        build_check: handle.build_check.clone(),
     }
 }
 
@@ -4035,6 +4183,37 @@ fn home_config(home: &std::path::Path) -> CodexConfig {
         )],
         ..test_config()
     }
+}
+
+#[test]
+fn ferric_failure_refuses_codex_transition_after_history_wait() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let home = codex_home_with_rollout("th-old", &old_rollout());
+        let mut rig = rig(home_config(home.path()));
+        let (release, hold) = std::sync::mpsc::channel();
+        let gate = tokio::task::spawn_blocking(move || hold.recv_timeout(Duration::from_secs(5)));
+        let mut spec = transition_spec();
+        let ready = watch_ferric(&mut spec);
+        let (sink, _events) = channel(16);
+        let mut open = std::pin::pin!(rig.driver.open(spec, sink));
+        let mut server = tokio::select! {
+            server = rig.servers.recv() => server.unwrap(),
+            result = &mut open => panic!("open completed before loading history: {result:?}"),
+        };
+        assert!(futures::poll!(&mut open).is_pending());
+        ready.store(false, Ordering::Relaxed);
+        release.send(()).unwrap();
+        gate.await.unwrap().unwrap();
+        tokio::select! {
+            result = &mut open => assert!(matches!(result, Err(HarnessError::Unavailable(_)))),
+            start = server.recv() => panic!("unexpected thread request: {start}"),
+        }
+    });
 }
 
 fn transition_fork_spec() -> SessionSpec {
@@ -5209,6 +5388,29 @@ async fn drain_the_writer(server: &mut Server) {
     );
     let second = server.expect("turn/steer").await;
     assert_eq!(second["params"]["input"][0]["text"], "second steer");
+}
+
+#[tokio::test]
+async fn ferric_failure_refuses_codex_open_after_writer_wait() {
+    let mut rig = rig_with(test_config(), 1024, 1);
+    let mut server = None;
+    let opened = rig.open(&mut server, spec(), "th-1").await;
+    let server = server.as_mut().unwrap();
+    start_turn(&opened, server, "go").await;
+    let _ = fill_the_writer(&opened).await;
+
+    let mut spec = spec();
+    let ready = watch_ferric(&mut spec);
+    let (sink, _events) = channel(16);
+    let mut open = std::pin::pin!(rig.driver.open(spec, sink));
+    assert!(futures::poll!(&mut open).is_pending());
+    ready.store(false, Ordering::Relaxed);
+    drain_the_writer(server).await;
+
+    tokio::select! {
+        result = &mut open => assert!(matches!(result, Err(HarnessError::Unavailable(_)))),
+        request = server.recv() => panic!("unexpected request after writer wait: {request}"),
+    }
 }
 
 /// A steer whose epoch moves while its task waits for room on the
