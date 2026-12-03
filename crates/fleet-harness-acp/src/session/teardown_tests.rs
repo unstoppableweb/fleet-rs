@@ -349,7 +349,6 @@ fn launch_in_mode(
 ) -> (Launch, EventStream) {
     let (sink, events) = fleet_harness::sink::channel(1);
     let launch = Launch {
-        cwd: PathBuf::new(),
         cx,
         agent: Arc::clone(&conn.agent),
         conn,

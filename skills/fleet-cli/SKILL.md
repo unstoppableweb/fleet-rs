@@ -946,40 +946,33 @@ fleet session approve <ses> <req> <option> --effect allow-once   # journal no lo
 - `--mode full-access` can auto-approve tool permissions with a one-time allow,
   including residual Claude, Codex and ACP requests, and records
   `permission_auto_approved` in logs/events. Claude and Codex cancel requests that have
-  no allow option (`permission_auto_cancelled`). ACP requests with only reject options
-  go to the person (`approve`). ACP requests that offer only a persistent allow also wait.
+  no allow option (`permission_auto_cancelled`). For agents other than Antigravity,
+  ACP requests with only reject options go to the person (`approve`). For those agents,
+  requests that offer only a persistent allow also wait.
   Interruption cancels late permissions; it never grants them. Requests with a
   response already in flight are not answered a second time after a mode switch.
   Questions (including Claude `AskUserQuestion`) still need the person. `accept-edits`
   still prompts for other actions; `plan` stays read-only and plan exits/writes
   keep their approval flow. Only choose full access when the user authorized it.
-- Automatic approval belongs to one agent connection: it starts only when the session
+- Automatic approval belongs to the requesting session: it starts only when that session
   opens or restarts in `full-access`. A lowering, a mode the agent reports below full
   access, or a mode switch that fails or waits turns it off until the next restart; then
   requests go to the person. Setting `full-access` again restarts the agent before its
   next turn (notice `permission_mode_deferred`). A mode the agent gives itself is never
   stored as the session's mode, so a resume uses the mode fleet set. For ACP, only the
   first permission request for each tool in the turn is eligible. The turn must already
-  have shown that tool, and Fleet must show the complete target in that same request
-  before allowing it. File targets must use absolute paths. At 32 permission requests in
-  the turn, including refused requests,
-  automatic approval stops until the next turn. This does not restart the agent.
-- Fleet allows `run_command` automatically only when all these checks pass:
-  1. The requesting session itself has `full-access`. No mode edit or downgrade is pending.
-  2. This is the first request for a live tool call in that session's current turn.
-  3. The original JSON-RPC permission request has no duplicate keys at any depth.
-  4. The request contains a complete, printable command within the length limit.
-     The tool kind is `execute`.
-     `rawInput` contains only known fields. Any `args` must agree with `rawInput`.
-     `Cwd` must be absent or match the resolved session directory byte for byte.
-  5. The configured command and arguments match the built-in Antigravity definition.
-     Automatic registration and `[acp].agents` can select the preset. A same-ID `[[acp.custom]]` entry does not qualify.
-  6. The agent offers `allow_once`. Fleet never chooses `allow_always`.
-
-  If a check fails, the person decides. Other modes keep their approval behavior.
-  The tool item shows the command and the resolved session directory.
-  Only the generic `permission_auto_approved` notice omits the command. It still includes the directory.
-  Like Claude and Codex, FullAccess trusts the configured agent binary and its working directory.
+  have shown that tool. ACP agents other than Antigravity must show the complete target in
+  that same request and use absolute paths for file targets. For those agents, at 32
+  permission requests in the turn, including refused requests, automatic approval stops
+  until the next turn. This does not restart the agent.
+- Antigravity `full-access` works like Claude and Codex: it trusts the configured agent
+  binary and its working directory. Fleet does not check the tool kind, title, command,
+  MCP server, or arguments for automatic approval. Fleet selects `allow_once` for the
+  first request of a live tool with unambiguous turn ownership. It cancels other
+  permission requests without a card. This includes requests with no `allow_once` option.
+  Actual question forms still need the person. Other modes keep their approval behavior.
+  The `permission_auto_approved` notice is generic and contains no command text.
+  A running delegate keeps its mode after its parent is downgraded.
 
 An agent cannot answer an approval or question for its own session (any session in its own
 process tree). It can answer another session's only from `full-access`, and only when that

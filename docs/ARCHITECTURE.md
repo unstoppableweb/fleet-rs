@@ -5552,12 +5552,11 @@ model (ACP)"): switching to full access does not answer requests already pending
 and full access set during a connection grants automatic allows only after the
 restart before the next turn (`permission_mode_deferred`). Tools the daemon
 routes by its own policy (`fleet_harness::DAEMON_ROUTED_TOOLS`: `AskUserQuestion`,
-a delegate's `ExitPlanMode`) are never allowed automatically by a harness that
-answers itself; they reach the daemon. No state transition to `AwaitingApproval` is published for a
+a delegate's `ExitPlanMode`) reach the daemon, except for Antigravity FullAccess
+permission requests. Actual question forms still require a person.
+No state transition to `AwaitingApproval` is published for a
 successful auto-approval. Auto-approval records omit tool input, prompts, paths
-and permission suggestions. The Antigravity command exception records the
-displayed command and working directory in the event journal (see "Permission
-model (ACP)").
+and permission suggestions. Tool items still contain the tool input.
 
 `get_session_detail` supplies the live pending approval snapshot independently of
 the bounded journal. CLI `session show` lists each `req_` id in text and adds
@@ -6546,39 +6545,37 @@ event sink is full. The failed turn end follows the events buffered for
 that turn. A successful response emits a manual `context_compacted`
 notice before the turn ends. The command takes no summary instructions.
 
-**Permission model (ACP).** Only the first permission request for a tool ID
-in the current turn can receive an automatic one-time allow. It must supply
-its own complete, displayable target. The tool must have been announced in
-this turn and must not be retired. Flush the complete target to the sink
-before `answer_approval` commits under the turn lock. Automatic authority
-still only goes down. Do not use target evidence from another request.
+**Permission model (ACP).** Only the first permission request for a live tool
+call announced in the requesting session's current turn can receive an
+automatic one-time allow. The session must have `FullAccess` with no mode edit
+pending. Flush the tool item before `answer_approval` commits under the turn
+lock. Other ACP agents still need a complete, displayable target from the
+same request, with absolute paths for file targets.
 
-For `run_command`, `auto_allow = M && S && A && K && R && O`.
-If a check fails, the person decides. The other permission limits still apply.
-
-- **M:** The requesting session itself has `FullAccess`. No mode edit or downgrade is pending.
-- **S:** The request belongs to that session. It is the first request for a live tool call in the same turn.
-- **A:** The transport parse identifies permission requests. Fleet checks only those original messages for duplicate keys at every depth.
-- **K:** The tool kind is `Execute`. The request itself shows a complete, printable `rawInput.CommandLine` within the length limit.
-  Only known fields are allowed in `rawInput`. Any `args` must agree with `rawInput`.
-  A prior tool update or title does not prove the command target. `Cwd` must be absent or match the resolved session directory byte for byte.
-- **R:** The configuration matches the built-in Antigravity command and arguments for the chosen route.
-  The preset can be automatic or listed in `[acp].agents`. A same-ID `[[acp.custom]]` entry does not qualify.
-  Fleet keeps the registration origin when it selects an endpoint route.
-- **O:** The agent offers `allow_once`. Fleet chooses it, never `allow_always`.
-
-The tool item shows the command and resolved session directory before approval.
-Only the generic `permission_auto_approved` notice omits the command. It still includes the directory.
-Like Claude and Codex, FullAccess trusts the configured agent binary and its working directory.
+Antigravity FullAccess works like Claude and Codex: it trusts the configured
+agent binary and its working directory. Fleet does not check the tool kind,
+title, command, MCP server, or arguments for automatic approval. Fleet selects
+`allow_once` only for the first permission request of a live, announced tool
+with unambiguous turn ownership. It cancels other permission requests without
+a card, including when `allow_once` is missing or the tool ID recurs in a later
+turn. A later refusal cannot block an otherwise eligible first request. Fleet
+keeps a bounded history of tool IDs for the session. If it cannot track a new
+ID, it cancels the request. The 32-request turn limit does not apply to
+Antigravity. This policy also covers permission requests for `AskUserQuestion`
+and `ExitPlanMode`; actual question forms still require a person. The
+`permission_auto_approved` notice is generic and contains no command text.
 A running delegate keeps its mode after its parent is downgraded.
-File targets still require absolute paths.
+An oversized reject-only permission request can receive a JSON-RPC internal error instead of `cancelled`.
+A duplicate permission request can wait for its cancellation reply while the event sink is full.
+
+For other ACP agents:
 
 | Request or condition | Decision |
 | --- | --- |
-| First request, complete same-frame target, live announced tool, target flushed, automatic authority still valid | May select a one-time allow at the commit point |
+| First request, live announced tool, tool item flushed, automatic authority still valid, and a complete same-frame target | May select a one-time allow at the commit point |
 | Ingress records a refusal for the same tool in the same prompt interval before the allow commits | Route the outstanding request to the person with a notice, unless the request has already settled |
 | A same-tool refusal reaches the bounded reply queue's limit | Publish one ordered batch and show a notice; any valid retry for the tool in that turn goes to the person |
-| Partial or malformed target, unknown tool, or subsequent request for the same tool ID | Route to the person with a notice |
+| Unknown or stale tool call ID, subsequent request for the same tool ID, or missing target proof | Route to the person with a notice |
 | The turn reaches 32 permission requests | Turn off automatic approval for the rest of that turn; route to the person with a cap notice if automatic authority still applies, without scheduling a restart |
 | No one-time allow option | Route to the person; a reject-only request is not automatically cancelled |
 | `AskUserQuestion` or `ExitPlanMode` | Route unchanged to the daemon |
@@ -7532,9 +7529,10 @@ A process-free daemon config test checks that omitting `telemetry` adds
   decides the answer under the turn lock. The daemon proposes no automatic
   allow for ACP. It still cancels a blocking request of a turn that ended, was interrupted
   or is closing, and denies a delegate's `ExitPlanMode` (`auto_respond`). The "Permission model (ACP)" part above gives the rules:
-  when a one-time allow is given, when a request is cancelled, when it goes
-  to the person (for example while a mode edit is pending), and that daemon-routed tools
-  (`AskUserQuestion`, `ExitPlanMode`) reach the daemon unchanged. Because
+  FullAccess permission requests, including requests for `AskUserQuestion`
+  or `ExitPlanMode`, get `allow_once` or `cancelled` without a card. Requests
+  can still go to the person while a mode edit is pending. Actual question
+  forms still require a person. Because
   those approvals rely on `agy` asking, a
   `FullAccess` session fails to open when fleet cannot put `agy` in its Ask
   mode (no modes at all, no Ask mode, or the switch fails), as a restricting

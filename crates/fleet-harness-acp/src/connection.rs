@@ -43,7 +43,7 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 use tokio_util::codec::{FramedRead, FramedWrite, LinesCodec, LinesCodecError};
 
-use crate::agents::AcpAgentConfig;
+use crate::agents::{ANTIGRAVITY_ID, AcpAgentConfig};
 use crate::env::InheritedEnv;
 use crate::guard::ProcessPrompts;
 use crate::pool::PoolKey;
@@ -424,6 +424,7 @@ impl Connection {
         agent: AcpAgentConfig,
     ) -> Arc<Self> {
         let slots = agent.effective_sessions_per_process() as usize;
+        let track_permission_owners = agent.id == ANTIGRAVITY_ID;
         let agent = Arc::new(agent);
         let mode = PermissionMode::Ask;
         let permission_claims = Arc::new(WireClaims::for_slots(slots));
@@ -433,10 +434,10 @@ impl Connection {
             removal_generation: 0,
             agent,
             pid: 0,
-            router: Arc::new(Router::with_claims(
-                stall_timeout,
-                Arc::clone(&permission_claims),
-            )),
+            router: Arc::new(
+                Router::with_claims(stall_timeout, Arc::clone(&permission_claims))
+                    .track_permission_owners(track_permission_owners),
+            ),
             prompts: ProcessPrompts::new(false),
             publications: None,
             permission_claims,
@@ -494,10 +495,10 @@ impl Connection {
         let permission_claims = Arc::new(WireClaims::for_slots(
             agent.effective_sessions_per_process() as usize,
         ));
-        let router = Arc::new(Router::with_claims(
-            stall_timeout,
-            Arc::clone(&permission_claims),
-        ));
+        let router = Arc::new(
+            Router::with_claims(stall_timeout, Arc::clone(&permission_claims))
+                .track_permission_owners(agent.id == ANTIGRAVITY_ID),
+        );
         let (state_tx, state_rx) = watch::channel(ConnState::Starting);
         let (lost_tx, _) = watch::channel(None);
         let (stop_tx, stop_rx) = watch::channel(false);

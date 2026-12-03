@@ -1031,52 +1031,19 @@ fn shown_title(title: &str, locations: &[String]) -> String {
     )
 }
 
-pub(crate) enum PermissionTarget {
-    File(String),
-    AntigravityCommand(CommandTarget),
-}
-
-pub(crate) struct CommandTarget {
-    command: String,
-    directory: Option<String>,
-}
-
-pub(crate) struct DisplayedCommand {
-    pub(crate) title: String,
-    pub(crate) cwd: String,
-}
-
-impl CommandTarget {
-    pub(crate) async fn display_in(&self, session_cwd: &Path) -> Option<DisplayedCommand> {
-        let resolved = tokio::fs::canonicalize(absolute_target(session_cwd)?)
-            .await
-            .ok()?;
-        let cwd = absolute_target(&resolved)?.to_str()?;
-        if self.directory.as_deref().is_some_and(|named| named != cwd) {
-            return None;
-        }
-        let title = format!("run_command {:?} (cwd: {cwd:?})", self.command);
-        displayable(&title, MAX_TOOL_TITLE_BYTES).then(|| DisplayedCommand {
-            title,
-            cwd: cwd.to_owned(),
-        })
-    }
-}
-
 /// An untruncated target from this frame only. Compare the raw fields the
 /// SDK parses leniently before accepting a target: invalid entries can
 /// disappear during deserialization.
-pub(crate) fn same_frame_target(raw: &Value, tool: &ToolCallUpdate) -> Option<PermissionTarget> {
-    use acp::ToolKind::{Delete, Edit, Execute, Move, Read, Search};
+pub(crate) fn same_frame_target(raw: &Value, tool: &ToolCallUpdate) -> Option<String> {
+    use acp::ToolKind::{Delete, Edit, Move, Read, Search};
 
     let fields = &tool.fields;
     let kind = fields.kind?;
-    let is_command = match (fields.name.as_deref(), kind) {
-        (Some("run_command"), Execute) => true,
-        (Some("run_command"), _) => return None,
-        (_, Read | Edit | Delete | Move | Search) => false,
-        _ => return None,
-    };
+    if fields.name.as_deref() == Some("run_command")
+        || !matches!(kind, Read | Edit | Delete | Move | Search)
+    {
+        return None;
+    }
     let typed = serde_json::to_value(tool).ok()?;
     for (key, value) in raw.as_object()? {
         let represented = match key.as_str() {
@@ -1104,9 +1071,6 @@ pub(crate) fn same_frame_target(raw: &Value, tool: &ToolCallUpdate) -> Option<Pe
             .is_some_and(|name| !displayable(name, MAX_LABEL_BYTES))
     {
         return None;
-    }
-    if is_command {
-        return antigravity_command(raw, tool).map(PermissionTarget::AntigravityCommand);
     }
     let mut targets = Vec::new();
     for location in fields.locations.iter().flatten() {
@@ -1142,42 +1106,7 @@ pub(crate) fn same_frame_target(raw: &Value, tool: &ToolCallUpdate) -> Option<Pe
         });
     }
     let title = format!("{title} — target: {}", labels.join(", "));
-    displayable(&title, MAX_TOOL_TITLE_BYTES).then_some(PermissionTarget::File(title))
-}
-
-fn antigravity_command(raw: &Value, tool: &ToolCallUpdate) -> Option<CommandTarget> {
-    let fields = &tool.fields;
-    if fields.locations.iter().flatten().next().is_some()
-        || fields.content.iter().flatten().next().is_some()
-        || fields.raw_output.is_some()
-        || tool.meta.as_ref().is_some_and(|meta| !meta.is_empty())
-    {
-        return None;
-    }
-    let input = raw.get("rawInput")?.as_object()?;
-    if !input.iter().all(|(key, value)| match key.as_str() {
-        "CommandLine" | "toolSummary" | "Cwd" => value.is_string(),
-        "WaitMsBeforeAsync" => value.as_u64().is_some(),
-        _ => false,
-    }) {
-        return None;
-    }
-    let command = input.get("CommandLine")?.as_str()?;
-    if !displayable(command, MAX_TOOL_TITLE_BYTES) {
-        return None;
-    }
-    let directory = match input.get("Cwd") {
-        Some(value) => {
-            let named = value.as_str()?;
-            absolute_target(Path::new(named))?;
-            Some(named.to_owned())
-        }
-        None => None,
-    };
-    Some(CommandTarget {
-        command: command.to_owned(),
-        directory,
-    })
+    displayable(&title, MAX_TOOL_TITLE_BYTES).then_some(title)
 }
 
 fn represented_optional(raw: &Value, typed: Option<&Value>) -> bool {

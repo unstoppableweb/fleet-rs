@@ -239,7 +239,6 @@ pub struct AcpAgentConfig {
     /// A startup check refused the agent. Keep it visible but never launch it.
     pub unavailable_reason: Option<String>,
     pub antigravity_preset: Option<AntigravityPreset>,
-    antigravity_launch: Option<(PathBuf, Vec<String>)>,
     /// Agent version, part of the process pool key.
     pub version: String,
     /// Executable to spawn.
@@ -347,7 +346,6 @@ impl AcpAgentConfig {
             display_name: id.to_string(),
             unavailable_reason: None,
             antigravity_preset: None,
-            antigravity_launch: None,
             id,
             version: String::new(),
             command: command.into(),
@@ -621,14 +619,10 @@ impl AcpAgentConfig {
         cfg.login_hint = Some(login_hint);
         cfg.limit_stops = true;
         cfg.antigravity_preset = Some(AntigravityPreset::Explicit);
-        cfg.antigravity_launch = Some((cfg.command.clone(), cfg.args.clone()));
         if let Some(dir) = routed_gemini_dir {
             cfg.env_from_endpoint = Some(EndpointEnvMapping::Gemini);
             let mut routed = cfg.clone();
             routed.args = args(dir);
-            if let Some((_, args)) = &mut routed.antigravity_launch {
-                args.clone_from(&routed.args);
-            }
             routed.login_hint = None;
             cfg.routed = Some(Arc::new(routed));
         }
@@ -643,15 +637,6 @@ impl AcpAgentConfig {
             Arc::make_mut(routed).antigravity_preset = Some(registration);
         }
         self
-    }
-
-    pub(crate) fn uses_antigravity_preset_launch(&self) -> bool {
-        self.id == ANTIGRAVITY_ID
-            && self.antigravity_preset.is_some()
-            && self
-                .antigravity_launch
-                .as_ref()
-                .is_some_and(|(command, args)| self.command == *command && self.args == *args)
     }
 
     /// The `codex-acp` preset (see [`AcpAgentConfig::claude_acp`]).
@@ -819,8 +804,6 @@ mod tests {
             assert_eq!(native.antigravity_preset, Some(origin));
             assert_eq!(routed.antigravity_preset, Some(origin));
             assert_ne!(native.args, routed.args);
-            assert!(native.uses_antigravity_preset_launch());
-            assert!(routed.uses_antigravity_preset_launch());
         }
     }
 
