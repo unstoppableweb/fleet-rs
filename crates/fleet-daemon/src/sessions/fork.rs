@@ -833,6 +833,8 @@ impl Env {
         let driver = self.driver_for(HarnessKind::Acp)?;
         let prepared =
             super::endpoint::prepare(self, source.endpoint, true, &source.harness, None).await?;
+        let check_open =
+            super::open::recovery_open_check(&self.deps.config.agent_build, prepared.as_ref());
         let endpoint = match prepared {
             Some(prepared) => Some(
                 self.deps
@@ -852,7 +854,7 @@ impl Env {
                     endpoint: endpoint.as_ref().map(|route| &route.endpoint),
                     env: &super::open::agent_launch_env(self),
                     env_inherit: &self.deps.config.agent_build.env_inherit(),
-                    check_open: self.deps.config.agent_build.open_check(),
+                    check_open,
                 },
                 ForkDiscard {
                     journal: &journal,
@@ -923,6 +925,8 @@ impl Env {
             } else {
                 None
             };
+            let check_open =
+                super::open::recovery_open_check(&self.deps.config.agent_build, prepared.as_ref());
             let launch_env = super::open::agent_launch_env(self);
             let endpoint = match prepared {
                 Some(prepared) => Some(
@@ -941,7 +945,7 @@ impl Env {
                         endpoint: endpoint.as_ref().map(|route| &route.endpoint),
                         env: &launch_env,
                         env_inherit: &self.deps.config.agent_build.env_inherit(),
-                        check_open: self.deps.config.agent_build.open_check(),
+                        check_open,
                     },
                 )
                 .await?;

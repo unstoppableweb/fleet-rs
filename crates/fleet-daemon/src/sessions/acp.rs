@@ -1039,6 +1039,8 @@ impl Env {
             else {
                 return Ok(None);
             };
+            spec.check_open =
+                super::open::recovery_open_check(&self.deps.config.agent_build, Some(&prepared));
             let activated = self
                 .deps
                 .endpoints

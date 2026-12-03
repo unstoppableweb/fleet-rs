@@ -6303,10 +6303,19 @@ Parallel agent Rust builds once starved macOS and logged the owner out.
 Ferric owns the machine-wide build limits. Fleet no longer creates cargo
 shims, takes slots, or tracks slot usage. Use `ferric slots` to see usage.
 
-- **Startup.** When enabled, the daemon runs `ferric env` without `--kache`.
-  Each probe starts with an allowlist and can return at most 64 KiB on each
-  output stream. Fleet parses literal exports for `FERRIC_HOME`, `PATH`, and optional
-  `CARGO_BUILD_JOBS`. It accepts comment lines and does not evaluate shell
+- **Startup.** When enabled, the daemon reads the endpoint environment policy
+  without changing the database before it starts either probe. It refuses to
+  start if the store path is unsafe or the schema is too new. If the store is
+  missing, older, or unreadable, it logs the reason and continues. In this case,
+  the probes use only `HOME`, `TMPDIR`, `PATH`, `FERRIC_HOME`, and `LANG`.
+  In this case, Fleet uses `[agents.build] ferric_home` or the default install.
+  It does not use the inherited `FERRIC_HOME`.
+  The normal store open creates or migrates the database later.
+  Each probe inherits only the settings it needs, by exact name, and can
+  return at most 64 KiB on each output stream.
+  Fleet runs `ferric env` without `--kache` and parses literal exports for
+  `FERRIC_HOME`, `PATH`, and optional `CARGO_BUILD_JOBS`. It accepts comment
+  lines and does not evaluate shell
   code. It rejects empty, relative, and old shim entries in the reported
   `PATH` and in a custom ACP `PATH`. These checks also resolve existing paths
   to detect aliases to the old shim directory.
@@ -6314,7 +6323,9 @@ shims, takes slots, or tracks slot usage. Use `ferric slots` to see usage.
   all `build-guard/bin` entries from `PATH`. A custom ACP `PATH` follows
   ferric's `bin` and precedes the remaining daemon paths. The daemon removes
   `CARGO` and ferric's per-build bookkeeping variables when enabled.
-  It removes `FLEET_BUILD_SLOT*` even when ferric is disabled.
+  It removes `FLEET_BUILD_SLOT*` and old shim entries from the inherited
+  `PATH` even when ferric is disabled. It also removes the inherited Claude
+  environment file setting if it refers to the old shim setup.
   When the build guard is enabled, a gateway credential cannot use a build
   environment variable as its source.
   It lets harnesses inherit ferric's owner-level switches without changing
@@ -6334,9 +6345,9 @@ shims, takes slots, or tracks slot usage. Use `ferric slots` to see usage.
 - **Refusal.** The daemon records the resolved path and file identity of
   both ferric and its cargo shim at startup. It checks these identities at
   harness open and turn admission. Codex uses the same environment and
-  check for model discovery. Recovery checks before starting a new provider,
-  but can clean up on a provider that is already running. ACP checks the retry
-  after authentication too.
+  check for model discovery. Recovery applies the same build and endpoint
+  checks before starting a new provider. It can still clean up on a provider
+  that is already running. ACP checks the retry after authentication too.
   A tool can still change between the check and execution. Fleet does not
   pin executables or supervise tool execution inside an admitted turn.
   At startup the daemon runs `ferric doctor --json` and requires the `shim`

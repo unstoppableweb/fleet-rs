@@ -17,7 +17,7 @@ const FERRIC: &str = r#"case "$*" in
   *) exit 2 ;;
 esac
 printf '%s\n' "$probe" >> "$FERRIC_HOME/calls"
-printf '%s\n' "${FERRIC_PRUNE_SWEEP-unset}" "${UNRELATED_TEST_KEY-unset}" > "$FERRIC_HOME/$probe-observed"
+/usr/bin/env > "$FERRIC_HOME/$probe-observed"
 if [ "$probe" = env ]; then printf '%s' "$PATH" > "$FERRIC_HOME/env-input-path"; fi
 /bin/cat "$FERRIC_HOME/$probe-output" || exit $?
 if [ "$probe" = doctor ]; then exit "$(/bin/cat "$FERRIC_HOME/doctor-exit")"; fi
@@ -88,6 +88,8 @@ const OWNER_VARIABLES: &[&str] = &[
     "FERRIC_PRUNE_SWEEP",
     "FERRIC_KACHE",
 ];
+const REAL_CARGO_SAMPLE: &str = "fleet-probe-fixture-value";
+const KACHE_SAMPLE: &str = "fleet-kache-fixture-value";
 
 const STALE_VARIABLES: &[&str] = &[
     "FLEET_BUILD_SLOTS",
@@ -263,19 +265,38 @@ impl Rig {
 
 async fn start_daemon(home: &Path, ferric_home: Option<&str>) -> (super::Daemon, Client) {
     let mut command = super::command(home);
+    let alias = home.join("inherited-shim-alias");
+    let path = std::env::join_paths(
+        [home.join("build-guard/bin")]
+            .into_iter()
+            .chain(alias.is_symlink().then_some(alias))
+            .chain(["/usr/bin".into(), "/bin".into()]),
+    )
+    .unwrap();
     command.envs(STALE_VARIABLES.iter().map(|name| (name, "stale")));
     command.envs(OWNER_VARIABLES.iter().map(|name| (name, "owner")));
     command
         .env_remove("FLEET_BUILD_SLOT_HELD")
-        .env("PATH", "/inherited/build-guard/bin:/usr/bin:/bin")
+        .env("HOME", home)
+        .env("TMPDIR", home)
+        .env("LANG", "C")
+        .env("PATH", path)
         .env("FERRIC_HOME", home.join("must-not-use"))
+        .env("FERRIC_REAL_CARGO", REAL_CARGO_SAMPLE)
+        .env("FERRIC_KACHE", KACHE_SAMPLE)
         .env("FERRIC_PRUNE_SWEEP", "0")
+        .env("LC_CTYPE", "C")
+        .env("LC_FLEET_FIXTURE", "sample")
         .env("UNRELATED_TEST_KEY", "sample")
         .env("CLAUDE_TEST_OBSERVATION", home.join("observed"))
         .env("FLEET_VAULT_KEYS", "ephemeral")
         .stderr(Stdio::from(fs::File::create(home.join("stderr")).unwrap()));
     if let Some(ferric_home) = ferric_home {
         command.env("FERRIC_HOME", ferric_home);
+    }
+    let file = home.join("build-guard/claude-env.sh");
+    if file.is_file() {
+        command.env("CLAUDE_ENV_FILE", file);
     }
     let daemon = super::Daemon::start_with(home, &mut command).await;
     let client = Client::connect_with(
@@ -304,7 +325,7 @@ async fn ferric_exports_are_applied_and_old_config_keys_only_warn() {
     assert_eq!(lines[0], format!("{}:/usr/bin:/bin", bin.display()));
     assert_eq!(lines[1], root.join("ferric's home").to_str().unwrap());
     assert_eq!(lines[2..4], ["6", "0"]);
-    assert_eq!(lines[5..], ["owner", "owner", "0", "owner"]);
+    assert_eq!(lines[5..], [REAL_CARGO_SAMPLE, "owner", "0", KACHE_SAMPLE]);
     let file = Path::new(lines[4]);
     assert_eq!(
         fs::metadata(file).unwrap().permissions().mode() & 0o777,
@@ -338,11 +359,161 @@ async fn ferric_exports_are_applied_and_old_config_keys_only_warn() {
 #[tokio::test]
 async fn ferric_probes_receive_only_allowed_environment() {
     let mut rig = Rig::start("", |_, _| {}).await;
+    rig.restart().await;
+    rig.stop().await;
+    let home = rig.dir.path().join("ferric's home");
+    let marker = format!("FERRIC_REAL_CARGO={REAL_CARGO_SAMPLE}");
+    for probe in ["env", "doctor"] {
+        let observed = fs::read_to_string(home.join(format!("{probe}-observed"))).unwrap();
+        assert!(observed.lines().any(|line| line == "LC_CTYPE=C"));
+        assert_eq!(
+            observed.lines().any(|line| line == marker),
+            probe == "doctor"
+        );
+        for name in [
+            "FERRIC_PRUNE_SWEEP=",
+            "FERRIC_SPACE_FLOORS=",
+            "UNRELATED_TEST_KEY=",
+            "LC_FLEET_FIXTURE=",
+        ] {
+            assert!(!observed.lines().any(|line| line.starts_with(name)));
+        }
+    }
+}
+
+#[tokio::test]
+async fn probes_use_limited_settings_when_the_store_is_missing() {
+    let mut rig = Rig::start("", |_, _| {}).await;
+    assert_limited_probes(&mut rig, "The store is missing.").await;
+}
+
+#[tokio::test]
+async fn probes_use_limited_settings_before_store_migration() {
+    let mut original = Vec::new();
+    let mut rig = Rig::start("", |ferric, _| {
+        let path = ferric.parent().unwrap().join("fleet.db");
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(include_str!(
+                "../../../fleet-store/src/migrations/0001_init.sql"
+            ))
+            .unwrap();
+            conn.pragma_update(None, "user_version", 1).unwrap();
+        }
+        original = fs::read(path).unwrap();
+        let copy = r#"/bin/cat "$FERRIC_HOME/../fleet.db" > "$FERRIC_HOME/$1-db" || exit $?"#;
+        script(&ferric.join("bin/ferric"), &format!("{copy}\n{FERRIC}"));
+    })
+    .await;
+    assert_limited_probes(&mut rig, "The store schema is older.").await;
+    let ferric = rig.dir.path().join("ferric's home");
+    for probe in ["env", "doctor"] {
+        assert_eq!(
+            fs::read(ferric.join(format!("{probe}-db"))).unwrap(),
+            original
+        );
+    }
+}
+
+async fn assert_limited_probes(rig: &mut Rig, warning: &str) {
+    let status = rig.client.daemon_status().await.unwrap();
+    rig.stop().await;
+    assert!(status.agent_build_error.is_none());
+    let home = rig.dir.path();
+    let ferric = home.join("ferric's home");
+    let log = fs::read_to_string(home.join("stderr")).unwrap();
+    assert_eq!(log.matches(warning).count(), 1);
+    for probe in ["env", "doctor"] {
+        let observed = fs::read_to_string(ferric.join(format!("{probe}-observed"))).unwrap();
+        for expected in [
+            format!("HOME={}", home.display()),
+            format!("TMPDIR={}", home.display()),
+            format!("FERRIC_HOME={}", ferric.display()),
+            "PATH=/usr/bin:/bin".to_owned(),
+            "LANG=C".to_owned(),
+        ] {
+            assert!(observed.lines().any(|line| line == expected));
+        }
+        assert!(!observed.contains(REAL_CARGO_SAMPLE));
+        assert!(!observed.contains(KACHE_SAMPLE));
+        assert!(
+            !observed
+                .lines()
+                .filter_map(|line| line.split_once('='))
+                .any(|(name, _)| name.starts_with("LC_") || OWNER_VARIABLES.contains(&name))
+        );
+    }
+}
+
+#[tokio::test]
+async fn persisted_endpoint_setting_stays_out_of_both_probes() {
+    let mut rig = Rig::start_with_build(Some("enabled = false"), |_, _| {}, None, false).await;
+    rig.client
+        .put_endpoint(build_variable_endpoint())
+        .await
+        .unwrap();
+    let home = rig.dir.path();
+    let file = home.join("config.toml");
+    let config = fs::read_to_string(&file).unwrap();
+    let config = config.strip_suffix("enabled = false\n").unwrap();
+    fs::write(file, format!("{config}enabled = true\n")).unwrap();
+    rig.restart().await;
+    assert!(
+        rig.client
+            .daemon_status()
+            .await
+            .unwrap()
+            .agent_build_error
+            .is_none()
+    );
     rig.stop().await;
     let home = rig.dir.path().join("ferric's home");
     for probe in ["env", "doctor"] {
         let observed = fs::read_to_string(home.join(format!("{probe}-observed"))).unwrap();
-        assert_eq!(observed, "0\nunset\n");
+        assert!(!observed.contains(REAL_CARGO_SAMPLE));
+        assert!(
+            !observed
+                .lines()
+                .any(|line| line.starts_with("FERRIC_REAL_CARGO="))
+        );
+    }
+}
+
+#[tokio::test]
+async fn agent_path_omits_retired_shims_with_or_without_ferric() {
+    for enabled in [false, true] {
+        let mut rig = Rig::start_with_build(
+            Some(&format!("enabled = {enabled}")),
+            |home, _| {
+                let root = home.parent().unwrap();
+                let old_bin = root.join("build-guard/bin");
+                fs::create_dir_all(&old_bin).unwrap();
+                std::os::unix::fs::symlink(old_bin, root.join("inherited-shim-alias")).unwrap();
+                fs::write(root.join("build-guard/claude-env.sh"), "").unwrap();
+            },
+            None,
+            false,
+        )
+        .await;
+        rig.open().await.unwrap();
+        rig.stop().await;
+        let observed = fs::read_to_string(rig.dir.path().join("observed")).unwrap();
+        let expected = if enabled {
+            format!(
+                "{}:/usr/bin:/bin",
+                rig.dir.path().join("ferric's home/bin").display()
+            )
+        } else {
+            "/usr/bin:/bin".to_owned()
+        };
+        assert_eq!(observed.lines().next(), Some(expected.as_str()));
+        if enabled {
+            let path =
+                fs::read_to_string(rig.dir.path().join("ferric's home/env-input-path")).unwrap();
+            assert_eq!(path, "/usr/bin:/bin");
+        } else {
+            assert_eq!(observed.lines().nth(4), Some("unset"));
+        }
     }
 }
 
@@ -366,6 +537,7 @@ async fn disabled_build_guard_opens_acp_and_retires_slot_settings() {
         assert!(!rig.dir.path().join("ferric's home/calls").exists());
         let env = fs::read_to_string(rig.dir.path().join("observed-acp")).unwrap();
         let lines: Vec<_> = env.lines().collect();
+        assert_eq!(lines[0], "/custom");
         assert_eq!(&lines[2..6], ["unset"; 4]);
         assert_eq!(lines[11], "unset");
     }
@@ -602,28 +774,10 @@ async fn gateway_build_variables_are_reserved_only_when_enabled() {
 }
 
 async fn check_build_variable(build: &str, reserved: bool) {
-    use fleet_core::endpoint::{
-        EndpointApi, EndpointAuth, EndpointCompat, EndpointProfile, EndpointVia, SecretRef,
-    };
-
     let mut rig = Rig::start_with_build(Some(build), |_, _| {}, None, false).await;
-    let id = fleet_core::EndpointId::new();
-    rig.client
-        .put_endpoint(EndpointProfile {
-            id,
-            name: "scratch".into(),
-            api: EndpointApi::Anthropic,
-            base_url: "http://127.0.0.1:9".into(),
-            auth: EndpointAuth::Bearer {
-                secret: SecretRef("env:FERRIC_REAL_CARGO".into()),
-            },
-            headers: std::collections::BTreeMap::new(),
-            model_map: std::collections::BTreeMap::new(),
-            compat: EndpointCompat::default(),
-            via: EndpointVia::Gateway,
-        })
-        .await
-        .unwrap();
+    let profile = build_variable_endpoint();
+    let id = profile.id;
+    rig.client.put_endpoint(profile).await.unwrap();
     let opened = rig.open_at(HarnessKind::Claude, None, Some(id)).await;
     rig.stop().await;
     if !reserved {
@@ -632,10 +786,30 @@ async fn check_build_variable(build: &str, reserved: bool) {
     }
     let message = opened.unwrap_err().to_string();
     assert!(
-        message.contains("Gateway credentials cannot use an agent build variable"),
+        message.contains("The selected endpoint cannot use an agent build variable"),
         "{message}"
     );
     assert!(!rig.dir.path().join("observed").exists());
+}
+
+fn build_variable_endpoint() -> fleet_core::endpoint::EndpointProfile {
+    use fleet_core::endpoint::{
+        EndpointApi, EndpointAuth, EndpointCompat, EndpointProfile, EndpointVia, SecretRef,
+    };
+
+    EndpointProfile {
+        id: fleet_core::EndpointId::new(),
+        name: "scratch".into(),
+        api: EndpointApi::Anthropic,
+        base_url: "http://127.0.0.1:9".into(),
+        auth: EndpointAuth::Bearer {
+            secret: SecretRef("env:FERRIC_REAL_CARGO".into()),
+        },
+        headers: std::collections::BTreeMap::new(),
+        model_map: std::collections::BTreeMap::new(),
+        compat: EndpointCompat::default(),
+        via: EndpointVia::Gateway,
+    }
 }
 
 #[tokio::test]

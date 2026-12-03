@@ -1,5 +1,6 @@
 //! Environment rules shared by Fleet and the adapters that merge agent edits.
 
+use std::ffi::OsStr;
 use std::path::Path;
 
 /// Prefix of the retired Fleet build-slot variables.
@@ -46,6 +47,20 @@ pub fn old_shim(entry: &Path) -> bool {
         || entry
             .canonicalize()
             .is_ok_and(|resolved| resolved.ends_with("build-guard/bin"))
+}
+
+/// Remove retired shim entries without changing a clean `PATH`.
+pub fn retired_path_edit(path: &OsStr) -> Option<(String, Option<String>)> {
+    let mut entries: Vec<_> = std::env::split_paths(path).collect();
+    let count = entries.len();
+    entries.retain(|entry| !old_shim(entry));
+    (entries.len() != count).then(|| {
+        let path = std::env::join_paths(entries)
+            .ok()
+            .and_then(|path| path.into_string().ok())
+            .filter(|path| !path.is_empty());
+        ("PATH".to_owned(), path)
+    })
 }
 
 /// Whether the entry is an absolute executable-search directory name.

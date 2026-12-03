@@ -10,8 +10,9 @@ use std::time::Duration;
 
 use anyhow::{Context as _, ensure};
 use fleet_daemon::config::{AgentBuild, FerricInstall};
+use fleet_daemon::endpoints::{RoutingConfig, startup_env_names};
 use fleet_harness::agent_build::{
-    OLD_SLOT_PREFIX, OLD_SLOT_VARS, OWNER_VARS, STALE_VARS, valid_path_entry,
+    OLD_SLOT_PREFIX, OLD_SLOT_VARS, STALE_VARS, retired_path_edit, valid_path_entry,
 };
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncReadExt as _};
@@ -34,9 +35,10 @@ pub(crate) struct BuildSection {
 }
 
 pub(crate) async fn prepare(
-    home: &Path,
+    paths: &fleet_daemon::Paths,
     cfg: &BuildSection,
-) -> (AgentBuild, Vec<(String, Option<String>)>) {
+    routing: &RoutingConfig,
+) -> anyhow::Result<(AgentBuild, Vec<(String, Option<String>)>)> {
     for (key, value) in [("jobs", cfg.jobs), ("slots", cfg.slots)] {
         if value.is_some() {
             tracing::warn!(
@@ -53,13 +55,8 @@ pub(crate) async fn prepare(
         }))
         .collect();
     let (build, mut env) = if cfg.enabled {
-        let ferric_home = cfg
-            .ferric_home
-            .clone()
-            .or_else(|| std::env::var_os("FERRIC_HOME").map(PathBuf::from))
-            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".ferric")))
-            .unwrap_or_default();
-        match prepare_env(home, &ferric_home, cfg.incremental, &retired_slots).await {
+        let (blocked, policy_complete) = startup_env_names(paths.db.clone(), routing).await?;
+        match prepare_env(paths, cfg, &blocked, policy_complete, &retired_slots).await {
             Ok(prepared) => prepared,
             Err(error) => {
                 let error = AgentBuild::refusal(&error.to_string());
@@ -68,18 +65,55 @@ pub(crate) async fn prepare(
             }
         }
     } else {
-        (AgentBuild::Disabled, Vec::new())
+        let mut env: Vec<_> = std::env::var_os("PATH")
+            .and_then(|path| retired_path_edit(&path))
+            .into_iter()
+            .collect();
+        if std::env::var_os("CLAUDE_ENV_FILE").is_some_and(|file| {
+            let file = Path::new(&file);
+            file.ends_with("build-guard/claude-env.sh")
+                || file
+                    .canonicalize()
+                    .is_ok_and(|file| file.ends_with("build-guard/claude-env.sh"))
+        }) {
+            env.push(("CLAUDE_ENV_FILE".to_owned(), None));
+        }
+        (AgentBuild::Disabled, env)
     };
     env.extend(retired_slots.into_iter().map(|name| (name, None)));
-    (build, env)
+    Ok((build, env))
 }
 
 async fn prepare_env(
-    home: &Path,
-    ferric_home: &Path,
-    incremental: bool,
+    paths: &fleet_daemon::Paths,
+    cfg: &BuildSection,
+    blocked: &BTreeSet<String>,
+    policy_complete: bool,
     retired_slots: &BTreeSet<String>,
 ) -> anyhow::Result<(AgentBuild, Vec<(String, Option<String>)>)> {
+    for name in ["FERRIC_HOME", "PATH"] {
+        ensure!(
+            !blocked.contains(name),
+            "{name} cannot be used for ferric startup"
+        );
+    }
+    let ferric_home = cfg
+        .ferric_home
+        .clone()
+        .or_else(|| {
+            if policy_complete {
+                std::env::var_os("FERRIC_HOME").map(PathBuf::from)
+            } else {
+                None
+            }
+        })
+        .or_else(|| {
+            (!blocked.contains("HOME"))
+                .then_some("HOME")
+                .and_then(std::env::var_os)
+                .map(|home| PathBuf::from(home).join(".ferric"))
+        })
+        .unwrap_or_default();
     let expected_home = ferric_home
         .to_str()
         .filter(|path| !path.chars().any(char::is_control) && !path.contains(':'))
@@ -87,15 +121,29 @@ async fn prepare_env(
         .context("ferric home must be an absolute UTF-8 path usable in PATH")?;
     let bin = ferric_home.join("bin");
     ensure!(valid_path_entry(&bin), "invalid ferric bin path");
-    let install = FerricInstall::inspect(ferric_home)?;
+    let install = FerricInstall::inspect(&ferric_home)?;
     let daemon_path = std::env::var_os("PATH").unwrap_or_default();
     let daemon_path = std::env::join_paths(
         std::env::split_paths(&daemon_path).filter(|entry| valid_path_entry(entry)),
     )?;
     install.verify()?;
-    let output = invoke(ferric_home, &daemon_path, &["env"]).await?;
+    let output = invoke(
+        &ferric_home,
+        &daemon_path,
+        blocked,
+        policy_complete,
+        &["env"],
+    )
+    .await?;
     install.verify()?;
-    let doctor = invoke(ferric_home, &daemon_path, &["doctor", "--json"]).await?;
+    let doctor = invoke(
+        &ferric_home,
+        &daemon_path,
+        blocked,
+        policy_complete,
+        &["doctor", "--json"],
+    )
+    .await?;
     ensure!(output.status.success(), "ferric env did not succeed");
     let Env {
         home: reported_home,
@@ -120,14 +168,14 @@ async fn prepare_env(
     )?
     .into_string()
     .map_err(|_| anyhow::anyhow!("PATH is not UTF-8"))?;
-    let file = home.join("claude-env.sh");
+    let file = paths.home.join("claude-env.sh");
     write_claude_env(
-        home,
+        &paths.home,
         &file,
         expected_home,
         &path,
         jobs,
-        incremental,
+        cfg.incremental,
         retired_slots,
     )?;
     let mut env = vec![
@@ -146,7 +194,7 @@ async fn prepare_env(
             ),
         ),
     ];
-    if !incremental {
+    if !cfg.incremental {
         env.push(("CARGO_INCREMENTAL".to_owned(), Some("0".to_owned())));
     }
     for &name in STALE_VARS {
@@ -155,15 +203,30 @@ async fn prepare_env(
     Ok((AgentBuild::Ferric(install), env))
 }
 
-async fn invoke(home: &Path, path: &OsStr, args: &[&str]) -> anyhow::Result<Output> {
+async fn invoke(
+    home: &Path,
+    path: &OsStr,
+    blocked: &BTreeSet<String>,
+    policy_complete: bool,
+    args: &[&str],
+) -> anyhow::Result<Output> {
     let output = async {
-        let allowed = std::env::vars_os().filter(|(name, _)| {
-            name.to_str().is_some_and(|name| {
-                matches!(name, "HOME" | "TMPDIR" | "LANG")
-                    || name.starts_with("LC_")
-                    || OWNER_VARS.contains(&name)
-            })
-        });
+        let locale: &[&str] = if policy_complete {
+            &["LC_ALL", "LC_CTYPE"]
+        } else {
+            &[]
+        };
+        let doctor: &[&str] = if policy_complete && args == ["doctor", "--json"] {
+            &["FERRIC_REAL_CARGO", "FERRIC_KACHE"]
+        } else {
+            &[]
+        };
+        let allowed = ["HOME", "TMPDIR", "LANG"]
+            .into_iter()
+            .chain(locale.iter().copied())
+            .chain(doctor.iter().copied())
+            .filter(|name| !blocked.contains(*name))
+            .filter_map(|name| std::env::var_os(name).map(|value| (name, value)));
         let mut child = Command::new(home.join("bin/ferric"))
             .args(args)
             .env_clear()

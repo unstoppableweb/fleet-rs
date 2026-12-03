@@ -13,7 +13,7 @@ use fleet_core::endpoint::EndpointApi;
 use fleet_core::model::HarnessKind;
 use fleet_core::{Capabilities, EndpointId, OperationId, Timestamp};
 use fleet_harness::acp::{AcpFailure, ForkDiscard};
-use fleet_harness::agent_build::valid_path_entry;
+use fleet_harness::agent_build::{retired_path_edit, valid_path_entry};
 use fleet_harness::endpoint::{GatewayEnvNames, ResolvedAuth, ResolvedEndpoint};
 use fleet_harness::{
     AgentInfo, EventSink, HarnessDriver, HarnessError, HarnessSession, ListChanged, SessionSpec,
@@ -480,9 +480,13 @@ pub(crate) fn launch_env(
                 .ok_or_else(|| HarnessError::Unavailable("Cannot join custom ACP PATH".into()))?;
                 Some(path)
             }
+            ("PATH", _, Some(_), None) => continue,
             _ => value.clone(),
         };
         env.push((key.clone(), value));
+    }
+    if ferric_bin.is_none() {
+        env.extend(agent_path.and_then(|path| retired_path_edit(path.as_ref())));
     }
     if gemini && let Some(endpoint) = endpoint {
         if endpoint.api != EndpointApi::Gemini || matches!(endpoint.auth, ResolvedAuth::None) {

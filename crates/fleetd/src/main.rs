@@ -162,8 +162,9 @@ async fn run(args: Args) -> anyhow::Result<()> {
     // a person wrote disables a limit or overflows a timer.
     let mut daemon_config = file_config.daemon_config();
     env!("FLEET_BUILD_ID_RESOLVED").clone_into(&mut daemon_config.build_id);
+    let mut routing = file_config.routing();
     (daemon_config.agent_build, daemon_config.agent_env) =
-        build_guard::prepare(&paths.home, &file_config.agents.build).await;
+        build_guard::prepare(&paths, &file_config.agents.build, &routing).await?;
     let drivers = config::build_drivers(
         &file_config,
         &paths.home,
@@ -172,7 +173,6 @@ async fn run(args: Args) -> anyhow::Result<()> {
         &daemon_config,
     )?;
     tracing::info!(drivers = ?drivers.names, "harness drivers registered");
-    let mut routing = file_config.routing();
     if !drivers.antigravity_routing {
         routing.antigravity_account_proxy = None;
     }

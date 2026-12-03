@@ -4010,7 +4010,7 @@ async fn restart_cleanup_closes_only_the_known_child_on_an_acp_endpoint() {
 
     let (restarted, supervisor) = driver(vec![agent]);
     let check: fleet_harness::spi::OpenCheck =
-        Arc::new(|| Err(HarnessError::Unavailable("build check refused".into())));
+        Arc::new(|| Err(HarnessError::InvalidSetting("build check refused".into())));
     let inherit = EnvInherit::default();
     let launch = || fleet_harness::spi::ForkLaunch {
         endpoint: Some(&route),
@@ -4020,7 +4020,7 @@ async fn restart_cleanup_closes_only_the_known_child_on_an_acp_endpoint() {
     };
     let refused = restarted.discard_fork(&source, &child, launch()).await;
     assert!(
-        matches!(refused, Err(HarnessError::Unavailable(reason)) if reason == "build check refused")
+        matches!(refused, Err(HarnessError::InvalidSetting(reason)) if reason == "build check refused")
     );
     assert_eq!(supervisor.spawned_total(), 0);
 

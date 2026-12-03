@@ -268,15 +268,15 @@ impl CodexDriver {
 
     /// Applies the daemon's agent build environment and prerequisite to discovery.
     #[must_use]
-    pub fn with_guarded_discovery(
+    pub fn with_discovery_env(
         mut self,
         env: &[(String, Option<String>)],
         inherited: &EnvInherit,
-        check: OpenCheck,
+        check: Option<OpenCheck>,
     ) -> Self {
         self.discovery = Arc::new(ModelDiscovery {
             profile: discovery_profile(&self.cfg, env, inherited),
-            check: Some(check),
+            check,
         });
         self
     }

@@ -593,19 +593,14 @@ async fn open_session_inner(
         .filter(|map| !map.is_empty())
         .map(|map| Arc::new(map.clone()));
     let launch_env = agent_launch_env(&env);
-    if !matches!(agent_build, AgentBuild::Disabled)
-        && endpoint
-            .as_ref()
-            .and_then(crate::endpoints::Prepared::gateway_credential_env)
-            .is_some_and(reserved_var)
-    {
+    if let Err(error) = check_build_route(agent_build, endpoint.as_ref()) {
         return fail(
             &env,
             handoff.map_or(session, |_| starting.clone()),
             emitter,
             on_failure,
             Some(SessionState::Starting),
-            ServiceError::invalid("Gateway credentials cannot use an agent build variable"),
+            ServiceError::invalid(error),
         )
         .await;
     }
@@ -2026,6 +2021,32 @@ async fn persist_failed_open(
         .await?;
     env.bus().publish(EventBody::SessionUpserted(session));
     Ok(())
+}
+
+fn check_build_route(
+    build: &AgentBuild,
+    endpoint: Option<&crate::endpoints::Prepared>,
+) -> Result<(), &'static str> {
+    if !matches!(build, AgentBuild::Disabled)
+        && endpoint
+            .and_then(crate::endpoints::Prepared::gateway_credential_env)
+            .is_some_and(reserved_var)
+    {
+        return Err("The selected endpoint cannot use an agent build variable");
+    }
+    Ok(())
+}
+
+pub(super) fn recovery_open_check(
+    build: &AgentBuild,
+    endpoint: Option<&crate::endpoints::Prepared>,
+) -> Option<fleet_harness::spi::OpenCheck> {
+    match check_build_route(build, endpoint) {
+        Ok(()) => build.open_check(),
+        Err(reason) => Some(Arc::new(move || {
+            Err(HarnessError::InvalidSetting(reason.into()))
+        })),
+    }
 }
 
 pub(super) fn agent_launch_env(env: &Env) -> Vec<(String, Option<String>)> {

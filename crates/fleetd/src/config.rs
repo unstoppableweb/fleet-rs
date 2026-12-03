@@ -601,14 +601,11 @@ pub(crate) fn build_drivers(
 
     if cfg.codex.enabled {
         let codex = codex_config(&cfg.codex, home, swept);
-        let mut driver = CodexDriver::with_supervisor(codex, supervisor.clone());
-        if let Some(check) = daemon.agent_build.open_check() {
-            driver = driver.with_guarded_discovery(
-                &daemon.agent_env,
-                &daemon.agent_build.env_inherit(),
-                check,
-            );
-        }
+        let driver = CodexDriver::with_supervisor(codex, supervisor.clone()).with_discovery_env(
+            &daemon.agent_env,
+            &daemon.agent_build.env_inherit(),
+            daemon.agent_build.open_check(),
+        );
         registry = registry.with(Arc::new(driver));
         names.push("codex".to_owned());
     }
@@ -1161,7 +1158,11 @@ esac
         );
         let mut spec = SessionSpec::new(SessionId::new(), HarnessKind::Acp, home.path().into());
         spec.harness.agent = Some(ANTIGRAVITY_ID.into());
-        let (agent_build, env) = crate::build_guard::prepare(home.path(), &cfg.agents.build).await;
+        let paths = fleet_daemon::Paths::new(home.path());
+        let (agent_build, env) =
+            crate::build_guard::prepare(&paths, &cfg.agents.build, &cfg.routing())
+                .await
+                .unwrap();
         assert!(
             matches!(agent_build, AgentBuild::Ferric(_)),
             "{agent_build:?}"

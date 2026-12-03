@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 struct ForkCleanupDriver {
     setup_failures: AtomicUsize,
     attempts: AtomicUsize,
+    launches: AtomicUsize,
     closes: AtomicUsize,
     unknown: bool,
     unsupported: bool,
@@ -32,7 +33,9 @@ impl ForkCleanupDriver {
             );
             assert!(check.is_some());
         }
-        fleet_harness::spi::check_admission(check)
+        fleet_harness::spi::check_admission(check)?;
+        self.launches.fetch_add(1, Ordering::Relaxed);
+        Ok(())
     }
 }
 
@@ -211,7 +214,7 @@ async fn checked_fork(
         WriteCmd::ReserveFork {
             child,
             source,
-            endpoint: None,
+            endpoint: env.load(source).await.unwrap().endpoint,
         },
         WriteCmd::ChangeAcpOperation {
             key: key.clone(),
@@ -281,6 +284,97 @@ async fn cold_close_and_checked_fork_use_guarded_launch_settings() {
         .unwrap();
     let error = env.discard_native_fork(&reservation).await.unwrap_err();
     assert!(error.message.contains("ferric setup"));
+    assert_eq!(driver.closes.load(Ordering::Relaxed), 0);
+    kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn recovery_checks_the_endpoint_before_a_new_launch() {
+    use fleet_core::endpoint::{
+        EndpointApi, EndpointAuth, EndpointCompat, EndpointProfile, EndpointVia, SecretRef,
+    };
+
+    const SETTING: &str = "FERRIC_REAL_CARGO";
+    const SAMPLE: &str = "fleet-recovery-fixture";
+    const TEST: &str =
+        "sessions::acp::recovery_tests::recovery_checks_the_endpoint_before_a_new_launch";
+    if !std::env::var(SETTING).is_ok_and(|value| value == SAMPLE) {
+        let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST])
+            .env(SETTING, SAMPLE)
+            .output()
+            .await
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}"
+        );
+        return;
+    }
+
+    let driver = Arc::new(ForkCleanupDriver {
+        guarded: true,
+        ..Default::default()
+    });
+    let (_dir, kernel, mut row, key) = recovery_rig(Arc::clone(&driver)).await;
+    let endpoint = fleet_core::EndpointId::new();
+    kernel
+        .deps
+        .endpoints
+        .put(EndpointProfile {
+            id: endpoint,
+            name: "fixture".into(),
+            api: EndpointApi::Anthropic,
+            base_url: "http://127.0.0.1:9".into(),
+            auth: EndpointAuth::Bearer {
+                secret: SecretRef(format!("env:{SETTING}").into()),
+            },
+            headers: BTreeMap::new(),
+            model_map: BTreeMap::new(),
+            compat: EndpointCompat::default(),
+            via: EndpointVia::Gateway,
+        })
+        .await
+        .unwrap();
+    let env = &kernel.sessions.env;
+    row.endpoint = Some(endpoint);
+    env.store()
+        .write(WriteCmd::UpsertSession(row.clone()))
+        .await
+        .unwrap();
+    let (child, _, pin) = checked_fork(env, row.id, &key, false).await;
+    drop(pin);
+    let reservation = env
+        .store()
+        .read(move |conn| forks::reservation(conn, child))
+        .await
+        .unwrap()
+        .unwrap();
+
+    let record = OperationRecord {
+        generation: uuid::Uuid::nil(),
+        endpoint: Some(endpoint),
+        operation: acp_lifecycle::Operation {
+            session: row.id,
+            attempt: OperationId::new(),
+            kind: OperationKind::Close,
+            state: OperationState::Failed {
+                reason: "synthetic failure".into(),
+                settled: true,
+            },
+            reply_deadline: None,
+        },
+    };
+    for result in [
+        env.retry_cold_acp_close(row, key, record).await,
+        env.discard_native_fork(&reservation).await,
+    ] {
+        let error = result.unwrap_err();
+        assert_eq!(error.code, fleet_protocol::error::ErrorCode::InvalidRequest);
+        assert!(error.message.contains("agent build variable"));
+    }
+    assert_eq!(driver.launches.load(Ordering::Relaxed), 0);
     assert_eq!(driver.closes.load(Ordering::Relaxed), 0);
     kernel.shutdown().await;
 }
