@@ -6566,7 +6566,7 @@ and `ExitPlanMode`; actual question forms still require a person. The
 `permission_auto_approved` notice is generic and contains no command text.
 A running delegate keeps its mode after its parent is downgraded.
 An oversized reject-only permission request can receive a JSON-RPC internal error instead of `cancelled`.
-A duplicate permission request can wait for its cancellation reply while the event sink is full.
+A duplicate permission request is answered when the event sink takes its cancellation.
 
 For other ACP agents:
 
