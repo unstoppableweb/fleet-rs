@@ -1,0 +1,10 @@
+/target/
+/references/
+.DS_Store
+*.profraw
+/.fleet-dev/
+.claude/worktrees/
+
+# Local red-green scratch tests: never committed (AGENTS.md, "Test policy").
+crates/*/tests/scratch_*.rs
+crates/*/tests/scratch/

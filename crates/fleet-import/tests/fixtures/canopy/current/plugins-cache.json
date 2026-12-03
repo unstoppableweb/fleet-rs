@@ -1,0 +1,81 @@
+{
+  "version": 2,
+  "lastRefreshed": "2026-01-01T00:00:00.000Z",
+  "marketplaces": [
+    {
+      "id": "example-market",
+      "name": "Example Market",
+      "description": "d",
+      "sourceType": "github",
+      "sourceUrl": "https://example.test/org/example-market",
+      "installLocation": "/nowhere",
+      "lastUpdated": "x",
+      "pluginCount": 3,
+      "providerStatus": {},
+      "validProviders": [
+        "claude"
+      ],
+      "plugins": [
+        {
+          "name": "helper",
+          "description": "h",
+          "version": "1.0.0",
+          "author": "a",
+          "category": "c",
+          "homepage": "",
+          "sourcePath": "./plugins/helper",
+          "marketplaceId": "example-market",
+          "externalSource": null,
+          "facets": {
+            "claude": {}
+          }
+        },
+        {
+          "name": "remote-tool",
+          "sourcePath": "",
+          "marketplaceId": "example-market",
+          "externalSource": {
+            "source": "git-subdir",
+            "url": "https://example.test/org/remote-tool.git",
+            "path": "plugins/tool",
+            "ref": "v1.2.0",
+            "sha": "abc"
+          }
+        },
+        {
+          "name": "escapes",
+          "sourcePath": "../outside",
+          "marketplaceId": "example-market",
+          "externalSource": null
+        }
+      ]
+    },
+    {
+      "id": "second-market",
+      "name": "Second Market",
+      "sourceType": "github",
+      "sourceUrl": "https://example.test/org/second",
+      "plugins": []
+    },
+    {
+      "id": "codex-local",
+      "name": "Codex local",
+      "sourceType": "codex",
+      "sourceUrl": "codex-local",
+      "plugins": [
+        {
+          "name": "codex-only",
+          "sourcePath": "/x/y",
+          "marketplaceId": "codex-local"
+        }
+      ]
+    },
+    {
+      "id": "builtin/app",
+      "name": "Built in",
+      "sourceType": "builtin",
+      "sourceUrl": "builtin:app",
+      "plugins": []
+    }
+  ]
+}

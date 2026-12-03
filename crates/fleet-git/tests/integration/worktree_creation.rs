@@ -1,0 +1,442 @@
+//! Slow checkouts, interrupted adds, and recovery of git's initialization lock.
+#![cfg(unix)]
+use crate::common;
+
+use std::time::Duration;
+
+use anyhow::{Context as _, Result, bail};
+use common::{add_wt, commit_file, fake_git, fixture, git, test_runner_with};
+use fleet_git::{GitError, Priority, worktree};
+
+const P: Priority = Priority::Interactive;
+const BASE: &str = "refs/remotes/origin/main";
+const SIGNAL_WAIT: Duration = Duration::from_mins(5);
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn checkout_longer_than_sixty_seconds_succeeds() -> Result<()> {
+    let fx = fixture().await?;
+    let bin = fake_git(
+        fx.tmp.path(),
+        "case \"$*\" in *\" worktree add \"*) sleep 61;; esac\nexec git \"$@\"",
+    )?;
+    let runner = test_runner_with(|c| c.git_bin = bin);
+    let path = fx.path("wt/slow");
+    worktree::add(&runner, &fx.mirror, &path, "fleet/slow", BASE, P).await?;
+    assert!(path.join("README").exists());
+    Ok(())
+}
+
+async fn interrupted_add(mode: &str, existing: bool) -> Result<()> {
+    let fx = fixture().await?;
+    let path = fx.path("wt/interrupted");
+    let original_tip = git(&fx.mirror, &["rev-parse", BASE])?;
+    if existing {
+        git(&fx.mirror, &["branch", "fleet/interrupted", BASE])?;
+    }
+    let keep_oid = if mode == "move" {
+        commit_file(&fx.source, "later")?;
+        fleet_git::mirror::fetch(&fx.runner, &fx.mirror, P).await?;
+        git(&fx.mirror, &["rev-parse", BASE])?
+    } else {
+        String::new()
+    };
+    let preserve = existing || matches!(mode, "move" | "referenced" | "symbolic");
+    // Make real git metadata and a checkout, then model a crash during checkout.
+    let body = r#"
+case "$*" in *" worktree add "*)
+    git "$@" || exit $?
+    git --git-dir="$MIRROR" worktree lock --reason initializing "$CHECKOUT" || exit $?
+    case "$MODE" in cancel|timeout)
+        sleep 300 & echo $! > "$HELPER"
+        echo $$ > "$STARTED"
+        wait
+        exit 1;;
+    esac
+    echo $$ > "$STARTED"
+    case "$MODE" in
+        fail) exit 1;;
+        move) git --git-dir="$MIRROR" update-ref refs/heads/fleet/interrupted "$KEEP_OID"; exit 1;;
+        symbolic) git --git-dir="$MIRROR" symbolic-ref refs/heads/fleet/interrupted refs/remotes/origin/main; exit 1;;
+        referenced) git --git-dir="$MIRROR" symbolic-ref refs/heads/alias refs/heads/fleet/interrupted; exit 1;;
+        *) exit 1;;
+    esac
+    echo late > "$CHECKOUT/late"
+    exit 1;;
+esac
+exec git "$@"
+"#;
+    let bin = fake_git(fx.tmp.path(), body)?;
+    let started = fx.path("started");
+    let runner = test_runner_with(|c| {
+        c.git_bin = bin;
+        // The timeout mode waits for the wrapper to hang at checkout, so its
+        // bound must sit well above the real git work and any host stall.
+        c.long_timeout = Duration::from_secs(if mode == "timeout" { 60 } else { 120 });
+        c.default_timeout = Duration::from_secs(30);
+        c.extra_env = vec![
+            ("MIRROR".into(), fx.mirror.as_os_str().to_owned()),
+            ("CHECKOUT".into(), path.as_os_str().to_owned()),
+            ("STARTED".into(), started.as_os_str().to_owned()),
+            ("MODE".into(), mode.into()),
+            ("KEEP_OID".into(), keep_oid.clone().into()),
+            ("HELPER".into(), fx.path("helper").into_os_string()),
+        ];
+    });
+    let task = tokio::spawn({
+        let (runner, mirror, path) = (runner.clone(), fx.mirror.clone(), path.clone());
+        async move {
+            if existing {
+                worktree::add_existing_branch(&runner, &mirror, &path, "fleet/interrupted", P).await
+            } else {
+                worktree::add(
+                    &runner,
+                    &mirror,
+                    &path,
+                    "fleet/interrupted",
+                    &original_tip,
+                    P,
+                )
+                .await
+            }
+        }
+    });
+    tokio::time::timeout(SIGNAL_WAIT, async {
+        while !started.exists() && !task.is_finished() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    assert!(started.exists(), "wrapper must reach checkout");
+    if mode == "cancel" {
+        task.abort();
+        let Err(error) = task.await else {
+            bail!("checkout was not cancelled")
+        };
+        assert!(error.is_cancelled());
+    } else {
+        let err = task.await?.err().context("checkout should fail")?;
+        if mode == "timeout" {
+            assert!(matches!(err, GitError::Timeout { .. }), "{err:?}");
+        }
+    }
+    // The background creator holds the repo lock through rollback. Acquiring
+    // it is the completion signal, without repeatedly starting Git during cleanup.
+    let _rollback_done = tokio::time::timeout(SIGNAL_WAIT, runner.lock_repo(&fx.mirror)).await?;
+    let entries = worktree::list(&runner, &fx.mirror, P).await?;
+    let branch_exists = git(
+        &fx.mirror,
+        &["rev-parse", "--verify", "refs/heads/fleet/interrupted"],
+    )
+    .is_ok();
+    assert!(!path.exists(), "rollback must remove the partial checkout");
+    assert!(
+        !entries.iter().any(|entry| entry.path == path),
+        "rollback must remove the partial worktree: {entries:?}"
+    );
+    assert_eq!(
+        branch_exists, preserve,
+        "rollback must preserve an existing branch and remove one it created"
+    );
+    if mode == "move" {
+        assert_eq!(
+            git(&fx.mirror, &["rev-parse", "refs/heads/fleet/interrupted"])?,
+            keep_oid
+        );
+    }
+    if matches!(mode, "cancel" | "timeout") {
+        let pid = std::fs::read_to_string(fx.path("helper"))?;
+        tokio::time::timeout(SIGNAL_WAIT, async {
+            while std::process::Command::new("kill")
+                .args(["-0", pid.trim()])
+                .output()
+                .is_ok_and(|o| o.status.success())
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_creation_rolls_back() -> Result<()> {
+    interrupted_add("fail", false).await
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn timed_out_creation_rolls_back() -> Result<()> {
+    interrupted_add("timeout", false).await
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_creation_rolls_back() -> Result<()> {
+    interrupted_add("cancel", false).await
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_reattach_keeps_existing_branch() -> Result<()> {
+    interrupted_add("fail", true).await
+}
+
+#[tokio::test]
+async fn missing_initializing_checkout_is_recovered() -> Result<()> {
+    let fx = fixture().await?;
+    let path = add_wt(&fx, "debris").await?;
+    git(
+        &fx.mirror,
+        &[
+            "worktree",
+            "lock",
+            "--reason",
+            "initializing",
+            path.to_str().context("UTF-8 path")?,
+        ],
+    )?;
+    std::fs::remove_dir_all(&path)?;
+    worktree::add_existing_branch(&fx.runner, &fx.mirror, &path, "fleet/debris", P).await?;
+    assert!(path.join("README").exists());
+    assert_eq!(worktree::list_admin_dirs(&fx.mirror).await?.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn branch_retry_recovers_a_missing_checkout_at_another_path() -> Result<()> {
+    let fx = fixture().await?;
+    let old = add_wt(&fx, "old-debris").await?;
+    git(
+        &fx.mirror,
+        &[
+            "worktree",
+            "lock",
+            "--reason",
+            "initializing",
+            old.to_str().context("UTF-8 path")?,
+        ],
+    )?;
+    std::fs::remove_dir_all(&old)?;
+    let path = fx.path("wt/retry");
+    worktree::add_existing_branch(&fx.runner, &fx.mirror, &path, "fleet/old-debris", P).await?;
+    assert!(path.join("README").exists());
+    assert_eq!(worktree::list_admin_dirs(&fx.mirror).await?.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn recovery_preserves_deliberate_locks_and_existing_directories() -> Result<()> {
+    let fx = fixture().await?;
+    let path = add_wt(&fx, "portable").await?;
+    git(
+        &fx.mirror,
+        &[
+            "worktree",
+            "lock",
+            "--reason",
+            "portable disk",
+            path.to_str().context("UTF-8 path")?,
+        ],
+    )?;
+    std::fs::remove_dir_all(&path)?;
+    let error = worktree::add_existing_branch(&fx.runner, &fx.mirror, &path, "fleet/portable", P)
+        .await
+        .err()
+        .context("deliberate lock should refuse recovery")?;
+    assert!(error.to_string().contains("deliberately locked"), "{error}");
+    let entries = worktree::list(&fx.runner, &fx.mirror, P).await?;
+    assert!(
+        entries
+            .iter()
+            .any(|e| e.path == path && e.locked.as_deref() == Some("portable disk"))
+    );
+    std::fs::create_dir_all(&path)?;
+    std::fs::write(path.join("precious"), "keep")?;
+    assert!(matches!(
+        worktree::add_existing_branch(&fx.runner, &fx.mirror, &path, "fleet/portable", P).await,
+        Err(GitError::PathExists(_))
+    ));
+    assert_eq!(std::fs::read_to_string(path.join("precious"))?, "keep");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rollback_preserves_a_moved_branch() -> Result<()> {
+    interrupted_add("move", false).await
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rollback_preserves_a_branch_referenced_by_a_symbolic_ref() -> Result<()> {
+    interrupted_add("referenced", false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rollback_preserves_a_branch_changed_to_a_symbolic_ref() -> Result<()> {
+    interrupted_add("symbolic", false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_moving_base_does_not_leave_a_new_branch() -> Result<()> {
+    let fx = fixture().await?;
+    let old = git(&fx.mirror, &["rev-parse", BASE])?;
+    commit_file(&fx.source, "new-base")?;
+    fleet_git::mirror::fetch(&fx.runner, &fx.mirror, P).await?;
+    let next = git(&fx.mirror, &["rev-parse", BASE])?;
+    git(&fx.mirror, &["update-ref", BASE, &old])?;
+    let path = fx.path("wt/moving");
+    let bin = fake_git(
+        fx.tmp.path(),
+        r#"
+case "$*" in *" branch "*) git --git-dir="$MIRROR" update-ref "$BASE_REF" "$NEXT_OID" || exit $?;; esac
+case "$*" in *" worktree add "*)
+    git "$@" || exit $?
+    git --git-dir="$MIRROR" worktree lock --reason initializing "$CHECKOUT" || exit $?
+    exit 1;;
+esac
+exec git "$@"
+"#,
+    )?;
+    let runner = test_runner_with(|c| {
+        c.git_bin = bin;
+        c.extra_env = vec![
+            ("MIRROR".into(), fx.mirror.as_os_str().to_owned()),
+            ("CHECKOUT".into(), path.as_os_str().to_owned()),
+            ("BASE_REF".into(), BASE.into()),
+            ("NEXT_OID".into(), next.into()),
+        ];
+    });
+    assert!(
+        worktree::add(&runner, &fx.mirror, &path, "fleet/moving", BASE, P)
+            .await
+            .is_err()
+    );
+    assert!(!path.exists());
+    assert_eq!(worktree::list_admin_dirs(&fx.mirror).await?.len(), 0);
+    assert!(
+        git(
+            &fx.mirror,
+            &["rev-parse", "--verify", "refs/heads/fleet/moving"]
+        )
+        .is_err(),
+        "the branch created from the new base must be removed"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_cancellation_before_spawn_preserves_a_deliberate_lock() -> Result<()> {
+    let fx = fixture().await?;
+    let path = add_wt(&fx, "protected").await?;
+    git(
+        &fx.mirror,
+        &[
+            "worktree",
+            "lock",
+            "--reason",
+            "portable disk",
+            path.to_str().context("UTF-8 path")?,
+        ],
+    )?;
+    std::fs::remove_dir_all(&path)?;
+    let started = fx.path("holding");
+    let release = fx.path("release");
+    let bin = fake_git(
+        fx.tmp.path(),
+        r#"
+case "$*" in *fleet-test-hold*)
+    touch "$HOLD_STARTED"
+    while [ ! -e "$HOLD_RELEASE" ]; do sleep 0.01; done
+    exit 0;;
+esac
+exec git "$@"
+"#,
+    )?;
+    let runner = test_runner_with(|c| {
+        c.git_bin = bin;
+        c.max_concurrency = 1;
+        c.default_timeout = Duration::from_secs(120);
+        c.extra_env = vec![
+            ("HOLD_STARTED".into(), started.as_os_str().to_owned()),
+            ("HOLD_RELEASE".into(), release.as_os_str().to_owned()),
+        ];
+    });
+    let hold = tokio::spawn({
+        let runner = runner.clone();
+        async move {
+            runner
+                .run(fleet_git::GitCall::new(["fleet-test-hold"]))
+                .await
+        }
+    });
+    tokio::time::timeout(SIGNAL_WAIT, async {
+        while !started.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    let add = tokio::spawn({
+        let (runner, mirror, path) = (runner.clone(), fx.mirror.clone(), path.clone());
+        async move { worktree::add_existing_branch(&runner, &mirror, &path, "fleet/protected", P).await }
+    });
+    tokio::time::timeout(SIGNAL_WAIT, async {
+        while runner.stats().queued.iter().sum::<usize>() == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    add.abort();
+    let Err(cancelled) = add.await else {
+        bail!("add must be cancelled")
+    };
+    assert!(cancelled.is_cancelled());
+    std::fs::write(&release, "")?;
+    hold.await??;
+    // The creator retains this lock through rollback; taking it is the barrier.
+    let _guard = tokio::time::timeout(SIGNAL_WAIT, runner.lock_repo(&fx.mirror)).await?;
+    let entries = worktree::list(&runner, &fx.mirror, P).await?;
+    assert!(
+        entries
+            .iter()
+            .any(|e| e.path == path && e.locked.as_deref() == Some("portable disk")),
+        "cancellation must preserve the old lock: {entries:?}"
+    );
+    assert!(
+        git(
+            &fx.mirror,
+            &["rev-parse", "--verify", "refs/heads/fleet/protected"]
+        )
+        .is_ok()
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_tip_lookup_rolls_back_the_created_branch() -> Result<()> {
+    let fx = fixture().await?;
+    let path = fx.path("wt/lookup");
+    let failed = fx.path("failed-lookup");
+    let bin = fake_git(
+        fx.tmp.path(),
+        r#"
+case "$*" in *" rev-parse --verify refs/heads/fleet/lookup")
+    if [ ! -e "$FAILED_LOOKUP" ]; then touch "$FAILED_LOOKUP"; exit 1; fi;;
+esac
+exec git "$@"
+"#,
+    )?;
+    let runner = test_runner_with(|c| {
+        c.git_bin = bin;
+        c.extra_env = vec![("FAILED_LOOKUP".into(), failed.as_os_str().to_owned())];
+    });
+    assert!(
+        worktree::add(&runner, &fx.mirror, &path, "fleet/lookup", BASE, P)
+            .await
+            .is_err()
+    );
+    assert!(failed.exists(), "tip lookup must have failed");
+    assert!(!path.exists());
+    assert_eq!(worktree::list_admin_dirs(&fx.mirror).await?.len(), 0);
+    assert!(
+        git(
+            &fx.mirror,
+            &["rev-parse", "--verify", "refs/heads/fleet/lookup"]
+        )
+        .is_err(),
+        "a tip lookup failure must not leave the new branch behind"
+    );
+    Ok(())
+}

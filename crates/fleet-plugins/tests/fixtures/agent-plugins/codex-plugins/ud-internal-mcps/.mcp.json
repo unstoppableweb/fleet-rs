@@ -1,0 +1,36 @@
+{
+  "mcpServers": {
+    "demo-notes-mcp-staging": {
+      "command": "npm",
+      "args": ["run", "demo-notes-mcp", "--", "stdio", "--env=staging"]
+    },
+    "demo-notes-mcp-sandbox": {
+      "command": "npm",
+      "args": ["run", "demo-notes-mcp", "--", "stdio", "--env=sandbox"]
+    },
+    "demo-notes-mcp-prod": {
+      "command": "npm",
+      "args": ["run", "demo-notes-mcp", "--", "stdio", "--env=prod"]
+    },
+    "demo-files-mcp-test": {
+      "command": "npm",
+      "args": [
+        "run",
+        "demo-files-mcp",
+        "--",
+        "stdio",
+        "--project-id=example-test"
+      ]
+    },
+    "demo-files-mcp-prod": {
+      "command": "npm",
+      "args": [
+        "run",
+        "demo-files-mcp",
+        "--",
+        "stdio",
+        "--project-id=example-prod"
+      ]
+    }
+  }
+}

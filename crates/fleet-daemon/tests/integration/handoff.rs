@@ -1,0 +1,7220 @@
+//! Harness handoff contracts: the next unconditional
+//! turn applies a queued handoff; a target that does not open keeps the old
+//! harness (Q3 A); background work is refused without force and reported
+//! with it (Q8 B); a handoff never raises authority (#182); a return resumes
+//! the earlier conversation (Q7 B); cancel and conditional sends leave it.
+//!
+//! Two drivers: the fake harness as itself, and a second fake that reports
+//! the Claude kind. Both record every open and every turn input.
+
+#![expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "integration tests: a failed step should panic with its message"
+)]
+
+use crate::test_tempdir as tempfile;
+
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use fleet_core::event::{ContentBlock, EventKind, Item, ItemBody, Role, TurnInput};
+use fleet_core::handoff::{HandoffFailure, TransitionOutcome};
+use fleet_core::model::{
+    HarnessKind, HarnessRef, NativeRef, PermissionMode, Session, SessionState,
+};
+use fleet_core::{Change, SessionId, TurnId};
+use fleet_daemon::bus::Delivery;
+use fleet_daemon::ctx::RequestCtx;
+use fleet_daemon::{DaemonConfig, DriverRegistry, Kernel, Paths, ServiceError};
+use fleet_harness::fake::{FakeConfig, FakeDriver};
+use fleet_harness::{EventSink, HarnessDriver, HarnessError, HarnessSession, SessionSpec};
+use fleet_proc::Supervisor;
+use fleet_protocol::event::{EventBody, SubscriptionFilter};
+use fleet_protocol::request::CreateSession;
+use fleet_protocol::{HandoffChange, PageRequest};
+use parking_lot::Mutex;
+use tempfile::TempDir;
+
+const WAIT: Duration = Duration::from_secs(20);
+
+#[tokio::test]
+async fn hidden_interrupted_handoff_keeps_reopen_tab_guidance() {
+    let rig = rig().await;
+    let mut row = rig.create().await;
+    rig.kernel.sessions.park(row.id).await.unwrap();
+    row = rig.get(row.id).await;
+    row.hidden = true;
+    row.handoff = Some(Box::new(fleet_core::handoff::Handoff {
+        applying: Some(fleet_core::ItemId::new()),
+        ..Default::default()
+    }));
+    rig.kernel
+        .deps
+        .store
+        .write(fleet_store::WriteCmd::UpsertSession(row.clone()))
+        .await
+        .unwrap();
+    let error = rig.turn(row.id, "synthetic turn").await.unwrap_err();
+    assert_eq!(error.code, fleet_protocol::error::ErrorCode::Conflict);
+    assert!(error.message.contains("reopen its tab first"), "{error}");
+    let error = rig
+        .kernel
+        .sessions
+        .resume(
+            &RequestCtx::internal(),
+            row.id,
+            fleet_protocol::StopScope::Session,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, fleet_protocol::error::ErrorCode::Conflict);
+    assert!(error.message.contains("reopen its tab first"), "{error}");
+    assert_eq!(rig.get(row.id).await, row);
+    rig.kernel.shutdown().await;
+}
+
+type HistoryExitGate = (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+);
+
+#[derive(Debug, Clone)]
+struct Open {
+    kind: HarnessKind,
+    resume: Option<NativeRef>,
+    model: Option<String>,
+    mode: PermissionMode,
+}
+
+#[derive(Debug, Default)]
+struct Log {
+    record_routes: bool,
+    safe_mentions: Arc<AtomicBool>,
+    opens: Mutex<Vec<Open>>,
+    inputs: Mutex<Vec<(HarnessKind, TurnInput)>>,
+    /// The next turn start is definitely refused (nothing was sent).
+    refuse_next: AtomicBool,
+    /// The next opened session reports a standing model fault at open.
+    model_fault_at_open: AtomicBool,
+    /// Harness sessions open now, and the most ever open at once.
+    live: AtomicUsize,
+    max_live: AtomicUsize,
+    /// Fleet tools come over the HTTP route (a token per harness), not in band.
+    http_tools: AtomicBool,
+    /// The Claude probe cannot take attached files.
+    claude_no_attachments: AtomicBool,
+    /// A harness close takes a second (a slow agent exit).
+    slow_close: AtomicBool,
+    unconfirmed_close: AtomicBool,
+    confirmed_history_exit: AtomicBool,
+    history_exit_gate: Mutex<Option<HistoryExitGate>>,
+    report_history_pid: AtomicBool,
+    /// A slow close is in progress.
+    closing: AtomicBool,
+    /// The Fake probe refuses to open.
+    fake_fails: AtomicBool,
+    /// Each opened harness session's event sink, in open order.
+    sinks: Mutex<Vec<EventSink>>,
+}
+
+/// A fake harness that reports `kind` and records what reaches it.
+#[derive(Debug)]
+struct Probe {
+    kind: HarnessKind,
+    inner: FakeDriver,
+    log: Arc<Log>,
+    fail_open: Arc<AtomicBool>,
+}
+
+#[derive(Debug)]
+struct ProbeSession {
+    kind: HarnessKind,
+    safe_mentions: bool,
+    inner: Arc<dyn HarnessSession>,
+    log: Arc<Log>,
+}
+
+pub(super) fn claude_mention_probe() -> (Arc<dyn HarnessDriver>, Arc<AtomicBool>) {
+    let log = Arc::new(Log::default());
+    let support = Arc::clone(&log.safe_mentions);
+    (
+        Arc::new(Probe {
+            kind: HarnessKind::Claude,
+            inner: FakeDriver::default(),
+            log,
+            fail_open: Arc::default(),
+        }),
+        support,
+    )
+}
+
+pub(super) fn reference_recorder(
+    kind: HarnessKind,
+) -> (Arc<dyn HarnessDriver>, impl Fn() -> Vec<TurnInput>) {
+    let log = Arc::new(Log {
+        record_routes: true,
+        ..Log::default()
+    });
+    let driver = Probe {
+        kind,
+        inner: FakeDriver::default(),
+        log: Arc::clone(&log),
+        fail_open: Arc::default(),
+    };
+    (Arc::new(driver), move || {
+        log.inputs
+            .lock()
+            .iter()
+            .map(|(_, input)| input.clone())
+            .collect()
+    })
+}
+
+#[async_trait]
+impl HarnessDriver for Probe {
+    fn kind(&self) -> HarnessKind {
+        self.kind
+    }
+
+    fn capabilities(&self, agent: Option<&str>) -> fleet_core::Capabilities {
+        let mut caps = self.inner.capabilities(agent);
+        if self.log.http_tools.load(Ordering::Relaxed) {
+            caps.in_band_tools = false;
+            caps.mcp_http = true;
+        }
+        if self.kind == HarnessKind::Claude
+            && self.log.claude_no_attachments.load(Ordering::Relaxed)
+        {
+            caps.attachments = false;
+        }
+        caps.fork |= self.kind == HarnessKind::Claude;
+        caps
+    }
+
+    async fn open(
+        &self,
+        spec: SessionSpec,
+        sink: EventSink,
+    ) -> Result<Arc<dyn HarnessSession>, HarnessError> {
+        self.log.opens.lock().push(Open {
+            kind: self.kind,
+            resume: spec.resume.clone(),
+            model: spec.model.as_ref().map(ToString::to_string),
+            mode: spec.permission_mode,
+        });
+        if self.fail_open.load(Ordering::Relaxed)
+            || (self.kind == HarnessKind::Fake && self.log.fake_fails.load(Ordering::Relaxed))
+        {
+            return Err(HarnessError::Unavailable("probe refuses to open".into()));
+        }
+        let mut spec = spec;
+        // The inner fake is the Fake kind whatever this probe reports.
+        spec.harness.kind = HarnessKind::Fake;
+        self.log.sinks.lock().push(sink.clone());
+        let inner = self.inner.open(spec, sink).await?;
+        let now = self.log.live.fetch_add(1, Ordering::SeqCst) + 1;
+        self.log.max_live.fetch_max(now, Ordering::SeqCst);
+        Ok(Arc::new(ProbeSession {
+            kind: self.kind,
+            safe_mentions: self.log.safe_mentions.load(Ordering::Acquire),
+            inner,
+            log: Arc::clone(&self.log),
+        }))
+    }
+}
+
+#[async_trait]
+impl HarnessSession for ProbeSession {
+    async fn confirm_file_mention_support(&self) -> Result<(), HarnessError> {
+        if self.safe_mentions {
+            Ok(())
+        } else {
+            self.inner.confirm_file_mention_support().await
+        }
+    }
+
+    fn native_ref(&self) -> NativeRef {
+        self.inner.native_ref()
+    }
+
+    async fn start_turn(&self, turn: TurnId, input: TurnInput) -> Result<(), HarnessError> {
+        self.log.inputs.lock().push((self.kind, input.clone()));
+        if self.log.refuse_next.swap(false, Ordering::Relaxed) {
+            return Err(HarnessError::Unavailable("probe refuses the turn".into()));
+        }
+        self.inner.start_turn(turn, input).await
+    }
+
+    async fn interrupt(&self) -> Result<(), HarnessError> {
+        self.inner.interrupt().await
+    }
+
+    async fn steer(&self, input: TurnInput) -> Result<(), HarnessError> {
+        if self.log.record_routes {
+            self.log.inputs.lock().push((self.kind, input.clone()));
+        }
+        self.inner.steer(input).await
+    }
+
+    fn history_fork_point(&self, turn: TurnId) -> Option<String> {
+        if self.log.record_routes {
+            self.inner.history_fork_point(turn)
+        } else {
+            None
+        }
+    }
+
+    fn latest_fork_is_at(&self, turn: TurnId, point: &str) -> bool {
+        self.log.record_routes && self.inner.latest_fork_is_at(turn, point)
+    }
+
+    async fn respond(
+        &self,
+        request: fleet_core::RequestId,
+        decision: fleet_core::event::Decision,
+    ) -> Result<(), HarnessError> {
+        self.inner.respond(request, decision).await
+    }
+
+    fn take_open_model_report(&self) -> Option<fleet_harness::HarnessEvent> {
+        self.log
+            .model_fault_at_open
+            .swap(false, Ordering::SeqCst)
+            .then(|| fleet_harness::HarnessEvent::ModelFault {
+                origin: fleet_harness::ModelReportOrigin::Open,
+                revision: 0,
+                standing: true,
+                running: Some("probe-model".into()),
+                running_effort: None,
+                reason: Some("probe".into()),
+            })
+    }
+
+    async fn close(&self, mode: fleet_harness::CloseMode) -> Result<NativeRef, HarnessError> {
+        self.log.live.fetch_sub(1, Ordering::SeqCst);
+        if self.log.unconfirmed_close.swap(false, Ordering::AcqRel) {
+            let sink = self.log.sinks.lock().last().unwrap().clone();
+            sink.send(fleet_harness::HarnessEvent::UnconfirmedExit {
+                error: Some("synthetic unconfirmed park".into()),
+            })
+            .await
+            .unwrap();
+        }
+        if self.log.slow_close.load(Ordering::Relaxed) {
+            self.log.closing.store(true, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            self.log.closing.store(false, Ordering::SeqCst);
+        }
+        self.inner.close(mode).await
+    }
+
+    async fn wait_history_process_exit(&self) -> bool {
+        let gate = self.log.history_exit_gate.lock().take();
+        if let Some((entered, release)) = gate {
+            entered.send(()).unwrap();
+            release.await.unwrap();
+        }
+        self.log.confirmed_history_exit.load(Ordering::Acquire)
+    }
+
+    fn os_pid(&self) -> Option<u32> {
+        (self.kind == HarnessKind::Claude && self.log.report_history_pid.load(Ordering::Acquire))
+            .then(std::process::id)
+    }
+}
+
+struct Rig {
+    kernel: Arc<Kernel>,
+    log: Arc<Log>,
+    claude_fails: Arc<AtomicBool>,
+    /// Whether the fake harness can resume (R) or not (N).
+    fake_resumes: bool,
+    /// Whether the Claude probe can resume.
+    claude_resumes: bool,
+    home: TempDir,
+    cwd: TempDir,
+}
+
+#[derive(Clone, Copy)]
+enum AcpFixtureResume {
+    Resume,
+    ResumeWithFork,
+    LoadOnly,
+    Unsupported,
+}
+
+async fn acp_lifecycle_rig(resume: AcpFixtureResume) -> Rig {
+    let home = TempDir::new().unwrap();
+    let cwd = TempDir::new().unwrap();
+    let log = Arc::new(Log::default());
+    let claude_fails = Arc::new(AtomicBool::new(false));
+    let kernel =
+        open_acp_lifecycle_kernel(home.path(), cwd.path(), &log, &claude_fails, resume).await;
+    Rig {
+        kernel,
+        log,
+        claude_fails,
+        fake_resumes: true,
+        claude_resumes: true,
+        home,
+        cwd,
+    }
+}
+
+async fn open_acp_lifecycle_kernel(
+    home: &Path,
+    cwd: &Path,
+    log: &Arc<Log>,
+    claude_fails: &Arc<AtomicBool>,
+    resume: AcpFixtureResume,
+) -> Arc<Kernel> {
+    use fleet_harness_acp::{AcpAgentConfig, AcpDriver, AcpDriverConfig, KnownAgentCaps};
+
+    let script = r#"
+        while IFS= read -r line; do
+            id=$(printf '%s\n' "$line" | /usr/bin/sed -En 's/.*"id":[ ]*([0-9]+|"[^"]+").*/\1/p')
+            case "$line" in
+                *'"initialize"'*)
+                    printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":%s}}\n' "$id" "$1" ;;
+                *'"session/new"'*)
+                    while [ -f "$2/block-new" ] && [ ! -f "$2/release-new" ]; do /bin/sleep 0.01; done
+                    printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"synthetic-acp-%s"}}\n' "$id" "$$" ;;
+                *'"session/resume"'*)
+                    : > "$2/resume-was-sent"
+                    if [ -f "$2/refuse-restore" ]; then
+                        printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":"synthetic provider detail"}}\n' "$id"
+                    else
+                        printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+                    fi ;;
+                *'"session/fork"'*)
+                    : > "$2/fork-was-sent"
+                    if [ -f "$2/distinct-fork-child" ]; then child=synthetic-discarded; else child=synthetic-parked; fi
+                    printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"%s"}}\n' "$id" "$child" ;;
+                *'"session/close"'*)
+                    printf '%s\n' "$line" >> "$2/close-requests"
+                    printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;
+                *'"session/load"'*)
+                    : > "$2/load-was-sent"
+                    printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;
+                *'"session/prompt"'*)
+                    printf '%s\n' "$line" >> "$2/prompt-requests"
+                    : > "$2/prompt-was-sent"
+                    while [ -f "$2/block-prompt" ] && [ ! -f "$2/release-prompt" ]; do /bin/sleep 0.01; done
+                    printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id" ;;
+            esac
+        done
+    "#;
+    let caps = match resume {
+        AcpFixtureResume::Resume => r#"{"sessionCapabilities":{"resume":{},"close":{}}}"#,
+        AcpFixtureResume::ResumeWithFork => {
+            r#"{"sessionCapabilities":{"resume":{},"close":{},"fork":{}}}"#
+        }
+        AcpFixtureResume::LoadOnly => r#"{"loadSession":true,"sessionCapabilities":{"close":{}}}"#,
+        AcpFixtureResume::Unsupported => r#"{"sessionCapabilities":{"close":{}}}"#,
+    };
+    let supervisor = Supervisor::new();
+    let mut known = KnownAgentCaps::default();
+    known.resume = !matches!(resume, AcpFixtureResume::Unsupported);
+    let mut config = AcpDriverConfig::new().agent(
+        AcpAgentConfig::new("lifecycle-fixture", "/bin/sh")
+            .args([
+                "-c",
+                script,
+                "lifecycle-fixture",
+                caps,
+                cwd.to_str().unwrap(),
+            ])
+            .known(known),
+    );
+    config.supervisor = Some(supervisor.clone());
+    let drivers = DriverRegistry::new()
+        .with(Arc::new(Probe {
+            kind: HarnessKind::Fake,
+            inner: FakeDriver::new(FakeConfig::default()),
+            log: Arc::clone(log),
+            fail_open: Arc::new(AtomicBool::new(false)),
+        }))
+        .with(Arc::new(Probe {
+            kind: HarnessKind::Claude,
+            inner: FakeDriver::new(FakeConfig::default()),
+            log: Arc::clone(log),
+            fail_open: Arc::clone(claude_fails),
+        }))
+        .with(Arc::new(AcpDriver::new(config)));
+    fleet_daemon::test_support::open(
+        Paths::new(home),
+        DaemonConfig::default(),
+        drivers,
+        supervisor,
+    )
+    .await
+    .unwrap()
+}
+
+fn acp_fixture_harness() -> HarnessRef {
+    let mut harness = HarnessRef::new(HarnessKind::Acp);
+    harness.agent = Some("lifecycle-fixture".into());
+    harness
+}
+
+async fn new_acp_before_life(
+    rig: &Rig,
+) -> (
+    SessionId,
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<Result<Session, ServiceError>>,
+) {
+    std::fs::write(rig.cwd.path().join("block-new"), []).unwrap();
+    let mut req = create_req(rig.cwd.path());
+    req.harness = acp_fixture_harness();
+    let kernel = Arc::clone(&rig.kernel);
+    let create = tokio::spawn(async move {
+        let mut ctx = RequestCtx::internal();
+        ctx.meta = fleet_protocol::request::RequestMeta::idempotent("synthetic-acp-window");
+        kernel.sessions.create(&ctx, req).await
+    });
+    let id: SessionId = tokio::time::timeout(WAIT, async {
+        loop {
+            let id = rig
+                .kernel
+                .deps
+                .store
+                .read(|conn| {
+                    let operation = fleet_store::operations::by_idempotency_key(
+                        conn,
+                        "session.create:synthetic-acp-window",
+                    )?;
+                    Ok(operation.and_then(|operation| {
+                        serde_json::from_value(operation.data["session"].clone()).ok()
+                    }))
+                })
+                .await
+                .unwrap();
+            if let Some(id) = id {
+                break id;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let (inserted, release) = rig.kernel.sessions.reopen_opened_pause().arm(id);
+    std::fs::write(rig.cwd.path().join("release-new"), []).unwrap();
+    tokio::time::timeout(WAIT, inserted).await.unwrap().unwrap();
+    let owner = rig
+        .kernel
+        .deps
+        .store
+        .read(move |conn| fleet_store::broker_delivery::owner_snapshot(conn, id))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(owner.key.life.is_none());
+    (id, release, create)
+}
+
+async fn queue_acp_report(
+    store: &fleet_store::Store,
+    parent: SessionId,
+    child: SessionId,
+) -> fleet_store::broker_delivery::GenerationId {
+    use fleet_core::Timestamp;
+    use fleet_core::model::{Delegation, DelegationPhase, DelegationResult, DelegationStatus};
+    use fleet_store::broker_delivery::{GenerationId, Write};
+    let running = Delegation {
+        parent,
+        child,
+        root: parent,
+        depth: 1,
+        generation: 1,
+        status: DelegationStatus::Running,
+        phase: DelegationPhase::Starting,
+        description: "synthetic track".into(),
+        created_at: Timestamp(1),
+        updated_at: Timestamp(2),
+        project: None,
+        tool_item: None,
+        reason: None,
+        results: Vec::new(),
+        notified: false,
+        waiting_on: None,
+    };
+    let report = GenerationId::from(&running);
+    let settled = Delegation {
+        status: DelegationStatus::Completed,
+        phase: DelegationPhase::Idle,
+        results: vec![DelegationResult {
+            generation: 1,
+            status: DelegationStatus::Completed,
+            item: None,
+            excerpt: "synthetic report".into(),
+            reason: None,
+            finished_at: Timestamp(2),
+        }],
+        ..running.clone()
+    };
+    store
+        .write(fleet_store::WriteCmd::Batch(vec![
+            fleet_store::WriteCmd::BrokerDelivery(Box::new(Write::Start(running))),
+            fleet_store::WriteCmd::BrokerDelivery(Box::new(Write::Settle {
+                operation: uuid::Uuid::now_v7(),
+                record: settled,
+                report: true,
+            })),
+        ]))
+        .await
+        .unwrap();
+    report
+}
+
+#[tokio::test]
+async fn acp_new_installs_life_before_person_retry_and_one_durable_report() {
+    use fleet_store::broker_delivery::{acceptance_receipt, generation};
+
+    let rig = acp_lifecycle_rig(AcpFixtureResume::Resume).await;
+    let child = rig.create().await.id;
+    let (parent, release, creating) = new_acp_before_life(&rig).await;
+    let error = rig
+        .kernel
+        .sessions
+        .send_turn(
+            &RequestCtx::internal(),
+            parent,
+            TurnInput::text("person retry"),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, fleet_protocol::ErrorCode::Conflict);
+    let store = &rig.kernel.deps.store;
+    let report = queue_acp_report(store, parent, child).await;
+    assert!(
+        store
+            .read(move |conn| generation(conn, report))
+            .await
+            .unwrap()
+            .unwrap()
+            .accepted_by
+            .is_none()
+    );
+    release.send(()).unwrap();
+    tokio::time::timeout(WAIT, creating)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let accepted = tokio::time::timeout(WAIT, async {
+        loop {
+            let accepted = store
+                .read(move |conn| {
+                    generation(conn, report)?
+                        .and_then(|row| row.accepted_by)
+                        .map_or(Ok(None), |operation| acceptance_receipt(conn, operation))
+                })
+                .await
+                .unwrap();
+            if let Some(accepted) = accepted {
+                break accepted;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(accepted.reports, [report]);
+    rig.wait(parent, "broker report turn ends", |row| {
+        row.last_turn
+            .as_ref()
+            .is_some_and(|turn| turn.turn == accepted.target.turn)
+    })
+    .await;
+    rig.turn(parent, "person retry").await.unwrap();
+    let text = rig
+        .items(parent)
+        .await
+        .into_iter()
+        .filter_map(|item| match item.body {
+            ItemBody::Message {
+                role: Role::User,
+                content,
+            } => Some(content),
+            _ => None,
+        })
+        .flatten()
+        .filter_map(|block| match block {
+            ContentBlock::Text { text } => Some(text),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(
+        text.matches("delegate synthetic track (").count(),
+        1,
+        "{text}"
+    );
+    assert_eq!(text.matches("person retry").count(), 1, "{text}");
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn acp_new_row_without_life_is_recoverable_after_restart() {
+    acp_new_life_install_failure(true).await;
+}
+
+#[tokio::test]
+async fn acp_new_failed_install_settles_the_checked_row() {
+    acp_new_life_install_failure(false).await;
+}
+
+async fn acp_new_life_install_failure(crash_before_settlement: bool) {
+    use fleet_store::broker_delivery::owner_snapshot;
+
+    let rig = acp_lifecycle_rig(AcpFixtureResume::Resume).await;
+    let (id, release, creating) = new_acp_before_life(&rig).await;
+    let before = rig.get(id).await;
+    let db = rusqlite::Connection::open(Paths::new(rig.home.path()).db).unwrap();
+    db.busy_timeout(WAIT).unwrap();
+    db.execute_batch("CREATE TRIGGER reject_fixture_life BEFORE UPDATE ON broker_delivery_turn_owners WHEN NEW.life_id IS NOT NULL BEGIN SELECT RAISE(ABORT, 'synthetic life install failure'); END;").unwrap();
+    if crash_before_settlement {
+        db.execute_batch("CREATE TRIGGER reject_fixture_failed_row BEFORE UPDATE ON sessions WHEN NEW.state = 'failed' BEGIN SELECT RAISE(ABORT, 'synthetic interruption before failure settlement'); END;").unwrap();
+    }
+    release.send(()).unwrap();
+    assert!(
+        tokio::time::timeout(WAIT, creating)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_err()
+    );
+    let failed = rig.get(id).await;
+    if crash_before_settlement {
+        assert_eq!(failed.state, SessionState::Starting);
+    } else {
+        assert!(matches!(failed.state, SessionState::Failed { .. }));
+    }
+    assert_eq!(failed.native, before.native);
+    assert!(
+        rig.kernel
+            .deps
+            .store
+            .read(move |conn| owner_snapshot(conn, id))
+            .await
+            .unwrap()
+            .unwrap()
+            .key
+            .life
+            .is_none()
+    );
+    rig.kernel.shutdown().await;
+    if !crash_before_settlement {
+        return;
+    }
+    db.execute_batch("DROP TRIGGER reject_fixture_life")
+        .unwrap();
+    db.execute_batch("DROP TRIGGER reject_fixture_failed_row")
+        .unwrap();
+    drop(db);
+    let restarted = open_acp_lifecycle_kernel(
+        rig.home.path(),
+        rig.cwd.path(),
+        &rig.log,
+        &rig.claude_fails,
+        AcpFixtureResume::Resume,
+    )
+    .await;
+    restarted
+        .sessions
+        .resume(
+            &RequestCtx::internal(),
+            id,
+            fleet_protocol::StopScope::Session,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        restarted.sessions.get(id).await.unwrap().native.id,
+        before.native.id
+    );
+    assert!(
+        restarted
+            .deps
+            .store
+            .read(move |conn| owner_snapshot(conn, id))
+            .await
+            .unwrap()
+            .unwrap()
+            .key
+            .life
+            .is_some()
+    );
+    restarted.shutdown().await;
+}
+
+#[tokio::test]
+async fn acp_new_starting_publication_failure_settles_the_checked_row() {
+    let rig = acp_lifecycle_rig(AcpFixtureResume::Resume).await;
+    let (id, release, creating) = new_acp_before_life(&rig).await;
+    let before = rig.get(id).await;
+    let db = rusqlite::Connection::open(Paths::new(rig.home.path()).db).unwrap();
+    db.busy_timeout(WAIT).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER reject_fixture_starting BEFORE INSERT ON items
+         WHEN instr(NEW.data, CAST('starting' AS BLOB)) != 0
+          AND instr(NEW.data, CAST('failed' AS BLOB)) = 0
+         BEGIN SELECT RAISE(ABORT, 'synthetic Starting publication failure'); END;",
+    )
+    .unwrap();
+    release.send(()).unwrap();
+    assert!(
+        tokio::time::timeout(WAIT, creating)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_err()
+    );
+    let failed = rig.get(id).await;
+    assert!(
+        rig.kernel
+            .deps
+            .store
+            .read(move |conn| { fleet_store::broker_delivery::owner_snapshot(conn, id) })
+            .await
+            .unwrap()
+            .unwrap()
+            .key
+            .life
+            .is_none()
+    );
+    assert!(matches!(failed.state, SessionState::Failed { .. }));
+    assert_eq!(failed.native, before.native);
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn acp_new_publication_refusal_releases_the_direct_reservation() {
+    let rig = acp_lifecycle_rig(AcpFixtureResume::Resume).await;
+    let mut request = create_req(rig.cwd.path());
+    request.harness = acp_fixture_harness();
+    let db = rusqlite::Connection::open(Paths::new(rig.home.path()).db).unwrap();
+    db.busy_timeout(WAIT).unwrap();
+    db.execute_batch("CREATE TRIGGER reject_fixture_new BEFORE INSERT ON sessions BEGIN SELECT RAISE(ABORT, 'synthetic checked binding refusal'); END;").unwrap();
+    assert!(
+        rig.kernel
+            .sessions
+            .create(&RequestCtx::internal(), request)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM acp_new_reservations", [], |row| row
+            .get::<_, u32>(
+            0
+        ))
+        .unwrap(),
+        0
+    );
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn acp_live_close_reconciles_failed_actor_publication() {
+    use fleet_store::acp_lifecycle as state;
+
+    let rig = acp_lifecycle_rig(AcpFixtureResume::Resume).await;
+    let mut request = create_req(rig.cwd.path());
+    request.harness = acp_fixture_harness();
+    let row = rig
+        .kernel
+        .sessions
+        .create(&RequestCtx::internal(), request)
+        .await
+        .unwrap();
+    let id = row.id;
+    let store = &rig.kernel.deps.store;
+    let key = store
+        .read(move |conn| state::binding(conn, id))
+        .await
+        .unwrap()
+        .unwrap()
+        .key;
+    let db = rusqlite::Connection::open(Paths::new(rig.home.path()).db).unwrap();
+    db.busy_timeout(WAIT).unwrap();
+    db.execute_batch("CREATE TRIGGER reject_fixture_close BEFORE UPDATE ON sessions WHEN NEW.state = 'stopped' BEGIN SELECT RAISE(ABORT, 'synthetic close publication refusal'); END;").unwrap();
+    assert!(rig.kernel.sessions.stop(id).await.is_err());
+    let attempt = store
+        .read(move |conn| state::operation(conn, &key))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        attempt.state,
+        state::OperationState::Failed { settled: true, .. }
+    ));
+    assert_eq!(rig.get(id).await.native, row.native);
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn cancelled_rowless_acp_close_before_dispatch_keeps_the_previous_attempt() {
+    use fleet_core::{OperationId, Timestamp};
+    use fleet_store::{WriteCmd, acp_lifecycle as state};
+
+    let rig = acp_lifecycle_rig(AcpFixtureResume::Resume).await;
+    let mut ctx = RequestCtx::internal();
+    let mut request = create_req(rig.cwd.path());
+    request.harness = acp_fixture_harness();
+    let id = rig.kernel.sessions.create(&ctx, request).await.unwrap().id;
+    ctx.caller = fleet_daemon::ctx::Caller::Person;
+    rig.kernel.sessions.park(id).await.unwrap();
+    let store = &rig.kernel.deps.store;
+    let binding = store
+        .read(move |conn| state::binding(conn, id))
+        .await
+        .unwrap()
+        .unwrap();
+    let key = binding.key;
+    let previous = OperationId::new();
+    store
+        .write(WriteCmd::Batch(vec![
+            WriteCmd::ChangeAcpOperation {
+                key: key.clone(),
+                change: state::OperationChange::Begin {
+                    session: id,
+                    generation: Some(binding.generation),
+                    attempt: previous,
+                    kind: state::OperationKind::Close,
+                    reply_deadline: Some(Timestamp(i64::MAX)),
+                },
+            },
+            WriteCmd::DeleteSession(id),
+            WriteCmd::ChangeAcpOperation {
+                key: key.clone(),
+                change: state::OperationChange::FinishOrphanClose {
+                    attempt: previous,
+                    outcome: Err(state::OperationFailure {
+                        reason: "synthetic confirmed reap".into(),
+                        settled: true,
+                    }),
+                },
+            },
+        ]))
+        .await
+        .unwrap();
+    let (reached, release) = rig
+        .kernel
+        .sessions
+        .acp_retry_intent_committed_pause()
+        .arm(id);
+    let request = || fleet_protocol::RequestBody::AcpFences {
+        after: None,
+        retry: Some(previous),
+    };
+    {
+        let retry = rig.kernel.handle(&ctx, request());
+        tokio::pin!(retry);
+        tokio::select! {
+            result = &mut retry => panic!("retry returned before the gate: {result:?}"),
+            reached = tokio::time::timeout(WAIT, reached) => reached.unwrap().unwrap(),
+        }
+        let current = store
+            .read({
+                let key = key.clone();
+                move |conn| state::operation(conn, &key)
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(current.attempt, previous);
+        assert_eq!(current.state, state::OperationState::Pending);
+    }
+    drop(release);
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let current = store
+                .read({
+                    let key = key.clone();
+                    move |conn| state::operation(conn, &key)
+                })
+                .await
+                .unwrap()
+                .unwrap();
+            if current.attempt == previous {
+                assert!(matches!(
+                    current.state,
+                    state::OperationState::Failed { settled: true, .. }
+                ));
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("an unsent retry must not strand its new Pending attempt");
+    assert!(!rig.cwd.path().join("close-requests").exists());
+    rig.kernel.handle(&ctx, request()).await.unwrap();
+    let closes = std::fs::read_to_string(rig.cwd.path().join("close-requests")).unwrap();
+    assert_eq!(closes.lines().count(), 1);
+    assert!(
+        store
+            .read(move |conn| state::operation(conn, &key))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn acp_delegated_new_preserves_the_launch_receipt_or_settles_without_a_row() {
+    use fleet_store::broker_delivery::owner_snapshot;
+
+    let rig = acp_lifecycle_rig(AcpFixtureResume::Resume).await;
+    let parent = rig.create().await.id;
+    rig.kernel
+        .handle(
+            &RequestCtx::internal(),
+            fleet_protocol::RequestBody::SetLimits {
+                changes: vec![fleet_protocol::LimitChange {
+                    key: "max_tree_concurrency".into(),
+                    value: Some(1),
+                }],
+            },
+        )
+        .await
+        .unwrap();
+    let tools = rig.kernel.broker.tool_host(parent);
+    let launch = |prompt: &'static str| {
+        tools.call(
+            fleet_harness::ToolCallCtx::default(),
+            "fleet_delegate",
+            serde_json::json!({"harness": "acp", "agent": "lifecycle-fixture", "prompt": prompt}),
+        )
+    };
+    let db = rusqlite::Connection::open(Paths::new(rig.home.path()).db).unwrap();
+    db.busy_timeout(WAIT).unwrap();
+    db.execute_batch("CREATE TRIGGER reject_fixture_launch BEFORE INSERT ON sessions WHEN NEW.parent_id IS NOT NULL BEGIN SELECT RAISE(ABORT, 'synthetic launch write failure'); END;").unwrap();
+    let rejected = tokio::time::timeout(WAIT, launch("fail before publication"))
+        .await
+        .unwrap();
+    assert!(rejected.is_error, "{}", rejected.text);
+    let stats = rig.kernel.broker.tree_stats(parent);
+    assert_eq!((stats.running, stats.active), (0, 0));
+    let store = &rig.kernel.deps.store;
+    let rejected_id = store.read(move |conn| {
+        let children = conn.prepare("SELECT session_id FROM broker_delivery_owner_operations WHERE parent_id = ?1 AND kind = 'launch_grant' AND outcome = 'launch_failed_before_session'")?
+            .query_map([parent.as_bytes()], |row| row.get::<_, uuid::Uuid>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(children.len(), 1);
+        let id = SessionId::from_uuid(children[0]);
+        assert!(fleet_store::sessions::get(conn, id)?.is_none());
+        assert!(owner_snapshot(conn, id)?.is_none());
+        assert!(fleet_store::acp_lifecycle::new_reservation(conn, id)?.is_none());
+        Ok(id)
+    }).await.unwrap();
+    db.execute_batch("DROP TRIGGER reject_fixture_launch")
+        .unwrap();
+    drop(db);
+    std::fs::write(rig.cwd.path().join("block-prompt"), []).unwrap();
+    let launched = tokio::time::timeout(WAIT, launch("materialize exactly once"))
+        .await
+        .unwrap();
+    assert!(!launched.is_error, "{}", launched.text);
+    let result: serde_json::Value = serde_json::from_str(&launched.text).unwrap();
+    let child: SessionId = serde_json::from_value(result["delegate"].clone()).unwrap();
+    assert_ne!(child, rejected_id);
+    store.read(move |conn| {
+        let owner = owner_snapshot(conn, child)?.unwrap();
+        let matched: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM broker_delivery_owner_operations WHERE session_id = ?1 AND parent_id = ?2 AND session_incarnation = ?3 AND parent_incarnation = ?4 AND reservation_id = ?5 AND generation = ?6 AND kind = 'launch_grant' AND outcome = 'materialized')",
+            rusqlite::params![child.as_bytes(), parent.as_bytes(), owner.key.incarnation, owner.key.parent_incarnation, owner.key.reservation.map(|id| id.as_uuid()), owner.key.generation],
+            |row| row.get(0),
+        )?;
+        assert!(matched, "the launched actor must own its admitted incarnation");
+        assert!(fleet_store::acp_lifecycle::binding(conn, child)?.is_some());
+        assert!(fleet_store::acp_lifecycle::new_reservation(conn, child)?.is_none());
+        Ok(())
+    }).await.unwrap();
+    assert_eq!(rig.kernel.broker.tree_stats(parent).running, 1);
+    std::fs::write(rig.cwd.path().join("release-prompt"), []).unwrap();
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn acp_followup_survives_the_bounded_admission_wait() {
+    use fleet_core::model::{DelegationStatus, DelegationWait};
+    let rig = acp_lifecycle_rig(AcpFixtureResume::Resume).await;
+    let create_holder = || async {
+        let mut request = create_req(rig.cwd.path());
+        request.harness.agent = Some("fake:resume=0".into());
+        rig.kernel
+            .sessions
+            .create(&RequestCtx::internal(), request)
+            .await
+            .unwrap()
+            .id
+    };
+    let parent = create_holder().await;
+    let tools = rig.kernel.broker.tool_host(parent);
+    let launched = tools.call(fleet_harness::ToolCallCtx::default(), "fleet_delegate",
+        serde_json::json!({"harness":"acp","agent":"lifecycle-fixture","prompt":"first synthetic turn"})).await;
+    assert!(!launched.is_error, "{}", launched.text);
+    let child: SessionId = serde_json::from_value(
+        serde_json::from_str::<serde_json::Value>(&launched.text).unwrap()["delegate"].clone(),
+    )
+    .unwrap();
+    let record = || async {
+        rig.kernel
+            .broker
+            .list(parent, PageRequest::default())
+            .await
+            .unwrap()
+            .items
+            .into_iter()
+            .find(|record| record.child == child)
+            .unwrap()
+    };
+    tokio::time::timeout(WAIT, async {
+        while !record().await.status.is_terminal()
+            || rig.get(child).await.state != SessionState::Idle
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    rig.kernel.sessions.park(child).await.unwrap();
+    let blocker = create_holder().await;
+    rig.kernel
+        .handle(
+            &RequestCtx::internal(),
+            fleet_protocol::RequestBody::SetLimits {
+                changes: vec![fleet_protocol::LimitChange {
+                    key: "max_live_sessions".into(),
+                    value: Some(2),
+                }],
+            },
+        )
+        .await
+        .unwrap();
+    let queued = tools
+        .call(
+            fleet_harness::ToolCallCtx::default(),
+            "fleet_delegate_message",
+            serde_json::json!({"delegate":child,"message":"synthetic deferred follow-up"}),
+        )
+        .await;
+    assert!(!queued.is_error, "{}", queued.text);
+    tokio::time::timeout(WAIT, async {
+        while !matches!(
+            record().await.waiting_on,
+            Some(DelegationWait::LiveSessions)
+        ) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let (expired, release) = rig.kernel.sessions.acp_admission_expired_pause().arm(child);
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(41)).await;
+    tokio::time::resume();
+    tokio::time::timeout(Duration::from_secs(2), expired)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rig.get(child).await.state, SessionState::Parked);
+    assert!(
+        !std::fs::read_to_string(rig.cwd.path().join("prompt-requests"))
+            .unwrap()
+            .contains("synthetic deferred follow-up")
+    );
+    release.send(()).unwrap();
+    rig.kernel.sessions.stop(blocker).await.unwrap();
+    let finished = tokio::time::timeout(WAIT, async {
+        loop {
+            let record = record().await;
+            if record.generation == 2 && record.status.is_terminal() {
+                break record;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(finished.status, DelegationStatus::Completed, "{finished:?}");
+    let prompts = std::fs::read_to_string(rig.cwd.path().join("prompt-requests")).unwrap();
+    assert_eq!(
+        prompts
+            .lines()
+            .filter(|line| line.contains("synthetic deferred follow-up"))
+            .count(),
+        1
+    );
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn acp_handoff_commit_guard_uses_the_fixed_refusal() {
+    let rig = acp_lifecycle_rig(AcpFixtureResume::Resume).await;
+    let id = rig.create().await.id;
+    rig.turn(id, "seed the source").await.unwrap();
+    rig.kernel.sessions.park(id).await.unwrap();
+    rig.queue(id, acp_fixture_harness(), None, false)
+        .await
+        .unwrap();
+    let before = rig.get(id).await;
+    let (reached, release) = rig.kernel.sessions.handoff_commit_pause().arm(id);
+    let deny = Arc::new(AtomicBool::new(false));
+    let sending = send_guarded(
+        &rig,
+        id,
+        TurnInput::text("request handoff"),
+        Some(switch_guard(&deny)),
+    );
+    tokio::time::timeout(WAIT, reached).await.unwrap().unwrap();
+    deny.store(true, Ordering::Release);
+    release.send(()).unwrap();
+    let error = sending.await.unwrap().unwrap_err();
+    assert!(error.not_sent);
+    assert_eq!(
+        error.message,
+        format!(
+            "the harness handoff did not apply: {}",
+            HandoffFailure::SignIn.message()
+        )
+    );
+    assert_eq!(rig.get(id).await, before);
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn acp_fresh_handoff_commits_the_checked_binding_on_the_first_actor_write() {
+    let rig = acp_lifecycle_rig(AcpFixtureResume::Resume).await;
+    let id = rig.create().await.id;
+    rig.turn(id, "seed the source").await.unwrap();
+    rig.kernel.sessions.park(id).await.unwrap();
+    rig.queue(id, acp_fixture_harness(), None, false)
+        .await
+        .unwrap();
+    let before = rig.get(id).await;
+    let (reached, release) = rig.kernel.sessions.handoff_commit_pause().arm(id);
+    let sending = send_guarded(&rig, id, TurnInput::text("apply the handoff"), None);
+    tokio::time::timeout(WAIT, reached).await.unwrap().unwrap();
+    assert_eq!(rig.get(id).await, before);
+    let store = &rig.kernel.deps.store;
+    assert!(
+        store
+            .read(move |conn| fleet_store::acp_lifecycle::new_reservation(conn, id))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    release.send(()).unwrap();
+    sending.await.unwrap().unwrap();
+    let (row, binding, reservation) = store
+        .read(move |conn| {
+            Ok((
+                fleet_store::sessions::get(conn, id)?,
+                fleet_store::acp_lifecycle::binding(conn, id)?,
+                fleet_store::acp_lifecycle::new_reservation(conn, id)?,
+            ))
+        })
+        .await
+        .unwrap();
+    let row = row.unwrap();
+    assert_eq!(row.harness, acp_fixture_harness());
+    assert_eq!(
+        row.native.id.as_deref(),
+        Some(binding.unwrap().key.native_id.as_str())
+    );
+    assert!(reservation.is_none());
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn acp_handoff_return_checks_and_resumes_the_archived_binding() {
+    let rig = acp_lifecycle_rig(AcpFixtureResume::Resume).await;
+    let id = rig.create().await.id;
+    rig.turn(id, "seed the source").await.unwrap();
+    rig.kernel.sessions.park(id).await.unwrap();
+    rig.queue(id, acp_fixture_harness(), None, false)
+        .await
+        .unwrap();
+    rig.turn(id, "move to ACP").await.unwrap();
+    let first = rig.get(id).await;
+    assert_eq!(first.harness, acp_fixture_harness());
+    rig.kernel.sessions.park(id).await.unwrap();
+    rig.queue(id, CLAUDE, None, false).await.unwrap();
+    rig.turn(id, "return to Claude").await.unwrap();
+    assert_eq!(rig.get(id).await.harness, CLAUDE);
+    rig.kernel.sessions.park(id).await.unwrap();
+    rig.queue(id, acp_fixture_harness(), None, false)
+        .await
+        .unwrap();
+    let parked = rig.get(id).await;
+    let store = &rig.kernel.deps.store;
+    let earlier = parked
+        .handoff
+        .as_ref()
+        .unwrap()
+        .earlier_for(&acp_fixture_harness())
+        .unwrap();
+    let key = fleet_core::acp_lifecycle::NativeKey::for_ref(&earlier.native, None).unwrap();
+    let left_at = earlier.left_at;
+    let read_key = key.clone();
+    assert!(
+        store
+            .read(
+                move |conn| fleet_store::acp_lifecycle::archived_handoff_binding(
+                    conn, id, left_at, &read_key
+                )
+            )
+            .await
+            .unwrap()
+            .is_some()
+    );
+    rig.turn(id, "return to the same ACP conversation")
+        .await
+        .unwrap();
+    assert_eq!(rig.get(id).await.native.id, first.native.id);
+    assert!(
+        store
+            .read(move |conn| fleet_store::acp_lifecycle::binding(conn, id))
+            .await
+            .unwrap()
+            .is_some_and(|binding| binding.key == key)
+    );
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn acp_handoff_return_without_archived_proof_keeps_the_row() {
+    let rig = acp_lifecycle_rig(AcpFixtureResume::Resume).await;
+    let id = rig.create().await.id;
+    rig.turn(id, "seed the source").await.unwrap();
+    rig.kernel.sessions.park(id).await.unwrap();
+    let mut saved = rig.get(id).await;
+    saved
+        .handoff
+        .get_or_insert_default()
+        .earlier
+        .push(fleet_core::handoff::EarlierConversation {
+            harness: acp_fixture_harness(),
+            native: NativeRef {
+                id: Some("unproven-acp".into()),
+                ..NativeRef::default()
+            },
+            endpoint: None,
+            left_at: fleet_core::ItemId::new(),
+        });
+    rig.kernel
+        .deps
+        .store
+        .write(fleet_store::WriteCmd::UpsertSession(saved))
+        .await
+        .unwrap();
+    rig.queue(id, acp_fixture_harness(), None, false)
+        .await
+        .unwrap();
+    let before = rig.get(id).await;
+    let items = rig.items(id).await;
+    let refusal = rig
+        .turn(id, "must not replay the source")
+        .await
+        .unwrap_err();
+    assert_eq!(
+        refusal.message,
+        format!(
+            "the harness handoff did not apply: {}",
+            fleet_core::handoff::HandoffFailure::Resume.message()
+        )
+    );
+    assert_eq!(rig.get(id).await, before);
+    assert_eq!(rig.items(id).await, items);
+    assert_eq!(rig.kernel.sessions.harness_identities(id).identities, []);
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn acp_handoff_return_does_not_take_another_sessions_live_wire_id() {
+    let rig = acp_lifecycle_rig(AcpFixtureResume::Resume).await;
+    let id = rig.create().await.id;
+    rig.turn(id, "seed the source").await.unwrap();
+    rig.kernel.sessions.park(id).await.unwrap();
+    rig.queue(id, acp_fixture_harness(), None, false)
+        .await
+        .unwrap();
+    rig.turn(id, "start the conversation to archive")
+        .await
+        .unwrap();
+    rig.kernel.sessions.park(id).await.unwrap();
+    rig.queue(id, CLAUDE, None, false).await.unwrap();
+    rig.turn(id, "archive the ACP conversation").await.unwrap();
+    rig.kernel.sessions.park(id).await.unwrap();
+    let mut request = create_req(rig.cwd.path());
+    request.harness = acp_fixture_harness();
+    let peer = rig
+        .kernel
+        .sessions
+        .create(&RequestCtx::internal(), request)
+        .await
+        .unwrap();
+    let peer_processes = rig.kernel.sessions.harness_identities(peer.id).identities;
+    assert_eq!(peer_processes.len(), 1);
+    let store = &rig.kernel.deps.store;
+    let peer_id = peer.id;
+    let binding = store
+        .read(move |conn| fleet_store::acp_lifecycle::binding(conn, peer_id))
+        .await
+        .unwrap()
+        .unwrap();
+    let mut parked = rig.get(id).await;
+    let earlier = parked
+        .handoff
+        .as_mut()
+        .unwrap()
+        .earlier
+        .iter_mut()
+        .find(|entry| entry.harness == peer.harness)
+        .unwrap();
+    let left_at = earlier.left_at;
+    earlier.native = peer.native.clone();
+    let mut stored_peer = peer.clone();
+    stored_peer.native = NativeRef::default();
+    store
+        .write(fleet_store::WriteCmd::Batch(vec![
+            fleet_store::WriteCmd::UpsertSession(parked),
+            fleet_store::WriteCmd::UpsertSession(stored_peer),
+        ]))
+        .await
+        .unwrap();
+    let db = rusqlite::Connection::open(Paths::new(rig.home.path()).db).unwrap();
+    db.busy_timeout(WAIT).unwrap();
+    db.execute(
+        "UPDATE acp_archived_bindings SET native_id = ?3, generation = ?6 WHERE agent = ?1 AND store = ?2 AND session_id = ?4 AND left_at = ?5",
+        rusqlite::params![binding.key.namespace.agent, binding.key.namespace.store.tag(), binding.key.native_id, id.as_bytes(), left_at.to_string(), binding.generation],
+    ).unwrap();
+    drop(db);
+    rig.queue(id, acp_fixture_harness(), None, false)
+        .await
+        .unwrap();
+    let before = rig.get(id).await;
+    let items = rig.items(id).await;
+    let error = rig
+        .turn(id, "must not take another wire owner")
+        .await
+        .unwrap_err();
+    assert!(
+        error.harness_open,
+        "the archived open must reach the wire guard: {error:?}"
+    );
+    assert!(
+        error
+            .message
+            .starts_with("the harness handoff did not apply: ")
+    );
+    assert_eq!(rig.get(id).await, before);
+    assert_eq!(rig.items(id).await, items);
+    assert_eq!(
+        rig.kernel.sessions.harness_identities(peer_id).identities,
+        peer_processes
+    );
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn acp_fork_cannot_attach_a_parked_owners_native_id() {
+    use fleet_store::acp_lifecycle;
+
+    let rig = acp_lifecycle_rig(AcpFixtureResume::ResumeWithFork).await;
+    let mut owner = rig.create().await;
+    rig.kernel.sessions.park(owner.id).await.unwrap();
+    owner = rig.get(owner.id).await;
+    owner.harness = acp_fixture_harness();
+    owner.native.id = Some("synthetic-parked".into());
+    let store = &rig.kernel.deps.store;
+    store
+        .write(fleet_store::WriteCmd::UpsertSession(owner.clone()))
+        .await
+        .unwrap();
+
+    let ctx = RequestCtx::internal();
+    let mut request = create_req(rig.cwd.path());
+    request.harness = acp_fixture_harness();
+    let source = rig.kernel.sessions.create(&ctx, request).await.unwrap();
+    let (settled, release) = rig.kernel.sessions.turn_idle_pause().arm(source.id);
+    rig.turn(source.id, "synthetic fork boundary")
+        .await
+        .unwrap();
+    tokio::time::timeout(WAIT, settled).await.unwrap().unwrap();
+    release.send(()).unwrap();
+
+    let error = rig.kernel.sessions.fork(&ctx, source.id).await.unwrap_err();
+    assert!(rig.cwd.path().join("fork-was-sent").is_file(), "{error:?}");
+    assert!(
+        error
+            .message
+            .contains(fleet_core::acp_lifecycle::BINDING_CONFLICT),
+        "{error:?}"
+    );
+    assert!(!rig.cwd.path().join("close-requests").exists());
+    assert_eq!(rig.get(owner.id).await, owner);
+
+    let reservations = store.read(fleet_store::forks::reservations).await.unwrap();
+    assert_eq!(reservations.len(), 1);
+    let reservation = &reservations[0];
+    assert_eq!(reservation.source.id, source.id);
+    assert_eq!(
+        reservation
+            .native
+            .as_ref()
+            .and_then(|native| native.id.as_deref()),
+        Some("synthetic-parked")
+    );
+    assert!(!reservation.acp_cleanup_owned);
+    assert!(rig.kernel.sessions.get(reservation.child).await.is_err());
+    let operation = store
+        .read(move |conn| {
+            let binding = acp_lifecycle::binding(conn, source.id)?.unwrap();
+            acp_lifecycle::operation(conn, &binding.key)
+        })
+        .await
+        .unwrap();
+    assert!(
+        operation.is_none(),
+        "a settled refusal is not an active source intent"
+    );
+    rig.turn(source.id, "synthetic source remains live")
+        .await
+        .unwrap();
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn acp_failed_fork_transcript_restore_settles_the_exact_source_intent() {
+    let rig = acp_lifecycle_rig(AcpFixtureResume::ResumeWithFork).await;
+    std::fs::write(rig.cwd.path().join("distinct-fork-child"), b"").unwrap();
+    let mut request = create_req(rig.cwd.path());
+    request.harness = acp_fixture_harness();
+    let ctx = RequestCtx::internal();
+    let sessions = &rig.kernel.sessions;
+    let source = sessions.create(&ctx, request).await.unwrap();
+    let id = source.id;
+    let (settled, release) = sessions.turn_idle_pause().arm(id);
+    rig.turn(id, "synthetic fork boundary").await.unwrap();
+    tokio::time::timeout(WAIT, settled).await.unwrap().unwrap();
+    release.send(()).unwrap();
+
+    let (copied, restore) = sessions.fork_restore_pause().arm(id);
+    let store = &rig.kernel.deps.store;
+    let (result, ()) = tokio::join!(sessions.fork(&ctx, id), async {
+        tokio::time::timeout(WAIT, copied).await.unwrap().unwrap();
+        let reservations = store.read(fleet_store::forks::reservations).await.unwrap();
+        assert_eq!(reservations.len(), 1);
+        assert!(store.fork_committed(reservations[0].child).await.unwrap());
+        drop(restore);
+    });
+    assert!(result.unwrap_err().message.contains("copied transcript"));
+    let close = std::fs::read_to_string(rig.cwd.path().join("close-requests")).unwrap();
+    assert_eq!(close.lines().count(), 1);
+    assert!(close.contains("synthetic-discarded"));
+    let operation = store
+        .read(move |conn| {
+            let binding = fleet_store::acp_lifecycle::binding(conn, id)?.unwrap();
+            fleet_store::acp_lifecycle::operation(conn, &binding.key)
+        })
+        .await
+        .unwrap();
+    assert!(
+        operation.is_none(),
+        "confirmed discard must settle the source: {operation:?}"
+    );
+    sessions.park(id).await.unwrap();
+    rig.turn(id, "synthetic resume").await.unwrap();
+    assert_eq!(rig.get(id).await.native.id, source.native.id);
+    assert!(rig.cwd.path().join("resume-was-sent").is_file());
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn acp_new_mode_refusal_settles_the_published_row() {
+    let rig = acp_lifecycle_rig(AcpFixtureResume::Resume).await;
+    let mut ctx = RequestCtx::internal();
+    ctx.meta = fleet_protocol::request::RequestMeta::idempotent("synthetic-acp-mode-refusal");
+    let mut request = create_req(rig.cwd.path());
+    request.harness = acp_fixture_harness();
+    request.permission_mode = Some(PermissionMode::Plan);
+    let error = rig.kernel.sessions.create(&ctx, request).await.unwrap_err();
+    assert_eq!(error.code, fleet_protocol::ErrorCode::Unsupported);
+    let (saved, binding, intent) = rig
+        .kernel
+        .deps
+        .store
+        .read(|conn| {
+            let operation = fleet_store::operations::by_idempotency_key(
+                conn,
+                "session.create:synthetic-acp-mode-refusal",
+            )?
+            .unwrap();
+            let id: SessionId = serde_json::from_value(operation.data["session"].clone()).unwrap();
+            let binding = fleet_store::acp_lifecycle::binding(conn, id)?.unwrap();
+            let intent = fleet_store::acp_lifecycle::operation(conn, &binding.key)?;
+            Ok((
+                fleet_store::sessions::get(conn, id)?.unwrap(),
+                binding,
+                intent,
+            ))
+        })
+        .await
+        .unwrap();
+    assert!(
+        matches!(saved.state, SessionState::Failed { .. }),
+        "{:?}",
+        saved.state
+    );
+    assert_eq!(
+        saved.native.id.as_deref(),
+        Some(binding.key.native_id.as_str())
+    );
+    assert!(intent.is_none(), "{intent:?}");
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn acp_restore_fence_records_a_failure_class_without_provider_detail() {
+    let rig = acp_lifecycle_rig(AcpFixtureResume::Resume).await;
+    let mut request = create_req(rig.cwd.path());
+    request.harness = acp_fixture_harness();
+    let mut ctx = RequestCtx::internal();
+    let id = rig.kernel.sessions.create(&ctx, request).await.unwrap().id;
+    rig.kernel.sessions.park(id).await.unwrap();
+    std::fs::write(rig.cwd.path().join("refuse-restore"), []).unwrap();
+    let scope = fleet_protocol::StopScope::Session;
+    assert!(rig.kernel.sessions.resume(&ctx, id, scope).await.is_err());
+    ctx.caller = fleet_daemon::ctx::Caller::Person;
+    let reason = "ACP restore did not receive a valid success reply";
+    let reply = rig
+        .kernel
+        .handle(
+            &ctx,
+            fleet_protocol::RequestBody::AcpFences {
+                after: None,
+                retry: None,
+            },
+        )
+        .await
+        .unwrap();
+    let fleet_protocol::ResponseBody::AcpFences(page) = reply else {
+        panic!("expected ACP fences");
+    };
+    assert!(
+        page.entries
+            .iter()
+            .any(|fence| fence.session == id && fence.reason == reason)
+    );
+    let reopen = rig
+        .kernel
+        .sessions
+        .resume(&ctx, id, scope)
+        .await
+        .unwrap_err();
+    assert!(reopen.message.contains(reason));
+    assert!(!reopen.message.contains("synthetic provider detail"));
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn acp_restore_mode_refusal_settles_the_confirmed_restore() {
+    use fleet_store::acp_lifecycle;
+    let rig = acp_lifecycle_rig(AcpFixtureResume::Resume).await;
+    let ctx = RequestCtx::internal();
+    let mut request = create_req(rig.cwd.path());
+    request.harness = acp_fixture_harness();
+    let id = rig.kernel.sessions.create(&ctx, request).await.unwrap().id;
+    rig.kernel.sessions.park(id).await.unwrap();
+    let mut row = rig.get(id).await;
+    row.set_permission_mode(PermissionMode::Plan);
+    let store = &rig.kernel.deps.store;
+    store
+        .write(fleet_store::WriteCmd::UpsertSession(row.clone()))
+        .await
+        .unwrap();
+    let scope = fleet_protocol::StopScope::Session;
+    let error = rig
+        .kernel
+        .sessions
+        .resume(&ctx, id, scope)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, fleet_protocol::ErrorCode::Unsupported);
+    assert!(rig.cwd.path().join("resume-was-sent").exists());
+    let mut saved = rig.get(id).await;
+    assert_eq!(saved.state, SessionState::Parked);
+    assert_eq!(saved.native, row.native);
+    let operation = store
+        .read(move |conn| {
+            let binding = acp_lifecycle::binding(conn, id)?.unwrap();
+            acp_lifecycle::operation(conn, &binding.key)
+        })
+        .await
+        .unwrap();
+    assert!(operation.is_none(), "{operation:?}");
+    saved.set_permission_mode(PermissionMode::Ask);
+    store
+        .write(fleet_store::WriteCmd::UpsertSession(saved))
+        .await
+        .unwrap();
+    rig.kernel.sessions.resume(&ctx, id, scope).await.unwrap();
+    assert_eq!(rig.get(id).await.native.id, row.native.id);
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn acp_fresh_reopen_does_not_write_over_a_newer_row_generation() {
+    let rig = acp_lifecycle_rig(AcpFixtureResume::Resume).await;
+    let mut row = rig.create().await;
+    rig.kernel.sessions.park(row.id).await.unwrap();
+    row = rig.get(row.id).await;
+    let id = row.id;
+    row.harness = acp_fixture_harness();
+    row.native = NativeRef::default();
+    let store = &rig.kernel.deps.store;
+    store
+        .write(fleet_store::WriteCmd::UpsertSession(row.clone()))
+        .await
+        .unwrap();
+    let (reached, release) = rig.kernel.sessions.cold_reopen_preparing_pause().arm(id);
+    let kernel = rig.kernel.clone();
+    let opening = tokio::spawn(async move {
+        kernel
+            .sessions
+            .resume(
+                &RequestCtx::internal(),
+                id,
+                fleet_protocol::StopScope::Session,
+            )
+            .await
+    });
+    tokio::time::timeout(WAIT, reached).await.unwrap().unwrap();
+    row.title = "successor".into();
+    store
+        .write(fleet_store::WriteCmd::UpsertSession(row.clone()))
+        .await
+        .unwrap();
+    release.send(()).unwrap();
+    assert!(opening.await.unwrap().is_err());
+    assert_eq!(rig.get(id).await, row);
+    assert!(
+        store
+            .read(move |conn| fleet_store::acp_lifecycle::new_reservation(conn, id))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(rig.kernel.sessions.harness_identities(id).identities, []);
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn acp_saved_id_without_resume_keeps_the_zero_turn_row() {
+    let rig = acp_lifecycle_rig(AcpFixtureResume::Unsupported).await;
+    let id = rig.create().await.id;
+    rig.kernel.sessions.park(id).await.unwrap();
+    let mut before = rig.get(id).await;
+    before.harness = acp_fixture_harness();
+    before.native.id = Some("synthetic-saved".into());
+    rig.kernel
+        .deps
+        .store
+        .write(fleet_store::WriteCmd::UpsertSession(before.clone()))
+        .await
+        .unwrap();
+    let rejected = rig
+        .kernel
+        .sessions
+        .resume(
+            &RequestCtx::internal(),
+            id,
+            fleet_protocol::StopScope::Session,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(rejected.code, fleet_protocol::ErrorCode::Unsupported);
+    assert_eq!(rig.get(id).await, before);
+    assert_eq!(rig.kernel.sessions.harness_identities(id).identities, []);
+    assert!(
+        !rig.kernel
+            .deps
+            .store
+            .read(move |conn| fleet_store::turns::any(conn, id))
+            .await
+            .unwrap()
+    );
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn acp_load_only_requires_existence_proof_and_keeps_the_row() {
+    use fleet_store::broker_delivery::{acceptance_receipt, generation, owner_snapshot};
+
+    let mut rig = acp_lifecycle_rig(AcpFixtureResume::LoadOnly).await;
+    let sessions = &rig.kernel.sessions;
+    let ctx = RequestCtx::internal();
+    let scope = fleet_protocol::StopScope::Session;
+    let child = rig.create().await.id;
+    let mut request = create_req(rig.cwd.path());
+    request.harness = acp_fixture_harness();
+    let id = sessions.create(&ctx, request).await.unwrap().id;
+    sessions.stop(id).await.unwrap();
+    let before = rig.get(id).await;
+    assert_eq!(before.state, SessionState::Stopped);
+    assert!(before.native.id.is_some());
+    let store = &rig.kernel.deps.store;
+    let binding = store
+        .read(move |conn| fleet_store::acp_lifecycle::binding(conn, id))
+        .await
+        .unwrap()
+        .unwrap();
+    let (starting, release) = sessions.reopen_prepared_pause().arm(id);
+    let reopening = {
+        let kernel = Arc::clone(&rig.kernel);
+        tokio::spawn(async move {
+            kernel
+                .sessions
+                .resume(&RequestCtx::internal(), id, scope)
+                .await
+        })
+    };
+    tokio::time::timeout(WAIT, starting).await.unwrap().unwrap();
+    assert_eq!(rig.get(id).await.state, SessionState::Starting);
+    let report = queue_acp_report(store, id, child).await;
+    release.send(()).unwrap();
+    let error = tokio::time::timeout(WAIT, reopening)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error.code, fleet_protocol::ErrorCode::Unsupported);
+    assert!(error.message.contains("native session existence checking"));
+    let after = rig.get(id).await;
+    assert_eq!(after.state, before.state);
+    assert_eq!(after.native, before.native);
+    assert!(!rig.cwd.path().join("load-was-sent").exists());
+    let after_binding = store
+        .read(move |conn| fleet_store::acp_lifecycle::binding(conn, id))
+        .await
+        .unwrap();
+    assert_eq!(after_binding, Some(binding));
+    let (owner, report_row) = store
+        .read(move |conn| Ok((owner_snapshot(conn, id)?, generation(conn, report)?)))
+        .await
+        .unwrap();
+    assert!(!owner.unwrap().slot_held);
+    assert!(report_row.unwrap().accepted_by.is_none());
+
+    rig.kernel.shutdown().await;
+    rig.kernel = open_acp_lifecycle_kernel(
+        rig.home.path(),
+        rig.cwd.path(),
+        &rig.log,
+        &rig.claude_fails,
+        AcpFixtureResume::Resume,
+    )
+    .await;
+    let sessions = &rig.kernel.sessions;
+    let store = &rig.kernel.deps.store;
+    let (starting, release) = sessions.reopen_prepared_pause().arm(id);
+    let retry = {
+        let kernel = Arc::clone(&rig.kernel);
+        tokio::spawn(async move {
+            kernel
+                .sessions
+                .resume(&RequestCtx::internal(), id, scope)
+                .await
+        })
+    };
+    tokio::time::timeout(WAIT, starting).await.unwrap().unwrap();
+    assert_eq!(rig.get(id).await.state, SessionState::Starting);
+    assert!(!rig.cwd.path().join("resume-was-sent").exists());
+    assert!(!rig.cwd.path().join("prompt-was-sent").exists());
+    release.send(()).unwrap();
+    tokio::time::timeout(WAIT, retry)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(rig.cwd.path().join("resume-was-sent").exists());
+    assert_eq!(rig.get(id).await.native.id, before.native.id);
+    rig.turn(id, "person retries after restore").await.unwrap();
+    let accepted = store
+        .read(move |conn| {
+            generation(conn, report)?
+                .and_then(|row| row.accepted_by)
+                .map_or(Ok(None), |operation| acceptance_receipt(conn, operation))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(accepted.reports, [report]);
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn acp_fresh_reopen_with_no_saved_id_commits_or_keeps_the_row() {
+    let rig = acp_lifecycle_rig(AcpFixtureResume::Resume).await;
+    let id = rig.create().await.id;
+    rig.kernel.sessions.park(id).await.unwrap();
+    let mut previous = rig.get(id).await;
+    previous.harness = acp_fixture_harness();
+    previous.native = NativeRef::default();
+    let store = &rig.kernel.deps.store;
+    store
+        .write(fleet_store::WriteCmd::UpsertSession(previous.clone()))
+        .await
+        .unwrap();
+    rig.kernel.sessions.fail_next_handoff_commits(2);
+    let ctx = RequestCtx::internal();
+    let scope = fleet_protocol::StopScope::Session;
+    assert!(rig.kernel.sessions.resume(&ctx, id, scope).await.is_err());
+    let (row, binding, reservation) = store
+        .read(move |conn| {
+            Ok((
+                fleet_store::sessions::get(conn, id)?,
+                fleet_store::acp_lifecycle::binding(conn, id)?,
+                fleet_store::acp_lifecycle::new_reservation(conn, id)?,
+            ))
+        })
+        .await
+        .unwrap();
+    assert_eq!(row, Some(previous));
+    assert!(binding.is_none());
+    assert!(reservation.is_none());
+    rig.kernel.sessions.resume(&ctx, id, scope).await.unwrap();
+    let row = rig.get(id).await;
+    assert_eq!(row.state, SessionState::Idle);
+    assert!(row.native.id.is_some());
+    rig.kernel.sessions.park(id).await.unwrap();
+    rig.kernel.sessions.resume(&ctx, id, scope).await.unwrap();
+    assert_eq!(rig.get(id).await.native.id, row.native.id);
+    rig.kernel.shutdown().await;
+}
+
+const CLAUDE: HarnessRef = HarnessRef::new(HarnessKind::Claude);
+const FAKE: HarnessRef = HarnessRef::new(HarnessKind::Fake);
+const CODEX: HarnessRef = HarnessRef::new(HarnessKind::Codex);
+
+async fn rig() -> Rig {
+    rig_with(true).await
+}
+
+async fn rig_with(fake_resumes: bool) -> Rig {
+    rig_both(fake_resumes, true).await
+}
+
+async fn rig_both(fake_resumes: bool, claude_resumes: bool) -> Rig {
+    let log = Arc::new(Log::default());
+    let claude_fails = Arc::new(AtomicBool::new(false));
+    let home = TempDir::new().unwrap();
+    let cwd = TempDir::new().unwrap();
+    let kernel = open_kernel(
+        home.path(),
+        &log,
+        &claude_fails,
+        (fake_resumes, claude_resumes),
+    )
+    .await;
+    Rig {
+        kernel,
+        log,
+        claude_fails,
+        fake_resumes,
+        claude_resumes,
+        home,
+        cwd,
+    }
+}
+
+async fn open_kernel(
+    home: &Path,
+    log: &Arc<Log>,
+    claude_fails: &Arc<AtomicBool>,
+    (fake_resumes, claude_resumes): (bool, bool),
+) -> Arc<Kernel> {
+    let probe = |kind, resume: bool, fail_open: &Arc<AtomicBool>| {
+        Arc::new(Probe {
+            kind,
+            inner: FakeDriver::new(FakeConfig {
+                resume,
+                ..FakeConfig::default()
+            }),
+            log: Arc::clone(log),
+            fail_open: Arc::clone(fail_open),
+        })
+    };
+    let drivers = DriverRegistry::new()
+        .with(probe(
+            HarnessKind::Fake,
+            fake_resumes,
+            &Arc::new(AtomicBool::new(false)),
+        ))
+        .with(probe(HarnessKind::Claude, claude_resumes, claude_fails))
+        // A second target, for a retarget between two forced handoffs.
+        .with(probe(
+            HarnessKind::Codex,
+            true,
+            &Arc::new(AtomicBool::new(false)),
+        ));
+    fleet_daemon::test_support::open(
+        Paths::new(home),
+        DaemonConfig::default(),
+        drivers,
+        Supervisor::new(),
+    )
+    .await
+    .expect("kernel opens")
+}
+
+fn create_req(cwd: &Path) -> CreateSession {
+    CreateSession {
+        speed: None,
+        mcp_servers: None,
+        harness: FAKE,
+        worktree: None,
+        cwd: Some(cwd.to_owned()),
+        model: None,
+        reasoning_effort: None,
+        permission_mode: None,
+        endpoint: None,
+        title: None,
+        no_endpoint: false,
+        plugins: None,
+        disabled_skills: Vec::new(),
+        initial_prompt: None,
+    }
+}
+
+impl Rig {
+    async fn create(&self) -> Session {
+        self.kernel
+            .sessions
+            .create(&RequestCtx::internal(), create_req(self.cwd.path()))
+            .await
+            .expect("create")
+    }
+
+    async fn get(&self, id: SessionId) -> Session {
+        self.kernel.sessions.get(id).await.expect("get")
+    }
+
+    async fn queue(
+        &self,
+        id: SessionId,
+        harness: HarnessRef,
+        model: Option<&str>,
+        force: bool,
+    ) -> Result<Session, ServiceError> {
+        // A force names the tasks the person was shown: here, the ones
+        // running now (as a client that listed them sends).
+        let covers = if force {
+            Some(running_tokens(self, id).await)
+        } else {
+            None
+        };
+        self.kernel
+            .sessions
+            .queue_handoff(
+                true,
+                id,
+                HandoffChange::Queue {
+                    harness,
+                    force,
+                    covers,
+                },
+                model.map_or(Change::Keep, |m| Change::Set(m.into())),
+                Change::Keep,
+            )
+            .await
+    }
+
+    /// Sends `text` and waits until that turn has ended.
+    async fn turn(&self, id: SessionId, text: &str) -> Result<TurnId, ServiceError> {
+        let turn = self
+            .kernel
+            .sessions
+            .send_turn(&RequestCtx::internal(), id, TurnInput::text(text))
+            .await?;
+        self.wait(id, "the turn ends", |s| {
+            s.last_turn.as_ref().is_some_and(|l| l.turn == turn)
+        })
+        .await;
+        // The live row can show the end before the turn's items are stored.
+        let start = Instant::now();
+        while !self.items(id).await.iter().any(|i| {
+            i.turn == Some(turn)
+                && matches!(
+                    i.body,
+                    ItemBody::Message {
+                        role: Role::User,
+                        ..
+                    }
+                )
+        }) {
+            assert!(start.elapsed() < WAIT, "the turn's items were never stored");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Ok(turn)
+    }
+
+    async fn wait(&self, id: SessionId, what: &str, pred: impl Fn(&Session) -> bool) -> Session {
+        let start = Instant::now();
+        loop {
+            let row = self.get(id).await;
+            if pred(&row) {
+                return row;
+            }
+            assert!(
+                start.elapsed() < WAIT,
+                "timed out waiting for {what}: {row:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    async fn items(&self, id: SessionId) -> Vec<Item> {
+        self.kernel
+            .sessions
+            .transcript(
+                id,
+                PageRequest {
+                    limit: 500,
+                    ..PageRequest::default()
+                },
+            )
+            .await
+            .expect("transcript")
+            .items
+    }
+
+    fn last_input(&self, kind: HarnessKind) -> TurnInput {
+        self.log
+            .inputs
+            .lock()
+            .iter()
+            .rev()
+            .find(|(k, _)| *k == kind)
+            .map(|(_, input)| input.clone())
+            .expect("an input")
+    }
+
+    /// A daemon crash at an apply step: the kernel stops (parking the
+    /// session), `edit` turns the stored row into that step's durable state,
+    /// and a new kernel opens on the same home.
+    async fn crash_at(&mut self, id: SessionId, edit: impl FnOnce(&mut Session)) {
+        self.kernel.shutdown().await;
+        {
+            let store = fleet_store::Store::open(
+                self.home.path().join("fleet.db"),
+                fleet_store::StoreConfig::default(),
+            )
+            .unwrap();
+            let mut row = store
+                .read(move |c| fleet_store::sessions::get(c, id))
+                .await
+                .unwrap()
+                .expect("the stored row");
+            edit(&mut row);
+            store
+                .write(fleet_store::WriteCmd::UpsertSession(row))
+                .await
+                .unwrap();
+            store.flush().await.unwrap();
+        }
+        self.log.live.store(0, Ordering::SeqCst);
+        self.kernel = open_kernel(
+            self.home.path(),
+            &self.log,
+            &self.claude_fails,
+            (self.fake_resumes, self.claude_resumes),
+        )
+        .await;
+    }
+
+    fn opens_of(&self, kind: HarnessKind) -> Vec<Open> {
+        self.log
+            .opens
+            .lock()
+            .iter()
+            .filter(|o| o.kind == kind)
+            .cloned()
+            .collect()
+    }
+}
+
+fn text(block: &ContentBlock) -> &str {
+    match block {
+        ContentBlock::Text { text } => text,
+        _ => "",
+    }
+}
+
+fn transitions(items: &[Item]) -> Vec<(usize, &fleet_core::handoff::HarnessTransition)> {
+    items
+        .iter()
+        .enumerate()
+        .filter_map(|(ix, i)| match &i.body {
+            ItemBody::HarnessTransition(t) => Some((ix, &**t)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// D1, D19: the next turn parks the old harness, opens the new one fresh with
+/// the context in front of the turn, commits the row, writes the transition
+/// before the turn's items, and shows only the person's blocks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_next_turn_applies_a_queued_handoff() {
+    let rig = rig().await;
+    let s = rig.create().await;
+    rig.turn(s.id, "the first question").await.unwrap();
+    let before = rig.get(s.id).await;
+    let queued = rig
+        .queue(s.id, CLAUDE, Some("opus-test"), false)
+        .await
+        .unwrap();
+    let pending = queued.handoff.as_ref().unwrap().pending.as_ref().unwrap();
+    assert_eq!(
+        (pending.harness.kind, pending.model.as_deref()),
+        (HarnessKind::Claude, Some("opus-test"))
+    );
+    assert_eq!(queued.harness, FAKE, "the current harness keeps running");
+
+    let turn = rig.turn(s.id, "hello there").await.unwrap();
+    let row = rig.get(s.id).await;
+    assert_eq!(row.harness, CLAUDE);
+    assert_eq!(row.model.as_deref(), Some("opus-test"));
+    assert!(
+        row.handoff
+            .as_ref()
+            .is_none_or(|h| h.pending.is_none() && h.due.is_none())
+    );
+    let earlier = &row.handoff.as_ref().unwrap().earlier;
+    assert_eq!((earlier.len(), &earlier[0].harness), (1, &FAKE));
+    assert_eq!(earlier[0].native, before.native);
+    let open = rig.opens_of(HarnessKind::Claude).pop().unwrap();
+    assert_eq!(
+        (open.resume, open.model.as_deref()),
+        (None, Some("opus-test"))
+    );
+    let input = rig.last_input(HarnessKind::Claude);
+    assert!(text(&input.content[0]).starts_with("Fleet harness handoff. "));
+    assert!(text(&input.content[0]).contains("User: the first question"));
+    assert_eq!(text(input.content.last().unwrap()), "hello there");
+
+    let items = rig.items(s.id).await;
+    let found = transitions(&items);
+    let [(at, t)] = found.as_slice() else {
+        panic!("one transition: {found:?}")
+    };
+    assert_eq!(
+        (&t.from, &t.to, &t.outcome),
+        (&FAKE, &CLAUDE, &TransitionOutcome::Applied)
+    );
+    assert!(t.context_bytes > 0 && t.items_sent > 0 && !t.resumed);
+    let user = items
+        .iter()
+        .position(|i| {
+            i.turn == Some(turn)
+                && matches!(
+                    i.body,
+                    ItemBody::Message {
+                        role: Role::User,
+                        ..
+                    }
+                )
+        })
+        .expect("the turn's user item");
+    assert!(*at < user, "the transition comes before the turn");
+    let ItemBody::Message { content, .. } = &items[user].body else {
+        unreachable!()
+    };
+    assert_eq!(
+        content,
+        &vec![ContentBlock::Text {
+            text: "hello there".into()
+        }]
+    );
+}
+
+#[tokio::test]
+async fn a_transcript_gap_is_visible_in_the_handoff_prompt() {
+    let rig = rig().await;
+    let session = rig.create().await;
+    rig.turn(session.id, "synthetic prior question")
+        .await
+        .unwrap();
+    let db = rusqlite::Connection::open(Paths::new(rig.home.path()).db).unwrap();
+    db.execute(
+        "INSERT INTO kv VALUES (?1, X'01')",
+        [fleet_store::kv::transcript_gap_key(session.id)],
+    )
+    .unwrap();
+    rig.queue(session.id, CLAUDE, Some("opus-test"), false)
+        .await
+        .unwrap();
+    rig.turn(session.id, "continue").await.unwrap();
+    let input = rig.last_input(HarnessKind::Claude);
+    assert!(text(&input.content[0]).contains(
+        "Fleet's transcript for this session is incomplete; some earlier items may be missing."
+    ));
+    assert!(text(&input.content[0]).contains("synthetic prior question"));
+}
+
+/// D2, Q3 A: a target that does not open refuses the turn, keeps the old
+/// harness and its conversation, clears the pending record and writes a
+/// failed transition with a fixed code; the next turn runs on the old harness.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_target_that_does_not_open_keeps_the_old_harness() {
+    let rig = rig().await;
+    let s = rig.create().await;
+    rig.turn(s.id, "warm up").await.unwrap();
+    let before = rig.get(s.id).await;
+    rig.queue(s.id, CLAUDE, None, false).await.unwrap();
+    rig.claude_fails.store(true, Ordering::Relaxed);
+    let refused = rig.turn(s.id, "go").await.expect_err("refused");
+    assert!(refused.not_sent, "nothing was sent: {refused:?}");
+    let row = rig.get(s.id).await;
+    assert_eq!(
+        (row.harness, row.native.clone()),
+        (FAKE, before.native.clone())
+    );
+    assert!(
+        row.handoff
+            .as_ref()
+            .is_none_or(|h| h.pending.is_none() && h.earlier.is_empty()),
+        "{:?}",
+        row.handoff
+    );
+    assert_eq!(row.state, SessionState::Parked);
+    let items = rig.items(s.id).await;
+    let found = transitions(&items);
+    let [(_, t)] = found.as_slice() else {
+        panic!("one transition: {found:?}")
+    };
+    assert_eq!(
+        t.outcome,
+        TransitionOutcome::Failed {
+            code: HandoffFailure::Open
+        }
+    );
+    assert!(
+        !format!("{t:?}").contains("probe refuses"),
+        "no raw error text"
+    );
+    rig.turn(s.id, "on the old harness").await.unwrap();
+    assert_eq!(rig.get(s.id).await.harness, FAKE);
+    assert_eq!(
+        rig.opens_of(HarnessKind::Fake).last().unwrap().resume,
+        Some(before.native)
+    );
+}
+
+/// Q8 B: background work refuses a handoff without force, and the refusal
+/// names it; with force the result shows it, the transition lists it and the
+/// new harness reads it in the context.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn background_work_needs_force_and_is_reported() {
+    let rig = rig().await;
+    let s = rig.create().await;
+    rig.turn(s.id, "!background shell npm run dev")
+        .await
+        .unwrap();
+    rig.wait(s.id, "background work", |r| !r.background.is_empty())
+        .await;
+    let refused = rig
+        .queue(s.id, CLAUDE, None, false)
+        .await
+        .expect_err("refused");
+    assert_eq!(refused.code, fleet_protocol::ErrorCode::Conflict);
+    // How much work, never what it is (a description can hold credentials).
+    assert!(
+        refused
+            .message
+            .contains("1 background task of this session (1 shell)")
+            && refused.message.contains("force")
+            && !refused.message.contains("npm run dev"),
+        "{}",
+        refused.message
+    );
+    assert!(rig.get(s.id).await.handoff.is_none());
+
+    let queued = rig.queue(s.id, CLAUDE, None, true).await.unwrap();
+    assert!(
+        queued
+            .handoff
+            .as_ref()
+            .unwrap()
+            .pending
+            .as_ref()
+            .unwrap()
+            .force
+    );
+    assert!(
+        queued
+            .background
+            .iter()
+            .any(|t| t.description == "npm run dev")
+    );
+    rig.turn(s.id, "carry on").await.unwrap();
+    assert_eq!(rig.get(s.id).await.harness, CLAUDE);
+    let items = rig.items(s.id).await;
+    let (_, t) = transitions(&items).pop().unwrap();
+    // The stored transition keeps exactly kind, short id and start time per
+    // task: every field checked. On the wire and in the store it also has a
+    // `description` for older clients, which is the kind's name only.
+    let shown = &queued.background[0];
+    assert_eq!(
+        t.impacted,
+        vec![fleet_core::handoff::StoppedTask {
+            id: "bg-1".into(),
+            kind: fleet_core::background::BackgroundKind::Shell,
+            started_at: shown.started_at,
+        }]
+    );
+    let stored = serde_json::to_value(&t.impacted[0]).unwrap();
+    let mut keys: Vec<&String> = stored.as_object().unwrap().keys().collect();
+    keys.sort();
+    assert_eq!(
+        keys,
+        ["description", "id", "kind", "started_at"],
+        "{stored}"
+    );
+    assert_eq!(
+        stored["description"], "shell",
+        "never the task's text: {stored}"
+    );
+    assert!(
+        t.impacted
+            .iter()
+            .any(|w| w.kind == fleet_core::background::BackgroundKind::Shell && w.id == "bg-1"),
+        "{t:?}"
+    );
+    assert!(!format!("{t:?}").contains("npm run dev"), "{t:?}");
+    // The new harness learns the stopped work by kind only (the command
+    // line can carry credentials); the person's transition row names it.
+    let context = rig.last_input(HarnessKind::Claude).content[0].clone();
+    assert!(
+        text(&context).contains("1 background tasks (1 shell)"),
+        "{}",
+        text(&context)
+    );
+    // The person's own message names the command in the history; the
+    // preamble's work list does not.
+    let context = text(&context);
+    let preamble = context.split("Begin history.").next().unwrap_or_default();
+    assert!(!preamble.contains("npm run dev"), "{context}");
+}
+
+/// #182: the new harness opens with fleet's authorized mode, never a mode a
+/// harness report raised, and the committed row no longer carries the
+/// raised one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_handoff_never_raises_authority() {
+    let rig = rig().await;
+    let s = rig.create().await;
+    rig.turn(s.id, "warm up").await.unwrap();
+    rig.kernel.sessions.park(s.id).await.unwrap();
+    let mut raised = rig.get(s.id).await;
+    raised.permission_mode = PermissionMode::FullAccess;
+    raised.authorized_mode = Some(PermissionMode::Ask);
+    rig.kernel
+        .deps
+        .store
+        .write(fleet_store::WriteCmd::UpsertSession(raised))
+        .await
+        .unwrap();
+    rig.queue(s.id, CLAUDE, None, false).await.unwrap();
+    rig.turn(s.id, "go").await.unwrap();
+    let open = rig.opens_of(HarnessKind::Claude).pop().unwrap();
+    assert_eq!(open.mode, PermissionMode::Ask);
+    let row = rig.get(s.id).await;
+    assert_eq!(
+        (row.harness, row.permission_mode, row.authorized_mode),
+        (CLAUDE, PermissionMode::Ask, None)
+    );
+}
+
+/// Q7 B: a handoff back resumes the earlier conversation of that harness and
+/// sends only the turns since it left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_return_resumes_the_earlier_conversation() {
+    let rig = rig().await;
+    let s = rig.create().await;
+    rig.turn(s.id, "before the first handoff").await.unwrap();
+    let on_fake = rig.get(s.id).await.native;
+    rig.queue(s.id, CLAUDE, None, false).await.unwrap();
+    rig.turn(s.id, "on claude now").await.unwrap();
+    rig.queue(s.id, FAKE, None, false).await.unwrap();
+    rig.turn(s.id, "back on fake").await.unwrap();
+    let row = rig.get(s.id).await;
+    assert_eq!(
+        (row.harness.clone(), row.native.clone()),
+        (FAKE, on_fake.clone())
+    );
+    assert_eq!(
+        rig.opens_of(HarnessKind::Fake).last().unwrap().resume,
+        Some(on_fake)
+    );
+    let earlier = &row.handoff.as_ref().unwrap().earlier;
+    assert_eq!(
+        earlier.iter().map(|e| e.harness.kind).collect::<Vec<_>>(),
+        [HarnessKind::Claude]
+    );
+    let context = rig.last_input(HarnessKind::Fake).content[0].clone();
+    let context = text(&context);
+    assert!(context.contains("You ran this session before"), "{context}");
+    // Only the turns since the session left: no record line of the turn
+    // before (the fake's echo repeats its input, indented, inside a reply).
+    // The earlier handoff's context in front of that turn is fleet's text: a
+    // marker, never replayed as the person's words.
+    assert!(
+        context.contains("\nUser: [Fleet message.]\n  on claude now\n"),
+        "{context}"
+    );
+    assert!(
+        !context.contains("\nUser: before the first handoff"),
+        "{context}"
+    );
+    let items = rig.items(s.id).await;
+    assert!(transitions(&items).last().unwrap().1.resumed);
+}
+
+/// D4, D10: a cancel (or picking the current harness) drops the record, and a
+/// conditional send runs on the current harness and leaves it pending.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancel_and_conditional_sends_leave_the_harness() {
+    let rig = rig().await;
+    let s = rig.create().await;
+    rig.turn(s.id, "warm up").await.unwrap();
+    rig.queue(s.id, CLAUDE, None, false).await.unwrap();
+    let cancelled = rig
+        .kernel
+        .sessions
+        .queue_handoff(
+            true,
+            s.id,
+            HandoffChange::Cancel,
+            Change::Keep,
+            Change::Keep,
+        )
+        .await
+        .unwrap();
+    assert!(
+        cancelled
+            .handoff
+            .as_ref()
+            .is_none_or(|h| h.pending.is_none())
+    );
+    rig.queue(s.id, CLAUDE, None, false).await.unwrap();
+    assert!(
+        rig.queue(s.id, FAKE, None, false)
+            .await
+            .unwrap()
+            .handoff
+            .is_none_or(|h| h.pending.is_none())
+    );
+
+    rig.queue(s.id, CLAUDE, None, false).await.unwrap();
+    let options = fleet_protocol::request::SendOptions {
+        if_state: Some(vec![fleet_protocol::SessionStateKind::Idle]),
+        ..fleet_protocol::request::SendOptions::default()
+    };
+    let turn = rig
+        .kernel
+        .sessions
+        .send_turn_with_options(
+            &RequestCtx::internal(),
+            s.id,
+            TurnInput::text("conditional"),
+            options,
+            None,
+        )
+        .await
+        .unwrap();
+    let row = rig
+        .wait(s.id, "the conditional turn ends", |r| {
+            r.last_turn.as_ref().is_some_and(|l| l.turn == turn)
+        })
+        .await;
+    assert_eq!(row.harness, FAKE);
+    assert!(
+        row.handoff.as_ref().unwrap().pending.is_some(),
+        "still pending"
+    );
+    assert!(rig.opens_of(HarnessKind::Claude).is_empty());
+}
+
+/// D6: the handoff stands once the new harness is open; a first turn it
+/// definitely refuses keeps the context owed (`handoff.due`), and the next
+/// turn carries it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_first_turn_keeps_the_context_owed() {
+    let rig = rig().await;
+    let s = rig.create().await;
+    rig.turn(s.id, "the first question").await.unwrap();
+    rig.queue(s.id, CLAUDE, None, false).await.unwrap();
+    rig.log.refuse_next.store(true, Ordering::Relaxed);
+    let refused = rig
+        .kernel
+        .sessions
+        .send_turn(&RequestCtx::internal(), s.id, TurnInput::text("refused"))
+        .await
+        .expect_err("refused");
+    assert!(
+        refused.message.contains("probe refuses the turn"),
+        "{refused:?}"
+    );
+    let row = rig.get(s.id).await;
+    assert_eq!(row.harness, CLAUDE, "the handoff stands");
+    assert!(
+        row.handoff.as_ref().unwrap().due.is_some(),
+        "context still owed"
+    );
+    rig.turn(s.id, "second try").await.unwrap();
+    let input = rig.last_input(HarnessKind::Claude);
+    assert!(text(&input.content[0]).starts_with("Fleet harness handoff. "));
+    assert!(text(&input.content[0]).contains("User: the first question"));
+    assert_eq!(text(input.content.last().unwrap()), "second try");
+    let row = rig.get(s.id).await;
+    assert!(row.handoff.as_ref().is_none_or(|h| h.due.is_none()));
+    let items = rig.items(s.id).await;
+    let shown = items.iter().rev().find_map(|i| match &i.body {
+        ItemBody::Message {
+            role: Role::User,
+            content,
+        } => Some(content.clone()),
+        _ => None,
+    });
+    assert_eq!(
+        shown,
+        Some(vec![ContentBlock::Text {
+            text: "second try".into()
+        }])
+    );
+}
+
+const MARK: &str = "Fleet harness handoff. ";
+
+fn user_text(items: &[Item], turn: TurnId) -> Vec<ContentBlock> {
+    items
+        .iter()
+        .find_map(|i| match &i.body {
+            ItemBody::Message {
+                role: Role::User,
+                content,
+            } if i.turn == Some(turn) => Some(content.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("the turn's user item {turn}: {items:#?}"))
+}
+
+/// Apply table, crash after step 3 (parked, `applying` recorded, the
+/// handoff still pending): the next turn finishes the apply, with never two
+/// live harnesses.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_interrupted_apply_finishes_on_the_next_turn() {
+    let mut rig = rig_with(false).await;
+    let s = rig.create().await;
+    rig.turn(s.id, "the first question").await.unwrap();
+    let queued = rig.queue(s.id, CLAUDE, None, false).await.unwrap();
+    let pending = queued.handoff.unwrap().pending.unwrap().id;
+    rig.crash_at(s.id, |row| {
+        row.state = SessionState::Parked;
+        row.handoff.as_mut().unwrap().applying = Some(pending);
+    })
+    .await;
+    rig.turn(s.id, "go on").await.unwrap();
+    let row = rig.get(s.id).await;
+    assert_eq!(row.harness, CLAUDE);
+    assert!(
+        row.handoff
+            .as_ref()
+            .is_none_or(|h| h.applying.is_none() && h.pending.is_none()),
+        "{:?}",
+        row.handoff
+    );
+    assert!(
+        text(&rig.last_input(HarnessKind::Claude).content[0]).contains("User: the first question")
+    );
+    assert!(
+        rig.log.max_live.load(Ordering::SeqCst) <= 1,
+        "never two live harnesses"
+    );
+}
+
+/// Apply table, W: an interrupted apply on an old harness that cannot
+/// resume, whose handoff is no longer pending: the next turn reopens the
+/// old harness fresh with the full-history context and a visible marker.
+/// There is exactly one way back, and never two live harnesses.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_interrupted_apply_on_a_harness_that_cannot_resume_comes_back_rebuilt() {
+    let mut rig = rig_with(false).await;
+    let s = rig.create().await;
+    rig.turn(s.id, "the first question").await.unwrap();
+    let queued = rig.queue(s.id, CLAUDE, None, false).await.unwrap();
+    let pending = queued.handoff.unwrap().pending.unwrap().id;
+    rig.crash_at(s.id, |row| {
+        row.state = SessionState::Parked;
+        let state = row.handoff.as_mut().unwrap();
+        state.applying = Some(pending);
+        state.pending = None;
+    })
+    .await;
+    let fake_opens = rig.opens_of(HarnessKind::Fake).len();
+    let turn = rig.turn(s.id, "still there?").await.unwrap();
+    let row = rig
+        .wait(s.id, "the way back settles", |r| {
+            r.handoff
+                .as_ref()
+                .is_none_or(|h| h.applying.is_none() && h.due.is_none() && h.due_sent.is_none())
+        })
+        .await;
+    assert_eq!(row.harness, FAKE);
+    let opens = rig.opens_of(HarnessKind::Fake);
+    assert_eq!(opens.len(), fake_opens + 1, "one way back");
+    assert_eq!(opens.last().unwrap().resume, None, "a fresh open");
+    assert!(rig.opens_of(HarnessKind::Claude).is_empty());
+    let input = rig.last_input(HarnessKind::Fake);
+    assert!(text(&input.content[0]).starts_with(MARK));
+    assert!(text(&input.content[0]).contains("User: the first question"));
+    assert_eq!(text(input.content.last().unwrap()), "still there?");
+    let items = rig.items(s.id).await;
+    let found = transitions(&items);
+    let [(_, t)] = found.as_slice() else {
+        panic!("one transition: {found:?}")
+    };
+    assert!(t.rebuilt, "{t:?}");
+    assert_eq!(
+        t.outcome,
+        TransitionOutcome::Failed {
+            code: HandoffFailure::Interrupted
+        }
+    );
+    assert_eq!(
+        user_text(&items, turn),
+        vec![ContentBlock::Text {
+            text: "still there?".into()
+        }]
+    );
+    assert!(
+        rig.log.max_live.load(Ordering::SeqCst) <= 1,
+        "never two live harnesses"
+    );
+}
+
+/// Apply table, 4′–5′ (N): a target that does not open, from an old harness
+/// that cannot resume, refuses the turn and marks the way back; the next turn
+/// takes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_open_on_a_harness_that_cannot_resume_comes_back_rebuilt() {
+    let rig = rig_with(false).await;
+    let s = rig.create().await;
+    rig.turn(s.id, "the first question").await.unwrap();
+    rig.queue(s.id, CLAUDE, None, false).await.unwrap();
+    rig.claude_fails.store(true, Ordering::Relaxed);
+    let refused = rig.turn(s.id, "go").await.expect_err("refused");
+    assert!(refused.not_sent, "{refused:?}");
+    let row = rig.get(s.id).await;
+    let items = rig.items(s.id).await;
+    let found = transitions(&items);
+    let [(at, t)] = found.as_slice() else {
+        panic!("one transition: {found:?}")
+    };
+    assert!(t.rebuilt && matches!(t.outcome, TransitionOutcome::Failed { .. }));
+    let state = row.handoff.as_ref().unwrap();
+    assert_eq!(
+        (state.pending.is_none(), state.applying),
+        (true, Some(items[*at].id)),
+        "the next turn takes the way back"
+    );
+    let fake_opens = rig.opens_of(HarnessKind::Fake).len();
+    rig.turn(s.id, "back again").await.unwrap();
+    rig.wait(s.id, "the way back settles", |r| {
+        r.handoff
+            .as_ref()
+            .is_none_or(|h| h.applying.is_none() && h.due.is_none())
+    })
+    .await;
+    let opens = rig.opens_of(HarnessKind::Fake);
+    assert_eq!(opens.len(), fake_opens + 1);
+    assert_eq!(opens.last().unwrap().resume, None);
+    assert!(
+        text(&rig.last_input(HarnessKind::Fake).content[0]).contains("User: the first question")
+    );
+    assert_eq!(
+        transitions(&rig.items(s.id).await).len(),
+        1,
+        "the marker is the failed transition"
+    );
+    assert!(rig.log.max_live.load(Ordering::SeqCst) <= 1);
+}
+
+/// Apply table, crash after step 3 (R): with the handoff no longer pending,
+/// an old harness that can resume rolls back to its own conversation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_interrupted_apply_rolls_back_to_a_harness_that_resumes() {
+    let mut rig = rig().await;
+    let s = rig.create().await;
+    rig.turn(s.id, "warm up").await.unwrap();
+    let queued = rig.queue(s.id, CLAUDE, None, false).await.unwrap();
+    let pending = queued.handoff.unwrap().pending.unwrap().id;
+    let native = rig.get(s.id).await.native;
+    rig.crash_at(s.id, |row| {
+        row.state = SessionState::Parked;
+        let state = row.handoff.as_mut().unwrap();
+        state.applying = Some(pending);
+        state.pending = None;
+    })
+    .await;
+    rig.turn(s.id, "again").await.unwrap();
+    let row = rig.get(s.id).await;
+    assert_eq!(row.harness, FAKE);
+    assert!(row.handoff.as_ref().is_none_or(|h| h.applying.is_none()));
+    assert_eq!(
+        rig.opens_of(HarnessKind::Fake).last().unwrap().resume,
+        Some(native)
+    );
+    assert_eq!(transitions(&rig.items(s.id).await).len(), 0);
+}
+
+/// Apply table, crash after step 7: the context went out (`due_sent`) and
+/// no send record proves it arrived. Delivery is unknown, so it is not sent
+/// again (at most once per conversation); after a proof both records go.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn owed_context_is_sent_at_most_once() {
+    let mut rig = rig().await;
+    let s = rig.create().await;
+    rig.turn(s.id, "the first question").await.unwrap();
+    rig.queue(s.id, CLAUDE, None, false).await.unwrap();
+    rig.turn(s.id, "hello").await.unwrap();
+    let row = rig
+        .wait(s.id, "the proof clears the context", |r| {
+            r.handoff
+                .as_ref()
+                .is_none_or(|h| h.due.is_none() && h.due_sent.is_none())
+        })
+        .await;
+    assert_eq!(row.harness, CLAUDE);
+    let items = rig.items(s.id).await;
+    let transition = items[transitions(&items)[0].0].id;
+    rig.crash_at(s.id, |row| {
+        let state = row.handoff.get_or_insert_with(Default::default);
+        state.due = Some(transition);
+        state.due_sent = Some(fleet_core::ItemId::new());
+    })
+    .await;
+    let mut notices = rig
+        .kernel
+        .bus()
+        .subscribe(SubscriptionFilter::default(), None)
+        .unwrap();
+    rig.turn(s.id, "next").await.unwrap();
+    let input = rig.last_input(HarnessKind::Claude);
+    assert_eq!(input.content.len(), 1, "not sent again: {input:?}");
+    assert_eq!(text(&input.content[0]), "next");
+    let warning = tokio::time::timeout(WAIT, async {
+        loop {
+            let Some(Delivery::Event(envelope)) = notices.next().await else {
+                continue;
+            };
+            if let EventBody::Session { event, .. } = &*envelope.body
+                && event.session == s.id
+                && let EventKind::Notice { notice } = &event.kind
+                && notice.code == "handoff_context_unconfirmed"
+            {
+                return notice.message.clone();
+            }
+        }
+    })
+    .await
+    .expect("unknown delivery warns the person");
+    assert!(warning.contains("not sent again"), "{warning}");
+    let row = rig.get(s.id).await;
+    assert!(
+        row.handoff
+            .as_ref()
+            .is_none_or(|h| h.due.is_none() && h.due_sent.is_none())
+    );
+}
+
+/// A read error never proves absence: a failed read of the owed context's
+/// delivery proof refuses the turn (nothing sent) and keeps the debt, where
+/// it once counted as "not delivered" and dropped it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unreadable_delivery_proof_refuses_the_turn_and_keeps_the_debt() {
+    let mut rig = rig().await;
+    let s = rig.create().await;
+    rig.turn(s.id, "the first question").await.unwrap();
+    rig.queue(s.id, CLAUDE, None, false).await.unwrap();
+    rig.turn(s.id, "hello").await.unwrap();
+    rig.wait(s.id, "the proof clears the context", |r| {
+        r.handoff
+            .as_ref()
+            .is_none_or(|h| h.due.is_none() && h.due_sent.is_none())
+    })
+    .await;
+    let items = rig.items(s.id).await;
+    let transition = items[transitions(&items)[0].0].id;
+    rig.crash_at(s.id, |row| {
+        let state = row.handoff.get_or_insert_with(Default::default);
+        state.due = Some(transition);
+        state.due_sent = Some(fleet_core::ItemId::new());
+    })
+    .await;
+    rig.kernel.sessions.fail_next_handoff_read();
+    let refused = rig.turn(s.id, "next").await.expect_err("nothing proven");
+    assert_eq!(
+        (refused.code, refused.not_sent),
+        (fleet_protocol::ErrorCode::Unavailable, true),
+        "{refused:?}"
+    );
+    let row = rig.get(s.id).await;
+    assert!(
+        row.handoff
+            .as_ref()
+            .is_some_and(|h| h.due.is_some() && h.due_sent.is_some()),
+        "the debt stays: {row:?}"
+    );
+}
+
+/// A failed read of the work a handoff stopped refuses the turn: the owed
+/// context never goes out without that list.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unreadable_stopped_list_refuses_the_turn() {
+    let mut rig = rig().await;
+    let s = rig.create().await;
+    rig.turn(s.id, "the first question").await.unwrap();
+    rig.queue(s.id, CLAUDE, None, false).await.unwrap();
+    rig.turn(s.id, "hello").await.unwrap();
+    rig.wait(s.id, "the proof clears the context", |r| {
+        r.handoff
+            .as_ref()
+            .is_none_or(|h| h.due.is_none() && h.due_sent.is_none())
+    })
+    .await;
+    let items = rig.items(s.id).await;
+    let transition = items[transitions(&items)[0].0].id;
+    rig.crash_at(s.id, |row| {
+        row.handoff.get_or_insert_with(Default::default).due = Some(transition);
+    })
+    .await;
+    rig.kernel.sessions.fail_next_handoff_read();
+    let refused = rig.turn(s.id, "next").await.expect_err("list unread");
+    assert_eq!(
+        (refused.code, refused.not_sent),
+        (fleet_protocol::ErrorCode::Unavailable, true),
+        "{refused:?}"
+    );
+    assert!(
+        rig.get(s.id).await.handoff.is_some_and(|h| h.due.is_some()),
+        "the debt stays"
+    );
+}
+
+/// A working directory that cannot be read is not a working directory that
+/// is gone: a stopped session's handoff refuses for a retry, not with "no
+/// longer exists".
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unreadable_working_directory_is_not_reported_gone() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let rig = rig().await;
+    let locked = rig.cwd.path().join("locked");
+    let work = locked.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let s = rig
+        .kernel
+        .sessions
+        .create(&RequestCtx::internal(), create_req(&work))
+        .await
+        .unwrap();
+    rig.turn(s.id, "the first question").await.unwrap();
+    rig.queue(s.id, CLAUDE, None, false).await.unwrap();
+    rig.kernel.sessions.stop(s.id).await.unwrap();
+    rig.wait(s.id, "stopped", |r| r.state == SessionState::Stopped)
+        .await;
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    // A user with root rights still reads a mode-000 folder: nothing to test.
+    if std::fs::read_dir(&locked).is_ok() {
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        eprintln!("skipped: this user can read a mode-000 folder");
+        return;
+    }
+    let handoff = rig.turn(s.id, "go").await;
+    // The reopen of a stopped session (no handoff pending) checks it too.
+    rig.queue(s.id, FAKE, None, false).await.unwrap();
+    let reopen = rig.turn(s.id, "go").await;
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    for (what, sent) in [("handoff", handoff), ("reopen", reopen)] {
+        let refused = sent.expect_err("the directory could not be checked");
+        assert_eq!(
+            refused.code,
+            fleet_protocol::ErrorCode::Unavailable,
+            "{what}: {refused:?}"
+        );
+        assert!(
+            refused.message.contains("could not be checked"),
+            "{what}: {}",
+            refused.message
+        );
+    }
+}
+
+/// A working directory under a regular file can never be reached ("not a
+/// directory"): a stopped session's handoff says it is gone, not a retry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_working_directory_under_a_file_is_gone() {
+    let mut rig = rig().await;
+    let s = rig.create().await;
+    rig.turn(s.id, "the first question").await.unwrap();
+    rig.queue(s.id, CLAUDE, None, false).await.unwrap();
+    let file = rig.cwd.path().join("a-file");
+    std::fs::write(&file, b"x").unwrap();
+    let under = file.join("work");
+    rig.crash_at(s.id, move |row| {
+        row.cwd = under;
+        row.state = SessionState::Stopped;
+    })
+    .await;
+    let refused = rig.turn(s.id, "next").await.expect_err("unreachable");
+    assert_eq!(
+        refused.code,
+        fleet_protocol::ErrorCode::Conflict,
+        "{refused:?}"
+    );
+    assert!(
+        refused.message.contains("no longer exists"),
+        "{}",
+        refused.message
+    );
+}
+
+/// A return whose cutoff item is gone fails closed: the apply fails, and
+/// the old conversation never gets the full history.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_return_whose_cutoff_is_gone_fails_closed() {
+    let mut rig = rig().await;
+    let s = rig.create().await;
+    rig.turn(s.id, "the first question").await.unwrap();
+    rig.queue(s.id, CLAUDE, None, false).await.unwrap();
+    rig.turn(s.id, "hello").await.unwrap();
+    rig.crash_at(s.id, |row| {
+        let state = row.handoff.as_mut().unwrap();
+        state.earlier[0].left_at = fleet_core::ItemId::new();
+    })
+    .await;
+    rig.queue(s.id, FAKE, None, false).await.unwrap();
+    let fake_inputs = rig
+        .log
+        .inputs
+        .lock()
+        .iter()
+        .filter(|(k, _)| *k == HarnessKind::Fake)
+        .count();
+    rig.turn(s.id, "back").await.expect_err("fails closed");
+    assert_eq!(
+        rig.log
+            .inputs
+            .lock()
+            .iter()
+            .filter(|(k, _)| *k == HarnessKind::Fake)
+            .count(),
+        fake_inputs,
+        "nothing reached the old conversation"
+    );
+    let items = rig.items(s.id).await;
+    let last = transitions(&items).pop().unwrap().1.clone();
+    assert!(
+        matches!(last.outcome, TransitionOutcome::Failed { .. }),
+        "{last:?}"
+    );
+    assert_eq!(rig.get(s.id).await.harness, CLAUDE);
+}
+
+/// An earlier conversation with no native id is no return: the target opens
+/// fresh and gets the full history.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_earlier_entry_without_a_native_id_opens_fresh_with_full_history() {
+    let mut rig = rig().await;
+    let s = rig.create().await;
+    rig.turn(s.id, "the first question").await.unwrap();
+    rig.queue(s.id, CLAUDE, None, false).await.unwrap();
+    rig.turn(s.id, "hello").await.unwrap();
+    rig.crash_at(s.id, |row| {
+        row.handoff.as_mut().unwrap().earlier[0].native = NativeRef::default();
+    })
+    .await;
+    rig.queue(s.id, FAKE, None, false).await.unwrap();
+    rig.turn(s.id, "back").await.unwrap();
+    assert_eq!(rig.opens_of(HarnessKind::Fake).last().unwrap().resume, None);
+    let input = rig.last_input(HarnessKind::Fake);
+    assert!(text(&input.content[0]).contains("User: the first question"));
+    let items = rig.items(s.id).await;
+    assert!(!transitions(&items).pop().unwrap().1.resumed);
+}
+
+/// Only the context turn's own user item shows its own blocks: a later item
+/// that copies the context's opening words keeps its text.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_the_context_turns_user_item_is_rewritten() {
+    let rig = rig().await;
+    let s = rig.create().await;
+    rig.turn(s.id, "the first question").await.unwrap();
+    rig.queue(s.id, CLAUDE, None, false).await.unwrap();
+    rig.turn(s.id, "hello").await.unwrap();
+    let copy = format!("{MARK}a copy of the opening words");
+    let later = rig.turn(s.id, &copy).await.unwrap();
+    assert_eq!(
+        user_text(&rig.items(s.id).await, later),
+        vec![ContentBlock::Text { text: copy }]
+    );
+}
+
+/// Apply table, crash at step 5 (`Starting`, the old row) on an old harness
+/// that cannot resume: the restart goes back to step 3 (parked), never
+/// `Failed`, and the next turn takes the way back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_crash_while_the_target_opens_goes_back_to_the_park() {
+    let mut rig = rig_with(false).await;
+    let s = rig.create().await;
+    rig.turn(s.id, "the first question").await.unwrap();
+    let queued = rig.queue(s.id, CLAUDE, None, false).await.unwrap();
+    let pending = queued.handoff.unwrap().pending.unwrap().id;
+    rig.crash_at(s.id, |row| {
+        row.state = SessionState::Starting;
+        let state = row.handoff.as_mut().unwrap();
+        state.applying = Some(pending);
+        state.pending = None;
+    })
+    .await;
+    assert_eq!(
+        rig.get(s.id).await.state,
+        SessionState::Parked,
+        "back to step 3"
+    );
+    rig.turn(s.id, "still there?").await.unwrap();
+    assert_eq!(rig.opens_of(HarnessKind::Fake).last().unwrap().resume, None);
+    assert!(
+        text(&rig.last_input(HarnessKind::Fake).content[0]).contains("User: the first question")
+    );
+    assert!(rig.log.max_live.load(Ordering::SeqCst) <= 1);
+}
+
+/// Apply table, step 6: a commit (target row with its transition) that is
+/// not stored dispatches nothing; the next stored row write carries both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_commit_dispatches_nothing() {
+    let rig = rig().await;
+    let s = rig.create().await;
+    rig.turn(s.id, "the first question").await.unwrap();
+    rig.queue(s.id, CLAUDE, None, false).await.unwrap();
+    rig.kernel.sessions.fail_next_handoff_commits(2);
+    let refused = rig.turn(s.id, "go").await.expect_err("not committed");
+    assert!(refused.not_sent, "{refused:?}");
+    assert!(
+        rig.log
+            .inputs
+            .lock()
+            .iter()
+            .all(|(k, _)| *k != HarnessKind::Claude),
+        "nothing reached the new harness"
+    );
+    // A later row write stores the target row with its transition, never
+    // one without the other; nothing reached the new harness meanwhile.
+    assert!(transitions(&rig.items(s.id).await).len() <= 1);
+    rig.turn(s.id, "again").await.unwrap();
+    assert_eq!(transitions(&rig.items(s.id).await).len(), 1);
+    let input = rig.last_input(HarnessKind::Claude);
+    assert!(text(&input.content[0]).contains("User: the first question"));
+    assert_eq!(text(input.content.last().unwrap()), "again");
+}
+
+#[tokio::test]
+async fn a_structured_file_with_an_at_sign_is_one_reference() {
+    let rig = rig().await;
+    let note = rig.cwd.path().join("notes@2.txt");
+    std::fs::write(&note, b"synthetic").unwrap();
+    let input = TurnInput::blocks(vec![ContentBlock::resource(format!(
+        "file://{}",
+        note.display()
+    ))]);
+    let mut request = create_req(rig.cwd.path());
+    request.harness = CLAUDE;
+    request.initial_prompt = Some(input);
+    rig.log.safe_mentions.store(true, Ordering::Release);
+    rig.kernel
+        .sessions
+        .create(&RequestCtx::internal(), request)
+        .await
+        .expect("one checked resource");
+    assert_eq!(
+        rig.last_input(HarnessKind::Claude).content,
+        vec![ContentBlock::resource(format!(
+            "file://{}",
+            note.canonicalize().unwrap().display()
+        ))]
+    );
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn history_with_literal_at_text_rides_the_first_turn() {
+    let rig = rig().await;
+    let session = rig.create().await.id;
+    let quotation = "git@host:org/repo.git";
+    rig.turn(session, quotation).await.unwrap();
+    rig.queue(session, CLAUDE, None, false).await.unwrap();
+    rig.turn(session, "continue").await.unwrap();
+    assert!(text(&rig.last_input(HarnessKind::Claude).content[0]).contains(quotation));
+    rig.turn(session, "once more").await.unwrap();
+    assert_eq!(
+        rig.last_input(HarnessKind::Claude),
+        TurnInput::text("once more")
+    );
+    rig.kernel.shutdown().await;
+}
+
+/// Apply table, step 7: when `due_sent` cannot be stored, the context is
+/// not dispatched (a crash after it could send it twice); it stays owed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_send_record_dispatches_nothing() {
+    let rig = rig().await;
+    let s = rig.create().await;
+    rig.turn(s.id, "the first question").await.unwrap();
+    rig.queue(s.id, CLAUDE, None, false).await.unwrap();
+    rig.kernel.sessions.fail_next_handoff_write();
+    let refused = rig.turn(s.id, "go").await.expect_err("not recorded");
+    assert!(refused.not_sent, "{refused:?}");
+    assert!(
+        rig.log
+            .inputs
+            .lock()
+            .iter()
+            .all(|(k, _)| *k != HarnessKind::Claude)
+    );
+    let row = rig.get(s.id).await;
+    let state = row.handoff.as_ref().unwrap();
+    assert!(state.due.is_some() && state.due_sent.is_none(), "{state:?}");
+    rig.turn(s.id, "again").await.unwrap();
+    let carried: Vec<_> = rig
+        .log
+        .inputs
+        .lock()
+        .iter()
+        .filter(|(k, i)| *k == HarnessKind::Claude && text(&i.content[0]).starts_with(MARK))
+        .count()
+        .to_string()
+        .into_bytes();
+    assert_eq!(carried, b"1", "sent once");
+}
+
+/// A held mail whose sender lost the right to reach the session is refused
+/// at the dispatch; with a handoff context in front, the transcript still
+/// shows only what was sent, never the refused mail.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_held_mail_never_reaches_the_transcript() {
+    let rig = rig().await;
+    // Peers share a project: a repository with one worktree.
+    let source = rig.cwd.path().canonicalize().unwrap().join("src");
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::write(source.join("README"), "hello\n").unwrap();
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["add", "."],
+        &["commit", "-q", "-m", "initial"],
+    ] {
+        let out = std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+            ])
+            .args(args)
+            .current_dir(&source)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    }
+    let ctx = RequestCtx::internal();
+    let project = rig
+        .kernel
+        .projects
+        .add(
+            &ctx,
+            None,
+            fleet_core::model::ProjectSource::Local { path: source },
+            None,
+        )
+        .await
+        .unwrap();
+    let worktree = rig
+        .kernel
+        .worktrees
+        .create(&ctx, project.id, None, None, None)
+        .await
+        .unwrap()
+        .worktree
+        .id;
+    let in_worktree = || {
+        let mut req = create_req(rig.cwd.path());
+        req.cwd = None;
+        req.worktree = Some(worktree);
+        req.permission_mode = Some(PermissionMode::FullAccess);
+        req
+    };
+    let sender = rig
+        .kernel
+        .sessions
+        .create(&ctx, in_worktree())
+        .await
+        .unwrap();
+    let peer = rig
+        .kernel
+        .sessions
+        .create(&ctx, in_worktree())
+        .await
+        .unwrap();
+    for id in [sender.id, peer.id] {
+        rig.kernel
+            .sessions
+            .update_settings(
+                id,
+                Change::Keep,
+                Change::Keep,
+                Some(PermissionMode::FullAccess),
+                None,
+            )
+            .await
+            .unwrap();
+    }
+    rig.turn(peer.id, "the first question").await.unwrap();
+    rig.kernel.sessions.park(peer.id).await.unwrap();
+    let out = rig
+        .kernel
+        .broker
+        .tool_host(sender.id)
+        .call(
+            fleet_harness::ToolCallCtx::default(),
+            "fleet_send_message",
+            serde_json::json!({"to": peer.id, "message": "secret held mail"}),
+        )
+        .await;
+    assert!(!out.is_error, "{}", out.text);
+    assert!(out.text.contains("held_until_next_turn"), "{}", out.text);
+    rig.queue(peer.id, CLAUDE, None, false).await.unwrap();
+    // The sender loses its reach after the rider was attached and checked,
+    // before the dispatch: the checks run again and refuse the rider.
+    let (reached, release) = rig.kernel.sessions.verdicts_pause().arm(peer.id);
+    let kernel = Arc::clone(&rig.kernel);
+    let id = peer.id;
+    let sending = tokio::spawn(async move {
+        kernel
+            .sessions
+            .send_turn(&RequestCtx::internal(), id, TurnInput::text("go"))
+            .await
+    });
+    tokio::time::timeout(WAIT, reached).await.unwrap().unwrap();
+    rig.kernel
+        .sessions
+        .update_settings(
+            sender.id,
+            Change::Keep,
+            Change::Keep,
+            Some(PermissionMode::Ask),
+            None,
+        )
+        .await
+        .unwrap();
+    let _ = release.send(());
+    let turn = sending.await.unwrap().unwrap();
+    rig.wait(peer.id, "the turn ends", |r| {
+        r.last_turn.as_ref().is_some_and(|l| l.turn == turn)
+    })
+    .await;
+    let start = Instant::now();
+    while !rig.items(peer.id).await.iter().any(|i| {
+        i.turn == Some(turn)
+            && matches!(
+                i.body,
+                ItemBody::Message {
+                    role: Role::User,
+                    ..
+                }
+            )
+    }) {
+        assert!(start.elapsed() < WAIT, "the turn's items were never stored");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let input = rig.last_input(HarnessKind::Claude);
+    assert!(
+        input
+            .content
+            .iter()
+            .all(|b| !text(b).contains("secret held mail")),
+        "{input:?}"
+    );
+    assert_eq!(
+        user_text(&rig.items(peer.id).await, turn),
+        vec![ContentBlock::Text { text: "go".into() }]
+    );
+}
+
+/// The retry of an owed context uses the open's rule: an earlier
+/// conversation on another endpoint was not resumed, so the retry sends the
+/// full history, not that conversation's tail.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_retry_uses_the_opens_endpoint_rule() {
+    let mut rig = rig().await;
+    let s = rig.create().await;
+    rig.turn(s.id, "the first question").await.unwrap();
+    let first = rig
+        .items(s.id)
+        .await
+        .iter()
+        .find(|i| {
+            matches!(
+                i.body,
+                ItemBody::Message {
+                    role: Role::User,
+                    ..
+                }
+            )
+        })
+        .unwrap()
+        .id;
+    rig.crash_at(s.id, |row| {
+        row.handoff
+            .get_or_insert_with(Default::default)
+            .earlier
+            .push(fleet_core::handoff::EarlierConversation {
+                harness: CLAUDE,
+                native: NativeRef {
+                    id: Some("claude-elsewhere".into()),
+                    ..NativeRef::default()
+                },
+                endpoint: Some(fleet_core::EndpointId::new()),
+                left_at: first,
+            });
+    })
+    .await;
+    rig.queue(s.id, CLAUDE, None, false).await.unwrap();
+    rig.log.refuse_next.store(true, Ordering::Relaxed);
+    rig.turn(s.id, "go").await.expect_err("refused");
+    rig.turn(s.id, "again").await.unwrap();
+    assert_eq!(
+        rig.opens_of(HarnessKind::Claude).last().unwrap().resume,
+        None
+    );
+    let input = rig.last_input(HarnessKind::Claude);
+    assert!(
+        text(&input.content[0]).contains("User: the first question"),
+        "{input:?}"
+    );
+    // The proof spends only a resumed conversation: the one on the other
+    // endpoint was not resumed, so it stays.
+    let row = rig
+        .wait(s.id, "the proof", |r| {
+            r.handoff.as_ref().is_none_or(|h| h.due.is_none())
+        })
+        .await;
+    assert!(
+        row.handoff.is_some_and(|h| h
+            .earlier
+            .iter()
+            .any(|e| e.native.id.as_deref() == Some("claude-elsewhere"))),
+        "the earlier conversation on another endpoint was dropped"
+    );
+}
+
+/// A way back opened without a turn owes its context to the first turn,
+/// whatever starts it: here a scheduled send.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rebuilt_reopen_gives_its_context_to_a_scheduled_first_turn() {
+    let mut rig = rig_with(false).await;
+    let s = rig.create().await;
+    rig.turn(s.id, "the first question").await.unwrap();
+    let queued = rig.queue(s.id, CLAUDE, None, false).await.unwrap();
+    let pending = queued.handoff.unwrap().pending.unwrap().id;
+    rig.crash_at(s.id, |row| {
+        row.state = SessionState::Parked;
+        let state = row.handoff.as_mut().unwrap();
+        state.applying = Some(pending);
+        state.pending = None;
+    })
+    .await;
+    // A reopen with no turn takes the way back; the context stays owed.
+    rig.kernel
+        .sessions
+        .resume(
+            &RequestCtx::internal(),
+            s.id,
+            fleet_protocol::request::StopScope::Session,
+        )
+        .await
+        .unwrap();
+    let opened = rig
+        .wait(s.id, "the way back opens", |r| {
+            r.state == SessionState::Idle
+        })
+        .await;
+    assert!(opened.handoff.as_ref().is_some_and(|h| h.due.is_some()));
+    assert_eq!(rig.opens_of(HarnessKind::Fake).last().unwrap().resume, None);
+    let inputs = rig.log.inputs.lock().len();
+    rig.kernel.start_scheduled_sends();
+    let send = rig
+        .kernel
+        .scheduled
+        .schedule(
+            &RequestCtx::internal(),
+            s.id,
+            TurnInput::text("scheduled hello"),
+            fleet_core::model::SendOptions::default(),
+            fleet_core::Timestamp(fleet_core::Timestamp::now().as_millis() + 300),
+        )
+        .await
+        .unwrap();
+    let start = Instant::now();
+    while rig.log.inputs.lock().len() == inputs {
+        assert!(
+            start.elapsed() < WAIT,
+            "the scheduled send never ran: {:?}",
+            rig.kernel.scheduled.get(send.id).await
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let input = rig.last_input(HarnessKind::Fake);
+    assert!(
+        text(&input.content[0]).contains("User: the first question"),
+        "{input:?}"
+    );
+    assert_eq!(text(input.content.last().unwrap()), "scheduled hello");
+}
+
+/// The compaction slot the apply holds is free before the first turn's
+/// checks and dispatch run (a guarded model check needs it).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_first_turn_runs_without_the_compaction_slot() {
+    let rig = rig().await;
+    let s = rig.create().await;
+    rig.turn(s.id, "the first question").await.unwrap();
+    rig.queue(s.id, CLAUDE, None, false).await.unwrap();
+    let (reached, release) = rig.kernel.sessions.dispatch_pause().arm(s.id);
+    let kernel = Arc::clone(&rig.kernel);
+    let id = s.id;
+    let sending = tokio::spawn(async move {
+        kernel
+            .sessions
+            .send_turn(&RequestCtx::internal(), id, TurnInput::text("go"))
+            .await
+    });
+    tokio::time::timeout(WAIT, reached).await.unwrap().unwrap();
+    let held = rig.kernel.sessions.source_slot_held(s.id);
+    let _ = release.send(());
+    sending.await.unwrap().unwrap();
+    assert!(
+        !held,
+        "the first turn ran while the apply still held the slot"
+    );
+}
+
+/// Background work that starts after the turn's own check but before the
+/// park is still caught at the park: without force, nothing is stopped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn work_that_starts_before_the_park_still_needs_force() {
+    let rig = rig().await;
+    let s = rig.create().await;
+    rig.turn(s.id, "the first question").await.unwrap();
+    rig.queue(s.id, CLAUDE, None, false).await.unwrap();
+    let (reached, release) = rig.kernel.sessions.handoff_park_pause().arm(s.id);
+    let kernel = Arc::clone(&rig.kernel);
+    let id = s.id;
+    let sending = tokio::spawn(async move {
+        kernel
+            .sessions
+            .send_turn(&RequestCtx::internal(), id, TurnInput::text("go"))
+            .await
+    });
+    tokio::time::timeout(WAIT, reached).await.unwrap().unwrap();
+    // A conditional send runs on the current harness and starts work.
+    let started = rig
+        .kernel
+        .sessions
+        .send_turn_with_options(
+            &RequestCtx::internal(),
+            s.id,
+            TurnInput::text("!background shell npm run dev"),
+            fleet_core::model::SendOptions {
+                if_state: Some(vec![fleet_core::model::SessionStateKind::Idle]),
+                steer: false,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    rig.wait(s.id, "the work runs", |r| {
+        !r.background.is_empty() && r.last_turn.as_ref().is_some_and(|l| l.turn == started)
+    })
+    .await;
+    let _ = release.send(());
+    let refused = sending.await.unwrap().expect_err("refused at the park");
+    assert!(refused.message.contains("background task"), "{refused:?}");
+    let row = rig.get(s.id).await;
+    assert_eq!(row.harness, FAKE);
+    assert!(row.handoff.as_ref().is_some_and(|h| h.pending.is_some()));
+    assert!(rig.opens_of(HarnessKind::Claude).is_empty());
+}
+
+/// Rule B: with an open-model report waiting, a commit whose batch and
+/// retry both fail leaves no target row without its transition in the
+/// store, drops the report and dispatches nothing (fail closed).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_commit_with_an_open_model_report_stores_no_bare_target_row() {
+    let rig = rig().await;
+    let s = rig.create().await;
+    rig.turn(s.id, "the first question").await.unwrap();
+    rig.queue(s.id, CLAUDE, None, false).await.unwrap();
+    rig.log.model_fault_at_open.store(true, Ordering::SeqCst);
+    rig.kernel.sessions.fail_next_handoff_commits(2);
+    let refused = rig.turn(s.id, "go").await.expect_err("not committed");
+    assert!(refused.not_sent, "{refused:?}");
+    assert!(
+        rig.log
+            .inputs
+            .lock()
+            .iter()
+            .all(|(k, _)| *k != HarnessKind::Claude)
+    );
+    // What the store holds now, with the daemon still up (a crash here
+    // must find no target row without its transition).
+    let store = fleet_store::Store::open(
+        rig.home.path().join("fleet.db"),
+        fleet_store::StoreConfig::default(),
+    )
+    .unwrap();
+    let id = s.id;
+    let (harness, transition) = store
+        .read(move |c| {
+            let row = fleet_store::sessions::get(c, id)?.expect("the row");
+            let items = fleet_store::items::page(
+                c,
+                id,
+                &fleet_store::Page {
+                    limit: 500,
+                    ..fleet_store::Page::default()
+                },
+            )?;
+            let transition = items
+                .rows
+                .iter()
+                .any(|r| matches!(r.item.body, ItemBody::HarnessTransition(_)));
+            Ok::<_, fleet_store::StoreError>((row.harness, transition))
+        })
+        .await
+        .unwrap();
+    assert!(
+        harness == FAKE || transition,
+        "the target row was stored without its transition: {harness:?}"
+    );
+    // Fail closed after the batch and its retry: the report was dropped,
+    // not written to the target row.
+    assert!(rig.get(s.id).await.model_hold.is_none());
+}
+
+/// Rule B, crash after the commit (`due` set) on a target that cannot
+/// resume: the restart keeps it parked with its debt, never `Failed`, and
+/// the next turn opens it fresh with the full history.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_crash_after_the_commit_keeps_a_target_that_cannot_resume() {
+    let mut rig = rig_both(true, false).await;
+    let s = rig.create().await;
+    rig.turn(s.id, "the first question").await.unwrap();
+    rig.queue(s.id, CLAUDE, None, false).await.unwrap();
+    rig.turn(s.id, "hello").await.unwrap();
+    let items = rig.items(s.id).await;
+    let transition = items[transitions(&items)[0].0].id;
+    rig.crash_at(s.id, |row| {
+        row.state = SessionState::Idle;
+        let state = row.handoff.get_or_insert_with(Default::default);
+        state.due = Some(transition);
+        state.due_sent = None;
+    })
+    .await;
+    let row = rig.get(s.id).await;
+    assert_eq!(row.state, SessionState::Parked, "parked with its debt");
+    assert!(row.handoff.as_ref().is_some_and(|h| h.due.is_some()));
+    rig.turn(s.id, "still there?").await.unwrap();
+    assert_eq!(
+        rig.opens_of(HarnessKind::Claude).last().unwrap().resume,
+        None
+    );
+    let input = rig.last_input(HarnessKind::Claude);
+    assert!(
+        text(&input.content[0]).contains("User: the first question"),
+        "{input:?}"
+    );
+    assert_eq!(text(input.content.last().unwrap()), "still there?");
+}
+
+/// Rule A: a plan's implementation is a turn start like any other and
+/// carries the owed context.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_plan_implementation_carries_the_owed_context() {
+    let mut rig = rig().await;
+    let mut req = create_req(rig.cwd.path());
+    req.harness = HarnessRef {
+        kind: HarnessKind::Fake,
+        agent: Some("fake:plan=1".into()),
+    };
+    let s = rig
+        .kernel
+        .sessions
+        .create(&RequestCtx::internal(), req)
+        .await
+        .unwrap();
+    rig.turn(s.id, "the first question").await.unwrap();
+    rig.kernel
+        .sessions
+        .update_settings(
+            s.id,
+            Change::Keep,
+            Change::Keep,
+            Some(PermissionMode::Plan),
+            None,
+        )
+        .await
+        .unwrap();
+    rig.turn(s.id, "plan it\n!plan \"# Clamp\\n\\n1. Clamp it\"")
+        .await
+        .unwrap();
+    rig.wait(s.id, "the plan waits", |r| r.pending_plan.is_some())
+        .await;
+    rig.crash_at(s.id, |row| {
+        row.handoff.get_or_insert_with(Default::default).due = Some(fleet_core::ItemId::new());
+    })
+    .await;
+    let request = rig
+        .wait(s.id, "the plan is offered again", |r| {
+            r.pending_plan.is_some()
+        })
+        .await
+        .pending_plan
+        .unwrap()
+        .request;
+    let inputs = rig.log.inputs.lock().len();
+    rig.kernel
+        .sessions
+        .respond(
+            s.id,
+            request,
+            fleet_core::event::Decision::Selected {
+                option: fleet_core::plan::IMPLEMENT.into(),
+                effect: fleet_core::event::DecisionEffect::AllowOnce,
+                message: None,
+            },
+        )
+        .await
+        .unwrap();
+    let start = Instant::now();
+    while rig.log.inputs.lock().len() == inputs {
+        assert!(start.elapsed() < WAIT, "the implementation never started");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let input = rig.last_input(HarnessKind::Fake);
+    assert!(text(&input.content[0]).starts_with(MARK), "{input:?}");
+    assert!(text(&input.content[0]).contains("User: the first question"));
+}
+
+/// The daemon decides who may stop background work: a caller that is not
+/// the verified person is refused `force`, whatever the client sent; the
+/// same request without force is allowed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn force_needs_the_person() {
+    let rig = rig().await;
+    let s = rig.create().await;
+    rig.turn(s.id, "warm up").await.unwrap();
+    let refused = rig
+        .kernel
+        .sessions
+        .queue_handoff_as(
+            (false, false),
+            s.id,
+            HandoffChange::Queue {
+                harness: CLAUDE,
+                force: true,
+                covers: None,
+            },
+            Change::Keep,
+            Change::Keep,
+            None,
+        )
+        .await
+        .expect_err("no right to force");
+    assert_eq!(
+        refused.code,
+        fleet_protocol::ErrorCode::Unauthorized,
+        "{refused:?}"
+    );
+    assert!(rig.get(s.id).await.handoff.is_none(), "nothing queued");
+    rig.kernel
+        .sessions
+        .queue_handoff_as(
+            (false, false),
+            s.id,
+            HandoffChange::Queue {
+                harness: CLAUDE,
+                force: false,
+                covers: None,
+            },
+            Change::Keep,
+            Change::Keep,
+            None,
+        )
+        .await
+        .unwrap();
+    // Naming the tasks (`covers`: the CLI's `--stop`, MCP's `stop_tasks`)
+    // gives an agent no right to force either.
+    start_work(&rig, s.id, 1).await;
+    let named = rig
+        .kernel
+        .sessions
+        .queue_handoff_as(
+            (false, false),
+            s.id,
+            HandoffChange::Queue {
+                harness: CLAUDE,
+                force: true,
+                covers: Some(running_tokens(&rig, s.id).await),
+            },
+            Change::Keep,
+            Change::Keep,
+            None,
+        )
+        .await
+        .expect_err("naming the tasks gives no right to force");
+    assert_eq!(
+        named.code,
+        fleet_protocol::ErrorCode::Unauthorized,
+        "{named:?}"
+    );
+    let pending = rig.get(s.id).await.handoff.unwrap().pending.unwrap();
+    assert!(!pending.force, "the agent's unforced queue stays as it was");
+}
+
+/// The person's force covers exactly the tasks they were shown when they
+/// accepted it: a task first reported after consent refuses the park.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn force_covers_only_the_tasks_shown_at_consent() {
+    let rig = rig().await;
+    let s = rig.create().await;
+    rig.turn(s.id, "warm up").await.unwrap();
+    rig.queue(s.id, CLAUDE, None, true).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    // A conditional send stays on this harness and starts work.
+    let started = rig
+        .kernel
+        .sessions
+        .send_turn_with_options(
+            &RequestCtx::internal(),
+            s.id,
+            TurnInput::text("!background shell npm run dev"),
+            fleet_core::model::SendOptions {
+                if_state: Some(vec![fleet_core::model::SessionStateKind::Idle]),
+                steer: false,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    rig.wait(s.id, "the work runs", |r| {
+        !r.background.is_empty() && r.last_turn.as_ref().is_some_and(|l| l.turn == started)
+    })
+    .await;
+    let refused = rig.turn(s.id, "go").await.expect_err("not covered");
+    assert!(refused.message.contains("background task"), "{refused:?}");
+    let row = rig.get(s.id).await;
+    assert_eq!(row.harness, FAKE);
+    assert!(row.handoff.as_ref().is_some_and(|h| h.pending.is_some()));
+    assert!(rig.opens_of(HarnessKind::Claude).is_empty());
+}
+
+/// A definitely refused turn that carried the owed context keeps it owed
+/// (`due_sent` cleared), on every turn path: here a plan's implementation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_implementation_keeps_the_context_owed() {
+    let mut rig = rig().await;
+    let mut req = create_req(rig.cwd.path());
+    req.harness = HarnessRef {
+        kind: HarnessKind::Fake,
+        agent: Some("fake:plan=1".into()),
+    };
+    let s = rig
+        .kernel
+        .sessions
+        .create(&RequestCtx::internal(), req)
+        .await
+        .unwrap();
+    rig.turn(s.id, "the first question").await.unwrap();
+    rig.kernel
+        .sessions
+        .update_settings(
+            s.id,
+            Change::Keep,
+            Change::Keep,
+            Some(PermissionMode::Plan),
+            None,
+        )
+        .await
+        .unwrap();
+    rig.turn(s.id, "plan it\n!plan \"# Clamp\\n\\n1. Clamp it\"")
+        .await
+        .unwrap();
+    rig.wait(s.id, "the plan waits", |r| r.pending_plan.is_some())
+        .await;
+    rig.crash_at(s.id, |row| {
+        row.handoff.get_or_insert_with(Default::default).due = Some(fleet_core::ItemId::new());
+    })
+    .await;
+    let request = rig
+        .wait(s.id, "the plan is offered again", |r| {
+            r.pending_plan.is_some()
+        })
+        .await
+        .pending_plan
+        .unwrap()
+        .request;
+    rig.log.refuse_next.store(true, Ordering::Relaxed);
+    let inputs = rig.log.inputs.lock().len();
+    let _ = rig
+        .kernel
+        .sessions
+        .respond(
+            s.id,
+            request,
+            fleet_core::event::Decision::Selected {
+                option: fleet_core::plan::IMPLEMENT.into(),
+                effect: fleet_core::event::DecisionEffect::AllowOnce,
+                message: None,
+            },
+        )
+        .await;
+    let start = Instant::now();
+    while rig.log.inputs.lock().len() == inputs {
+        assert!(start.elapsed() < WAIT, "the implementation never started");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let row = rig
+        .wait(s.id, "the refusal settles", |r| {
+            r.handoff.as_ref().is_some_and(|h| h.due_sent.is_none())
+                && r.state != SessionState::Starting
+        })
+        .await;
+    assert!(
+        row.handoff.as_ref().is_some_and(|h| h.due.is_some()),
+        "still owed"
+    );
+    rig.turn(s.id, "next").await.unwrap();
+    let input = rig.last_input(HarnessKind::Fake);
+    assert!(
+        text(&input.content[0]).starts_with(MARK),
+        "carried again: {input:?}"
+    );
+}
+
+/// A queued handoff does not hide an existing debt from a turn that stays
+/// on the current harness.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_queued_handoff_does_not_hide_the_debt_from_a_turn_that_stays() {
+    let mut rig = rig().await;
+    let s = rig.create().await;
+    rig.turn(s.id, "the first question").await.unwrap();
+    rig.crash_at(s.id, |row| {
+        row.handoff.get_or_insert_with(Default::default).due = Some(fleet_core::ItemId::new());
+    })
+    .await;
+    rig.queue(s.id, CLAUDE, None, false).await.unwrap();
+    let turn = rig
+        .kernel
+        .sessions
+        .send_turn_with_options(
+            &RequestCtx::internal(),
+            s.id,
+            TurnInput::text("still here"),
+            fleet_core::model::SendOptions {
+                if_state: Some(vec![
+                    fleet_core::model::SessionStateKind::Idle,
+                    fleet_core::model::SessionStateKind::Parked,
+                ]),
+                steer: false,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    rig.wait(s.id, "the turn ends", |r| {
+        r.last_turn.as_ref().is_some_and(|l| l.turn == turn)
+    })
+    .await;
+    assert_eq!(rig.get(s.id).await.harness, FAKE, "it stayed");
+    let input = rig.last_input(HarnessKind::Fake);
+    assert!(text(&input.content[0]).starts_with(MARK), "{input:?}");
+    assert_eq!(text(input.content.last().unwrap()), "still here");
+}
+
+/// Rule B: one failed commit is retried once; the handoff applies and the
+/// first turn carries the context.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_single_commit_failure_is_retried() {
+    let rig = rig().await;
+    let s = rig.create().await;
+    rig.turn(s.id, "the first question").await.unwrap();
+    rig.queue(s.id, CLAUDE, None, false).await.unwrap();
+    rig.kernel.sessions.fail_next_handoff_commits(1);
+    rig.turn(s.id, "go").await.unwrap();
+    assert_eq!(rig.get(s.id).await.harness, CLAUDE);
+    assert_eq!(transitions(&rig.items(s.id).await).len(), 1);
+    let input = rig.last_input(HarnessKind::Claude);
+    assert!(text(&input.content[0]).contains("User: the first question"));
+}
+
+/// Rule B: after the commit and its retry both fail, the actor exits with
+/// no Idle or settings write and nothing dispatched; the stored row stays
+/// the old one (parked, applying). A settings edit afterwards finds no
+/// target row without its transition.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_failed_commits_stop_the_apply_and_keep_the_old_row() {
+    let rig = rig().await;
+    let s = rig.create().await;
+    rig.turn(s.id, "the first question").await.unwrap();
+    rig.queue(s.id, CLAUDE, None, false).await.unwrap();
+    rig.kernel.sessions.fail_next_handoff_commits(2);
+    let refused = rig.turn(s.id, "go").await.expect_err("not committed");
+    assert!(refused.not_sent, "{refused:?}");
+    let row = rig
+        .wait(s.id, "the actor exits", |r| r.state == SessionState::Parked)
+        .await;
+    assert_eq!(row.harness, FAKE);
+    assert!(
+        row.handoff.as_ref().is_some_and(|h| h.applying.is_some()),
+        "{:?}",
+        row.handoff
+    );
+    rig.kernel
+        .sessions
+        .update_settings(
+            s.id,
+            Change::Set("fake-deep".into()),
+            Change::Keep,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let store = fleet_store::Store::open(
+        rig.home.path().join("fleet.db"),
+        fleet_store::StoreConfig::default(),
+    )
+    .unwrap();
+    let id = s.id;
+    let harness = store
+        .read(move |c| {
+            Ok::<_, fleet_store::StoreError>(fleet_store::sessions::get(c, id)?.unwrap().harness)
+        })
+        .await
+        .unwrap();
+    assert_eq!(harness, FAKE, "no target row without its transition");
+    assert_eq!(transitions(&rig.items(s.id).await).len(), 0);
+    assert!(
+        rig.log
+            .inputs
+            .lock()
+            .iter()
+            .all(|(k, _)| *k != HarnessKind::Claude)
+    );
+}
+
+/// An actor that stops fail-closed clears a stale stored
+/// question count (an earlier zero write was lost), also when its live count
+/// is already zero.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fail_closed_stop_clears_a_stale_stored_question_count() {
+    let rig = rig().await;
+    let s = rig.create().await;
+    let ask = r#"[{"id": "1", "prompt": "Backfill old rows?", "input": {"kind": "text"}}]"#;
+    rig.turn(s.id, &format!("the first question\n!ask-async {ask}"))
+        .await
+        .unwrap();
+    let id = s.id;
+    let store = &rig.kernel.deps.store;
+    let stored_count = || async move {
+        store
+            .read(move |conn| fleet_store::sessions::get(conn, id))
+            .await
+            .unwrap()
+            .map(|row| row.open_questions)
+    };
+    let started = Instant::now();
+    while stored_count().await != Some(1) {
+        assert!(started.elapsed() < Duration::from_secs(5), "never counted");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // The handoff is queued while the counts still agree.
+    rig.queue(s.id, CLAUDE, None, false).await.unwrap();
+    // Every row upsert that would zero the count is lost (skipped without an
+    // error), so the stored count goes stale while the live count drops to
+    // zero. A clear of the count alone (an update of `data` only) still lands.
+    let db = rusqlite::Connection::open(rig.home.path().join("fleet.db")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE lost_zero (n INTEGER); INSERT INTO lost_zero VALUES (0); \
+         CREATE TRIGGER lose_zero BEFORE UPDATE OF state ON sessions \
+         WHEN json_extract(OLD.data, '$.open_questions') > 0 \
+          AND json_extract(NEW.data, '$.open_questions') IS NULL \
+         BEGIN UPDATE lost_zero SET n = n + 1; SELECT RAISE(IGNORE); END;",
+    )
+    .unwrap();
+    // The question is dismissed: the live count is zero, the stored one stays.
+    let pending = rig
+        .kernel
+        .sessions
+        .detail(s.id)
+        .await
+        .unwrap()
+        .pending_approvals;
+    let (_, questions) = pending[0].subject.questions().unwrap();
+    rig.kernel
+        .sessions
+        .respond(
+            s.id,
+            pending[0].id,
+            fleet_core::event::Decision::Answers {
+                answers: fleet_core::question::unanswered(
+                    questions,
+                    fleet_core::question::Unanswered::Dismissed,
+                ),
+            },
+        )
+        .await
+        .unwrap();
+    let started = Instant::now();
+    while rig.kernel.sessions.get(s.id).await.unwrap().open_questions != 0 {
+        assert!(started.elapsed() < Duration::from_secs(5), "never settled");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        stored_count().await,
+        Some(1),
+        "the stored count did not go stale"
+    );
+    rig.log.refuse_next.store(true, Ordering::Relaxed);
+    rig.kernel.sessions.fail_next_handoff_settles(2);
+    rig.turn(s.id, "go").await.expect_err("refused");
+    let started = Instant::now();
+    loop {
+        let count = stored_count().await;
+        if count == Some(0) {
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "a fail-closed stop left a stale stored count: {count:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let lost: i64 = db
+        .query_row("SELECT n FROM lost_zero", [], |row| row.get(0))
+        .unwrap();
+    assert!(
+        lost > 0,
+        "no zero write was lost: the test did not stage a stale count"
+    );
+}
+
+/// A definite refusal survives failed marker cleanup. The actor exits
+/// without publishing a cleared marker; the next turn after restart carries
+/// the owed context without replaying the refused prompt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refusal_that_cannot_be_saved_stops_the_actor() {
+    let mut rig = rig().await;
+    let s = rig.create().await;
+    rig.turn(s.id, "the first question").await.unwrap();
+    rig.queue(s.id, CLAUDE, None, false).await.unwrap();
+    rig.log.refuse_next.store(true, Ordering::Relaxed);
+    rig.kernel.sessions.fail_next_handoff_settles(2);
+    rig.turn(s.id, "go").await.expect_err("refused");
+    let stored = Arc::new(Mutex::new(None));
+    let seen = Arc::clone(&stored);
+    rig.crash_at(s.id, move |row| {
+        *seen.lock() = row
+            .handoff
+            .as_ref()
+            .map(|h| (h.due.is_some(), h.due_sent.is_some()));
+    })
+    .await;
+    assert_eq!(
+        *stored.lock(),
+        Some((true, true)),
+        "the stored row is the one written before the dispatch"
+    );
+    let before = rig
+        .log
+        .inputs
+        .lock()
+        .iter()
+        .filter(|(k, _)| *k == HarnessKind::Claude)
+        .count();
+    rig.turn(s.id, "after the restart").await.unwrap();
+    let input = rig.last_input(HarnessKind::Claude);
+    assert_eq!(input.content.len(), 2, "context remains owed: {input:?}");
+    assert!(text(&input.content[0]).contains("User: the first question"));
+    assert_eq!(text(&input.content[1]), "after the restart");
+    assert_eq!(
+        rig.log
+            .inputs
+            .lock()
+            .iter()
+            .filter(|(k, _)| *k == HarnessKind::Claude)
+            .count(),
+        before + 1
+    );
+}
+
+async fn queue_shown(
+    rig: &Rig,
+    id: SessionId,
+    model: Option<&str>,
+    covers: Option<Vec<fleet_core::ItemId>>,
+) -> Result<Session, ServiceError> {
+    rig.kernel
+        .sessions
+        .queue_handoff(
+            true,
+            id,
+            HandoffChange::Queue {
+                harness: CLAUDE,
+                force: true,
+                covers,
+            },
+            model.map_or(Change::Keep, |m| Change::Set(m.into())),
+            Change::Keep,
+        )
+        .await
+}
+
+/// The tokens a background refusal lists (`(token item_…)`).
+fn listed_tokens(message: &str) -> Vec<fleet_core::ItemId> {
+    message
+        .split("(token ")
+        .skip(1)
+        .filter_map(|rest| rest.split(')').next()?.parse().ok())
+        .collect()
+}
+
+/// The tokens of the session's running tasks, as a client shows them.
+async fn running_tokens(rig: &Rig, id: SessionId) -> Vec<fleet_core::ItemId> {
+    rig.get(id)
+        .await
+        .background
+        .iter()
+        .filter_map(|t| t.token)
+        .collect()
+}
+
+/// Starts background work on the current harness with a conditional send
+/// (it stays) and waits until the session lists `n` tasks.
+async fn start_work(rig: &Rig, id: SessionId, n: usize) {
+    let turn = rig
+        .kernel
+        .sessions
+        .send_turn_with_options(
+            &RequestCtx::internal(),
+            id,
+            TurnInput::text(format!("!background shell job-{n}")),
+            fleet_core::model::SendOptions {
+                if_state: Some(vec![fleet_core::model::SessionStateKind::Idle]),
+                steer: false,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    rig.wait(id, "the work runs", |r| {
+        r.background.len() == n && r.last_turn.as_ref().is_some_and(|l| l.turn == turn)
+    })
+    .await;
+}
+
+/// Starts `n` more background tasks in one conditional turn, and waits
+/// until that turn has ended (its report has landed).
+async fn start_many(rig: &Rig, id: SessionId, n: usize) {
+    let text: Vec<String> = (1..=n)
+        .map(|k| format!("!background shell many-{k}"))
+        .collect();
+    let turn = rig
+        .kernel
+        .sessions
+        .send_turn_with_options(
+            &RequestCtx::internal(),
+            id,
+            TurnInput::text(text.join("\n")),
+            fleet_core::model::SendOptions {
+                if_state: Some(vec![fleet_core::model::SessionStateKind::Idle]),
+                steer: false,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    rig.wait(id, "the turn ends", |r| {
+        r.last_turn.as_ref().is_some_and(|l| l.turn == turn)
+    })
+    .await;
+}
+
+/// A truncated report the harness already sent, still queued when the
+/// park decides, refuses the force: the decision applies every queued
+/// harness event first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_queued_truncated_report_refuses_the_park() {
+    const MAX: usize = fleet_core::background::MAX_BACKGROUND_TASKS;
+    let rig = rig().await;
+    let s = rig.create().await;
+    rig.turn(s.id, "warm up").await.unwrap();
+    start_many(&rig, s.id, MAX).await;
+    let all = running_tokens(&rig, s.id).await;
+    queue_shown(&rig, s.id, None, Some(all)).await.unwrap();
+    let (reached, release) = rig.kernel.sessions.handoff_park_decide_pause().arm(s.id);
+    let kernel = Arc::clone(&rig.kernel);
+    let id = s.id;
+    let sending = tokio::spawn(async move {
+        kernel
+            .sessions
+            .send_turn(&RequestCtx::internal(), id, TurnInput::text("go"))
+            .await
+    });
+    tokio::time::timeout(WAIT, reached).await.unwrap().unwrap();
+    // The actor holds the park command; the harness reports a 17th task
+    // (the same listed 16, cut) before the decision.
+    let listed = rig.get(s.id).await.background;
+    let sink = rig.log.sinks.lock().last().cloned().unwrap();
+    sink.send(fleet_harness::HarnessEvent::BackgroundWork {
+        tasks: listed,
+        truncated: true,
+    })
+    .await
+    .unwrap();
+    let _ = release.send(());
+    let refused = sending.await.unwrap().expect_err("refused at the park");
+    assert!(
+        refused
+            .message
+            .contains("more background tasks run than fleet can list"),
+        "{}",
+        refused.message
+    );
+    let row = rig.get(s.id).await;
+    assert_eq!(row.harness, FAKE);
+    // Nothing of an attempt stays: no park mark, no stopped work.
+    let state = row.handoff.unwrap();
+    assert!(
+        state.applying.is_none() && state.stopped.is_empty(),
+        "{state:?}"
+    );
+    assert_eq!(stored_row(&rig, s.id).handoff.unwrap().applying, None);
+}
+
+/// A force without a list is an edit of a pending force: with none to
+/// edit it is refused, even with no work running (never a fresh force that
+/// brings a handoff back).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bare_force_without_a_pending_force_is_refused() {
+    let rig = rig().await;
+    let s = rig.create().await;
+    rig.turn(s.id, "warm up").await.unwrap();
+    let refused = queue_shown(&rig, s.id, None, None)
+        .await
+        .expect_err("no pending force to edit");
+    assert!(
+        refused.message.contains("no longer pending"),
+        "{}",
+        refused.message
+    );
+    assert!(
+        rig.get(s.id)
+            .await
+            .handoff
+            .is_none_or(|h| h.pending.is_none())
+    );
+}
+
+/// A client's edit of a pending force (a model pick, `covers: None`) that
+/// arrives after a cancel is refused, and no force comes back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_edit_after_a_cancel_brings_no_force_back() {
+    let rig = rig().await;
+    let s = rig.create().await;
+    rig.turn(s.id, "warm up").await.unwrap();
+    // The client reads a pending force (no work runs, so it names none).
+    queue_shown(&rig, s.id, None, Some(Vec::new()))
+        .await
+        .unwrap();
+    // A cancel lands before the client's edit.
+    rig.kernel
+        .sessions
+        .queue_handoff(
+            true,
+            s.id,
+            HandoffChange::Cancel,
+            Change::Keep,
+            Change::Keep,
+        )
+        .await
+        .unwrap();
+    let refused = queue_shown(&rig, s.id, Some("opus"), None)
+        .await
+        .expect_err("the force it edits is gone");
+    assert!(
+        refused.message.contains("no longer pending"),
+        "{}",
+        refused.message
+    );
+    assert!(
+        rig.get(s.id)
+            .await
+            .handoff
+            .is_none_or(|h| h.pending.is_none()),
+        "no force comes back"
+    );
+}
+
+/// A full report's tasks are all named in the refusal, so a person who
+/// names every token it lists covers all the work.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refusal_names_every_task_of_a_full_report() {
+    const MAX: usize = fleet_core::background::MAX_BACKGROUND_TASKS;
+    let rig = rig().await;
+    let s = rig.create().await;
+    rig.turn(s.id, "warm up").await.unwrap();
+    start_many(&rig, s.id, MAX).await;
+    let refused = queue_shown(&rig, s.id, None, Some(Vec::new()))
+        .await
+        .expect_err("names nothing");
+    let listed = listed_tokens(&refused.message);
+    assert_eq!(listed.len(), MAX, "{}", refused.message);
+    let named = queue_shown(&rig, s.id, None, Some(listed)).await.unwrap();
+    assert_eq!(named.handoff.unwrap().pending.unwrap().covers.len(), MAX);
+}
+
+/// More work runs than fleet can list (a report keeps
+/// `MAX_BACKGROUND_TASKS`): a force that names every listed task is still
+/// refused, at the queue and at the park, since a park stops all of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_force_is_refused_while_more_work_runs_than_is_listed() {
+    const MAX: usize = fleet_core::background::MAX_BACKGROUND_TASKS;
+    const TRUNCATED: &str = "more background tasks run than fleet can list; stop some or wait";
+    let rig = rig().await;
+    let s = rig.create().await;
+    rig.turn(s.id, "warm up").await.unwrap();
+    start_many(&rig, s.id, MAX + 1).await;
+    rig.wait(s.id, "the work runs", |r| r.background.len() == MAX)
+        .await;
+    let shown = running_tokens(&rig, s.id).await;
+    assert_eq!(shown.len(), MAX);
+    let refused = queue_shown(&rig, s.id, None, Some(shown))
+        .await
+        .expect_err("a task nobody was shown would stop");
+    assert!(refused.message.contains(TRUNCATED), "{}", refused.message);
+    assert!(
+        rig.get(s.id)
+            .await
+            .handoff
+            .is_none_or(|h| h.pending.is_none())
+    );
+
+    // At the park: the force named all `MAX` tasks while every task was
+    // listed; one more then starts, and the list (the oldest kept) still
+    // shows only the named ones.
+    let rig = self::rig().await;
+    let s = rig.create().await;
+    rig.turn(s.id, "warm up").await.unwrap();
+    start_many(&rig, s.id, MAX).await;
+    rig.wait(s.id, "the work runs", |r| r.background.len() == MAX)
+        .await;
+    let all = running_tokens(&rig, s.id).await;
+    queue_shown(&rig, s.id, None, Some(all.clone()))
+        .await
+        .unwrap();
+    start_many(&rig, s.id, 1).await;
+    assert_eq!(
+        running_tokens(&rig, s.id).await,
+        all,
+        "the list is unchanged"
+    );
+    let at_park = rig.turn(s.id, "go").await.expect_err("refused at the park");
+    assert!(at_park.message.contains(TRUNCATED), "{}", at_park.message);
+    assert_eq!(rig.get(s.id).await.harness, FAKE);
+}
+
+/// Every change of the pending handoff bumps the record's revision, which a
+/// client uses to drop a row that arrives late.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_handoff_edit_bumps_the_revision() {
+    let rig = rig().await;
+    let s = rig.create().await;
+    rig.turn(s.id, "warm up").await.unwrap();
+    let rev = |row: &Session| row.handoff.as_ref().map_or(0, |h| h.rev);
+    let queued = rig.queue(s.id, CLAUDE, None, false).await.unwrap();
+    let edited = rig
+        .queue(s.id, CLAUDE, Some("opus-test"), false)
+        .await
+        .unwrap();
+    let cancelled = rig.queue(s.id, FAKE, None, false).await.unwrap();
+    assert!(rev(&queued) < rev(&edited) && rev(&edited) < rev(&cancelled));
+    rig.queue(s.id, CLAUDE, None, false).await.unwrap();
+    let before = rev(&rig.get(s.id).await);
+    rig.turn(s.id, "go").await.unwrap();
+    assert!(
+        rev(&rig.get(s.id).await) > before,
+        "the commit bumps it too"
+    );
+}
+
+/// The person's accept covers exactly the tasks the dialog showed: a task
+/// not among them (it started while they decided) refuses the request, and
+/// a task that starts after the accept refuses the park.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_force_covers_exactly_the_tasks_shown() {
+    let rig = rig().await;
+    let s = rig.create().await;
+    rig.turn(s.id, "warm up").await.unwrap();
+    start_work(&rig, s.id, 1).await;
+    let refused = queue_shown(&rig, s.id, None, Some(Vec::new()))
+        .await
+        .expect_err("a task the person was not shown");
+    assert!(refused.message.contains("background task"), "{refused:?}");
+    let shown: Vec<_> = rig
+        .get(s.id)
+        .await
+        .background
+        .iter()
+        .filter_map(|t| t.token)
+        .collect();
+    queue_shown(&rig, s.id, None, Some(shown)).await.unwrap();
+    start_work(&rig, s.id, 2).await;
+    let at_park = rig.turn(s.id, "go").await.expect_err("not covered");
+    assert!(at_park.message.contains("background task"), "{at_park:?}");
+    assert_eq!(rig.get(s.id).await.harness, FAKE);
+}
+
+/// An edit of the pending model keeps the snapshot the person accepted: a
+/// task started since is not covered, so the edit is refused until the
+/// person accepts again, and the park refuses too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_model_edit_keeps_the_force_snapshot() {
+    let rig = rig().await;
+    let s = rig.create().await;
+    rig.turn(s.id, "warm up").await.unwrap();
+    start_work(&rig, s.id, 1).await;
+    let shown = running_tokens(&rig, s.id).await;
+    let accepted = queue_shown(&rig, s.id, None, Some(shown)).await.unwrap();
+    let kept = accepted.handoff.unwrap().pending.unwrap().covers;
+    start_work(&rig, s.id, 2).await;
+    // The GUI's model edit sends the kept snapshot, which does not cover the
+    // new task: it is refused, and the person must accept again.
+    let refused = queue_shown(&rig, s.id, Some("opus-test"), Some(kept))
+        .await
+        .expect_err("new work needs a new yes");
+    assert!(refused.message.contains("background task"), "{refused:?}");
+    let pending = rig.get(s.id).await.handoff.unwrap().pending.unwrap();
+    assert_eq!((pending.covers.len(), pending.model), (1, None));
+    let at_park = rig.turn(s.id, "go").await.expect_err("not covered");
+    assert!(at_park.message.contains("background task"), "{at_park:?}");
+}
+
+fn switch_guard(deny: &Arc<AtomicBool>) -> fleet_daemon::reach::SendGuard {
+    let deny = Arc::clone(deny);
+    Arc::new(move || {
+        let deny = deny.load(Ordering::SeqCst);
+        Box::pin(async move {
+            if deny {
+                Err(ServiceError::new(
+                    fleet_protocol::ErrorCode::Unauthorized,
+                    "no reach",
+                ))
+            } else {
+                Ok(())
+            }
+        })
+    })
+}
+
+/// A handoff edit checks the caller's reach where the row changes: a caller
+/// without it changes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_handoff_edit_rechecks_reach_where_the_row_changes() {
+    let rig = rig().await;
+    let s = rig.create().await;
+    rig.turn(s.id, "warm up").await.unwrap();
+    let deny = Arc::new(AtomicBool::new(true));
+    let refused = rig
+        .kernel
+        .sessions
+        .queue_handoff_as(
+            (false, false),
+            s.id,
+            HandoffChange::Queue {
+                harness: CLAUDE,
+                force: false,
+                covers: None,
+            },
+            Change::Keep,
+            Change::Keep,
+            Some(switch_guard(&deny)),
+        )
+        .await
+        .expect_err("no reach");
+    assert_eq!(refused.code, fleet_protocol::ErrorCode::Unauthorized);
+    assert!(
+        rig.get(s.id)
+            .await
+            .handoff
+            .is_none_or(|h| h.pending.is_none())
+    );
+}
+
+/// The sender's reach is checked again right before the park: a sender that
+/// lost it while the send waited parks nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_park_rechecks_the_senders_reach() {
+    let rig = rig().await;
+    let s = rig.create().await;
+    rig.turn(s.id, "warm up").await.unwrap();
+    rig.queue(s.id, CLAUDE, None, false).await.unwrap();
+    let deny = Arc::new(AtomicBool::new(false));
+    let (reached, release) = rig.kernel.sessions.handoff_park_pause().arm(s.id);
+    let kernel = Arc::clone(&rig.kernel);
+    let guard = switch_guard(&deny);
+    let id = s.id;
+    let sending = tokio::spawn(async move {
+        kernel
+            .sessions
+            .send_turn_with_options(
+                &RequestCtx::internal(),
+                id,
+                TurnInput::text("go"),
+                fleet_core::model::SendOptions::default(),
+                Some(guard),
+            )
+            .await
+    });
+    tokio::time::timeout(WAIT, reached).await.unwrap().unwrap();
+    deny.store(true, Ordering::SeqCst);
+    let _ = release.send(());
+    let refused = sending.await.unwrap().expect_err("reach lost");
+    assert!(refused.not_sent, "{refused:?}");
+    let row = rig.get(s.id).await;
+    assert_eq!(
+        (row.harness, row.state),
+        (FAKE, SessionState::Idle),
+        "not parked"
+    );
+    assert!(rig.opens_of(HarnessKind::Claude).is_empty());
+}
+
+/// A first turn the target refuses keeps the stopped work for the context
+/// it carries again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_first_turn_keeps_the_stopped_work_in_the_context() {
+    let rig = rig().await;
+    let s = rig.create().await;
+    rig.turn(s.id, "warm up").await.unwrap();
+    start_work(&rig, s.id, 1).await;
+    rig.queue(s.id, CLAUDE, None, true).await.unwrap();
+    rig.log.refuse_next.store(true, Ordering::Relaxed);
+    rig.turn(s.id, "go").await.expect_err("refused");
+    rig.turn(s.id, "again").await.unwrap();
+    let context = rig.last_input(HarnessKind::Claude).content[0].clone();
+    assert!(
+        text(&context).contains("1 background tasks (1 shell)"),
+        "{}",
+        text(&context)
+    );
+}
+
+/// A forced handoff whose target does not open records the work its park
+/// stopped in the failed transition.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_forced_handoff_lists_the_stopped_work() {
+    let rig = rig().await;
+    let s = rig.create().await;
+    rig.turn(s.id, "warm up").await.unwrap();
+    start_work(&rig, s.id, 1).await;
+    rig.queue(s.id, CLAUDE, None, true).await.unwrap();
+    rig.claude_fails.store(true, Ordering::Relaxed);
+    let refused = rig.turn(s.id, "go").await.expect_err("did not open");
+    // The caller gets the fixed code's words, never the harness's own text.
+    assert_eq!(
+        refused.message, "the harness handoff did not apply: the new harness did not open",
+        "{refused:?}"
+    );
+    let items = rig.items(s.id).await;
+    let (_, t) = transitions(&items).pop().unwrap();
+    assert!(matches!(t.outcome, TransitionOutcome::Failed { .. }));
+    assert_eq!(t.impacted.len(), 1, "{t:?}");
+}
+
+/// A stopped session whose harness cannot resume still takes the person's
+/// message that applies a pending handoff: the target opens.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stopped_session_hands_off_without_resuming_the_old_harness() {
+    let rig = rig_with(false).await;
+    let s = rig.create().await;
+    rig.turn(s.id, "the first question").await.unwrap();
+    rig.queue(s.id, CLAUDE, None, false).await.unwrap();
+    rig.kernel.sessions.stop(s.id).await.unwrap();
+    rig.wait(s.id, "stopped", |r| r.state == SessionState::Stopped)
+        .await;
+    rig.turn(s.id, "go").await.unwrap();
+    assert_eq!(rig.get(s.id).await.harness, CLAUDE);
+}
+
+#[tokio::test]
+async fn cold_send_keeps_handoff_pending_when_the_source_checkpoint_is_unreconciled() {
+    let mut rig = rig().await;
+    let id = rig.create().await.id;
+    rig.turn(id, "before the first handoff").await.unwrap();
+    rig.queue(id, CLAUDE, None, false).await.unwrap();
+    rig.turn(id, "on the outgoing harness").await.unwrap();
+    assert_eq!(rig.get(id).await.harness, CLAUDE);
+    let codex = HarnessRef::new(HarnessKind::Codex);
+    rig.queue(id, codex.clone(), None, false).await.unwrap();
+    rig.kernel
+        .deps
+        .store
+        .write(fleet_store::WriteCmd::BeginHistory(id, None))
+        .await
+        .unwrap();
+    rig.crash_at(id, |_| {}).await;
+    assert_eq!(
+        rig.kernel
+            .deps
+            .store
+            .read(move |conn| fleet_store::forks::history_checkpoint(conn, id))
+            .await
+            .unwrap(),
+        Some(None)
+    );
+    let mut events = rig
+        .kernel
+        .bus()
+        .subscribe(fleet_protocol::SubscriptionFilter::default(), None)
+        .unwrap();
+    let ctx = RequestCtx::internal();
+    let sessions = &rig.kernel.sessions;
+    let (ended, release) = sessions.turn_idle_pause().arm(id);
+    sessions
+        .send_turn(&ctx, id, TurnInput::text("send on the current harness"))
+        .await
+        .unwrap();
+    tokio::time::timeout(WAIT, ended).await.unwrap().unwrap();
+    let row = rig.get(id).await;
+    assert_eq!(row.harness, CLAUDE);
+    let handoff = row.handoff.unwrap();
+    assert_eq!(handoff.pending.unwrap().harness, codex);
+    assert!(handoff.applying.is_none());
+    assert!(rig.opens_of(codex.kind).is_empty());
+    wait_for_handoff_checkpoint_notice(&mut events).await;
+    release.send(()).unwrap();
+    sessions
+        .send_turn(
+            &ctx,
+            id,
+            TurnInput::text("apply the pending handoff after a clean turn"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rig.get(id).await.harness, codex);
+}
+
+async fn wait_for_handoff_checkpoint_notice(events: &mut fleet_daemon::bus::Subscription) {
+    tokio::time::timeout(WAIT, async {
+        while let Some(delivery) = events.next().await {
+            if let fleet_daemon::bus::Delivery::Event(event) = delivery
+                && let fleet_protocol::EventBody::Session { event, .. } = &*event.body
+                && let fleet_core::EventKind::Notice { notice } = &event.kind
+                && notice.code == "handoff_checkpoint_pending"
+            {
+                return;
+            }
+        }
+        panic!("the notice stream closed");
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn live_handoff_defers_before_marking_or_parking_the_source() {
+    let rig = rig().await;
+    let id = rig.create().await.id;
+    rig.turn(id, "before the first handoff").await.unwrap();
+    rig.queue(id, CLAUDE, None, false).await.unwrap();
+    rig.turn(id, "on the outgoing harness").await.unwrap();
+    let sessions = &rig.kernel.sessions;
+    sessions.park(id).await.unwrap();
+    sessions
+        .resume(
+            &RequestCtx::internal(),
+            id,
+            fleet_protocol::request::StopScope::Session,
+        )
+        .await
+        .unwrap();
+    let codex = HarnessRef::new(HarnessKind::Codex);
+    rig.queue(id, codex.clone(), None, false).await.unwrap();
+    let mut events = rig
+        .kernel
+        .bus()
+        .subscribe(fleet_protocol::SubscriptionFilter::default(), None)
+        .unwrap();
+    let (parking, release) = sessions.handoff_park_pause().arm(id);
+    let (sent, ()) = tokio::join!(rig.turn(id, "do not park the source"), async {
+        tokio::time::timeout(WAIT, parking).await.unwrap().unwrap();
+        rig.kernel
+            .deps
+            .store
+            .write(fleet_store::WriteCmd::BeginHistory(id, None))
+            .await
+            .unwrap();
+        release.send(()).unwrap();
+    });
+    let turn = sent.unwrap();
+    // `turn` returns once the live row names this turn as its last one; the
+    // state leaves `Running` only after the turn's history-end writes.
+    let row = rig
+        .wait(id, "the turn leaves Running", |s| {
+            s.state != SessionState::Running { turn }
+        })
+        .await;
+    assert_eq!(row.state, SessionState::Idle);
+    assert_eq!(row.harness, CLAUDE);
+    let handoff = row.handoff.unwrap();
+    assert_eq!(handoff.pending.unwrap().harness, codex);
+    assert!(handoff.applying.is_none());
+    assert!(rig.opens_of(codex.kind).is_empty());
+    wait_for_handoff_checkpoint_notice(&mut events).await;
+}
+
+#[tokio::test]
+async fn live_send_defers_handoff_when_checkpoint_lookup_fails() {
+    assert_handoff_lookup_failure_defers("live preflight").await;
+}
+
+#[tokio::test]
+async fn live_park_defers_handoff_when_checkpoint_lookup_fails() {
+    assert_handoff_lookup_failure_defers("live park").await;
+}
+
+#[tokio::test]
+async fn cold_send_defers_handoff_when_checkpoint_lookup_fails() {
+    assert_handoff_lookup_failure_defers("cold").await;
+}
+
+async fn assert_handoff_lookup_failure_defers(site: &str) {
+    let rig = rig().await;
+    let id = rig.create().await.id;
+    rig.turn(id, "before the first handoff").await.unwrap();
+    rig.queue(id, CLAUDE, None, false).await.unwrap();
+    rig.turn(id, "on the outgoing harness").await.unwrap();
+    let sessions = &rig.kernel.sessions;
+    if site == "cold" {
+        sessions.park(id).await.unwrap();
+    }
+    let codex = HarnessRef::new(HarnessKind::Codex);
+    rig.queue(id, codex.clone(), None, false).await.unwrap();
+    let mut events = rig
+        .kernel
+        .bus()
+        .subscribe(fleet_protocol::SubscriptionFilter::default(), None)
+        .unwrap();
+    let sent = if site == "live park" {
+        let (parking, release) = sessions.handoff_park_pause().arm(id);
+        let (sent, ()) = tokio::join!(rig.turn(id, site), async {
+            tokio::time::timeout(WAIT, parking).await.unwrap().unwrap();
+            sessions.fail_next_handoff_checkpoint_lookup();
+            release.send(()).unwrap();
+        });
+        sent
+    } else {
+        sessions.fail_next_handoff_checkpoint_lookup();
+        rig.turn(id, site).await
+    };
+    sent.unwrap_or_else(|error| panic!("{site}: {error}"));
+    let row = rig.get(id).await;
+    assert_eq!(row.harness, CLAUDE, "{site}");
+    assert_eq!(
+        row.handoff.unwrap().pending.unwrap().harness,
+        codex,
+        "{site}"
+    );
+    assert!(rig.opens_of(codex.kind).is_empty(), "{site}");
+    wait_for_handoff_checkpoint_notice(&mut events).await;
+}
+
+#[tokio::test]
+async fn adapter_unconfirmed_park_records_the_causal_checkpoint() {
+    let rig = rig().await;
+    let id = rig.create().await.id;
+    rig.turn(id, "before handoff").await.unwrap();
+    rig.queue(id, CLAUDE, None, false).await.unwrap();
+    rig.turn(id, "on the outgoing harness").await.unwrap();
+    let sessions = &rig.kernel.sessions;
+    let sqlite = rusqlite::Connection::open(Paths::new(rig.home.path()).db).unwrap();
+    sqlite.busy_timeout(WAIT).unwrap();
+    sqlite.execute_batch(
+        "CREATE TRIGGER reject_closing_turn BEFORE UPDATE ON turns WHEN NEW.ended_at IS NOT NULL
+         BEGIN SELECT RAISE(ABORT, 'synthetic failed end write'); END;",
+    ).unwrap();
+    let turn = rig.turn(id, "keep this checkpoint open").await.unwrap();
+    rig.log.unconfirmed_close.store(true, Ordering::Release);
+    assert!(
+        tokio::time::timeout(WAIT, sessions.park(id))
+            .await
+            .unwrap()
+            .is_err()
+    );
+    let row = rig.get(id).await;
+    assert!(matches!(row.state, SessionState::Failed { .. }));
+    let attribution = rig
+        .kernel
+        .deps
+        .store
+        .read(move |conn| {
+            use rusqlite::OptionalExtension as _;
+            Ok(conn
+                .query_row(
+                    "SELECT turn_id FROM session_dispatch_failure WHERE session_id = ?1",
+                    [id.as_uuid()],
+                    |row| Ok(TurnId::from_uuid(row.get(0)?)),
+                )
+                .optional()?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(attribution, Some(turn));
+}
+
+#[tokio::test]
+async fn handoff_after_exit_reconciles_a_failed_native_end_write() {
+    let rig = rig().await;
+    let id = rig.create().await.id;
+    rig.turn(id, "before the first handoff").await.unwrap();
+    rig.queue(id, CLAUDE, None, false).await.unwrap();
+    rig.turn(id, "on the outgoing harness").await.unwrap();
+    let sessions = &rig.kernel.sessions;
+    let ctx = RequestCtx::internal();
+    sessions.park(id).await.unwrap();
+    sessions
+        .resume(&ctx, id, fleet_protocol::request::StopScope::Session)
+        .await
+        .unwrap();
+    let sqlite = rusqlite::Connection::open(Paths::new(rig.home.path()).db).unwrap();
+    sqlite.busy_timeout(WAIT).unwrap();
+    sqlite.execute_batch("CREATE TRIGGER reject_native_end BEFORE UPDATE ON turns WHEN NEW.ended_at IS NOT NULL BEGIN SELECT RAISE(ABORT, 'synthetic end write failure'); END;").unwrap();
+    let (ended, release_end) = sessions.turn_idle_pause().arm(id);
+    let (sent, failed_turn) = tokio::time::timeout(WAIT, async {
+        tokio::join!(
+            sessions.send_turn(&ctx, id, TurnInput::text("end to store")),
+            async {
+                ended.await.unwrap();
+                let (pending, end) = rig
+                    .kernel
+                    .deps
+                    .store
+                    .read(move |conn| {
+                        let pending = fleet_store::forks::pending_dispatch(conn, id)?.unwrap();
+                        Ok((pending, fleet_store::turns::get(conn, id, pending.turn)?))
+                    })
+                    .await
+                    .unwrap();
+                assert!(!pending.process_exited);
+                assert_eq!(end.unwrap().ended_at, None);
+                release_end.send(()).unwrap();
+                pending.turn
+            }
+        )
+    })
+    .await
+    .unwrap();
+    let turn = sent.unwrap();
+    assert_eq!(turn, failed_turn);
+    let read = || {
+        rig.kernel.deps.store.read(move |conn| {
+            Ok((
+                fleet_store::forks::pending_dispatch(conn, id)?,
+                fleet_store::turns::get(conn, id, turn)?,
+            ))
+        })
+    };
+    let codex = HarnessRef::new(HarnessKind::Codex);
+    rig.queue(id, codex.clone(), None, false).await.unwrap();
+    sqlite
+        .execute_batch("DROP TRIGGER reject_native_end")
+        .unwrap();
+    let (done, release) = sessions.turn_idle_pause().arm(id);
+    let (next, failed_class) = tokio::join!(
+        rig.turn(id, "finish another turn before teardown"),
+        async {
+            tokio::time::timeout(WAIT, done).await.unwrap().unwrap();
+            let evidence = rig.kernel.deps.store.read(move |conn| {
+            use rusqlite::OptionalExtension as _;
+            Ok(conn.query_row(
+                "SELECT write_failed FROM session_history_pending WHERE session_id = ?1 AND turn_id = ?2",
+                rusqlite::params![id.as_bytes(), turn.as_bytes()],
+                |row| row.get::<_, u32>(0),
+            ).optional()?)
+        }).await.unwrap();
+            release.send(()).unwrap();
+            evidence
+        }
+    );
+    assert_ne!(next.unwrap(), turn);
+    assert_eq!(
+        failed_class,
+        Some(2),
+        "the older end-write failure is still recoverable"
+    );
+    rig.log
+        .confirmed_history_exit
+        .store(true, Ordering::Release);
+    let (proved, reconcile) = sessions.checkpoint_proof_pause().arm(id);
+    let (parked, ()) = tokio::join!(sessions.park(id), async {
+        tokio::time::timeout(WAIT, proved).await.unwrap().unwrap();
+        let (pending, end) = read().await.unwrap();
+        assert!(pending.unwrap().process_exited);
+        assert!(matches!(
+            end.unwrap().native_end,
+            Some(fleet_store::NativeTurnEnd::Native { .. })
+        ));
+        reconcile.send(()).unwrap();
+    });
+    parked.unwrap();
+    assert!(
+        !rig.kernel
+            .deps
+            .store
+            .read(move |conn| fleet_store::forks::history_pending(conn, id))
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        rig.get(id).await.handoff.unwrap().pending.unwrap().harness,
+        codex
+    );
+    rig.turn(id, "apply the pending handoff").await.unwrap();
+    assert_eq!(rig.get(id).await.harness, codex);
+}
+
+#[tokio::test]
+async fn handoff_after_reopen_uses_proven_exit_for_the_turnless_marker() {
+    handoff_after_reopen_uses_proven_exit(false).await;
+}
+
+#[tokio::test]
+async fn handoff_after_failed_process_binding_uses_the_opening_nonce() {
+    handoff_after_reopen_uses_proven_exit(true).await;
+}
+
+async fn handoff_after_reopen_uses_proven_exit(reject_binding: bool) {
+    let rig = rig().await;
+    rig.log.report_history_pid.store(true, Ordering::Release);
+    let id = rig.create().await.id;
+    rig.queue(id, CLAUDE, None, false).await.unwrap();
+    rig.turn(id, "use the outgoing harness").await.unwrap();
+    let sessions = &rig.kernel.sessions;
+    sessions.park(id).await.unwrap();
+
+    let sqlite = rusqlite::Connection::open(Paths::new(rig.home.path()).db).unwrap();
+    sqlite.busy_timeout(WAIT).unwrap();
+    reject_reopen_marker(&sqlite);
+    if reject_binding {
+        sqlite
+            .execute_batch(
+                "CREATE TRIGGER reject_process_binding BEFORE UPDATE OF process_pid \
+             ON session_history_pending WHEN NEW.process_pid IS NOT NULL \
+             BEGIN SELECT RAISE(ABORT, 'synthetic process binding failure'); END;",
+            )
+            .unwrap();
+    }
+    let ctx = RequestCtx::internal();
+    let codex = HarnessRef::new(HarnessKind::Codex);
+    rig.queue(id, codex.clone(), None, false).await.unwrap();
+    sessions
+        .resume(&ctx, id, fleet_protocol::request::StopScope::Session)
+        .await
+        .unwrap();
+    let store = &rig.kernel.deps.store;
+    assert!(!turnless_exit_proven(store, id).await);
+    rig.log
+        .confirmed_history_exit
+        .store(true, Ordering::Release);
+    tokio::time::timeout(WAIT, sessions.park(id))
+        .await
+        .unwrap()
+        .unwrap();
+    let proved = turnless_exit_proven(store, id).await;
+    rig.turn(id, "apply the pending handoff").await.unwrap();
+    assert_eq!(rig.get(id).await.harness, codex);
+    assert!(
+        proved,
+        "the outgoing actor proved exit for the turnless marker"
+    );
+}
+
+#[tokio::test]
+async fn close_reports_an_unmatched_turnless_exit_proof() {
+    let rig = rig().await;
+    rig.log.report_history_pid.store(true, Ordering::Release);
+    let id = rig.create().await.id;
+    rig.queue(id, CLAUDE, None, false).await.unwrap();
+    rig.turn(id, "use the outgoing harness").await.unwrap();
+    let sessions = &rig.kernel.sessions;
+    sessions.park(id).await.unwrap();
+
+    let sqlite = rusqlite::Connection::open(Paths::new(rig.home.path()).db).unwrap();
+    sqlite.busy_timeout(WAIT).unwrap();
+    reject_reopen_marker(&sqlite);
+    sessions
+        .resume(
+            &RequestCtx::internal(),
+            id,
+            fleet_protocol::StopScope::Session,
+        )
+        .await
+        .unwrap();
+    rig.log
+        .confirmed_history_exit
+        .store(true, Ordering::Release);
+    let (entered, waiting) = tokio::sync::oneshot::channel();
+    let (release, released) = tokio::sync::oneshot::channel();
+    *rig.log.history_exit_gate.lock() = Some((entered, released));
+    let (result, ()) = tokio::join!(sessions.park(id), async {
+        tokio::time::timeout(WAIT, waiting).await.unwrap().unwrap();
+        assert_eq!(
+            sqlite
+                .execute(
+                    "UPDATE session_history_pending SET process_start_time = zeroblob(8) \
+             WHERE session_id = ?1 AND turn_id IS NULL AND process_pid IS NOT NULL",
+                    [id.as_bytes()],
+                )
+                .unwrap(),
+            1
+        );
+        release.send(()).unwrap();
+    });
+    let error = result.expect_err("an unmatched proof must not acknowledge the close");
+    assert!(error.message.contains("exit proof"), "{error:?}");
+    assert!(!turnless_exit_proven(&rig.kernel.deps.store, id).await);
+}
+
+#[tokio::test]
+async fn handoff_waits_for_a_durable_turnless_exit_after_writer_timeout() {
+    use fleet_store::{WriteCmd, forks};
+    use tokio::sync::oneshot;
+
+    let rig = rig().await;
+    rig.log.report_history_pid.store(true, Ordering::Release);
+    let id = rig.create().await.id;
+    rig.queue(id, CLAUDE, None, false).await.unwrap();
+    rig.turn(id, "use the outgoing harness").await.unwrap();
+    let sessions = &rig.kernel.sessions;
+    sessions.park(id).await.unwrap();
+    let sqlite = rusqlite::Connection::open(Paths::new(rig.home.path()).db).unwrap();
+    sqlite.busy_timeout(WAIT).unwrap();
+    reject_reopen_marker(&sqlite);
+    let ctx = RequestCtx::internal();
+    let codex = HarnessRef::new(HarnessKind::Codex);
+    rig.queue(id, codex.clone(), None, false).await.unwrap();
+    sessions
+        .resume(&ctx, id, fleet_protocol::StopScope::Session)
+        .await
+        .unwrap();
+
+    let (exiting, exit_entered) = oneshot::channel();
+    let (release_exit, exit_release) = oneshot::channel();
+    *rig.log.history_exit_gate.lock() = Some((exiting, exit_release));
+    rig.log
+        .confirmed_history_exit
+        .store(true, Ordering::Release);
+    let (retry_entered, release_retry) = sessions.checkpoint_retry_pause().arm(id);
+    let mut park = Box::pin(sessions.park(id));
+    tokio::select! {
+        result = &mut park => panic!("close before exit proof: {result:?}"),
+        result = tokio::time::timeout(WAIT, exit_entered) => result.unwrap().unwrap(),
+    }
+
+    let store = &rig.kernel.deps.store;
+    let (enter_writer, writer_entered) = oneshot::channel();
+    let enter_writer = std::sync::Mutex::new(Some(enter_writer));
+    let (release_writer, writer_release) = std::sync::mpsc::channel();
+    let writer_release = std::sync::Mutex::new(writer_release);
+    let writer_store = store.clone();
+    let writer = tokio::spawn(async move {
+        writer_store
+            .write_if(WriteCmd::Batch(Vec::new()), move || {
+                enter_writer
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .unwrap()
+                    .send(())
+                    .unwrap();
+                writer_release.lock().unwrap().recv_timeout(WAIT).is_ok()
+            })
+            .await
+    });
+    tokio::time::timeout(WAIT, writer_entered)
+        .await
+        .unwrap()
+        .unwrap();
+    for _ in 0..store.stats().queue_capacity {
+        store.try_write_nowait(WriteCmd::Batch(Vec::new())).unwrap();
+    }
+
+    tokio::time::pause();
+    release_exit.send(()).unwrap();
+    tokio::task::yield_now().await;
+    tokio::time::advance(Duration::from_secs(5)).await;
+    tokio::select! {
+        biased;
+        result = &mut park => panic!("close acknowledged before exit proof committed: {result:?}"),
+        result = tokio::time::timeout(Duration::from_secs(1), retry_entered) => result.unwrap().unwrap(),
+    }
+    tokio::time::resume();
+    release_writer.send(()).unwrap();
+    tokio::time::timeout(WAIT, writer)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(!turnless_exit_proven(store, id).await);
+    assert!(
+        store
+            .read(move |conn| forks::handoff_history_pending(conn, id))
+            .await
+            .unwrap()
+    );
+    release_retry.send(()).unwrap();
+    tokio::time::timeout(WAIT, park).await.unwrap().unwrap();
+    assert!(turnless_exit_proven(store, id).await);
+    rig.turn(id, "apply once proof is durable").await.unwrap();
+    assert_eq!(rig.get(id).await.harness, codex);
+}
+
+fn reject_reopen_marker(sqlite: &rusqlite::Connection) {
+    sqlite.execute_batch("CREATE TRIGGER reject_reopen_marker BEFORE INSERT ON session_history_pending WHEN NEW.turn_id IS NULL AND NEW.write_failed = 0 BEGIN SELECT RAISE(ABORT, 'synthetic checkpoint failure'); END;").unwrap();
+}
+
+async fn turnless_exit_proven(store: &fleet_store::Store, id: SessionId) -> bool {
+    store.read(move |conn| {
+        Ok(conn.query_row(
+            "SELECT process_exited FROM session_history_pending WHERE session_id = ?1 AND turn_id IS NULL AND write_failed != 0",
+            [id.as_bytes()],
+            |row| row.get(0),
+        )?)
+    }).await.unwrap()
+}
+
+#[tokio::test]
+async fn acp_replacement_exit_does_not_prove_the_parked_process_exited() {
+    use fleet_harness_acp::{AcpAgentConfig, AcpDriver, AcpDriverConfig};
+
+    let home = TempDir::new().unwrap();
+    let cwd = TempDir::new().unwrap();
+    let exit_flag = cwd.path().join("exit-on-close");
+    let script = r#"
+        next=0
+        while IFS= read -r line; do
+            id=$(printf '%s\n' "$line" | /usr/bin/sed -En 's/.*"id":[ ]*([0-9]+|"[^"]+").*/\1/p')
+            case "$line" in
+                *'"initialize"'*)
+                    printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"resume":{},"close":{}}}}}\n' "$id" ;;
+                *'"session/new"'*)
+                    next=$((next + 1))
+                    printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"conversation-%s-%s"}}\n' "$id" "$$" "$next" ;;
+                *'"session/resume"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;
+                *'"session/close"'*)
+                    if [ -f "$1" ]; then exit 0; fi
+                    printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;
+            esac
+        done
+    "#;
+    let supervisor = Supervisor::new();
+    let mut config = AcpDriverConfig::new().agent(
+        AcpAgentConfig::new("checkpoint-fixture", "/bin/sh")
+            .args([
+                "-c",
+                script,
+                "checkpoint-fixture",
+                exit_flag.to_str().unwrap(),
+            ])
+            .max_sessions_per_process(2)
+            .with_test_request_window(1, 1024),
+    );
+    config.supervisor = Some(supervisor.clone());
+    let driver = Arc::new(AcpDriver::new(config));
+    let kernel = fleet_daemon::test_support::open(
+        Paths::new(home.path()),
+        DaemonConfig::default(),
+        DriverRegistry::new().with(driver.clone()),
+        supervisor,
+    )
+    .await
+    .unwrap();
+    let sessions = &kernel.sessions;
+    let ctx = RequestCtx::internal();
+    let create = || async {
+        let mut req = create_req(cwd.path());
+        req.harness = HarnessRef::new(HarnessKind::Acp);
+        sessions.create(&ctx, req).await.unwrap().id
+    };
+    let identity = |id| {
+        let ids = sessions.harness_identities(id).identities;
+        assert_eq!(ids.len(), 1);
+        ids[0]
+    };
+    let id = create().await;
+    sessions.park(id).await.unwrap();
+    let sqlite = rusqlite::Connection::open(Paths::new(home.path()).db).unwrap();
+    sqlite.busy_timeout(WAIT).unwrap();
+    reject_reopen_marker(&sqlite);
+    sessions
+        .resume(&ctx, id, fleet_protocol::StopScope::Session)
+        .await
+        .unwrap();
+    let owner = identity(id);
+    let peer = create().await;
+    assert_eq!(identity(peer), owner);
+    sessions.park(id).await.unwrap();
+    let store = &kernel.deps.store;
+    assert!(!turnless_exit_proven(store, id).await);
+    sqlite
+        .execute_batch("DROP TRIGGER reject_reopen_marker")
+        .unwrap();
+    sessions
+        .resume(&ctx, id, fleet_protocol::StopScope::Session)
+        .await
+        .unwrap();
+    assert_ne!(identity(id), owner);
+    std::fs::write(&exit_flag, []).unwrap();
+    let stopped = tokio::time::timeout(WAIT, sessions.stop(id)).await.unwrap();
+    let error = stopped.unwrap_err();
+    assert_eq!(error.code, fleet_protocol::ErrorCode::Unavailable);
+    assert!(error.message.contains("retry Stop"), "{error:?}");
+    assert_eq!(identity(peer), owner);
+    assert!(!turnless_exit_proven(store, id).await);
+    assert!(
+        tokio::time::timeout(WAIT, sessions.stop(peer))
+            .await
+            .unwrap()
+            .is_err()
+    );
+    tokio::time::timeout(WAIT, async {
+        while fleet_proc::process_start_time(owner.pid) == Some(owner.start_time) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    std::fs::remove_file(&exit_flag).unwrap();
+    tokio::time::timeout(WAIT, sessions.stop(id))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(sessions.get(id).await.unwrap().state, SessionState::Stopped);
+    driver.shutdown().await;
+}
+
+#[tokio::test]
+async fn handoff_after_crash_repairs_the_exact_end_but_keeps_the_fork_fence() {
+    let rig = rig().await;
+    let id = rig.create().await.id;
+    rig.turn(id, "before the first handoff").await.unwrap();
+    rig.queue(id, CLAUDE, None, false).await.unwrap();
+    rig.turn(id, "on the outgoing harness").await.unwrap();
+    let sessions = &rig.kernel.sessions;
+    let ctx = RequestCtx::internal();
+    let sqlite = rusqlite::Connection::open(Paths::new(rig.home.path()).db).unwrap();
+    sqlite.busy_timeout(WAIT).unwrap();
+    sqlite.execute_batch("CREATE TRIGGER reject_end_before_crash BEFORE UPDATE ON turns WHEN NEW.ended_at IS NOT NULL BEGIN SELECT RAISE(ABORT, 'synthetic end write failure'); END;").unwrap();
+    let (ended, release_end) = sessions.turn_idle_pause().arm(id);
+    let (turn, ()) = tokio::time::timeout(WAIT, async {
+        tokio::join!(
+            sessions.send_turn(&ctx, id, TurnInput::text("finish before exit")),
+            async {
+                ended.await.unwrap();
+                release_end.send(()).unwrap();
+            }
+        )
+    })
+    .await
+    .unwrap();
+    let turn = turn.unwrap();
+    let codex = HarnessRef::new(HarnessKind::Codex);
+    let (proved, reconcile) = sessions.checkpoint_proof_pause().arm(id);
+    let image = TempDir::new().unwrap();
+    let path = Paths::new(image.path()).db;
+    let (parked, ()) = tokio::time::timeout(WAIT, async {
+        tokio::join!(sessions.park(id), async {
+            proved.await.unwrap();
+            sqlite
+                .execute("VACUUM INTO ?1", [path.to_str().unwrap()])
+                .unwrap();
+            reconcile.send(()).unwrap();
+        })
+    })
+    .await
+    .unwrap();
+    parked.unwrap();
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch("DROP TRIGGER reject_end_before_crash")
+        .unwrap();
+    {
+        let store = fleet_store::Store::open(&path, fleet_store::StoreConfig::default()).unwrap();
+        let checkpoint = store
+            .read(move |conn| fleet_store::forks::pending_dispatch(conn, id))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(checkpoint.turn, turn);
+        assert!(!checkpoint.process_exited);
+        let proof_targets = store
+            .read(move |conn| fleet_store::dispatch_repair::restart_proof_targets(conn, id))
+            .await
+            .unwrap();
+        store
+            .write(fleet_store::WriteCmd::Batch(
+                proof_targets
+                    .into_iter()
+                    .map(|stamp| {
+                        fleet_store::WriteCmd::ConfirmRestartHistoryExit(
+                            stamp,
+                            fleet_core::RequestId::new(),
+                        )
+                    })
+                    .collect(),
+            ))
+            .await
+            .unwrap();
+    }
+    let restarted = open_kernel(
+        image.path(),
+        &rig.log,
+        &rig.claude_fails,
+        (rig.fake_resumes, rig.claude_resumes),
+    )
+    .await;
+    let record = restarted.deps.store.read(move |conn| {
+        let record = fleet_store::turns::get(conn, id, turn)?.unwrap();
+        let complete: bool = conn.query_row("SELECT transcript_complete FROM session_history_pending WHERE session_id = ?1 AND turn_id = ?2", rusqlite::params![id.as_bytes(), turn.as_bytes()], |row| row.get(0))?;
+        Ok((record, complete))
+    }).await.unwrap();
+    assert_eq!(
+        record.0.outcome,
+        Some(fleet_core::event::TurnOutcome::Completed)
+    );
+    assert!(
+        record.1,
+        "recovery restores the only missing transcript record"
+    );
+    assert_eq!(
+        restarted.sessions.fork(&ctx, id).await.unwrap_err().code,
+        fleet_protocol::ErrorCode::Conflict
+    );
+    let restarted_rig = Rig {
+        kernel: restarted,
+        home: image,
+        ..rig
+    };
+    restarted_rig
+        .queue(id, codex.clone(), None, false)
+        .await
+        .unwrap();
+    let mut events = restarted_rig
+        .kernel
+        .bus()
+        .subscribe(fleet_protocol::SubscriptionFilter::default(), None)
+        .unwrap();
+    let next = restarted_rig
+        .kernel
+        .sessions
+        .send_turn(
+            &ctx,
+            id,
+            TurnInput::text("handoff from the recovered transcript"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(restarted_rig.get(id).await.harness, codex);
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let Some(delivery) = events.next().await else {
+                panic!("the notice stream closed")
+            };
+            if let fleet_daemon::bus::Delivery::Event(event) = delivery
+                && let fleet_protocol::EventBody::Session { event, .. } = &*event.body
+            {
+                match &event.kind {
+                    fleet_core::EventKind::Notice { notice } => {
+                        assert_ne!(notice.code, "handoff_transcript_gap");
+                    }
+                    fleet_core::EventKind::TurnEnded { turn, .. } if *turn == next => return,
+                    _ => {}
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn handoff_reports_an_incomplete_transcript_after_exit() {
+    let rig = rig().await;
+    let id = rig.create().await.id;
+    rig.turn(id, "before the first handoff").await.unwrap();
+    rig.queue(id, CLAUDE, None, false).await.unwrap();
+    rig.turn(id, "source conversation").await.unwrap();
+    let sessions = &rig.kernel.sessions;
+    let ctx = RequestCtx::internal();
+    sessions.park(id).await.unwrap();
+
+    let turn = TurnId::new();
+    let store = &rig.kernel.deps.store;
+    store
+        .write(fleet_store::WriteCmd::Batch(vec![
+            fleet_store::WriteCmd::MarkHistoryWriteFailed(
+                id,
+                Some(turn),
+                fleet_store::HistoryWriteFailure::Transcript,
+            ),
+            fleet_store::WriteCmd::ConfirmHistoryExit(id, turn),
+        ]))
+        .await
+        .unwrap();
+    assert_eq!(
+        sessions.fork(&ctx, id).await.unwrap_err().code,
+        fleet_protocol::ErrorCode::Conflict
+    );
+    let codex = HarnessRef::new(HarnessKind::Codex);
+    rig.queue(id, codex.clone(), None, false).await.unwrap();
+    let mut events = rig
+        .kernel
+        .bus()
+        .subscribe(fleet_protocol::SubscriptionFilter::default(), None)
+        .unwrap();
+    rig.turn(id, "handoff replays Fleet history").await.unwrap();
+    assert_eq!(rig.get(id).await.harness, codex);
+    tokio::time::timeout(WAIT, async {
+        while let Some(delivery) = events.next().await {
+            if let fleet_daemon::bus::Delivery::Event(event) = delivery
+                && let fleet_protocol::EventBody::Session { event, .. } = &*event.body
+                && let fleet_core::EventKind::Notice { notice } = &event.kind
+                && notice.code == "handoff_transcript_gap"
+            {
+                assert!(notice.message.contains(&turn.to_string()));
+                return;
+            }
+        }
+        panic!("the notice stream closed");
+    })
+    .await
+    .unwrap();
+    assert!(
+        store
+            .read(move |conn| fleet_store::forks::turn_checkpoint(conn, id, turn))
+            .await
+            .unwrap()
+    );
+}
+
+/// A force names the tasks it stops (`covers`): one that names none is
+/// refused while work runs, and the refusal lists each task's label and
+/// token, so the person confirms by naming them. An edit of the same forced
+/// target without `covers` keeps the list it accepted, so newer work
+/// refuses it until the person names that task too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_force_that_names_no_tasks_is_refused_while_work_runs() {
+    let rig = rig().await;
+    let s = rig.create().await;
+    rig.turn(s.id, "warm up").await.unwrap();
+    start_work(&rig, s.id, 1).await;
+    let refused = queue_shown(&rig, s.id, None, Some(Vec::new()))
+        .await
+        .expect_err("a force that names no task never stops one");
+    let first = running_tokens(&rig, s.id).await;
+    assert!(
+        refused.message.contains(&format!("(token {})", first[0])),
+        "{}",
+        refused.message
+    );
+    assert!(
+        rig.get(s.id)
+            .await
+            .handoff
+            .is_none_or(|h| h.pending.is_none())
+    );
+    let named = queue_shown(&rig, s.id, None, Some(first)).await.unwrap();
+    assert_eq!(named.handoff.unwrap().pending.unwrap().covers.len(), 1);
+    start_work(&rig, s.id, 2).await;
+    let edit = queue_shown(&rig, s.id, Some("opus"), None)
+        .await
+        .expect_err("the edit keeps the list; the new task is not named");
+    assert!(edit.message.contains("--stop <token>"), "{}", edit.message);
+    // A new force replaces the list: naming exactly the tokens the refusal
+    // listed must cover every running task, not only the new one.
+    let listed = listed_tokens(&edit.message);
+    let again = queue_shown(&rig, s.id, None, Some(listed)).await.unwrap();
+    assert_eq!(again.handoff.unwrap().pending.unwrap().covers.len(), 2);
+    rig.turn(s.id, "go").await.unwrap();
+    assert_eq!(rig.get(s.id).await.harness, CLAUDE);
+}
+
+/// A retarget (another forced target) never takes the earlier list, and
+/// the daemon never adds the running tasks: with a task the person was not
+/// shown, it is refused until they name that task's token too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_retarget_never_widens_the_force() {
+    let rig = rig().await;
+    let s = rig.create().await;
+    rig.turn(s.id, "warm up").await.unwrap();
+    start_work(&rig, s.id, 1).await;
+    let shown = running_tokens(&rig, s.id).await;
+    queue_shown(&rig, s.id, None, Some(shown.clone()))
+        .await
+        .unwrap();
+    start_work(&rig, s.id, 2).await;
+    let retarget = |covers| {
+        rig.kernel.sessions.queue_handoff(
+            true,
+            s.id,
+            HandoffChange::Queue {
+                harness: CODEX,
+                force: true,
+                covers,
+            },
+            Change::Keep,
+            Change::Keep,
+        )
+    };
+    // Without a list, a retarget is no edit of a pending force to that
+    // target: refused; with an empty list, the work refuses it.
+    let bare = retarget(None).await.expect_err("no force to edit");
+    assert!(
+        bare.message.contains("no longer pending"),
+        "{}",
+        bare.message
+    );
+    let unnamed = retarget(Some(Vec::new())).await.expect_err("names nothing");
+    assert!(
+        unnamed.message.contains("2 background tasks"),
+        "{}",
+        unnamed.message
+    );
+    let old = retarget(Some(shown))
+        .await
+        .expect_err("the new task is not named");
+    assert!(old.message.contains("1 background task"), "{}", old.message);
+    // Still the first force, unchanged.
+    let pending = rig.get(s.id).await.handoff.unwrap().pending.unwrap();
+    assert_eq!((pending.harness, pending.covers.len()), (CLAUDE, 1));
+    let all = running_tokens(&rig, s.id).await;
+    let confirmed = retarget(Some(all)).await.unwrap();
+    let pending = confirmed.handoff.unwrap().pending.unwrap();
+    assert_eq!((pending.harness, pending.covers.len()), (CODEX, 2));
+}
+
+/// The proof that the target took its context (step 8) is published only
+/// once stored: when its batch fails twice the actor exits without showing
+/// the context as delivered, and after a restart the row still owes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unsaved_context_proof_is_never_published() {
+    let mut rig = rig().await;
+    let s = rig.create().await;
+    rig.turn(s.id, "the first question").await.unwrap();
+    rig.queue(s.id, CLAUDE, None, false).await.unwrap();
+    rig.kernel.sessions.fail_next_handoff_settles(2);
+    let kernel = Arc::clone(&rig.kernel);
+    let id = s.id;
+    let sending = tokio::spawn(async move {
+        kernel
+            .sessions
+            .send_turn_with_options(
+                &RequestCtx::internal(),
+                id,
+                TurnInput::text("go"),
+                fleet_core::model::SendOptions::default(),
+                None,
+            )
+            .await
+    });
+    let start = Instant::now();
+    while rig
+        .log
+        .inputs
+        .lock()
+        .iter()
+        .all(|(k, _)| *k != HarnessKind::Claude)
+    {
+        assert!(start.elapsed() < WAIT, "the target never took the turn");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // Long enough for the settle (and, unfixed, its publish) to land.
+    let watch = Instant::now();
+    while watch.elapsed() < Duration::from_secs(1) {
+        let row = rig.get(s.id).await;
+        assert!(
+            row.handoff.as_ref().is_some_and(|h| h.due.is_some()),
+            "an unsaved proof was published: {row:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    sending.abort();
+    let stored = Arc::new(Mutex::new(None));
+    let seen = Arc::clone(&stored);
+    rig.crash_at(s.id, move |row| {
+        *seen.lock() = Some(row.handoff.as_ref().is_some_and(|h| h.due.is_some()));
+    })
+    .await;
+    assert_eq!(
+        *stored.lock(),
+        Some(true),
+        "the stored row still owes the context"
+    );
+}
+
+/// A target that fails closed (its commit failed twice) loses the fleet
+/// tools granted at its open: no `session_ended` follows that exit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_closed_target_loses_its_tool_route() {
+    let rig = rig().await;
+    rig.log.http_tools.store(true, Ordering::Relaxed);
+    let routes = rig.kernel.broker.routes();
+    routes.set_endpoint("http://127.0.0.1:1/s/mcp");
+    let s = rig.create().await;
+    rig.turn(s.id, "warm up").await.unwrap();
+    assert_eq!(routes.len(), 1, "the live harness has its route");
+    rig.queue(s.id, CLAUDE, None, false).await.unwrap();
+    rig.kernel.sessions.fail_next_handoff_commits(2);
+    rig.log.slow_close.store(true, Ordering::Relaxed);
+    rig.turn(s.id, "go").await.expect_err("the commit failed");
+    // Revoked before the reply, not after the close (up to its timeout).
+    assert!(routes.is_empty(), "the target's route outlived the reply");
+}
+
+#[tokio::test]
+async fn cold_handoff_attachment_preflight_preserves_unsupported() {
+    let rig = rig().await;
+    let session = rig.create().await;
+    rig.turn(session.id, "warm up").await.unwrap();
+    rig.queue(session.id, CLAUDE, None, false).await.unwrap();
+    rig.kernel.sessions.park(session.id).await.unwrap();
+    let before = rig.get(session.id).await;
+    rig.log.claude_no_attachments.store(true, Ordering::Relaxed);
+    let file = rig.home.path().join("synthetic-note.txt");
+    std::fs::write(&file, "synthetic note").unwrap();
+    let mut input = TurnInput::text("apply handoff");
+    input
+        .attachments
+        .push(fleet_core::attachment::AttachmentRequest::new(&file));
+    let refusal = rig
+        .kernel
+        .sessions
+        .send_turn_with_options(
+            &RequestCtx::internal(),
+            session.id,
+            input,
+            fleet_core::model::SendOptions::default(),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(refusal.not_sent);
+    assert_eq!(refusal.code, fleet_protocol::ErrorCode::Unsupported);
+    assert_eq!(
+        refusal.message,
+        "this session's agent cannot take attached files"
+    );
+    assert_eq!(rig.get(session.id).await, before);
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn cold_handoff_attachment_limit_preserves_the_interrupted_row() {
+    let rig = rig().await;
+    let id = rig.create().await.id;
+    rig.kernel.sessions.park(id).await.unwrap();
+    let queued = rig.queue(id, CLAUDE, None, false).await.unwrap();
+    let mut before = rig.get(id).await;
+    let handoff = before.handoff.as_mut().unwrap();
+    handoff.applying = queued.handoff.unwrap().pending.map(|pending| pending.id);
+    handoff.pending = None;
+    rig.kernel
+        .deps
+        .store
+        .write(fleet_store::WriteCmd::UpsertSession(before.clone()))
+        .await
+        .unwrap();
+
+    let mut input = TurnInput::text("send after interrupted handoff");
+    for index in 0..11 {
+        input
+            .attachments
+            .push(fleet_core::attachment::AttachmentRequest::new(
+                rig.cwd.path().join(format!("synthetic-{index}.txt")),
+            ));
+    }
+    let refusal = rig
+        .kernel
+        .sessions
+        .send_turn_with_options(
+            &RequestCtx::internal(),
+            id,
+            input,
+            fleet_core::model::SendOptions::default(),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refusal.code, fleet_protocol::ErrorCode::InvalidRequest);
+    assert_eq!(
+        refusal.message,
+        "11 files attached; a message can carry at most 10"
+    );
+    assert!(refusal.not_sent);
+    assert_eq!(rig.get(id).await, before);
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn run3_cold_handoff_send_hides_the_first_read_diagnostic() {
+    const DETAIL: &str = "synthetic-unreadable-state";
+    let rig = rig().await;
+    let id = rig.create().await.id;
+    rig.kernel.sessions.park(id).await.unwrap();
+    rig.queue(id, CLAUDE, None, false).await.unwrap();
+    let prior = rig.get(id).await;
+    let store = &rig.kernel.deps.store;
+    {
+        let db = rusqlite::Connection::open(Paths::new(rig.home.path()).db).unwrap();
+        db.busy_timeout(WAIT).unwrap();
+        assert_eq!(
+            db.execute(
+                "UPDATE sessions SET data = json_set(data, '$.state.state', ?2) WHERE id = ?1",
+                rusqlite::params![id.as_bytes(), DETAIL]
+            )
+            .unwrap(),
+            1
+        );
+    }
+    let diagnostic = store
+        .read(move |conn| fleet_store::sessions::get(conn, id))
+        .await
+        .unwrap_err();
+    assert!(diagnostic.to_string().contains(DETAIL));
+    let refusal = rig.turn(id, "apply handoff").await.unwrap_err();
+    store
+        .write(fleet_store::WriteCmd::UpsertSession(prior))
+        .await
+        .unwrap();
+    assert_eq!(refusal.code, fleet_protocol::ErrorCode::Internal);
+    assert_eq!(refusal.message, "the session could not be read; retry");
+    assert!(refusal.not_sent);
+    rig.kernel.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn run3_cold_handoff_send_classifies_cwd_only_directory_errors() {
+    use fleet_protocol::ErrorCode;
+
+    let rig = rig().await;
+    let id = rig.create().await.id;
+    rig.kernel.sessions.park(id).await.unwrap();
+    rig.queue(id, CLAUDE, None, false).await.unwrap();
+    let mut row = rig.get(id).await;
+    assert!(row.worktree_id.is_none());
+    let missing = rig.cwd.path().join("synthetic-missing-directory");
+    let looping = rig.cwd.path().join("synthetic-looping-directory");
+    std::os::unix::fs::symlink(&looping, &looping).unwrap();
+    for (cwd, code, message) in [
+        (
+            missing,
+            ErrorCode::Conflict,
+            "the working directory no longer exists",
+        ),
+        (
+            looping,
+            ErrorCode::Unavailable,
+            "the working directory could not be checked; retry",
+        ),
+    ] {
+        row.cwd = cwd;
+        rig.kernel
+            .deps
+            .store
+            .write(fleet_store::WriteCmd::UpsertSession(row.clone()))
+            .await
+            .unwrap();
+        let refusal = rig.turn(id, "apply handoff").await.unwrap_err();
+        assert_eq!(refusal.code, code);
+        assert_eq!(refusal.message, message);
+        assert!(refusal.not_sent);
+        assert_eq!(rig.get(id).await, row);
+    }
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn cold_handoff_return_preflight_on_resume_hides_the_working_directory() {
+    let mut rig = rig().await;
+    let session = rig.create().await;
+    rig.turn(session.id, "warm up").await.unwrap();
+    let queued = rig.queue(session.id, CLAUDE, None, false).await.unwrap();
+    let pending = queued.handoff.unwrap().pending.unwrap().id;
+    let missing = rig.home.path().join("synthetic-missing-directory");
+    rig.crash_at(session.id, |row| {
+        row.state = SessionState::Parked;
+        row.cwd = missing;
+        let state = row.handoff.as_mut().unwrap();
+        state.applying = Some(pending);
+        state.pending = None;
+    })
+    .await;
+    let mut expected = rig.get(session.id).await;
+    let refusal = rig
+        .kernel
+        .sessions
+        .resume(
+            &RequestCtx::internal(),
+            session.id,
+            fleet_protocol::StopScope::Session,
+        )
+        .await
+        .unwrap_err();
+    assert!(refusal.not_sent);
+    assert_eq!(refusal.message, "the working directory no longer exists");
+    expected.interrupted.as_mut().unwrap().resume_error = Some(refusal.message);
+    assert_eq!(rig.get(session.id).await, expected);
+    rig.kernel.shutdown().await;
+}
+
+/// A turn whose files the target cannot take is refused before the park:
+/// the old harness stays live and nothing opens.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unsupported_attachments_are_refused_before_the_park() {
+    let rig = rig().await;
+    let s = rig.create().await;
+    rig.turn(s.id, "warm up").await.unwrap();
+    rig.queue(s.id, CLAUDE, None, false).await.unwrap();
+    rig.log.claude_no_attachments.store(true, Ordering::Relaxed);
+    let file = rig.home.path().join("note.txt");
+    std::fs::write(&file, "x").unwrap();
+    let mut input = TurnInput::text("go");
+    input
+        .attachments
+        .push(fleet_core::attachment::AttachmentRequest::new(&file));
+    let refused = rig
+        .kernel
+        .sessions
+        .send_turn_with_options(
+            &RequestCtx::internal(),
+            s.id,
+            input,
+            fleet_core::model::SendOptions::default(),
+            None,
+        )
+        .await
+        .expect_err("the target takes no files");
+    assert!(refused.not_sent, "{refused:?}");
+    let row = rig.get(s.id).await;
+    assert_eq!(
+        (row.harness, row.state),
+        (FAKE, SessionState::Idle),
+        "not parked"
+    );
+    assert!(rig.opens_of(HarnessKind::Claude).is_empty());
+}
+
+fn send_guarded(
+    rig: &Rig,
+    id: SessionId,
+    input: TurnInput,
+    guard: Option<fleet_daemon::reach::SendGuard>,
+) -> tokio::task::JoinHandle<Result<TurnId, ServiceError>> {
+    let kernel = Arc::clone(&rig.kernel);
+    tokio::spawn(async move {
+        kernel
+            .sessions
+            .send_turn_with_options(
+                &RequestCtx::internal(),
+                id,
+                input,
+                fleet_core::model::SendOptions::default(),
+                guard,
+            )
+            .await
+    })
+}
+
+/// The park checks the sender's reach after it applied the queued harness
+/// events: the check sees what the drain applied. Here reach depends on the
+/// row (no background work), and the report that changes it is queued
+/// while the actor holds the park command; checked before the drain, it
+/// would pass and the park would meet the work instead.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_park_checks_reach_after_the_queued_events() {
+    let rig = rig().await;
+    let s = rig.create().await;
+    rig.turn(s.id, "warm up").await.unwrap();
+    rig.queue(s.id, CLAUDE, None, false).await.unwrap();
+    let opens = rig.log.opens.lock().len();
+    let kernel = Arc::clone(&rig.kernel);
+    let id = s.id;
+    // A live row read (no actor call): safe inside the actor's check.
+    let guard: fleet_daemon::reach::SendGuard = Arc::new(move || {
+        let kernel = Arc::clone(&kernel);
+        Box::pin(async move {
+            if kernel.sessions.get(id).await?.background.is_empty() {
+                Ok(())
+            } else {
+                Err(ServiceError::new(
+                    fleet_protocol::ErrorCode::Unauthorized,
+                    "no reach with background work",
+                ))
+            }
+        })
+    });
+    let (reached, release) = rig.kernel.sessions.handoff_park_decide_pause().arm(s.id);
+    let sending = send_guarded(&rig, s.id, TurnInput::text("go"), Some(guard));
+    tokio::time::timeout(WAIT, reached).await.unwrap().unwrap();
+    let sink = rig.log.sinks.lock().last().cloned().unwrap();
+    sink.send(fleet_harness::HarnessEvent::BackgroundWork {
+        tasks: vec![fleet_core::background::BackgroundTask::new(
+            "late",
+            fleet_core::background::BackgroundKind::Shell,
+            "x",
+        )],
+        truncated: false,
+    })
+    .await
+    .unwrap();
+    let _ = release.send(());
+    let refused = sending.await.unwrap().expect_err("no reach at the park");
+    // Refused at the park itself (definitely not sent), not by a later
+    // check after the park met the work.
+    assert!(refused.not_sent, "{refused:?}");
+    assert_eq!(
+        refused.code,
+        fleet_protocol::ErrorCode::Unauthorized,
+        "{refused:?}"
+    );
+    let row = rig.get(s.id).await;
+    assert_eq!(row.harness, FAKE);
+    assert!(
+        row.handoff
+            .is_some_and(|h| h.pending.is_some() && h.applying.is_none())
+    );
+    assert_eq!(
+        rig.log.opens.lock().len(),
+        opens,
+        "nothing parked or opened"
+    );
+}
+
+/// Reach lost while the park mark is written (after the turn's park
+/// checked it) parks nothing: the close checks reach again after its drain,
+/// before the harness closes, and clears the mark. Here reach depends on
+/// the row: it is gone once the row carries the park mark.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_close_checks_reach_again_after_the_park_mark() {
+    let rig = rig().await;
+    let s = rig.create().await;
+    rig.turn(s.id, "warm up").await.unwrap();
+    rig.queue(s.id, CLAUDE, None, false).await.unwrap();
+    let opens = rig.log.opens.lock().len();
+    let kernel = Arc::clone(&rig.kernel);
+    let id = s.id;
+    // A live row read (no actor call): safe inside the actor's check.
+    let guard: fleet_daemon::reach::SendGuard = Arc::new(move || {
+        let kernel = Arc::clone(&kernel);
+        Box::pin(async move {
+            let marked = kernel
+                .sessions
+                .get(id)
+                .await?
+                .handoff
+                .is_some_and(|h| h.applying.is_some());
+            if marked {
+                Err(ServiceError::new(
+                    fleet_protocol::ErrorCode::Unauthorized,
+                    "no reach after the mark",
+                ))
+            } else {
+                Ok(())
+            }
+        })
+    });
+    let refused = send_guarded(&rig, s.id, TurnInput::text("go"), Some(guard))
+        .await
+        .unwrap()
+        .expect_err("no reach at the close");
+    assert_eq!(
+        refused.code,
+        fleet_protocol::ErrorCode::Unauthorized,
+        "{refused:?}"
+    );
+    assert!(refused.not_sent, "{refused:?}");
+    let row = rig.get(s.id).await;
+    assert_eq!(row.harness, FAKE);
+    let state = row.handoff.unwrap();
+    assert!(
+        state.pending.is_some() && state.applying.is_none(),
+        "{state:?}"
+    );
+    assert_eq!(stored_row(&rig, s.id).handoff.unwrap().applying, None);
+    assert_eq!(
+        rig.log.opens.lock().len(),
+        opens,
+        "nothing parked or opened"
+    );
+}
+
+/// The close's reach verdict holds only for the inputs it read: a mode
+/// report that the final drain applies (here queued while the close checks
+/// reach) refuses the park, to be tried again, and clears the mark.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_mode_report_in_the_final_drain_refuses_the_park() {
+    let rig = rig().await;
+    let s = rig.create().await;
+    rig.turn(s.id, "warm up").await.unwrap();
+    rig.queue(s.id, CLAUDE, None, false).await.unwrap();
+    let opens = rig.log.opens.lock().len();
+    let kernel = Arc::clone(&rig.kernel);
+    let sink = rig.log.sinks.lock().last().cloned().unwrap();
+    let id = s.id;
+    // Allows; once the row has the park mark (the close's check), the
+    // harness reports a new mode, which only the final drain can apply.
+    let guard: fleet_daemon::reach::SendGuard = Arc::new(move || {
+        let kernel = Arc::clone(&kernel);
+        let sink = sink.clone();
+        Box::pin(async move {
+            let marked = kernel
+                .sessions
+                .get(id)
+                .await?
+                .handoff
+                .is_some_and(|h| h.applying.is_some());
+            if marked {
+                let _ = sink
+                    .send(fleet_harness::HarnessEvent::PermissionMode(
+                        fleet_core::model::PermissionMode::AcceptEdits,
+                    ))
+                    .await;
+            }
+            Ok(())
+        })
+    });
+    let refused = send_guarded(&rig, s.id, TurnInput::text("go"), Some(guard))
+        .await
+        .unwrap()
+        .expect_err("the mode changed after the reach verdict");
+    assert_eq!(
+        refused.code,
+        fleet_protocol::ErrorCode::Unavailable,
+        "{refused:?}"
+    );
+    assert!(refused.not_sent, "{refused:?}");
+    let row = rig.get(s.id).await;
+    assert_eq!(row.harness, FAKE);
+    let state = row.handoff.unwrap();
+    assert!(
+        state.pending.is_some() && state.applying.is_none(),
+        "{state:?}"
+    );
+    assert_eq!(stored_row(&rig, s.id).handoff.unwrap().applying, None);
+    assert_eq!(
+        rig.log.opens.lock().len(),
+        opens,
+        "nothing parked or opened"
+    );
+}
+
+/// Two harness tasks whose raw ids differ but cut to one listed id list as
+/// one, even with equal run ids: the report is marked truncated, so a force
+/// that names the listed token is refused (it would stop the hidden one).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn colliding_task_ids_refuse_a_force() {
+    let rig = rig().await;
+    let s = rig.create().await;
+    rig.turn(s.id, "warm up").await.unwrap();
+    let long = |tail: &str, run: &str| {
+        let mut task = fleet_core::background::BackgroundTask::new(
+            format!("{}{tail}", "a".repeat(200)),
+            fleet_core::background::BackgroundKind::Shell,
+            "x",
+        );
+        task.run = Some(run.into());
+        task
+    };
+    let sink = rig.log.sinks.lock().last().cloned().unwrap();
+    sink.send(fleet_harness::HarnessEvent::BackgroundWork {
+        tasks: vec![long("1", "r1"), long("2", "r1")],
+        truncated: false,
+    })
+    .await
+    .unwrap();
+    rig.wait(s.id, "the work runs", |r| r.background.len() == 1)
+        .await;
+    let listed = running_tokens(&rig, s.id).await;
+    let refused = queue_shown(&rig, s.id, None, Some(listed))
+        .await
+        .expect_err("a hidden task would stop");
+    assert!(
+        refused
+            .message
+            .contains("more background tasks run than fleet can list"),
+        "{}",
+        refused.message
+    );
+}
+
+/// A force without `covers` keeps the list of the pending force it read,
+/// only if that record is still the pending one at the serialized edit: a
+/// cancel in between withdrew the consent, so the force is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_kept_list_is_refused_after_a_cancel_in_between() {
+    let rig = rig().await;
+    let s = rig.create().await;
+    rig.turn(s.id, "warm up").await.unwrap();
+    start_work(&rig, s.id, 1).await;
+    let shown = running_tokens(&rig, s.id).await;
+    queue_shown(&rig, s.id, None, Some(shown)).await.unwrap();
+    let (reached, release) = rig.kernel.sessions.handoff_inherit_pause().arm(s.id);
+    let kernel = Arc::clone(&rig.kernel);
+    let id = s.id;
+    // A model edit of the same forced target, without `covers`.
+    let editing = tokio::spawn(async move {
+        kernel
+            .sessions
+            .queue_handoff(
+                true,
+                id,
+                HandoffChange::Queue {
+                    harness: CLAUDE,
+                    force: true,
+                    covers: None,
+                },
+                Change::Set("opus".into()),
+                Change::Keep,
+            )
+            .await
+    });
+    tokio::time::timeout(WAIT, reached).await.unwrap().unwrap();
+    rig.kernel
+        .sessions
+        .queue_handoff(
+            true,
+            s.id,
+            HandoffChange::Cancel,
+            Change::Keep,
+            Change::Keep,
+        )
+        .await
+        .unwrap();
+    let _ = release.send(());
+    let refused = editing
+        .await
+        .unwrap()
+        .expect_err("the consent it kept was withdrawn");
+    assert!(
+        refused
+            .message
+            .contains("changed since this request read it"),
+        "{}",
+        refused.message
+    );
+    assert!(
+        rig.get(s.id)
+            .await
+            .handoff
+            .is_none_or(|h| h.pending.is_none()),
+        "no force stays"
+    );
+}
+
+/// A floor lowered after the close's reach verdict (a sender's sticky
+/// floor), with the session's own autonomy unchanged, refuses the park:
+/// the close checks the verdict's authority snapshot after its final drain.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_floor_lowered_before_the_final_drain_refuses_the_park() {
+    let rig = rig().await;
+    let s = rig.create().await;
+    rig.turn(s.id, "warm up").await.unwrap();
+    rig.queue(s.id, CLAUDE, None, false).await.unwrap();
+    let opens = rig.log.opens.lock().len();
+    let autonomy = rig.get(s.id).await.permission_mode;
+    let (reached, release) = rig.kernel.sessions.handoff_final_drain_pause().arm(s.id);
+    let allow = Arc::new(AtomicBool::new(false));
+    let sending = send_guarded(
+        &rig,
+        s.id,
+        TurnInput::text("go"),
+        Some(switch_guard(&allow)),
+    );
+    tokio::time::timeout(WAIT, reached).await.unwrap().unwrap();
+    rig.kernel.sessions.lower_an_authority_floor();
+    let _ = release.send(());
+    let refused = sending
+        .await
+        .unwrap()
+        .expect_err("the reach verdict is stale");
+    assert_eq!(
+        refused.code,
+        fleet_protocol::ErrorCode::Unavailable,
+        "{refused:?}"
+    );
+    assert!(refused.not_sent, "{refused:?}");
+    let row = rig.get(s.id).await;
+    assert_eq!((row.harness, row.permission_mode), (FAKE, autonomy));
+    let state = row.handoff.unwrap();
+    assert!(
+        state.pending.is_some() && state.applying.is_none(),
+        "{state:?}"
+    );
+    assert_eq!(stored_row(&rig, s.id).handoff.unwrap().applying, None);
+    assert_eq!(
+        rig.log.opens.lock().len(),
+        opens,
+        "nothing parked or opened"
+    );
+}
+
+/// A sender that loses reach while the target opens commits nothing: the
+/// row keeps the old harness and the handoff stays queued.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cold_handoff_rechecks_reach_at_the_commit() {
+    let rig = rig().await;
+    let s = rig.create().await;
+    rig.turn(s.id, "warm up").await.unwrap();
+    rig.queue(s.id, CLAUDE, None, false).await.unwrap();
+    rig.kernel.sessions.park(s.id).await.unwrap();
+    rig.wait(s.id, "parked", |r| r.state == SessionState::Parked)
+        .await;
+    let deny = Arc::new(AtomicBool::new(false));
+    let (reached, release) = rig.kernel.sessions.handoff_commit_pause().arm(s.id);
+    let sending = send_guarded(&rig, s.id, TurnInput::text("go"), Some(switch_guard(&deny)));
+    tokio::time::timeout(WAIT, reached).await.unwrap().unwrap();
+    deny.store(true, Ordering::SeqCst);
+    let _ = release.send(());
+    let refused = sending.await.unwrap().expect_err("reach lost");
+    assert!(refused.not_sent, "{refused:?}");
+    let row = rig
+        .wait(s.id, "closed", |r| r.state == SessionState::Parked)
+        .await;
+    assert_eq!(row.harness, FAKE, "nothing committed");
+    assert!(
+        row.handoff.is_some_and(|h| h.pending.is_some()),
+        "still queued"
+    );
+}
+
+/// The park rechecks the target's attachment support for the handoff it
+/// parks for, in the actor's order: a change after the send's check parks
+/// nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_park_rechecks_the_targets_attachment_support() {
+    let rig = rig().await;
+    let s = rig.create().await;
+    rig.turn(s.id, "warm up").await.unwrap();
+    rig.queue(s.id, CLAUDE, None, false).await.unwrap();
+    let file = rig.home.path().join("note.txt");
+    std::fs::write(&file, "x").unwrap();
+    let mut input = TurnInput::text("go");
+    input
+        .attachments
+        .push(fleet_core::attachment::AttachmentRequest::new(&file));
+    let (reached, release) = rig.kernel.sessions.handoff_park_pause().arm(s.id);
+    let sending = send_guarded(&rig, s.id, input, None);
+    tokio::time::timeout(WAIT, reached).await.unwrap().unwrap();
+    rig.log.claude_no_attachments.store(true, Ordering::Relaxed);
+    let _ = release.send(());
+    let refused = sending
+        .await
+        .unwrap()
+        .expect_err("the target takes no files now");
+    assert!(refused.not_sent, "{refused:?}");
+    let row = rig.get(s.id).await;
+    assert_eq!(
+        (row.harness, row.state),
+        (FAKE, SessionState::Idle),
+        "not parked"
+    );
+    assert!(rig.opens_of(HarnessKind::Claude).is_empty());
+}
+
+/// A forced park's notice names the stopped work as the transition does,
+/// never by its description.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forced_park_notice_has_no_task_description() {
+    let rig = rig().await;
+    let s = rig.create().await;
+    rig.turn(s.id, "warm up").await.unwrap();
+    start_work(&rig, s.id, 1).await;
+    rig.queue(s.id, CLAUDE, None, true).await.unwrap();
+    let mut sub = rig
+        .kernel
+        .bus()
+        .subscribe(fleet_protocol::SubscriptionFilter::default(), None)
+        .expect("subscribe");
+    rig.turn(s.id, "go").await.unwrap();
+    let mut notices = Vec::new();
+    while let Ok(Some(delivery)) =
+        tokio::time::timeout(Duration::from_millis(300), sub.next()).await
+    {
+        if let fleet_daemon::bus::Delivery::Event(j) = delivery
+            && let fleet_protocol::EventBody::Session { event, .. } = &*j.body
+            && let fleet_core::EventKind::Notice { notice } = &event.kind
+            && notice.code == "background_work_ended"
+        {
+            notices.push(notice.message.clone());
+        }
+    }
+    assert!(!notices.is_empty(), "the park says the work stopped");
+    for message in &notices {
+        assert!(!message.contains("job-1"), "{message}");
+        assert!(message.contains("shell bg-1"), "{message}");
+    }
+}
+
+/// A handoff edit the store refused never stays live: the next send does
+/// not apply a handoff the caller was told failed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_handoff_edit_the_store_refused_never_stays_live() {
+    let rig = rig().await;
+    let s = rig.create().await;
+    rig.turn(s.id, "warm up").await.unwrap();
+    rig.kernel.sessions.fail_next_handoff_edit();
+    rig.queue(s.id, CLAUDE, None, false)
+        .await
+        .expect_err("the write failed");
+    assert!(
+        rig.get(s.id)
+            .await
+            .handoff
+            .is_none_or(|h| h.pending.is_none())
+    );
+    rig.turn(s.id, "go").await.unwrap();
+    assert_eq!(rig.get(s.id).await.harness, FAKE);
+}
+
+/// After a restart the owed context still names the work the handoff
+/// stopped: it comes from the stored transition.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restart_keeps_the_stopped_work_in_the_owed_context() {
+    let mut rig = rig().await;
+    let s = rig.create().await;
+    rig.turn(s.id, "warm up").await.unwrap();
+    start_work(&rig, s.id, 1).await;
+    rig.queue(s.id, CLAUDE, None, true).await.unwrap();
+    rig.log.refuse_next.store(true, Ordering::Relaxed);
+    rig.turn(s.id, "go").await.expect_err("refused");
+    rig.crash_at(s.id, |_| {}).await;
+    rig.turn(s.id, "again").await.unwrap();
+    let context = rig.last_input(HarnessKind::Claude).content[0].clone();
+    assert!(
+        text(&context).contains("1 background tasks (1 shell)"),
+        "{}",
+        text(&context)
+    );
+}
+
+/// A forced apply whose context cannot be built records a failed
+/// transition that still lists the work its park stopped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_context_build_keeps_the_stopped_work() {
+    let rig = rig().await;
+    let s = rig.create().await;
+    rig.turn(s.id, "warm up").await.unwrap();
+    start_work(&rig, s.id, 1).await;
+    rig.queue(s.id, CLAUDE, None, true).await.unwrap();
+    rig.kernel.sessions.fail_next_handoff_context();
+    rig.turn(s.id, "go").await.expect_err("no context");
+    let items = rig.items(s.id).await;
+    let (_, t) = transitions(&items).pop().unwrap();
+    assert!(
+        matches!(t.outcome, TransitionOutcome::Failed { .. }),
+        "{t:?}"
+    );
+    assert_eq!(t.impacted.len(), 1, "{t:?}");
+}
+
+/// A sender refused at the commit leaves the stored row with the work its
+/// park stopped: the next apply still lists it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_commit_keeps_the_stopped_work_for_the_next_apply() {
+    let rig = rig().await;
+    let s = rig.create().await;
+    rig.turn(s.id, "warm up").await.unwrap();
+    start_work(&rig, s.id, 1).await;
+    rig.queue(s.id, CLAUDE, None, true).await.unwrap();
+    let deny = Arc::new(AtomicBool::new(false));
+    let (reached, release) = rig.kernel.sessions.handoff_commit_pause().arm(s.id);
+    let sending = send_guarded(&rig, s.id, TurnInput::text("go"), Some(switch_guard(&deny)));
+    tokio::time::timeout(WAIT, reached).await.unwrap().unwrap();
+    deny.store(true, Ordering::SeqCst);
+    let _ = release.send(());
+    sending.await.unwrap().expect_err("reach lost");
+    rig.wait(s.id, "closed", |r| r.state == SessionState::Parked)
+        .await;
+    rig.turn(s.id, "go again").await.unwrap();
+    let items = rig.items(s.id).await;
+    let (_, t) = transitions(&items).pop().unwrap();
+    assert_eq!(t.outcome, TransitionOutcome::Applied, "{t:?}");
+    assert_eq!(t.impacted.len(), 1, "{t:?}");
+}
+
+/// While a cold handoff's target opens, the store marks the apply and reads
+/// show the stored row (the old harness), not the uncommitted target.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cold_handoff_is_marked_and_hidden_until_its_commit() {
+    let rig = rig().await;
+    let s = rig.create().await;
+    rig.turn(s.id, "warm up").await.unwrap();
+    let pending = rig.queue(s.id, CLAUDE, None, false).await.unwrap();
+    let pending = pending.handoff.unwrap().pending.unwrap().id;
+    rig.kernel.sessions.stop(s.id).await.unwrap();
+    rig.wait(s.id, "stopped", |r| r.state == SessionState::Stopped)
+        .await;
+    let (reached, release) = rig.kernel.sessions.handoff_commit_pause().arm(s.id);
+    let sending = send_guarded(&rig, s.id, TurnInput::text("go"), None);
+    tokio::time::timeout(WAIT, reached).await.unwrap().unwrap();
+    assert_eq!(
+        rig.get(s.id).await.harness,
+        FAKE,
+        "a read shows the stored row"
+    );
+    let store = fleet_store::Store::open(
+        rig.home.path().join("fleet.db"),
+        fleet_store::StoreConfig::default(),
+    )
+    .unwrap();
+    let id = s.id;
+    let stored = store
+        .read(move |c| {
+            Ok::<_, fleet_store::StoreError>(fleet_store::sessions::get(c, id)?.unwrap())
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        stored.handoff.and_then(|h| h.applying),
+        Some(pending),
+        "a crash now leaves an interrupted apply"
+    );
+    let _ = release.send(());
+    sending.await.unwrap().unwrap();
+    assert_eq!(rig.get(s.id).await.harness, CLAUDE);
+}
+
+/// The way back after a failed apply cancels only that attempt: a handoff
+/// queued after it stays queued.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_way_back_keeps_a_newer_queued_handoff() {
+    let rig = rig_with(false).await;
+    let s = rig.create().await;
+    rig.turn(s.id, "warm up").await.unwrap();
+    rig.queue(s.id, CLAUDE, None, false).await.unwrap();
+    rig.claude_fails.store(true, Ordering::Relaxed);
+    rig.turn(s.id, "go").await.expect_err("did not open");
+    rig.claude_fails.store(false, Ordering::Relaxed);
+    let newer = rig.queue(s.id, CLAUDE, Some("opus"), false).await.unwrap();
+    let newer = newer.handoff.unwrap().pending.unwrap().id;
+    rig.kernel
+        .sessions
+        .resume(
+            &RequestCtx::internal(),
+            s.id,
+            fleet_protocol::StopScope::Session,
+        )
+        .await
+        .unwrap();
+    let row = rig
+        .wait(s.id, "back", |r| r.state == SessionState::Idle)
+        .await;
+    assert_eq!(row.harness, FAKE);
+    assert_eq!(
+        row.handoff.and_then(|h| h.pending).map(|p| p.id),
+        Some(newer)
+    );
+}
+
+/// An owed context that cannot be read refuses the turn and stays owed: the
+/// next turn carries it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unreadable_owed_context_refuses_the_turn_and_stays_owed() {
+    let rig = rig().await;
+    let s = rig.create().await;
+    rig.turn(s.id, "the first question").await.unwrap();
+    rig.queue(s.id, CLAUDE, None, false).await.unwrap();
+    rig.log.refuse_next.store(true, Ordering::Relaxed);
+    rig.turn(s.id, "go").await.expect_err("refused");
+    rig.kernel.sessions.fail_next_handoff_context();
+    let refused = rig
+        .turn(s.id, "again")
+        .await
+        .expect_err("no history, no turn");
+    assert!(refused.not_sent, "{refused:?}");
+    rig.turn(s.id, "third").await.unwrap();
+    let input = rig.last_input(HarnessKind::Claude);
+    assert!(
+        text(&input.content[0]).contains("User: the first question"),
+        "{input:?}"
+    );
+}
+
+fn stored_row(rig: &Rig, id: SessionId) -> Session {
+    let store = fleet_store::Store::open(
+        rig.home.path().join("fleet.db"),
+        fleet_store::StoreConfig::default(),
+    )
+    .unwrap();
+    futures::executor::block_on(store.read(move |c| {
+        Ok::<_, fleet_store::StoreError>(fleet_store::sessions::get(c, id)?.unwrap())
+    }))
+    .unwrap()
+}
+
+/// An owed context rebuilt for a target that cannot resume carries the full
+/// history: the open was fresh, whatever earlier conversation the row lists.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_owed_context_for_a_fresh_target_has_the_full_history() {
+    let mut rig = rig_both(true, false).await;
+    let s = rig.create().await;
+    rig.turn(s.id, "the first question").await.unwrap();
+    let first = rig
+        .items(s.id)
+        .await
+        .into_iter()
+        .find(|i| {
+            matches!(
+                i.body,
+                ItemBody::Message {
+                    role: Role::User,
+                    ..
+                }
+            )
+        })
+        .unwrap()
+        .id;
+    rig.crash_at(s.id, move |row| {
+        row.handoff
+            .get_or_insert_with(Default::default)
+            .earlier
+            .push(fleet_core::handoff::EarlierConversation {
+                harness: CLAUDE,
+                native: NativeRef {
+                    id: Some("claude-old".into()),
+                    ..NativeRef::default()
+                },
+                endpoint: None,
+                left_at: first,
+            });
+    })
+    .await;
+    rig.queue(s.id, CLAUDE, None, false).await.unwrap();
+    rig.log.refuse_next.store(true, Ordering::Relaxed);
+    rig.turn(s.id, "go").await.expect_err("refused");
+    rig.turn(s.id, "again").await.unwrap();
+    let input = rig.last_input(HarnessKind::Claude);
+    assert!(
+        text(&input.content[0]).contains("User: the first question"),
+        "{input:?}"
+    );
+}
+
+/// While its own apply is in flight (`applying` names it), the pending
+/// record is not replaced; a cancel still goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pending_record_in_apply_is_not_replaced() {
+    let mut rig = rig().await;
+    let s = rig.create().await;
+    rig.turn(s.id, "warm up").await.unwrap();
+    rig.queue(s.id, CLAUDE, None, false).await.unwrap();
+    rig.crash_at(s.id, |row| {
+        let state = row.handoff.as_mut().unwrap();
+        state.applying = state.pending.as_ref().map(|p| p.id);
+    })
+    .await;
+    let refused = rig
+        .queue(s.id, CLAUDE, Some("opus"), false)
+        .await
+        .expect_err("being applied");
+    assert!(
+        refused.message.contains("being applied"),
+        "{}",
+        refused.message
+    );
+    rig.kernel
+        .sessions
+        .queue_handoff(
+            true,
+            s.id,
+            HandoffChange::Cancel,
+            Change::Keep,
+            Change::Keep,
+        )
+        .await
+        .unwrap();
+}
+
+/// A rollback to an old harness that can resume tells the work the
+/// interrupted park stopped (kind, short id, start time) in a notice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rollback_tells_the_work_the_interrupted_park_stopped() {
+    let mut rig = rig().await;
+    let s = rig.create().await;
+    rig.turn(s.id, "warm up").await.unwrap();
+    rig.queue(s.id, CLAUDE, None, false).await.unwrap();
+    rig.crash_at(s.id, |row| {
+        let state = row.handoff.as_mut().unwrap();
+        state.applying = state.pending.as_ref().map(|p| p.id);
+        state.stopped = vec![fleet_core::handoff::StoppedTask {
+            id: "bg-1".into(),
+            kind: fleet_core::background::BackgroundKind::Shell,
+            started_at: fleet_core::Timestamp(0),
+        }];
+    })
+    .await;
+    let mut sub = rig
+        .kernel
+        .bus()
+        .subscribe(fleet_protocol::SubscriptionFilter::default(), None)
+        .expect("subscribe");
+    rig.kernel
+        .sessions
+        .resume(
+            &RequestCtx::internal(),
+            s.id,
+            fleet_protocol::StopScope::Session,
+        )
+        .await
+        .unwrap();
+    let mut told = None;
+    while let Ok(Some(delivery)) =
+        tokio::time::timeout(Duration::from_millis(500), sub.next()).await
+    {
+        if let fleet_daemon::bus::Delivery::Event(j) = delivery
+            && let fleet_protocol::EventBody::Session { event, .. } = &*j.body
+            && let fleet_core::EventKind::Notice { notice } = &event.kind
+            && notice.code == "handoff_interrupted"
+        {
+            told = Some(notice.message.clone());
+        }
+    }
+    let told = told.expect("a notice names the stopped work");
+    assert!(told.contains("shell bg-1"), "{told}");
+    let row = rig.get(s.id).await;
+    assert!(
+        row.handoff
+            .is_some_and(|h| h.applying.is_none() && h.stopped.is_empty())
+    );
+}
+
+/// A stopped target that cannot resume, with its context still owed, opens
+/// fresh: never a native resume it would refuse.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_owed_target_that_cannot_resume_opens_fresh() {
+    let rig = rig_both(true, false).await;
+    let s = rig.create().await;
+    rig.turn(s.id, "the first question").await.unwrap();
+    rig.queue(s.id, CLAUDE, None, false).await.unwrap();
+    rig.log.refuse_next.store(true, Ordering::Relaxed);
+    rig.turn(s.id, "go").await.expect_err("refused");
+    rig.kernel.sessions.stop(s.id).await.unwrap();
+    rig.wait(s.id, "stopped", |r| r.state == SessionState::Stopped)
+        .await;
+    assert!(
+        rig.get(s.id).await.native.id.is_some(),
+        "the stopped row keeps its id"
+    );
+    rig.turn(s.id, "again").await.unwrap();
+    assert_eq!(
+        rig.opens_of(HarnessKind::Claude).last().unwrap().resume,
+        None
+    );
+}
+
+/// Until the commit, a session's detail shows neither the target row nor
+/// the target's capabilities.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_detail_shows_no_target_capabilities_before_the_commit() {
+    let rig = rig().await;
+    let s = rig.create().await;
+    rig.turn(s.id, "warm up").await.unwrap();
+    rig.queue(s.id, CLAUDE, None, false).await.unwrap();
+    let (reached, release) = rig.kernel.sessions.handoff_commit_pause().arm(s.id);
+    let sending = send_guarded(&rig, s.id, TurnInput::text("go"), None);
+    tokio::time::timeout(WAIT, reached).await.unwrap().unwrap();
+    let detail = rig.kernel.sessions.detail(s.id).await.unwrap();
+    assert_eq!(detail.session.harness, FAKE);
+    assert!(detail.capabilities.is_none(), "{:?}", detail.capabilities);
+    let _ = release.send(());
+    sending.await.unwrap().unwrap();
+}
+
+/// The park stores its mark (and the stopped list) before it closes the old
+/// harness: while the close runs, the store already names the apply.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_park_mark_is_stored_before_the_close() {
+    let rig = rig().await;
+    let s = rig.create().await;
+    rig.turn(s.id, "warm up").await.unwrap();
+    let pending = rig.queue(s.id, CLAUDE, None, false).await.unwrap();
+    let pending = pending.handoff.unwrap().pending.unwrap().id;
+    rig.log.slow_close.store(true, Ordering::Relaxed);
+    let sending = send_guarded(&rig, s.id, TurnInput::text("go"), None);
+    let start = Instant::now();
+    while !rig.log.closing.load(Ordering::SeqCst) {
+        assert!(start.elapsed() < WAIT, "the close never started");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let stored = stored_row(&rig, s.id);
+    assert_eq!(stored.handoff.and_then(|h| h.applying), Some(pending));
+    sending.await.unwrap().unwrap();
+}
+
+/// A cancelled interrupted attempt keeps its stopped work until a turn
+/// tells it: a new queue waits for that, never takes the work as its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cancelled_interrupted_attempt_tells_its_work_before_a_new_queue() {
+    let mut rig = rig().await;
+    let s = rig.create().await;
+    rig.turn(s.id, "warm up").await.unwrap();
+    rig.queue(s.id, CLAUDE, None, false).await.unwrap();
+    rig.crash_at(s.id, |row| {
+        let state = row.handoff.as_mut().unwrap();
+        state.applying = state.pending.as_ref().map(|p| p.id);
+        state.stopped = vec![fleet_core::handoff::StoppedTask {
+            id: "bg-1".into(),
+            kind: fleet_core::background::BackgroundKind::Shell,
+            started_at: fleet_core::Timestamp(0),
+        }];
+    })
+    .await;
+    rig.kernel
+        .sessions
+        .queue_handoff(
+            true,
+            s.id,
+            HandoffChange::Cancel,
+            Change::Keep,
+            Change::Keep,
+        )
+        .await
+        .unwrap();
+    let refused = rig
+        .queue(s.id, CLAUDE, None, false)
+        .await
+        .expect_err("the stopped work is not told yet");
+    assert!(
+        refused.message.contains("send a message first"),
+        "{}",
+        refused.message
+    );
+    rig.turn(s.id, "back").await.unwrap();
+    rig.queue(s.id, CLAUDE, None, false).await.unwrap();
+}
+
+/// A way back that a request started rechecks that sender's reach before
+/// its commit: a sender who lost it commits nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_requested_way_back_rechecks_reach_at_the_commit() {
+    let rig = rig_with(false).await;
+    let s = rig.create().await;
+    rig.turn(s.id, "warm up").await.unwrap();
+    rig.queue(s.id, CLAUDE, None, false).await.unwrap();
+    rig.claude_fails.store(true, Ordering::Relaxed);
+    rig.turn(s.id, "go").await.expect_err("did not open");
+    let applying = rig.get(s.id).await.handoff.and_then(|h| h.applying);
+    assert!(applying.is_some(), "the way back is owed");
+    let deny = Arc::new(AtomicBool::new(false));
+    let (reached, release) = rig.kernel.sessions.handoff_commit_pause().arm(s.id);
+    let sending = send_guarded(
+        &rig,
+        s.id,
+        TurnInput::text("back"),
+        Some(switch_guard(&deny)),
+    );
+    tokio::time::timeout(WAIT, reached).await.unwrap().unwrap();
+    deny.store(true, Ordering::SeqCst);
+    let _ = release.send(());
+    let refused = sending.await.unwrap().expect_err("reach lost");
+    assert!(refused.not_sent, "{refused:?}");
+    let row = rig
+        .wait(s.id, "closed", |r| r.state == SessionState::Parked)
+        .await;
+    assert_eq!(
+        row.handoff.and_then(|h| h.applying),
+        applying,
+        "nothing committed"
+    );
+}
+
+/// An owed context whose return point is gone refuses the turn and keeps
+/// the debt: never a turn without the history it owes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_return_point_refuses_the_turn_and_keeps_the_debt() {
+    let mut rig = rig().await;
+    let s = rig.create().await;
+    rig.turn(s.id, "the first question").await.unwrap();
+    rig.queue(s.id, CLAUDE, None, false).await.unwrap();
+    rig.log.refuse_next.store(true, Ordering::Relaxed);
+    rig.turn(s.id, "go").await.expect_err("refused");
+    rig.crash_at(s.id, |row| {
+        let native = row.native.clone();
+        let endpoint = row.endpoint;
+        row.handoff
+            .as_mut()
+            .unwrap()
+            .earlier
+            .push(fleet_core::handoff::EarlierConversation {
+                harness: CLAUDE,
+                native,
+                endpoint,
+                left_at: fleet_core::ItemId::new(),
+            });
+    })
+    .await;
+    let before = rig.log.inputs.lock().len();
+    let refused = rig.turn(s.id, "again").await.expect_err("no return point");
+    assert!(refused.not_sent, "{refused:?}");
+    assert_eq!(rig.log.inputs.lock().len(), before, "nothing was sent");
+    assert!(
+        rig.get(s.id).await.handoff.is_some_and(|h| h.due.is_some()),
+        "still owed"
+    );
+}
+
+async fn conditional(rig: &Rig, id: SessionId, text: &str) {
+    rig.kernel
+        .sessions
+        .send_turn_with_options(
+            &RequestCtx::internal(),
+            id,
+            TurnInput::text(text),
+            fleet_core::model::SendOptions {
+                if_state: Some(vec![fleet_core::model::SessionStateKind::Idle]),
+                steer: false,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+}
+
+/// The force covers the tasks the person was shown by identity: a task
+/// that later reuses a shown id (the harness's set cleared in between) is
+/// new work, and the park refuses it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reused_task_id_never_inherits_the_force() {
+    let rig = rig().await;
+    let s = rig.create().await;
+    rig.turn(s.id, "warm up").await.unwrap();
+    start_work(&rig, s.id, 1).await;
+    let shown = rig.get(s.id).await.background[0].clone();
+    rig.queue(s.id, CLAUDE, None, true).await.unwrap();
+    conditional(&rig, s.id, "!background clear").await;
+    rig.wait(s.id, "the set clears", |r| {
+        r.background.is_empty() && r.state == SessionState::Idle
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    conditional(&rig, s.id, "!background shell job-new").await;
+    let row = rig
+        .wait(s.id, "the id comes back", |r| {
+            r.background.len() == 1 && r.state == SessionState::Idle
+        })
+        .await;
+    let reused = &row.background[0];
+    assert_eq!(reused.id, shown.id, "the harness reused the id");
+    assert_ne!(reused.started_at, shown.started_at);
+    rig.turn(s.id, "go")
+        .await
+        .expect_err("new work, never shown");
+    let row = rig.get(s.id).await;
+    assert_eq!(row.harness, FAKE, "not handed off");
+    assert_eq!(row.background.len(), 1, "the new task still runs");
+}
+
+/// A refused context send whose cleared marker the store would not take
+/// (both writes) never shows a row the store lacks, and the next open in
+/// the same daemon still sends the context: the refusal was definite.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unsaved_refusal_keeps_the_context_owed() {
+    let rig = rig().await;
+    let s = rig.create().await;
+    rig.turn(s.id, "the first question").await.unwrap();
+    rig.queue(s.id, CLAUDE, None, false).await.unwrap();
+    rig.log.refuse_next.store(true, Ordering::Relaxed);
+    rig.kernel.sessions.fail_next_handoff_settles(2);
+    rig.turn(s.id, "go").await.expect_err("refused");
+    let row = rig.get(s.id).await;
+    assert!(
+        row.handoff.as_ref().is_some_and(|h| h.due_sent.is_some()),
+        "a read shows what the store holds: {:?}",
+        row.handoff
+    );
+    rig.turn(s.id, "again").await.unwrap();
+    let input = rig.last_input(HarnessKind::Claude);
+    assert!(
+        text(&input.content[0]).contains("User: the first question"),
+        "the owed context went with the next turn: {input:?}"
+    );
+}
+
+/// A rollback whose reopen fails leaves the interrupted attempt as it was:
+/// its stopped work keeps its owner, and a new handoff cannot take it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_rollback_reopen_keeps_the_stopped_work_with_its_attempt() {
+    let mut rig = rig().await;
+    let s = rig.create().await;
+    rig.turn(s.id, "warm up").await.unwrap();
+    let queued = rig.queue(s.id, CLAUDE, None, false).await.unwrap();
+    let attempt = queued.handoff.unwrap().pending.unwrap().id;
+    rig.crash_at(s.id, |row| {
+        let state = row.handoff.as_mut().unwrap();
+        state.applying = state.pending.as_ref().map(|p| p.id);
+        state.stopped = vec![fleet_core::handoff::StoppedTask {
+            id: "bg-1".into(),
+            kind: fleet_core::background::BackgroundKind::Shell,
+            started_at: fleet_core::Timestamp(0),
+        }];
+    })
+    .await;
+    rig.log.fake_fails.store(true, Ordering::Relaxed);
+    rig.kernel
+        .sessions
+        .resume(
+            &RequestCtx::internal(),
+            s.id,
+            fleet_protocol::StopScope::Session,
+        )
+        .await
+        .expect_err("the reopen fails");
+    rig.log.fake_fails.store(false, Ordering::Relaxed);
+    let stored = stored_row(&rig, s.id).handoff.unwrap();
+    assert_eq!(
+        stored.applying,
+        Some(attempt),
+        "the attempt still owns its work"
+    );
+    assert_eq!(stored.stopped.len(), 1);
+    rig.kernel
+        .sessions
+        .queue_handoff(
+            true,
+            s.id,
+            HandoffChange::Cancel,
+            Change::Keep,
+            Change::Keep,
+        )
+        .await
+        .unwrap();
+    let refused = rig
+        .queue(s.id, CLAUDE, Some("opus"), false)
+        .await
+        .expect_err("a new handoff cannot take the untold work");
+    assert!(
+        refused.message.contains("send a message first"),
+        "{}",
+        refused.message
+    );
+}
+
+/// Consent is by token from the moment the tasks are shown: a task that is
+/// replaced between display and queue (the same id again, a new task) is
+/// not covered, so the queue is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_task_replaced_between_display_and_queue_is_not_covered() {
+    let rig = rig().await;
+    let s = rig.create().await;
+    rig.turn(s.id, "warm up").await.unwrap();
+    start_work(&rig, s.id, 1).await;
+    let shown: Vec<_> = rig
+        .get(s.id)
+        .await
+        .background
+        .iter()
+        .filter_map(|t| t.token)
+        .collect();
+    assert_eq!(shown.len(), 1, "the daemon issued a token");
+    conditional(&rig, s.id, "!background clear").await;
+    rig.wait(s.id, "the set clears", |r| {
+        r.background.is_empty() && r.state == SessionState::Idle
+    })
+    .await;
+    conditional(&rig, s.id, "!background shell job-new").await;
+    let row = rig
+        .wait(s.id, "the id comes back", |r| {
+            r.background.len() == 1 && r.state == SessionState::Idle
+        })
+        .await;
+    assert_ne!(
+        row.background[0].token,
+        Some(shown[0]),
+        "a new task, a new token"
+    );
+    let refused = queue_shown(&rig, s.id, None, Some(shown))
+        .await
+        .expect_err("the shown task is gone; the running one was never shown");
+    assert!(refused.message.contains("background task"), "{refused:?}");
+}
+
+/// The exact refusal End clears the sent marker without consuming the debt.
+/// A retry that cannot store its marker sends nothing, and the next open
+/// sends the same owed context exactly once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_retry_keeps_the_refusal_evidence() {
+    let rig = rig().await;
+    let s = rig.create().await;
+    rig.turn(s.id, "the first question").await.unwrap();
+    rig.queue(s.id, CLAUDE, None, false).await.unwrap();
+    rig.log.refuse_next.store(true, Ordering::Relaxed);
+    rig.kernel.sessions.fail_next_handoff_settles(2);
+    rig.turn(s.id, "go").await.expect_err("refused");
+    let debt = stored_row(&rig, s.id).handoff.unwrap().due.unwrap();
+    let claude_inputs = || {
+        rig.log
+            .inputs
+            .lock()
+            .iter()
+            .filter(|(kind, _)| *kind == HarnessKind::Claude)
+            .count()
+    };
+    let before_retry = claude_inputs();
+    rig.kernel.sessions.fail_next_handoff_write();
+    rig.turn(s.id, "again")
+        .await
+        .expect_err("the marker was not stored");
+    let handoff = stored_row(&rig, s.id).handoff.unwrap();
+    assert_eq!(handoff.due_sent, None, "the exact End cleared the marker");
+    assert_eq!(handoff.due, Some(debt), "the same context is still owed");
+    assert_eq!(
+        claude_inputs(),
+        before_retry,
+        "the failed retry sent nothing"
+    );
+    rig.kernel.sessions.halt_actors().await;
+    rig.turn(s.id, "third").await.unwrap();
+    let input = rig.last_input(HarnessKind::Claude);
+    assert_eq!(claude_inputs(), before_retry + 1);
+    assert_eq!(input.content.len(), 2, "one context and one prompt");
+    assert_eq!(
+        text(&input.content[0])
+            .matches("User: the first question")
+            .count(),
+        1,
+        "the next open sent the owed context exactly once"
+    );
+    assert_eq!(text(&input.content[1]), "third");
+}
+
+/// A harness that clears a task and starts another under the same id in ONE
+/// update reports a new run: the task gets a new token, and the forced park
+/// refuses it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_task_recreated_in_one_update_never_inherits_the_force() {
+    let rig = rig().await;
+    let s = rig.create().await;
+    rig.turn(s.id, "warm up").await.unwrap();
+    start_work(&rig, s.id, 1).await;
+    let shown = rig.get(s.id).await.background[0].clone();
+    rig.queue(s.id, CLAUDE, None, true).await.unwrap();
+    conditional(&rig, s.id, "!background clear\n!background shell job-new").await;
+    let row = rig
+        .wait(s.id, "the replacement runs", |r| {
+            r.background.len() == 1
+                && r.background[0].run != shown.run
+                && r.state == SessionState::Idle
+        })
+        .await;
+    let replaced = &row.background[0];
+    assert_eq!(replaced.id, shown.id, "the same id, in one update");
+    assert_ne!(replaced.token, shown.token, "a new run, a new token");
+    rig.turn(s.id, "go")
+        .await
+        .expect_err("new work, never shown");
+    let row = rig.get(s.id).await;
+    assert_eq!(row.harness, FAKE, "not handed off");
+    assert_eq!(row.background.len(), 1, "the new task still runs");
+}
+
+/// A task with no run identity (a harness that gives none) never carries its
+/// token: recreated under the same id in one update, it is new work, and the
+/// forced park refuses it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_task_without_a_run_never_carries_the_force() {
+    let rig = rig().await;
+    let s = rig.create().await;
+    rig.turn(s.id, "warm up").await.unwrap();
+    conditional(&rig, s.id, "!background-norun shell job-1").await;
+    let shown = rig
+        .wait(s.id, "the work runs", |r| {
+            r.background.len() == 1 && r.state == SessionState::Idle
+        })
+        .await
+        .background[0]
+        .clone();
+    assert_eq!(shown.run, None);
+    rig.queue(s.id, CLAUDE, None, true).await.unwrap();
+    conditional(
+        &rig,
+        s.id,
+        "!background clear\n!background-norun shell job-1",
+    )
+    .await;
+    let row = rig
+        .wait(s.id, "the replacement runs", |r| {
+            r.background.len() == 1
+                && r.background[0].token != shown.token
+                && r.state == SessionState::Idle
+        })
+        .await;
+    let replaced = &row.background[0];
+    assert_eq!(
+        (replaced.id.as_str(), replaced.run.as_deref()),
+        (shown.id.as_str(), None),
+        "the same id, no run, in one update"
+    );
+    rig.turn(s.id, "go")
+        .await
+        .expect_err("no reliable identity: not covered");
+    let row = rig.get(s.id).await;
+    assert_eq!(row.harness, FAKE, "not handed off");
+    assert_eq!(row.background.len(), 1, "the new task still runs");
+}

@@ -1,0 +1,58 @@
+{
+ "description": "Plan-mode question (T3 fixture plan_questions).",
+ "frames": [
+  {
+   "method": "turn/started",
+   "params": {
+    "threadId": "th-0001",
+    "turn": {
+     "id": "turn-0001",
+     "items": [],
+     "itemsView": "notLoaded",
+     "status": "inProgress",
+     "error": null,
+     "startedAt": 1,
+     "completedAt": null,
+     "durationMs": null
+    }
+   }
+  },
+  {
+   "id": 0,
+   "method": "item/tool/requestUserInput",
+   "params": {
+    "threadId": "th-0001",
+    "turnId": "turn-0001",
+    "itemId": "call-1",
+    "questions": [
+     {
+      "id": "schema_preference",
+      "header": "Fixture",
+      "question": "Strict schemas or UI flexibility?",
+      "isOther": true,
+      "isSecret": false,
+      "options": [
+       {
+        "label": "Strict schemas (Recommended)",
+        "description": "d1"
+       },
+       {
+        "label": "UI flexibility",
+        "description": "d2"
+       }
+      ]
+     }
+    ],
+    "isBlocking": true,
+    "autoResolutionMs": null
+   }
+  },
+  {
+   "method": "serverRequest/resolved",
+   "params": {
+    "threadId": "th-0001",
+    "requestId": 0
+   }
+  }
+ ]
+}

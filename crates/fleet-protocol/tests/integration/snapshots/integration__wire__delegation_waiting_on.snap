@@ -1,0 +1,5 @@
+---
+source: crates/fleet-protocol/tests/integration/wire.rs
+expression: "json(&ServerMessage::Event(EventEnvelope\n{\n    sub: SubscriptionId(5), cursor: Cursor { epoch: Epoch(3), seq: 13, },\n    body: EventBody::DelegationUpserted(queued.clone()),\n}))"
+---
+{"type":"event","data":{"sub":5,"cursor":{"epoch":3,"seq":13},"body":{"type":"delegation_upserted","data":{"child":"ses_00000000000000000000000914","parent":"ses_0000000000000000000000030c","root":"ses_0000000000000000000000030c","depth":1,"generation":2,"status":"queued","description":"audit the parser","created_at":1700000000000,"updated_at":1700000000000,"project":"prj_00000000000000000000000104","phase":"queued","tool_item":"item_0000000000000000000000050k","notified":false,"waiting_on":"live_sessions"}}}}

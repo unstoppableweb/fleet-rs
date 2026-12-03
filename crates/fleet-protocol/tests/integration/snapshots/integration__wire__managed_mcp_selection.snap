@@ -1,0 +1,8 @@
+---
+source: crates/fleet-protocol/tests/integration/wire.rs
+expression: "messages.iter().map(json).collect::<Vec<_>>().join(\"\\n\")"
+---
+{"method":"set_session_plugins","params":{"mcp_servers":["docs"],"session":"ses_0000000000000000000000030c","enabled_plugins":[]}}
+{"method":"set_project_plugins","params":{"mcp_servers":["docs"],"project":"prj_00000000000000000000000104","selection":{"mcp_servers":["docs"],"enabled":[],"disabled_skills":[]}}}
+{"method":"update_session_plugins","params":{"session":"ses_0000000000000000000000030c","patch":{"enable_mcp":["docs"],"disable_mcp":["search"],"enable":[],"disable":[],"enable_skills":[],"disable_skills":[]}}}
+{"method":"create_session","params":{"mcp_servers":["docs"],"harness":{"kind":"codex"}}}

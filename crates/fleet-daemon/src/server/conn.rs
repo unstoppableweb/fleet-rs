@@ -1,0 +1,1025 @@
+//! One client connection: peer check, handshake, then the request loop.
+//!
+//! Tasks per connection:
+//!
+//! - the **connection task** (this module's [`serve`]) reads frames, answers
+//!   cheap connection-level methods inline and spawns everything else;
+//! - the **writer task** ([`super::writer`]) drains the bounded outbound
+//!   queue;
+//! - one **request task** per in-flight service request (bounded by a
+//!   semaphore), tracked by the server so shutdown can wait for them;
+//! - one **forwarder task** per subscription ([`super::sub`]).
+//!
+//! Ping, status, subscribe, unsubscribe and shutdown are answered inline and
+//! need no permit, so a connection whose in-flight slots are all occupied by
+//! slow requests still answers `Ping`. Service requests beyond the limit —
+//! the connection's own, or the daemon-wide one (requests outlive their
+//! connection, so only a global cap bounds them) — get an immediate
+//! `ResourceExhausted` (with a retry hint) rather than stalling the read
+//! loop.
+
+use std::panic::AssertUnwindSafe;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use fleet_core::SessionId;
+use fleet_protocol::handshake::feature;
+use fleet_protocol::{
+    ClientInfo, ClientKind, ClientMessage, CreateSubscriptionReady, Cursor, GoodbyeReason,
+    MAX_FRAME_LEN, MAX_OPEN_TAIL, ProtoError, Request, RequestBody, RequestMeta, Response,
+    ResponseBody, ServerCodec, ServerMessage, SessionOpened, SharedSessionsView, SnapshotReason,
+    SubscriptionFilter, SubscriptionId, Topics, downgrade_approvals, downgrade_items,
+};
+use futures::{FutureExt as _, StreamExt as _};
+use tokio::net::UnixStream;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
+use tokio::time::Instant;
+use tokio_util::codec::FramedRead;
+use tokio_util::sync::{CancellationToken, DropGuard};
+use tokio_util::task::TaskTracker;
+use tracing::Instrument as _;
+
+use super::handshake::{self, HandshakeError};
+use super::peer::DaemonSession;
+use super::sub::{Forwarder, SubSlot, SubTable, Understands, snapshot_required};
+use super::writer::{CloseMode, Outbound, run_writer};
+use super::{ConnGuard, Shared};
+use crate::bus::SnapshotRequired;
+use crate::ctx::RequestCtx;
+use crate::error::ServiceResult;
+use crate::kernel::Kernel;
+
+/// Consecutive undecodable messages tolerated before the connection is
+/// closed with `ProtocolViolation`.
+const MAX_CONSECUTIVE_DECODE_FAILURES: u32 = 32;
+
+/// Retry hint when a connection is out of in-flight request slots.
+const BUSY_RETRY_MS: u64 = 25;
+
+/// What the read loop does next.
+enum Flow {
+    Continue,
+    Close(CloseMode),
+}
+
+/// Serves one accepted socket until it closes.
+pub(super) async fn serve(shared: Arc<Shared>, stream: UnixStream, id: u64, guard: ConnGuard) {
+    let span = tracing::info_span!(
+        "conn",
+        id,
+        client = tracing::field::Empty,
+        requests = tracing::field::Empty
+    );
+    serve_inner(shared, stream, id, guard)
+        .instrument(span)
+        .await;
+}
+
+/// Who the socket peer is, from the kernel.
+enum Peer {
+    /// Another user, or no credentials: rejected.
+    Rejected,
+    /// This user; the pid when the platform reports it (without one the
+    /// classification fails closed).
+    Us { pid: Option<u32>, uid: u32 },
+}
+
+fn peer_of(stream: &UnixStream) -> Peer {
+    match stream.peer_cred() {
+        Ok(cred) if cred.uid() == rustix::process::getuid().as_raw() => Peer::Us {
+            pid: cred.pid().and_then(|pid| u32::try_from(pid).ok()),
+            uid: cred.uid(),
+        },
+        Ok(_) => Peer::Rejected,
+        Err(error) => {
+            tracing::warn!(%error, "peer credentials unavailable; rejecting");
+            Peer::Rejected
+        }
+    }
+}
+
+async fn serve_inner(shared: Arc<Shared>, stream: UnixStream, id: u64, _guard: ConnGuard) {
+    let Peer::Us { pid: peer_pid, uid } = peer_of(&stream) else {
+        tracing::warn!("rejecting connection from a different user");
+        return;
+    };
+    let me = std::process::id();
+    let peer = super::peer::classify(peer_pid, me, &shared.sessions);
+    // While processes of an earlier fleetd run may be alive, no caller
+    // outside this daemon's own tree and session is the person.
+    let (peer, limited_by_earlier_run) =
+        super::peer::limit_for_earlier_run(peer, shared.kernel.leftovers_may_be_alive());
+    let earlier_run_hint: Option<Arc<str>> = limited_by_earlier_run.then(|| {
+        let home = shared.kernel.deps.paths.home.display().to_string();
+        Arc::from(earlier_run_limit_hint(me, &home))
+    });
+    let opts = &shared.opts;
+    let (read_half, mut write_half) = stream.into_split();
+    let mut reader = FramedRead::new(
+        read_half,
+        ServerCodec::pre_auth(fleet_protocol::Codec::MessagePack),
+    );
+
+    let accepted = match handshake::run(
+        &shared,
+        peer,
+        &mut reader,
+        &mut write_half,
+        opts.handshake_timeout,
+    )
+    .await
+    {
+        Ok(accepted) => accepted,
+        Err(error) => {
+            if let Some((reason, codec)) = error.goodbye() {
+                handshake::say_goodbye(&mut write_half, codec, reason).await;
+            }
+            match error {
+                HandshakeError::Closed => tracing::debug!("handshake: peer closed"),
+                other => tracing::info!(%other, "handshake failed"),
+            }
+            return;
+        }
+    };
+    reader
+        .decoder_mut()
+        .frames_mut()
+        .set_max_frame_len(MAX_FRAME_LEN);
+
+    let client = accepted.hello.client.clone();
+    let understands = Understands {
+        shapes: accepted.hello.approval_shapes(),
+        queued_turn_replies: accepted.hello.understands(feature::QUEUED_TURN_REPLIES),
+        compact_thread_reply: accepted.hello.understands(feature::SESSION_COMPACT_THREAD),
+        turn_outcomes: accepted.hello.understands(feature::TURN_OUTCOMES),
+        lifecycle: accepted.hello.understands(feature::SESSION_LIFECYCLE),
+        pull_requests: accepted.hello.understands(feature::WORKTREE_PULL_REQUEST),
+        scheduled_sends: accepted.hello.understands(feature::SCHEDULED_SENDS),
+        worktree_groups: accepted.hello.understands(feature::WORKTREE_GROUPS),
+        endpoint_api_extensions: accepted.hello.understands(feature::ENDPOINT_API_EXTENSIONS),
+    };
+    tracing::Span::current().record("client", tracing::field::display(&client.name));
+    tracing::info!(
+        kind = ?client.kind,
+        version = %client.version,
+        protocol = accepted.protocol,
+        codec = ?accepted.codec,
+        caller = accepted.caller.kind(),
+        session = ?accepted.caller.session(),
+        "client connected"
+    );
+
+    let (out, out_rx) = mpsc::channel(opts.outbound_queue);
+    let (close_tx, close_rx) = watch::channel(None);
+    let mut writer = tokio::spawn(run_writer(
+        write_half,
+        out_rx,
+        close_rx,
+        accepted.codec,
+        opts.write_timeout,
+        super::writer::AccountOutput {
+            understands: accepted.hello.understands(feature::SESSION_ACCOUNTS),
+            // This ingress is a peer-checked UnixStream. Remote control must
+            // use the same guard with local_unix=false, never a claimed kind.
+            labels: super::writer::account_labels_allowed(&accepted.hello, true)
+                .then(|| Arc::clone(&shared.kernel.deps.endpoints)),
+            handoff: accepted.hello.understands(feature::SESSION_HANDOFF),
+            focused: accepted.hello.understands(feature::ITEM_FOCUSED_RESPONSE),
+        },
+    ));
+
+    let mut conn = Conn {
+        shared: Arc::clone(&shared),
+        id,
+        client,
+        understands,
+        out,
+        subs: Arc::new(SubTable::default()),
+        cancel: CancellationToken::new(),
+        permits: Arc::new(Semaphore::new(opts.max_in_flight)),
+        compaction_observer: Arc::new(Semaphore::new(1)),
+        next_sub: 1,
+        requests: 0,
+        caller: accepted.caller.clone(),
+        local_repair: matches!(accepted.caller, crate::ctx::Caller::Person)
+            .then(|| Arc::new(crate::ctx::LocalRepair::new(uid))),
+        earlier_run_hint,
+    };
+
+    let idle = tokio::time::sleep(opts.idle_timeout);
+    tokio::pin!(idle);
+    let mut decode_failures = 0u32;
+    let mut writer_done = false;
+
+    let mode = loop {
+        tokio::select! {
+            biased;
+            () = shared.stop.cancelled() => {
+                break CloseMode::Goodbye(GoodbyeReason::Shutdown);
+            }
+            joined = &mut writer => {
+                writer_done = true;
+                match joined {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => tracing::info!(%error, "connection write failed"),
+                    Err(error) => tracing::error!(%error, "writer task failed"),
+                }
+                break CloseMode::Abort;
+            }
+            () = &mut idle => {
+                tracing::info!(timeout = ?opts.idle_timeout, "lease expired");
+                break CloseMode::Goodbye(GoodbyeReason::LeaseExpired);
+            }
+            item = reader.next() => {
+                idle.as_mut().reset(Instant::now() + opts.idle_timeout);
+                match item {
+                    None => break CloseMode::Abort,
+                    Some(Err(error)) => {
+                        tracing::info!(%error, "framing error; closing");
+                        break CloseMode::Goodbye(GoodbyeReason::ProtocolViolation);
+                    }
+                    Some(Ok(Err(failure))) => {
+                        decode_failures += 1;
+                        tracing::debug!(
+                            error = %failure,
+                            salvage = ?failure.salvage,
+                            "undecodable message"
+                        );
+                        if decode_failures >= MAX_CONSECUTIVE_DECODE_FAILURES {
+                            break CloseMode::Goodbye(GoodbyeReason::ProtocolViolation);
+                        }
+                        if let Some(response) = failure.error_response()
+                            && conn.out.send(Outbound::response(response)).await.is_err()
+                        {
+                            break CloseMode::Abort;
+                        }
+                    }
+                    Some(Ok(Ok(message))) => {
+                        decode_failures = 0;
+                        if let Flow::Close(mode) = conn.on_message(message).await {
+                            break mode;
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    // Stop forwarders first so nothing new queues behind the Goodbye.
+    if let Some(local) = &conn.local_repair {
+        local.disconnect(&conn.cancel);
+    } else {
+        conn.cancel.cancel();
+    }
+    let requests = conn.requests;
+    let subs = conn.subs.len();
+    drop(conn);
+    let _ = close_tx.send(Some(mode));
+    if !writer_done
+        && tokio::time::timeout(opts.write_timeout + Duration::from_secs(1), &mut writer)
+            .await
+            .is_err()
+    {
+        writer.abort();
+    }
+    tracing::Span::current().record("requests", requests);
+    tracing::info!(requests, subscriptions = subs, ?mode, "client disconnected");
+}
+
+struct Conn {
+    shared: Arc<Shared>,
+    id: u64,
+    client: ClientInfo,
+    /// The optional shapes the client understands (`Hello::features`); the
+    /// rest are downgraded on the way out (events, snapshots, responses).
+    understands: Understands,
+    out: mpsc::Sender<Outbound>,
+    subs: Arc<SubTable>,
+    /// Cancelled when the connection ends; parent of every subscription.
+    cancel: CancellationToken,
+    permits: Arc<Semaphore>,
+    compaction_observer: Arc<Semaphore>,
+    next_sub: u64,
+    requests: u64,
+    /// Who the peer is, fixed at accept (never promoted later).
+    caller: crate::ctx::Caller,
+    local_repair: Option<Arc<crate::ctx::LocalRepair>>,
+    /// Set when the earlier-run limit made this peer unverified (it would
+    /// otherwise have been a would-be person): what its refusals add, the
+    /// cause and the recovery.
+    earlier_run_hint: Option<Arc<str>>,
+}
+
+impl Conn {
+    /// Live subscriptions this connection may hold: MCP bridges multiplex
+    /// many agents' waiting tools over one connection and get a higher cap.
+    fn subscription_cap(&self) -> usize {
+        let opts = &self.shared.opts;
+        match self.client.kind {
+            ClientKind::McpStdio | ClientKind::McpHttp => {
+                opts.max_subscriptions_mcp.max(opts.max_subscriptions)
+            }
+            _ => opts.max_subscriptions,
+        }
+    }
+
+    async fn on_message(&mut self, message: ClientMessage) -> Flow {
+        match message {
+            ClientMessage::Request(request) => self.on_request(request).await,
+            // Liveness is tracked by the read loop for every frame.
+            ClientMessage::LeaseRenew => Flow::Continue,
+            ClientMessage::Goodbye => Flow::Close(CloseMode::Abort),
+            ClientMessage::Hello(_) | ClientMessage::Auth(_) => {
+                Flow::Close(CloseMode::Goodbye(GoodbyeReason::ProtocolViolation))
+            }
+        }
+    }
+
+    /// Queues a response; `Close` when the writer is gone.
+    async fn reply(&self, id: u64, result: Result<ResponseBody, ProtoError>) -> Flow {
+        let result = explain_earlier_run_limit(result, self.earlier_run_hint.as_deref());
+        match self
+            .out
+            .send(Outbound::response(Response { id, result }))
+            .await
+        {
+            Ok(()) => Flow::Continue,
+            Err(_) => Flow::Close(CloseMode::Abort),
+        }
+    }
+
+    async fn on_request(&mut self, request: Request) -> Flow {
+        let Request { id, body, meta } = request;
+        self.requests += 1;
+        self.shared.metrics.requests.fetch_add(1, Ordering::Relaxed);
+        if let Err(error) = meta.validate() {
+            return self.reply(id, Err(error)).await;
+        }
+        // Every request is audited and gated here, once, before any method is
+        // answered: the ones answered inline below (`Shutdown` among them) and
+        // the ones the kernel runs (ARCHITECTURE §4, "Callers").
+        let method = body.method();
+        let authority = crate::policy::authority(&body);
+        crate::policy::audit(&self.caller, self.id, &self.client, &body, authority);
+        if let Err(refused) =
+            crate::policy::enforce(&self.caller, self.id, &self.client, method, authority)
+        {
+            return self.reply(id, Err(refused.into())).await;
+        }
+        match body {
+            RequestBody::Ping => self.reply(id, Ok(ResponseBody::Pong)).await,
+            RequestBody::DaemonStatus => {
+                let metrics = &self.shared.metrics;
+                let status = self
+                    .shared
+                    .kernel
+                    .status(
+                        metrics.connections.load(Ordering::Relaxed),
+                        metrics.subscriptions.load(Ordering::Relaxed),
+                    )
+                    .await
+                    .map(|mut status| {
+                        status.caller = Some(self.caller.view());
+                        status.shared_sessions = Some(SharedSessionsView {
+                            leads_own_session: matches!(
+                                self.shared.sessions.daemon,
+                                DaemonSession::Leads(_)
+                            ),
+                            recorded: u32::try_from(self.shared.sessions.shared_before.len())
+                                .unwrap_or(u32::MAX),
+                            unknown: self.shared.sessions.shared_unknown,
+                        });
+                        ResponseBody::DaemonStatus(status)
+                    })
+                    .map_err(ProtoError::from);
+                self.reply(id, status).await
+            }
+            RequestBody::Shutdown => {
+                tracing::info!(conn = self.id, "shutdown requested by client");
+                let flow = self.reply(id, Ok(ResponseBody::Ok)).await;
+                // The `Ok` is queued before the stop signal, and the writer
+                // delivers everything queued before `Goodbye`.
+                self.shared.stop.cancel();
+                flow
+            }
+            RequestBody::Subscribe { filter, after } => self.subscribe(id, filter, after).await,
+            RequestBody::OpenSession {
+                session,
+                tail,
+                include_deltas,
+                include_commands,
+            } => {
+                self.open_session(id, session, tail, include_deltas, include_commands)
+                    .await
+            }
+            RequestBody::Unsubscribe { sub } => {
+                let known = self.subs.cancel(sub) || (sub.0 >= 1 && sub.0 < self.next_sub);
+                let result = if known {
+                    Ok(ResponseBody::Ok)
+                } else {
+                    Err(ProtoError::not_found(format!("subscription {}", sub.0)))
+                };
+                self.reply(id, result).await
+            }
+            body => self.dispatch(id, body, meta).await,
+        }
+    }
+
+    /// Spawns a kernel request, bounded by the per-connection and the
+    /// daemon-wide in-flight semaphores.
+    async fn dispatch(&mut self, id: u64, body: RequestBody, meta: RequestMeta) -> Flow {
+        let observing = matches!(body, RequestBody::CompactSession { observe: true, .. });
+        let (local, shared) = if observing {
+            (&self.compaction_observer, &self.shared.compaction_observers)
+        } else {
+            (&self.permits, &self.shared.request_slots)
+        };
+        let Ok(permit) = Arc::clone(local).try_acquire_owned() else {
+            let error = ProtoError::resource_exhausted(format!(
+                "too many requests in flight on this connection (limit {})",
+                if observing {
+                    1
+                } else {
+                    self.shared.opts.max_in_flight
+                }
+            ))
+            .retry_after_ms(BUSY_RETRY_MS);
+            return self.reply(id, Err(error)).await;
+        };
+        let Ok(global) = Arc::clone(shared).try_acquire_owned() else {
+            let error = ProtoError::resource_exhausted(format!(
+                "the daemon has too many requests in flight (limit {})",
+                self.shared.opts.max_requests
+            ))
+            .retry_after_ms(BUSY_RETRY_MS);
+            return self.reply(id, Err(error)).await;
+        };
+        let method = body.method();
+        let subscribed_create = if matches!(body, RequestBody::CreateSessionWithTurnAndSubscribe(_))
+        {
+            match self.subscribe_for_create(&meta) {
+                Ok(subscription) => Some(subscription),
+                Err(error) => return self.reply(id, Err(error)).await,
+            }
+        } else {
+            None
+        };
+        let ctx = RequestCtx {
+            conn: self.id,
+            client: self.client.clone(),
+            queued_turn_replies: self.understands.queued_turn_replies,
+            compact_thread_reply: self.understands.compact_thread_reply,
+            meta,
+            cancel: self.cancel.child_token(),
+            queue: None,
+            caller: self.caller.clone(),
+            local_repair: self.local_repair.clone(),
+        };
+        let task = run_request(
+            Arc::clone(&self.shared.kernel),
+            ctx,
+            id,
+            body,
+            self.out.clone(),
+            (permit, global),
+            self.understands,
+            self.earlier_run_hint.clone(),
+            subscribed_create,
+        )
+        .instrument(tracing::debug_span!("request", conn = self.id, id, method));
+        self.shared.requests.spawn(task);
+        Flow::Continue
+    }
+
+    fn subscribe_for_create(
+        &mut self,
+        meta: &RequestMeta,
+    ) -> Result<CreateSubscription, ProtoError> {
+        if meta.idempotency_key.is_some() {
+            return Err(ProtoError::invalid_request(
+                "a subscribed create cannot take an idempotency key",
+            ));
+        }
+        let cap = self.subscription_cap();
+        if self.subs.len() >= cap {
+            return Err(ProtoError::resource_exhausted(format!(
+                "too many subscriptions on this connection (limit {cap})"
+            )));
+        }
+        let session = SessionId::new();
+        let filter = SubscriptionFilter {
+            sessions: vec![session],
+            include_deltas: true,
+            topics: Topics {
+                sessions: true,
+                projects: false,
+                worktrees: false,
+                session_rows: false,
+            },
+            ..SubscriptionFilter::default()
+        };
+        let sub = self
+            .shared
+            .kernel
+            .bus()
+            .subscribe(filter, None)
+            .map_err(|_| ProtoError::internal("subscribe failed"))?;
+        let id = SubscriptionId(self.next_sub);
+        self.next_sub += 1;
+        let cancel = self.cancel.child_token();
+        let slot = SubSlot::register(id, cancel.clone(), &self.subs, &self.shared.metrics);
+        Ok(CreateSubscription {
+            session,
+            forwarder: Forwarder {
+                id,
+                sub,
+                out: self.out.clone(),
+                cancel,
+                _slot: slot,
+                delta_interval: self.shared.opts.delta_interval,
+                understands: self.understands,
+            },
+            forwarders: self.shared.conns.clone(),
+        })
+    }
+
+    /// Subscribes on the bus and starts the forwarder.
+    ///
+    /// Ordering contract: the `Subscribed` response is queued before the
+    /// forwarder exists, so the client always learns the `sub` id before the
+    /// first event for it.
+    ///
+    /// A cursor the journal cannot honour (`CursorExpired`, `EpochChanged`)
+    /// does **not** fail the request: the daemon subscribes live from the
+    /// head, answers `Subscribed{cursor: head}` and queues a
+    /// `SnapshotRequired{reason}` event first. The subscription stays active,
+    /// so a client that re-lists after the notice loses nothing that happens
+    /// while it lists (subscribe-then-list), and entity events are idempotent
+    /// full upserts. (`Lagged` is different: it ends the subscription.)
+    async fn subscribe(
+        &mut self,
+        id: u64,
+        mut filter: SubscriptionFilter,
+        after: Option<Cursor>,
+    ) -> Flow {
+        // Every published event is matched against every filter under the bus
+        // lock: bound the filter, and sort it for binary search.
+        if let Err(message) = filter.validate() {
+            return self
+                .reply(id, Err(ProtoError::invalid_request(message)))
+                .await;
+        }
+        filter.normalize();
+        let cap = self.subscription_cap();
+        if self.subs.len() >= cap {
+            let error = ProtoError::resource_exhausted(format!(
+                "too many subscriptions on this connection (limit {cap})"
+            ));
+            return self.reply(id, Err(error)).await;
+        }
+        let bus = self.shared.kernel.bus();
+        let (sub, snapshot) = match bus.subscribe(filter.clone(), after) {
+            Ok(sub) => (Ok(sub), None),
+            Err(SnapshotRequired(reason)) => (bus.subscribe(filter, None), Some(reason)),
+        };
+        let Ok(sub) = sub else {
+            // Unreachable in practice: subscribing without a cursor cannot
+            // be refused.
+            let error = ProtoError::internal("subscribe failed");
+            return self.reply(id, Err(error)).await;
+        };
+        let sub_id = SubscriptionId(self.next_sub);
+        self.next_sub += 1;
+        let cursor = sub.head();
+        let flow = self
+            .reply(
+                id,
+                Ok(ResponseBody::Subscribed {
+                    sub: sub_id,
+                    cursor,
+                }),
+            )
+            .await;
+        if matches!(flow, Flow::Close(_)) {
+            return flow;
+        }
+        if let Some(reason) = snapshot {
+            self.queue_snapshot(sub_id, cursor, reason).await;
+        }
+        let cancel = self.cancel.child_token();
+        let slot = SubSlot::register(sub_id, cancel.clone(), &self.subs, &self.shared.metrics);
+        let forwarder = Forwarder {
+            id: sub_id,
+            sub,
+            out: self.out.clone(),
+            cancel,
+            _slot: slot,
+            delta_interval: self.shared.opts.delta_interval,
+            understands: self.understands,
+        };
+        self.shared.conns.spawn(forwarder.run());
+        Flow::Continue
+    }
+
+    /// `open_session`: a bounded snapshot plus a subscription that continues
+    /// it without a gap or a duplicate.
+    ///
+    /// The order is the guarantee:
+    ///
+    /// 1. **register** the bus subscription (from here on every event of the
+    ///    session reaches this connection's lane; lane overflow is the usual
+    ///    `Lagged` snapshot-required);
+    /// 2. **flush** the session actor's held-back item writes and learn the
+    ///    session event `seq` the store is complete up to (`event_seq`);
+    /// 3. **read** the session row and the newest `tail` items.
+    ///
+    /// Anything published before step 1 is in the snapshot (it was written by
+    /// step 2); anything after step 1 is on the subscription; the overlap
+    /// (events after step 1 and at or below `event_seq`) is identified by
+    /// `seq`, which the client drops for item upserts. The `SessionOpened`
+    /// response is queued before the forwarder starts, like `Subscribed`.
+    ///
+    /// The snapshot work runs on a task (it flushes and reads the store);
+    /// the connection's read loop is not blocked, and the request holds the
+    /// same in-flight permits as any service request while it runs.
+    async fn open_session(
+        &mut self,
+        id: u64,
+        session: SessionId,
+        tail: u32,
+        include_deltas: bool,
+        include_commands: bool,
+    ) -> Flow {
+        if tail == 0 || tail > MAX_OPEN_TAIL {
+            let error = ProtoError::invalid_request(format!(
+                "open_session tail must be 1-{MAX_OPEN_TAIL}, got {tail}"
+            ));
+            return self.reply(id, Err(error)).await;
+        }
+        let opts = &self.shared.opts;
+        let cap = self.subscription_cap();
+        if self.subs.len() >= cap {
+            let error = ProtoError::resource_exhausted(format!(
+                "too many subscriptions on this connection (limit {cap})"
+            ));
+            return self.reply(id, Err(error)).await;
+        }
+        let Ok(permit) = Arc::clone(&self.permits).try_acquire_owned() else {
+            let error = ProtoError::resource_exhausted(format!(
+                "too many requests in flight on this connection (limit {})",
+                opts.max_in_flight
+            ))
+            .retry_after_ms(BUSY_RETRY_MS);
+            return self.reply(id, Err(error)).await;
+        };
+        let Ok(global) = Arc::clone(&self.shared.request_slots).try_acquire_owned() else {
+            let error = ProtoError::resource_exhausted(format!(
+                "the daemon has too many requests in flight (limit {})",
+                opts.max_requests
+            ))
+            .retry_after_ms(BUSY_RETRY_MS);
+            return self.reply(id, Err(error)).await;
+        };
+
+        // Step 1: register.
+        let filter = SubscriptionFilter {
+            projects: Vec::new(),
+            sessions: vec![session],
+            include_deltas,
+            include_commands,
+            // A session view needs no catalog changes.
+            include_catalogs: false,
+            topics: Topics {
+                sessions: true,
+                projects: false,
+                worktrees: false,
+                session_rows: false,
+            },
+        };
+        let Ok(sub) = self.shared.kernel.bus().subscribe(filter, None) else {
+            // Unreachable: subscribing without a cursor cannot be refused.
+            return self
+                .reply(id, Err(ProtoError::internal("subscribe failed")))
+                .await;
+        };
+        let sub_id = SubscriptionId(self.next_sub);
+        self.next_sub += 1;
+        let cursor = sub.head();
+        let cancel = self.cancel.child_token();
+        let slot = SubSlot::register(sub_id, cancel.clone(), &self.subs, &self.shared.metrics);
+        let forwarder = Forwarder {
+            id: sub_id,
+            sub,
+            out: self.out.clone(),
+            cancel: cancel.clone(),
+            _slot: slot,
+            delta_interval: self.shared.opts.delta_interval,
+            understands: self.understands,
+        };
+        let kernel = Arc::clone(&self.shared.kernel);
+        let out = self.out.clone();
+        let understands = self.understands;
+        let task = async move {
+            // Steps 2 and 3.
+            let result = kernel
+                .sessions
+                .open_snapshot(session, tail, include_commands)
+                .await;
+            drop((permit, global));
+            match result {
+                Ok(mut snapshot) => {
+                    downgrade_approvals(&mut snapshot.pending_approvals, understands.shapes);
+                    if !understands.turn_outcomes {
+                        downgrade_items(&mut snapshot.items);
+                    }
+                    if !understands.lifecycle {
+                        downgrade_lifecycle(&mut snapshot.items);
+                    }
+                    let body = ResponseBody::SessionOpened(SessionOpened {
+                        session: snapshot.session,
+                        items: snapshot.items,
+                        before: snapshot.before,
+                        sub: sub_id,
+                        cursor,
+                        event_seq: snapshot.event_seq,
+                        pending_approvals: snapshot.pending_approvals,
+                        capabilities: snapshot.capabilities,
+                        commands: snapshot.commands.map(Box::new),
+                    });
+                    if out
+                        .send(Outbound::response(Response::ok(id, body)))
+                        .await
+                        .is_ok()
+                    {
+                        forwarder.run().await;
+                    }
+                }
+                Err(error) => {
+                    // The forwarder (and with it the bus subscription and
+                    // the table slot) is dropped unused.
+                    let _ = out
+                        .send(Outbound::response(Response::err(id, error.into())))
+                        .await;
+                }
+            }
+        }
+        .instrument(tracing::debug_span!(
+            "request",
+            conn = self.id,
+            id,
+            method = "open_session"
+        ));
+        self.shared.conns.spawn(task);
+        Flow::Continue
+    }
+
+    async fn queue_snapshot(&self, sub: SubscriptionId, cursor: Cursor, reason: SnapshotReason) {
+        snapshot_required(&self.out, &self.cancel, sub, cursor, reason).await;
+    }
+}
+
+struct CreateSubscription {
+    session: SessionId,
+    forwarder: Forwarder,
+    forwarders: TaskTracker,
+}
+
+impl CreateSubscription {
+    async fn start(self, request: u64) -> Option<(CreateSubscriptionReady, DropGuard)> {
+        let ready = CreateSubscriptionReady {
+            request,
+            session: self.session,
+            sub: self.forwarder.id,
+            cursor: self.forwarder.sub.head(),
+        };
+        self.forwarder
+            .out
+            .send(Outbound::Message(Box::new(
+                ServerMessage::CreateSubscriptionReady(ready),
+            )))
+            .await
+            .ok()?;
+        let cancel = self.forwarder.cancel.clone().drop_guard();
+        self.forwarders.spawn(self.forwarder.run());
+        Some((ready, cancel))
+    }
+}
+
+/// Runs one service request to completion and queues its response.
+///
+/// - A panic in a service becomes an `Internal` error response instead of a
+///   client waiting forever.
+/// - `meta.deadline_ms`: when it elapses the client gets `Timeout` right
+///   away, but the work is **not** cancelled mid-flight (service futures are
+///   not required to be cancellation-safe, and a half-applied mutation is
+///   worse than a late one); its result is discarded. So `Timeout` means
+///   "may have been applied": mutations that must not repeat carry an
+///   idempotency key. Both request permits are held until the work finishes.
+/// - The task is not tied to the connection: a client that disconnects does
+///   not abort its mutations (`ctx.cancel` does fire, so waits that are only
+///   on the client's behalf, like session admission, give up).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a detached task: each value is moved in from the connection once"
+)]
+async fn run_request(
+    kernel: Arc<Kernel>,
+    ctx: RequestCtx,
+    id: u64,
+    body: RequestBody,
+    out: mpsc::Sender<Outbound>,
+    _permits: (OwnedSemaphorePermit, OwnedSemaphorePermit),
+    understands: Understands,
+    earlier_run_hint: Option<Arc<str>>,
+    subscribed_create: Option<CreateSubscription>,
+) {
+    let deadline = ctx.meta.deadline_ms.map(Duration::from_millis);
+    let observing = matches!(body, RequestBody::CompactSession { observe: true, .. });
+    let subscribed_create = match subscribed_create {
+        Some(watch) => {
+            let Some(started) = watch.start(id).await else {
+                return;
+            };
+            Some(started)
+        }
+        None => None,
+    };
+    let create_id = subscribed_create.as_ref().map(|(ready, _)| ready.session);
+    let work = AssertUnwindSafe(kernel.handle_with_create_id(&ctx, body, create_id)).catch_unwind();
+    tokio::pin!(work);
+
+    let outcome = match deadline {
+        None => work.await,
+        Some(limit) => {
+            tokio::select! {
+                outcome = &mut work => outcome,
+                () = tokio::time::sleep(limit) => {
+                    drop(subscribed_create);
+                    if observing {
+                        ctx.cancel.cancel();
+                    }
+                    let error = ProtoError::new(
+                        fleet_protocol::ErrorCode::Timeout,
+                        format!("deadline of {} ms exceeded", limit.as_millis()),
+                    );
+                    let _ = out.send(Outbound::response(Response::err(id, error))).await;
+                    // Let the work finish (see above); nobody is waiting.
+                    let _ = work.await;
+                    return;
+                }
+            }
+        }
+    };
+    let mut result = into_wire(outcome);
+    if let Ok(ResponseBody::SessionDetail(detail)) = &mut result {
+        downgrade_approvals(&mut detail.pending_approvals, understands.shapes);
+    }
+    if !understands.turn_outcomes
+        && let Ok(ResponseBody::Transcript(page)) = &mut result
+    {
+        downgrade_items(&mut page.items);
+    }
+    if !understands.lifecycle
+        && let Ok(ResponseBody::Transcript(page)) = &mut result
+    {
+        downgrade_lifecycle(&mut page.items);
+    }
+    if !understands.endpoint_api_extensions
+        && let Ok(body) = &mut result
+    {
+        body.retain_legacy_endpoint_apis();
+    }
+    let result = explain_earlier_run_limit(result, earlier_run_hint.as_deref());
+    let (result, keep_subscription) = match (subscribed_create, result) {
+        (Some((ready, cancel)), Ok(ResponseBody::SessionCreated(receipt))) => {
+            let followed = ResponseBody::SessionCreatedAndSubscribed {
+                receipt,
+                sub: ready.sub,
+                cursor: ready.cursor,
+            };
+            (Ok(followed), Some(cancel))
+        }
+        (_, other) => (other, None),
+    };
+    // The queue closing means the connection is gone; nothing to do.
+    if out
+        .send(Outbound::response(Response { id, result }))
+        .await
+        .is_ok()
+        && let Some(cancel) = keep_subscription
+    {
+        let _ = cancel.disarm();
+    }
+}
+
+/// What a refused caller is told when the earlier-run limit placed it: the
+/// cause, then the same recovery `fleet daemon status` prints
+/// ([`fleet_protocol::leftover_recovery`]), with this fleetd's pid and its
+/// resolved home.
+fn earlier_run_limit_hint(fleetd_pid: u32, home: &str) -> String {
+    format!(
+        "This caller was not treated as the person because processes left by an earlier \
+         fleetd run may still be running (it stopped without cleaning up); until every one is \
+         gone, no caller outside fleetd's own processes is the person. List them with `fleet \
+         daemon status`. {} Connections opened during the limit must reconnect after it lifts \
+         (each CLI command does).",
+        fleet_protocol::leftover_recovery(fleetd_pid, home)
+    )
+}
+
+/// Adds the earlier-run `hint` to an `unauthorized` refusal of a caller the
+/// limit placed. Pure.
+fn explain_earlier_run_limit(
+    result: Result<ResponseBody, ProtoError>,
+    hint: Option<&str>,
+) -> Result<ResponseBody, ProtoError> {
+    match (result, hint) {
+        (Err(mut error), Some(hint)) if error.code == fleet_protocol::ErrorCode::Unauthorized => {
+            error.message = format!("{} {hint}", error.message);
+            Err(error)
+        }
+        (other, _) => other,
+    }
+}
+
+type Panicked = Box<dyn std::any::Any + Send>;
+
+fn into_wire(
+    outcome: Result<ServiceResult<ResponseBody>, Panicked>,
+) -> Result<ResponseBody, ProtoError> {
+    match outcome {
+        Ok(result) => result.map_err(ProtoError::from),
+        Err(_panic) => {
+            tracing::error!("request handler panicked");
+            Err(ProtoError::internal("internal error"))
+        }
+    }
+}
+
+fn downgrade_lifecycle(items: &mut [fleet_core::event::Item]) {
+    for item in items {
+        if let Some(older) = item.downgraded_lifecycle() {
+            *item = older;
+        }
+    }
+}
+
+#[cfg(test)]
+mod earlier_run_limit_tests {
+    use fleet_protocol::{ErrorCode, ProtoError, ResponseBody};
+
+    use super::{earlier_run_limit_hint, explain_earlier_run_limit};
+
+    /// A refused caller that the earlier-run limit placed is told the cause
+    /// and the recovery steps, in order, with this fleetd's pid and its
+    /// resolved home (so the restart uses it); no other reply changes.
+    #[test]
+    fn a_limited_callers_refusal_names_the_cause_and_the_recovery() {
+        let hint = earlier_run_limit_hint(4321, "/srv/fleet-b");
+        let refused = || {
+            Err(ProtoError::new(
+                ErrorCode::Unauthorized,
+                "only the person can do it.",
+            ))
+        };
+        let Err(told) = explain_earlier_run_limit(refused(), Some(&hint)) else {
+            panic!("still refused");
+        };
+        assert!(told.message.starts_with("only the person can do it. "));
+        let steps = [
+            "processes left by an earlier fleetd run",
+            "(1) for each `still running` row, check that `ps -o lstart=,command= -p",
+            "never stop a row that cannot be confirmed",
+            "(2) send SIGTERM once to fleetd's own pid: `kill -TERM 4321`",
+            "(3) wait until that fleetd process has exited (`ps -p 4321` lists nothing)",
+            "(4) only then remove /srv/fleet-b/run/children.json",
+            "does not prove that the leftovers are gone",
+            "(5) run `fleet --home /srv/fleet-b daemon start`",
+            "An agent reports the leftovers to its person or lead and stops nothing",
+            "fleet never signals a saved process id",
+            "must reconnect",
+        ];
+        let mut at = 0;
+        for step in steps {
+            let found = told.message[at..]
+                .find(step)
+                .unwrap_or_else(|| panic!("{step} (in order): {}", told.message));
+            at += found + step.len();
+        }
+        assert!(hint.len() < 2048);
+        // Not limited, or not a refusal: unchanged.
+        let plain = explain_earlier_run_limit(refused(), None).unwrap_err();
+        assert_eq!(plain.message, "only the person can do it.");
+        let other = explain_earlier_run_limit(
+            Err(ProtoError::new(ErrorCode::NotFound, "no such session")),
+            Some(&hint),
+        )
+        .unwrap_err();
+        assert_eq!(other.message, "no such session");
+        assert!(matches!(
+            explain_earlier_run_limit(Ok(ResponseBody::Pong), Some(&hint)),
+            Ok(ResponseBody::Pong)
+        ));
+    }
+}

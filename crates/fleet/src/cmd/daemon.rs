@@ -1,0 +1,642 @@
+//! `fleet status` and `fleet daemon ...`.
+
+use std::os::unix::process::CommandExt as _;
+use std::process::{Command, ExitCode};
+use std::time::Duration;
+
+use crate::BUILD_ID;
+use anyhow::{Context as _, Result, bail};
+use fleet_client::{BuildMatch, Client, resolve_fleetd};
+use fleet_protocol::{
+    CallerKind, DaemonStatus, GithubAuth, GithubStatus, LeftoverReason, RateLimit,
+};
+use serde::Serialize;
+
+use crate::cli::DaemonCommand;
+use crate::ctx::Ctx;
+use crate::out::{self, ago, json, line};
+
+/// Exit code of `fleet daemon status` when no daemon runs (as `systemctl
+/// status` does).
+const NOT_RUNNING: u8 = 3;
+
+pub(crate) async fn run(ctx: &Ctx, command: DaemonCommand) -> Result<ExitCode> {
+    match command {
+        DaemonCommand::Start { foreground } => start(ctx, foreground).await,
+        DaemonCommand::Stop { timeout } => stop(ctx, Duration::from_secs(timeout)).await,
+        DaemonCommand::Status => status(ctx, false).await,
+        DaemonCommand::Restart { timeout } => restart(ctx, Duration::from_secs(timeout)).await,
+        DaemonCommand::Limits { command } => super::limits::run(ctx, command).await,
+        DaemonCommand::Settings { command } => super::settings::run(ctx, command).await,
+    }
+}
+
+#[derive(Serialize)]
+struct Started {
+    running: bool,
+    already_running: bool,
+    pid: u32,
+}
+
+/// Refuses, inside an agent session, to start (or restart) a daemon above it:
+/// that is the person's to do.
+fn refuse_if_session_home(ctx: &Ctx, what: &str) -> Result<()> {
+    if fleet_client::targets_session_home(&Ctx::connect_options(), &ctx.paths.home) {
+        bail!(
+            "this is the fleet daemon of the agent session you run in ({}): \
+             {what} it is the person's to do, and agents must not; ask the person \
+             (use another --home for a daemon of your own)",
+            ctx.paths.home.display()
+        );
+    }
+    Ok(())
+}
+
+async fn start(ctx: &Ctx, foreground: bool) -> Result<ExitCode> {
+    // Inside an agent session, the daemon that issued the session's
+    // credential is the person's to start, in the foreground or not (the
+    // background path is refused by the client).
+    if foreground {
+        refuse_if_session_home(ctx, "starting")?;
+    }
+    if foreground {
+        let bin = resolve_fleetd(ctx.spawn.fleetd_bin.as_deref())?;
+        // Replaces this process: the daemon owns the terminal and signals.
+        let error = Command::new(&bin).arg("--home").arg(&ctx.paths.home).exec();
+        bail!("failed to exec {}: {error}", bin.display());
+    }
+    let (client, already_running) = match ctx.running_client().await? {
+        Some(client) => (client, true),
+        None => (ctx.client().await?, false),
+    };
+    let pid = client.daemon().pid;
+    if ctx.json {
+        json(&Started {
+            running: true,
+            already_running,
+            pid,
+        })?;
+    } else if already_running {
+        line(&format!("fleetd already running (pid {pid})"))?;
+    } else {
+        line(&format!("fleetd started (pid {pid})"))?;
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+#[derive(Serialize)]
+struct StopReport {
+    stopped: bool,
+    running: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pid: Option<u32>,
+}
+
+async fn stop(ctx: &Ctx, timeout: Duration) -> Result<ExitCode> {
+    let Some(client) = ctx.running_client().await? else {
+        if ctx.json {
+            json(&StopReport {
+                stopped: false,
+                running: false,
+                pid: None,
+            })?;
+        } else {
+            line("fleetd is not running")?;
+        }
+        return Ok(ExitCode::SUCCESS);
+    };
+    let pid = client.daemon().pid;
+    client
+        .shutdown_and_wait(timeout)
+        .await
+        .with_context(|| format!("stopping fleetd (pid {pid})"))?;
+    if ctx.json {
+        json(&StopReport {
+            stopped: true,
+            running: false,
+            pid: Some(pid),
+        })?;
+    } else {
+        line(&format!("fleetd stopped (pid {pid})"))?;
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `fleet status` starts the daemon if needed; `fleet daemon status` only
+/// reports.
+pub(crate) async fn status(ctx: &Ctx, spawn: bool) -> Result<ExitCode> {
+    let client = if spawn {
+        Some(ctx.client().await?)
+    } else {
+        ctx.running_client().await?
+    };
+    let Some(client) = client else {
+        if let Some(pid) = ctx.paths.starting_pid() {
+            if ctx.json {
+                json(&serde_json::json!({ "running": false, "state": "starting", "pid": pid }))?;
+            } else {
+                line(&format!(
+                    "fleetd is starting (opening/migrating the database, pid {pid})…"
+                ))?;
+            }
+            return Ok(ExitCode::SUCCESS);
+        }
+        if ctx.json {
+            json(&serde_json::json!({ "running": false }))?;
+        } else {
+            line("fleetd is not running")?;
+        }
+        return Ok(ExitCode::from(NOT_RUNNING));
+    };
+    warn_if_stale(&client);
+    let status = client.daemon_status().await?;
+    if ctx.json {
+        json(&status)?;
+    } else {
+        print_status(&status, &ctx.paths.home.display().to_string())?;
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// One line on stderr when the daemon is not the build this `fleet` came with
+/// (stdout, and `--json`, are untouched).
+fn warn_if_stale(client: &Client) {
+    if let Some(warning) = stale_warning(
+        client.build_match(),
+        client.daemon().pid,
+        client.daemon().build.as_deref(),
+    ) {
+        out::note(&warning);
+    }
+}
+
+fn stale_warning(found: BuildMatch, pid: u32, daemon_build: Option<&str>) -> Option<String> {
+    let what = match (found, daemon_build) {
+        (BuildMatch::Differs, Some(theirs)) => {
+            format!("a different build ({theirs}, this fleet is {BUILD_ID})")
+        }
+        (BuildMatch::DaemonPredates, _) => {
+            format!("an older build (it predates build ids, this fleet is {BUILD_ID})")
+        }
+        _ => return None,
+    };
+    Some(format!(
+        "warning: fleetd (pid {pid}) is running {what}; run `fleet daemon restart` to use this version's features"
+    ))
+}
+
+#[derive(Serialize)]
+struct RestartReport {
+    stopped_pid: Option<u32>,
+    pid: u32,
+}
+
+/// Stops the running daemon (a graceful shutdown: sessions that can resume
+/// are parked and continue on their next message, the others are stopped),
+/// waits for it to exit, and starts one again.
+async fn restart(ctx: &Ctx, timeout: Duration) -> Result<ExitCode> {
+    // Before stopping anything: an agent could stop the person's daemon but
+    // not start it again.
+    refuse_if_session_home(ctx, "restarting")?;
+    let stopped_pid = match ctx.running_client().await? {
+        Some(client) => {
+            let pid = client.daemon().pid;
+            client
+                .shutdown_and_wait(timeout)
+                .await
+                .with_context(|| format!("stopping fleetd (pid {pid})"))?;
+            Some(pid)
+        }
+        None => None,
+    };
+    let client = ctx.client().await?;
+    let pid = client.daemon().pid;
+    if ctx.json {
+        json(&RestartReport { stopped_pid, pid })?;
+    } else if let Some(old) = stopped_pid {
+        line(&format!("fleetd restarted (pid {old} -> {pid})"))?;
+    } else {
+        line(&format!("fleetd was not running; started (pid {pid})"))?;
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn print_status(status: &DaemonStatus, home: &str) -> std::io::Result<()> {
+    let c = &status.counters;
+    let rows = [
+        ("pid", status.daemon.pid.to_string()),
+        ("version", status.daemon.version.to_string()),
+        (
+            "build",
+            status.daemon.build.as_deref().unwrap_or("-").to_owned(),
+        ),
+        ("started", ago(status.daemon.started_at)),
+        ("uptime", duration(status.uptime_ms / 1000)),
+        (
+            "memory",
+            status
+                .rss_bytes
+                .map_or_else(|| "-".into(), |b| format!("{:.1} MiB", mib(b))),
+        ),
+        ("epoch", status.epoch.0.to_string()),
+        ("connections", c.connections.to_string()),
+        ("subscriptions", c.subscriptions.to_string()),
+        ("worktrees", c.worktrees.to_string()),
+        (
+            "sessions",
+            format!(
+                "{} ({} live, {} running)",
+                c.sessions, c.sessions_live, c.sessions_running
+            ),
+        ),
+        ("child processes", c.child_processes.to_string()),
+        ("events published", c.events_published.to_string()),
+        ("deltas coalesced", c.deltas_coalesced.to_string()),
+        ("subscriber resets", c.subscriber_resets.to_string()),
+        ("git spawns", c.git_spawns.to_string()),
+    ];
+    let width = rows.iter().map(|(k, _)| k.len()).max().unwrap_or(0);
+    for (key, value) in rows {
+        out::line(&format!("{key:<width$}  {value}"))?;
+    }
+    out::line(&format!("connected as: {}", caller_summary(status)))?;
+    if let Some(shared) = &status.shared_sessions
+        && !shared.leads_own_session
+    {
+        out::line(
+            "warning: fleetd shares the Unix session it was started in (run directly or with \
+             --foreground, not started by fleet in the background): other processes in that \
+             session that it did not start are treated as unverified",
+        )?;
+    }
+    if let Some(shared) = &status.shared_sessions
+        && (shared.unknown || shared.recorded > 0)
+    {
+        let sessions = match shared.recorded {
+            0 => "terminal sessions".to_owned(),
+            1 => "1 terminal session recorded from an earlier daemon".to_owned(),
+            count => format!("{count} terminal sessions recorded from earlier daemons"),
+        };
+        let warning = if shared.unknown {
+            format!(
+                "warning: callers sharing {sessions} are treated as unverified because the shared-session record is unreadable or damaged; once no fleetd --foreground shell is left, remove $FLEET_HOME/run/shared-session to clear the damaged record"
+            )
+        } else {
+            format!("warning: callers sharing {sessions} are treated as unverified")
+        };
+        out::line(&warning)?;
+    }
+    for line in leftover_lines(status, home, &jiff::tz::TimeZone::system()) {
+        out::line(&line)?;
+    }
+    if let Some(mcp) = &status.mcp_http {
+        let shown = match &mcp.error {
+            Some(error) => format!("unavailable: {error}"),
+            None => mcp.url.clone(),
+        };
+        out::line(&format!("{:<width$}  {shown}", "mcp http"))?;
+    }
+    if let Some(github) = &status.github {
+        out::line(&format!("{:<width$}  {}", "github", github_summary(github)))?;
+    }
+    Ok(())
+}
+
+/// The `fleet daemon status` lines about an earlier fleetd run's leftovers:
+/// the limit, each listed process with its reason, the rows not shown, and a
+/// damaged registry. Names come from the earlier run's registry file: no
+/// control character reaches the terminal. Start times are shown in `tz` as
+/// `ps -o lstart=` shows them. Empty when nothing is left.
+fn leftover_lines(status: &DaemonStatus, home: &str, tz: &jiff::tz::TimeZone) -> Vec<String> {
+    let safe = |text: &str| crate::render::terminal_safe(text).into_owned();
+    let mut lines = Vec::new();
+    if status.outside_callers_limited {
+        lines.push(
+            "warning: processes left by an earlier fleetd run may still be running, so no caller \
+             outside fleetd's own processes is treated as the person until every one is gone."
+                .to_owned(),
+        );
+    }
+    for child in &status.earlier_children {
+        let program = if child.program.is_empty() {
+            &child.label
+        } else {
+            &child.program
+        };
+        // The start second as `ps -o lstart=` prints it, in the same zone.
+        let started = child
+            .started_unix_secs
+            .and_then(|secs| jiff::Timestamp::from_second(secs).ok())
+            .map(|at| {
+                at.to_zoned(tz.clone())
+                    .strftime("%a %b %e %H:%M:%S %Y")
+                    .to_string()
+            });
+        lines.push(match (child.reason, started, &child.why) {
+            // Confirmed at the last check: this pid with this start time.
+            (LeftoverReason::Survivor, Some(started), _) => format!(
+                "warning: still running: pid {pid}, program {}, started {started} (stop it only if \
+                 `ps -o lstart=,command= -p {pid}` shows exactly this start time and this program)",
+                safe(program),
+                pid = safe(&child.pid),
+            ),
+            (LeftoverReason::Survivor, None, _) => format!(
+                "warning: cannot be confirmed: pid {}, program {}: its start time cannot be shown \
+                 (do not stop anything by this pid: it may belong to another process now)",
+                safe(&child.pid),
+                safe(program),
+            ),
+            (LeftoverReason::Unknown, _, why) => format!(
+                "warning: cannot be confirmed: a record of pid {}, program {}{} (do not stop \
+                 anything by this pid: it may belong to another process now)",
+                safe(&child.pid),
+                safe(program),
+                why.as_deref()
+                    .map(|why| format!(": {}", safe(why)))
+                    .unwrap_or_default(),
+            ),
+        });
+    }
+    let unshown = status
+        .earlier_children_total
+        .saturating_sub(u64::try_from(status.earlier_children.len()).unwrap_or(u64::MAX));
+    if unshown > 0 {
+        lines.push(format!(
+            "warning: {unshown} more earlier fleetd processes not shown"
+        ));
+    }
+    if let Some(problem) = &status.earlier_registry_problem {
+        lines.push(format!(
+            "warning: the earlier run's child registry is damaged ({}): what it left is unknown",
+            safe(problem)
+        ));
+    }
+    if status.outside_callers_limited {
+        lines.push(format!(
+            "warning: {} Connections opened during the limit must reconnect after it lifts (each \
+             fleet command does).",
+            fleet_protocol::leftover_recovery(status.daemon.pid, &safe(home))
+        ));
+    }
+    lines
+}
+
+fn caller_summary(status: &DaemonStatus) -> String {
+    match status.caller.as_ref() {
+        Some(caller) => match caller.kind {
+            CallerKind::Person => "the person".into(),
+            CallerKind::Session => caller.session.as_ref().map_or_else(
+                || "an agent (session unknown)".into(),
+                |session| format!("agent session {session}"),
+            ),
+            CallerKind::Unverified => "unverified (the daemon could not verify this caller)".into(),
+            CallerKind::Internal => "the daemon".into(),
+            CallerKind::Remote => "a Remote Control controller".into(),
+            CallerKind::Unknown => "unverified (unknown caller kind)".into(),
+        },
+        None => "unknown (daemon did not report caller)".into(),
+    }
+}
+
+fn github_summary(status: &GithubStatus) -> String {
+    match status.auth {
+        GithubAuth::Ready => {
+            let branch = if status.tracked == 1 {
+                "branch"
+            } else {
+                "branches"
+            };
+            let paused = if status.paused_until.is_some() {
+                " · polling paused"
+            } else {
+                ""
+            };
+            format!(
+                "ready · tracking {} {branch} · REST {} · GraphQL {}{paused}",
+                crate::render::grouped_count(status.tracked),
+                rate_limit_summary(status.core),
+                rate_limit_summary(status.graphql)
+            )
+        }
+        GithubAuth::NoToken => "off — no token (run gh auth login)".to_owned(),
+        GithubAuth::Rejected => "token rejected — run gh auth login".to_owned(),
+    }
+}
+
+fn rate_limit_summary(rate: Option<RateLimit>) -> String {
+    rate.map_or_else(
+        || "—".to_owned(),
+        |rate| {
+            format!(
+                "{}/{}",
+                crate::render::grouped_count(rate.remaining),
+                crate::render::grouped_count(rate.limit)
+            )
+        },
+    )
+}
+
+#[allow(clippy::cast_precision_loss, reason = "display only")]
+fn mib(bytes: u64) -> f64 {
+    bytes as f64 / (1024.0 * 1024.0)
+}
+
+fn duration(secs: u64) -> String {
+    match secs {
+        0..=59 => format!("{secs}s"),
+        60..=3599 => format!("{}m {}s", secs / 60, secs % 60),
+        3600..=86_399 => format!("{}h {}m", secs / 3600, secs % 3600 / 60),
+        _ => format!("{}d {}h", secs / 86_400, secs % 86_400 / 3600),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A status as the daemon sends it (the JSON wire names), with two
+    /// leftovers and a damaged registry. No daemon, no process.
+    fn limited_status() -> DaemonStatus {
+        serde_json::from_value(serde_json::json!({
+            "daemon": { "pid": 1, "version": "0.1.0", "started_at": 0 },
+            "epoch": 1,
+            "uptime_ms": 0,
+            "counters": {},
+            "outside_callers_limited": true,
+            "earlier_children": [
+                { "pid": "500", "program": "agy", "label": "agent", "start_time": 7,
+                  "spawned_at_ms": 3, "started_unix_secs": 1_763_710_205_i64,
+                  "reason": "survivor" },
+                { "pid": "501", "program": "agy", "label": "agent", "start_time": 8,
+                  "spawned_at_ms": 3, "reason": "survivor" },
+                { "pid": "600", "program": "", "label": "codex app-server",
+                  "spawned_at_ms": 3, "reason": "unknown",
+                  "why": "the leader's state cannot be read" }
+            ],
+            "earlier_children_total": 4,
+            "earlier_registry_problem": "it cannot be parsed"
+        }))
+        .expect("the wire shape")
+    }
+
+    #[test]
+    fn the_status_lists_each_leftover_with_its_reason_and_the_recovery() {
+        let utc = jiff::tz::TimeZone::UTC;
+        let lines = leftover_lines(&limited_status(), "/srv/fleet-b", &utc);
+        assert_eq!(lines.len(), 7, "{lines:#?}");
+        assert!(
+            lines[0].contains("no caller outside fleetd's own processes is treated as the person")
+        );
+        // The member's own start second, as `ps -o lstart=` prints it, and
+        // an exact match asked for.
+        assert_eq!(
+            lines[1],
+            "warning: still running: pid 500, program agy, started Fri Nov 21 07:30:05 2025 \
+             (stop it only if `ps -o lstart=,command= -p 500` shows exactly this start time and \
+             this program)"
+        );
+        // A survivor whose start time cannot be shown is not actionable.
+        assert!(
+            lines[2].starts_with(
+                "warning: cannot be confirmed: pid 501, program agy: its start time cannot be \
+                 shown (do not stop anything by this pid"
+            ),
+            "{}",
+            lines[2]
+        );
+        let lines = [&lines[..2], &lines[3..]].concat();
+        assert!(lines[2].starts_with(
+            "warning: cannot be confirmed: a record of pid 600, program codex app-server: the \
+             leader's state cannot be read"
+        ));
+        assert!(
+            lines[2].contains("do not stop anything by this pid"),
+            "{}",
+            lines[2]
+        );
+        assert_eq!(
+            lines[3],
+            "warning: 1 more earlier fleetd processes not shown"
+        );
+        assert!(
+            lines[4].contains("child registry is damaged"),
+            "{}",
+            lines[4]
+        );
+        // The same recovery as a refusal, with this daemon's pid and path.
+        let recovery = &lines[5];
+        assert!(recovery.contains(&fleet_protocol::leftover_recovery(1, "/srv/fleet-b")));
+        assert!(recovery.contains("(5) run `fleet --home /srv/fleet-b daemon start`"));
+        assert!(recovery.contains("must reconnect"), "{recovery}");
+        // Nothing left: nothing printed.
+        let mut clear = limited_status();
+        clear.outside_callers_limited = false;
+        clear.earlier_children.clear();
+        clear.earlier_children_total = 0;
+        clear.earlier_registry_problem = None;
+        assert_eq!(leftover_lines(&clear, "x", &utc), Vec::<String>::new());
+    }
+
+    /// `fleet daemon status --json` prints the status as the daemon sent it:
+    /// the leftover fields keep their names and values.
+    #[test]
+    fn the_status_json_keeps_the_leftover_fields() {
+        let json = serde_json::to_value(limited_status()).expect("serialize");
+        assert_eq!(json["outside_callers_limited"], true);
+        assert_eq!(json["earlier_children_total"], 4);
+        assert_eq!(json["earlier_registry_problem"], "it cannot be parsed");
+        assert_eq!(json["earlier_children"][0]["reason"], "survivor");
+        assert_eq!(
+            json["earlier_children"][0]["started_unix_secs"],
+            1_763_710_205
+        );
+        assert!(json["earlier_children"][0].get("why").is_none());
+        assert!(
+            json["earlier_children"][1]
+                .get("started_unix_secs")
+                .is_none()
+        );
+        assert_eq!(json["earlier_children"][2]["reason"], "unknown");
+        assert_eq!(
+            json["earlier_children"][2]["why"],
+            "the leader's state cannot be read"
+        );
+        let none = serde_json::to_value({
+            let mut s = limited_status();
+            s.outside_callers_limited = false;
+            s.earlier_registry_problem = None;
+            s
+        })
+        .expect("serialize");
+        assert!(
+            none.get("outside_callers_limited").is_none(),
+            "absent when false"
+        );
+        assert!(none.get("earlier_registry_problem").is_none());
+    }
+
+    #[test]
+    fn a_stale_daemon_gets_one_line_naming_the_fix_and_a_current_one_none() {
+        let older = stale_warning(BuildMatch::DaemonPredates, 7, None).unwrap();
+        assert!(
+            older.contains("pid 7") && older.contains("predates build ids"),
+            "{older}"
+        );
+        assert!(older.contains("fleet daemon restart") && !older.contains('\n'));
+        let other = stale_warning(BuildMatch::Differs, 7, Some("abc")).unwrap();
+        assert!(other.contains("(abc,"), "{other}");
+        assert_eq!(stale_warning(BuildMatch::Same, 7, Some("x")), None);
+        // A build that does not know itself says nothing.
+        assert_eq!(stale_warning(BuildMatch::Unknown, 7, Some("x")), None);
+    }
+
+    #[test]
+    fn github_summary_reports_quotas_auth_and_pause_state() {
+        let ready = GithubStatus {
+            auth: GithubAuth::Ready,
+            tracked: 1_234,
+            core: Some(RateLimit {
+                limit: 5_000,
+                remaining: 4_876,
+                reset_at: fleet_core::Timestamp(0),
+            }),
+            graphql: Some(RateLimit {
+                limit: 5_000,
+                remaining: 4_321,
+                reset_at: fleet_core::Timestamp(0),
+            }),
+            paused_until: None,
+        };
+        assert_eq!(
+            github_summary(&ready),
+            "ready · tracking 1,234 branches · REST 4,876/5,000 · GraphQL 4,321/5,000"
+        );
+
+        let no_token = GithubStatus {
+            auth: GithubAuth::NoToken,
+            tracked: 0,
+            core: None,
+            graphql: None,
+            paused_until: None,
+        };
+        assert_eq!(
+            github_summary(&no_token),
+            "off — no token (run gh auth login)"
+        );
+
+        let rejected = GithubStatus {
+            auth: GithubAuth::Rejected,
+            ..no_token
+        };
+        assert_eq!(
+            github_summary(&rejected),
+            "token rejected — run gh auth login"
+        );
+
+        let paused = GithubStatus {
+            paused_until: Some(fleet_core::Timestamp(1)),
+            ..ready
+        };
+        assert!(github_summary(&paused).ends_with(" · polling paused"));
+    }
+}

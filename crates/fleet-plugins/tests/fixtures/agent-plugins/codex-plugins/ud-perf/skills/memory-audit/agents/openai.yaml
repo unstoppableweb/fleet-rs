@@ -1,0 +1,5 @@
+interface:
+  display_name: Memory Audit
+  short_description: Scan the sample code for leaked timers and slow loops, and report what you find.
+policy:
+  allow_implicit_invocation: false

@@ -1,0 +1,677 @@
+//! Where a socket peer runs: inside the daemon, among the processes fleetd
+//! spawned, outside them, or unknown (ARCHITECTURE §4, "Callers").
+//!
+//! This is the half that decides authority. A session credential only names
+//! a session (`crate::credentials`); what a caller may do follows from here.
+//!
+//! fleetd leads its own Unix session (`fleetd` calls `setsid()` at start), and
+//! every process it spawns, with everything those start, stays in that session
+//! unless it calls `setsid()` itself: reparenting to init (an orphan) or
+//! `setpgid()` does not leave it. So a peer is an agent when fleetd is its
+//! ancestor, or when it is in fleetd's session.
+//!
+//! The classification runs once per connection, before the handshake: at most
+//! about 70 small syscalls (`sysctl` / `/proc` reads, `getsid`, `getpgid`;
+//! reads only, never a signal, not even a signal-0 probe), each a few
+//! microseconds, so it runs inline on the connection task.
+//! Every lookup works for any user's process: the person's terminal chain
+//! passes through root-owned `login` on macOS.
+
+use fleet_proc::{parent_pid, process_start_time, session_id};
+
+use crate::ctx::ProcessIdentity;
+
+/// Most parent links followed before giving up (and calling the peer
+/// [`PeerClass::Uncertain`]). Real process trees are a dozen deep at most.
+const MAX_WALK: usize = 64;
+
+/// Where the peer runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PeerClass {
+    /// The daemon's own process (tests, and the in-process HTTP MCP bridge).
+    InProcess,
+    /// Among the processes fleetd spawned. `root` is fleetd's direct child on
+    /// the peer's parent chain (the harness process), when the chain still
+    /// reaches fleetd; `None` for an orphan known only by its Unix session.
+    Agent { root: Option<ProcessIdentity> },
+    /// In the Unix session the daemon only shares (it did not `setsid()`:
+    /// started by an agent, or as a shell job), and not its descendant: the
+    /// agent that started it or the person's shell, which only a proof can
+    /// tell apart (see `handshake::caller_of`).
+    SharedSession,
+    /// Outside fleetd's tree and Unix session, with every lookup answered, a
+    /// live Unix session leader, and the peer's identity unchanged across the
+    /// walk.
+    Outside,
+    /// The daemon could not tell (no peer pid, a lookup failed, the peer
+    /// exited or its pid was reused mid-walk, the walk hit its cap, or the
+    /// peer's Unix session leader is gone).
+    Uncertain,
+}
+
+/// The Unix session the daemon is in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DaemonSession {
+    /// It leads this session (the normal case: `fleetd` calls `setsid()`), so
+    /// every member is a process it spawned or one of theirs.
+    Leads(u32),
+    /// It only shares this session (`fleetd --foreground` as a shell job,
+    /// which cannot `setsid()`): the members are the terminal's processes
+    /// and the daemon's alike, so a member that is not a descendant cannot be
+    /// told apart and is Uncertain.
+    Shares(u32),
+    /// Unknown (the lookup failed).
+    Unknown,
+}
+
+/// The Unix session this process is in, and whether it leads it.
+pub(crate) fn daemon_session(me: u32) -> DaemonSession {
+    match session_id(me) {
+        Some(sid) if sid == me => DaemonSession::Leads(sid),
+        Some(sid) => DaemonSession::Shares(sid),
+        None => DaemonSession::Unknown,
+    }
+}
+
+/// Where the daemon stands among Unix sessions, for [`classify`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Sessions {
+    /// The session this daemon is in.
+    pub(crate) daemon: DaemonSession,
+    /// Terminal sessions earlier fleetds shared (`fleetd --foreground` as a
+    /// shell job) whose leader still lives: agents of those daemons may have
+    /// outlived them there, so their members are Uncertain.
+    pub(crate) shared_before: Vec<u32>,
+    /// The record of those sessions exists but could not be read: which
+    /// terminals they were is unknown, so no peer outside fleetd's tree and
+    /// session passes for the person until it is repaired.
+    pub(crate) shared_unknown: bool,
+}
+
+/// File in the run directory recording the terminal sessions daemons shared,
+/// one `<sid> <leader start time>` per line.
+const SHARED_SESSION_FILE: &str = "shared-session";
+
+/// Works out [`Sessions`] at start, failing closed: every recorded terminal
+/// session whose leader may still be the recorded process stays Uncertain,
+/// and the session this daemon shares (if it does) is added for the next one.
+/// An entry is dropped only when its leader is provably gone or replaced; a
+/// line that cannot be parsed is kept as it is, and a record that cannot be
+/// read is left alone and makes every would-be person Uncertain
+/// ([`Sessions::shared_unknown`]) rather than counting as empty. The record
+/// is bounded by the terminals still open, since every start drops the
+/// entries whose leader is proven gone ([`shared_record_stays`]); an
+/// unreadable state keeps an entry.
+pub(crate) fn sessions_at_start(
+    run_dir: &std::path::Path,
+    daemon: DaemonSession,
+) -> std::io::Result<Sessions> {
+    let path = run_dir.join(SHARED_SESSION_FILE);
+    let text = match std::fs::read(&path) {
+        // Lossy, so the readable lines still count; a damaged one makes the
+        // record unknown below.
+        Ok(bytes) => Some(String::from_utf8_lossy(&bytes).into_owned()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(String::new()),
+        Err(error) => {
+            tracing::error!(
+                %error,
+                path = %path.display(),
+                "cannot read the shared-session record: until it is readable again (or removed by \
+                 the person), no caller outside fleetd's own tree is treated as the person"
+            );
+            None
+        }
+    };
+    let mut kept: Vec<String> = Vec::new();
+    let mut shared_before = Vec::new();
+    let mut damaged = false;
+    for line in text.iter().flat_map(|text| text.lines()) {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let parsed = parts
+            .next()
+            .and_then(|sid| sid.parse::<u32>().ok())
+            .zip(parts.next().and_then(|t| t.parse::<u64>().ok()))
+            .filter(|_| parts.next().is_none());
+        let Some((sid, started)) = parsed else {
+            // Which terminal it named is unknown: keep the line, and let no
+            // would-be person through until the person repairs the record.
+            damaged = true;
+            kept.push(line.to_owned());
+            continue;
+        };
+        let stays = shared_record_stays(
+            fleet_proc::process_exists(sid),
+            fleet_proc::process_is_zombie(sid),
+            process_start_time(sid),
+            started,
+        );
+        if stays {
+            shared_before.push(sid);
+            kept.push(line.to_owned());
+        }
+    }
+    if damaged {
+        tracing::error!(
+            path = %path.display(),
+            "the shared-session record has a damaged line: until the person repairs or removes \
+             it, no caller outside fleetd's own tree is treated as the person"
+        );
+    }
+    if let DaemonSession::Shares(sid) = daemon {
+        // A daemon sharing a terminal's session must leave a record of it,
+        // or its agents could later pass for the person: no record, no start.
+        let unrecordable = |why: &str| {
+            std::io::Error::other(format!(
+                "fleetd shares a terminal's Unix session (started as a shell job) and cannot \
+                 record it in {} ({why}); start it from its own session instead (without \
+                 --foreground, or with `setsid`)",
+                path.display()
+            ))
+        };
+        if text.is_none() {
+            return Err(unrecordable("the record cannot be read"));
+        }
+        let Some(started) = process_start_time(sid) else {
+            return Err(unrecordable("the session leader's start time is unknown"));
+        };
+        let sid_text = sid.to_string();
+        kept.retain(|line| line.split_whitespace().next() != Some(sid_text.as_str()));
+        kept.push(format!("{sid} {started}"));
+        write_atomically(&path, &kept).map_err(|error| unrecordable(&error.to_string()))?;
+    } else if text.is_some()
+        && let Err(error) = write_atomically(&path, &kept)
+    {
+        // Only pruning failed: every live entry is still in the old record.
+        tracing::warn!(%error, path = %path.display(), "cannot rewrite the shared-session record");
+    }
+    Ok(Sessions {
+        daemon,
+        shared_before,
+        shared_unknown: text.is_none() || damaged,
+    })
+}
+
+/// Whether a recorded shared terminal session stays recorded (and denied).
+/// Pure. It is dropped only on proof that its leader is gone: the system
+/// says no such process, the leader is a zombie, or the pid now names a
+/// process with another start time. An unreadable state never drops it.
+fn shared_record_stays(
+    exists: Option<bool>,
+    zombie: Option<bool>,
+    start_now: Option<u64>,
+    recorded: u64,
+) -> bool {
+    let gone = exists == Some(false)
+        || zombie == Some(true)
+        || start_now.is_some_and(|now| now != recorded);
+    !gone
+}
+
+/// Replaces `path` with `lines` (temporary file and rename, so a crash never
+/// leaves a torn record); removes it when there are none.
+fn write_atomically(path: &std::path::Path, lines: &[String]) -> std::io::Result<()> {
+    if lines.is_empty() {
+        return match std::fs::remove_file(path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        };
+    }
+    let temp = path.with_extension("tmp");
+    let mut text = lines.join("\n");
+    text.push('\n');
+    std::fs::write(&temp, text)?;
+    std::fs::rename(&temp, path)
+}
+
+/// Classifies the process with pid `peer` (from `LOCAL_PEERPID` /
+/// `SO_PEERCRED`), relative to this daemon's pid `me` and its Unix session.
+pub(crate) fn classify(peer: Option<u32>, me: u32, sessions: &Sessions) -> PeerClass {
+    let daemon = sessions.daemon;
+    let Some(peer) = peer.filter(|&pid| pid != 0) else {
+        return PeerClass::Uncertain;
+    };
+    if peer == me {
+        return PeerClass::InProcess;
+    }
+    let Some(started) = process_start_time(peer) else {
+        return PeerClass::Uncertain;
+    };
+    match walk(peer, me) {
+        Walk::Reached { root } => {
+            if process_start_time(peer) != Some(started)
+                || process_start_time(root.pid) != Some(root.start_time)
+            {
+                return PeerClass::Uncertain;
+            }
+            return PeerClass::Agent { root: Some(root) };
+        }
+        Walk::Init => {}
+        Walk::Failed => return PeerClass::Uncertain,
+    }
+    // Orphans reparent to init (launchd on macOS), so the walk alone misses
+    // them; they stay in fleetd's session unless they call `setsid()`.
+    let Some(sid) = session_id(peer) else {
+        return PeerClass::Uncertain;
+    };
+    match daemon {
+        DaemonSession::Leads(own) if sid == own => {
+            if process_start_time(peer) != Some(started) {
+                return PeerClass::Uncertain;
+            }
+            return PeerClass::Agent { root: None };
+        }
+        // Sharing a session (a terminal's, or the agent's that started this
+        // daemon), its creator and anything else there look the same.
+        DaemonSession::Shares(own) if sid == own => {
+            if process_start_time(peer) != Some(started) {
+                return PeerClass::Uncertain;
+            }
+            return PeerClass::SharedSession;
+        }
+        DaemonSession::Unknown => return PeerClass::Uncertain,
+        _ => {}
+    }
+    if sessions.shared_unknown || sessions.shared_before.contains(&sid) {
+        return PeerClass::Uncertain;
+    }
+    // A process whose session leader is gone was orphaned from its session:
+    // an agent left over from an earlier fleetd (whose session that was), or
+    // another process cut loose. The person's processes always have a live
+    // leader (a login shell, or an app launchd started as one).
+    if !alive(sid) {
+        return PeerClass::Uncertain;
+    }
+    // The pid must still be the process that connected: a peer that exited
+    // and whose pid was reused would otherwise be judged as someone else.
+    if process_start_time(peer) != Some(started) {
+        return PeerClass::Uncertain;
+    }
+    PeerClass::Outside
+}
+
+/// Whether process `pid` runs, whoever owns it (a person's session leader is
+/// often root's `login` in macOS Terminal): it exists and is not a zombie.
+/// Reads only, with reads that work across users; no signal, not even a
+/// signal-0 probe. Fails closed, because "alive" leads toward the person: a
+/// zombie (an earlier fleetd that crashed and is not reaped yet) counts as
+/// gone, and so does a process whose existence or state cannot be read.
+fn alive(pid: u32) -> bool {
+    fleet_proc::process_exists(pid) == Some(true)
+        && fleet_proc::process_is_zombie(pid) == Some(false)
+}
+
+/// The limit while processes of an earlier fleetd run may still be alive
+/// (`may_be_alive`): no caller outside this daemon's own process tree and
+/// session is the person. Only `Outside` and `SharedSession` can become the
+/// person, so those two are `Uncertain` while the limit holds; the second
+/// value says the limit changed the class. Pure.
+pub(crate) fn limit_for_earlier_run(peer: PeerClass, may_be_alive: bool) -> (PeerClass, bool) {
+    match peer {
+        PeerClass::Outside | PeerClass::SharedSession if may_be_alive => {
+            (PeerClass::Uncertain, true)
+        }
+        other => (other, false),
+    }
+}
+
+enum Walk {
+    /// `me` is an ancestor; `root` is its child on the path.
+    Reached { root: ProcessIdentity },
+    /// The chain ended at init without meeting `me`.
+    Init,
+    /// A lookup failed or the chain was too long.
+    Failed,
+}
+
+fn walk(peer: u32, me: u32) -> Walk {
+    let mut current = peer;
+    for _ in 0..MAX_WALK {
+        let Some(parent) = parent_pid(current) else {
+            // The peer itself must be readable. An ancestor that is not is
+            // another user's (Linux `hidepid` hides those; this user's own
+            // processes always read), so fleetd, this user's, cannot be above
+            // it: the tree ends here and the session checks decide.
+            return if current == peer {
+                Walk::Failed
+            } else {
+                Walk::Init
+            };
+        };
+        if parent == me {
+            let Some(start_time) = process_start_time(current) else {
+                return Walk::Failed;
+            };
+            if parent_pid(current) != Some(me) || process_start_time(current) != Some(start_time) {
+                return Walk::Failed;
+            }
+            return Walk::Reached {
+                root: ProcessIdentity {
+                    pid: current,
+                    start_time,
+                },
+            };
+        }
+        if parent <= 1 {
+            return Walk::Init;
+        }
+        current = parent;
+    }
+    Walk::Failed
+}
+
+#[cfg(test)]
+mod tests {
+    //! Peer classification is a security boundary: these pin each class with
+    //! real processes, the test process standing in for fleetd.
+
+    use std::io::BufRead as _;
+    use std::time::Duration;
+
+    use fleet_proc::{parent_pid, process_start_time, session_id};
+
+    use super::{
+        DaemonSession, PeerClass, Sessions, alive, classify, limit_for_earlier_run,
+        shared_record_stays,
+    };
+    use crate::ctx::ProcessIdentity;
+
+    fn me() -> u32 {
+        std::process::id()
+    }
+
+    /// A daemon session no test process is in.
+    fn other() -> Sessions {
+        in_session(DaemonSession::Leads(u32::MAX))
+    }
+
+    fn in_session(daemon: DaemonSession) -> Sessions {
+        Sessions {
+            daemon,
+            shared_before: Vec::new(),
+            shared_unknown: false,
+        }
+    }
+
+    fn kill(pid: u32) {
+        if let Some(pid) = i32::try_from(pid)
+            .ok()
+            .and_then(rustix::process::Pid::from_raw)
+        {
+            let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+        }
+    }
+
+    /// Runs a Python helper that forks away from this process (its launcher
+    /// exits, so it is reparented to init), calls `setsid()`, and starts a
+    /// sleeping child. `leader_stays` keeps the new session's leader alive.
+    /// Returns `(leader, child)`.
+    fn detached_session(leader_stays: bool) -> (u32, u32) {
+        let tail = if leader_stays {
+            "time.sleep(30)"
+        } else {
+            "os._exit(0)"
+        };
+        let script = format!(
+            "import os, time\nif os.fork():\n    os._exit(0)\nos.setsid()\npid = os.fork()\n\
+             if pid == 0:\n    time.sleep(30)\n    os._exit(0)\nprint(os.getpid(), pid, flush=True)\n{tail}\n"
+        );
+        let mut launcher = std::process::Command::new("python3")
+            .args(["-c", &script])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn python3");
+        let mut line = String::new();
+        std::io::BufReader::new(launcher.stdout.take().expect("stdout"))
+            .read_line(&mut line)
+            .expect("read the pids");
+        let _ = launcher.wait();
+        let mut pids = line
+            .split_whitespace()
+            .map(|p| p.parse::<u32>().expect("a pid"));
+        (pids.next().expect("leader"), pids.next().expect("child"))
+    }
+
+    #[test]
+    fn own_pid_is_in_process_and_no_pid_is_uncertain() {
+        assert_eq!(classify(Some(me()), me(), &other()), PeerClass::InProcess);
+        assert_eq!(classify(None, me(), &other()), PeerClass::Uncertain);
+        assert_eq!(classify(Some(0), me(), &other()), PeerClass::Uncertain);
+    }
+
+    #[test]
+    fn a_child_is_an_agent_rooted_at_itself() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn sleep");
+        let pid = child.id();
+        let start_time = process_start_time(pid).expect("child start time");
+        let class = classify(Some(pid), me(), &other());
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(
+            class,
+            PeerClass::Agent {
+                root: Some(ProcessIdentity { pid, start_time })
+            }
+        );
+    }
+
+    #[test]
+    fn a_process_outside_the_tree_is_outside() {
+        let parent = parent_pid(me()).expect("the test runner's pid");
+        assert_eq!(classify(Some(parent), me(), &other()), PeerClass::Outside);
+    }
+
+    #[test]
+    fn a_process_in_the_daemons_session_is_an_agent_even_when_orphaned() {
+        // The detached session stands for fleetd's: its member is no
+        // descendant of this process, only a member of that session.
+        let (leader, child) = detached_session(true);
+        let sid = session_id(child).expect("its session");
+        let in_daemon_session = classify(Some(child), me(), &in_session(DaemonSession::Leads(sid)));
+        let in_shared_session =
+            classify(Some(child), me(), &in_session(DaemonSession::Shares(sid)));
+        // A terminal session an earlier fleetd shared: its leftovers are
+        // never the person.
+        let shared_before = classify(
+            Some(child),
+            me(),
+            &Sessions {
+                daemon: DaemonSession::Leads(u32::MAX),
+                shared_before: vec![u32::MAX - 1, sid],
+                shared_unknown: false,
+            },
+        );
+        // An unreadable record: nobody outside passes for the person.
+        let unknown = classify(
+            Some(child),
+            me(),
+            &Sessions {
+                daemon: DaemonSession::Leads(u32::MAX),
+                shared_before: Vec::new(),
+                shared_unknown: true,
+            },
+        );
+        let elsewhere = classify(Some(child), me(), &other());
+        kill(child);
+        kill(leader);
+        assert_eq!(sid, leader);
+        assert_eq!(in_daemon_session, PeerClass::Agent { root: None });
+        // A daemon that only shares the session (an agent's test daemon, or
+        // `fleetd --foreground` in a terminal): only a proof can decide.
+        assert_eq!(in_shared_session, PeerClass::SharedSession);
+        assert_eq!(shared_before, PeerClass::Uncertain);
+        assert_eq!(unknown, PeerClass::Uncertain);
+        assert_eq!(elsewhere, PeerClass::Outside);
+    }
+
+    /// The limit while an earlier run may have left processes alive: the
+    /// two classes that can become the person turn `Uncertain`; agents and
+    /// the daemon itself keep their class; nothing changes once the
+    /// leftovers are gone.
+    #[test]
+    fn the_earlier_run_limit_holds_back_only_would_be_persons() {
+        let agent = PeerClass::Agent { root: None };
+        for (peer, limited) in [
+            (PeerClass::Outside, true),
+            (PeerClass::SharedSession, true),
+            (agent, false),
+            (PeerClass::InProcess, false),
+            (PeerClass::Uncertain, false),
+        ] {
+            let want = if limited { PeerClass::Uncertain } else { peer };
+            assert_eq!(
+                limit_for_earlier_run(peer, true),
+                (want, limited),
+                "{peer:?}"
+            );
+            assert_eq!(
+                limit_for_earlier_run(peer, false),
+                (peer, false),
+                "{peer:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_shared_session_record_is_dropped_only_on_proof() {
+        // Proof: no such process, a zombie, or another process on the pid.
+        assert!(!shared_record_stays(Some(false), None, None, 7));
+        assert!(!shared_record_stays(Some(true), Some(true), Some(7), 7));
+        assert!(!shared_record_stays(Some(true), Some(false), Some(8), 7));
+        // Running and the same process: stays.
+        assert!(shared_record_stays(Some(true), Some(false), Some(7), 7));
+        // Anything unreadable: stays.
+        assert!(shared_record_stays(None, None, None, 7));
+        assert!(shared_record_stays(Some(true), None, None, 7));
+        assert!(shared_record_stays(None, Some(false), Some(7), 7));
+    }
+
+    /// An earlier fleetd that crashed and is not reaped yet is a zombie
+    /// session leader: its survivors must not pass for the person. The
+    /// leader is a child of the test (reaped at the end); its child sleeps
+    /// briefly and exits on its own. Nothing is signalled.
+    #[test]
+    fn a_peer_whose_session_leader_is_a_zombie_is_never_outside() {
+        use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
+        let mut leader = std::process::Command::new("python3")
+            .args([
+                "-c",
+                "import os, time\nos.setsid()\npid = os.fork()\nif pid == 0:\n    \
+                 time.sleep(5)\n    os._exit(0)\nprint(pid, flush=True)\nos._exit(0)\n",
+            ])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn python3");
+        let mut line = String::new();
+        std::io::BufReader::new(leader.stdout.take().expect("stdout"))
+            .read_line(&mut line)
+            .expect("read the pid");
+        let member: u32 = line.trim().parse().expect("a pid");
+        let raw = Pid::from_raw(i32::try_from(leader.id()).expect("pid")).expect("pid");
+        // The leader exits; without a reap it stays a zombie.
+        while matches!(
+            waitid(
+                WaitId::Pid(raw),
+                WaitIdOptions::EXITED | WaitIdOptions::NOWAIT
+            ),
+            Err(rustix::io::Errno::INTR)
+        ) {}
+        assert_eq!(fleet_proc::process_is_zombie(leader.id()), Some(true));
+        assert!(!alive(leader.id()), "a zombie leader is not alive");
+        let class = classify(Some(member), me(), &other());
+        leader.wait().expect("reap the leader");
+        assert_eq!(class, PeerClass::Uncertain);
+    }
+
+    #[test]
+    fn a_peer_whose_session_leader_is_gone_is_never_outside() {
+        // An orphan left in a session whose leader exited (an agent left over
+        // from an earlier fleetd): it fails closed instead of passing for the
+        // person.
+        let (leader, child) = detached_session(false);
+        for _ in 0..100 {
+            if !alive(leader) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let class = classify(Some(child), me(), &other());
+        kill(child);
+        assert_eq!(class, PeerClass::Uncertain);
+    }
+
+    #[test]
+    fn the_shared_session_record_keeps_every_live_terminal_and_fails_closed() {
+        let run = tempfile::tempdir().expect("run dir");
+        let path = run.path().join(super::SHARED_SESSION_FILE);
+        let (leader, child) = detached_session(true);
+        let started = fleet_proc::process_start_time(leader).expect("start time");
+        // Two terminals recorded, one of them live, plus a line this
+        // version cannot parse and a terminal whose leader is long gone.
+        std::fs::write(
+            &path,
+            format!("{leader} {started}\nnot a record\n{} 1\n", u32::MAX - 7),
+        )
+        .expect("write the record");
+        let sessions =
+            super::sessions_at_start(run.path(), DaemonSession::Leads(u32::MAX)).expect("sessions");
+        let record = std::fs::read_to_string(&path).expect("the record stays");
+        kill(child);
+        kill(leader);
+        assert_eq!(sessions.shared_before, vec![leader]);
+        // The damaged line names no terminal it can check: fail closed.
+        assert!(sessions.shared_unknown);
+        assert!(record.contains(&format!("{leader} {started}")), "{record}");
+        assert!(record.contains("not a record"), "{record}");
+        assert!(!record.contains(&(u32::MAX - 7).to_string()), "{record}");
+    }
+
+    #[test]
+    fn an_unreadable_shared_session_record_fails_closed() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let run = tempfile::tempdir().expect("run dir");
+        let path = run.path().join(super::SHARED_SESSION_FILE);
+        std::fs::write(&path, "1 1\n").expect("write the record");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+        let sessions =
+            super::sessions_at_start(run.path(), DaemonSession::Leads(u32::MAX)).expect("sessions");
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        assert!(path.exists(), "an unreadable record is left alone");
+        // (Running as root would read it anyway; the tests never do.)
+        assert!(sessions.shared_unknown);
+        let parent = parent_pid(me()).expect("the test runner's pid");
+        assert_eq!(
+            classify(Some(parent), me(), &sessions),
+            PeerClass::Uncertain
+        );
+    }
+
+    #[test]
+    fn a_clean_record_names_its_terminals_and_a_daemon_that_cannot_record_its_own_refuses() {
+        let run = tempfile::tempdir().expect("run dir");
+        let path = run.path().join(super::SHARED_SESSION_FILE);
+        let (leader, child) = detached_session(true);
+        let started = fleet_proc::process_start_time(leader).expect("start time");
+        std::fs::write(&path, format!("{leader} {started}\n")).expect("write the record");
+        let clean = super::sessions_at_start(run.path(), DaemonSession::Leads(u32::MAX));
+        // A daemon sharing a session whose record cannot be read must not
+        // start: its agents would be forgotten.
+        std::fs::remove_file(&path).expect("remove");
+        std::fs::create_dir(&path).expect("make the record unreadable as a file");
+        let refused = super::sessions_at_start(run.path(), DaemonSession::Shares(leader));
+        kill(child);
+        kill(leader);
+        let clean = clean.expect("sessions");
+        assert_eq!(clean.shared_before, vec![leader]);
+        assert!(!clean.shared_unknown);
+        assert!(refused.is_err());
+    }
+}

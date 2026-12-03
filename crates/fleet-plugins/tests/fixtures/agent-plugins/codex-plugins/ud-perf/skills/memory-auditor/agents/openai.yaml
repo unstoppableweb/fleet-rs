@@ -1,0 +1,5 @@
+interface:
+  display_name: Memory Auditor
+  short_description: Demo agent that scans a sample codebase for leaked timers and slow loops. Use when asked to audit the sample code.
+policy:
+  allow_implicit_invocation: false

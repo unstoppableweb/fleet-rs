@@ -1,0 +1,44 @@
+[package]
+name = "fleet-github"
+description = "Shared GitHub read broker and deterministic pull-request poll planner."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[features]
+# Opt-in instrumentation for the ignored fixture recorder; absent by default.
+record = []
+
+[[test]]
+name = "record"
+required-features = ["record"]
+
+[dependencies]
+fleet-core.workspace = true
+tokio.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+hyper-rustls.workspace = true
+rustls.workspace = true
+webpki-roots.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+bytes.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+parking_lot.workspace = true
+rand.workspace = true
+compact_str.workspace = true
+async-trait.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+tracing-subscriber.workspace = true
+tempfile = { package = "fleet-test-tempdir", path = "../../tests/support" }
+
+[lints]
+workspace = true

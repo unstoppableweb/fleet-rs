@@ -1,0 +1,153 @@
+{
+  "data": {
+    "r0": {
+      "b0": {
+        "nodes": [
+          {
+            "number": 42,
+            "url": "https://github.com/synthetic-owner/synthetic-repo/pull/42",
+            "title": "Newest owned open PR",
+            "state": "OPEN",
+            "isDraft": false,
+            "updatedAt": "2026-11-01T08:09:10Z",
+            "baseRefName": "main",
+            "headRefOid": "synthetic-sha-42",
+            "headRepositoryOwner": { "login": "SYNTHETIC-OWNER" },
+            "author": { "login": "synthetic-author" },
+            "body": "Owned body 🌱",
+            "isInMergeQueue": false,
+            "mergeQueueEntry": null,
+            "commits": {
+              "nodes": [
+                { "commit": { "statusCheckRollup": { "state": "SUCCESS" } } }
+              ]
+            }
+          }
+        ]
+      },
+      "b0_latest": {
+        "nodes": [
+          {
+            "number": 41,
+            "url": "https://github.com/synthetic-owner/synthetic-repo/pull/41",
+            "title": "Older closed PR",
+            "state": "CLOSED",
+            "isDraft": false,
+            "updatedAt": "2026-10-20T08:09:10Z",
+            "baseRefName": "main",
+            "headRefOid": "synthetic-sha-41",
+            "headRepositoryOwner": { "login": "synthetic-owner" },
+            "author": { "login": "synthetic-author" },
+            "body": "Closed body",
+            "isInMergeQueue": false,
+            "mergeQueueEntry": null,
+            "commits": { "nodes": [] }
+          }
+        ]
+      },
+      "b1": {
+        "nodes": [
+          {
+            "number": 52,
+            "url": "https://github.com/synthetic-owner/synthetic-repo/pull/52",
+            "title": "Fork open masks older owned PR",
+            "state": "OPEN",
+            "isDraft": false,
+            "updatedAt": "2026-11-02T08:09:10Z",
+            "baseRefName": "main",
+            "headRefOid": "synthetic-sha-52",
+            "headRepositoryOwner": { "login": "synthetic-fork" },
+            "author": { "login": "synthetic-author" },
+            "body": "Fork body",
+            "isInMergeQueue": false,
+            "mergeQueueEntry": null,
+            "commits": { "nodes": [] }
+          }
+        ]
+      },
+      "b1_latest": {
+        "nodes": [
+          {
+            "number": 50,
+            "url": "https://github.com/synthetic-owner/synthetic-repo/pull/50",
+            "title": "Older owned merged PR",
+            "state": "MERGED",
+            "isDraft": false,
+            "updatedAt": "2026-10-01T08:09:10Z",
+            "baseRefName": "main",
+            "headRefOid": "synthetic-sha-50",
+            "headRepositoryOwner": { "login": "synthetic-owner" },
+            "author": null,
+            "body": "Merged body",
+            "isInMergeQueue": true,
+            "mergeQueueEntry": null,
+            "commits": { "nodes": [] }
+          }
+        ]
+      },
+      "b2": { "nodes": [] },
+      "b2_latest": {
+        "nodes": [
+          {
+            "number": 63,
+            "url": "https://github.com/synthetic-owner/synthetic-repo/pull/63",
+            "title": "Latest owned closed PR",
+            "state": "CLOSED",
+            "isDraft": false,
+            "updatedAt": "2026-10-21T08:09:10Z",
+            "baseRefName": "release",
+            "headRefOid": "synthetic-sha-63",
+            "headRepositoryOwner": { "login": "synthetic-owner" },
+            "author": { "login": "synthetic-author" },
+            "body": "Older owned body",
+            "isInMergeQueue": false,
+            "mergeQueueEntry": null,
+            "commits": { "nodes": [] }
+          }
+        ]
+      },
+      "b3": { "nodes": [] },
+      "b3_latest": { "nodes": [] },
+      "b4": {
+        "nodes": [
+          {
+            "number": 74,
+            "url": "https://github.com/synthetic-owner/synthetic-repo/pull/74",
+            "title": "Queue membership without an entry",
+            "state": "OPEN",
+            "isDraft": false,
+            "updatedAt": "2026-11-03T08:09:10Z",
+            "baseRefName": "main",
+            "headRefOid": "synthetic-sha-74",
+            "headRepositoryOwner": { "login": "synthetic-owner" },
+            "author": { "login": "synthetic-author" },
+            "body": "Queued body",
+            "isInMergeQueue": true,
+            "mergeQueueEntry": null,
+            "commits": { "nodes": [] }
+          }
+        ]
+      },
+      "b4_latest": {
+        "nodes": [
+          {
+            "number": 74,
+            "url": "https://github.com/synthetic-owner/synthetic-repo/pull/74",
+            "title": "Queue membership without an entry",
+            "state": "OPEN",
+            "isDraft": false,
+            "updatedAt": "2026-11-03T08:09:10Z",
+            "baseRefName": "main",
+            "headRefOid": "synthetic-sha-74",
+            "headRepositoryOwner": { "login": "synthetic-owner" },
+            "author": { "login": "synthetic-author" },
+            "body": "Queued body",
+            "isInMergeQueue": true,
+            "mergeQueueEntry": null,
+            "commits": { "nodes": [] }
+          }
+        ]
+      }
+    }
+  }
+}

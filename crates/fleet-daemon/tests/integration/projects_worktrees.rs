@@ -1,0 +1,3983 @@
+//! Project and worktree services against real git, through a real kernel.
+//!
+//! Fixture repositories are built with plain `git` under an isolated config.
+//! The daemon's own git calls inherit the developer's environment (the kernel
+//! builds its runner), which is fine for clone/worktree/status.
+
+use crate::test_tempdir as tempfile;
+
+use crate::common;
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant};
+
+use fleet_core::model::{
+    CreatedVia, CreationKind, HarnessKind, HarnessRef, Project, ProjectSource, Worktree,
+    WorktreeCreation, WorktreeState,
+};
+use fleet_core::{ProjectId, Slug, WorktreeId};
+use fleet_daemon::bus::{Delivery, Subscription};
+use fleet_daemon::ctx::{Caller, Evidence, RequestCtx, SessionCaller};
+use fleet_daemon::test_support::FakeWatchSource;
+use fleet_daemon::{DaemonConfig, DriverRegistry, Kernel, Paths, ServiceError};
+use fleet_harness::fake::{FakeConfig, FakeDriver};
+use fleet_proc::Supervisor;
+use fleet_protocol::error::ErrorCode;
+use fleet_protocol::event::{EventBody, SubscriptionFilter};
+use fleet_protocol::handshake::{ClientInfo, ClientKind};
+use fleet_protocol::page::PageRequest;
+use fleet_protocol::request::{CreateSession, RequestBody};
+use fleet_protocol::response::WorktreeEntry;
+use parking_lot::Mutex;
+use tempfile::TempDir;
+
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+/// How long a test waits for the daemon. Generous on purpose, like the same
+/// constant in `tests/attach.rs`: setting a mirror watcher up took up to 30 s
+/// on a loaded machine, `FSEvents` reports a change seconds late, and a
+/// watcher that was slow to start only catches up (by rescanning) once it is
+/// finally up. A wait that succeeds costs nothing; only a failure takes this
+/// long.
+const WAIT: Duration = common::EVENT_WAIT;
+/// Worktrees in the concurrency test.
+const N: usize = 100;
+
+// ---- fixtures ---------------------------------------------------------------
+
+fn git(dir: &Path, args: &[&str]) -> TestResult<String> {
+    let out = Command::new("git")
+        .args([
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "init.defaultBranch=main",
+            "-c",
+            "core.hooksPath=/dev/null",
+        ])
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .output()?;
+    if !out.status.success() {
+        return Err(format!(
+            "git {args:?} in {} failed: {}",
+            dir.display(),
+            String::from_utf8_lossy(&out.stderr)
+        )
+        .into());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+fn make_source(dir: &Path, files: usize) -> TestResult {
+    std::fs::create_dir_all(dir)?;
+    git(dir, &["init", "-q", "-b", "main"])?;
+    for i in 0..files {
+        std::fs::write(dir.join(format!("f{i}.txt")), format!("file {i}\n"))?;
+    }
+    std::fs::write(dir.join("README"), "hello\n")?;
+    git(dir, &["add", "."])?;
+    git(dir, &["commit", "-q", "-m", "initial"])?;
+    Ok(())
+}
+
+struct Env {
+    _tmp: TempDir,
+    /// Canonical temp root (git and `FSEvents` report real paths).
+    root: PathBuf,
+    paths: Paths,
+    kernel: Arc<Kernel>,
+}
+
+impl Env {
+    async fn new() -> TestResult<Self> {
+        Self::with_config(DaemonConfig {
+            // Keep the periodic fetch out of tests that are not about it.
+            fetch_interval: Duration::from_hours(24),
+            ..DaemonConfig::default()
+        })
+        .await
+    }
+
+    async fn with_config(config: DaemonConfig) -> TestResult<Self> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().canonicalize()?;
+        let paths = Paths::new(root.join("fleet"));
+        let kernel = open(&paths, config).await?;
+        Ok(Self {
+            _tmp: tmp,
+            root,
+            paths,
+            kernel,
+        })
+    }
+
+    async fn with_fake_driver() -> TestResult<Self> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().canonicalize()?;
+        let paths = Paths::new(root.join("fleet"));
+        let kernel = Kernel::open_with_watch_source(
+            paths.clone(),
+            DaemonConfig {
+                fetch_interval: Duration::from_hours(24),
+                ..DaemonConfig::default()
+            },
+            DriverRegistry::new().with(Arc::new(FakeDriver::new(FakeConfig::default()))),
+            Supervisor::default(),
+            fake(&paths),
+        )
+        .await?;
+        Ok(Self {
+            _tmp: tmp,
+            root,
+            paths,
+            kernel,
+        })
+    }
+
+    fn source(&self, name: &str, files: usize) -> TestResult<PathBuf> {
+        let dir = self.root.join("src").join(name);
+        make_source(&dir, files)?;
+        Ok(dir)
+    }
+
+    fn subscribe(&self) -> TestResult<Subscription> {
+        self.kernel
+            .bus()
+            .subscribe(SubscriptionFilter::default(), None)
+            .map_err(|e| format!("subscribe: {e:?}").into())
+    }
+
+    fn ctx(key: Option<&str>) -> fleet_daemon::ctx::RequestCtx {
+        let mut ctx = fleet_daemon::ctx::RequestCtx::internal();
+        ctx.meta.idempotency_key = key.map(Into::into);
+        ctx
+    }
+
+    async fn add_project(&self, source: &Path) -> Result<Project, ServiceError> {
+        self.kernel
+            .projects
+            .add(
+                &Self::ctx(None),
+                None,
+                ProjectSource::Local {
+                    path: source.to_owned(),
+                },
+                None,
+            )
+            .await
+    }
+
+    async fn create_wt(&self, project: ProjectId) -> Result<WorktreeEntry, ServiceError> {
+        self.kernel
+            .worktrees
+            .create(&Self::ctx(None), project, None, None, None)
+            .await
+    }
+}
+
+fn client_ctx(kind: ClientKind, name: &str, version: &str) -> RequestCtx {
+    let mut ctx = RequestCtx::internal();
+    ctx.caller = fleet_daemon::ctx::Caller::Person;
+    ctx.client = ClientInfo {
+        kind,
+        name: name.into(),
+        version: version.into(),
+    };
+    ctx
+}
+
+/// The stand-in for the OS file watcher of the daemon at `paths`: one per
+/// `$FLEET_HOME`, so a restarted daemon gets the same one. The tests here
+/// check what the daemon does with a watcher event (and how many git calls it
+/// costs), not what `FSEvents` delivers or how soon: they feed events by hand.
+/// The real watcher has its own end-to-end tests in `fleet-git`.
+fn fake(paths: &Paths) -> Arc<FakeWatchSource> {
+    static SOURCES: LazyLock<Mutex<HashMap<PathBuf, Arc<FakeWatchSource>>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    Arc::clone(
+        SOURCES
+            .lock()
+            .entry(paths.home.clone())
+            .or_insert_with(FakeWatchSource::new),
+    )
+}
+
+async fn open(paths: &Paths, config: DaemonConfig) -> TestResult<Arc<Kernel>> {
+    Ok(Kernel::open_with_watch_source(
+        paths.clone(),
+        config,
+        DriverRegistry::new(),
+        Supervisor::default(),
+        fake(paths),
+    )
+    .await?)
+}
+
+/// Next event matching `pred`, failing after [`WAIT`].
+async fn expect(
+    sub: &mut Subscription,
+    what: &str,
+    pred: impl Fn(&EventBody) -> bool,
+) -> TestResult<Arc<EventBody>> {
+    let deadline = tokio::time::Instant::now() + WAIT;
+    let mut project_states: Vec<String> = Vec::new();
+    let mut last_worktree_status: Option<String> = None;
+    loop {
+        let delivery = tokio::time::timeout_at(deadline, sub.next())
+            .await
+            .map_err(|_| {
+                let project_states = if project_states.is_empty() {
+                    "none".to_owned()
+                } else {
+                    project_states.join(" -> ")
+                };
+                let last_worktree_status = last_worktree_status.as_deref().unwrap_or("none");
+                format!(
+                    "timed out waiting for {what}; project states: {project_states}; \
+                     last worktree status: {last_worktree_status}"
+                )
+            })?;
+        match delivery {
+            Some(Delivery::Event(j)) if pred(&j.body) => return Ok(j.body),
+            Some(Delivery::Event(j)) => match &*j.body {
+                EventBody::ProjectUpserted(project) => {
+                    project_states.push(project_state_label(&project.state));
+                }
+                EventBody::WorktreeStatus { id, status, .. } => {
+                    last_worktree_status = Some(format!(
+                        "{id}: ahead={} behind={} staged={} untracked={} obs={:?}",
+                        status.ahead,
+                        status.behind,
+                        status.staged,
+                        status.untracked,
+                        status.observed_at
+                    ));
+                }
+                _ => {}
+            },
+            Some(Delivery::Deltas { .. }) => {}
+            Some(Delivery::Lagged) => return Err("subscription lagged".into()),
+            None => return Err("bus closed".into()),
+        }
+    }
+}
+
+fn project_state_label(state: &fleet_core::model::ProjectState) -> String {
+    match state {
+        fleet_core::model::ProjectState::Ready => "Ready".to_owned(),
+        fleet_core::model::ProjectState::Preparing { step, .. } => {
+            format!("Preparing({step:?})")
+        }
+        fleet_core::model::ProjectState::Failed { .. } => "Failed".to_owned(),
+        fleet_core::model::ProjectState::Unknown => "Unknown".to_owned(),
+    }
+}
+
+/// Polls `f` until it returns true.
+async fn eventually<F, Fut>(what: &str, mut f: F) -> TestResult
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = bool>,
+{
+    let deadline = Instant::now() + WAIT;
+    while !f().await {
+        if Instant::now() > deadline {
+            return Err(format!("timed out waiting for {what}").into());
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    Ok(())
+}
+
+fn dir_is_empty(dir: &Path) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|mut d| d.next().is_none())
+}
+
+fn is_status_for(
+    id: WorktreeId,
+    pred: impl Fn(&fleet_core::model::WorktreeStatus) -> bool,
+) -> impl Fn(&EventBody) -> bool {
+    move |ev| matches!(ev, EventBody::WorktreeStatus { id: i, status, .. } if *i == id && pred(status))
+}
+
+fn code<T: std::fmt::Debug>(r: Result<T, ServiceError>) -> ErrorCode {
+    match r {
+        Ok(v) => panic!("expected an error, got {v:?}"),
+        Err(e) => e.code,
+    }
+}
+
+/// Has the stand-in watcher report `checkout`'s worktree as changed, as the OS
+/// watcher does when its `HEAD`, `index` or `logs/HEAD` changes.
+async fn report(env_paths: &Paths, checkout: &Path) -> TestResult {
+    common::report(&fake(env_paths), checkout).await
+}
+
+/// Waits until the daemon's git calls have settled: nothing new for 300 ms and
+/// none running. (With the stand-in watcher nothing arrives out of the blue,
+/// so this only waits for the answer to what the test did.)
+async fn git_is_quiet(log: &common::GitLog, kernel: &Kernel) -> TestResult {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let seen = log.entries().len();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        if log.entries().len() == seen && kernel.deps.git.stats().in_flight == 0 {
+            return Ok(());
+        }
+        if Instant::now() > deadline {
+            return Err(format!("git never went quiet:\n{}", log.raw()).into());
+        }
+    }
+}
+
+// ---- projects ---------------------------------------------------------------
+
+#[tokio::test]
+async fn add_project_from_local_path() -> TestResult {
+    let env = Env::new().await?;
+    let src = env.source("My Repo", 3)?;
+    let mut sub = env.subscribe()?;
+
+    let project = env.add_project(&src).await?;
+    assert_eq!(project.name, "My Repo");
+    assert_eq!(project.slug.as_str(), "my-repo");
+    assert_eq!(project.default_branch, "main");
+    assert_eq!(project.mirror_path, env.paths.mirror(project.id));
+    assert_eq!(
+        project.source,
+        ProjectSource::Local {
+            path: src.canonicalize()?
+        }
+    );
+    assert!(project.mirror_path.join("HEAD").exists(), "mirror exists");
+    git(
+        &project.mirror_path,
+        &["rev-parse", "--verify", "refs/remotes/origin/main"],
+    )?;
+
+    let ev = expect(&mut sub, "ProjectUpserted", |e| {
+        matches!(e, EventBody::ProjectUpserted(_))
+    })
+    .await?;
+    assert!(matches!(&*ev, EventBody::ProjectUpserted(p) if p.id == project.id));
+
+    assert_eq!(env.kernel.projects.get(project.id).await?, project);
+    let page = env.kernel.projects.list(PageRequest::default()).await?;
+    assert_eq!(page.items, vec![project.clone()]);
+
+    // The same repo again gets a distinct, generated-suffix slug.
+    let second = env.add_project(&src).await?;
+    assert_ne!(second.id, project.id);
+    assert_ne!(second.slug, project.slug);
+    assert!(
+        second.slug.as_str().starts_with("my-repo-"),
+        "{}",
+        second.slug
+    );
+
+    // Explicit name and default branch.
+    git(&src, &["branch", "develop"])?;
+    let named = env
+        .kernel
+        .projects
+        .add(
+            &Env::ctx(None),
+            Some("  Custom Name ".into()),
+            ProjectSource::Local { path: src.clone() },
+            Some("develop".into()),
+        )
+        .await?;
+    assert_eq!(named.name, "Custom Name");
+    assert_eq!(named.slug.as_str(), "custom-name");
+    assert_eq!(named.default_branch, "develop");
+    Ok(())
+}
+
+#[tokio::test]
+async fn add_project_rejects_bad_sources_without_residue() -> TestResult {
+    let env = Env::new().await?;
+    let plain = env.root.join("plain");
+    std::fs::create_dir_all(&plain)?;
+    let file = env.root.join("a-file");
+    std::fs::write(&file, "x")?;
+    let src = env.source("ok", 1)?;
+
+    for path in [env.root.join("missing"), plain, file] {
+        let r = env
+            .kernel
+            .projects
+            .add(&Env::ctx(None), None, ProjectSource::Local { path }, None)
+            .await;
+        assert_eq!(code(r), ErrorCode::InvalidRequest);
+    }
+    // Unknown default branch.
+    let r = env
+        .kernel
+        .projects
+        .add(
+            &Env::ctx(None),
+            None,
+            ProjectSource::Local { path: src },
+            Some("nope".into()),
+        )
+        .await;
+    assert_eq!(code(r), ErrorCode::InvalidRequest);
+    // A remote that cannot be cloned.
+    let r = env
+        .kernel
+        .projects
+        .add(
+            &Env::ctx(None),
+            None,
+            ProjectSource::Remote {
+                url: format!("file://{}", env.root.join("no-such-repo.git").display()),
+            },
+            None,
+        )
+        .await;
+    let err = r.expect_err("clone must fail");
+    assert_eq!(err.code, ErrorCode::InvalidRequest);
+    assert!(err.message.contains("clone"), "{}", err.message);
+    // Option-looking URL.
+    let r = env
+        .kernel
+        .projects
+        .add(
+            &Env::ctx(None),
+            None,
+            ProjectSource::Remote {
+                url: "--upload-pack=touch /tmp/pwned".into(),
+            },
+            None,
+        )
+        .await;
+    assert_eq!(code(r), ErrorCode::InvalidRequest);
+
+    let listed = env.kernel.projects.list(PageRequest::default()).await?;
+    assert_eq!(listed.items.len(), 0);
+    assert!(
+        dir_is_empty(&env.paths.repos),
+        "no partial mirror may remain"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn add_project_is_idempotent() -> TestResult {
+    let env = Env::new().await?;
+    let src = env.source("repo", 2)?;
+    let source = ProjectSource::Local { path: src };
+
+    // Concurrent duplicates and a later retry all return the same project.
+    let ctx = Env::ctx(Some("k1"));
+    let (a, b) = tokio::join!(
+        env.kernel.projects.add(&ctx, None, source.clone(), None),
+        env.kernel.projects.add(&ctx, None, source.clone(), None),
+    );
+    let (a, b) = (a?, b?);
+    assert_eq!(a.id, b.id);
+    let c = env
+        .kernel
+        .projects
+        .add(&Env::ctx(Some("k1")), None, source.clone(), None)
+        .await?;
+    assert_eq!(c, a);
+    assert_eq!(
+        env.kernel
+            .projects
+            .list(PageRequest::default())
+            .await?
+            .items
+            .len(),
+        1
+    );
+    assert_eq!(
+        std::fs::read_dir(&env.paths.repos)?.count(),
+        1,
+        "cloned once"
+    );
+
+    // A different key is a different request.
+    let d = env
+        .kernel
+        .projects
+        .add(&Env::ctx(Some("k2")), None, source, None)
+        .await?;
+    assert_ne!(d.id, a.id);
+    Ok(())
+}
+
+#[tokio::test]
+async fn remove_project_refused_while_worktrees_exist() -> TestResult {
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 2)?).await?;
+    let wt = env.create_wt(project.id).await?.worktree;
+
+    assert_eq!(
+        code(env.kernel.projects.remove(project.id).await),
+        ErrorCode::Conflict
+    );
+    assert!(env.kernel.projects.get(project.id).await.is_ok());
+    assert!(project.mirror_path.exists());
+
+    env.kernel.worktrees.remove(wt.id, false).await?;
+    let mut sub = env.subscribe()?;
+    env.kernel.projects.remove(project.id).await?;
+    expect(
+        &mut sub,
+        "ProjectRemoved",
+        |e| matches!(e, EventBody::ProjectRemoved { id } if *id == project.id),
+    )
+    .await?;
+    assert_eq!(
+        code(env.kernel.projects.get(project.id).await),
+        ErrorCode::NotFound
+    );
+    assert_eq!(
+        code(env.kernel.projects.remove(project.id).await),
+        ErrorCode::NotFound
+    );
+    // The mirror leaves immediately (renamed into the trash) and is reaped.
+    assert!(!project.mirror_path.exists());
+    eventually("trash reaped", || async { dir_is_empty(&env.paths.trash) }).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn periodic_fetch_picks_up_new_upstream_commits() -> TestResult {
+    let env = Env::with_config(DaemonConfig {
+        fetch_interval: Duration::from_millis(300),
+        ..DaemonConfig::default()
+    })
+    .await?;
+    let src = env.source("repo", 1)?;
+    let project = env.add_project(&src).await?;
+    std::fs::write(src.join("new.txt"), "n")?;
+    git(&src, &["add", "new.txt"])?;
+    git(&src, &["commit", "-q", "-m", "new"])?;
+    let head = git(&src, &["rev-parse", "HEAD"])?;
+    eventually("mirror fetched", || async {
+        git(
+            &project.mirror_path,
+            &["rev-parse", "refs/remotes/origin/main"],
+        )
+        .is_ok_and(|h| h == head)
+    })
+    .await
+}
+
+// ---- worktrees --------------------------------------------------------------
+
+#[tokio::test]
+async fn creation_attribution_is_recorded_once_and_survives_reuse_and_restart() -> TestResult {
+    struct Case {
+        slug: &'static str,
+        identity: Option<(ClientKind, &'static str, &'static str)>,
+        via: CreatedVia,
+        client: Option<&'static str>,
+    }
+
+    let cases = [
+        Case {
+            slug: "origin-gui",
+            identity: Some((ClientKind::Gui, "fleet-gui", "1.2.3")),
+            via: CreatedVia::Gui,
+            client: Some("fleet-gui 1.2.3"),
+        },
+        Case {
+            slug: "origin-cli",
+            identity: Some((ClientKind::Cli, "fleet", "2.3.4")),
+            via: CreatedVia::Cli,
+            client: Some("fleet 2.3.4"),
+        },
+        Case {
+            slug: "origin-mcp-stdio",
+            identity: Some((ClientKind::McpStdio, "fleet-mcp", "3.4.5")),
+            via: CreatedVia::Mcp,
+            client: Some("fleet-mcp 3.4.5"),
+        },
+        Case {
+            slug: "origin-mcp-http",
+            identity: Some((ClientKind::McpHttp, "fleet-mcp-http", "4.5.6")),
+            via: CreatedVia::Mcp,
+            client: Some("fleet-mcp-http 4.5.6"),
+        },
+        Case {
+            slug: "origin-other",
+            identity: Some((ClientKind::Other, "custom-client", "5.6.7")),
+            via: CreatedVia::Daemon,
+            client: Some("custom-client 5.6.7"),
+        },
+        // A client calling itself "internal" is still a client: only the
+        // daemon's own requests are internal.
+        Case {
+            slug: "origin-named-internal",
+            identity: Some((ClientKind::Gui, "internal", "6.7.8")),
+            via: CreatedVia::Gui,
+            client: Some("internal 6.7.8"),
+        },
+        Case {
+            slug: "origin-internal",
+            identity: None,
+            via: CreatedVia::Daemon,
+            client: None,
+        },
+    ];
+
+    let env = Env::new().await?;
+    let source = env.source("repo", 2)?;
+    let project = env.add_project(&source).await?;
+    let mut sub = env.subscribe()?;
+    let mut expected_rows = Vec::<Worktree>::with_capacity(cases.len() + 1);
+
+    for case in cases {
+        let mut ctx = match case.identity {
+            Some((kind, name, version)) => client_ctx(kind, name, version),
+            None => RequestCtx::internal(),
+        };
+        ctx.meta.idempotency_key = Some(format!("creation:{}", case.slug).into());
+        let expected = WorktreeCreation {
+            via: case.via,
+            kind: CreationKind::Create,
+            client: case.client.map(Into::into),
+            session: None,
+            worktree: None,
+            agent: false,
+            reused_from: None,
+            reused_branch: None,
+        };
+        let slug = Slug::parse(case.slug).ok_or("invalid test slug")?;
+        let entry = env
+            .kernel
+            .worktrees
+            .create(&ctx, project.id, Some(slug.clone()), None, None)
+            .await?;
+
+        let creating = expect(
+            &mut sub,
+            "Creating attribution",
+            |event| matches!(event, EventBody::WorktreeUpserted(w) if w.id == entry.worktree.id),
+        )
+        .await?;
+        let EventBody::WorktreeUpserted(creating) = &*creating else {
+            unreachable!()
+        };
+        assert!(matches!(creating.state, WorktreeState::Creating { .. }));
+        assert_eq!(
+            creating.created_by.as_ref(),
+            Some(&expected),
+            "{}",
+            case.slug
+        );
+
+        let ready = expect(
+            &mut sub,
+            "Ready attribution",
+            |event| matches!(event, EventBody::WorktreeUpserted(w) if w.id == entry.worktree.id),
+        )
+        .await?;
+        let EventBody::WorktreeUpserted(ready) = &*ready else {
+            unreachable!()
+        };
+        assert_eq!(ready.state, WorktreeState::Ready);
+        assert_eq!(ready.created_by.as_ref(), Some(&expected), "{}", case.slug);
+        assert_eq!(ready, &entry.worktree, "event and response disagree");
+
+        let id = entry.worktree.id;
+        let persisted = env
+            .kernel
+            .deps
+            .store
+            .read(move |conn| fleet_store::worktrees::get(conn, id))
+            .await?
+            .ok_or("created worktree missing from persistent store")?;
+        assert_eq!(persisted, *ready, "{}", case.slug);
+        expected_rows.push(entry.worktree.clone());
+
+        // A retry carrying a different client's identity still reuses the
+        // original row and its first-write attribution.
+        let mut retry_ctx = client_ctx(ClientKind::Cli, "retry-client", "9.8.7");
+        retry_ctx.meta.idempotency_key = ctx.meta.idempotency_key.clone();
+        let retry = env
+            .kernel
+            .worktrees
+            .create(&retry_ctx, project.id, Some(slug), None, None)
+            .await?;
+        assert_eq!(retry.worktree.id, entry.worktree.id);
+        assert_eq!(retry.worktree.created_by.as_ref(), Some(&expected));
+    }
+
+    // A real attached checkout represented by a legacy row has no attribution.
+    let legacy = env
+        .kernel
+        .worktrees
+        .attach(&RequestCtx::internal(), project.id, source.clone(), None)
+        .await?
+        .worktree;
+    let legacy = Worktree {
+        created_by: None,
+        ..legacy
+    };
+    env.kernel
+        .deps
+        .store
+        .write(fleet_store::WriteCmd::UpsertWorktree(legacy.clone()))
+        .await?;
+    expected_rows.push(legacy.clone());
+
+    let (kernel, _paths, _tmp) = restart(env).await?;
+    for expected in &expected_rows {
+        let got = kernel.worktrees.get(expected.id).await?;
+        assert_eq!(&got, expected, "reopened {}", expected.slug);
+    }
+    let listed = kernel
+        .worktrees
+        .list(Some(project.id), PageRequest::default())
+        .await?;
+    for expected in &expected_rows {
+        let listed = listed
+            .items
+            .iter()
+            .find(|item| item.worktree.id == expected.id)
+            .ok_or("worktree missing from reopened list")?;
+        assert_eq!(&listed.worktree, expected, "listed {}", expected.slug);
+    }
+
+    let legacy_reuse_ctx = client_ctx(ClientKind::Gui, "fleet-gui", "9.8.7");
+    let reused = kernel
+        .worktrees
+        .attach(&legacy_reuse_ctx, project.id, source, None)
+        .await?;
+    assert_eq!(reused.worktree.id, legacy.id);
+    assert_eq!(reused.worktree.created_by, None);
+    let legacy_id = legacy.id;
+    let persisted_legacy = kernel
+        .deps
+        .store
+        .read(move |conn| fleet_store::worktrees::get(conn, legacy_id))
+        .await?
+        .ok_or("legacy worktree missing from persistent store")?;
+    assert_eq!(persisted_legacy, legacy);
+    kernel.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn creation_attribution_uses_daemon_verified_session_caller() -> TestResult {
+    let env = Env::with_fake_driver().await?;
+    let source = env.source("caller-attribution", 1)?;
+    let project = env.add_project(&source).await?;
+    let worktree = env.create_wt(project.id).await?.worktree;
+    let session = env
+        .kernel
+        .sessions
+        .create(
+            &RequestCtx::internal(),
+            CreateSession {
+                mcp_servers: None,
+                harness: HarnessRef::new(HarnessKind::Fake),
+                worktree: Some(worktree.id),
+                cwd: None,
+                model: None,
+                reasoning_effort: None,
+                speed: None,
+                permission_mode: None,
+                endpoint: None,
+                title: None,
+                initial_prompt: None,
+                no_endpoint: false,
+                plugins: None,
+                disabled_skills: Vec::new(),
+            },
+        )
+        .await?;
+
+    let mut session_ctx = client_ctx(ClientKind::Cli, "fleet", "1.0.0");
+    session_ctx.caller = Caller::Session(SessionCaller {
+        session: Some(session.id),
+        harness: None,
+        evidence: Evidence::Credential,
+    });
+    let attributed = env
+        .kernel
+        .worktrees
+        .create(
+            &session_ctx,
+            project.id,
+            Slug::parse("session-attributed"),
+            None,
+            None,
+        )
+        .await?;
+    let created_by = attributed
+        .worktree
+        .created_by
+        .as_ref()
+        .ok_or("missing attribution")?;
+    assert_eq!(created_by.via, CreatedVia::Cli);
+    assert!(!created_by.agent);
+    assert_eq!(created_by.session, Some(session.id));
+    assert_eq!(created_by.worktree, Some(worktree.id));
+
+    let mut pooled_ctx = client_ctx(ClientKind::Cli, "fleet", "1.0.0");
+    pooled_ctx.caller = Caller::Session(SessionCaller {
+        session: None,
+        harness: Some(fleet_daemon::ctx::ProcessIdentity {
+            pid: 42,
+            start_time: 0,
+        }),
+        evidence: Evidence::Tree,
+    });
+    let pooled = env
+        .kernel
+        .worktrees
+        .create(
+            &pooled_ctx,
+            project.id,
+            Slug::parse("pooled-agent"),
+            None,
+            None,
+        )
+        .await?;
+    let pooled_origin = pooled
+        .worktree
+        .created_by
+        .as_ref()
+        .ok_or("missing pooled-agent attribution")?;
+    assert!(pooled_origin.agent);
+    assert_eq!(pooled_origin.session, None);
+    assert_eq!(pooled_origin.worktree, None);
+
+    let person = env
+        .kernel
+        .worktrees
+        .create(
+            &client_ctx(ClientKind::Cli, "fleet", "1.0.0"),
+            project.id,
+            Slug::parse("person-created"),
+            None,
+            None,
+        )
+        .await?;
+    let person_origin = person
+        .worktree
+        .created_by
+        .as_ref()
+        .ok_or("missing person attribution")?;
+    assert!(!person_origin.agent);
+    assert_eq!(person_origin.session, None);
+    assert_eq!(person_origin.worktree, None);
+
+    env.kernel.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn create_worktree_lifecycle_events_and_checkout() -> TestResult {
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 3)?).await?;
+    let mut sub = env.subscribe()?;
+
+    let entry = env.create_wt(project.id).await?;
+    let wt = entry.worktree;
+    assert_eq!(wt.state, WorktreeState::Ready);
+    assert_eq!(wt.project_id, project.id);
+    assert_eq!(wt.branch, format!("fleet/{}", wt.slug));
+    assert_eq!(wt.base_ref, "refs/remotes/origin/main");
+    assert_eq!(
+        wt.path,
+        env.paths
+            .worktrees
+            .canonicalize()?
+            .join(project.slug.as_str())
+            .join(wt.slug.as_str())
+    );
+    assert!(wt.path.join("README").exists(), "checkout materialized");
+    assert_eq!(
+        git(&wt.path, &["rev-parse", "--abbrev-ref", "HEAD"])?,
+        wt.branch.as_str()
+    );
+
+    let first = expect(
+        &mut sub,
+        "Creating",
+        |e| matches!(e, EventBody::WorktreeUpserted(w) if w.id == wt.id),
+    )
+    .await?;
+    assert!(
+        matches!(&*first, EventBody::WorktreeUpserted(w) if matches!(w.state, WorktreeState::Creating { .. }))
+    );
+    let second = expect(
+        &mut sub,
+        "Ready",
+        |e| matches!(e, EventBody::WorktreeUpserted(w) if w.id == wt.id),
+    )
+    .await?;
+    assert!(matches!(&*second, EventBody::WorktreeUpserted(w) if w.state == WorktreeState::Ready));
+
+    // The create kicks a status refresh.
+    expect(
+        &mut sub,
+        "initial status",
+        is_status_for(wt.id, |s| {
+            s.branch.as_deref() == Some(wt.branch.as_str()) && !s.is_dirty()
+        }),
+    )
+    .await?;
+    let status = env.kernel.worktrees.status(wt.id).expect("cached status");
+    assert_eq!(status.upstream.as_deref(), Some("origin/main"));
+
+    assert_eq!(env.kernel.worktrees.get(wt.id).await?, wt);
+    assert_eq!(env.kernel.worktrees.count(), 1);
+    let page = env
+        .kernel
+        .worktrees
+        .list(Some(project.id), PageRequest::default())
+        .await?;
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].worktree, wt);
+    assert!(page.items[0].status.is_some(), "list joins cached status");
+
+    // Explicit slug / branch / base.
+    git(&env.root.join("src/repo"), &["tag", "v1"])?;
+    let custom = env
+        .kernel
+        .worktrees
+        .create(
+            &Env::ctx(None),
+            project.id,
+            Slug::parse("feat-1"),
+            Some("main".into()),
+            Some("topic/x".into()),
+        )
+        .await?
+        .worktree;
+    assert_eq!(custom.slug.as_str(), "feat-1");
+    assert_eq!(custom.branch, "topic/x");
+    assert_eq!(custom.base_ref, "refs/remotes/origin/main");
+    assert_eq!(
+        git(&custom.path, &["rev-parse", "--abbrev-ref", "HEAD"])?,
+        "topic/x"
+    );
+
+    // Request errors fail cleanly and leave no row or directory behind.
+    let dup_slug = env
+        .kernel
+        .worktrees
+        .create(
+            &Env::ctx(None),
+            project.id,
+            Slug::parse("feat-1"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(code(dup_slug), ErrorCode::Conflict);
+    let dup_branch = env
+        .kernel
+        .worktrees
+        .create(
+            &Env::ctx(None),
+            project.id,
+            Slug::parse("other"),
+            None,
+            Some("topic/x".into()),
+        )
+        .await;
+    assert_eq!(code(dup_branch), ErrorCode::Conflict);
+    let bad_base = env
+        .kernel
+        .worktrees
+        .create(
+            &Env::ctx(None),
+            project.id,
+            Slug::parse("other"),
+            Some("nope".into()),
+            None,
+        )
+        .await;
+    assert_eq!(code(bad_base), ErrorCode::InvalidRequest);
+    let bad_branch = env
+        .kernel
+        .worktrees
+        .create(
+            &Env::ctx(None),
+            project.id,
+            Slug::parse("other"),
+            None,
+            Some("a..b".into()),
+        )
+        .await;
+    assert_eq!(code(bad_branch), ErrorCode::InvalidRequest);
+    let no_project = env.create_wt(ProjectId::new()).await;
+    assert_eq!(code(no_project), ErrorCode::NotFound);
+    assert!(!wt.path.parent().expect("parent").join("other").exists());
+    assert_eq!(env.kernel.worktrees.count(), 2);
+    let all = env
+        .kernel
+        .worktrees
+        .list(None, PageRequest::default())
+        .await?;
+    assert_eq!(all.items.len(), 2, "failed requests leave no rows");
+
+    // Idempotent create.
+    let ctx = Env::ctx(Some("w1"));
+    let (a, b) = tokio::join!(
+        env.kernel
+            .worktrees
+            .create(&ctx, project.id, None, None, None),
+        env.kernel
+            .worktrees
+            .create(&ctx, project.id, None, None, None),
+    );
+    let (a, b) = (a?, b?);
+    assert_eq!(a.worktree.id, b.worktree.id);
+    assert_eq!(env.kernel.worktrees.count(), 3);
+    Ok(())
+}
+
+#[tokio::test]
+async fn status_events_follow_changes_and_only_when_changed() -> TestResult {
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 2)?).await?;
+    let wt = env.create_wt(project.id).await?.worktree;
+    let mut sub = env.subscribe()?;
+    // Settle: wait for the first (clean) status before changing anything.
+    eventually("initial status", || async {
+        env.kernel.worktrees.status(wt.id).is_some()
+    })
+    .await?;
+
+    // Explicit refresh finds an untracked file.
+    std::fs::write(wt.path.join("new.txt"), "x")?;
+    env.kernel.worktrees.refresh(vec![wt.id]).await?;
+    expect(
+        &mut sub,
+        "untracked=1",
+        is_status_for(wt.id, |s| s.untracked == 1),
+    )
+    .await?;
+    assert_eq!(
+        env.kernel.worktrees.status(wt.id).map(|s| s.untracked),
+        Some(1)
+    );
+
+    // Nothing changed: a refresh must not publish again.
+    env.kernel.worktrees.refresh(vec![wt.id]).await?;
+    env.kernel.worktrees.touched(wt.id);
+    let quiet = tokio::time::timeout(
+        Duration::from_millis(800),
+        expect(&mut sub, "spurious status", is_status_for(wt.id, |_| true)),
+    )
+    .await;
+    assert!(quiet.is_err(), "unchanged status must not be republished");
+
+    // `git add` touches the index: the mirror watcher notices without a refresh.
+    git(&wt.path, &["add", "new.txt"])?;
+    report(&env.paths, &wt.path).await?;
+    expect(
+        &mut sub,
+        "staged via watcher",
+        is_status_for(wt.id, |s| s.staged == 1 && s.untracked == 0),
+    )
+    .await?;
+
+    // A commit moves ahead/behind.
+    git(&wt.path, &["commit", "-q", "-m", "c"])?;
+    report(&env.paths, &wt.path).await?;
+    expect(
+        &mut sub,
+        "ahead=1 via watcher",
+        is_status_for(wt.id, |s| s.ahead == 1 && s.staged == 0),
+    )
+    .await?;
+
+    // Unknown ids are ignored.
+    env.kernel
+        .worktrees
+        .refresh(vec![WorktreeId::new()])
+        .await?;
+    env.kernel.worktrees.touched(WorktreeId::new());
+    Ok(())
+}
+
+#[tokio::test]
+async fn fetch_updates_behind_for_all_worktrees_via_tracking() -> TestResult {
+    let env = Env::new().await?;
+    let src = env.source("repo", 2)?;
+    let project = env.add_project(&src).await?;
+    let a = env.create_wt(project.id).await?.worktree;
+    let b = env.create_wt(project.id).await?.worktree;
+    let mut sub = env.subscribe()?;
+    eventually("initial statuses", || async {
+        env.kernel.worktrees.status(a.id).is_some() && env.kernel.worktrees.status(b.id).is_some()
+    })
+    .await?;
+    // Upstream moves and the mirror fetches; the mirror watcher reports the
+    // ref change, and one tracking refresh covers both worktrees.
+    std::fs::write(src.join("up.txt"), "u")?;
+    git(&src, &["add", "up.txt"])?;
+    git(&src, &["commit", "-q", "-m", "up"])?;
+    fleet_git::mirror::fetch(
+        &env.kernel.deps.git,
+        &project.mirror_path,
+        fleet_git::Priority::Interactive,
+    )
+    .await?;
+    fake(&env.paths).refs_changed(&project.mirror_path).await;
+    // Their events may arrive in any order.
+    let mut waiting = vec![a.id, b.id];
+    while !waiting.is_empty() {
+        let ev = expect(
+            &mut sub,
+            "behind=1",
+            |e| matches!(e, EventBody::WorktreeStatus { status, .. } if status.behind == 1),
+        )
+        .await?;
+        if let EventBody::WorktreeStatus { id, .. } = &*ev {
+            waiting.retain(|w| w != id);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn remove_clean_worktree() -> TestResult {
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 2)?).await?;
+    let wt = env.create_wt(project.id).await?.worktree;
+    let mut sub = env.subscribe()?;
+
+    env.kernel.worktrees.remove(wt.id, false).await?;
+    let ev = expect(
+        &mut sub,
+        "Removing",
+        |e| matches!(e, EventBody::WorktreeUpserted(w) if w.id == wt.id),
+    )
+    .await?;
+    assert!(
+        matches!(&*ev, EventBody::WorktreeUpserted(w) if matches!(w.state, WorktreeState::Removing { .. }))
+    );
+    expect(&mut sub, "WorktreeRemoved", |e| {
+        matches!(e, EventBody::WorktreeRemoved { id, project: p } if *id == wt.id && *p == project.id)
+    })
+    .await?;
+
+    assert!(!wt.path.exists());
+    assert_eq!(
+        code(env.kernel.worktrees.get(wt.id).await),
+        ErrorCode::NotFound
+    );
+    assert_eq!(env.kernel.worktrees.count(), 0);
+    assert_eq!(env.kernel.worktrees.status(wt.id), None);
+    let listed = env
+        .kernel
+        .worktrees
+        .list(None, PageRequest::default())
+        .await?;
+    assert_eq!(listed.items.len(), 0);
+    assert_eq!(
+        code(env.kernel.worktrees.remove(wt.id, false).await),
+        ErrorCode::NotFound
+    );
+    eventually("trash reaped", || async { dir_is_empty(&env.paths.trash) }).await?;
+    // The debounced prune drops the stale admin entry; the branch stays.
+    eventually("admin entry pruned", || async {
+        git(&project.mirror_path, &["worktree", "list", "--porcelain"])
+            .is_ok_and(|o| !o.contains("worktree ") || o.matches("worktree ").count() == 1)
+    })
+    .await?;
+    git(
+        &project.mirror_path,
+        &[
+            "rev-parse",
+            "--verify",
+            &format!("refs/heads/{}", wt.branch),
+        ],
+    )?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn remove_dirty_worktree_needs_force() -> TestResult {
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 2)?).await?;
+    let wt = env.create_wt(project.id).await?.worktree;
+
+    std::fs::write(wt.path.join("precious.txt"), "work in progress")?;
+    // No refresh: the check must use fresh git state, not the cache.
+    let r = env.kernel.worktrees.remove(wt.id, false).await;
+    assert_eq!(code(r), ErrorCode::Conflict);
+    assert!(wt.path.join("precious.txt").exists(), "nothing was touched");
+    assert_eq!(
+        env.kernel.worktrees.get(wt.id).await?.state,
+        WorktreeState::Ready
+    );
+
+    env.kernel.worktrees.remove(wt.id, true).await?;
+    assert!(!wt.path.exists());
+    assert_eq!(
+        code(env.kernel.worktrees.get(wt.id).await),
+        ErrorCode::NotFound
+    );
+
+    // Re-creating with the same slug right after removal works (the pending
+    // prune is flushed before `git worktree add`).
+    let again = env
+        .kernel
+        .worktrees
+        .create(
+            &Env::ctx(None),
+            project.id,
+            Some(wt.slug.clone()),
+            None,
+            Some("fleet/again".into()),
+        )
+        .await?;
+    assert_eq!(again.worktree.path, wt.path);
+    Ok(())
+}
+
+#[tokio::test]
+async fn list_pages_across_projects() -> TestResult {
+    let env = Env::new().await?;
+    let p1 = env.add_project(&env.source("one", 1)?).await?;
+    let p2 = env.add_project(&env.source("two", 1)?).await?;
+    let mut expected = Vec::new();
+    for p in [&p1, &p2, &p1, &p2, &p2] {
+        expected.push(env.create_wt(p.id).await?.worktree.id);
+    }
+    let mut seen = Vec::new();
+    let mut after = None;
+    let mut pages = 0;
+    loop {
+        let page = env
+            .kernel
+            .worktrees
+            .list(None, PageRequest { limit: 2, after })
+            .await?;
+        pages += 1;
+        seen.extend(page.items.iter().map(|e| e.worktree.id));
+        match page.next {
+            Some(next) => after = Some(next),
+            None => break,
+        }
+    }
+    assert_eq!(pages, 3, "5 rows in pages of 2");
+    expected.sort();
+    seen.sort();
+    assert_eq!(seen, expected, "every row exactly once");
+
+    // Exactly-full last page ends cleanly.
+    let page = env
+        .kernel
+        .worktrees
+        .list(None, PageRequest::first(5))
+        .await?;
+    assert_eq!((page.items.len(), page.next), (5, None));
+    let bad = env
+        .kernel
+        .worktrees
+        .list(
+            None,
+            PageRequest {
+                limit: 5,
+                after: Some("garbage".into()),
+            },
+        )
+        .await;
+    assert_eq!(code(bad), ErrorCode::InvalidRequest);
+    Ok(())
+}
+
+#[tokio::test]
+async fn crash_recovery_settles_interrupted_work_and_reaps_trash() -> TestResult {
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 2)?).await?;
+    let keep = env.create_wt(project.id).await?.worktree;
+    let finishing = env.create_wt(project.id).await?.worktree;
+    let complete = env.create_wt(project.id).await?.worktree;
+    eventually("statuses", || async {
+        env.kernel.worktrees.status(complete.id).is_some()
+    })
+    .await?;
+
+    // Simulate a crash: rows frozen mid-flight, written straight to the store.
+    let wt_dir = env
+        .paths
+        .worktrees
+        .canonicalize()?
+        .join(project.slug.as_str());
+    let ghost = fleet_core::model::Worktree {
+        id: WorktreeId::new(),
+        slug: Slug::parse("ghost").expect("slug"),
+        branch: "fleet/ghost".into(),
+        path: wt_dir.join("ghost"),
+        state: WorktreeState::Creating {
+            op: fleet_core::OperationId::new(),
+        },
+        ..keep.clone()
+    };
+    let partial = fleet_core::model::Worktree {
+        id: WorktreeId::new(),
+        slug: Slug::parse("partial").expect("slug"),
+        branch: "fleet/partial".into(),
+        path: wt_dir.join("partial"),
+        state: WorktreeState::Creating {
+            op: fleet_core::OperationId::new(),
+        },
+        ..keep.clone()
+    };
+    std::fs::create_dir_all(partial.path.join("sub"))?;
+    std::fs::write(partial.path.join("sub/half.txt"), "half")?;
+    let removing = fleet_core::model::Worktree {
+        state: WorktreeState::Removing {
+            op: fleet_core::OperationId::new(),
+        },
+        ..finishing.clone()
+    };
+    let completed = fleet_core::model::Worktree {
+        state: WorktreeState::Creating {
+            op: fleet_core::OperationId::new(),
+        },
+        ..complete.clone()
+    };
+    for w in [&ghost, &partial, &removing, &completed] {
+        env.kernel
+            .deps
+            .store
+            .write(fleet_store::WriteCmd::UpsertWorktree(w.clone()))
+            .await?;
+    }
+    // Trash left behind by a crashed removal.
+    let leftover = env.paths.trash.join("leftover-checkout");
+    std::fs::create_dir_all(leftover.join("deep/er"))?;
+    std::fs::write(leftover.join("deep/er/f"), "x")?;
+
+    env.kernel.shutdown().await;
+    let paths = env.paths.clone();
+    drop(env.kernel);
+    let kernel = open(
+        &paths,
+        DaemonConfig {
+            fetch_interval: Duration::from_hours(24),
+            ..DaemonConfig::default()
+        },
+    )
+    .await?;
+
+    let state_of = |id| {
+        let kernel = Arc::clone(&kernel);
+        async move { kernel.worktrees.get(id).await.map(|w| w.state) }
+    };
+    // Creating, no checkout -> Failed("interrupted").
+    eventually("ghost failed", || async {
+        matches!(state_of(ghost.id).await, Ok(WorktreeState::Failed { reason }) if reason == "interrupted")
+    })
+    .await?;
+    // Creating with a partial dir -> Failed, partial dir deleted.
+    eventually("partial failed", || async {
+        matches!(state_of(partial.id).await, Ok(WorktreeState::Failed { .. }))
+    })
+    .await?;
+    assert!(!partial.path.exists(), "partial checkout cleaned up");
+    // Creating but the checkout is complete and registered -> Ready.
+    eventually("complete ready", || async {
+        matches!(state_of(complete.id).await, Ok(WorktreeState::Ready))
+    })
+    .await?;
+    // Removing -> removal finished: row gone, checkout gone.
+    eventually("removal finished", || async {
+        matches!(state_of(finishing.id).await, Err(e) if e.code == ErrorCode::NotFound)
+    })
+    .await?;
+    assert!(!finishing.path.exists());
+    // Untouched Ready worktree stays Ready; trash reaped.
+    assert_eq!(state_of(keep.id).await?, WorktreeState::Ready);
+    eventually("trash reaped", || async {
+        !leftover.exists() && dir_is_empty(&paths.trash)
+    })
+    .await?;
+    assert_eq!(
+        kernel.worktrees.count(),
+        4,
+        "keep + complete + failed ghost and partial"
+    );
+    // Failed rows can be cleaned up like any other.
+    for id in [ghost.id, partial.id] {
+        kernel.worktrees.remove(id, false).await?;
+    }
+    assert_eq!(kernel.worktrees.count(), 2, "keep + complete");
+    Ok(())
+}
+
+/// Recovery and removal only ever touch the directory fleet allocated for an
+/// owned row: an attached checkout is the user's, and a row whose path points
+/// somewhere else (a damaged store) loses its row but never its directory.
+#[tokio::test]
+async fn recovery_never_trashes_attached_or_foreign_directories() -> TestResult {
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 2)?).await?;
+    let base = env.create_wt(project.id).await?.worktree;
+    let foreign = tempfile::tempdir()?;
+    let user_checkout = foreign.path().canonicalize()?.join("users-checkout");
+    let stray = foreign.path().canonicalize()?.join("stray");
+    for dir in [&user_checkout, &stray] {
+        std::fs::create_dir_all(dir)?;
+        std::fs::write(dir.join("precious.txt"), "mine")?;
+    }
+    let removing = || WorktreeState::Removing {
+        op: fleet_core::OperationId::new(),
+    };
+    // An attached row frozen mid-removal (it can never legitimately be).
+    let attached = fleet_core::model::Worktree {
+        id: WorktreeId::new(),
+        slug: Slug::parse("attached-ghost").expect("slug"),
+        branch: "main".into(),
+        path: user_checkout.clone(),
+        state: removing(),
+        origin: fleet_core::model::WorktreeOrigin::Attached,
+        ..base.clone()
+    };
+    // An owned row whose path is not the directory fleet allocated for it.
+    let misplaced = fleet_core::model::Worktree {
+        id: WorktreeId::new(),
+        slug: Slug::parse("misplaced").expect("slug"),
+        branch: "fleet/misplaced".into(),
+        path: stray.clone(),
+        state: removing(),
+        ..base.clone()
+    };
+    // Same, frozen mid-create: the partial-checkout cleanup must not delete it.
+    let misplaced_create = fleet_core::model::Worktree {
+        id: WorktreeId::new(),
+        slug: Slug::parse("misplaced-create").expect("slug"),
+        branch: "fleet/misplaced-create".into(),
+        path: stray.clone(),
+        state: WorktreeState::Creating {
+            op: fleet_core::OperationId::new(),
+        },
+        ..base.clone()
+    };
+    for w in [&attached, &misplaced, &misplaced_create] {
+        env.kernel
+            .deps
+            .store
+            .write(fleet_store::WriteCmd::UpsertWorktree(w.clone()))
+            .await?;
+    }
+    env.kernel.shutdown().await;
+    let paths = env.paths.clone();
+    drop(env.kernel);
+    let kernel = open(
+        &paths,
+        DaemonConfig {
+            fetch_interval: Duration::from_hours(24),
+            ..DaemonConfig::default()
+        },
+    )
+    .await?;
+    let state_of = |id| {
+        let kernel = Arc::clone(&kernel);
+        async move { kernel.worktrees.get(id).await.map(|w| w.state) }
+    };
+    // The misplaced removal finishes (its row goes) without touching the dir;
+    // the misplaced create is settled as failed, dir untouched.
+    eventually("misplaced removal settled", || async {
+        matches!(state_of(misplaced.id).await, Err(e) if e.code == ErrorCode::NotFound)
+    })
+    .await?;
+    eventually("misplaced create settled", || async {
+        matches!(
+            state_of(misplaced_create.id).await,
+            Ok(WorktreeState::Failed { .. })
+        )
+    })
+    .await?;
+    // Give recovery time to have (not) done anything to the attached row.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        kernel.worktrees.get(attached.id).await.is_ok(),
+        "an attached row is left alone"
+    );
+    for dir in [&user_checkout, &stray] {
+        assert!(
+            dir.join("precious.txt").exists(),
+            "{} survived",
+            dir.display()
+        );
+    }
+    // And the same guard holds for an explicit removal of an attached row.
+    let err = kernel
+        .worktrees
+        .remove(attached.id, true)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidRequest);
+    assert!(user_checkout.join("precious.txt").exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn restart_reloads_index_and_restarts_status_tracking() -> TestResult {
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 2)?).await?;
+    let wt = env.create_wt(project.id).await?.worktree;
+    env.kernel.shutdown().await;
+    let paths = env.paths.clone();
+    drop(env.kernel);
+    // The worktree changes while the daemon is down: its index moves. (An
+    // untracked file would not do: the status snapshot deliberately does not
+    // notice edits to work-tree contents, and whether it adopts the saved
+    // status or rescans depends on how long after creating the worktree the
+    // first scan started, which is a matter of machine load. A moved index
+    // is always noticed, whichever way.)
+    std::fs::write(wt.path.join("dirty.txt"), "d")?;
+    git(&wt.path, &["add", "dirty.txt"])?;
+
+    let kernel = open(
+        &paths,
+        DaemonConfig {
+            fetch_interval: Duration::from_hours(24),
+            ..DaemonConfig::default()
+        },
+    )
+    .await?;
+    // The initial background pass discovers the change by itself.
+    eventually("initial pass", || async {
+        kernel
+            .worktrees
+            .status(wt.id)
+            .is_some_and(|s| s.staged == 1)
+    })
+    .await?;
+    assert_eq!(kernel.worktrees.count(), 1);
+    // And the watcher is live again: a commit shows up as ahead=1.
+    let mut sub = kernel
+        .bus()
+        .subscribe(SubscriptionFilter::default(), None)
+        .map_err(|e| format!("{e:?}"))?;
+    git(&wt.path, &["commit", "-q", "-m", "c"])?;
+    report(&paths, &wt.path).await?;
+    expect(&mut sub, "ahead=1", is_status_for(wt.id, |s| s.ahead == 1)).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn hundred_worktrees_created_concurrently() -> TestResult {
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 20)?).await?;
+
+    let started = Instant::now();
+    let results = futures::future::join_all((0..N).map(|_| env.create_wt(project.id))).await;
+    let created = started.elapsed();
+    let mut ids = Vec::new();
+    for r in results {
+        ids.push(r?.worktree);
+    }
+    eprintln!(
+        "created {N} worktrees concurrently in {created:?} ({:?}/wt)",
+        created / 100
+    );
+
+    let mut paths: Vec<_> = ids.iter().map(|w| w.path.clone()).collect();
+    paths.sort();
+    paths.dedup();
+    assert_eq!(paths.len(), N, "unique paths");
+    assert!(
+        ids.iter()
+            .all(|w| w.state == WorktreeState::Ready && w.path.join("README").exists())
+    );
+    assert_eq!(env.kernel.worktrees.count(), N as u64);
+    let listed = git(&project.mirror_path, &["worktree", "list", "--porcelain"])?;
+    assert_eq!(
+        listed.matches("\nworktree ").count() + 1,
+        N + 1,
+        "git agrees (+bare)"
+    );
+
+    // Every worktree gets a status through the bounded scheduler.
+    let t = Instant::now();
+    eventually("all statuses", || async {
+        ids.iter()
+            .all(|w| env.kernel.worktrees.status(w.id).is_some())
+    })
+    .await?;
+    eprintln!("{N} initial statuses after +{:?}", t.elapsed());
+
+    // Paging covers everything.
+    let (mut seen, mut after) = (0, None);
+    loop {
+        let page = env
+            .kernel
+            .worktrees
+            .list(Some(project.id), PageRequest { limit: 40, after })
+            .await?;
+        seen += page.items.len();
+        assert!(page.items.iter().all(|e| e.status.is_some() || seen < N));
+        match page.next {
+            Some(n) => after = Some(n),
+            None => break,
+        }
+    }
+    assert_eq!(seen, N);
+
+    // Removal storm: concurrent removes, one debounced prune.
+    let t = Instant::now();
+    let results =
+        futures::future::join_all(ids.iter().map(|w| env.kernel.worktrees.remove(w.id, false)))
+            .await;
+    for r in results {
+        r?;
+    }
+    eprintln!("removed {N} worktrees concurrently in {:?}", t.elapsed());
+    assert_eq!(env.kernel.worktrees.count(), 0);
+    eventually("admin entries pruned", || async {
+        git(&project.mirror_path, &["worktree", "list", "--porcelain"])
+            .is_ok_and(|o| o.matches("worktree ").count() == 1)
+    })
+    .await?;
+    eventually("trash reaped", || async { dir_is_empty(&env.paths.trash) }).await?;
+    Ok(())
+}
+
+// ---- Gate 2a fixes ----------------------------------------------------------
+
+/// Statuses with the observation time blanked, for equality across restarts.
+fn same_status(
+    a: &fleet_core::model::WorktreeStatus,
+    b: &fleet_core::model::WorktreeStatus,
+) -> bool {
+    let blank = |s: &fleet_core::model::WorktreeStatus| fleet_core::model::WorktreeStatus {
+        observed_at: None,
+        ..s.clone()
+    };
+    blank(a) == blank(b)
+}
+
+async fn kv_get(env_kernel: &Kernel, key: String) -> TestResult<Option<Vec<u8>>> {
+    Ok(env_kernel
+        .deps
+        .store
+        .read(move |conn| fleet_store::kv::get(conn, &key))
+        .await?)
+}
+
+/// [`restart`], with every git call of the new daemon recorded.
+async fn restart_logged(env: Env) -> TestResult<(Arc<Kernel>, Paths, TempDir, common::GitLog)> {
+    let log = common::GitLog::install(&env.root)?;
+    env.kernel.shutdown().await;
+    let Env {
+        _tmp: tmp,
+        paths,
+        kernel,
+        ..
+    } = env;
+    drop(kernel);
+    let reopened = open(
+        &paths,
+        DaemonConfig {
+            fetch_interval: Duration::from_hours(24),
+            git_bin: Some(log.wrapper.clone()),
+            ..DaemonConfig::default()
+        },
+    )
+    .await?;
+    Ok((reopened, paths, tmp, log))
+}
+
+/// Reopens the daemon on the same `$FLEET_HOME`.
+async fn restart(env: Env) -> TestResult<(Arc<Kernel>, Paths, TempDir)> {
+    env.kernel.shutdown().await;
+    let Env {
+        _tmp: tmp,
+        paths,
+        kernel,
+        ..
+    } = env;
+    drop(kernel);
+    let reopened = open(
+        &paths,
+        DaemonConfig {
+            fetch_interval: Duration::from_hours(24),
+            ..DaemonConfig::default()
+        },
+    )
+    .await?;
+    Ok((reopened, paths, tmp))
+}
+
+// #1 (removal side) ------------------------------------------------------------
+
+#[tokio::test]
+async fn a_held_lease_refuses_a_plain_removal_and_draining_refuses_leases() -> TestResult {
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 2)?).await?;
+    let wt = env.create_wt(project.id).await?.worktree;
+    let svc = &env.kernel.worktrees;
+
+    let lease = svc.lease(wt.id)?;
+    let second = svc.lease(wt.id)?;
+    assert_eq!((lease.id(), lease.path()), (wt.id, wt.path.as_path()));
+    assert_eq!(svc.lease_count(wt.id), 2);
+
+    // Held leases refuse a non-forced removal, name the count, and leave
+    // neither a half-removed worktree nor a draining mark behind.
+    let err = svc.remove(wt.id, false).await.expect_err("in use");
+    assert_eq!(err.code, ErrorCode::Conflict);
+    assert!(err.message.contains("2 sessions"), "{}", err.message);
+    assert!(wt.path.exists());
+    assert_eq!(svc.get(wt.id).await?.state, WorktreeState::Ready);
+    drop(second);
+    let third = svc.lease(wt.id)?; // not draining after the refusal
+    drop(third);
+    let err = svc.remove(wt.id, false).await.expect_err("still one lease");
+    assert!(err.message.contains("1 session;"), "{}", err.message);
+
+    // Leases are released on drop; then the removal goes through.
+    drop(lease);
+    assert_eq!(svc.lease_count(wt.id), 0);
+    svc.remove(wt.id, false).await?;
+    assert_eq!(code(svc.lease(wt.id)), ErrorCode::NotFound);
+    Ok(())
+}
+
+#[tokio::test]
+async fn draining_refuses_new_leases_and_refused_removals_keep_the_callers_mark() -> TestResult {
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 2)?).await?;
+    let wt = env.create_wt(project.id).await?.worktree;
+    let svc = &env.kernel.worktrees;
+
+    svc.set_draining(wt.id, true)?;
+    assert_eq!(code(svc.lease(wt.id)), ErrorCode::Conflict);
+    svc.set_draining(wt.id, false)?;
+    let lease = svc.lease(wt.id)?;
+
+    // The caller (kernel force path) drains, then a plain removal is refused
+    // by the lease: the caller's mark must survive the refusal.
+    svc.set_draining(wt.id, true)?;
+    assert_eq!(code(svc.remove(wt.id, false).await), ErrorCode::Conflict);
+    assert_eq!(
+        code(svc.lease(wt.id)),
+        ErrorCode::Conflict,
+        "still draining"
+    );
+
+    // A dirty tree refuses too (after the lease check) and also leaves the
+    // caller's mark alone ...
+    drop(lease);
+    std::fs::write(wt.path.join("dirty.txt"), "d")?;
+    assert_eq!(code(svc.remove(wt.id, false).await), ErrorCode::Conflict);
+    assert_eq!(
+        code(svc.lease(wt.id)),
+        ErrorCode::Conflict,
+        "still draining"
+    );
+    // ... whereas a mark that only the removal set is cleared again.
+    svc.set_draining(wt.id, false)?;
+    assert_eq!(
+        code(svc.remove(wt.id, false).await),
+        ErrorCode::Conflict,
+        "dirty"
+    );
+    drop(svc.lease(wt.id)?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn forced_removal_proceeds_once_the_sessions_are_gone() -> TestResult {
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 2)?).await?;
+    let wt = env.create_wt(project.id).await?.worktree;
+    let svc = &env.kernel.worktrees;
+    std::fs::write(wt.path.join("wip.txt"), "wip")?;
+
+    // Kernel force path: drain, stop sessions (drop their leases), remove.
+    let lease = svc.lease(wt.id)?;
+    svc.set_draining(wt.id, true)?;
+    assert_eq!(code(svc.lease(wt.id)), ErrorCode::Conflict);
+    drop(lease);
+    svc.remove(wt.id, true).await?;
+    assert!(!wt.path.exists());
+    assert_eq!(svc.count(), 0);
+    assert_eq!(svc.lease_count(wt.id), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn leases_racing_removals_never_survive_a_successful_removal() -> TestResult {
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 2)?).await?;
+    for _ in 0..8 {
+        let wt = env.create_wt(project.id).await?.worktree;
+        let svc = Arc::clone(&env.kernel.worktrees);
+        let leasers: Vec<_> = (0..16)
+            .map(|_| {
+                let svc = Arc::clone(&svc);
+                tokio::spawn(async move {
+                    tokio::task::yield_now().await;
+                    svc.lease(wt.id).ok()
+                })
+            })
+            .collect();
+        let removal = svc.remove(wt.id, false).await;
+        let mut held = Vec::new();
+        for l in leasers {
+            held.extend(l.await?);
+        }
+        if removal.is_ok() {
+            // Removal won the race: no lease may have been granted after the
+            // check, so any lease we hold predates it -- impossible, since a
+            // held lease refuses the removal.
+            assert!(held.is_empty(), "{} leases outlived a removal", held.len());
+        } else {
+            assert_eq!(removal.expect_err("refused").code, ErrorCode::Conflict);
+            assert!(!held.is_empty());
+            drop(held);
+            svc.remove(wt.id, false).await?;
+        }
+    }
+    Ok(())
+}
+
+// #4: retried idempotent create after a crash ------------------------------------
+
+/// Rewinds a finished keyed create to its mid-flight state, as a crash
+/// between the two phases would leave it: ledger `Running`, row `Creating`.
+async fn rewind_create(kernel: &Kernel, key: &str, wt: &fleet_core::model::Worktree) -> TestResult {
+    let ledger_key = format!("worktree.create:{key}");
+    let op = kernel
+        .deps
+        .store
+        .read(move |conn| fleet_store::operations::by_idempotency_key(conn, &ledger_key))
+        .await?
+        .ok_or("no ledger row")?;
+    let running = fleet_store::Operation {
+        state: fleet_store::OperationState::Running,
+        ..op.clone()
+    };
+    let creating = fleet_core::model::Worktree {
+        state: WorktreeState::Creating { op: op.id },
+        ..wt.clone()
+    };
+    kernel
+        .deps
+        .store
+        .write(fleet_store::WriteCmd::Batch(vec![
+            fleet_store::WriteCmd::UpsertOperation(running),
+            fleet_store::WriteCmd::UpsertWorktree(creating),
+        ]))
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn retried_create_after_a_crash_adopts_the_complete_checkout() -> TestResult {
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 2)?).await?;
+    let ctx = Env::ctx(Some("crashy"));
+    let wt = env
+        .kernel
+        .worktrees
+        .create(&ctx, project.id, None, None, None)
+        .await?
+        .worktree;
+    rewind_create(&env.kernel, "crashy", &wt).await?;
+
+    let (kernel, _paths, _tmp) = restart(env).await?;
+    // The client retries immediately, racing boot recovery.
+    let again = kernel
+        .worktrees
+        .create(&ctx, project.id, None, None, None)
+        .await?;
+    assert_eq!(again.worktree.id, wt.id, "same worktree, not a duplicate");
+    assert_eq!(again.worktree.state, WorktreeState::Ready);
+    assert_eq!(kernel.worktrees.count(), 1);
+    let dirs = std::fs::read_dir(wt.path.parent().expect("parent"))?.count();
+    assert_eq!(dirs, 1, "one checkout on disk");
+    Ok(())
+}
+
+#[tokio::test]
+async fn retried_create_after_a_crash_without_a_checkout_creates_afresh() -> TestResult {
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 2)?).await?;
+    let ctx = Env::ctx(Some("ghosty"));
+    let wt = env
+        .kernel
+        .worktrees
+        .create(&ctx, project.id, None, None, None)
+        .await?
+        .worktree;
+    rewind_create(&env.kernel, "ghosty", &wt).await?;
+    // The crash happened before git made anything.
+    std::fs::remove_dir_all(&wt.path)?;
+    git(&project.mirror_path, &["worktree", "prune"])?;
+
+    let (kernel, _paths, _tmp) = restart(env).await?;
+    let again = kernel
+        .worktrees
+        .create(&ctx, project.id, None, None, None)
+        .await?;
+    assert_ne!(again.worktree.id, wt.id);
+    assert_eq!(again.worktree.state, WorktreeState::Ready);
+    assert!(again.worktree.path.join("README").exists());
+    assert!(matches!(
+        kernel.worktrees.get(wt.id).await?.state,
+        WorktreeState::Failed { .. }
+    ));
+    // A second retry is now served from the ledger.
+    let third = kernel
+        .worktrees
+        .create(&ctx, project.id, None, None, None)
+        .await?;
+    assert_eq!(third.worktree.id, again.worktree.id);
+    Ok(())
+}
+
+// #5: status snapshot --------------------------------------------------------------
+
+#[tokio::test]
+async fn restart_adopts_the_snapshot_and_rescans_only_changed_worktrees() -> TestResult {
+    const COUNT: usize = 8;
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 4)?).await?;
+    let mut wts = Vec::new();
+    for _ in 0..COUNT {
+        wts.push(env.create_wt(project.id).await?.worktree);
+    }
+    std::fs::write(wts[0].path.join("untracked.txt"), "u")?;
+    // Fingerprints are only trusted once their files are older than the scan.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let ids: Vec<_> = wts.iter().map(|w| w.id).collect();
+    env.kernel.worktrees.refresh(ids.clone()).await?;
+    eventually("rescanned", || async {
+        env.kernel
+            .worktrees
+            .status(wts[0].id)
+            .is_some_and(|s| s.untracked == 1)
+            && ids.iter().all(|id| {
+                env.kernel
+                    .worktrees
+                    .status(*id)
+                    .and_then(|s| s.observed_at)
+                    .is_some_and(|t| t.since(fleet_core::Timestamp(0)) > Duration::ZERO)
+            })
+    })
+    .await?;
+    // The debounced writer saves every worktree with a fingerprint.
+    let key = format!("worktrees.status.v1.{}", project.id);
+    eventually("snapshot saved", || async {
+        kv_get(&env.kernel, key.clone())
+            .await
+            .ok()
+            .flatten()
+            .and_then(|v| serde_json::from_slice::<serde_json::Value>(&v).ok())
+            .is_some_and(|v| v["entries"].as_array().is_some_and(|e| e.len() == COUNT))
+    })
+    .await?;
+    let before: Vec<_> = ids
+        .iter()
+        .map(|id| env.kernel.worktrees.status(*id).expect("status"))
+        .collect();
+
+    // While the daemon is down one worktree changes (its index moves).
+    let kernel_down = Arc::clone(&env.kernel);
+    kernel_down.shutdown().await;
+    drop(kernel_down);
+    std::fs::write(wts[1].path.join("staged.txt"), "s")?;
+    git(&wts[1].path, &["add", "staged.txt"])?;
+    let (kernel, _paths, _tmp, log) = restart_logged(env).await?;
+
+    eventually("changed worktree rescanned", || async {
+        kernel
+            .worktrees
+            .status(wts[1].id)
+            .is_some_and(|s| s.staged == 1)
+    })
+    .await?;
+    // A cold repository may need a plain ref walk before the exact selected
+    // ref can be used in the ahead-behind atom. Only the changed worktree is
+    // scanned (its status and its uncommitted diff: the committed part is
+    // the saved cache, HEAD did not move); the other seven are adopted
+    // without status or diff processes.
+    let calls = log.settled("for-each-ref").await?;
+    assert!(
+        (1..=2).contains(calls.get("for-each-ref").unwrap_or(&0))
+            && calls.get("status") == Some(&1)
+            && calls.get("diff") == Some(&1)
+            && calls.len() == 3,
+        "only the changed worktree is scanned, with a repository-wide ref read:\n{}",
+        log.raw()
+    );
+    assert_eq!(
+        log.dirs_of("status").keys().collect::<Vec<_>>(),
+        vec![&wts[1].path],
+        "{}",
+        log.raw()
+    );
+    for (i, id) in ids.iter().enumerate() {
+        let now = kernel.worktrees.status(*id).expect("status after restart");
+        if i != 1 {
+            assert!(
+                same_status(&before[i], &now),
+                "{i}: {:?} vs {now:?}",
+                before[i]
+            );
+        }
+    }
+    assert_eq!(
+        kernel.worktrees.status(wts[0].id).map(|s| s.untracked),
+        Some(1)
+    );
+    Ok(())
+}
+
+/// Statuses are adopted from the snapshot before the mirror watcher is up
+/// again. A change made in between is caught when the fingerprints are read
+/// again once the watchers run, so it is reported without waiting for the
+/// next refresh. (Here the watcher takes four seconds to come up, longer than
+/// the daemon waits for it, and nothing ever reports the change to it.)
+#[tokio::test]
+async fn a_change_right_after_a_restart_is_reported_for_owned_worktrees() -> TestResult {
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 4)?).await?;
+    let wt = env.create_wt(project.id).await?.worktree;
+    // Fingerprints are only trusted once their files are older than the scan.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    env.kernel.worktrees.refresh(vec![wt.id]).await?;
+    let key = format!("worktrees.status.v1.{}", project.id);
+    eventually("snapshot saved", || async {
+        kv_get(&env.kernel, key.clone())
+            .await
+            .ok()
+            .flatten()
+            .and_then(|v| serde_json::from_slice::<serde_json::Value>(&v).ok())
+            .is_some_and(|v| v["entries"].as_array().is_some_and(|e| e.len() == 1))
+    })
+    .await?;
+
+    fake(&env.paths).set_start_delay(Duration::from_secs(4));
+    let (kernel, _paths, _tmp) = restart(env).await?;
+    eventually("status adopted", || async {
+        kernel.worktrees.status(wt.id).is_some()
+    })
+    .await?;
+    let mut sub = kernel
+        .bus()
+        .subscribe(SubscriptionFilter::default(), None)
+        .expect("subscribe");
+    std::fs::write(wt.path.join("staged.txt"), "s")?;
+    git(&wt.path, &["add", "staged.txt"])?;
+    expect(
+        &mut sub,
+        "staged right after the restart",
+        is_status_for(wt.id, |s| s.staged == 1),
+    )
+    .await?;
+    Ok(())
+}
+
+/// A mirror watcher whose start-up probe gave up (three dead streams, or
+/// nothing heard in the time allowed) is a watcher that may be dead, and nothing
+/// would ever rescan the mirror. The daemon re-reads its worktrees' fingerprints
+/// (stats only) on a schedule until the stream is known to deliver.
+#[tokio::test]
+async fn a_mirror_whose_stream_is_not_proven_is_swept() -> TestResult {
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 4)?).await?;
+    let wt = env.create_wt(project.id).await?.worktree;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    env.kernel.worktrees.refresh(vec![wt.id]).await?;
+    let key = format!("worktrees.status.v1.{}", project.id);
+    eventually("snapshot saved", || async {
+        kv_get(&env.kernel, key.clone())
+            .await
+            .ok()
+            .flatten()
+            .and_then(|v| serde_json::from_slice::<serde_json::Value>(&v).ok())
+            .is_some_and(|v| v["entries"].as_array().is_some_and(|e| e.len() == 1))
+    })
+    .await?;
+
+    // The stream is up, but nothing proved it: it never delivers here.
+    fake(&env.paths).set_dead(true);
+    let (kernel, _paths, _tmp) = restart(env).await?;
+    eventually("status adopted", || async {
+        kernel.worktrees.status(wt.id).is_some()
+    })
+    .await?;
+    // Boot's own re-read is long over before the change is made.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let mut sub = kernel
+        .bus()
+        .subscribe(SubscriptionFilter::default(), None)
+        .expect("subscribe");
+    std::fs::write(wt.path.join("staged.txt"), "s")?;
+    git(&wt.path, &["add", "staged.txt"])?;
+    expect(
+        &mut sub,
+        "staged, found by the sweep of an unproven mirror",
+        is_status_for(wt.id, |s| s.staged == 1),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Boot starts every project's watcher together, behind one deadline, not one
+/// after another: setting up an OS watch took seconds under load, and with
+/// hundreds of projects waiting for each in turn would hold boot for minutes.
+#[tokio::test]
+async fn boot_with_many_projects_starts_their_watchers_concurrently() -> TestResult {
+    const PROJECTS: usize = 12;
+    let env = Env::new().await?;
+    let mut wts = Vec::new();
+    for i in 0..PROJECTS {
+        let project = env
+            .add_project(&env.source(&format!("repo{i}"), 2)?)
+            .await?;
+        wts.push(env.create_wt(project.id).await?.worktree);
+    }
+    let paths = env.paths.clone();
+    env.kernel.shutdown().await;
+    let Env {
+        _tmp: tmp, kernel, ..
+    } = env;
+    drop(kernel);
+
+    // Each watcher takes 1.5 s to set up. One after another that is 18 s of
+    // boot; together (eight at a time, behind one 2 s deadline) it is two
+    // rounds.
+    let source = fake(&paths);
+    let started_before = source.started();
+    source.set_start_delay(Duration::from_millis(1500));
+    let began = Instant::now();
+    let kernel = open(
+        &paths,
+        DaemonConfig {
+            fetch_interval: Duration::from_hours(24),
+            ..DaemonConfig::default()
+        },
+    )
+    .await?;
+    eventually("every status adopted", || async {
+        wts.iter().all(|w| kernel.worktrees.status(w.id).is_some())
+    })
+    .await?;
+    let booted = began.elapsed();
+    eventually("every watcher started", || async {
+        source.started() - started_before >= PROJECTS
+    })
+    .await?;
+    assert!(
+        source.peak_concurrent_starts() >= 4,
+        "watchers were started one at a time: at most {} at once",
+        source.peak_concurrent_starts()
+    );
+    assert!(
+        source.peak_concurrent_starts() <= 8,
+        "more than eight watchers were being set up at once: {}",
+        source.peak_concurrent_starts()
+    );
+    assert!(
+        booted < Duration::from_secs(PROJECTS as u64 * 3 / 2),
+        "boot took {booted:?}: it waited for the watchers one by one"
+    );
+    drop(tmp);
+    Ok(())
+}
+
+/// The directories a watcher's start-up probe uses live under `run/`; one
+/// left by a project that no longer exists (removed while the daemon was down)
+/// is swept at boot, and a live project's is left alone.
+#[tokio::test]
+async fn boot_sweeps_control_dirs_of_projects_that_no_longer_exist() -> TestResult {
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 2)?).await?;
+    env.create_wt(project.id).await?;
+    let probes = env.paths.run_dir.join("watch-probe");
+    let live = probes.join(project.id.to_string());
+    let stale = probes.join("a-project-that-was-removed");
+    std::fs::create_dir_all(&live)?;
+    std::fs::create_dir_all(stale.join("inner"))?;
+    std::fs::write(stale.join(".fleet-probe-old-0"), b"")?;
+
+    let (_kernel, _paths, _tmp) = restart(env).await?;
+    eventually("the stale control dir swept", || async { !stale.exists() }).await?;
+    assert!(live.is_dir(), "a live project's control dir is kept");
+    Ok(())
+}
+
+/// A create while boot is still starting hundreds of watchers does not queue
+/// behind them for a slot: interactive starts have slots of their own, so more
+/// than boot's eight can be in progress when a user asks for one.
+#[tokio::test]
+async fn a_create_during_boot_does_not_wait_for_boots_watcher_slots() -> TestResult {
+    const PROJECTS: usize = 20;
+    let env = Env::new().await?;
+    for i in 0..PROJECTS {
+        let project = env
+            .add_project(&env.source(&format!("repo{i}"), 2)?)
+            .await?;
+        env.create_wt(project.id).await?;
+    }
+    let fresh = env.source("fresh", 2)?;
+    let paths = env.paths.clone();
+    env.kernel.shutdown().await;
+    let Env {
+        _tmp: tmp, kernel, ..
+    } = env;
+    drop(kernel);
+
+    // Boot starts its watchers eight at a time. Its first eight are held for
+    // 10 s; once all eight are in progress, the rest start at once. The create's
+    // watcher must then start while boot's eight still hold their slots. The
+    // test waits for that state rather than racing a short start delay.
+    let source = fake(&paths);
+    let started_before = source.started();
+    source.set_start_delay(Duration::from_secs(10));
+    let kernel = open(
+        &paths,
+        DaemonConfig {
+            fetch_interval: Duration::from_hours(24),
+            ..DaemonConfig::default()
+        },
+    )
+    .await?;
+    eventually("boot's eight starts in progress", || async {
+        source.peak_concurrent_starts() >= 8
+    })
+    .await?;
+    source.set_start_delay(Duration::ZERO);
+    let ctx = Env::ctx(None);
+    let project = kernel
+        .projects
+        .add(&ctx, None, ProjectSource::Local { path: fresh }, None)
+        .await?;
+    kernel
+        .worktrees
+        .create(&ctx, project.id, None, None, None)
+        .await?;
+    eventually("every watcher started", || async {
+        source.started() - started_before > PROJECTS
+    })
+    .await?;
+    assert!(
+        source.peak_concurrent_starts() > 8,
+        "the create's watcher waited for boot's slots: at most {} at once",
+        source.peak_concurrent_starts()
+    );
+    drop(tmp);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_stale_or_unreadable_snapshot_means_a_full_rescan() -> TestResult {
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 2)?).await?;
+    let wt = env.create_wt(project.id).await?.worktree;
+    // A real snapshot, with a fingerprint, must exist and be written out
+    // before it is replaced: otherwise the writer's pending save, or the
+    // final one on shutdown, can put a good snapshot back over the garbage
+    // (and a status scanned within 100 ms of the worktree's creation has no
+    // fingerprint to save at all, so there would be nothing to spoil). The
+    // pause makes the fingerprint trustworthy, as in the other snapshot tests.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    env.kernel.worktrees.refresh(vec![wt.id]).await?;
+    let key = format!("worktrees.status.v1.{}", project.id);
+    eventually("snapshot saved", || async {
+        kv_get(&env.kernel, key.clone())
+            .await
+            .ok()
+            .flatten()
+            .and_then(|v| serde_json::from_slice::<serde_json::Value>(&v).ok())
+            .is_some_and(|v| v["entries"].as_array().is_some_and(|e| e.len() == 1))
+    })
+    .await?;
+    env.kernel
+        .deps
+        .store
+        .write(fleet_store::WriteCmd::PutKv {
+            key,
+            value: b"garbage".to_vec(),
+        })
+        .await?;
+    std::fs::write(wt.path.join("later.txt"), "l")?;
+
+    let (kernel, _paths, _tmp) = restart(env).await?;
+    eventually("rescanned", || async {
+        kernel
+            .worktrees
+            .status(wt.id)
+            .is_some_and(|s| s.untracked == 1)
+    })
+    .await
+}
+
+// #6: local commits do not cause mirror-wide tracking refreshes ---------------------
+
+#[tokio::test]
+async fn a_local_commit_costs_one_status_and_no_tracking_scan() -> TestResult {
+    // Every git call of the daemon is logged with where it ran, so the test
+    // can say *which* calls an event caused, not only how many.
+    let logdir = tempfile::tempdir()?;
+    let log = common::GitLog::install(logdir.path())?;
+    let env = Env::with_config(DaemonConfig {
+        fetch_interval: Duration::from_hours(24),
+        git_bin: Some(log.wrapper.clone()),
+        ..DaemonConfig::default()
+    })
+    .await?;
+    let project = env.add_project(&env.source("repo", 2)?).await?;
+    let a = env.create_wt(project.id).await?.worktree;
+    let b = env.create_wt(project.id).await?.worktree;
+    let mut sub = env.subscribe()?;
+    eventually("statuses settled", || async {
+        env.kernel.worktrees.count() == 2
+            && env.kernel.deps.git.stats().in_flight == 0
+            && env.kernel.worktrees.status(a.id).is_some()
+            && env.kernel.worktrees.status(b.id).is_some()
+    })
+    .await?;
+    git_is_quiet(&log, &env.kernel).await?;
+    let before = log.entries().len();
+
+    // The watcher reports the committing worktree, as it does for a commit:
+    // its status and committed diff are refreshed and nothing else is touched.
+    std::fs::write(a.path.join("c.txt"), "c")?;
+    git(&a.path, &["add", "c.txt"])?;
+    git(&a.path, &["commit", "-q", "-m", "c"])?;
+    report(&env.paths, &a.path).await?;
+    expect(&mut sub, "ahead=1", is_status_for(a.id, |s| s.ahead == 1)).await?;
+    git_is_quiet(&log, &env.kernel).await?;
+    assert_eq!(
+        log.entries().split_off(before),
+        vec![
+            (a.path.clone(), "status".to_owned()),
+            (a.path.clone(), "diff".to_owned())
+        ],
+        "one commit costs one scan of its own worktree, and no tracking scan"
+    );
+
+    // A remote ref moving is the other way round: one read of every branch's
+    // tracking for the whole mirror, and no worktree is scanned.
+    let before = log.entries().len();
+    fake(&env.paths).refs_changed(&project.mirror_path).await;
+    // Nothing to wait for in the status (it does not change); wait for the call.
+    let deadline = Instant::now() + WAIT;
+    while log.entries().len() == before {
+        assert!(
+            Instant::now() < deadline,
+            "no tracking read:\n{}",
+            log.raw()
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    git_is_quiet(&log, &env.kernel).await?;
+    let caused: Vec<_> = log
+        .entries()
+        .split_off(before)
+        .into_iter()
+        .map(|(_, n)| n)
+        .collect();
+    assert_eq!(caused, vec!["for-each-ref".to_owned()]);
+    Ok(())
+}
+
+// #17: Failed worktrees, reattaching branches, fetch freshness -----------------------
+
+#[tokio::test]
+async fn removing_a_failed_worktree_clears_its_directory_and_frees_the_slug() -> TestResult {
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 2)?).await?;
+    let keep = env.create_wt(project.id).await?.worktree;
+    let dir = keep.path.parent().expect("parent").to_owned();
+    let failed = fleet_core::model::Worktree {
+        id: WorktreeId::new(),
+        slug: Slug::parse("broken").expect("slug"),
+        branch: "fleet/broken".into(),
+        path: dir.join("broken"),
+        state: WorktreeState::Failed {
+            reason: "disk full".into(),
+        },
+        ..keep.clone()
+    };
+    std::fs::create_dir_all(failed.path.join("sub"))?;
+    std::fs::write(failed.path.join("sub/leftover.txt"), "x")?;
+    env.kernel
+        .deps
+        .store
+        .write(fleet_store::WriteCmd::UpsertWorktree(failed.clone()))
+        .await?;
+    let (kernel, paths, _tmp) = restart(env).await?;
+
+    // The slug is blocked by the leftovers ...
+    let blocked = kernel
+        .worktrees
+        .create(
+            &Env::ctx(None),
+            project.id,
+            Slug::parse("broken"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(code(blocked), ErrorCode::Conflict);
+    // ... until the failed row is removed.
+    kernel.worktrees.remove(failed.id, false).await?;
+    assert!(!failed.path.exists(), "leftovers moved to the trash");
+    eventually("trash reaped", || async { dir_is_empty(&paths.trash) }).await?;
+    let again = kernel
+        .worktrees
+        .create(
+            &Env::ctx(None),
+            project.id,
+            Slug::parse("broken"),
+            None,
+            None,
+        )
+        .await?;
+    assert_eq!(again.worktree.path, failed.path);
+    assert!(again.worktree.path.join("README").exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn removing_a_failed_worktree_never_deletes_directories_it_does_not_own() -> TestResult {
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 2)?).await?;
+    let keep = env.create_wt(project.id).await?.worktree;
+    let elsewhere = env.root.join("precious");
+    std::fs::create_dir_all(&elsewhere)?;
+    std::fs::write(elsewhere.join("f"), "x")?;
+    let failed = fleet_core::model::Worktree {
+        id: WorktreeId::new(),
+        slug: Slug::parse("odd").expect("slug"),
+        branch: "fleet/odd".into(),
+        path: elsewhere.clone(),
+        state: WorktreeState::Failed { reason: "x".into() },
+        ..keep.clone()
+    };
+    env.kernel
+        .deps
+        .store
+        .write(fleet_store::WriteCmd::UpsertWorktree(failed.clone()))
+        .await?;
+    let (kernel, _paths, _tmp) = restart(env).await?;
+    kernel.worktrees.remove(failed.id, false).await?;
+    assert!(elsewhere.join("f").exists(), "foreign directory untouched");
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_existing_branch_without_a_checkout_is_reattached() -> TestResult {
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 2)?).await?;
+    let wt = env
+        .kernel
+        .worktrees
+        .create(&Env::ctx(None), project.id, Slug::parse("foo"), None, None)
+        .await?
+        .worktree;
+    std::fs::write(wt.path.join("work.txt"), "kept")?;
+    git(&wt.path, &["add", "work.txt"])?;
+    git(&wt.path, &["commit", "-q", "-m", "work"])?;
+    env.kernel.worktrees.remove(wt.id, false).await?;
+
+    // `rm foo` then `new foo`: the branch (and its commit) is still there,
+    // and the removal's prune is still pending -- reattaching flushes it.
+    let again = env
+        .kernel
+        .worktrees
+        .create(
+            &Env::ctx(None),
+            project.id,
+            Slug::parse("foo"),
+            None,
+            Some(wt.branch.clone()),
+        )
+        .await?
+        .worktree;
+    assert_eq!(again.branch, wt.branch);
+    assert_eq!(again.state, WorktreeState::Ready);
+    assert_eq!(
+        std::fs::read_to_string(again.path.join("work.txt"))?,
+        "kept"
+    );
+    assert_eq!(
+        git(&again.path, &["rev-parse", "--abbrev-ref", "HEAD"])?,
+        wt.branch.as_str()
+    );
+
+    // Checked out elsewhere: still a conflict, and nothing is left behind.
+    let dup = env
+        .kernel
+        .worktrees
+        .create(
+            &Env::ctx(None),
+            project.id,
+            Slug::parse("bar"),
+            None,
+            Some(wt.branch.clone()),
+        )
+        .await;
+    assert_eq!(code(dup), ErrorCode::Conflict);
+    // A base only makes sense for a new branch.
+    env.kernel.worktrees.remove(again.id, false).await?;
+    let with_base = env
+        .kernel
+        .worktrees
+        .create(
+            &Env::ctx(None),
+            project.id,
+            Slug::parse("baz"),
+            Some("main".into()),
+            Some(wt.branch.clone()),
+        )
+        .await;
+    assert_eq!(code(with_base), ErrorCode::InvalidRequest);
+    assert_eq!(
+        env.kernel.worktrees.count(),
+        0,
+        "failed requests leave no rows"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn fetch_freshness_is_persisted_updated_and_removed_with_the_project() -> TestResult {
+    let env = Env::with_config(DaemonConfig {
+        fetch_interval: Duration::from_millis(300),
+        ..DaemonConfig::default()
+    })
+    .await?;
+    let src = env.source("repo", 1)?;
+    let project = env.add_project(&src).await?;
+    let key = format!("project.fetch.v1.{}", project.id);
+    let last_ok = |bytes: Vec<u8>| -> i64 {
+        serde_json::from_slice::<serde_json::Value>(&bytes)
+            .map_or(0, |v| v["last_ok"].as_i64().unwrap_or(0))
+    };
+    let first = last_ok(
+        kv_get(&env.kernel, key.clone())
+            .await?
+            .ok_or("no freshness after add")?,
+    );
+    assert!(first > 0);
+    eventually("freshness advances with fetches", || async {
+        kv_get(&env.kernel, key.clone())
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|b| last_ok(b) > first)
+    })
+    .await?;
+    env.kernel.projects.remove(project.id).await?;
+    assert!(kv_get(&env.kernel, key).await?.is_none());
+    Ok(())
+}
+
+// #18 -----------------------------------------------------------------------------
+
+#[tokio::test]
+async fn both_services_share_one_reaper() -> TestResult {
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 2)?).await?;
+    let wt = env.create_wt(project.id).await?.worktree;
+    let shared = fleet_git::Reaper::shared(&env.paths.trash, 2);
+    env.kernel.worktrees.remove(wt.id, false).await?;
+    eventually("worktree trash reaped", || async {
+        shared.stats().deleted_total >= 1
+    })
+    .await?;
+    let after_worktree = shared.stats().deleted_total;
+    env.kernel.projects.remove(project.id).await?;
+    eventually("mirror trash reaped", || async {
+        shared.stats().deleted_total > after_worktree
+    })
+    .await
+}
+
+#[tokio::test]
+async fn project_removal_racing_creates_ends_cleanly() -> TestResult {
+    let env = Env::new().await?;
+    let src = env.source("repo", 1)?;
+    for round in 0..6 {
+        let project = env.add_project(&src).await?;
+        let (created, removed) = tokio::join!(env.create_wt(project.id), async {
+            tokio::time::sleep(Duration::from_millis(5 * round)).await;
+            env.kernel.projects.remove(project.id).await
+        });
+        match (created, removed) {
+            // Create won: the project still has its worktree.
+            (Ok(wt), Err(e)) => {
+                assert_eq!(e.code, ErrorCode::Conflict, "{e:?}");
+                env.kernel.worktrees.remove(wt.worktree.id, true).await?;
+                env.kernel.projects.remove(project.id).await?;
+            }
+            // Remove won: create is told the project is gone -- not a slug
+            // conflict.
+            (Err(e), Ok(())) => assert_eq!(e.code, ErrorCode::NotFound, "{e:?}"),
+            (Ok(wt), Ok(())) => panic!("removed a project with a live worktree {wt:?}"),
+            (Err(c), Err(r)) => panic!("both failed: {c:?} / {r:?}"),
+        }
+        assert!(
+            !project.mirror_path.exists(),
+            "round {round}: mirror resurrected at {}",
+            project.mirror_path.display()
+        );
+        assert_eq!(env.kernel.worktrees.count(), 0);
+    }
+    Ok(())
+}
+
+// ---- scale (3.5): boot with 1,000 worktrees ---------------------------------------
+
+/// What a daemon start cost.
+struct BootCost {
+    open: Duration,
+    index_ready: Duration,
+    all_statuses: Duration,
+    git_spawns: u64,
+}
+
+async fn measure_boot(paths: &Paths, n: usize) -> TestResult<(Arc<Kernel>, BootCost)> {
+    let started = Instant::now();
+    let kernel = open(
+        paths,
+        DaemonConfig {
+            fetch_interval: Duration::from_hours(24),
+            ..DaemonConfig::default()
+        },
+    )
+    .await?;
+    let open_time = started.elapsed();
+    let deadline = started + Duration::from_secs(600);
+    let mut index_ready = None;
+    loop {
+        if kernel.worktrees.count() == n as u64 {
+            index_ready.get_or_insert_with(|| started.elapsed());
+            if kernel.worktrees.status_count() == n {
+                break;
+            }
+        }
+        if Instant::now() > deadline {
+            return Err("boot did not settle".into());
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let all_statuses = started.elapsed();
+    // Let any trailing work (tracking refresh, queued scans) finish.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let git_spawns = kernel.deps.git.stats().spawned_total;
+    Ok((
+        kernel,
+        BootCost {
+            open: open_time,
+            index_ready: index_ready.unwrap_or(all_statuses),
+            all_statuses,
+            git_spawns,
+        },
+    ))
+}
+
+#[tokio::test]
+#[ignore = "scale test (minutes): cargo test -p fleet-daemon --test integration -- --ignored --nocapture projects_worktrees::scale_1000"]
+async fn scale_1000_boot_with_and_without_the_snapshot() -> TestResult {
+    const COUNT: usize = 1_000;
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 100)?).await?;
+
+    let t = Instant::now();
+    let results = futures::future::join_all((0..COUNT).map(|_| env.create_wt(project.id))).await;
+    let mut ids = Vec::with_capacity(COUNT);
+    for r in results {
+        ids.push(r?.worktree.id);
+    }
+    eprintln!("[1000] created in {:?}", t.elapsed());
+
+    let t = Instant::now();
+    eventually_long("initial statuses", || async {
+        env.kernel.worktrees.status_count() == COUNT
+    })
+    .await?;
+    eprintln!("[1000] initial statuses after +{:?}", t.elapsed());
+
+    // A second pass, once every fingerprint file is old enough to be trusted.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let t = Instant::now();
+    let refresh_at = fleet_core::Timestamp::now();
+    env.kernel.worktrees.refresh(ids.clone()).await?;
+    eventually_long("refreshed statuses", || async {
+        ids.iter().all(|id| {
+            env.kernel
+                .worktrees
+                .status(*id)
+                .and_then(|s| s.observed_at)
+                .is_some_and(|at| at >= refresh_at)
+        })
+    })
+    .await?;
+    eprintln!("[1000] status storm (refresh all) took {:?}", t.elapsed());
+    let key = format!("worktrees.status.v1.{}", project.id);
+    eventually_long("snapshot saved", || async {
+        kv_get(&env.kernel, key.clone())
+            .await
+            .ok()
+            .flatten()
+            .and_then(|v| serde_json::from_slice::<serde_json::Value>(&v).ok())
+            .is_some_and(|v| v["entries"].as_array().is_some_and(|e| e.len() == COUNT))
+    })
+    .await?;
+    let snapshot_bytes = kv_get(&env.kernel, key.clone())
+        .await?
+        .map_or(0, |v| v.len());
+    eprintln!("[1000] snapshot row: {snapshot_bytes} bytes");
+
+    // Boot with the snapshot.
+    let (first, paths, _tmp) = restart(env).await?;
+    first.shutdown().await;
+    drop(first);
+    let (kernel, with) = measure_boot(&paths, COUNT).await?;
+    eprintln!(
+        "[1000] boot WITH snapshot: open {:?}, index ready {:?}, all statuses {:?}, git spawns {}",
+        with.open, with.index_ready, with.all_statuses, with.git_spawns
+    );
+    kernel.shutdown().await;
+    // Drop the snapshot: what every start used to cost.
+    fleet_store::Store::open(&paths.db, fleet_store::StoreConfig::default())?
+        .write(fleet_store::WriteCmd::DeleteKv(key))
+        .await?;
+    drop(kernel);
+    let (kernel, without) = measure_boot(&paths, COUNT).await?;
+    eprintln!(
+        "[1000] boot WITHOUT snapshot: open {:?}, index ready {:?}, all statuses {:?}, git spawns {}",
+        without.open, without.index_ready, without.all_statuses, without.git_spawns
+    );
+    assert!(
+        with.git_spawns <= 3,
+        "snapshot boot spawned {}",
+        with.git_spawns
+    );
+    assert!(
+        without.git_spawns >= COUNT as u64,
+        "full rescan spawns one status per worktree"
+    );
+    kernel.shutdown().await;
+    Ok(())
+}
+
+/// [`eventually`] with a budget fit for 1,000 worktrees.
+async fn eventually_long<F, Fut>(what: &str, mut f: F) -> TestResult
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = bool>,
+{
+    let deadline = Instant::now() + Duration::from_mins(15);
+    while !f().await {
+        if Instant::now() > deadline {
+            return Err(format!("timed out waiting for {what}").into());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    Ok(())
+}
+
+// ---- adding a project in the background -------------------------------------
+
+use fleet_core::model::{PrepareStep, ProjectState};
+
+impl Env {
+    async fn add_in_background(
+        &self,
+        source: ProjectSource,
+        key: Option<&str>,
+    ) -> Result<Project, ServiceError> {
+        self.kernel
+            .projects
+            .add_with(&Self::ctx(key), None, source, None, true, None)
+            .await
+    }
+
+    async fn project_state(&self, id: ProjectId) -> TestResult<ProjectState> {
+        Ok(self.kernel.projects.get(id).await?.state)
+    }
+}
+
+fn upserted(id: ProjectId) -> impl Fn(&EventBody) -> bool {
+    move |e| matches!(e, EventBody::ProjectUpserted(p) if p.id == id)
+}
+
+#[tokio::test]
+async fn a_background_add_answers_at_once_and_prepares_the_mirror_afterwards() -> TestResult {
+    let env = Env::new().await?;
+    let src = env.source("repo", 3)?;
+    let mut sub = env.subscribe()?;
+
+    let project = env
+        .add_in_background(ProjectSource::Local { path: src.clone() }, None)
+        .await?;
+    // What the caller gets back is the registered project, not yet usable.
+    assert_eq!(
+        project.state,
+        ProjectState::Preparing {
+            step: PrepareStep::Queued,
+            note: None,
+        }
+    );
+    assert_eq!(project.name, "repo");
+    assert_eq!(
+        project.default_branch, "",
+        "detected once the mirror exists"
+    );
+    assert_eq!(
+        project.local_repo.as_deref(),
+        Some(src.canonicalize()?.as_path())
+    );
+
+    // It is announced as preparing, then ready.
+    let first = expect(&mut sub, "the preparing project", upserted(project.id)).await?;
+    assert!(matches!(&*first, EventBody::ProjectUpserted(p) if !p.is_ready()));
+    let ready = expect(
+        &mut sub,
+        "the ready project",
+        |e| matches!(e, EventBody::ProjectUpserted(p) if p.id == project.id && p.is_ready()),
+    )
+    .await?;
+    let EventBody::ProjectUpserted(ready) = &*ready else {
+        unreachable!()
+    };
+    assert_eq!(ready.default_branch, "main");
+    assert_eq!(ready.slug, project.slug);
+    assert!(ready.mirror_path.join("HEAD").exists());
+    git(
+        &ready.mirror_path,
+        &["rev-parse", "--verify", "refs/remotes/origin/main"],
+    )?;
+    assert_eq!(env.kernel.projects.get(project.id).await?, *ready);
+
+    // And it takes worktrees like any project.
+    let wt = env.create_wt(project.id).await?;
+    assert_eq!(wt.worktree.project_id, project.id);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_background_add_reports_its_steps_in_order() -> TestResult {
+    let env = Env::new().await?;
+    let src = env.source("repo", 2)?;
+    let mut sub = env.subscribe()?;
+    let project = env
+        .add_in_background(ProjectSource::Local { path: src }, None)
+        .await?;
+    let mut states = Vec::new();
+    loop {
+        let ev = expect(&mut sub, "a state of the project", upserted(project.id)).await?;
+        let EventBody::ProjectUpserted(p) = &*ev else {
+            unreachable!()
+        };
+        states.push(p.state.clone());
+        if p.is_ready() {
+            break;
+        }
+    }
+    assert_eq!(states.first(), Some(&project.state));
+    assert_eq!(states.last(), Some(&ProjectState::Ready));
+    // Queued, then cloning (never backwards), then ready.
+    let steps: Vec<_> = states
+        .iter()
+        .filter_map(|s| match s {
+            ProjectState::Preparing { step, .. } => Some(*step),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        steps.windows(2).all(|w| w[0] as u8 <= w[1] as u8),
+        "{steps:?}"
+    );
+    assert!(steps.contains(&PrepareStep::Cloning), "{steps:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_background_add_that_cannot_clone_is_failed_and_a_retry_recovers() -> TestResult {
+    let env = Env::new().await?;
+    let remote = env.root.join("late.git");
+    let url = format!("file://{}", remote.display());
+    let mut sub = env.subscribe()?;
+
+    let project = env
+        .add_in_background(ProjectSource::Remote { url: url.clone() }, None)
+        .await?;
+    assert!(!project.is_ready());
+    let failed = expect(&mut sub, "the failed project", |e| {
+        matches!(e, EventBody::ProjectUpserted(p)
+            if p.id == project.id && matches!(p.state, ProjectState::Failed { .. }))
+    })
+    .await?;
+    let EventBody::ProjectUpserted(failed) = &*failed else {
+        unreachable!()
+    };
+    let ProjectState::Failed { reason } = &failed.state else {
+        unreachable!()
+    };
+    assert!(reason.contains("clone"), "{reason}");
+    assert!(
+        !env.paths.mirror(project.id).exists(),
+        "a failed clone leaves no mirror"
+    );
+    // The project is kept (so the user can see why and try again) but takes
+    // no worktrees.
+    assert_eq!(
+        env.kernel.projects.get(project.id).await?.state,
+        failed.state
+    );
+    assert_eq!(code(env.create_wt(project.id).await), ErrorCode::Conflict);
+    let r = env
+        .kernel
+        .projects
+        .update(project.id, Some(env.root.clone()))
+        .await;
+    assert_eq!(code(r), ErrorCode::Conflict);
+
+    // The repository shows up; retry prepares it.
+    let src = env.source("late", 2)?;
+    git(
+        &env.root,
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            &src.display().to_string(),
+            &remote.display().to_string(),
+        ],
+    )?;
+    let retried = env.kernel.projects.retry(project.id).await?;
+    assert!(matches!(retried.state, ProjectState::Preparing { .. }));
+    expect(
+        &mut sub,
+        "the project becoming ready",
+        |e| matches!(e, EventBody::ProjectUpserted(p) if p.id == project.id && p.is_ready()),
+    )
+    .await?;
+    assert_eq!(env.project_state(project.id).await?, ProjectState::Ready);
+    assert_eq!(
+        env.kernel.projects.get(project.id).await?.default_branch,
+        "main"
+    );
+    env.create_wt(project.id).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_a_failed_project_can_be_retried() -> TestResult {
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 1)?).await?;
+    assert_eq!(
+        code(env.kernel.projects.retry(project.id).await),
+        ErrorCode::Conflict
+    );
+    assert_eq!(
+        code(env.kernel.projects.retry(ProjectId::new()).await),
+        ErrorCode::NotFound
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_retry_can_correct_the_default_branch_a_background_add_was_given() -> TestResult {
+    let env = Env::new().await?;
+    let src = env.source("repo", 2)?;
+    let mut sub = env.subscribe()?;
+    let project = env
+        .kernel
+        .projects
+        .add_with(
+            &Env::ctx(None),
+            None,
+            ProjectSource::Local { path: src },
+            Some("no-such-branch".into()),
+            true,
+            None,
+        )
+        .await?;
+    let failed = |e: &EventBody| {
+        matches!(e, EventBody::ProjectUpserted(p)
+            if p.id == project.id && matches!(p.state, ProjectState::Failed { .. }))
+    };
+    let first = expect(&mut sub, "the project failing", failed).await?;
+    let EventBody::ProjectUpserted(first) = &*first else {
+        unreachable!()
+    };
+    let ProjectState::Failed { reason } = &first.state else {
+        unreachable!()
+    };
+    assert!(reason.contains("no-such-branch"), "{reason}");
+
+    // Trying again with the same branch fails the same way.
+    env.kernel.projects.retry(project.id).await?;
+    expect(&mut sub, "the project failing again", failed).await?;
+    assert_eq!(
+        env.kernel.projects.get(project.id).await?.default_branch,
+        "no-such-branch"
+    );
+
+    // A corrected branch (here: detect it) recovers the project.
+    let retried = env
+        .kernel
+        .projects
+        .retry_with(project.id, Some(compact_str::CompactString::from("")))
+        .await?;
+    assert_eq!(retried.default_branch, "");
+    expect(
+        &mut sub,
+        "the project becoming ready",
+        |e| matches!(e, EventBody::ProjectUpserted(p) if p.id == project.id && p.is_ready()),
+    )
+    .await?;
+    assert_eq!(
+        env.kernel.projects.get(project.id).await?.default_branch,
+        "main"
+    );
+    Ok(())
+}
+
+async fn count_projects(env: &Env) -> TestResult<usize> {
+    Ok(env
+        .kernel
+        .projects
+        .list(PageRequest::default())
+        .await?
+        .items
+        .len())
+}
+
+#[tokio::test]
+async fn the_same_repository_cannot_be_added_twice_at_once() -> TestResult {
+    let env = Env::new().await?;
+    let src = env.source("repo", 300)?;
+    let add = |source: ProjectSource| {
+        let projects = &env.kernel.projects;
+        async move {
+            projects
+                .add_with(&Env::ctx(None), None, source, None, false, None)
+                .await
+        }
+    };
+    let (a, b) = tokio::join!(
+        add(ProjectSource::Local { path: src.clone() }),
+        add(ProjectSource::Local { path: src.clone() }),
+    );
+    let (ok, refused) = match (a, b) {
+        (Ok(p), Err(e)) | (Err(e), Ok(p)) => (p, e),
+        (a, b) => return Err(format!("expected one add to win: {a:?} / {b:?}").into()),
+    };
+    assert_eq!(refused.code, ErrorCode::Conflict, "{}", refused.message);
+    assert!(refused.message.contains("already being added"));
+    assert!(ok.is_ready());
+    assert_eq!(count_projects(&env).await?, 1);
+
+    // Once settled the claim is gone: a later add is not blocked.
+    add(ProjectSource::Local { path: src }).await?;
+    assert_eq!(count_projects(&env).await?, 2);
+
+    // A background add holds the claim until its mirror is made.
+    let mut sub = env.subscribe()?;
+    let other = env.source("other", 300)?;
+    let first = env
+        .add_in_background(
+            ProjectSource::Local {
+                path: other.clone(),
+            },
+            None,
+        )
+        .await?;
+    let second = env
+        .add_in_background(ProjectSource::Local { path: other }, None)
+        .await;
+    if let Err(e) = second {
+        assert_eq!(e.code, ErrorCode::Conflict);
+    }
+    expect(
+        &mut sub,
+        "the first project becoming ready",
+        |e| matches!(e, EventBody::ProjectUpserted(p) if p.id == first.id && p.is_ready()),
+    )
+    .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn removing_a_preparing_project_stops_the_clone_and_leaves_nothing() -> TestResult {
+    let env = Env::new().await?;
+    // Enough files that the clone is likely still running when the removal
+    // arrives; the outcome must be the same wherever it catches the clone.
+    let src = env.source("big", 400)?;
+    let project = env
+        .add_in_background(ProjectSource::Local { path: src }, None)
+        .await?;
+    env.kernel.projects.remove(project.id).await?;
+    assert_eq!(
+        code(env.kernel.projects.get(project.id).await),
+        ErrorCode::NotFound
+    );
+    let paths = env.paths.clone();
+    eventually("no mirror or trash left", || {
+        let paths = paths.clone();
+        async move { dir_is_empty(&paths.repos) && dir_is_empty(&paths.trash) }
+    })
+    .await?;
+    // Nothing resurrects it afterwards.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        env.kernel
+            .projects
+            .list(PageRequest::default())
+            .await?
+            .items
+            .len(),
+        0
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_project_can_be_removed() -> TestResult {
+    let env = Env::new().await?;
+    let mut sub = env.subscribe()?;
+    let url = format!("file://{}", env.root.join("never.git").display());
+    let project = env
+        .add_in_background(ProjectSource::Remote { url }, None)
+        .await?;
+    expect(&mut sub, "the failure", |e| {
+        matches!(e, EventBody::ProjectUpserted(p)
+            if p.id == project.id && matches!(p.state, ProjectState::Failed { .. }))
+    })
+    .await?;
+    env.kernel.projects.remove(project.id).await?;
+    assert_eq!(
+        env.kernel
+            .projects
+            .list(PageRequest::default())
+            .await?
+            .items
+            .len(),
+        0
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_background_add_is_idempotent_per_key() -> TestResult {
+    let env = Env::new().await?;
+    let src = env.source("repo", 2)?;
+    let source = ProjectSource::Local { path: src };
+    let a = env.add_in_background(source.clone(), Some("bg")).await?;
+    let b = env.add_in_background(source.clone(), Some("bg")).await?;
+    assert_eq!(
+        a.id, b.id,
+        "the retry names the project of the first attempt"
+    );
+    eventually("the project to be ready", || async {
+        env.project_state(a.id)
+            .await
+            .is_ok_and(|s| s == ProjectState::Ready)
+    })
+    .await?;
+    // After it finished the key still names it, now ready.
+    let c = env.add_in_background(source, Some("bg")).await?;
+    assert_eq!((c.id, c.state), (a.id, ProjectState::Ready));
+    assert_eq!(
+        env.kernel
+            .projects
+            .list(PageRequest::default())
+            .await?
+            .items
+            .len(),
+        1
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_project_left_preparing_by_a_restart_is_prepared_again() -> TestResult {
+    let env = Env::new().await?;
+    let src = env.source("repo", 2)?;
+    let id = ProjectId::new();
+    // What a daemon killed mid-clone leaves: a row in `Preparing`, and maybe
+    // half a mirror.
+    let mirror = env.paths.mirror(id);
+    std::fs::create_dir_all(&mirror)?;
+    std::fs::write(mirror.join("HEAD"), "half a mirror")?;
+    env.kernel
+        .deps
+        .store
+        .write(fleet_store::WriteCmd::UpsertProject(Project {
+            rank: None,
+            id,
+            slug: Slug::parse("repo").ok_or("slug")?,
+            name: "repo".into(),
+            source: ProjectSource::Local {
+                path: src.canonicalize()?,
+            },
+            mirror_path: mirror,
+            default_branch: "".into(),
+            local_repo: Some(src.canonicalize()?),
+            state: ProjectState::Preparing {
+                step: PrepareStep::Cloning,
+                note: None,
+            },
+            created_at: fleet_core::Timestamp::now(),
+            reuse: fleet_core::model::WorktreeReuse::default(),
+        }))
+        .await?;
+
+    let (kernel, _paths, _tmp) = restart(env).await?;
+    eventually("the interrupted project to become ready", || async {
+        kernel
+            .projects
+            .get(id)
+            .await
+            .is_ok_and(|p| p.is_ready() && p.default_branch == "main")
+    })
+    .await?;
+    kernel.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_requests_reach_the_service_through_the_kernel() -> TestResult {
+    use fleet_protocol::request::RequestBody;
+    use fleet_protocol::response::ResponseBody;
+    let env = Env::new().await?;
+    let src = env.source("repo", 1)?;
+    let ResponseBody::Project(added) = env
+        .kernel
+        .handle(
+            &Env::ctx(None),
+            RequestBody::AddProject {
+                name: Some("viakernel".into()),
+                source: ProjectSource::Local { path: src },
+                default_branch: None,
+                background: true,
+                seed_from: None,
+            },
+        )
+        .await?
+    else {
+        return Err("expected a project".into());
+    };
+    assert!(!added.is_ready() || added.name == "viakernel");
+    assert_eq!(added.name, "viakernel");
+    let r = env
+        .kernel
+        .handle(
+            &Env::ctx(None),
+            RequestBody::RetryProject {
+                id: added.id,
+                default_branch: None,
+            },
+        )
+        .await;
+    assert_eq!(
+        code(r),
+        ErrorCode::Conflict,
+        "never failed, so not retryable"
+    );
+    Ok(())
+}
+
+/// What a user waits for when adding a project: the request's answer, and
+/// the moment the mirror is usable. `cargo test -p fleet-daemon --test
+/// projects_worktrees --release -- --ignored --nocapture background_add_cost`
+/// (`FLEET_BENCH_REPO` names your own repository; else 2,500 loose objects).
+#[tokio::test]
+#[ignore = "benchmark: run with --ignored --nocapture"]
+#[expect(
+    clippy::print_stdout,
+    reason = "a benchmark: the numbers are the output"
+)]
+async fn background_add_cost() -> TestResult {
+    let env = Env::new().await?;
+    let src = match std::env::var_os("FLEET_BENCH_REPO") {
+        Some(path) => PathBuf::from(path),
+        None => env.source("loose", 2_500)?,
+    };
+    let source = ProjectSource::Local { path: src.clone() };
+    println!("source: {}", src.display());
+    for run in 0..3 {
+        let mut sub = env.subscribe()?;
+        let started = Instant::now();
+        let project = env.add_in_background(source.clone(), None).await?;
+        let answered = started.elapsed();
+        expect(
+            &mut sub,
+            "the project becoming ready",
+            |e| matches!(e, EventBody::ProjectUpserted(p) if p.id == project.id && p.is_ready()),
+        )
+        .await?;
+        let ready = started.elapsed();
+        println!(
+            "run {run}: background add answered after {:7.1} ms, mirror ready after {:7.1} ms",
+            answered.as_secs_f64() * 1000.0,
+            ready.as_secs_f64() * 1000.0
+        );
+        let started = Instant::now();
+        env.kernel
+            .projects
+            .add(&Env::ctx(None), None, source.clone(), None)
+            .await?;
+        println!(
+            "run {run}: synchronous add answered after {:7.1} ms",
+            started.elapsed().as_secs_f64() * 1000.0
+        );
+    }
+    Ok(())
+}
+
+// ---- adding a project from a local clone (a seed) ----------------------------
+
+/// A remote (a bare repository with `main` and `dev`), a clone of it that has
+/// work of its own, and the remote's URL.
+struct Seeded {
+    remote: PathBuf,
+    url: String,
+    seed: PathBuf,
+}
+
+impl Env {
+    fn seeded(&self) -> TestResult<Seeded> {
+        let up = self.source("upstream", 8)?;
+        git(&up, &["branch", "dev"])?;
+        let remote = self.root.join("remote.git");
+        git(
+            &self.root,
+            &[
+                "clone",
+                "-q",
+                "--bare",
+                &up.display().to_string(),
+                &remote.display().to_string(),
+            ],
+        )?;
+        let url = format!("file://{}", remote.display());
+        let seed = self.root.join("seed");
+        git(
+            &self.root,
+            &["clone", "-q", &url, &seed.display().to_string()],
+        )?;
+        git(&seed, &["checkout", "-q", "-b", "wip"])?;
+        std::fs::write(seed.join("mine.txt"), "mine")?;
+        git(&seed, &["add", "."])?;
+        git(&seed, &["commit", "-q", "-m", "my work"])?;
+        Ok(Seeded { remote, url, seed })
+    }
+
+    async fn add_seeded(
+        &self,
+        url: &str,
+        seed: &Path,
+        background: bool,
+    ) -> Result<Project, ServiceError> {
+        self.kernel
+            .projects
+            .add_with(
+                &Self::ctx(None),
+                None,
+                ProjectSource::Remote { url: url.into() },
+                None,
+                background,
+                Some(seed.to_owned()),
+            )
+            .await
+    }
+
+    /// The states a project goes through until it is ready.
+    async fn states_until_ready(
+        sub: &mut Subscription,
+        id: ProjectId,
+    ) -> TestResult<Vec<ProjectState>> {
+        let mut states = Vec::new();
+        loop {
+            let ev = expect(sub, "a state of the project", upserted(id)).await?;
+            let EventBody::ProjectUpserted(p) = &*ev else {
+                unreachable!()
+            };
+            states.push(p.state.clone());
+            if p.is_ready() {
+                return Ok(states);
+            }
+        }
+    }
+}
+
+fn notes(states: &[ProjectState]) -> Vec<&str> {
+    states
+        .iter()
+        .filter_map(|s| match s {
+            ProjectState::Preparing { note, .. } => note.as_deref(),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_seeded_add_builds_the_mirror_from_the_local_clone_with_no_network() -> TestResult {
+    let env = Env::new().await?;
+    let s = env.seeded()?;
+    let before = git(&s.seed, &["for-each-ref"])?;
+    // The remote is gone: only the seed can make this mirror.
+    std::fs::remove_dir_all(&s.remote)?;
+    let mut sub = env.subscribe()?;
+
+    let project = env.add_seeded(&s.url, &s.seed, true).await?;
+    assert!(!project.is_ready());
+    // The seed is the project's local repository from the start.
+    assert_eq!(project.local_repo.as_deref(), Some(s.seed.as_path()));
+    let states = Env::states_until_ready(&mut sub, project.id).await?;
+    let steps: Vec<_> = states
+        .iter()
+        .filter_map(|s| match s {
+            ProjectState::Preparing { step, .. } => Some(*step),
+            _ => None,
+        })
+        .collect();
+    assert!(steps.contains(&PrepareStep::Seeding), "{steps:?}");
+    assert!(!steps.contains(&PrepareStep::Cloning), "{steps:?}");
+    assert!(notes(&states).is_empty(), "{states:?}");
+
+    let ready = env.kernel.projects.get(project.id).await?;
+    assert_eq!(ready.default_branch, "main");
+    assert_eq!(ready.local_repo.as_deref(), Some(s.seed.as_path()));
+    // The mirror belongs to the URL, with upstream branches and none of the
+    // seed's own.
+    let mirror = &ready.mirror_path;
+    assert_eq!(
+        git(mirror, &["config", "--get", "remote.origin.url"])?,
+        s.url
+    );
+    let refs = git(mirror, &["for-each-ref", "--format=%(refname)"])?;
+    assert!(refs.contains("refs/remotes/origin/main"), "{refs}");
+    assert!(refs.contains("refs/remotes/origin/dev"), "{refs}");
+    assert!(
+        !refs.contains("wip") && !refs.contains("refs/heads/"),
+        "{refs}"
+    );
+    // Never modified.
+    assert_eq!(git(&s.seed, &["for-each-ref"])?, before);
+    assert_eq!(
+        git(&s.seed, &["status", "--porcelain"])?,
+        "",
+        "the seed's working tree is untouched"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_seeded_synchronous_add_answers_ready_and_still_takes_worktrees() -> TestResult {
+    let env = Env::new().await?;
+    let s = env.seeded()?;
+    let project = env.add_seeded(&s.url, &s.seed, false).await?;
+    assert!(project.is_ready());
+    assert_eq!(project.local_repo.as_deref(), Some(s.seed.as_path()));
+    assert_eq!(project.default_branch, "main");
+    let wt = env.create_wt(project.id).await?;
+    assert_eq!(wt.worktree.project_id, project.id);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_seed_that_is_another_repository_falls_back_to_the_url_with_a_note() -> TestResult {
+    let env = Env::new().await?;
+    let s = env.seeded()?;
+    // A clone of something else entirely.
+    let other = env.source("other", 3)?;
+    let wrong = env.root.join("wrong-clone");
+    git(
+        &env.root,
+        &[
+            "clone",
+            "-q",
+            &other.display().to_string(),
+            &wrong.display().to_string(),
+        ],
+    )?;
+    let mut sub = env.subscribe()?;
+
+    let project = env.add_seeded(&s.url, &wrong, true).await?;
+    let states = Env::states_until_ready(&mut sub, project.id).await?;
+    let notes = notes(&states);
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.contains("could not be used") && n.contains("its origin is")),
+        "{states:?}"
+    );
+    let ready = env.kernel.projects.get(project.id).await?;
+    // Cloned from the URL after all: the remote's branches are there, and the
+    // wrong clone is not this project's local repository.
+    assert_eq!(ready.local_repo, None);
+    let refs = git(&ready.mirror_path, &["for-each-ref", "--format=%(refname)"])?;
+    assert!(refs.contains("refs/remotes/origin/dev"), "{refs}");
+    assert_eq!(env.project_state(project.id).await?, ProjectState::Ready);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_seed_that_is_missing_is_a_note_not_an_error() -> TestResult {
+    let env = Env::new().await?;
+    let s = env.seeded()?;
+    let gone = env.root.join("not-there");
+    let mut sub = env.subscribe()?;
+
+    let project = env.add_seeded(&s.url, &gone, true).await?;
+    assert_eq!(project.local_repo, None);
+    let states = Env::states_until_ready(&mut sub, project.id).await?;
+    assert!(
+        notes(&states).iter().any(|n| n.contains("does not exist")),
+        "{states:?}"
+    );
+    assert_eq!(env.kernel.projects.get(project.id).await?.local_repo, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn seeds_that_must_not_be_used_are_refused() -> TestResult {
+    let env = Env::new().await?;
+    let s = env.seeded()?;
+    // A local source is mirrored directly; a seed makes no sense there.
+    let src = env.source("local", 1)?;
+    let r = env
+        .kernel
+        .projects
+        .add_with(
+            &Env::ctx(None),
+            None,
+            ProjectSource::Local { path: src },
+            None,
+            false,
+            Some(s.seed.clone()),
+        )
+        .await;
+    assert_eq!(code(r), ErrorCode::InvalidRequest);
+    // Relative paths are the caller's working directory, not ours.
+    let r = env.add_seeded(&s.url, Path::new("seed"), false).await;
+    assert_eq!(code(r), ErrorCode::InvalidRequest);
+    // Fleet's own data directory is never somebody's checkout.
+    let inside = env.paths.home.join("seed-inside");
+    std::fs::create_dir_all(&inside)?;
+    let r = env.add_seeded(&s.url, &inside, false).await;
+    assert_eq!(code(r), ErrorCode::InvalidRequest);
+    assert!(
+        env.kernel
+            .projects
+            .list(PageRequest::default())
+            .await?
+            .items
+            .is_empty(),
+        "a refused add registers nothing"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_seeded_project_left_preparing_by_a_restart_is_seeded_again() -> TestResult {
+    let env = Env::new().await?;
+    let s = env.seeded()?;
+    std::fs::remove_dir_all(&s.remote)?;
+    let id = ProjectId::new();
+    let mirror = env.paths.mirror(id);
+    std::fs::create_dir_all(&mirror)?;
+    std::fs::write(mirror.join("HEAD"), "half a mirror")?;
+    env.kernel
+        .deps
+        .store
+        .write(fleet_store::WriteCmd::UpsertProject(Project {
+            rank: None,
+            id,
+            slug: Slug::parse("remote").ok_or("slug")?,
+            name: "remote".into(),
+            source: ProjectSource::Remote { url: s.url.clone() },
+            mirror_path: mirror,
+            default_branch: "".into(),
+            local_repo: Some(s.seed.clone()),
+            state: ProjectState::Preparing {
+                step: PrepareStep::Seeding,
+                note: None,
+            },
+            created_at: fleet_core::Timestamp::now(),
+            reuse: fleet_core::model::WorktreeReuse::default(),
+        }))
+        .await?;
+
+    let (kernel, _paths, _tmp) = restart(env).await?;
+    eventually("the interrupted project to become ready", || async {
+        kernel
+            .projects
+            .get(id)
+            .await
+            .is_ok_and(|p| p.is_ready() && p.default_branch == "main" && p.local_repo.is_some())
+    })
+    .await?;
+    kernel.shutdown().await;
+    Ok(())
+}
+
+// ---- switching a project's source without replacing the project ------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn set_source_preserves_worktrees_and_makes_push_use_the_url() -> TestResult {
+    let env = Env::new().await?;
+    let s = env.seeded()?;
+    git(&s.seed, &["checkout", "-q", "main"])?;
+    // Local-only heads must stop looking like upstream branches after switching.
+    git(&s.seed, &["branch", "local-only"])?;
+    let project = env.add_project(&s.seed).await?;
+    let entry = env.create_wt(project.id).await?;
+    let wt = &entry.worktree;
+    let head = git(&wt.path, &["rev-parse", "HEAD"])?;
+    let heads = git(
+        &env.paths.mirror(project.id),
+        &["for-each-ref", "refs/heads"],
+    )?;
+    let mut sub = env.subscribe()?;
+    let updated = env
+        .kernel
+        .projects
+        .update_with_source(project.id, None, Some(s.url.clone()))
+        .await?;
+    assert_eq!(
+        updated,
+        Project {
+            source: ProjectSource::Remote { url: s.url.clone() },
+            ..project.clone()
+        }
+    );
+    assert_eq!(updated.local_repo.as_deref(), Some(s.seed.as_path()));
+    assert_eq!(git(&wt.path, &["remote", "get-url", "origin"])?, s.url);
+    assert_eq!(git(&wt.path, &["rev-parse", "HEAD"])?, head);
+    assert_eq!(
+        git(&wt.path, &["symbolic-ref", "--short", "HEAD"])?,
+        wt.branch
+    );
+    assert_eq!(
+        git(
+            &env.paths.mirror(project.id),
+            &["for-each-ref", "refs/heads"]
+        )?,
+        heads
+    );
+    assert_eq!(
+        git(
+            &wt.path,
+            &["for-each-ref", "refs/remotes/origin/local-only"]
+        )?,
+        ""
+    );
+    git(
+        &wt.path,
+        &["commit", "--allow-empty", "-q", "-m", "worktree change"],
+    )?;
+    git(&wt.path, &["push", "origin", "HEAD:source-switch-test"])?;
+    assert_eq!(
+        git(&s.remote, &["rev-parse", "source-switch-test"])?,
+        git(&wt.path, &["rev-parse", "HEAD"])?
+    );
+    let event = expect(&mut sub, "source change", upserted(project.id)).await?;
+    assert_eq!(&*event, &EventBody::ProjectUpserted(updated.clone()));
+    assert_eq!(env.kernel.projects.get(project.id).await?, updated);
+
+    // Same URL is a genuine no-op: no network, config/ref write, or event.
+    let before = repo_fingerprint(&env.paths.mirror(project.id))?;
+    let mut no_op = env.subscribe()?;
+    std::fs::rename(&s.remote, s.remote.with_extension("offline"))?;
+    assert_eq!(
+        env.kernel
+            .projects
+            .update_with_source(project.id, None, Some(s.url))
+            .await?,
+        updated
+    );
+    assert_eq!(repo_fingerprint(&env.paths.mirror(project.id))?, before);
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(100),
+            expect(&mut no_op, "no event", upserted(project.id))
+        )
+        .await
+        .is_err()
+    );
+    env.kernel.shutdown().await;
+    Ok(())
+}
+
+fn repo_fingerprint(path: &Path) -> TestResult<(Vec<u8>, String)> {
+    Ok((
+        std::fs::read(path.join("config"))?,
+        git(path, &["for-each-ref"])?,
+    ))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn set_source_refusals_leave_config_refs_and_project_unchanged() -> TestResult {
+    let env = Env::new().await?;
+    let s = env.seeded()?;
+    git(&s.seed, &["checkout", "-q", "main"])?;
+    let project = env.add_project(&s.seed).await?;
+    let mirror = env.paths.mirror(project.id);
+    let different = env.source("different", 3)?;
+    let inside = env.paths.home.join("inside.git");
+    git(
+        &env.root,
+        &[
+            "clone",
+            "--bare",
+            "-q",
+            s.seed.to_str().ok_or("path")?,
+            inside.to_str().ok_or("path")?,
+        ],
+    )?;
+    let before = repo_fingerprint(&mirror)?;
+    let mut sub = env.subscribe()?;
+    for url in [
+        format!("file://{}", different.display()),
+        format!("file://{}", inside.display()),
+        format!("file://{}", mirror.display()),
+        s.seed.display().to_string(),
+        "--upload-pack=bad".to_owned(),
+    ] {
+        let error = env
+            .kernel
+            .projects
+            .update_with_source(project.id, None, Some(url.clone()))
+            .await
+            .err()
+            .ok_or("expected refusal")?;
+        assert_eq!(error.code, ErrorCode::InvalidRequest, "{url}: {error}");
+        assert_eq!(repo_fingerprint(&mirror)?, before, "{url}");
+        assert_eq!(env.kernel.projects.get(project.id).await?, project);
+    }
+    let failed = Project {
+        state: ProjectState::Failed {
+            reason: "test".into(),
+        },
+        ..project.clone()
+    };
+    env.kernel
+        .deps
+        .store
+        .write(fleet_store::WriteCmd::UpsertProject(failed.clone()))
+        .await?;
+    let error = env
+        .kernel
+        .projects
+        .update_with_source(project.id, None, Some(s.url))
+        .await
+        .err()
+        .ok_or("expected not ready")?;
+    assert_eq!(error.code, ErrorCode::Conflict);
+    assert_eq!(repo_fingerprint(&mirror)?, before);
+    assert_eq!(env.kernel.projects.get(project.id).await?, failed);
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(100),
+            expect(&mut sub, "no event", upserted(project.id))
+        )
+        .await
+        .is_err()
+    );
+    env.kernel.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn set_source_accepts_related_url_moves_and_backfills_an_empty_local_repo() -> TestResult {
+    let env = Env::new().await?;
+    let s = env.seeded()?;
+    git(&s.seed, &["checkout", "-q", "main"])?;
+    let project = env.add_project(&s.seed).await?;
+    // Legacy update can clear local_repo; source switching restores the local source.
+    env.kernel.projects.update(project.id, None).await?;
+    let updated = env
+        .kernel
+        .projects
+        .update_with_source(project.id, None, Some(s.url.clone()))
+        .await?;
+    assert_eq!(updated.local_repo, Some(s.seed.clone()));
+    let relocated = env.root.join("relocated.git");
+    git(
+        &env.root,
+        &[
+            "clone",
+            "--bare",
+            "-q",
+            s.remote.to_str().ok_or("path")?,
+            relocated.to_str().ok_or("path")?,
+        ],
+    )?;
+    let url = format!("file://{}", relocated.display());
+    let session = Caller::Session(SessionCaller {
+        session: Some(fleet_core::SessionId::new()),
+        harness: None,
+        evidence: Evidence::Credential,
+    });
+    let mut ctx = client_ctx(ClientKind::Cli, "fleet", "1.0.0");
+    ctx.caller = session.clone();
+    env.kernel
+        .handle(
+            &ctx,
+            RequestBody::UpdateProject {
+                id: project.id,
+                local_repo: None,
+                source: Some(url.clone()),
+                reuse: None,
+                allow_unrelated_history: false,
+            },
+        )
+        .await?;
+    let moved = env.kernel.projects.get(project.id).await?;
+    assert_eq!(moved.source, ProjectSource::Remote { url: url.clone() });
+    assert_eq!(
+        git(
+            &env.paths.mirror(project.id),
+            &["remote", "get-url", "origin"]
+        )?,
+        url
+    );
+    assert_eq!(moved.local_repo, updated.local_repo);
+    let fresh = env.source("unrelated-source", 3)?;
+    let fresh_url = format!("file://{}", fresh.display());
+    let update = RequestBody::UpdateProject {
+        id: project.id,
+        local_repo: None,
+        source: Some(fresh_url.clone()),
+        reuse: None,
+        allow_unrelated_history: true,
+    };
+    let mirror = env.paths.mirror(project.id);
+    let before = repo_fingerprint(&mirror)?;
+    for caller in [Caller::Internal, Caller::Unverified, session] {
+        ctx.caller = caller;
+        let error = env.kernel.handle(&ctx, update.clone()).await.unwrap_err();
+        assert_eq!(error.code, ErrorCode::Unauthorized);
+        assert_eq!(env.kernel.projects.get(project.id).await?, moved);
+        assert_eq!(repo_fingerprint(&mirror)?, before);
+    }
+    ctx.caller = Caller::Person;
+    env.kernel.handle(&ctx, update).await?;
+    assert_eq!(
+        env.kernel.projects.get(project.id).await?.source,
+        ProjectSource::Remote { url: fresh_url }
+    );
+    env.kernel.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn set_source_refuses_to_prune_the_configured_default_branch() -> TestResult {
+    let env = Env::new().await?;
+    let s = env.seeded()?; // local HEAD is wip; upstream only has main and dev.
+    let project = env.add_project(&s.seed).await?;
+    assert_eq!(project.default_branch, "wip");
+    let mirror = env.paths.mirror(project.id);
+    let before = repo_fingerprint(&mirror)?;
+    let fresh = env.source("no-wip", 3)?;
+    git(&fresh, &["tag", "refs/remotes/origin/wip"])?;
+    let fresh_url = format!("file://{}", fresh.display());
+    for (url, allow_unrelated_history) in [(s.url, false), (fresh_url, true)] {
+        let error = env
+            .kernel
+            .projects
+            .update_with_options(
+                project.id,
+                None,
+                Some(url),
+                None,
+                allow_unrelated_history,
+                &Caller::Person,
+            )
+            .await
+            .err()
+            .ok_or("expected refusal")?;
+        assert_eq!(error.code, ErrorCode::InvalidRequest);
+        assert!(
+            error.message.contains("configured default branch"),
+            "{error}"
+        );
+        assert_eq!(repo_fingerprint(&mirror)?, before);
+        assert_eq!(env.kernel.projects.get(project.id).await?, project);
+    }
+    env.kernel.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn set_source_refuses_disguised_local_paths_and_credentials_without_events() -> TestResult {
+    let env = Env::new().await?;
+    let s = env.seeded()?;
+    git(&s.seed, &["checkout", "-q", "main"])?;
+    let project = env.add_project(&s.seed).await?;
+    let mirror = env.paths.mirror(project.id);
+    let disguised = env.paths.home.join("repo@local:copy.git");
+    git(
+        &env.root,
+        &[
+            "clone",
+            "--bare",
+            "-q",
+            s.remote.to_str().ok_or("path")?,
+            disguised.to_str().ok_or("path")?,
+        ],
+    )?;
+    let before = repo_fingerprint(&mirror)?;
+    let mut events = env.subscribe()?;
+    for url in [
+        disguised.display().to_string(),
+        "https://name:placeholder@host/repo.git".into(),
+        "https://placeholder@host/repo.git".into(),
+        "ssh://git:placeholder@host/repo.git".into(),
+        "https::https://name:placeholder@host/repo.git".into(),
+        "https::https://host/repo.git?access_token=placeholder".into(),
+        "file::/repo.git".into(),
+        "https:///name:placeholder@host/repo.git".into(),
+        "https:////name:placeholder@host/repo.git".into(),
+        "HTTPS:///placeholder@host/repo.git".into(),
+        "ssh:///git:placeholder@host/repo.git".into(),
+    ] {
+        let error = env
+            .kernel
+            .projects
+            .update_with_source(project.id, None, Some(url))
+            .await
+            .err()
+            .ok_or("expected refusal")?;
+        assert_eq!(error.code, ErrorCode::InvalidRequest);
+        assert!(!error.message.contains("placeholder"));
+        assert_eq!(repo_fingerprint(&mirror)?, before);
+        assert_eq!(env.kernel.projects.get(project.id).await?, project);
+    }
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(100),
+            expect(&mut events, "no source event", upserted(project.id))
+        )
+        .await
+        .is_err()
+    );
+    env.kernel.shutdown().await;
+    Ok(())
+}

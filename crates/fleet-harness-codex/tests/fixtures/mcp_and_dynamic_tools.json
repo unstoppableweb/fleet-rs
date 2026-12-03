@@ -1,0 +1,191 @@
+{
+ "description": "MCP tool call (fleet + third-party) and a dynamic tool call, including the item/tool/call request.",
+ "frames": [
+  {
+   "method": "turn/started",
+   "params": {
+    "threadId": "th-0001",
+    "turn": {
+     "id": "turn-0001",
+     "items": [],
+     "itemsView": "notLoaded",
+     "status": "inProgress",
+     "error": null,
+     "startedAt": 1,
+     "completedAt": null,
+     "durationMs": null
+    }
+   }
+  },
+  {
+   "method": "item/started",
+   "params": {
+    "threadId": "th-0001",
+    "turnId": "turn-0001",
+    "item": {
+     "type": "mcpToolCall",
+     "id": "mcp-1",
+     "server": "fleet",
+     "tool": "fleet_sessions",
+     "arguments": {
+      "scope": "project"
+     },
+     "status": "inProgress",
+     "result": null,
+     "error": null
+    },
+    "startedAtMs": 1
+   }
+  },
+  {
+   "method": "item/mcpToolCall/progress",
+   "params": {
+    "threadId": "th-0001",
+    "turnId": "turn-0001",
+    "itemId": "mcp-1",
+    "message": "listing"
+   }
+  },
+  {
+   "method": "item/completed",
+   "params": {
+    "threadId": "th-0001",
+    "turnId": "turn-0001",
+    "item": {
+     "type": "mcpToolCall",
+     "id": "mcp-1",
+     "server": "fleet",
+     "tool": "fleet_sessions",
+     "arguments": {
+      "scope": "project"
+     },
+     "status": "completed",
+     "result": {
+      "content": [
+       {
+        "type": "text",
+        "text": "3 sessions"
+       }
+      ],
+      "structuredContent": null
+     },
+     "error": null,
+     "durationMs": 5
+    },
+    "completedAtMs": 2
+   }
+  },
+  {
+   "method": "item/started",
+   "params": {
+    "threadId": "th-0001",
+    "turnId": "turn-0001",
+    "item": {
+     "type": "mcpToolCall",
+     "id": "mcp-2",
+     "server": "docs",
+     "tool": "search",
+     "arguments": {},
+     "status": "inProgress"
+    },
+    "startedAtMs": 1
+   }
+  },
+  {
+   "method": "item/completed",
+   "params": {
+    "threadId": "th-0001",
+    "turnId": "turn-0001",
+    "item": {
+     "type": "mcpToolCall",
+     "id": "mcp-2",
+     "server": "docs",
+     "tool": "search",
+     "arguments": {},
+     "status": "failed",
+     "error": {
+      "message": "auth required"
+     }
+    },
+    "completedAtMs": 2
+   }
+  },
+  {
+   "method": "item/started",
+   "params": {
+    "threadId": "th-0001",
+    "turnId": "turn-0001",
+    "item": {
+     "type": "dynamicToolCall",
+     "id": "dyn-1",
+     "namespace": null,
+     "tool": "fleet_delegate",
+     "arguments": {
+      "prompt": "x"
+     },
+     "status": "inProgress",
+     "contentItems": null,
+     "success": null,
+     "durationMs": null
+    },
+    "startedAtMs": 1
+   }
+  },
+  {
+   "id": 3,
+   "method": "item/tool/call",
+   "params": {
+    "threadId": "th-0001",
+    "turnId": "turn-0001",
+    "callId": "dyn-1",
+    "namespace": null,
+    "tool": "fleet_delegate",
+    "arguments": {
+     "prompt": "x"
+    }
+   }
+  },
+  {
+   "method": "item/completed",
+   "params": {
+    "threadId": "th-0001",
+    "turnId": "turn-0001",
+    "item": {
+     "type": "dynamicToolCall",
+     "id": "dyn-1",
+     "namespace": null,
+     "tool": "fleet_delegate",
+     "arguments": {
+      "prompt": "x"
+     },
+     "status": "completed",
+     "contentItems": [
+      {
+       "type": "inputText",
+       "text": "started child"
+      }
+     ],
+     "success": true,
+     "durationMs": 11
+    },
+    "completedAtMs": 2
+   }
+  },
+  {
+   "method": "turn/completed",
+   "params": {
+    "threadId": "th-0001",
+    "turn": {
+     "id": "turn-0001",
+     "items": [],
+     "itemsView": "notLoaded",
+     "status": "completed",
+     "error": null,
+     "startedAt": 1,
+     "completedAt": null,
+     "durationMs": null
+    }
+   }
+  }
+ ]
+}

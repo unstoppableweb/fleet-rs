@@ -1,0 +1,504 @@
+//! The pre-`Welcome` exchange: `Hello` -> `Challenge` -> `Auth` -> `Welcome`.
+//!
+//! The whole exchange runs under one deadline with the 64 KiB pre-auth frame
+//! cap. Any decode failure, wrong message, version mismatch or bad proof ends
+//! the connection with a `Goodbye` (decode failures are never recoverable
+//! before `Welcome`).
+
+use std::io;
+use std::time::Duration;
+
+use fleet_protocol::{
+    Auth, Challenge, ClientMessage, Codec, CodecError, GoodbyeReason, Hello, Manifest, Nonce,
+    ProtocolRange, ServerCodec, ServerMessage, Welcome,
+};
+use futures::StreamExt as _;
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+use tokio_util::codec::FramedRead;
+
+use super::Shared;
+use super::peer::PeerClass;
+use super::writer::write_message;
+use crate::credentials::{ProofCheck, Served};
+use crate::ctx::{Caller, Evidence, ProcessIdentity, RemoteCaller, SessionCaller};
+
+/// How long a rejection `Goodbye` may take to write.
+const GOODBYE_WRITE: Duration = Duration::from_secs(1);
+
+/// A successfully authenticated peer.
+#[derive(Debug)]
+pub(super) struct Accepted {
+    pub(super) hello: Hello,
+    /// Negotiated protocol version.
+    pub(super) protocol: u32,
+    /// Codec for every frame the daemon sends on this connection.
+    pub(super) codec: Codec,
+    /// Who the peer is (its process tree and any session proof).
+    pub(super) caller: Caller,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(super) enum HandshakeError {
+    #[error("peer closed the connection during the handshake")]
+    Closed,
+    #[error("handshake timed out")]
+    Timeout,
+    #[error("transport error: {0}")]
+    Io(#[from] io::Error),
+    #[error("rejected ({reason:?}): {detail}")]
+    Rejected {
+        reason: GoodbyeReason,
+        detail: &'static str,
+        /// Codec to say goodbye in.
+        codec: Codec,
+    },
+}
+
+impl HandshakeError {
+    fn rejected(reason: GoodbyeReason, detail: &'static str, codec: Codec) -> Self {
+        Self::Rejected {
+            reason,
+            detail,
+            codec,
+        }
+    }
+
+    /// The goodbye to send before closing, if any.
+    pub(super) fn goodbye(&self) -> Option<(GoodbyeReason, Codec)> {
+        match self {
+            Self::Rejected { reason, codec, .. } => Some((*reason, *codec)),
+            _ => None,
+        }
+    }
+}
+
+/// Reads the next client message, mapping every failure to a rejection.
+async fn next_message(
+    reader: &mut FramedRead<OwnedReadHalf, ServerCodec>,
+    codec: Codec,
+) -> Result<ClientMessage, HandshakeError> {
+    match reader.next().await {
+        None => Err(HandshakeError::Closed),
+        Some(Ok(Ok(msg))) => Ok(msg),
+        Some(Ok(Err(failure))) => Err(HandshakeError::rejected(
+            GoodbyeReason::ProtocolViolation,
+            "undecodable message before Welcome",
+            failure.codec,
+        )),
+        Some(Err(CodecError::Io(e))) => Err(HandshakeError::Io(e)),
+        Some(Err(_)) => Err(HandshakeError::rejected(
+            GoodbyeReason::ProtocolViolation,
+            "invalid frame before Welcome",
+            codec,
+        )),
+    }
+}
+
+/// Runs the handshake under `timeout`. On success the caller must raise the
+/// reader's frame limit to the full maximum.
+pub(super) async fn run(
+    shared: &Shared,
+    peer: PeerClass,
+    reader: &mut FramedRead<OwnedReadHalf, ServerCodec>,
+    writer: &mut OwnedWriteHalf,
+    timeout: Duration,
+) -> Result<Accepted, HandshakeError> {
+    tokio::time::timeout(timeout, exchange(shared, peer, reader, writer, timeout))
+        .await
+        .map_err(|_| HandshakeError::Timeout)?
+}
+
+async fn exchange(
+    shared: &Shared,
+    peer: PeerClass,
+    reader: &mut FramedRead<OwnedReadHalf, ServerCodec>,
+    writer: &mut OwnedWriteHalf,
+    write_timeout: Duration,
+) -> Result<Accepted, HandshakeError> {
+    // Until the Hello names a codec, answer in the default.
+    let mut codec = Codec::MessagePack;
+
+    let ClientMessage::Hello(hello) = next_message(reader, codec).await? else {
+        return Err(HandshakeError::rejected(
+            GoodbyeReason::ProtocolViolation,
+            "expected Hello",
+            codec,
+        ));
+    };
+    codec = hello.codec;
+
+    let Some(protocol) = ProtocolRange::CURRENT.negotiate(&hello.protocol) else {
+        return Err(HandshakeError::rejected(
+            GoodbyeReason::VersionMismatch,
+            "no common protocol version",
+            codec,
+        ));
+    };
+
+    let nonce = Nonce::random();
+    let challenge = ServerMessage::Challenge(Challenge {
+        nonce,
+        server_protocol: ProtocolRange::CURRENT,
+    });
+    write_message(writer, codec, &challenge, write_timeout).await?;
+
+    let ClientMessage::Auth(Auth {
+        proof,
+        session,
+        remote,
+    }) = next_message(reader, codec).await?
+    else {
+        return Err(HandshakeError::rejected(
+            GoodbyeReason::ProtocolViolation,
+            "expected Auth",
+            codec,
+        ));
+    };
+    let person_proof = proof.verify(&shared.token, &nonce);
+    let session_check = session
+        .as_ref()
+        .map(|proof| shared.kernel.deps.credentials.check(proof, &nonce));
+    let session_proof = matches!(
+        session_check,
+        Some(ProofCheck::Valid(_) | ProofCheck::Inherited)
+    );
+    let remote_proof = remote.as_ref().is_some_and(|remote| {
+        shared
+            .kernel
+            .deps
+            .remote_secret
+            .verify(&nonce, &remote.proof)
+    });
+    if !person_proof && !session_proof && !remote_proof {
+        return Err(HandshakeError::rejected(
+            GoodbyeReason::Unauthorized,
+            "bad proof",
+            codec,
+        ));
+    }
+    // A remote claim takes precedence over every local identity, including
+    // this process and any session credential. A failed claim, or a remote
+    // client with no claim, is refused here: even `Unverified` could change
+    // state.
+    let caller = match remote {
+        Some(remote) if remote_proof => Caller::Remote(RemoteCaller {
+            controller: remote.controller,
+        }),
+        Some(_) => {
+            return Err(HandshakeError::rejected(
+                GoodbyeReason::Unauthorized,
+                "bad remote proof",
+                codec,
+            ));
+        }
+        None if hello.client.kind == fleet_protocol::ClientKind::Remote => {
+            return Err(HandshakeError::rejected(
+                GoodbyeReason::Unauthorized,
+                "remote client without a remote proof",
+                codec,
+            ));
+        }
+        None => caller_of(peer, session_check, hello.client.kind, |identity| {
+            shared.kernel.deps.credentials.process_authority(identity)
+        }),
+    };
+
+    let welcome = ServerMessage::Welcome(Welcome {
+        protocol,
+        epoch: shared.kernel.bus().epoch(),
+        daemon: shared.kernel.info().clone(),
+        manifest: Manifest::current(),
+    });
+    write_message(writer, codec, &welcome, write_timeout).await?;
+    Ok(Accepted {
+        hello,
+        protocol,
+        codec,
+        caller,
+    })
+}
+
+/// Combines where the peer runs with what its session proof turned out to be
+/// (ARCHITECTURE §4, "Callers"). Authority comes from the tree: a credential
+/// that disagrees with it, or that this daemon does not know, makes the caller
+/// [`Caller::Unverified`], never the person.
+///
+/// `process_authority` answers the active sessions for this process identity
+/// and its sticky floor in one snapshot.
+pub(super) fn caller_of(
+    peer: PeerClass,
+    proof: Option<ProofCheck>,
+    kind: fleet_protocol::ClientKind,
+    process_authority: impl FnOnce(
+        ProcessIdentity,
+    ) -> Option<(Served, fleet_core::model::PermissionMode)>,
+) -> Caller {
+    match peer {
+        // Only code inside this process connects from its pid: the external
+        // HTTP MCP bridge, whose bearer any same-uid process can read, and
+        // tests.
+        // An HTTP MCP bridge, in fleetd or a `fleet mcp --http` the person
+        // started, serves whoever holds its bearer, a file any same-uid
+        // process can read: never the person. (The kind is self-reported, but
+        // claiming it only ever lowers authority.)
+        _ if matches!(
+            kind,
+            fleet_protocol::ClientKind::McpHttp | fleet_protocol::ClientKind::Remote
+        ) =>
+        {
+            Caller::Unverified
+        }
+        PeerClass::InProcess => Caller::Person,
+        PeerClass::Uncertain => Caller::Unverified,
+        // In the session a daemon only shares (one an agent started, or a
+        // shell job): its creator, proving the credential it inherited, is
+        // its person; anyone else there is unverifiable.
+        PeerClass::SharedSession => match proof {
+            Some(ProofCheck::Inherited) => Caller::Person,
+            _ => Caller::Unverified,
+        },
+        PeerClass::Agent { root } => {
+            let served = root
+                .and_then(process_authority)
+                .map(|(served, _floor)| served)
+                .unwrap_or_default();
+            let session = match proof {
+                None => match served.as_slice() {
+                    [only] => Some(*only),
+                    _ => None,
+                },
+                Some(ProofCheck::Valid(claimed)) if served.contains(&claimed) => Some(claimed),
+                // A credential this tree does not serve, an unknown one, or
+                // the inherited one leaking into an agent of this daemon.
+                Some(_) => return Caller::Unverified,
+            };
+            Caller::Session(SessionCaller {
+                evidence: if proof.is_some() {
+                    Evidence::Both
+                } else {
+                    Evidence::Tree
+                },
+                session,
+                harness: root,
+            })
+        }
+        PeerClass::Outside => match proof {
+            None | Some(ProofCheck::Inherited) => Caller::Person,
+            Some(ProofCheck::Valid(claimed)) => Caller::Session(SessionCaller {
+                session: Some(claimed),
+                harness: None,
+                evidence: Evidence::Credential,
+            }),
+            Some(ProofCheck::Unknown) => Caller::Unverified,
+        },
+    }
+}
+
+/// Best-effort rejection notice.
+pub(super) async fn say_goodbye(writer: &mut OwnedWriteHalf, codec: Codec, reason: GoodbyeReason) {
+    let msg = ServerMessage::Goodbye { reason };
+    if let Err(error) = write_message(writer, codec, &msg, GOODBYE_WRITE).await {
+        tracing::debug!(%error, "could not deliver goodbye");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! The caller table (ARCHITECTURE §4, "Callers"): a security boundary,
+    //! so every row is pinned here.
+
+    use fleet_core::SessionId;
+    use fleet_core::model::PermissionMode;
+    use fleet_protocol::ClientKind;
+
+    use super::{PeerClass, ProofCheck, caller_of};
+    use crate::credentials::Served;
+    use crate::ctx::{Caller, Evidence, ProcessIdentity, SessionCaller};
+
+    fn s(n: u8) -> SessionId {
+        format!("ses_{n:0<26}")
+            .parse()
+            .expect("a well-formed session id")
+    }
+
+    fn served(
+        sessions: &[SessionId],
+    ) -> impl FnOnce(ProcessIdentity) -> Option<(Served, PermissionMode)> {
+        let sessions = sessions.to_vec();
+        move |identity| (identity == ROOT_IDENTITY).then_some((sessions, PermissionMode::Ask))
+    }
+
+    const ROOT_IDENTITY: ProcessIdentity = ProcessIdentity {
+        pid: 42,
+        start_time: 11,
+    };
+    const ROOT: PeerClass = PeerClass::Agent {
+        root: Some(ROOT_IDENTITY),
+    };
+    const CLI: ClientKind = ClientKind::Cli;
+
+    #[test]
+    fn in_process_is_the_person_except_the_http_bridge() {
+        assert_eq!(
+            caller_of(PeerClass::InProcess, None, CLI, served(&[])),
+            Caller::Person
+        );
+        let any_proof = Some(ProofCheck::Unknown);
+        assert_eq!(
+            caller_of(PeerClass::InProcess, any_proof, CLI, served(&[])),
+            Caller::Person
+        );
+        assert_eq!(
+            caller_of(PeerClass::InProcess, None, ClientKind::McpHttp, served(&[])),
+            Caller::Unverified
+        );
+        // A `fleet mcp --http` bridge the person started serves anyone with
+        // its bearer file.
+        assert_eq!(
+            caller_of(PeerClass::Outside, None, ClientKind::McpHttp, served(&[])),
+            Caller::Unverified
+        );
+    }
+
+    #[test]
+    fn a_nested_daemon_takes_its_creator_for_its_person_and_no_one_else() {
+        // A daemon an agent started shares the agent's session: the agent
+        // (a non-descendant there) proving the inherited credential is its
+        // person; with no proof, or another, it is unverified.
+        let shared = PeerClass::SharedSession;
+        assert_eq!(
+            caller_of(shared, Some(ProofCheck::Inherited), CLI, served(&[])),
+            Caller::Person
+        );
+        assert_eq!(
+            caller_of(shared, None, CLI, served(&[])),
+            Caller::Unverified
+        );
+        assert_eq!(
+            caller_of(shared, Some(ProofCheck::Valid(s(1))), CLI, served(&[])),
+            Caller::Unverified
+        );
+        assert_eq!(
+            caller_of(shared, Some(ProofCheck::Unknown), CLI, served(&[])),
+            Caller::Unverified
+        );
+    }
+
+    #[test]
+    fn uncertain_is_never_the_person() {
+        for proof in [
+            None,
+            Some(ProofCheck::Inherited),
+            Some(ProofCheck::Valid(s(1))),
+        ] {
+            assert_eq!(
+                caller_of(PeerClass::Uncertain, proof, CLI, served(&[])),
+                Caller::Unverified
+            );
+        }
+    }
+
+    #[test]
+    fn an_agent_is_its_trees_session() {
+        let one = caller_of(ROOT, None, CLI, served(&[s(1)]));
+        assert_eq!(
+            one,
+            Caller::Session(SessionCaller {
+                session: Some(s(1)),
+                harness: Some(ROOT_IDENTITY),
+                evidence: Evidence::Tree,
+            })
+        );
+        let pooled = caller_of(ROOT, None, CLI, served(&[s(1), s(2)]));
+        assert_eq!(pooled.session(), None);
+        assert!(matches!(pooled, Caller::Session(_)));
+        let pooled_claim = caller_of(
+            ROOT,
+            Some(ProofCheck::Valid(s(2))),
+            CLI,
+            served(&[s(1), s(2)]),
+        );
+        assert_eq!(pooled_claim.session(), Some(&s(2)));
+        // A fleetd child that serves no session (not a harness) is an agent too.
+        let unknown_root = caller_of(ROOT, None, CLI, |_| None);
+        assert!(matches!(
+            unknown_root,
+            Caller::Session(SessionCaller { session: None, .. })
+        ));
+        // An orphan in fleetd's session: an agent, session unknown; a
+        // credential cannot be checked against a tree it cannot see.
+        let orphan = PeerClass::Agent { root: None };
+        assert!(matches!(
+            caller_of(orphan, None, CLI, |_| None),
+            Caller::Session(SessionCaller {
+                session: None,
+                harness: None,
+                ..
+            })
+        ));
+        assert_eq!(
+            caller_of(orphan, Some(ProofCheck::Valid(s(1))), CLI, |_| None),
+            Caller::Unverified
+        );
+    }
+
+    #[test]
+    fn a_credential_the_tree_disagrees_with_is_unverified() {
+        // Borrowed from another session's environment.
+        assert_eq!(
+            caller_of(ROOT, Some(ProofCheck::Valid(s(9))), CLI, served(&[s(1)])),
+            Caller::Unverified
+        );
+        assert_eq!(
+            caller_of(ROOT, Some(ProofCheck::Unknown), CLI, served(&[s(1)])),
+            Caller::Unverified
+        );
+        assert_eq!(
+            caller_of(ROOT, Some(ProofCheck::Inherited), CLI, served(&[s(1)])),
+            Caller::Unverified
+        );
+        assert_eq!(
+            caller_of(ROOT, Some(ProofCheck::Valid(s(1))), CLI, |_| None),
+            Caller::Unverified
+        );
+    }
+
+    #[test]
+    fn outside_the_tree() {
+        assert_eq!(
+            caller_of(PeerClass::Outside, None, CLI, served(&[])),
+            Caller::Person
+        );
+        assert_eq!(
+            caller_of(
+                PeerClass::Outside,
+                Some(ProofCheck::Inherited),
+                CLI,
+                served(&[])
+            ),
+            Caller::Person
+        );
+        assert_eq!(
+            caller_of(
+                PeerClass::Outside,
+                Some(ProofCheck::Unknown),
+                CLI,
+                served(&[])
+            ),
+            Caller::Unverified
+        );
+        assert_eq!(
+            caller_of(
+                PeerClass::Outside,
+                Some(ProofCheck::Valid(s(1))),
+                CLI,
+                served(&[])
+            ),
+            Caller::Session(SessionCaller {
+                session: Some(s(1)),
+                harness: None,
+                evidence: Evidence::Credential,
+            })
+        );
+    }
+}

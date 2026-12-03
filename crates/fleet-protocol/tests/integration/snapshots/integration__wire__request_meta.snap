@@ -1,0 +1,5 @@
+---
+source: crates/fleet-protocol/tests/integration/wire.rs
+expression: json(&create)
+---
+{"type":"request","data":{"id":3,"body":{"method":"remove_project","params":{"id":"prj_00000000000000000000000104"}},"meta":{"idempotency_key":"k-1","deadline_ms":2500}}}

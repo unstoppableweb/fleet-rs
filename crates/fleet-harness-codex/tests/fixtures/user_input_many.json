@@ -1,0 +1,63 @@
+{
+ "description": "Plan-mode requestUserInput with two questions, recorded from codex-cli 0.164.0 (ids scrubbed), plus a secret question added to cover isSecret.",
+ "frames": [
+  {
+   "method": "turn/started",
+   "params": {
+    "threadId": "th-0001",
+    "turn": {
+     "id": "turn-0001",
+     "items": [],
+     "itemsView": "notLoaded",
+     "status": "inProgress",
+     "error": null,
+     "startedAt": 1,
+     "completedAt": null,
+     "durationMs": null
+    }
+   }
+  },
+  {
+   "id": 0,
+   "method": "item/tool/requestUserInput",
+   "params": {
+    "threadId": "th-0001",
+    "turnId": "turn-0001",
+    "itemId": "call-0001",
+    "questions": [
+     {
+      "id": "planet",
+      "header": "Planet",
+      "question": "Which planet is closest to the Sun?",
+      "isOther": true,
+      "isSecret": false,
+      "options": [
+       {"label": "Mercury", "description": "Closest to the Sun."},
+       {"label": "Venus", "description": "Second closest to the Sun."}
+      ]
+     },
+     {
+      "id": "name",
+      "header": "Name",
+      "question": "What should I call you?",
+      "isOther": true,
+      "isSecret": false,
+      "options": [
+       {"label": "Enter a name", "description": "Provide a name in free text."}
+      ]
+     },
+     {
+      "id": "token",
+      "header": "Token",
+      "question": "Paste the deploy token",
+      "isOther": false,
+      "isSecret": true,
+      "options": null
+     }
+    ],
+    "isBlocking": true,
+    "autoResolutionMs": null
+   }
+  }
+ ]
+}

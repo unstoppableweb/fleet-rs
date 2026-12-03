@@ -1,0 +1,36 @@
+{
+ "description": "Two account/rateLimits/updated notifications: a full snapshot with the 5-hour window used up, then a sparse update that leaves that window out (null) and moves only the weekly one.",
+ "frames": [
+  {
+   "method": "account/rateLimits/updated",
+   "params": {
+    "rateLimits": {
+     "limitId": null,
+     "primary": {
+      "usedPercent": 100,
+      "windowDurationMins": 300,
+      "resetsAt": 4102444800
+     },
+     "secondary": {
+      "usedPercent": 40,
+      "windowDurationMins": 10080,
+      "resetsAt": 4103049600
+     }
+    }
+   }
+  },
+  {
+   "method": "account/rateLimits/updated",
+   "params": {
+    "rateLimits": {
+     "primary": null,
+     "secondary": {
+      "usedPercent": 41,
+      "windowDurationMins": null,
+      "resetsAt": null
+     }
+    }
+   }
+  }
+ ]
+}

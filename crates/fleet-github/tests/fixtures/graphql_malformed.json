@@ -1,0 +1,27 @@
+{
+  "data": {
+    "r0": {
+      "b0": {
+        "nodes": [
+          {
+            "number": 88,
+            "url": "https://github.com/synthetic-owner/synthetic-repo/pull/88",
+            "title": "Malformed timestamp candidate",
+            "state": "OPEN",
+            "isDraft": false,
+            "updatedAt": "not-a-github-timestamp",
+            "baseRefName": "main",
+            "headRefOid": "synthetic-sha-88",
+            "headRepositoryOwner": { "login": "synthetic-owner" },
+            "author": null,
+            "body": "Malformed candidate",
+            "isInMergeQueue": false,
+            "mergeQueueEntry": null,
+            "commits": { "nodes": [] }
+          }
+        ]
+      },
+      "b0_latest": { "nodes": [] }
+    }
+  }
+}

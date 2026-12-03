@@ -1,0 +1,91 @@
+//! Actions and key bindings.
+
+use gpui::{App, KeyBinding, actions};
+
+actions!(
+    fleet,
+    [
+        Quit,
+        ToggleTheme,
+        FocusSidebar,
+        Refresh,
+        SelectNext,
+        SelectPrev,
+        SelectFirst,
+        SelectLast,
+        MoveRowUp,
+        MoveRowDown,
+        PageDown,
+        PageUp,
+        CollapseOrParent,
+        ExpandOrChild,
+        Activate,
+        ExpandAll,
+        CollapseAll,
+        NewTab,
+        CloseTab,
+        AddProject,
+        ImportFromCanopy,
+        FocusComposer,
+        ShowPlugins,
+        OpenSettings,
+        NextSettingsSection,
+        PrevSettingsSection,
+    ]
+);
+
+/// Key context of an open overlay (menu, popover, dialog).
+pub const OVERLAY_CONTEXT: &str = "Overlay";
+
+/// Key context of the sidebar list.
+pub const SIDEBAR_CONTEXT: &str = "Sidebar";
+
+/// Registers every key binding.
+pub fn bind_keys(cx: &mut App) {
+    crate::ui::text_input::bind_keys(cx);
+    crate::ui::dropdown::bind_keys(cx);
+    crate::ui::bind_menu_keys(cx);
+    // After the input's own: at equal depth the later binding wins.
+    crate::views::bind_typeahead_keys(cx);
+    crate::views::bind_attachment_keys(cx);
+    crate::views::bind_question_keys(cx);
+    crate::views::bind_transcript_keys(cx);
+    cx.bind_keys([
+        KeyBinding::new("cmd-q", Quit, None),
+        KeyBinding::new("cmd-r", Refresh, None),
+        KeyBinding::new("cmd-shift-t", ToggleTheme, None),
+        KeyBinding::new("cmd-1", FocusSidebar, None),
+        KeyBinding::new("cmd-t", NewTab, None),
+        KeyBinding::new("cmd-w", CloseTab, None),
+        KeyBinding::new("cmd-shift-o", AddProject, None),
+        KeyBinding::new("cmd-shift-i", ImportFromCanopy, None),
+        KeyBinding::new("cmd-l", FocusComposer, None),
+        KeyBinding::new("cmd-shift-p", ShowPlugins, None),
+        KeyBinding::new("cmd-,", OpenSettings, None),
+        KeyBinding::new("ctrl-tab", NextSettingsSection, None),
+        KeyBinding::new("ctrl-shift-tab", PrevSettingsSection, None),
+        KeyBinding::new(
+            "escape",
+            crate::ui::text_input::Cancel,
+            Some(OVERLAY_CONTEXT),
+        ),
+        KeyBinding::new("cmd-shift-e", ExpandAll, None),
+        KeyBinding::new("cmd-shift-c", CollapseAll, None),
+        KeyBinding::new("down", SelectNext, Some(SIDEBAR_CONTEXT)),
+        KeyBinding::new("up", SelectPrev, Some(SIDEBAR_CONTEXT)),
+        KeyBinding::new("alt-up", MoveRowUp, Some(SIDEBAR_CONTEXT)),
+        KeyBinding::new("alt-down", MoveRowDown, Some(SIDEBAR_CONTEXT)),
+        KeyBinding::new("j", SelectNext, Some(SIDEBAR_CONTEXT)),
+        KeyBinding::new("k", SelectPrev, Some(SIDEBAR_CONTEXT)),
+        KeyBinding::new("home", SelectFirst, Some(SIDEBAR_CONTEXT)),
+        KeyBinding::new("end", SelectLast, Some(SIDEBAR_CONTEXT)),
+        KeyBinding::new("pagedown", PageDown, Some(SIDEBAR_CONTEXT)),
+        KeyBinding::new("pageup", PageUp, Some(SIDEBAR_CONTEXT)),
+        KeyBinding::new("left", CollapseOrParent, Some(SIDEBAR_CONTEXT)),
+        KeyBinding::new("h", CollapseOrParent, Some(SIDEBAR_CONTEXT)),
+        KeyBinding::new("right", ExpandOrChild, Some(SIDEBAR_CONTEXT)),
+        KeyBinding::new("l", ExpandOrChild, Some(SIDEBAR_CONTEXT)),
+        KeyBinding::new("enter", Activate, Some(SIDEBAR_CONTEXT)),
+        KeyBinding::new("space", Activate, Some(SIDEBAR_CONTEXT)),
+    ]);
+}

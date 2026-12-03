@@ -1,0 +1,439 @@
+//! The source-neutral shape of an import: what a reader hands the daemon.
+//!
+//! A source (Canopy today) turns its own files into [`SourceItem`]s. An item
+//! carries what interfaces show (name, facts, notes, the same fields as
+//! [`fleet_core::import::ImportItem`]) and an [`Intent`]: what fleet has to do
+//! to bring it in, expressed in fleet's own terms (add this repository, ingest
+//! this plugin, wrap these skills in a local plugin). The daemon knows
+//! intents, not file formats, so a new source is a new reader and a new kind
+//! of item is a new intent plus one executor arm.
+//!
+//! Readers are synchronous and read-only. Source scans touch the source's data
+//! root; migration helpers also read explicitly supplied fleet importer ledgers
+//! and wrapper trees. They never run git or hand out a credential value: managed
+//! MCP values become unfilled slots inside the reader.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+use fleet_core::WorktreeLabel;
+use fleet_core::import::{
+    ImportFact, ImportInstall, ImportItem, ImportItemId, ImportItemKind, ImportNote,
+    ImportSourceKind, ImportState,
+};
+use fleet_core::mcp_servers::{McpAuth, SecretSlot};
+
+/// Where to look for installs. Built by the caller so detection is a pure
+/// function of its input (tests pass a temporary home).
+#[derive(Debug, Clone, Default)]
+pub struct DetectEnv {
+    /// The user's home directory.
+    pub home: Option<PathBuf>,
+    /// A data-directory override the tool itself honours
+    /// (`CANOPY_DATA_DIR`).
+    pub data_dir_override: Option<PathBuf>,
+    /// Additional roots to inspect (`--home PATH`).
+    pub extra_roots: Vec<PathBuf>,
+}
+
+impl DetectEnv {
+    /// The environment of this process, plus `extra_roots`.
+    #[must_use]
+    pub fn from_process(extra_roots: Vec<PathBuf>) -> Self {
+        let var = |name: &str| {
+            std::env::var_os(name)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        };
+        Self {
+            home: var("HOME").or_else(|| var("USERPROFILE")),
+            data_dir_override: var("CANOPY_DATA_DIR").filter(|p| p.is_absolute()),
+            extra_roots: extra_roots
+                .into_iter()
+                .filter(|p| p.is_absolute())
+                .collect(),
+        }
+    }
+}
+
+/// A scan could not even start.
+#[derive(Debug, thiserror::Error)]
+pub enum ScanError {
+    /// The root is not a directory.
+    #[error("{} is not a directory", .0.display())]
+    NotADirectory(PathBuf),
+    /// The root has none of the files the source keeps.
+    #[error("{} does not look like a {} data directory", .path.display(), .source_name)]
+    NotAnInstall {
+        /// The directory.
+        path: PathBuf,
+        /// The tool.
+        source_name: &'static str,
+    },
+}
+
+/// A tool whose data fleet can import.
+pub trait ImportSource: Send + Sync + fmt::Debug {
+    /// Which tool.
+    fn kind(&self) -> ImportSourceKind;
+
+    /// Data roots of this tool on the machine, with approximate counts.
+    /// Looks at a handful of index files; never fails (a root that cannot be
+    /// read is reported in its notes or left out).
+    fn detect(&self, env: &DetectEnv) -> Vec<ImportInstall>;
+
+    /// Reads one data root.
+    ///
+    /// # Errors
+    ///
+    /// [`ScanError`] when `root` is not a directory or holds no data of this
+    /// tool. Problems inside individual files are notes on the result.
+    fn scan(&self, root: &Path) -> Result<SourceScan, ScanError>;
+
+    /// The data roots of this tool on the machine, without looking inside
+    /// them (detection reads index files for counts; this only asks which
+    /// directories are installs). Cheap enough to ask per request.
+    fn roots(&self, env: &DetectEnv) -> Vec<PathBuf> {
+        self.detect(env)
+            .into_iter()
+            .map(|install| install.root)
+            .collect()
+    }
+
+    /// The names the tool's user gave worktrees, by checkout directory. Reads
+    /// only the files that hold worktree rows; never fails (what cannot be
+    /// read is simply not there). The default knows none.
+    fn worktree_labels(&self, _root: &Path) -> WorktreeLabels {
+        WorktreeLabels::default()
+    }
+
+    /// A cheap fingerprint (`stat` only) of the files
+    /// [`ImportSource::worktree_labels`] reads: while it is unchanged the
+    /// labels last read are still right. `None` (the default) means "cannot
+    /// tell".
+    fn labels_stamp(&self, _root: &Path) -> Option<u64> {
+        None
+    }
+
+    /// A cheap fingerprint of the files `root`'s structure comes from: while
+    /// it is unchanged a recent [`ImportSource::scan`] of `root` is still a
+    /// fair picture of it. `None` (the default) means "cannot tell": the scan
+    /// must not be reused.
+    ///
+    /// It looks at a handful of index files and directories (`stat` only),
+    /// never at the contents, so it does not see every edit; callers bound
+    /// how long they trust it.
+    fn stamp(&self, _root: &Path) -> Option<u64> {
+        None
+    }
+}
+
+/// Everything one root holds.
+#[derive(Debug, Clone)]
+pub struct SourceScan {
+    /// The root, with exact counts.
+    pub install: ImportInstall,
+    /// Importable things, in display order.
+    pub items: Vec<SourceItem>,
+    /// Problems that apply to the scan as a whole.
+    pub notes: Vec<ImportNote>,
+}
+
+/// One importable thing as a reader found it.
+#[derive(Debug, Clone)]
+pub struct SourceItem {
+    /// Stable id within the root.
+    pub id: ImportItemId,
+    /// What it is.
+    pub kind: ImportItemKind,
+    /// Display name.
+    pub name: String,
+    /// Grouping label.
+    pub group: Option<String>,
+    /// Display facts.
+    pub facts: Vec<ImportFact>,
+    /// Notes (withheld values, sign-in needed, ...).
+    pub notes: Vec<ImportNote>,
+    /// Whether it should be pre-selected when it is importable.
+    pub selected: bool,
+    /// Why the source itself cannot provide this item (no portable source, no
+    /// recorded repository). Such an item is listed but never applied.
+    pub unavailable: Option<String>,
+    /// What fleet must do to import it.
+    pub intent: Intent,
+}
+
+impl SourceItem {
+    /// The wire item, with fleet's side of the story filled in by the caller.
+    #[must_use]
+    pub fn to_item(
+        &self,
+        state: ImportState,
+        reason: Option<String>,
+        fleet_ref: Option<String>,
+        worktrees: u32,
+    ) -> ImportItem {
+        ImportItem {
+            id: self.id.clone(),
+            kind: self.kind,
+            name: self.name.clone(),
+            group: self.group.clone(),
+            state,
+            reason,
+            fleet_ref,
+            selected: self.selected && state.is_importable(),
+            facts: self.facts.clone(),
+            notes: self.notes.clone(),
+            worktrees,
+        }
+    }
+}
+
+/// What fleet has to do to bring one item in.
+#[derive(Debug, Clone)]
+pub enum Intent {
+    /// Register a repository as a project.
+    Project(ProjectIntent),
+    /// Ingest every plugin of a git marketplace.
+    Marketplace(MarketplaceIntent),
+    /// Ingest one plugin from git.
+    Plugin(PluginIntent),
+    /// Add one skill to a local plugin that wraps skills.
+    Skill(SkillIntent),
+    /// Add one managed MCP server, with unfilled secret slots.
+    McpServer(McpIntent),
+    /// Replace an importer-owned MCP wrapper, preserving its selections.
+    McpMigration {
+        /// Catalog plugin to migrate (ownership is checked again at apply).
+        plugin: String,
+        /// Managed configuration, or why it cannot safely be migrated.
+        server: Result<McpIntent, String>,
+    },
+}
+
+/// A repository to register.
+#[derive(Debug, Clone)]
+pub struct ProjectIntent {
+    /// Display name for the fleet project.
+    pub name: String,
+    /// The checkout on disk (absolute), when the source records one.
+    pub repo: Option<PathBuf>,
+    /// Whether the checkout lies inside the source's own data directory, that
+    /// is, is private storage of the other tool rather than the user's own
+    /// checkout.
+    pub managed_by_source: bool,
+    /// A clone URL the source knows besides the checkout (a manifest entry),
+    /// used only when there is no checkout.
+    pub remote_hint: Option<String>,
+    /// Existing worktrees of the repository that may be attached: checkout
+    /// directories that exist on disk.
+    pub worktrees: Vec<WorktreeIntent>,
+}
+
+/// One existing worktree of a repository.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreeIntent {
+    /// The checkout directory.
+    pub path: PathBuf,
+    /// What the source's user called it, fitted to a fleet label, when they
+    /// named it.
+    pub label: Option<WorktreeLabel>,
+}
+
+/// The names a tool's user gave worktrees, by checkout directory.
+///
+/// Keys are canonical paths where the directory exists (what `attach`
+/// canonicalises to), so a lookup with a canonical path finds them whichever
+/// way the source spelled the directory.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorktreeLabels {
+    by_path: HashMap<PathBuf, WorktreeLabel>,
+}
+
+impl WorktreeLabels {
+    /// Records a label for a checkout directory.
+    pub fn insert(&mut self, path: PathBuf, label: WorktreeLabel) {
+        self.by_path.insert(path, label);
+    }
+
+    /// The label of the checkout at `path`, if the source's user gave it one.
+    #[must_use]
+    pub fn get(&self, path: &Path) -> Option<&WorktreeLabel> {
+        self.by_path.get(path)
+    }
+
+    /// Folds `other` in; a label already here wins.
+    pub fn merge(&mut self, other: Self) {
+        for (path, label) in other.by_path {
+            self.by_path.entry(path).or_insert(label);
+        }
+    }
+
+    /// How many checkouts have a label.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.by_path.len()
+    }
+
+    /// Whether no checkout has a label.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.by_path.is_empty()
+    }
+}
+
+/// A git repository of plugins.
+#[derive(Debug, Clone)]
+pub struct MarketplaceIntent {
+    /// Clone URL.
+    pub url: String,
+    /// Plugins the source lists in it (for display).
+    pub plugins: u32,
+}
+
+/// Where a plugin comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitOrigin {
+    /// Clone URL.
+    pub url: String,
+    /// Branch or tag; `None` = the remote's default.
+    pub rev: Option<String>,
+    /// Plugin directory inside the repository; `None` = the root.
+    pub subdir: Option<String>,
+}
+
+/// One plugin to ingest.
+#[derive(Debug, Clone)]
+pub struct PluginIntent {
+    /// The plugin's name in its marketplace (the catalog key once ingested).
+    pub name: String,
+    /// The marketplace it was selected from.
+    pub marketplace: String,
+    /// Where to fetch it from.
+    pub origin: GitOrigin,
+}
+
+/// One skill to wrap.
+#[derive(Debug, Clone)]
+pub struct SkillIntent {
+    /// Name of the local plugin that wraps the skills of one source.
+    pub plugin: String,
+    /// What the wrapping plugin says it is (its manifest description).
+    pub plugin_description: String,
+    /// Skill name (its directory name).
+    pub skill: String,
+    /// The name the wrapping plugin lists it under: the `name` in `SKILL.md`'s
+    /// front matter when there is one, else the directory name (the rule
+    /// fleet's plugin parser uses), so "is it in the plugin yet" can be asked
+    /// of the catalog.
+    pub member: String,
+    /// The skill's directory in the source.
+    pub dir: PathBuf,
+}
+
+/// One managed MCP server. A fresh scan carries only unfilled slots;
+/// a migration may carry references to whole-value wrapper placeholders.
+#[derive(Debug, Clone)]
+pub struct McpIntent {
+    /// Preferred fleet catalog slug (at most 64 bytes).
+    pub name: String,
+    /// Description shown in the managed catalog.
+    pub description: String,
+    /// Transport without credential values.
+    pub spec: McpSpec,
+    /// Public auth settings, with unfilled or reference-only slots.
+    pub auth: McpAuth,
+}
+
+/// Safe managed transport: values are slots, never imported credentials.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum McpSpec {
+    /// A local process speaking MCP over stdio.
+    Stdio {
+        /// Executable.
+        command: String,
+        /// Arguments, with any credentials redacted. Such items are unavailable.
+        args: Vec<String>,
+        /// Environment keys and unfilled slots (references for a migration).
+        env: BTreeMap<String, SecretSlot>,
+    },
+    /// A remote server.
+    Http {
+        /// Endpoint without credentials (no userinfo, query or fragment).
+        url: String,
+        /// Header names and unfilled slots (references for a migration).
+        headers: BTreeMap<String, SecretSlot>,
+    },
+}
+
+impl McpSpec {
+    /// `stdio` or `http`.
+    #[must_use]
+    pub const fn transport(&self) -> &'static str {
+        match self {
+            Self::Stdio { .. } => "stdio",
+            Self::Http { .. } => "http",
+        }
+    }
+}
+
+/// Lower-case `[a-z0-9]` words joined by single dashes, at most `max` bytes,
+/// never starting or ending with a dash. Empty when nothing survives.
+#[must_use]
+pub fn slugify(text: &str, max: usize) -> String {
+    let mut out = String::with_capacity(text.len().min(max));
+    for c in text.chars().flat_map(char::to_lowercase) {
+        if c.is_ascii_alphanumeric() {
+            out.push(c);
+        } else if !out.is_empty() && !out.ends_with('-') {
+            out.push('-');
+        }
+        if out.len() >= max {
+            break;
+        }
+    }
+    out.truncate(max);
+    out.trim_end_matches('-').to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slugs_are_lowercase_dash_separated_and_bounded() {
+        assert_eq!(slugify("My Repo_v2", 64), "my-repo-v2");
+        assert_eq!(slugify("--Hello  World--", 64), "hello-world");
+        assert_eq!(slugify("日本語", 64), "");
+        assert_eq!(slugify("abcdef-ghij", 6), "abcdef");
+        assert_eq!(slugify("abc def", 4), "abc");
+    }
+
+    #[test]
+    fn items_are_preselected_only_when_importable() {
+        let item = SourceItem {
+            id: "skill:x".into(),
+            kind: ImportItemKind::Skill,
+            name: "x".into(),
+            group: None,
+            facts: vec![],
+            notes: vec![],
+            selected: true,
+            unavailable: None,
+            intent: Intent::Skill(SkillIntent {
+                plugin: "p".into(),
+                plugin_description: String::new(),
+                skill: "x".into(),
+                member: "x".into(),
+                dir: PathBuf::from("/s/x"),
+            }),
+        };
+        assert!(item.to_item(ImportState::New, None, None, 0).selected);
+        assert!(
+            !item
+                .to_item(ImportState::AlreadyImported, None, None, 0)
+                .selected
+        );
+    }
+}

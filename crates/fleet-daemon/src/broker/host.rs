@@ -1,0 +1,152 @@
+//! The per-session [`ToolHost`]: validates the call and dispatches it.
+
+use std::sync::{Arc, Weak};
+
+use async_trait::async_trait;
+use fleet_core::SessionId;
+use fleet_core::model::Session;
+use fleet_harness::{ToolCallCtx, ToolDef, ToolHost, ToolOutput};
+use serde_json::Value;
+
+use super::Inner;
+use super::args::{
+    FocusedResponseArgs, GetBaseArgs, MAX_FOCUSED_RESPONSE_BYTES, SetBaseArgs, parse,
+};
+use super::catalog;
+use super::error::ToolError;
+
+/// Serves the fleet tools for exactly one session. Identity is the instance:
+/// there is no argument a model could set to act as someone else.
+struct FleetToolHost {
+    broker: Weak<Inner>,
+    session: SessionId,
+}
+
+pub(super) fn make(broker: Weak<Inner>, session: SessionId) -> Arc<dyn ToolHost> {
+    Arc::new(FleetToolHost { broker, session })
+}
+
+#[async_trait]
+impl ToolHost for FleetToolHost {
+    fn tools(&self) -> Vec<ToolDef> {
+        catalog::defs().to_vec()
+    }
+
+    async fn call(&self, ctx: ToolCallCtx, name: &str, args: Value) -> ToolOutput {
+        let Some(inner) = self.broker.upgrade() else {
+            return ToolError::shutting_down().into_output();
+        };
+        match inner.call_tool(self.session, ctx, name, args).await {
+            Ok(value) => ToolOutput::ok(value.to_string()),
+            Err(e) => e.into_output(),
+        }
+    }
+}
+
+impl Inner {
+    /// Runs one tool call of `caller`.
+    pub(super) async fn call_tool(
+        self: &Arc<Self>,
+        caller: SessionId,
+        cx: ToolCallCtx,
+        name: &str,
+        raw: Value,
+    ) -> Result<Value, ToolError> {
+        if self.closing() {
+            return Err(ToolError::shutting_down());
+        }
+        let name = catalog::normalize_name(name);
+        // Every call re-validates the caller: a tool call can outlive its
+        // session (a stop racing a running turn), and must then do nothing.
+        match name {
+            catalog::DELEGATE => self.tool_delegate(caller, cx, parse(raw)?).await,
+            catalog::DELEGATE_OUTPUT => self.tool_output(caller, parse(raw)?).await,
+            catalog::DELEGATES => self.tool_delegates(caller, parse(raw)?).await,
+            catalog::DELEGATE_MESSAGE => self.tool_message(caller, parse(raw)?).await,
+            catalog::DELEGATE_STOP => self.tool_stop(caller, parse(raw)?).await,
+            catalog::SEND_MESSAGE => self.tool_send(caller, parse(raw)?).await,
+            catalog::SESSION_USAGE => self.tool_session_usage(caller, parse(raw)?).await,
+            catalog::SESSIONS => self.tool_sessions(caller, parse(raw)?).await,
+            catalog::GET_BASE_BRANCH => self.tool_get_base(caller, parse(raw)?).await,
+            catalog::SET_BASE_BRANCH => self.tool_set_base(caller, parse(raw)?).await,
+            catalog::SEND_FOCUSED_RESPONSE => self.tool_focused_response(caller, parse(raw)?).await,
+            other => Err(ToolError::invalid(format!(
+                "unknown tool `{other}`; the fleet tools are: {}",
+                catalog::defs()
+                    .iter()
+                    .map(|d| d.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ))),
+        }
+    }
+
+    /// Writes the caller's focused response into its own session (the
+    /// session this host serves, never one named in the arguments).
+    async fn tool_focused_response(
+        &self,
+        caller: SessionId,
+        args: FocusedResponseArgs,
+    ) -> Result<Value, ToolError> {
+        let text = args.text.trim();
+        if text.is_empty() {
+            return Err(ToolError::invalid("`text` is empty"));
+        }
+        if text.len() > MAX_FOCUSED_RESPONSE_BYTES {
+            return Err(ToolError::invalid(format!(
+                "`text` is {} bytes; the limit is {MAX_FOCUSED_RESPONSE_BYTES}",
+                text.len()
+            )));
+        }
+        let item = self
+            .sessions
+            .write_focused_response(caller, text)
+            .await
+            .map_err(ToolError::from)?;
+        Ok(serde_json::json!({"ok": true, "item": item}))
+    }
+
+    async fn tool_get_base(
+        &self,
+        caller: SessionId,
+        _args: GetBaseArgs,
+    ) -> Result<Value, ToolError> {
+        let session = self.caller(caller).await?;
+        let id = session
+            .worktree_id
+            .ok_or_else(|| ToolError::invalid("your session has no worktree"))?;
+        let base = self.worktrees.read_base(id).await?;
+        serde_json::to_value(base).map_err(|e| ToolError::new("runtime_error", e.to_string()))
+    }
+
+    async fn tool_set_base(
+        &self,
+        caller: SessionId,
+        args: SetBaseArgs,
+    ) -> Result<Value, ToolError> {
+        let session = self.caller(caller).await?;
+        let id = session
+            .worktree_id
+            .ok_or_else(|| ToolError::invalid("your session has no worktree"))?;
+        let base = self.worktrees.set_base(id, args.branch()?).await?;
+        serde_json::to_value(base).map_err(|e| ToolError::new("runtime_error", e.to_string()))
+    }
+
+    /// The caller's session row, if it is a live session that may act: a
+    /// tool call comes from a running turn, so `Parked`, `Stopped` and
+    /// `Failed` sessions (and hidden ones) are refused.
+    pub(super) async fn caller(&self, id: SessionId) -> Result<Session, ToolError> {
+        let session = self
+            .sessions
+            .get_optional(id)
+            .await
+            .map_err(|_| ToolError::read_unavailable("your session state"))?
+            .ok_or_else(|| ToolError::unavailable("your session no longer exists"))?;
+        if !session.state.is_live() {
+            return Err(ToolError::unavailable(
+                "your session is not running; fleet tools can only be used by a live session",
+            ));
+        }
+        Ok(session)
+    }
+}

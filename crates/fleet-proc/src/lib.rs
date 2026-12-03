@@ -1,0 +1,95 @@
+//! Child process supervision: process groups, kill ladder, stderr capture, orphan sweep.
+//!
+//! - [`Supervisor::spawn`] starts every child as the leader of its **own
+//!   process group**, so signals and cleanup always cover grandchildren.
+//! - [`Child::shutdown`] runs the ladder: close stdin (only if the [`Child`]
+//!   still holds it; a pipe taken via [`Child::take_stdin`] is the caller's
+//!   to close) → grace → SIGTERM the group → grace → SIGKILL the group →
+//!   reap. Signalling errors never abort the ladder; only a reap timeout is
+//!   an error. [`Child::kill_tree`] skips straight to SIGKILL. Dropping a
+//!   running [`Child`] SIGKILLs its group.
+//! - The moment a leader is reaped (it exited or crashed on its own) the
+//!   supervisor SIGKILLs whatever is left in its group, so grandchildren
+//!   (MCP servers, background shells) never outlive their leader.
+//! - stderr is drained continuously into a bounded ring
+//!   ([`Child::stderr_tail`]); a child can never block on a full pipe.
+//! - [`OrphanRegistry`] records `{pid, pgid, start_time}` of live children in
+//!   a file so a restarted daemon can [`sweep`](OrphanRegistry::sweep) groups a
+//!   crashed predecessor left behind, with pid-reuse protection. Groups whose
+//!   leader is already gone are found by enumerating their members.
+//!
+//! Unix (Linux, macOS) is fully supported. Other targets compile with stubs
+//! that return [`ProcError::Unsupported`] for group signalling.
+//!
+//! # Reaping cost
+//!
+//! On Linux leaders are reaped through `tokio::process` (a `pidfd` per
+//! child: O(1) per exit). On macOS tokio reacts to every `SIGCHLD` by checking
+//! *all* outstanding children, which is O(children) per child exit, so
+//! macOS uses a dedicated kqueue `EVFILT_PROC | NOTE_EXIT` reaper instead
+//! (see [`ReaperKind`] and `docs/perf/scale.md` for the numbers).
+//! `FLEET_PROC_REAPER=tokio` forces tokio everywhere.
+//!
+//! This crate is a generic leaf: it knows nothing about agents or sessions.
+//!
+//! The only `unsafe` is on macOS: `libc::proc_pidinfo` and `sysctl`
+//! (`KERN_PROC_PID`) to read a process's start time and parent, and
+//! `libc::proc_listpids` to list a process group's members (see
+//! [`identity`]), libproc's process listing and path queries for checkout
+//! holders (see [`holders`]), and the single `rustix` `kevent` call of the
+//! kqueue reaper. Linux reads `/proc`; its only `unsafe` registers a leader's
+//! `pidfd` with tokio (`AsyncFd::register`). Every block has a local safety
+//! comment.
+
+#![cfg_attr(
+    target_os = "macos",
+    expect(
+        unsafe_code,
+        reason = "macOS process inspection and kqueue reaping require OS calls"
+    )
+)]
+
+pub mod build_slots;
+mod capture;
+mod child;
+mod error;
+mod exit;
+mod gate;
+pub mod holders;
+pub mod identity;
+pub mod orphan;
+mod reaper;
+mod ring;
+mod spec;
+mod supervisor;
+mod sys;
+
+pub use child::{Child, ShutdownLadder, ShutdownOutcome, ShutdownStage};
+
+/// Installs a `SIGCHLD` handler so the kernel never reaps fleet's children
+/// by itself (an inherited `SIGCHLD` = `SIG_IGN` would). Call once at daemon
+/// start, inside the tokio runtime, before any child is spawned;
+/// [`Supervisor::spawn`] also calls it. Children still start with the
+/// default disposition.
+///
+/// # Errors
+///
+/// The handler could not be installed (no tokio runtime with signals).
+pub fn claim_sigchld() -> std::io::Result<()> {
+    sys::claim_sigchld()
+}
+pub use error::{ProcError, Result};
+pub use exit::ExitKind;
+pub use identity::{
+    StartTime, parent_pid, process_exists, process_is_zombie, process_start_time, session_id,
+    start_time_unix_secs,
+};
+pub use orphan::{Incomplete, OrphanRecord, OrphanRegistry, RunningProcess, SweepReport};
+pub use reaper::ReaperKind;
+pub use spec::{EnvPolicy, Priority, SAFE_ENV_ALLOWLIST, SpawnSpec, StdioMode};
+pub use supervisor::{
+    ChildInfo, DEFAULT_STDERR_TAIL_BYTES, ShutdownAllReport, Supervisor, SupervisorConfig,
+};
+
+#[cfg(all(test, unix))]
+mod tests;

@@ -1,0 +1,12 @@
+{
+  "name": "ud-perf",
+  "version": "1.0.1",
+  "description": "Demo audit tools that look for slow loops and leaked timers in a sample codebase",
+  "author": {
+    "name": "Example Author"
+  },
+  "homepage": "https://example.com/plugins#readme",
+  "repository": "git+https://example.com/plugins.git",
+  "license": "MIT",
+  "keywords": []
+}

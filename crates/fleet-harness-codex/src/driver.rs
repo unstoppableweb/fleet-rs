@@ -1,0 +1,1316 @@
+//! [`CodexDriver`]: the [`HarnessDriver`] for `codex app-server`.
+//!
+//! # Where per-session configuration goes
+//!
+//! Verified against codex-cli 0.164.0 (see the crate docs): the free-form
+//! `config` object of `thread/start|resume|fork` carries **thread-scoped**
+//! dotted config overrides, including `model_provider` and
+//! `model_providers.<id>.*` (a mock server received the thread's own base URL
+//! and `http_headers`), `mcp_servers.<name>`, and `features.*`. So by default
+//! (`EndpointScope::Thread`) endpoint routing does **not** split the process
+//! pool: sessions with different endpoints share app-server processes. The
+//! endpoint credential travels as an `Authorization` header in that thread's
+//! config instead of the process environment. `EndpointScope::Process` keeps
+//! the original behaviour (routing as `-c` overrides + env in the
+//! [`SpawnProfile`]) for operators who prefer process isolation.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use compact_str::CompactString;
+use fleet_core::Capabilities;
+use fleet_core::capabilities::{ModelInfo, UsageReporting};
+use fleet_core::commands::CommandSyntax;
+use fleet_core::event::{EventKind, Notice, Severity};
+use fleet_core::model::{HarnessKind, PermissionMode};
+use fleet_core::session_credential::SESSION_CREDENTIAL_ENV;
+use fleet_harness::endpoint::{
+    CODEX_KEY_ENV, CODEX_PROVIDER_ID, GatewayEnvNames, ResolvedEndpoint, affinity_headers,
+    codex_config,
+};
+use fleet_harness::sink::{EventSink, HarnessEvent};
+use fleet_harness::tools::{FLEET_MCP_SERVER_NAME, McpServerSpec, McpTransport, ToolHost};
+use fleet_harness::{
+    HarnessDriver, HarnessError, HarnessSession, ListChanged, ResumeMode, SessionSpec,
+};
+use fleet_proc::Supervisor;
+use serde_json::{Value, json};
+use tracing::{debug, warn};
+
+use crate::catalog::{self, ModelCatalog};
+use crate::connection::{Connection, ConnectionConfig, ForkOpen};
+use crate::error::CodexError;
+use crate::mapping::{ModePolicies, ModePolicy};
+use crate::pool::{Pool, PoolConfig};
+use crate::process::{Connector, EnvScope, SpawnConnector, SpawnProfile};
+use crate::protocol::methods::client;
+use crate::protocol::requests::{
+    ConfigReadParams, ConfigReadResponse, DynamicToolSpec, ModelListParams, SelectedCapabilityRoot,
+    ThreadConfig, ThreadForkParams, ThreadIdParams, ThreadInjectItemsParams, ThreadOpenResponse,
+    ThreadResumeParams, ThreadStartParams,
+};
+use crate::session::{CodexSession, SessionConfig, SessionParts};
+use crate::transition;
+
+/// A process of an earlier daemon run, named by its pid and start time
+/// (together they name one process, also after its pid is reused).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EarlierProcess {
+    /// Its process id.
+    pub pid: u32,
+    /// Its start time, as `fleet_proc::process_start_time` reports it.
+    pub start_time: fleet_proc::StartTime,
+}
+
+/// Where a session's endpoint routing is applied.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum EndpointScope {
+    /// In the thread's `config` (default): processes are shared across
+    /// endpoints.
+    #[default]
+    Thread,
+    /// In the process (`-c` overrides + env): one process pool per endpoint.
+    Process,
+}
+
+/// How fleet tools reach the model.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ToolInjection {
+    /// Dynamic tools on `thread/start`, served over the app-server connection
+    /// (no extra process or socket). Not available on `thread/resume`: a
+    /// resumed thread keeps the dynamic tools it was started with (and they
+    /// are served), and otherwise falls back to the HTTP MCP route when one
+    /// is offered.
+    #[default]
+    Dynamic,
+    /// The per-session HTTP MCP route via thread-scoped `mcp_servers`.
+    McpHttp,
+}
+
+/// Driver configuration.
+#[derive(Debug, Clone)]
+pub struct CodexConfig {
+    /// The `codex` executable.
+    pub binary: PathBuf,
+    /// Extra `-c key=value` overrides for every process (values are TOML
+    /// literals). Part of the spawn profile.
+    pub extra_config_overrides: Vec<(String, String)>,
+    /// Base environment edits for every process (`None` removes a variable).
+    /// Unlike per-session assignments, these are subject to gateway removals.
+    pub extra_env: Vec<(String, Option<String>)>,
+    /// Threads per process before the pool spawns another.
+    pub max_threads_per_process: usize,
+    /// How long a process without threads is kept.
+    pub idle_ttl: Duration,
+    /// Timeout of ordinary requests (`turn/start`, `thread/start`, ...).
+    pub request_timeout: Duration,
+    /// Longest a resume or fork waits for an earlier app-server to confirm
+    /// it released the thread (see [`crate::pool::Pool::await_release`])
+    /// before it fails as retryable.
+    pub release_wait: Duration,
+    /// File that keeps quarantined threads across daemon restarts (see
+    /// [`crate::pool::Pool::with_quarantine_log`]). `None` keeps them in
+    /// memory only.
+    pub quarantine_log: Option<PathBuf>,
+    /// The app-servers of an earlier daemon run that this run's orphan sweep
+    /// found still running. The sweep signals nothing (they exit on their
+    /// stdin EOF) and does not wait for them, and any of them
+    /// may still hold a thread (also one that no log names, after a crash):
+    /// every load of an existing thread waits until all of them are
+    /// confirmed gone (see [`crate::pool::Pool::expect_gone`]).
+    pub swept_app_servers: Vec<EarlierProcess>,
+    /// The sweep could not prove gone a record that may be an app-server
+    /// (no start time, unreadable state): every load of an existing thread
+    /// waits for it like for a swept app-server that never exits, and is
+    /// refused at `release_wait` (retryable). A later restart that proves
+    /// it gone lifts this.
+    pub swept_unknown: bool,
+    /// Approval policy + sandbox per permission mode.
+    pub mode_policies: ModePolicies,
+    /// Where endpoint routing is applied.
+    pub endpoint_scope: EndpointScope,
+    /// How fleet tools are injected.
+    pub tool_injection: ToolInjection,
+    /// Disable plugins, apps and every ambient MCP server for fleet threads
+    /// (each enabled server would otherwise start per thread; at hundreds of
+    /// threads that is hundreds of extra processes).
+    pub disable_ambient_mcp: bool,
+    /// Extra thread-scoped config for every thread (dotted key → JSON value).
+    pub extra_thread_config: Vec<(String, Value)>,
+    /// How long to wait for `turn/completed` after `turn/interrupt` before
+    /// ending the turn ourselves.
+    pub interrupt_grace: Duration,
+    /// Deadline of one dynamic tool call.
+    pub tool_call_timeout: Duration,
+    /// Longest a session waits before re-reading its skill list after the
+    /// server reports `skills/changed` (each thread waits a fixed fraction of
+    /// it, so a process hosting thousands of threads does not stampede).
+    pub skills_jitter: Duration,
+    /// Connection tunables (line limit, inbox capacity, handshake timeout).
+    pub connection: ConnectionConfig,
+}
+
+impl Default for CodexConfig {
+    fn default() -> Self {
+        Self {
+            binary: PathBuf::from("codex"),
+            extra_config_overrides: Vec::new(),
+            extra_env: Vec::new(),
+            max_threads_per_process: 64,
+            idle_ttl: Duration::from_secs(300),
+            request_timeout: Duration::from_secs(60),
+            release_wait: Duration::from_secs(60),
+            quarantine_log: None,
+            swept_app_servers: Vec::new(),
+            swept_unknown: false,
+            mode_policies: ModePolicies::default(),
+            endpoint_scope: EndpointScope::default(),
+            tool_injection: ToolInjection::default(),
+            disable_ambient_mcp: true,
+            extra_thread_config: Vec::new(),
+            interrupt_grace: Duration::from_secs(15),
+            tool_call_timeout: Duration::from_secs(600),
+            skills_jitter: crate::skills::DEFAULT_JITTER,
+            connection: ConnectionConfig::default(),
+        }
+    }
+}
+
+impl CodexConfig {
+    pub(crate) fn app_server_profile(
+        &self,
+        mode: PermissionMode,
+        overrides: Vec<(String, String)>,
+        env: Vec<(String, Option<String>)>,
+        scope: EnvScope,
+    ) -> SpawnProfile {
+        SpawnProfile::new(
+            self.binary.as_os_str(),
+            mode,
+            self.extra_config_overrides.iter().cloned().chain(overrides),
+            self.extra_env.iter().cloned(),
+        )
+        .with_session_env(env)
+        .with_env_scope(scope)
+    }
+}
+
+/// Runs Codex threads on pooled `codex app-server` processes.
+#[derive(Debug, Clone)]
+pub struct CodexDriver {
+    cfg: Arc<CodexConfig>,
+    pool: Pool,
+    /// The cached `model/list` answer.
+    catalog: Arc<ModelCatalog>,
+}
+
+impl CodexDriver {
+    /// A driver spawning real processes through a fresh [`Supervisor`].
+    #[must_use]
+    pub fn new(cfg: CodexConfig) -> Self {
+        Self::with_supervisor(cfg, Supervisor::new())
+    }
+
+    /// A driver spawning through a shared [`Supervisor`] (so the daemon sees
+    /// every child process).
+    #[must_use]
+    pub fn with_supervisor(cfg: CodexConfig, supervisor: Supervisor) -> Self {
+        let connection = ConnectionConfig {
+            request_timeout: cfg.request_timeout,
+            ..cfg.connection.clone()
+        };
+        Self::with_connector(cfg, Arc::new(SpawnConnector::new(supervisor, connection)))
+    }
+
+    /// A driver starting processes with a custom connector (tests).
+    #[must_use]
+    pub fn with_connector(cfg: CodexConfig, connector: Arc<dyn Connector>) -> Self {
+        let pool_cfg = PoolConfig {
+            max_threads_per_process: cfg.max_threads_per_process,
+            idle_ttl: cfg.idle_ttl,
+        };
+        let pool = match &cfg.quarantine_log {
+            Some(path) => Pool::with_quarantine_log(connector, pool_cfg, path.clone()),
+            None => Pool::new(connector, pool_cfg),
+        };
+        pool.expect_gone(cfg.swept_app_servers.iter().map(|p| (p.pid, p.start_time)));
+        if cfg.swept_unknown {
+            pool.expect_unknown();
+        }
+        Self {
+            cfg: Arc::new(cfg),
+            pool,
+            catalog: Arc::default(),
+        }
+    }
+
+    /// The process pool (metrics, tests).
+    #[must_use]
+    pub fn pool(&self) -> &Pool {
+        &self.pool
+    }
+
+    /// The driver configuration.
+    #[must_use]
+    pub fn config(&self) -> &CodexConfig {
+        &self.cfg
+    }
+}
+
+#[async_trait]
+impl HarnessDriver for CodexDriver {
+    async fn discard_fork(
+        &self,
+        source: &fleet_core::model::Session,
+        native: &fleet_core::model::NativeRef,
+        _endpoint: Option<&ResolvedEndpoint>,
+        launch_env: &[(String, Option<String>)],
+        env_inherit: &fleet_harness::EnvInherit,
+    ) -> Result<(), HarnessError> {
+        let thread_id = native
+            .id
+            .clone()
+            .ok_or(HarnessError::Unsupported("fork has no thread id"))?;
+        let _thread_lock = self
+            .pool
+            .lock_thread(&thread_id, self.cfg.release_wait)
+            .await?;
+        self.pool
+            .await_release(&thread_id, self.cfg.release_wait)
+            .await?;
+        let profile = self.cfg.app_server_profile(
+            source.authorized_mode.unwrap_or(source.permission_mode),
+            Vec::new(),
+            launch_env.to_vec(),
+            EnvScope::from(env_inherit),
+        );
+        let lease = self.pool.acquire(&profile).await?;
+        lease
+            .connection()
+            .discard_fork(thread_id, self.cfg.request_timeout)
+            .await?;
+        Ok(())
+    }
+
+    fn kind(&self) -> HarnessKind {
+        HarnessKind::Codex
+    }
+
+    /// A model list refreshed in the background that differs from the one
+    /// held is reported (`list_harnesses` served the stale one meanwhile).
+    fn on_list_changed(&self, changed: ListChanged) {
+        self.catalog.on_change(changed);
+    }
+
+    fn capabilities(&self, _agent: Option<&str>) -> Capabilities {
+        Capabilities {
+            steer_mid_turn: true,
+            interrupt: true,
+            resume: true,
+            fork: true,
+            // `thread/compact/start`, which takes no instructions.
+            compact: true,
+            compact_instructions: false,
+            native_subagents: true,
+            in_band_tools: self.cfg.tool_injection == ToolInjection::Dynamic,
+            mcp_stdio: true,
+            mcp_http: true,
+            plan_updates: true,
+            model_select: true,
+            reasoning_effort: true,
+            speed: true,
+            plugins: true,
+            endpoint_routing: true,
+            // Images as `localImage` inputs, other files as paths in the
+            // prompt (`session.rs`, `to_user_input`).
+            attachments: true,
+            image_input: true,
+            // The thread's field replaces the configured developer
+            // instructions, so fleet's append would drop them.
+            system_prompt: false,
+            usage: UsageReporting::Cumulative,
+            permission_modes: vec![
+                PermissionMode::Ask,
+                PermissionMode::AcceptEdits,
+                PermissionMode::Plan,
+                PermissionMode::FullAccess,
+            ],
+            sessions_per_process: u32::try_from(self.cfg.max_threads_per_process)
+                .unwrap_or(u32::MAX),
+            account_plan: None,
+        }
+    }
+
+    fn set_gateway_env_names(&self, names: GatewayEnvNames) -> Result<(), HarnessError> {
+        self.pool.set_gateway_env_names(&names)
+    }
+
+    async fn models(&self, _agent: Option<&str>) -> Vec<ModelInfo> {
+        let driver = self.clone();
+        self.catalog
+            .get(move || async move { driver.fetch_models().await })
+            .await
+    }
+
+    async fn models_for_speed(&self, _agent: Option<&str>) -> Vec<ModelInfo> {
+        let driver = self.clone();
+        self.catalog
+            .get_fresh(move || async move { driver.fetch_models().await })
+            .await
+    }
+
+    /// `thread/resume` answers with the model and effort the thread runs
+    /// (`ThreadResumeResponse.model` / `.reasoningEffort`), and its params
+    /// carry no effort at all: a resume that names nothing may keep what the
+    /// thread last ran with, so a reset selects the defaults explicitly.
+    fn resume_keeps_settings(&self, _agent: Option<&str>) -> bool {
+        true
+    }
+
+    async fn open(
+        &self,
+        spec: SessionSpec,
+        sink: EventSink,
+    ) -> Result<Arc<dyn HarnessSession>, HarnessError> {
+        let plan = plan_open(&self.cfg, &spec)?;
+        // The thread must not load here while an earlier process may still
+        // hold it (two writers of one rollout). Waited for before taking a
+        // lease, so the wait holds no pool slot. The thread lock is held
+        // through the load: no other open of the thread runs in between.
+        let _thread_lock = match plan.kind.loads_thread() {
+            Some(thread_id) => {
+                let lock = self
+                    .pool
+                    .lock_thread(thread_id, self.cfg.release_wait)
+                    .await?;
+                self.pool
+                    .await_release(thread_id, self.cfg.release_wait)
+                    .await?;
+                Some(lock)
+            }
+            None => None,
+        };
+        let lease = self
+            .pool
+            .acquire_for_thread(
+                &plan.process.profile(&self.cfg, &spec),
+                plan.kind.loads_thread(),
+            )
+            .await?;
+        let conn = lease.connection().clone();
+        if let Some(on_process) = &spec.on_process
+            && let Some(pid) = conn.os_pid()
+        {
+            on_process(pid);
+        }
+        let catalog = self.catalog.clone();
+        conn.on_account_updated(Arc::new(move || catalog.invalidate()));
+
+        let mut config = plan.config.clone();
+        // Codex persists the provider separately from thread config. Omitting
+        // it on a native resume can restore a previous Fleet proxy provider.
+        let native_provider = spec.endpoint.is_none()
+            && matches!(plan.kind, OpenKind::Resume { .. } | OpenKind::Fork { .. })
+            && !config.0.contains_key("model_provider");
+        if self.cfg.disable_ambient_mcp || native_provider {
+            self.prepare_thread_config(&conn, &plan.cwd, &mut config, native_provider)
+                .await?;
+        }
+        // Does the thread load plugins? (Unset means the server's default.)
+        let plugins_loaded = config.0.get("features.plugins") != Some(&Value::Bool(false));
+        let OpenedThread {
+            response,
+            inbox,
+            notices: opened_notices,
+        } = self
+            .open_thread(&conn, &plan, lease.profile(), config, &sink)
+            .await?;
+        debug!(thread = %response.thread.id, kind = ?plan.kind, "codex thread opened");
+
+        // Announce what the plan could not deliver, then the resume handle.
+        for event in plan.notices.iter().chain(&opened_notices) {
+            let _ = sink.emit(event.clone()).await;
+        }
+        // The ref records which plugin roots the thread carries, so a later
+        // resume with another selection knows it must rebuild the thread.
+        let native = fleet_core::model::NativeRef {
+            id: Some(response.thread.id.clone()),
+            extra: plan.native_extra.clone(),
+        };
+        let _ = sink.send(HarnessEvent::NativeRef(native.clone())).await;
+
+        let model = plan.model.clone().or(response.thread.model.clone());
+        let session = CodexSession::spawn(SessionParts {
+            lease,
+            inbox,
+            sink,
+            mode: spec.permission_mode,
+            config: SessionConfig {
+                policies: self.cfg.mode_policies,
+                request_timeout: self.cfg.request_timeout,
+                interrupt_grace: self.cfg.interrupt_grace,
+                tool_call_timeout: self.cfg.tool_call_timeout,
+                model,
+                reasoning_effort: plan.reasoning_effort.clone(),
+                speed: spec.speed,
+                developer_instructions: plan.developer_instructions.clone(),
+                skills_jitter: self.cfg.skills_jitter,
+            },
+            host: plan.host,
+            fleet_tool_names: plan.fleet_tool_names,
+            native_extra: plan.native_extra,
+            cwd: plan.cwd,
+            plugins_loaded,
+            plan_unknown: !matches!(plan.kind, OpenKind::Start),
+        });
+        Ok(session)
+    }
+
+    fn command_syntax(&self, _agent: Option<&str>) -> CommandSyntax {
+        CommandSyntax::Dollar
+    }
+
+    async fn shutdown(&self) {
+        self.pool.shutdown().await;
+    }
+}
+
+impl CodexDriver {
+    /// Asks a pooled `codex app-server` for its models (`model/list`). The
+    /// process is the one a session with default settings would use, so it
+    /// is not wasted: it serves the next session, or idles out.
+    async fn fetch_models(&self) -> Result<Vec<ModelInfo>, CodexError> {
+        let lease = self
+            .pool
+            .acquire(&self.cfg.app_server_profile(
+                PermissionMode::default(),
+                Vec::new(),
+                Vec::new(),
+                EnvScope::default(),
+            ))
+            .await?;
+        let conn = lease.connection();
+        let catalog = self.catalog.clone();
+        conn.on_account_updated(Arc::new(move || catalog.invalidate()));
+        let timeout = self.cfg.request_timeout;
+        catalog::read_all(|cursor| {
+            let params = ModelListParams {
+                cursor,
+                limit: Some(catalog::PAGE),
+            };
+            async move { conn.request(client::MODEL_LIST, &params, timeout).await }
+        })
+        .await
+    }
+
+    /// Resolves native auth on resume and disables ambient MCP when requested.
+    /// A provider lookup must succeed: falling back can reuse a proxy the
+    /// person explicitly switched away from.
+    async fn prepare_thread_config(
+        &self,
+        conn: &Connection,
+        cwd: &str,
+        config: &mut ThreadConfig,
+        native_provider: bool,
+    ) -> Result<(), HarnessError> {
+        let params = ConfigReadParams {
+            cwd: Some(cwd.to_owned()),
+        };
+        let response: ConfigReadResponse = match conn
+            .request(client::CONFIG_READ, &params, self.cfg.request_timeout)
+            .await
+        {
+            Ok(response) => response,
+            Err(err) if native_provider => return Err(err.into()),
+            Err(err) => {
+                warn!(%err, "config/read failed; ambient MCP servers stay enabled for this thread");
+                return Ok(());
+            }
+        };
+        if native_provider {
+            config.set(
+                "model_provider",
+                response
+                    .config
+                    .model_provider
+                    .as_deref()
+                    .unwrap_or("openai"),
+            );
+        }
+        if !self.cfg.disable_ambient_mcp {
+            return Ok(());
+        }
+        for (name, server) in response.config.mcp_servers {
+            if !server.enabled || name == FLEET_MCP_SERVER_NAME {
+                continue;
+            }
+            if name.contains(['.', '"', ' ']) {
+                warn!(server = %name, "cannot address this MCP server in a config path; left enabled");
+                continue;
+            }
+            if config.0.contains_key(&format!("mcp_servers.{name}")) {
+                continue; // configured for this thread on purpose
+            }
+            config.set(format!("mcp_servers.{name}.enabled"), false);
+        }
+        Ok(())
+    }
+
+    async fn open_thread(
+        &self,
+        conn: &Connection,
+        plan: &OpenPlan,
+        profile: &SpawnProfile,
+        config: ThreadConfig,
+        sink: &EventSink,
+    ) -> Result<OpenedThread, HarnessError> {
+        let timeout = self.cfg.request_timeout;
+        let policy = plan.policy;
+        // The typed field wins over persisted provider metadata; a config
+        // override alone is not sufficient on Codex 0.164.
+        let model_provider = config
+            .0
+            .get("model_provider")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| {
+                profile
+                    .config_overrides()
+                    .iter()
+                    .find(|(key, _)| key == "model_provider")
+                    .and_then(|(_, literal)| {
+                        toml_literal_to_json(literal).as_str().map(str::to_owned)
+                    })
+            });
+        let result = match &plan.kind {
+            OpenKind::Start => {
+                let (response, inbox) = self.start_thread(conn, plan, config, None).await?;
+                return Ok(OpenedThread::plain(response, inbox));
+            }
+            OpenKind::Transition {
+                source,
+                release_source,
+            } => {
+                return self
+                    .transition_thread(conn, plan, config, source, *release_source, sink)
+                    .await;
+            }
+            OpenKind::Resume { thread_id } => {
+                let params = ThreadResumeParams {
+                    thread_id: thread_id.clone(),
+                    exclude_turns: true,
+                    cwd: Some(plan.cwd.clone()),
+                    model: plan.model.clone(),
+                    model_provider,
+                    approval_policy: Some(policy.approval),
+                    approvals_reviewer: Some("user"),
+                    sandbox: Some(policy.sandbox),
+                    developer_instructions: plan.developer_instructions.clone(),
+                    config,
+                };
+                match conn
+                    .open_thread(client::THREAD_RESUME, &params, timeout)
+                    .await
+                {
+                    Err(err) if err.is_archived() => {
+                        // Fleet archives stopped threads; resuming one is a
+                        // deliberate "bring it back".
+                        let unarchive = ThreadIdParams {
+                            thread_id: thread_id.clone(),
+                        };
+                        conn.request::<_, Value>(client::THREAD_UNARCHIVE, &unarchive, timeout)
+                            .await?;
+                        conn.open_thread(client::THREAD_RESUME, &params, timeout)
+                            .await
+                    }
+                    other => other,
+                }
+            }
+            OpenKind::Fork {
+                thread_id,
+                last_turn_id,
+            } => {
+                let params = ThreadForkParams {
+                    thread_id: thread_id.clone(),
+                    last_turn_id: last_turn_id.clone(),
+                    exclude_turns: true,
+                    cwd: Some(plan.cwd.clone()),
+                    model: plan.model.clone(),
+                    model_provider,
+                    approval_policy: Some(policy.approval),
+                    sandbox: Some(policy.sandbox),
+                    developer_instructions: plan.developer_instructions.clone(),
+                    config,
+                };
+                let fork = || ForkOpen {
+                    source: thread_id.clone(),
+                    sink: sink.clone(),
+                    extra: plan.native_extra.clone(),
+                };
+                match conn
+                    .open_fork_thread(client::THREAD_FORK, &params, timeout, fork())
+                    .await
+                {
+                    Err(err) if err.is_archived() => {
+                        // A parked source is archived too. Unarchive its
+                        // history without opening or resuming the source.
+                        conn.request::<_, Value>(
+                            client::THREAD_UNARCHIVE,
+                            &ThreadIdParams {
+                                thread_id: thread_id.clone(),
+                            },
+                            timeout,
+                        )
+                        .await?;
+                        conn.open_fork_thread(client::THREAD_FORK, &params, timeout, fork())
+                            .await
+                    }
+                    other => other,
+                }
+            }
+        };
+        let (response, inbox) = result.map_err(HarnessError::from)?;
+        Ok(OpenedThread::plain(response, inbox))
+    }
+
+    /// `thread/start` with the plan's parameters (including the plugin roots).
+    async fn start_thread(
+        &self,
+        conn: &Connection,
+        plan: &OpenPlan,
+        config: ThreadConfig,
+        fork: Option<ForkOpen>,
+    ) -> Result<(ThreadOpenResponse, crate::connection::ThreadInbox), HarnessError> {
+        let params = ThreadStartParams {
+            cwd: Some(plan.cwd.clone()),
+            model: plan.model.clone(),
+            approval_policy: Some(plan.policy.approval),
+            approvals_reviewer: Some("user"),
+            sandbox: Some(plan.policy.sandbox),
+            developer_instructions: plan.developer_instructions.clone(),
+            config,
+            dynamic_tools: plan.dynamic_tools.clone(),
+            ephemeral: None,
+            selected_capability_roots: (!plan.plugin_roots.is_empty())
+                .then(|| plan.plugin_roots.clone()),
+        };
+        let timeout = self.cfg.request_timeout;
+        let opened = if let Some(fork) = fork {
+            conn.open_fork_thread(client::THREAD_START, &params, timeout, fork)
+                .await
+        } else {
+            conn.open_thread(client::THREAD_START, &params, timeout)
+                .await
+        };
+        opened.map_err(CodexError::into)
+    }
+
+    /// Capability transition (see [`crate::transition`]): a new thread with
+    /// the plan's plugin roots that carries `source`'s conversation.
+    ///
+    /// On any failure the provisional thread is archived and dropped, and the
+    /// source thread is untouched: the session stays on it (the daemon leaves
+    /// it parked).
+    async fn transition_thread(
+        &self,
+        conn: &Connection,
+        plan: &OpenPlan,
+        config: ThreadConfig,
+        source: &str,
+        release_source: bool,
+        sink: &EventSink,
+    ) -> Result<OpenedThread, HarnessError> {
+        let seed = Self::load_seed(conn, source).await?;
+        let (response, inbox) = self
+            .start_thread(
+                conn,
+                plan,
+                config,
+                (!release_source).then(|| ForkOpen {
+                    source: source.to_owned(),
+                    sink: sink.clone(),
+                    extra: plan.native_extra.clone(),
+                }),
+            )
+            .await?;
+        let carried = seed.items.len();
+        let injected = async {
+            for batch in transition::chunks(seed.items) {
+                let params = ThreadInjectItemsParams {
+                    thread_id: response.thread.id.clone(),
+                    items: batch,
+                };
+                conn.request::<_, Value>(
+                    client::THREAD_INJECT_ITEMS,
+                    &params,
+                    self.cfg.request_timeout,
+                )
+                .await?;
+            }
+            Ok::<(), CodexError>(())
+        }
+        .await;
+        if let Err(err) = injected {
+            warn!(%err, thread = %response.thread.id, "plugin transition failed; dropping the new thread");
+            drop(inbox);
+            if conn
+                .discard_fork(response.thread.id.clone(), TRANSITION_CLEANUP)
+                .await
+                .is_ok()
+                && !release_source
+            {
+                let _ = sink
+                    .confirm_fork_discard(fleet_core::model::NativeRef {
+                        id: Some(response.thread.id),
+                        ..fleet_core::model::NativeRef::default()
+                    })
+                    .await;
+            }
+            return Err(err.into());
+        }
+        if release_source {
+            // The source was not loaded in this process, or was parked:
+            // best effort, it stays resumable either way.
+            let unsubscribe = ThreadIdParams {
+                thread_id: source.to_owned(),
+            };
+            let _ = conn
+                .request::<_, Value>(client::THREAD_UNSUBSCRIBE, &unsubscribe, TRANSITION_CLEANUP)
+                .await;
+        }
+        let message = if carried == 0 {
+            "the plugin selection changed; the previous conversation had no history, so a fresh thread was started".to_owned()
+        } else {
+            format!(
+                "the plugin selection changed: the conversation ({carried} history items) was carried over to a new Codex thread"
+            )
+        };
+        Ok(OpenedThread {
+            response,
+            inbox,
+            notices: vec![EventKind::Notice {
+                notice: Notice {
+                    severity: Severity::Info,
+                    code: "plugins_transition".into(),
+                    message,
+                    limit: None,
+                    compaction: None,
+                },
+            }],
+        })
+    }
+
+    /// The replayable history of `source`, read from its rollout.
+    async fn load_seed(conn: &Connection, source: &str) -> Result<transition::Seed, HarnessError> {
+        let home = conn
+            .server_info()
+            .and_then(|info| info.codex_home.as_deref())
+            .filter(|home| !home.is_empty())
+            .map(PathBuf::from)
+            .ok_or_else(|| {
+                HarnessError::Protocol(
+                    "Codex did not report CODEX_HOME at initialize; cannot carry over history"
+                        .to_owned(),
+                )
+            })?;
+        let thread = source.to_owned();
+        let loaded = tokio::task::spawn_blocking(move || {
+            let Some(path) = transition::find_rollout(&home, &thread) else {
+                return Ok(None);
+            };
+            transition::read_seed(&path).map(Some)
+        })
+        .await
+        .map_err(|e| HarnessError::Protocol(format!("history read task failed: {e}")))?
+        .map_err(|e| HarnessError::Protocol(e.to_string()))?;
+        loaded.ok_or_else(|| {
+            HarnessError::Protocol(format!(
+                "cannot carry thread `{source}` over to the new plugin selection: its history file was not found under CODEX_HOME"
+            ))
+        })
+    }
+}
+
+/// A freshly opened thread: the response, its inbox, and notices to emit.
+struct OpenedThread {
+    response: ThreadOpenResponse,
+    inbox: crate::connection::ThreadInbox,
+    notices: Vec<EventKind>,
+}
+
+impl OpenedThread {
+    fn plain(response: ThreadOpenResponse, inbox: crate::connection::ThreadInbox) -> Self {
+        Self {
+            response,
+            inbox,
+            notices: Vec::new(),
+        }
+    }
+}
+
+/// Longest the cleanup requests of a transition wait.
+const TRANSITION_CLEANUP: Duration = Duration::from_secs(2);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum OpenKind {
+    Start,
+    Resume {
+        thread_id: String,
+    },
+    Fork {
+        thread_id: String,
+        last_turn_id: Option<String>,
+    },
+    /// A new thread with the plugin roots that carries `source`'s
+    /// conversation (`thread/resume` cannot change a thread's roots).
+    Transition {
+        source: String,
+        /// Unsubscribe the source afterwards (a resume replaces it; a fork's
+        /// source is still in use by its own session).
+        release_source: bool,
+    },
+}
+
+impl OpenKind {
+    /// The existing thread this open loads or reads, if any.
+    fn loads_thread(&self) -> Option<&str> {
+        match self {
+            Self::Start => None,
+            Self::Resume { thread_id } | Self::Fork { thread_id, .. } => Some(thread_id),
+            Self::Transition { source, .. } => Some(source),
+        }
+    }
+}
+
+/// Everything derived from `(config, spec)` before touching a process.
+pub(crate) struct OpenPlan {
+    process: ProcessInputs,
+    pub kind: OpenKind,
+    pub model: Option<String>,
+    pub cwd: String,
+    pub policy: ModePolicy,
+    pub developer_instructions: Option<String>,
+    pub config: ThreadConfig,
+    pub dynamic_tools: Option<Vec<DynamicToolSpec>>,
+    pub host: Option<Arc<dyn ToolHost>>,
+    pub fleet_tool_names: Vec<CompactString>,
+    pub notices: Vec<EventKind>,
+    pub reasoning_effort: Option<String>,
+    /// Roots for `thread/start` (empty = none, also for a plain resume).
+    pub plugin_roots: Vec<SelectedCapabilityRoot>,
+    /// What the session's `NativeRef.extra` records after this open.
+    pub native_extra: Value,
+}
+
+#[derive(Default)]
+struct ProcessInputs {
+    overrides: Vec<(String, String)>,
+    env: Vec<(String, Option<String>)>,
+}
+
+impl ProcessInputs {
+    fn profile(&self, cfg: &CodexConfig, spec: &SessionSpec) -> SpawnProfile {
+        cfg.app_server_profile(
+            spec.permission_mode,
+            self.overrides.clone(),
+            self.env.clone(),
+            EnvScope::from(&spec.env_inherit),
+        )
+    }
+}
+
+/// Pure planning step: process inputs, thread parameters, tool projection.
+pub(crate) fn plan_open(cfg: &CodexConfig, spec: &SessionSpec) -> Result<OpenPlan, HarnessError> {
+    let mut overrides = Vec::new();
+    let mut env = spec.env.clone();
+
+    // Plugin roots for `thread/start`, and the fingerprint of plugins plus MCP.
+    let desired_fingerprint = spec.plugin_fingerprint.clone().unwrap_or_default();
+    let plugin_roots = capability_roots(&spec.plugin_roots)?;
+    let wants_plugins = !plugin_roots.is_empty();
+
+    let mut config = ThreadConfig::default();
+    if cfg.disable_ambient_mcp {
+        // Plugin- and app-provided MCP servers start per thread. A thread
+        // with a plugin selection needs `features.plugins` for its roots to
+        // load at all (they are ignored when it is off), which also lets the
+        // user's own `~/.codex` plugins load in that thread; ambient *config*
+        // MCP servers stay disabled below.
+        config.set("features.plugins", wants_plugins);
+        config.set("features.apps", false);
+    } else if wants_plugins {
+        config.set("features.plugins", true);
+    }
+    for (key, value) in &cfg.extra_thread_config {
+        config.set(key.clone(), value.clone());
+    }
+
+    let mut model = spec.model.as_ref().map(ToString::to_string);
+
+    // Endpoint routing.
+    if let Some(endpoint) = &spec.endpoint {
+        let routed = codex_config(endpoint);
+        match cfg.endpoint_scope {
+            EndpointScope::Process => {
+                overrides.extend(routed.overrides);
+                env.extend(routed.env);
+            }
+            EndpointScope::Thread => {
+                let key_suffix = format!("model_providers.{CODEX_PROVIDER_ID}.env_key");
+                for (key, literal) in routed.overrides {
+                    if key == "model" {
+                        // The endpoint remaps the model for this thread.
+                        if let Value::String(m) = toml_literal_to_json(&literal) {
+                            model = Some(m);
+                        }
+                    } else if key != key_suffix {
+                        config.set(key, toml_literal_to_json(&literal));
+                    }
+                }
+                let headers = format!("model_providers.{CODEX_PROVIDER_ID}.http_headers");
+                for (name, value) in routed.env {
+                    match (name.as_str(), value) {
+                        // The process-level env var cannot differ per thread;
+                        // send the credential as this thread's bearer header.
+                        (CODEX_KEY_ENV, Some(secret)) => {
+                            config.set(
+                                format!("{headers}.Authorization"),
+                                format!("Bearer {secret}"),
+                            );
+                        }
+                        (_, value) => env.push((name, value)),
+                    }
+                }
+                for (name, value) in affinity_headers(spec.session, spec.parent) {
+                    let key = format!("{headers}.{name}");
+                    if !config.0.contains_key(&key) {
+                        config.set(key, value);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut notices = Vec::new();
+    // What the opened thread's roots are, for `NativeRef.extra`.
+    let mut recorded = desired_fingerprint.clone();
+    let mut recorded_has_roots = wants_plugins;
+    let kind = match &spec.resume {
+        None => OpenKind::Start,
+        Some(native) => {
+            let thread_id = native
+                .id
+                .clone()
+                .ok_or_else(|| HarnessError::Protocol("resume ref has no thread id".to_owned()))?;
+            let had = transition::recorded_fingerprint(&native.extra);
+            match &spec.resume_mode {
+                // A resumed thread keeps the roots it was started with, so a
+                // different selection means a new thread.
+                ResumeMode::Continue if had == desired_fingerprint => {
+                    OpenKind::Resume { thread_id }
+                }
+                ResumeMode::Continue => OpenKind::Transition {
+                    source: thread_id,
+                    release_source: true,
+                },
+                // A native fork inherits the source's roots.
+                ResumeMode::Fork { at } if had == desired_fingerprint => OpenKind::Fork {
+                    thread_id,
+                    last_turn_id: at.clone(),
+                },
+                // Forking from the latest point under other roots is a
+                // transition whose source stays in use by its own session.
+                ResumeMode::Fork { at: None } => OpenKind::Transition {
+                    source: thread_id,
+                    release_source: false,
+                },
+                ResumeMode::Fork { at } => {
+                    // Cannot replay up to a turn: fork natively (roots stay
+                    // the source's) and say so. The next resume sees the
+                    // difference and rebuilds the thread.
+                    had.clone_into(&mut recorded);
+                    // Older refs only recorded the fingerprint, which then meant roots.
+                    recorded_has_roots = native
+                        .extra
+                        .get("plugins_have_roots")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(!had.is_empty());
+                    notices.push(EventKind::Notice {
+                        notice: Notice {
+                            severity: Severity::Warning,
+                            code: "plugins_deferred".into(),
+                            message: "a fork at an earlier point keeps the plugins of the thread it \
+                                      forks; the selected plugins apply when the session next restarts"
+                                .to_owned(),
+                                limit: None,
+                                compaction: None,
+                        },
+                    });
+                    OpenKind::Fork {
+                        thread_id,
+                        last_turn_id: at.clone(),
+                    }
+                }
+            }
+        }
+    };
+    // `thread/resume` / `thread/fork` take `features.plugins` from the config
+    // we send; a thread that keeps no roots must not load any.
+    if matches!(kind, OpenKind::Fork { .. }) && recorded_has_roots {
+        config.set("features.plugins", true);
+    }
+    let previous_extra = spec.resume.as_ref().map_or(&Value::Null, |n| &n.extra);
+    let mut native_extra = transition::extra_with_fingerprint(previous_extra, &recorded);
+    // A fingerprint can now describe managed MCP alone. Preserve this distinction
+    // when an historical fork retains its source thread's capability roots.
+    if let Value::Object(extra) = &mut native_extra {
+        if !recorded.is_empty() && !recorded_has_roots {
+            extra.insert("plugins_have_roots".into(), Value::Bool(false));
+        } else {
+            extra.remove("plugins_have_roots");
+        }
+    }
+
+    // Additional MCP servers (thread-scoped `mcp_servers.<name>`).
+    for server in &spec.mcp_servers {
+        let (key, value) = mcp_server_config(server)?;
+        config.set(key, value);
+    }
+
+    // Fleet tools.
+    //
+    // `thread/start` declares them as dynamic tools. `thread/resume` and
+    // `thread/fork` accept no `dynamicTools`, but Codex persists the
+    // definitions a thread was started with and keeps offering them to the
+    // model on resume, so a resumed thread still *calls* them. The host is
+    // therefore attached whatever the kind, and a call for any of its current
+    // tools is served; otherwise the call is answered as unavailable and the
+    // agent silently does the work without fleet.
+    let mut dynamic_tools = None;
+    let mut host = None;
+    let mut fleet_tool_names = Vec::new();
+    // Names declared on this open (empty unless a new thread was started).
+    let mut declared: Vec<CompactString> = Vec::new();
+    if let Some(tools) = &spec.tools {
+        let defs = tools.host.tools();
+        host = Some(Arc::clone(&tools.host));
+        fleet_tool_names = defs.iter().map(|d| d.name.clone()).collect();
+        let can_declare = cfg.tool_injection == ToolInjection::Dynamic
+            && matches!(kind, OpenKind::Start | OpenKind::Transition { .. });
+        // A resumed thread that was started with dynamic fleet tools still
+        // has them, and the HTTP route would offer the same tools a second
+        // time. A fork is a new thread whose tools are not known, and a row
+        // from before the record cannot say: both keep the route, so that no
+        // thread is left without tools.
+        let persisted = matches!(kind, OpenKind::Resume { .. })
+            && transition::has_dynamic_tools(previous_extra);
+        if can_declare && !defs.is_empty() {
+            declared.clone_from(&fleet_tool_names);
+            dynamic_tools = Some(
+                defs.into_iter()
+                    .map(|d| DynamicToolSpec::Function {
+                        name: d.name.to_string(),
+                        description: d.description,
+                        input_schema: d.input_schema,
+                    })
+                    .collect(),
+            );
+        } else if persisted {
+            // Served over the connection. Tools fleet gained since the thread
+            // started are not visible to it until a new thread is started (a
+            // plugin-driven rebuild, or a session started afresh).
+        } else if let Some(route) = &tools.http {
+            config.set(
+                format!("mcp_servers.{FLEET_MCP_SERVER_NAME}"),
+                json!({
+                    "url": route.url,
+                    "http_headers": { "Authorization": format!("Bearer {}", route.bearer) },
+                    "enabled": true,
+                    "required": false,
+                }),
+            );
+            // Give the route time to come up before the first turn builds its
+            // tool list.
+            config.set("mcp_optional_startup_grace_ms", 10_000);
+        } else if !defs.is_empty() {
+            notices.push(EventKind::Notice {
+                notice: Notice {
+                    severity: Severity::Warning,
+                    code: "tools_unavailable".into(),
+                    message:
+                        "fleet tools cannot be added to this thread: codex cannot add dynamic \
+                              tools to a resumed or forked thread and no HTTP MCP route was \
+                              offered; tools the thread was started with are still served"
+                            .to_owned(),
+                    limit: None,
+                    compaction: None,
+                },
+            });
+        }
+    }
+    // A resume is the same thread, so its record stands; any other open is a
+    // new thread whose record is exactly what was declared.
+    if !matches!(kind, OpenKind::Resume { .. }) {
+        native_extra = transition::extra_with_dynamic_tools(native_extra, &declared);
+    }
+    if let Some(credential) = &spec.credential {
+        config.set(
+            format!("shell_environment_policy.set.{SESSION_CREDENTIAL_ENV}"),
+            credential.to_env_value(),
+        );
+    }
+
+    Ok(OpenPlan {
+        process: ProcessInputs { overrides, env },
+        kind,
+        model,
+        cwd: spec.cwd.to_string_lossy().into_owned(),
+        policy: cfg.mode_policies.get(spec.permission_mode),
+        developer_instructions: spec.system_prompt_append.clone(),
+        config,
+        dynamic_tools,
+        host,
+        fleet_tool_names,
+        notices,
+        reasoning_effort: spec.reasoning_effort.as_ref().map(ToString::to_string),
+        plugin_roots,
+        native_extra,
+    })
+}
+
+/// `selectedCapabilityRoots` entries for the session's plugin roots. The id
+/// is the root directory's name (fleet names roots by content id).
+fn capability_roots(roots: &[PathBuf]) -> Result<Vec<SelectedCapabilityRoot>, HarnessError> {
+    roots
+        .iter()
+        .map(|root| {
+            let absolute = std::path::absolute(root)?;
+            let path = absolute.to_str().ok_or_else(|| {
+                HarnessError::Protocol(format!(
+                    "plugin root {} is not valid UTF-8, which the app-server protocol requires",
+                    root.display()
+                ))
+            })?;
+            let id = absolute
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or_else(|| {
+                    HarnessError::Protocol(format!("plugin root {} has no name", root.display()))
+                })?;
+            Ok(SelectedCapabilityRoot::local(id, path))
+        })
+        .collect()
+}
+
+/// The thread config entry for one extra MCP server.
+///
+/// Names become a TOML bare key inside the dotted config path, so only
+/// `[A-Za-z0-9_-]` is accepted, and `fleet` is reserved for the injected
+/// fleet tools.
+fn mcp_server_config(server: &McpServerSpec) -> Result<(String, Value), HarnessError> {
+    let name = server.name.as_str();
+    if name.is_empty()
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err(HarnessError::Protocol(format!(
+            "mcp server name `{name}` must match [A-Za-z0-9_-]+"
+        )));
+    }
+    if name == FLEET_MCP_SERVER_NAME {
+        return Err(HarnessError::Protocol(format!(
+            "mcp server name `{FLEET_MCP_SERVER_NAME}` is reserved for fleet tools"
+        )));
+    }
+    let value = match &server.transport {
+        McpTransport::Stdio { command, args, env } => {
+            let mut v = json!({ "command": command, "args": args, "enabled": true });
+            if !env.is_empty() {
+                v["env"] = Value::Object(
+                    env.iter()
+                        .map(|(k, val)| (k.clone(), Value::String(val.clone())))
+                        .collect(),
+                );
+            }
+            v
+        }
+        McpTransport::Http { url, headers } => {
+            let mut v = json!({ "url": url, "enabled": true });
+            if !headers.is_empty() {
+                v["http_headers"] = Value::Object(
+                    headers
+                        .iter()
+                        .map(|(k, val)| (k.clone(), Value::String(val.clone())))
+                        .collect(),
+                );
+            }
+            v
+        }
+    };
+    Ok((format!("mcp_servers.{name}"), value))
+}
+
+/// Converts the TOML literal produced by `endpoint::codex_config` (`"str"`,
+/// `true`, `42`) into JSON for thread-scoped config. Anything that is not a
+/// recognizable literal is kept as a string, which is also what Codex does
+/// with an unparsable `-c` value.
+pub(crate) fn toml_literal_to_json(literal: &str) -> Value {
+    let literal = literal.trim();
+    match literal {
+        "true" => return Value::Bool(true),
+        "false" => return Value::Bool(false),
+        _ => {}
+    }
+    if let Some(inner) = literal.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        return Value::String(unescape_toml_basic(inner));
+    }
+    if let Ok(n) = literal.parse::<i64>() {
+        return Value::from(n);
+    }
+    if let Ok(f) = literal.parse::<f64>()
+        && let Some(n) = serde_json::Number::from_f64(f)
+    {
+        return Value::Number(n);
+    }
+    Value::String(literal.to_owned())
+}
+
+fn unescape_toml_basic(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
+            Some('b') => out.push('\u{8}'),
+            Some('f') => out.push('\u{c}'),
+            Some('"') => out.push('"'),
+            // `\\` is one backslash; a dangling trailing backslash is kept.
+            Some('\\') | None => out.push('\\'),
+            Some(u @ ('u' | 'U')) => {
+                let digits = if u == 'u' { 4 } else { 8 };
+                let hex: String = chars.by_ref().take(digits).collect();
+                match u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
+                    Some(ch) => out.push(ch),
+                    None => out.push('\u{fffd}'),
+                }
+            }
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests;

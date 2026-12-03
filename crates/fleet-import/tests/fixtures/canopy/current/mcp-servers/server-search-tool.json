@@ -1,0 +1,39 @@
+{
+  "version": 1,
+  "server": {
+    "definition": {
+      "id": "search-tool",
+      "name": "Search Tool",
+      "description": "",
+      "type": "command",
+      "createdAt": "2026-01-01T00:00:00.000Z",
+      "updatedAt": "2026-01-01T00:00:00.000Z",
+      "command": "npx",
+      "args": [
+        "-y",
+        "search-mcp",
+        "--port",
+        "8080"
+      ]
+    },
+    "configs": [
+      {
+        "id": "default",
+        "name": "default",
+        "description": "",
+        "enabled": true,
+        "envVars": {
+          "API_KEY": "FAKE-SECRET-VALUE-0001",
+          "REGION": "eu-west-1"
+        },
+        "extraArgs": [
+          "--token",
+          "FAKE-SECRET-VALUE-0002"
+        ],
+        "extraHeaders": {},
+        "createdAt": "2026-01-01T00:00:00.000Z",
+        "updatedAt": "2026-01-01T00:00:00.000Z"
+      }
+    ]
+  }
+}

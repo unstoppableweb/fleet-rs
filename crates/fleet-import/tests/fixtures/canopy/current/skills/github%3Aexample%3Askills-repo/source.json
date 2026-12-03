@@ -1,0 +1,7 @@
+{
+  "type": "github",
+  "sourceId": "github:example:skills-repo",
+  "url": "https://example.test/example/skills-repo",
+  "owner": "example",
+  "repo": "skills-repo"
+}

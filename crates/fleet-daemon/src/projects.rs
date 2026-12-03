@@ -1,0 +1,2281 @@
+//! Project service: registering repositories and their bare mirrors.
+//!
+//! * **add** validates the source, clones the mirror (a detached task, so a
+//!   dropped request cannot strand a half-registered project), persists the
+//!   row only after the clone succeeded, and honours the idempotency key via
+//!   the operations ledger. A failed clone leaves neither a row nor a
+//!   directory.
+//! * **add in the background** (`background: true`, what the GUI sends)
+//!   registers the row first, in state `Preparing`, answers at once and
+//!   creates the mirror afterwards on a task of its own: `Preparing{Queued}`
+//!   while it waits for one of [`PREPARE_CONCURRENCY`] slots, `Preparing
+//!   {Cloning}` while git works, then `Ready`, or `Failed{reason}` (partial
+//!   mirror removed) for `retry_project` or removal. Every transition is
+//!   persisted and announced with `ProjectUpserted`. A `Preparing` row found
+//!   at start-up (the daemon died mid-clone) is prepared again. A project that
+//!   is not `Ready` takes no worktrees and is not fetched; removing one
+//!   cancels its clone. Two adds of the same repository cannot be in flight at
+//!   once: the second is refused until the first has settled.
+//! * **seeded add** (`seed_from`, a `Remote` source only): the mirror is built
+//!   from a local clone of the repository with no network
+//!   (`fleet_git::seed`), the clone becomes the project's `local_repo`, and a
+//!   first fetch from the URL is scheduled soon (the seed is as stale as it
+//!   is). A seed that cannot be used is not an error: the mirror is cloned
+//!   from the URL and the `Preparing` state carries a `note` saying why. The
+//!   seed is only ever read, and never lives inside fleet's own directories.
+//!   Imports from another tool use [`ProjectService::add_imported`] instead:
+//!   the seed (that tool's private clone) builds the mirror and is then
+//!   forgotten, never becoming the project's `local_repo`.
+//! * **fetch loop**: one task wakes when the earliest project is due, runs at
+//!   most [`FETCH_CONCURRENCY`] background fetches at once, jitters every
+//!   deadline (so hundreds of projects do not fetch in lockstep) and backs
+//!   off exponentially per project on failure.
+//! * **fetch freshness** (time of the last successful fetch) is persisted in
+//!   the `kv` table, so a restart neither re-fetches every project at once nor
+//!   postpones a fetch that was already due.
+//! * **remove** refuses while worktrees exist, deletes the row (and the
+//!   project's `kv` rows), then moves the mirror into the trash for the
+//!   shared reaper.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use compact_str::CompactString;
+use fleet_core::model::{
+    PrepareStep, Project, ProjectSource, ProjectState, WorktreeReuse, WorktreeState,
+};
+use fleet_core::{Change, OperationId, ProjectId, Slug, Timestamp};
+use fleet_git::mirror::CloneOutcome;
+use fleet_git::seed::SeedError;
+use fleet_git::{GitError, Priority, Reaper, mirror};
+use fleet_protocol::error::ErrorCode;
+use fleet_protocol::event::EventBody;
+use fleet_protocol::page::{Page as WirePage, PageRequest};
+use fleet_store::{
+    Cursor, MAX_PAGE_LIMIT, OperationState, Page, StoreError, WriteCmd, projects, worktrees,
+};
+use parking_lot::Mutex;
+use rand::RngExt as _;
+use tokio::sync::{Notify, Semaphore};
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+
+use crate::ctx::{Caller, RequestCtx};
+use crate::error::{ServiceError, ServiceResult};
+use crate::kernel::Deps;
+use crate::worktrees::WorktreeService;
+use crate::worktrees::ledger::{self, KeyedLocks};
+
+mod order;
+
+/// Ledger kind of `add_project`.
+const KIND_ADD: &str = "project.add";
+/// Serializes project order changes with whole-row project writes.
+pub(super) const PROJECT_ORDER_LOCK: &str = "project.order";
+/// Concurrent background fetches.
+const FETCH_CONCURRENCY: usize = 2;
+/// Mirrors created at once in the background; further projects wait in
+/// `Preparing{Queued}`. A clone can hold a git slot for minutes, and the
+/// runner's slots are shared with every interactive git call.
+const PREPARE_CONCURRENCY: usize = 3;
+/// Concurrent trash deletions; the reaper is shared with the worktree
+/// service (one per trash directory), so both ask for the same number.
+const REAPER_CONCURRENCY: usize = 2;
+/// Window over which overdue first fetches are spread after a restart.
+const OVERDUE_SPREAD: Duration = Duration::from_secs(60);
+/// Slug retries when a concurrent add took the same one.
+const MAX_SLUG_ATTEMPTS: usize = 8;
+/// Longest wait between fetches of a failing project (never below the
+/// configured interval).
+const MAX_BACKOFF: Duration = Duration::from_hours(1);
+/// Failures after which the backoff stops doubling.
+const MAX_BACKOFF_DOUBLINGS: u32 = 8;
+
+/// `kv` key holding a project's fetch freshness.
+fn fetch_key(id: ProjectId) -> String {
+    format!("project.fetch.v1.{id}")
+}
+
+/// The persisted freshness record.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct FetchRecord {
+    /// When the mirror last fetched (or was cloned) successfully.
+    last_ok: Timestamp,
+}
+
+fn fetch_record_cmd(id: ProjectId, last_ok: Timestamp) -> Option<WriteCmd> {
+    let value = serde_json::to_vec(&FetchRecord { last_ok }).ok()?;
+    Some(WriteCmd::PutKv {
+        key: fetch_key(id),
+        value,
+    })
+}
+
+/// When the first fetch after a restart is due, relative to now.
+///
+/// * fetched within the last `interval`: when the interval since that fetch
+///   elapses (jittered);
+/// * overdue: soon, spread over [`OVERDUE_SPREAD`] so many overdue projects do
+///   not stampede (the fetch concurrency limit bounds the rest);
+/// * never recorded (projects from before freshness was persisted): spread
+///   over one whole interval.
+fn first_fetch_in(last_ok: Option<Timestamp>, now: Timestamp, interval: Duration) -> Duration {
+    let unit: f64 = rand::rng().random_range(0.0..1.0);
+    match last_ok.and_then(|t| interval.checked_sub(now.since(t))) {
+        Some(remaining) if !remaining.is_zero() => jitter(remaining),
+        _ if last_ok.is_some() => OVERDUE_SPREAD.min(interval).mul_f64(unit),
+        _ => interval.mul_f64(unit),
+    }
+}
+
+#[derive(Debug)]
+struct FetchSlot {
+    due: Instant,
+    failures: u32,
+    running: bool,
+}
+
+/// Per-project fetch deadlines.
+#[derive(Debug, Default)]
+struct Fetches {
+    slots: Mutex<HashMap<ProjectId, FetchSlot>>,
+    wake: Notify,
+}
+
+impl Fetches {
+    fn schedule(&self, id: ProjectId, due: Instant) {
+        self.slots.lock().entry(id).or_insert(FetchSlot {
+            due,
+            failures: 0,
+            running: false,
+        });
+        self.wake.notify_one();
+    }
+
+    fn forget(&self, id: ProjectId) {
+        self.slots.lock().remove(&id);
+    }
+
+    /// Marks every due project as running and returns them, earliest first,
+    /// plus the next deadline among the rest.
+    fn take_due(&self, now: Instant) -> (Vec<ProjectId>, Option<Instant>) {
+        let mut slots = self.slots.lock();
+        let mut due: Vec<(Instant, ProjectId)> = Vec::new();
+        let mut next: Option<Instant> = None;
+        for (id, slot) in slots.iter_mut().filter(|(_, s)| !s.running) {
+            if slot.due <= now {
+                slot.running = true;
+                due.push((slot.due, *id));
+            } else {
+                next = Some(next.map_or(slot.due, |n| n.min(slot.due)));
+            }
+        }
+        due.sort_unstable();
+        (due.into_iter().map(|(_, id)| id).collect(), next)
+    }
+
+    /// Records the outcome and schedules the next attempt.
+    fn finish(&self, id: ProjectId, ok: bool, interval: Duration) -> u32 {
+        let mut slots = self.slots.lock();
+        let Some(slot) = slots.get_mut(&id) else {
+            return 0;
+        };
+        slot.running = false;
+        slot.failures = if ok {
+            0
+        } else {
+            slot.failures.saturating_add(1)
+        };
+        slot.due = Instant::now() + jitter(backoff(interval, slot.failures));
+        let failures = slot.failures;
+        drop(slots);
+        self.wake.notify_one();
+        failures
+    }
+}
+
+/// `interval * 2^failures`, capped.
+fn backoff(interval: Duration, failures: u32) -> Duration {
+    if failures == 0 {
+        return interval;
+    }
+    let cap = interval.max(MAX_BACKOFF);
+    interval
+        .saturating_mul(1 << failures.min(MAX_BACKOFF_DOUBLINGS))
+        .min(cap)
+}
+
+/// +-10 % so fetches of many projects drift apart.
+fn jitter(d: Duration) -> Duration {
+    d.mul_f64(rand::rng().random_range(0.9..1.1))
+}
+
+#[derive(Debug)]
+struct Inner {
+    deps: Deps,
+    worktrees: Arc<WorktreeService>,
+    locks: KeyedLocks,
+    reaper: Reaper,
+    fetches: Fetches,
+    /// Projects whose mirror is being created in the background, so removing
+    /// one can cancel its clone.
+    preparing: Mutex<HashMap<ProjectId, PrepareRun>>,
+    /// Numbers [`PrepareRun`]s.
+    next_run: AtomicU64,
+    /// Repositories being added right now (see [`Inner::claim`]).
+    claims: Mutex<HashSet<String>>,
+    /// Bounds mirror creations running at once.
+    prepare_slots: Arc<Semaphore>,
+}
+
+/// One background preparation of a project's mirror.
+#[derive(Debug)]
+struct PrepareRun {
+    /// Tells a run from the one that replaced it (a retry can start while the
+    /// failed run is still winding down).
+    run: u64,
+    cancel: CancellationToken,
+}
+
+/// The lock that orders a background preparation's last step (ready or
+/// failed) against a removal or retry of the same project.
+fn prepare_lock_key(id: ProjectId) -> String {
+    format!("project.prepare.{id}")
+}
+
+/// Registers projects and owns their mirrors.
+#[derive(Debug)]
+pub struct ProjectService {
+    inner: Arc<Inner>,
+}
+
+impl ProjectService {
+    /// Creates the service.
+    #[must_use]
+    pub(crate) fn new(deps: Deps, worktrees: Arc<WorktreeService>) -> Self {
+        let reaper = Reaper::shared(deps.paths.trash.clone(), REAPER_CONCURRENCY);
+        Self {
+            inner: Arc::new(Inner {
+                deps,
+                worktrees,
+                locks: KeyedLocks::default(),
+                reaper,
+                fetches: Fetches::default(),
+                preparing: Mutex::new(HashMap::new()),
+                next_run: AtomicU64::new(0),
+                claims: Mutex::new(HashSet::new()),
+                prepare_slots: Arc::new(Semaphore::new(PREPARE_CONCURRENCY)),
+            }),
+        }
+    }
+
+    /// Starts background work (periodic fetches, and finishing mirrors a
+    /// previous run left half made). Called once after open.
+    pub fn start(&self) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            tracing::error!("ProjectService::start called outside a tokio runtime");
+            return;
+        };
+        handle.spawn(fetch_loop(Arc::clone(&self.inner)));
+        handle.spawn(backfill_local_repo(Arc::clone(&self.inner)));
+        handle.spawn(resume_preparing(Arc::clone(&self.inner)));
+    }
+
+    /// Lists projects.
+    pub async fn list(&self, page: PageRequest) -> ServiceResult<WirePage<Project>> {
+        let store_page = Page {
+            after: page.after.as_deref().map(Cursor::from_token),
+            limit: page.effective_limit(),
+        };
+        let paged = self
+            .inner
+            .deps
+            .store
+            .read(move |conn| projects::list(conn, &store_page))
+            .await
+            .map_err(crate::worktrees::map_store_page)?;
+        Ok(crate::paging::to_wire(paged, |p| p))
+    }
+
+    /// Fetches one project.
+    pub async fn get(&self, id: ProjectId) -> ServiceResult<Project> {
+        self.inner
+            .find(id)
+            .await?
+            .ok_or_else(|| ServiceError::not_found(id))
+    }
+
+    /// Adds a project: clones its mirror, detects the default branch,
+    /// persists and publishes it, and returns it ready.
+    pub async fn add(
+        &self,
+        ctx: &RequestCtx,
+        name: Option<CompactString>,
+        source: ProjectSource,
+        default_branch: Option<CompactString>,
+    ) -> ServiceResult<Project> {
+        self.add_with(ctx, name, source, default_branch, false, None)
+            .await
+    }
+
+    /// [`ProjectService::add`], or with `background` the project is
+    /// registered (state `Preparing`) and returned at once and its mirror is
+    /// created afterwards. With `seed_from` (a `Remote` source) the mirror is
+    /// built from that local clone instead of downloaded, and the clone
+    /// becomes the project's `local_repo`; see the module docs.
+    pub async fn add_with(
+        &self,
+        ctx: &RequestCtx,
+        name: Option<CompactString>,
+        source: ProjectSource,
+        default_branch: Option<CompactString>,
+        background: bool,
+        seed_from: Option<PathBuf>,
+    ) -> ServiceResult<Project> {
+        let request = AddRequest {
+            name,
+            source,
+            default_branch,
+            background,
+            seed_from,
+            adopt_seed: true,
+        };
+        self.add_request(ctx, request)
+            .await
+            .map(|added| added.project)
+    }
+
+    /// Adds a project on behalf of an import from another tool, and returns
+    /// once its mirror exists. `seed_from` (a `Remote` source) is the other
+    /// tool's own clone: it builds the mirror (nothing is downloaded) and is
+    /// then forgotten. Unlike [`ProjectService::add_with`] it does **not**
+    /// become the project's `local_repo`, so nothing in fleet ever lists,
+    /// attaches or runs git in a clone that belongs to another tool.
+    pub async fn add_imported(
+        &self,
+        ctx: &RequestCtx,
+        name: Option<CompactString>,
+        source: ProjectSource,
+        seed_from: Option<PathBuf>,
+    ) -> ServiceResult<Added> {
+        let request = AddRequest {
+            name,
+            source,
+            default_branch: None,
+            background: false,
+            seed_from,
+            adopt_seed: false,
+        };
+        self.add_request(ctx, request).await
+    }
+
+    async fn add_request(&self, ctx: &RequestCtx, request: AddRequest) -> ServiceResult<Added> {
+        let inner = Arc::clone(&self.inner);
+        let key = ledger::ledger_key(KIND_ADD, ctx);
+        ledger::detached(async move { inner.add(key, request).await }).await
+    }
+
+    /// Tries again to create the mirror of a project whose preparation
+    /// failed.
+    pub async fn retry(&self, id: ProjectId) -> ServiceResult<Project> {
+        self.retry_with(id, None).await
+    }
+
+    /// [`ProjectService::retry`], first replacing the project's default
+    /// branch (an empty name = detect it). A project added in the background
+    /// with a branch that does not exist fails on it every time; this is the
+    /// way to correct it without removing and adding the project again.
+    pub async fn retry_with(
+        &self,
+        id: ProjectId,
+        default_branch: Option<CompactString>,
+    ) -> ServiceResult<Project> {
+        let inner = Arc::clone(&self.inner);
+        ledger::detached(async move { inner.retry(id, default_branch).await }).await
+    }
+
+    /// Sets or clears the project's local repository (the checkout whose
+    /// worktrees can be attached). The path is canonicalised and must belong
+    /// to the same repository as the project's source.
+    pub async fn update(
+        &self,
+        id: ProjectId,
+        local_repo: Option<PathBuf>,
+    ) -> ServiceResult<Project> {
+        self.update_with_source(id, local_repo, None).await
+    }
+
+    /// Updates a checkout or switches the source to a related git URL. With
+    /// a source, an omitted checkout is preserved (legacy calls may clear it).
+    pub async fn update_with_source(
+        &self,
+        id: ProjectId,
+        local_repo: Option<PathBuf>,
+        source: Option<String>,
+    ) -> ServiceResult<Project> {
+        self.update_with_reuse(id, local_repo, source, None).await
+    }
+
+    /// Updates a project without allowing an unrelated source. `reuse`
+    /// replaces the worktree-reuse policy when present.
+    pub async fn update_with_reuse(
+        &self,
+        id: ProjectId,
+        local_repo: Option<PathBuf>,
+        source: Option<String>,
+        reuse: Option<WorktreeReuse>,
+    ) -> ServiceResult<Project> {
+        self.update_with_options(id, local_repo, source, reuse, false, &Caller::Internal)
+            .await
+    }
+
+    /// Updates a project. Only the person can explicitly accept a source with
+    /// unrelated history. `reuse` replaces the policy when present. A
+    /// policy-only update preserves the project's local repository.
+    pub async fn update_with_options(
+        &self,
+        id: ProjectId,
+        local_repo: Option<PathBuf>,
+        source: Option<String>,
+        reuse: Option<WorktreeReuse>,
+        allow_unrelated_history: bool,
+        caller: &Caller,
+    ) -> ServiceResult<Project> {
+        if allow_unrelated_history {
+            if !matches!(caller, Caller::Person) {
+                return Err(ServiceError::new(
+                    ErrorCode::Unauthorized,
+                    "Only the person can allow unrelated source history.",
+                ));
+            }
+            if source.is_none() {
+                return Err(ServiceError::invalid(
+                    "allow_unrelated_history requires a source URL",
+                ));
+            }
+        }
+        if let Some(reuse) = &reuse {
+            validate_reuse(reuse)?;
+        }
+        let inner = Arc::clone(&self.inner);
+        let caller = caller.clone();
+        ledger::detached(async move {
+            inner
+                .update(
+                    id,
+                    local_repo,
+                    source,
+                    reuse,
+                    allow_unrelated_history,
+                    &caller,
+                )
+                .await
+        })
+        .await
+    }
+
+    /// Removes a project. Refused while it has worktrees. Sessions are not
+    /// consulted here: whether live sessions block a project removal is the
+    /// kernel's call (Gate 2a #17 tracks a `live_in_project` check there).
+    pub async fn remove(&self, id: ProjectId) -> ServiceResult<()> {
+        let inner = Arc::clone(&self.inner);
+        ledger::detached(async move { inner.remove(id).await }).await
+    }
+}
+
+impl Inner {
+    async fn find(&self, id: ProjectId) -> ServiceResult<Option<Project>> {
+        Ok(self
+            .deps
+            .store
+            .read(move |conn| projects::get(conn, id))
+            .await?)
+    }
+
+    // ---- add ------------------------------------------------------------
+
+    async fn add(
+        self: &Arc<Self>,
+        key: Option<String>,
+        request: AddRequest,
+    ) -> ServiceResult<Added> {
+        let AddRequest {
+            name,
+            source,
+            default_branch,
+            background,
+            seed_from,
+            adopt_seed,
+        } = request;
+        let _key_guard = match &key {
+            Some(k) => Some(self.locks.lock(k.clone()).await),
+            None => None,
+        };
+        let mut id = ProjectId::new();
+        let mut op = OperationId::new();
+        let mut op_created = Timestamp::now();
+        if let Some(k) = &key
+            && let Some(prior) = ledger::lookup(&self.deps.store, k).await?
+        {
+            op = prior.id;
+            op_created = prior.created_at;
+            if let Some(recorded) = ledger::recorded_id::<ProjectId>(&prior, "project") {
+                if let Some(project) = self.find(recorded).await? {
+                    return Ok(Added {
+                        project,
+                        seed_used: None,
+                    });
+                }
+                // An earlier attempt died before persisting: reuse its id so
+                // its (unowned) mirror directory can be recognised and reset.
+                id = recorded;
+            }
+        }
+        let ledger_op = |state, data| {
+            key.as_deref().map(|k| {
+                WriteCmd::UpsertOperation(ledger::operation(
+                    op,
+                    KIND_ADD,
+                    Some(k),
+                    state,
+                    data,
+                    op_created,
+                ))
+            })
+        };
+        let mut prepared = prepare(source).await?;
+        // After the idempotency replay above, which must still answer.
+        let claim = self.claim(&prepared.source)?;
+        prepared.seeding = self.resolve_seed(&prepared.source, seed_from).await?;
+        prepared.adopt_seed = adopt_seed;
+        let seed_offered = !matches!(prepared.seeding, Seeding::Off);
+        let mirror_path = self.deps.paths.mirror(id);
+        remove_dir_blocking(&mirror_path).await;
+        if background {
+            // The request is done once the project is registered; the ledger
+            // says so now, and the project's own state carries the rest.
+            let recorded = ledger_op(
+                OperationState::Succeeded,
+                serde_json::json!({ "project": id }),
+            );
+            let project = self
+                .register_preparing(id, &prepared, name, default_branch, &mirror_path, recorded)
+                .await?;
+            self.spawn_prepare(id, Some(claim));
+            return Ok(Added {
+                project,
+                seed_used: None,
+            });
+        }
+        if let Some(cmd) = ledger_op(
+            OperationState::Running,
+            serde_json::json!({ "project": id }),
+        ) && let Err(e) = self.deps.store.write(cmd).await
+        {
+            return Err(e.into());
+        }
+
+        let result = self
+            .clone_and_register(
+                id,
+                prepared,
+                name,
+                default_branch,
+                &mirror_path,
+                |project, seeded| {
+                    let mut cmds: Vec<WriteCmd> = ledger_op(
+                        OperationState::Succeeded,
+                        serde_json::json!({ "project": id }),
+                    )
+                    .into_iter()
+                    .collect();
+                    cmds.push(WriteCmd::UpsertProject(project.clone()));
+                    // The clone just fetched: that is the first freshness
+                    // (a seed is only as fresh as it was: nothing recorded).
+                    if !seeded {
+                        cmds.extend(fetch_record_cmd(id, project.created_at));
+                    }
+                    WriteCmd::Batch(cmds)
+                },
+            )
+            .await;
+        match result {
+            Ok((project, seeded)) => {
+                self.fetches
+                    .schedule(project.id, Instant::now() + self.first_fetch_in(seeded));
+                Ok(Added {
+                    project,
+                    seed_used: seed_offered.then_some(seeded),
+                })
+            }
+            Err(e) => {
+                remove_dir_blocking(&mirror_path).await;
+                if let Some(cmd) = ledger_op(
+                    OperationState::Failed,
+                    serde_json::json!({ "project": id, "error": e.message }),
+                ) && let Err(werr) = self.deps.store.write(cmd).await
+                {
+                    tracing::warn!(error = %werr, "could not record failed add_project");
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Clone, pick the default branch, persist (retrying the slug on a
+    /// collision). The caller removes the mirror on any error.
+    async fn clone_and_register(
+        &self,
+        id: ProjectId,
+        prepared: Prepared,
+        name: Option<CompactString>,
+        default_branch: Option<CompactString>,
+        mirror_path: &Path,
+        persist: impl Fn(&Project, bool) -> WriteCmd,
+    ) -> ServiceResult<(Project, bool)> {
+        let Prepared {
+            clone_source,
+            source,
+            default_name,
+            seeding,
+            adopt_seed,
+        } = prepared;
+        let name = name
+            .map(|n| CompactString::from(n.trim()))
+            .filter(|n| !n.is_empty())
+            .unwrap_or(default_name);
+
+        let (cloned, seed) = match &seeding {
+            Seeding::Use(seed) => match self.try_seed(&clone_source, seed, mirror_path).await {
+                SeedTry::Seeded(cloned) => (cloned, Some(seed.clone())),
+                SeedTry::Fallback(note) => {
+                    tracing::warn!(project = %id, "{note}");
+                    (self.clone_from_url(&clone_source, mirror_path).await?, None)
+                }
+            },
+            Seeding::Missing(note) => {
+                tracing::warn!(project = %id, "{note}");
+                (self.clone_from_url(&clone_source, mirror_path).await?, None)
+            }
+            Seeding::Off => (self.clone_from_url(&clone_source, mirror_path).await?, None),
+        };
+        let default_branch = self
+            .settle_default_branch(mirror_path, default_branch, cloned.default_branch)
+            .await?;
+
+        let preferred = slug_from_name(&name);
+        for attempt in 0..MAX_SLUG_ATTEMPTS {
+            let mut project = project_row(
+                id,
+                attempt_slug(preferred.as_ref(), attempt),
+                &name,
+                &source,
+                mirror_path,
+                default_branch.clone(),
+                ProjectState::Ready,
+            );
+            // An import's seed belongs to another tool: it built the mirror
+            // and is not kept (nothing in fleet may use it afterwards).
+            if adopt_seed && seed.is_some() {
+                project.local_repo.clone_from(&seed);
+            }
+            let _order = self.locks.lock(PROJECT_ORDER_LOCK.to_owned()).await;
+            if let Some(current) = self.find(id).await? {
+                project.rank = current.rank;
+            }
+            match self
+                .deps
+                .store
+                .write(persist(&project, seed.is_some()))
+                .await
+            {
+                Ok(_) => {
+                    self.deps
+                        .bus
+                        .publish(EventBody::ProjectUpserted(project.clone()));
+                    return Ok((project, seed.is_some()));
+                }
+                Err(StoreError::Constraint(_)) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Err(slug_exhausted())
+    }
+
+    /// Marks the repository as being added, or refuses when another add of
+    /// the same one (same normalised URL, same path) has not settled yet: a
+    /// double submit (the GUI's, a script's) would otherwise make two
+    /// projects of one repository. The claim ends when the returned guard is
+    /// dropped: with the request, or, for a background add, with the task
+    /// that makes the mirror.
+    fn claim(self: &Arc<Self>, source: &ProjectSource) -> ServiceResult<Claim> {
+        let key = match source {
+            ProjectSource::Local { path } => format!("path:{}", path.display()),
+            ProjectSource::Remote { url } => {
+                format!("url:{}", fleet_git::attach::normalize_url(url))
+            }
+        };
+        if !self.claims.lock().insert(key.clone()) {
+            return Err(ServiceError::conflict(match source {
+                ProjectSource::Local { path } => {
+                    format!(
+                        "{} is already being added; wait for that to finish",
+                        path.display()
+                    )
+                }
+                ProjectSource::Remote { url } => format!(
+                    "{} is already being added; wait for that to finish",
+                    fleet_git::attach::normalize_url(url)
+                ),
+            }));
+        }
+        Ok(Claim {
+            inner: Arc::clone(self),
+            key,
+        })
+    }
+
+    /// Reads `seed_from` as far as is cheap, before anything is registered.
+    ///
+    /// What is refused outright: a seed for a local source, a relative path,
+    /// anything inside fleet's own directories. A seed that does not exist is
+    /// not refused; the mirror is cloned from the URL and the project says so.
+    /// Whether a seed that exists is the right repository is judged when the
+    /// mirror is made (`fleet_git::seed`).
+    async fn resolve_seed(
+        &self,
+        source: &ProjectSource,
+        seed_from: Option<PathBuf>,
+    ) -> ServiceResult<Seeding> {
+        let Some(path) = seed_from else {
+            return Ok(Seeding::Off);
+        };
+        if !matches!(source, ProjectSource::Remote { .. }) {
+            return Err(ServiceError::invalid(
+                "seed_from only applies to a project from a URL; a local repository is mirrored directly",
+            ));
+        }
+        require_absolute(&path, "seed path")?;
+        let Ok(canon) = tokio::fs::canonicalize(&path).await else {
+            return Ok(Seeding::Missing(format!(
+                "The local clone at {} does not exist; cloning from the network instead.",
+                path.display()
+            )));
+        };
+        self.refuse_fleet_dirs(&canon).await?;
+        Ok(Seeding::Use(canon))
+    }
+
+    /// Fleet's own data is never "the user's checkout" (the same rule as
+    /// `AttachWorktree`): its mirrors and trash would be offered for
+    /// attaching and `git worktree list` run inside them.
+    async fn refuse_fleet_dirs(&self, canon: &Path) -> ServiceResult<()> {
+        let dirs = [&self.deps.paths.home, &self.deps.paths.run_dir];
+        for dir in dirs {
+            let dir = tokio::fs::canonicalize(dir)
+                .await
+                .unwrap_or_else(|_| dir.clone());
+            if canon.starts_with(&dir) {
+                return Err(ServiceError::invalid(format!(
+                    "{} is inside fleet's own data directory; only your own repository can be used",
+                    canon.display()
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Builds the mirror from `seed`, or says why not (the caller clones from
+    /// the URL).
+    async fn try_seed(&self, url: &str, seed: &Path, mirror_path: &Path) -> SeedTry {
+        let error = match fleet_git::seed::seed_mirror(&self.deps.git, url, seed, mirror_path).await
+        {
+            Ok(cloned) => return SeedTry::Seeded(cloned),
+            Err(e) => e,
+        };
+        let why = match &error {
+            SeedError::Unusable(why) => why.clone(),
+            SeedError::Git(GitError::Failed { stderr, .. }) => stderr
+                .lines()
+                .find(|l| !l.trim().is_empty())
+                .map_or_else(|| "git failed".to_owned(), |l| l.trim().to_owned()),
+            SeedError::Git(other) => other.to_string(),
+        };
+        // A partly made mirror must not be in the way of the clone.
+        remove_dir_blocking(mirror_path).await;
+        SeedTry::Fallback(format!(
+            "The local clone at {} could not be used ({why}); cloning from {} instead.",
+            seed.display(),
+            fleet_git::attach::normalize_url(url)
+        ))
+    }
+
+    async fn clone_from_url(&self, url: &str, mirror_path: &Path) -> ServiceResult<CloneOutcome> {
+        mirror::clone_mirror(&self.deps.git, url, mirror_path)
+            .await
+            .map_err(|e| clone_error(&e))
+    }
+
+    /// When the first fetch of a new mirror is due: a cloned one is fresh and
+    /// waits out the interval; a seeded one is as old as its seed and is
+    /// brought up to date soon (spread, so a batch of imports does not fetch
+    /// in lockstep).
+    fn first_fetch_in(&self, seeded: bool) -> Duration {
+        let interval = self.deps.config.fetch_interval;
+        if seeded {
+            let unit: f64 = rand::rng().random_range(0.0..1.0);
+            OVERDUE_SPREAD.min(interval).mul_f64(unit)
+        } else {
+            jitter(interval)
+        }
+    }
+
+    /// The default branch for a freshly cloned mirror: the one asked for (it
+    /// must exist in the clone), else the one the clone's `HEAD` named.
+    async fn settle_default_branch(
+        &self,
+        mirror_path: &Path,
+        requested: Option<CompactString>,
+        detected: CompactString,
+    ) -> ServiceResult<CompactString> {
+        let Some(branch) = requested.filter(|b| !b.trim().is_empty()) else {
+            return Ok(detected);
+        };
+        mirror::default_base_ref(&self.deps.git, mirror_path, &branch, Priority::Interactive)
+            .await
+            .map_err(|e| match e {
+                GitError::BadRef(_) => ServiceError::invalid(format!(
+                    "default branch {branch:?} does not exist in the repository"
+                )),
+                e => crate::worktrees::map_git(e),
+            })?;
+        Ok(branch)
+    }
+
+    // ---- add in the background ------------------------------------------
+
+    /// Writes the row of a project whose mirror is still to be made (and the
+    /// ledger entry that goes with it, if the request has a key), retrying
+    /// the slug when a concurrent add took it.
+    async fn register_preparing(
+        &self,
+        id: ProjectId,
+        prepared: &Prepared,
+        name: Option<CompactString>,
+        requested_branch: Option<CompactString>,
+        mirror_path: &Path,
+        ledger: Option<WriteCmd>,
+    ) -> ServiceResult<Project> {
+        let name = name
+            .map(|n| CompactString::from(n.trim()))
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| prepared.default_name.clone());
+        // The branch asked for rides on the row until the mirror can check
+        // it; empty means "detect".
+        let branch = requested_branch
+            .filter(|b| !b.trim().is_empty())
+            .unwrap_or_default();
+        let preferred = slug_from_name(&name);
+        for attempt in 0..MAX_SLUG_ATTEMPTS {
+            let mut project = project_row(
+                id,
+                attempt_slug(preferred.as_ref(), attempt),
+                &name,
+                &prepared.source,
+                mirror_path,
+                branch.clone(),
+                ProjectState::Preparing {
+                    step: PrepareStep::Queued,
+                    note: match &prepared.seeding {
+                        Seeding::Missing(note) => Some(note.clone()),
+                        _ => None,
+                    },
+                },
+            );
+            // The seed rides on the row as the project's local repository, so
+            // a retry or a restart builds from it too.
+            if let Seeding::Use(seed) = &prepared.seeding {
+                project.local_repo = Some(seed.clone());
+            }
+            let _order = self.locks.lock(PROJECT_ORDER_LOCK.to_owned()).await;
+            if let Some(current) = self.find(id).await? {
+                project.rank = current.rank;
+            }
+            let mut cmds: Vec<WriteCmd> = ledger.iter().cloned().collect();
+            cmds.push(WriteCmd::UpsertProject(project.clone()));
+            match self.deps.store.write(WriteCmd::Batch(cmds)).await {
+                Ok(_) => {
+                    self.deps
+                        .bus
+                        .publish(EventBody::ProjectUpserted(project.clone()));
+                    return Ok(project);
+                }
+                Err(StoreError::Constraint(_)) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Err(slug_exhausted())
+    }
+
+    /// Creates the mirror of project `id` on a task of its own. A removal
+    /// cancels it through the token filed here.
+    fn spawn_prepare(self: &Arc<Self>, id: ProjectId, claim: Option<Claim>) {
+        let run = self.next_run.fetch_add(1, Ordering::Relaxed);
+        let cancel = CancellationToken::new();
+        self.preparing.lock().insert(
+            id,
+            PrepareRun {
+                run,
+                cancel: cancel.clone(),
+            },
+        );
+        let inner = Arc::clone(self);
+        tokio::spawn(async move {
+            // Held until the mirror is settled, so a second add of the same
+            // repository is refused meanwhile.
+            let _claim = claim;
+            inner.prepare_mirror(id, &cancel).await;
+            let mut runs = inner.preparing.lock();
+            // A retry may already have filed its own run under this id.
+            if runs.get(&id).is_some_and(|r| r.run == run) {
+                runs.remove(&id);
+            }
+        });
+    }
+
+    /// Cancels the preparation of `id`; whether one was running.
+    fn cancel_prepare(&self, id: ProjectId) -> bool {
+        self.preparing.lock().get(&id).is_some_and(|run| {
+            run.cancel.cancel();
+            true
+        })
+    }
+
+    /// Records what a preparing project is doing now (and, unless told to
+    /// keep it, a note for the user) and announces it. See [`Recorded`] for
+    /// what the caller must do with the answer.
+    async fn set_step(&self, id: ProjectId, step: PrepareStep, change: Change<String>) -> Recorded {
+        let _serial = self.locks.lock(prepare_lock_key(id)).await;
+        let _order = self.locks.lock(PROJECT_ORDER_LOCK.to_owned()).await;
+        let project = match self.find(id).await {
+            Ok(Some(p)) if matches!(p.state, ProjectState::Preparing { .. }) => p,
+            Ok(_) => return Recorded::Gone,
+            Err(e) => {
+                tracing::warn!(project = %id, error = %e.message, "could not read a preparing project");
+                return Recorded::StoreFailed;
+            }
+        };
+        let mut note = match &project.state {
+            ProjectState::Preparing { note, .. } => note.clone(),
+            _ => None,
+        };
+        change.apply_to(&mut note);
+        let project = Project {
+            state: ProjectState::Preparing { step, note },
+            ..project
+        };
+        match self
+            .deps
+            .store
+            .write(WriteCmd::UpsertProject(project.clone()))
+            .await
+        {
+            Ok(_) => {
+                self.deps.bus.publish(EventBody::ProjectUpserted(project));
+                Recorded::Yes
+            }
+            Err(e) => {
+                tracing::warn!(project = %id, error = %e, "could not record a project's state");
+                Recorded::StoreFailed
+            }
+        }
+    }
+
+    /// Waits for a slot, clones the mirror, and settles the project as ready
+    /// or failed. Never panics on a vanished project: removal is a normal
+    /// way for this to end.
+    async fn prepare_mirror(&self, id: ProjectId, cancel: &CancellationToken) {
+        let started = std::time::Instant::now();
+        let mirror_path = self.deps.paths.mirror(id);
+        let permit = tokio::select! {
+            () = cancel.cancelled() => return,
+            () = self.deps.shutdown.cancelled() => return,
+            p = Arc::clone(&self.prepare_slots).acquire_owned() => match p {
+                Ok(p) => p,
+                Err(_) => return,
+            },
+        };
+        let queued = started.elapsed();
+        let step = match self.find(id).await {
+            Ok(Some(p)) if seed_of(&p).is_some() => PrepareStep::Seeding,
+            _ => PrepareStep::Cloning,
+        };
+        match self.set_step(id, step, Change::Keep).await {
+            Recorded::Yes => {}
+            Recorded::Gone => return,
+            // Nothing else will prepare it (a retry or a restart would), and
+            // a project left `Preparing` with no task looks busy for good.
+            Recorded::StoreFailed => {
+                self.finish_failed(
+                    id,
+                    "the project's progress could not be saved; try again".to_owned(),
+                )
+                .await;
+                return;
+            }
+        }
+        let outcome = tokio::select! {
+            () = cancel.cancelled() => None,
+            () = self.deps.shutdown.cancelled() => None,
+            r = self.clone_registered(id, &mirror_path) => Some(r),
+        };
+        drop(permit);
+        let Some(outcome) = outcome else {
+            // Removed (or the daemon is stopping, in which case the next start
+            // prepares it again): the clone was dropped half way.
+            remove_dir_blocking(&mirror_path).await;
+            return;
+        };
+        let cloned_in = started.elapsed().saturating_sub(queued);
+        match outcome {
+            Ok(made) => {
+                self.finish_ready(id, &mirror_path, made, queued, cloned_in)
+                    .await;
+            }
+            Err(e) => {
+                remove_dir_blocking(&mirror_path).await;
+                tracing::info!(project = %id, error = %e.message, "project mirror failed");
+                self.finish_failed(id, e.message).await;
+            }
+        }
+    }
+
+    /// Makes the mirror of the registered project `id` (from its seed when it
+    /// has one that works, else from the URL) and settles its default branch
+    /// (the one asked for when the row was made, else detected).
+    async fn clone_registered(&self, id: ProjectId, mirror_path: &Path) -> ServiceResult<Made> {
+        let project = self
+            .find(id)
+            .await?
+            .ok_or_else(|| ServiceError::not_found(id))?;
+        // The source is checked again: it may have moved since the row was
+        // made (a retry, or a start-up that resumes a clone).
+        let Prepared { clone_source, .. } = prepare(project.source.clone()).await?;
+        remove_dir_blocking(mirror_path).await;
+        let (cloned, origin) = match seed_of(&project) {
+            Some(seed) => match self.try_seed(&clone_source, seed, mirror_path).await {
+                SeedTry::Seeded(cloned) => (cloned, Origin::Seeded),
+                SeedTry::Fallback(note) => {
+                    tracing::warn!(project = %id, "{note}");
+                    // The network clone runs for a while: say why it is one.
+                    self.set_step(id, PrepareStep::Cloning, Change::Set(note))
+                        .await;
+                    (
+                        self.clone_from_url(&clone_source, mirror_path).await?,
+                        Origin::FellBack,
+                    )
+                }
+            },
+            None => (
+                self.clone_from_url(&clone_source, mirror_path).await?,
+                Origin::Cloned,
+            ),
+        };
+        let requested = Some(project.default_branch).filter(|b| !b.is_empty());
+        let default_branch = self
+            .settle_default_branch(mirror_path, requested, cloned.default_branch)
+            .await?;
+        Ok(Made {
+            default_branch,
+            origin,
+        })
+    }
+
+    async fn finish_ready(
+        &self,
+        id: ProjectId,
+        mirror_path: &Path,
+        made: Made,
+        queued: Duration,
+        cloned_in: Duration,
+    ) {
+        let serial = self.locks.lock(prepare_lock_key(id)).await;
+        let order = self.locks.lock(PROJECT_ORDER_LOCK.to_owned()).await;
+        let project = match self.find(id).await {
+            Ok(Some(p)) if matches!(p.state, ProjectState::Preparing { .. }) => p,
+            // Removed while the clone was finishing: its directory is ours.
+            Ok(_) => {
+                remove_dir_blocking(mirror_path).await;
+                return;
+            }
+            Err(e) => {
+                tracing::warn!(project = %id, error = %e.message, "could not read a preparing project");
+                return;
+            }
+        };
+        let now = Timestamp::now();
+        let seeded = made.origin == Origin::Seeded;
+        let project = Project {
+            default_branch: made.default_branch,
+            // A seed that could not be used was not a checkout of this
+            // repository after all.
+            local_repo: match made.origin {
+                Origin::FellBack => None,
+                Origin::Seeded | Origin::Cloned => project.local_repo,
+            },
+            state: ProjectState::Ready,
+            ..project
+        };
+        let mut cmds = vec![WriteCmd::UpsertProject(project.clone())];
+        // A clone just fetched: that is the first freshness. A seed is only
+        // as fresh as it was, so nothing is recorded and a fetch is due soon.
+        if !seeded {
+            cmds.extend(fetch_record_cmd(id, now));
+        }
+        if let Err(e) = self.deps.store.write(WriteCmd::Batch(cmds)).await {
+            tracing::warn!(project = %id, error = %e, "could not record a prepared project");
+            // The mirror exists but the row still says `Preparing` and no
+            // task is left to finish it: say so rather than look busy.
+            drop(serial);
+            drop(order);
+            self.finish_failed(
+                id,
+                "the mirror was made but the project could not be saved; try again".to_owned(),
+            )
+            .await;
+            return;
+        }
+        tracing::info!(
+            project = %id,
+            queued_ms = queued.as_millis(),
+            clone_ms = cloned_in.as_millis(),
+            seeded,
+            "project mirror ready"
+        );
+        self.deps.bus.publish(EventBody::ProjectUpserted(project));
+        self.fetches
+            .schedule(id, Instant::now() + self.first_fetch_in(seeded));
+    }
+
+    async fn finish_failed(&self, id: ProjectId, reason: String) {
+        let _serial = self.locks.lock(prepare_lock_key(id)).await;
+        let _order = self.locks.lock(PROJECT_ORDER_LOCK.to_owned()).await;
+        let project = match self.find(id).await {
+            Ok(Some(p)) if matches!(p.state, ProjectState::Preparing { .. }) => p,
+            Ok(_) => return,
+            Err(e) => {
+                tracing::warn!(project = %id, error = %e.message, "could not read a preparing project");
+                return;
+            }
+        };
+        let project = Project {
+            state: ProjectState::Failed { reason },
+            ..project
+        };
+        match self
+            .deps
+            .store
+            .write(WriteCmd::UpsertProject(project.clone()))
+            .await
+        {
+            Ok(_) => self.deps.bus.publish(EventBody::ProjectUpserted(project)),
+            Err(e) => {
+                tracing::warn!(project = %id, error = %e, "could not record a failed project");
+            }
+        }
+    }
+
+    /// `retry_project`: a failed project is prepared again.
+    async fn retry(
+        self: &Arc<Self>,
+        id: ProjectId,
+        default_branch: Option<CompactString>,
+    ) -> ServiceResult<Project> {
+        let _serial = self.locks.lock(prepare_lock_key(id)).await;
+        let _order = self.locks.lock(PROJECT_ORDER_LOCK.to_owned()).await;
+        let project = self
+            .find(id)
+            .await?
+            .ok_or_else(|| ServiceError::not_found(id))?;
+        if !matches!(project.state, ProjectState::Failed { .. }) {
+            return Err(ServiceError::conflict(format!(
+                "project {} is not failed; only a failed project can be retried",
+                project.slug
+            )));
+        }
+        // The branch rides on the row until the mirror can check it; empty
+        // means "detect".
+        let default_branch = default_branch.map_or(project.default_branch.clone(), |b| {
+            CompactString::from(b.trim())
+        });
+        let project = Project {
+            default_branch,
+            state: ProjectState::Preparing {
+                step: PrepareStep::Queued,
+                note: None,
+            },
+            ..project
+        };
+        self.deps
+            .store
+            .write(WriteCmd::UpsertProject(project.clone()))
+            .await?;
+        self.deps
+            .bus
+            .publish(EventBody::ProjectUpserted(project.clone()));
+        self.spawn_prepare(id, None);
+        Ok(project)
+    }
+
+    // ---- update ---------------------------------------------------------
+
+    async fn update(
+        &self,
+        id: ProjectId,
+        local_repo: Option<PathBuf>,
+        source: Option<String>,
+        reuse: Option<WorktreeReuse>,
+        allow_unrelated_history: bool,
+        caller: &Caller,
+    ) -> ServiceResult<Project> {
+        // Serialize with removal/retry and with background fetches. The git
+        // guard below also excludes worktree adds until the row is durable.
+        let _serial = self.locks.lock(prepare_lock_key(id)).await;
+        let _guard = self.locks.lock(format!("project.update.{id}")).await;
+        let mut project = self
+            .find(id)
+            .await?
+            .ok_or_else(|| ServiceError::not_found(id))?;
+        require_ready(&project)?;
+        let local_repo = match local_repo {
+            Some(path) => Some(self.validate_local_repo(&project, &path).await?),
+            None if source.is_some() => {
+                project
+                    .local_repo
+                    .clone()
+                    .or_else(|| match &project.source {
+                        ProjectSource::Local { path } => Some(path.clone()),
+                        ProjectSource::Remote { .. } => None,
+                    })
+            }
+            None if reuse.is_some() => project.local_repo.clone(),
+            None => None,
+        };
+        if let Some(url) = source {
+            let url = url.trim().to_owned();
+            validate_source_syntax(&url)?;
+            let next_source = ProjectSource::Remote { url: url.clone() };
+            let reuse_changed = reuse
+                .as_ref()
+                .is_some_and(|requested| project.reuse != *requested);
+            if project.source == next_source {
+                if project.local_repo == local_repo && !reuse_changed {
+                    return Ok(project);
+                }
+                return self.update_fields(id, local_repo, reuse).await;
+            }
+            self.validate_source_url(&url).await?;
+            let mirror = self.deps.paths.mirror(id);
+            let guard = self.deps.git.lock_repo(&mirror).await;
+            let scratch = self
+                .deps
+                .paths
+                .home
+                .join("repos")
+                .join(format!(".source-{}", OperationId::new()));
+            let previous = fleet_git::source::set_source(
+                &self.deps.git,
+                &guard,
+                &mirror,
+                &project.default_branch,
+                &url,
+                &scratch,
+                allow_unrelated_history,
+            )
+            .await
+            .map_err(|e| match e {
+                GitError::InvalidInput(why) => ServiceError::invalid(why),
+                other => ServiceError::from(other),
+            })?;
+            project.source = ProjectSource::Remote { url };
+            project.local_repo = local_repo;
+            if let Some(reuse) = reuse {
+                project.reuse = reuse;
+            }
+            // The git work above can take a while; take the order lock only
+            // for the write, with the rank a concurrent move may have set.
+            let order = self.locks.lock(PROJECT_ORDER_LOCK.to_owned()).await;
+            // Either step failing puts the mirror's old source back.
+            let written = match self.find(id).await {
+                Ok(current) => {
+                    if let Some(current) = current {
+                        project.rank = current.rank;
+                    }
+                    self.deps
+                        .store
+                        .write(WriteCmd::UpsertProject(project.clone()))
+                        .await
+                        .map(|_| ())
+                        .map_err(ServiceError::from)
+                }
+                Err(error) => Err(error),
+            };
+            if let Err(error) = written {
+                fleet_git::source::restore_source(&guard, &mirror, previous).await?;
+                return Err(error);
+            }
+            if allow_unrelated_history {
+                tracing::info!(
+                    target: "fleet::audit",
+                    project = %id,
+                    caller = caller.kind(),
+                    session = ?caller.session(),
+                    allow_unrelated_history,
+                    "project source changed"
+                );
+            }
+            self.deps
+                .bus
+                .publish(EventBody::ProjectUpserted(project.clone()));
+            drop(order);
+            drop(guard);
+            if allow_unrelated_history {
+                self.worktrees.refresh_source_tracking(id, &mirror).await;
+            }
+            return Ok(project);
+        }
+        self.update_fields(id, local_repo, reuse).await
+    }
+
+    /// Applies local-repository and policy fields under the project-order
+    /// lock, publishing only when the persisted row changes.
+    async fn update_fields(
+        &self,
+        id: ProjectId,
+        local_repo: Option<PathBuf>,
+        reuse: Option<WorktreeReuse>,
+    ) -> ServiceResult<Project> {
+        let _order = self.locks.lock(PROJECT_ORDER_LOCK.to_owned()).await;
+        let mut project = self
+            .find(id)
+            .await?
+            .ok_or_else(|| ServiceError::not_found(id))?;
+        require_ready(&project)?;
+        let reuse_changed = reuse
+            .as_ref()
+            .is_some_and(|requested| project.reuse != *requested);
+        if project.local_repo == local_repo && !reuse_changed {
+            return Ok(project);
+        }
+        project.local_repo = local_repo;
+        if let Some(reuse) = reuse {
+            project.reuse = reuse;
+        }
+        self.deps
+            .store
+            .write(WriteCmd::UpsertProject(project.clone()))
+            .await?;
+        self.deps
+            .bus
+            .publish(EventBody::ProjectUpserted(project.clone()));
+        Ok(project)
+    }
+
+    /// This operation accepts URLs only. A file URL still names a local
+    /// repository, so vet its canonical path just like a seed (including links).
+    async fn validate_source_url(&self, url: &str) -> ServiceResult<()> {
+        if let Some((scheme, rest)) = url.split_once("://")
+            && scheme.eq_ignore_ascii_case("file")
+        {
+            let path = rest;
+            // Local file URLs only; percent encoding is intentionally refused
+            // rather than letting git decode a different, unvetted path.
+            if !path.starts_with('/') || path.contains('%') {
+                return Err(ServiceError::invalid(
+                    "use an absolute file:// URL without percent encoding",
+                ));
+            }
+            let canon = tokio::fs::canonicalize(path)
+                .await
+                .map_err(|e| ServiceError::invalid(format!("source path: {e}")))?;
+            self.refuse_fleet_dirs(&canon).await?;
+        }
+        Ok(())
+    }
+
+    /// Canonicalises `path` and checks that it is a checkout of the
+    /// project's repository: same git common dir as a `Local` source, or an
+    /// `origin` matching a `Remote` source's URL.
+    async fn validate_local_repo(&self, project: &Project, path: &Path) -> ServiceResult<PathBuf> {
+        require_absolute(path, "local repository path")?;
+        let canon = tokio::fs::canonicalize(path)
+            .await
+            .map_err(|e| ServiceError::invalid(format!("{}: {e}", path.display())))?;
+        self.refuse_fleet_dirs(&canon).await?;
+        let git = &self.deps.git;
+        let not_repo =
+            |_| ServiceError::invalid(format!("{} is not a git repository", canon.display()));
+        let common = fleet_git::attach::common_dir(git, &canon, Priority::Interactive)
+            .await
+            .map_err(not_repo)?;
+        let same = match &project.source {
+            ProjectSource::Local { path: source } => {
+                fleet_git::attach::common_dir(git, source, Priority::Interactive)
+                    .await
+                    .is_ok_and(|c| c == common)
+            }
+            ProjectSource::Remote { url } => {
+                fleet_git::attach::origin_url(git, &canon, Priority::Interactive)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|o| {
+                        fleet_git::attach::normalize_url(&o)
+                            == fleet_git::attach::normalize_url(url)
+                    })
+            }
+        };
+        if !same {
+            return Err(ServiceError::invalid(format!(
+                "{} is not a checkout of project {} ({})",
+                canon.display(),
+                project.slug,
+                match &project.source {
+                    ProjectSource::Local { path } => path.display().to_string(),
+                    ProjectSource::Remote { url } => url.clone(),
+                }
+            )));
+        }
+        Ok(canon)
+    }
+
+    // ---- remove ---------------------------------------------------------
+
+    async fn remove(&self, id: ProjectId) -> ServiceResult<()> {
+        // Its last step takes the same lock as the removal below, so one of
+        // them goes first.
+        let _serial = self.locks.lock(prepare_lock_key(id)).await;
+        let project_order = self.locks.lock(PROJECT_ORDER_LOCK.to_owned()).await;
+        let project = self
+            .find(id)
+            .await?
+            .ok_or_else(|| ServiceError::not_found(id))?;
+        let (blocking, archived) = self
+            .deps
+            .store
+            .read(move |conn| {
+                let mut blocking = 0usize;
+                let mut archived = Vec::new();
+                let mut cursor = None;
+                loop {
+                    let page = worktrees::list_by_project(
+                        conn,
+                        id,
+                        &Page {
+                            after: cursor.take(),
+                            limit: MAX_PAGE_LIMIT,
+                        },
+                        false,
+                    )?;
+                    for w in page.rows {
+                        if matches!(w.state, WorktreeState::Archived) {
+                            archived.push(w.id);
+                        } else {
+                            blocking += 1;
+                        }
+                    }
+                    match page.next {
+                        Some(c) if blocking == 0 => cursor = Some(c),
+                        _ => break,
+                    }
+                }
+                Ok((blocking, archived))
+            })
+            .await?;
+        if blocking > 0 {
+            return Err(ServiceError::conflict(format!(
+                "project {} still has worktrees; remove them first",
+                project.slug
+            )));
+        }
+        let mut cmds: Vec<WriteCmd> = archived.into_iter().map(WriteCmd::DeleteWorktree).collect();
+        cmds.push(WriteCmd::DeleteProject(id));
+        cmds.push(WriteCmd::DeleteKv(fetch_key(id)));
+        cmds.push(WriteCmd::DeleteKv(crate::worktrees::status_snapshot_key(
+            id,
+        )));
+        match self.deps.store.write(WriteCmd::Batch(cmds)).await {
+            Ok(_) => {}
+            // A worktree was created between the check and the delete.
+            Err(StoreError::Constraint(_)) => {
+                return Err(ServiceError::conflict(format!(
+                    "project {} still has worktrees; remove them first",
+                    project.slug
+                )));
+            }
+            Err(e) => return Err(e.into()),
+        }
+        self.fetches.forget(id);
+        self.deps.bus.publish(EventBody::ProjectRemoved { id });
+        drop(project_order);
+        // A clone still running for this project stops now, and only now: a
+        // removal that is refused or fails must not leave a project
+        // `Preparing` with nothing preparing it. The cancelled task removes
+        // the half-made mirror itself.
+        if !self.cancel_prepare(id) {
+            self.trash_mirror(id, &project.mirror_path).await;
+        }
+        Ok(())
+    }
+
+    /// Moves the mirror into the trash (one rename) and queues it for
+    /// background deletion. The row is already gone, so a failure here only
+    /// leaks disk, never state.
+    async fn trash_mirror(&self, id: ProjectId, mirror_path: &Path) {
+        let trash = &self.deps.paths.trash;
+        if let Err(e) = tokio::fs::create_dir_all(trash).await {
+            tracing::warn!(error = %e, "could not create trash dir; mirror left in place");
+            return;
+        }
+        let dest = trash.join(format!("{:x}-{id}.git", Timestamp::now().as_millis()));
+        match tokio::fs::rename(mirror_path, &dest).await {
+            Ok(()) => {
+                self.reaper.enqueue(dest);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
+                let path = mirror_path.to_owned();
+                tokio::spawn(async move { remove_dir_blocking(&path).await });
+            }
+            Err(e) => {
+                tracing::warn!(mirror = %mirror_path.display(), error = %e, "could not trash mirror");
+            }
+        }
+    }
+}
+
+/// Prepares again every project a previous run left `Preparing` (the daemon
+/// stopped, or died, while its mirror was being made).
+async fn resume_preparing(inner: Arc<Inner>) {
+    let mut cursor = None;
+    loop {
+        let after = cursor.take();
+        let page = match inner
+            .deps
+            .store
+            .read(move |conn| {
+                projects::list(
+                    conn,
+                    &Page {
+                        after,
+                        limit: MAX_PAGE_LIMIT,
+                    },
+                )
+            })
+            .await
+        {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!(error = %e, "could not scan projects for unfinished mirrors");
+                return;
+            }
+        };
+        for project in page
+            .rows
+            .iter()
+            .filter(|p| matches!(p.state, ProjectState::Preparing { .. }))
+        {
+            tracing::info!(project = %project.id, "resuming an unfinished project mirror");
+            inner.spawn_prepare(project.id, None);
+        }
+        match page.next {
+            Some(c) => cursor = Some(c),
+            None => return,
+        }
+    }
+}
+
+/// Fills `local_repo` of `Local` projects that predate the field (the store
+/// migration backfills existing rows; this covers rows written by builds
+/// that did not know the field).
+async fn backfill_local_repo(inner: Arc<Inner>) {
+    let mut cursor = None;
+    loop {
+        let after = cursor.take();
+        let page = match inner
+            .deps
+            .store
+            .read(move |conn| {
+                projects::list(
+                    conn,
+                    &Page {
+                        after,
+                        limit: MAX_PAGE_LIMIT,
+                    },
+                )
+            })
+            .await
+        {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!(error = %e, "could not scan projects for local_repo backfill");
+                return;
+            }
+        };
+        for project in page.rows {
+            let ProjectSource::Local { .. } = &project.source else {
+                continue;
+            };
+            if project.local_repo.is_some() {
+                continue;
+            }
+            let _order = inner.locks.lock(PROJECT_ORDER_LOCK.to_owned()).await;
+            let current = match inner.find(project.id).await {
+                Ok(Some(project)) => project,
+                Ok(None) => continue,
+                Err(error) => {
+                    tracing::warn!(project = %project.id, error = %error.message, "could not read project for local_repo backfill");
+                    continue;
+                }
+            };
+            let path = match (&current.source, current.local_repo.is_none()) {
+                (ProjectSource::Local { path }, true) => Some(path.clone()),
+                _ => None,
+            };
+            if let Some(path) = path {
+                let mut current = current;
+                current.local_repo = Some(path);
+                if let Err(e) = inner
+                    .deps
+                    .store
+                    .write(WriteCmd::UpsertProject(current))
+                    .await
+                {
+                    tracing::warn!(error = %e, "could not backfill project local_repo");
+                }
+            }
+        }
+        match page.next {
+            Some(c) => cursor = Some(c),
+            None => return,
+        }
+    }
+}
+
+/// Checks URL shape before a source can reach git or a project event.
+fn validate_source_syntax(url: &str) -> ServiceResult<()> {
+    let invalid = || {
+        ServiceError::invalid(
+            "source must be a git URL; switching to a local path is not supported",
+        )
+    };
+    if url.is_empty() || url.starts_with('-') || url.chars().any(char::is_control) {
+        return Err(invalid());
+    }
+    let (prefix, rest) = url.split_once(':').ok_or_else(invalid)?;
+    // Git treats a slash before the first colon as a local path. An SCP
+    // username is optional: host:repo is just as remote as git@host:repo.
+    if prefix.is_empty()
+        || prefix.contains(['/', '\\'])
+        || rest.is_empty()
+        || Path::new(url).is_absolute()
+    {
+        return Err(invalid());
+    }
+    // Git's transport::address form invokes a remote helper, which can
+    // interpret the address differently and bypass the URI checks below.
+    if rest.starts_with(':') {
+        return Err(ServiceError::invalid(
+            "remote-helper source syntax is not supported; use a direct git URL",
+        ));
+    }
+    let is_scheme = prefix.starts_with(|c: char| c.is_ascii_alphabetic())
+        && prefix
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+    if is_scheme && let Some(authority_and_path) = rest.strip_prefix("//") {
+        let authority = authority_and_path.split('/').next().unwrap_or_default();
+        // libcurl accepts extra slashes before a host; do not let its
+        // authority interpretation bypass the userinfo check below.
+        // file:///path is the intentional hostless local-file exception.
+        if authority.is_empty() && !prefix.eq_ignore_ascii_case("file") {
+            return Err(ServiceError::invalid(
+                "source URL must name a host immediately after ://",
+            ));
+        }
+        let ssh = ["ssh", "git+ssh", "ssh+git"]
+            .iter()
+            .any(|s| prefix.eq_ignore_ascii_case(s));
+        let credentials = authority
+            .rsplit_once('@')
+            .is_some_and(|(user, _)| !ssh || user.is_empty() || user.contains([':', '%']));
+        // Authentication belongs in git's credential helper / SSH agent, not
+        // durable project rows or events. SSH usernames alone are public.
+        if credentials || url.contains(['?', '#']) {
+            return Err(ServiceError::invalid(
+                "repository URLs must not contain credentials, query parameters or fragments; use a git credential helper or SSH agent",
+            ));
+        }
+    }
+    Ok(())
+}
+
+// ---- source validation ------------------------------------------------------
+
+/// What one add asks for.
+#[derive(Debug)]
+struct AddRequest {
+    name: Option<CompactString>,
+    source: ProjectSource,
+    default_branch: Option<CompactString>,
+    background: bool,
+    seed_from: Option<PathBuf>,
+    /// Whether the seed, once the mirror is built from it, becomes the
+    /// project's `local_repo`. Only the user's own clone does; an import's
+    /// seed belongs to another tool.
+    adopt_seed: bool,
+}
+
+/// A project that was added.
+#[derive(Debug)]
+pub struct Added {
+    /// The project (`Preparing` after a background add).
+    pub project: Project,
+    /// For an add that waited for its mirror and was given a seed that
+    /// exists: whether the mirror was built from it (`false`: it could not
+    /// be used and the repository was cloned from its URL). `None` when no
+    /// seed was given, the add ran in the background, or the answer replays
+    /// an earlier request.
+    pub seed_used: Option<bool>,
+}
+
+/// What recording a preparing project's step came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Recorded {
+    /// Written and announced.
+    Yes,
+    /// The project is gone or no longer preparing (removed, or retried by
+    /// someone else): the caller stops.
+    Gone,
+    /// The store failed; the caller settles the project as failed.
+    StoreFailed,
+}
+
+/// A repository being added, until dropped.
+#[derive(Debug)]
+struct Claim {
+    inner: Arc<Inner>,
+    key: String,
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        self.inner.claims.lock().remove(&self.key);
+    }
+}
+
+/// What `seed_from` asked for, once read.
+#[derive(Debug)]
+enum Seeding {
+    /// No seed.
+    Off,
+    /// A seed that exists (canonical path); whether it can be used is judged
+    /// when the mirror is made.
+    Use(PathBuf),
+    /// A seed that does not exist: the project says so and clones from the
+    /// URL.
+    Missing(String),
+}
+
+/// The outcome of trying to build a mirror from a seed.
+#[derive(Debug)]
+enum SeedTry {
+    Seeded(CloneOutcome),
+    /// Not usable; the text tells the user why the URL is cloned instead.
+    Fallback(String),
+}
+
+/// How a mirror came to be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    /// Cloned from the URL.
+    Cloned,
+    /// Built from the seed.
+    Seeded,
+    /// A seed was offered and could not be used; cloned from the URL.
+    FellBack,
+}
+
+/// A finished mirror.
+#[derive(Debug)]
+struct Made {
+    default_branch: CompactString,
+    origin: Origin,
+}
+
+/// The local clone a project's mirror is built from: a `Remote` project's
+/// `local_repo`, which only a seed can set while the project is not ready.
+fn seed_of(project: &Project) -> Option<&Path> {
+    match (&project.source, &project.local_repo) {
+        (ProjectSource::Remote { .. }, Some(path)) => Some(path),
+        _ => None,
+    }
+}
+
+/// A validated, normalised source.
+#[derive(Debug)]
+struct Prepared {
+    /// What `git clone` is given.
+    clone_source: String,
+    /// What is stored on the project (local paths canonicalised).
+    source: ProjectSource,
+    /// Name used when the caller gave none.
+    default_name: CompactString,
+    /// The local clone to build the mirror from, if one was offered.
+    seeding: Seeding,
+    /// Whether that clone becomes the project's `local_repo` (see
+    /// [`AddRequest::adopt_seed`]).
+    adopt_seed: bool,
+}
+
+async fn prepare(source: ProjectSource) -> ServiceResult<Prepared> {
+    match source {
+        ProjectSource::Local { path } => {
+            require_absolute(&path, "source path")?;
+            let canon = tokio::fs::canonicalize(&path).await.map_err(|e| {
+                ServiceError::invalid(format!("source path {}: {e}", path.display()))
+            })?;
+            let is_dir = tokio::fs::metadata(&canon).await.is_ok_and(|m| m.is_dir());
+            if !is_dir || !looks_like_git_repo(&canon).await {
+                return Err(ServiceError::invalid(format!(
+                    "{} is not a git repository",
+                    canon.display()
+                )));
+            }
+            let clone_source = canon
+                .to_str()
+                .ok_or_else(|| ServiceError::invalid("source path is not valid UTF-8"))?
+                .to_owned();
+            let default_name = canon
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .map(|n| n.strip_suffix(".git").map_or(n.clone(), str::to_owned))
+                .filter(|n| !n.is_empty())
+                .map_or_else(|| CompactString::from("project"), CompactString::from);
+            Ok(Prepared {
+                clone_source,
+                source: ProjectSource::Local { path: canon },
+                default_name,
+                seeding: Seeding::Off,
+                adopt_seed: true,
+            })
+        }
+        ProjectSource::Remote { url } => {
+            let url = url.trim().to_owned();
+            if url.is_empty() || url.starts_with('-') || url.chars().any(char::is_control) {
+                return Err(ServiceError::invalid("invalid repository URL"));
+            }
+            let default_name = url
+                .trim_end_matches('/')
+                .rsplit(['/', ':'])
+                .next()
+                .map(|n| n.strip_suffix(".git").unwrap_or(n))
+                .filter(|n| !n.is_empty())
+                .map_or_else(|| CompactString::from("project"), CompactString::from);
+            Ok(Prepared {
+                clone_source: url.clone(),
+                source: ProjectSource::Remote { url },
+                default_name,
+                seeding: Seeding::Off,
+                adopt_seed: true,
+            })
+        }
+    }
+}
+
+/// Refuses a relative path: it would be resolved against the daemon's working
+/// directory, not the caller's. Clients resolve paths before sending.
+pub(crate) fn require_absolute(path: &Path, what: &str) -> ServiceResult<()> {
+    if path.is_absolute() {
+        Ok(())
+    } else {
+        Err(ServiceError::invalid(format!(
+            "{what} {} is relative; send an absolute path (the daemon's working directory is not yours)",
+            path.display()
+        )))
+    }
+}
+
+/// A work tree (`.git` entry) or a bare repository (`HEAD` + `objects/`).
+async fn looks_like_git_repo(dir: &Path) -> bool {
+    if tokio::fs::symlink_metadata(dir.join(".git")).await.is_ok() {
+        return true;
+    }
+    tokio::fs::symlink_metadata(dir.join("HEAD")).await.is_ok()
+        && tokio::fs::metadata(dir.join("objects"))
+            .await
+            .is_ok_and(|m| m.is_dir())
+}
+
+fn clone_error(e: &GitError) -> ServiceError {
+    match e {
+        GitError::Failed { stderr, .. } => {
+            ServiceError::invalid(format!("could not clone the repository: {}", stderr.trim()))
+        }
+        GitError::Timeout { .. } => ServiceError::new(ErrorCode::Timeout, e.to_string()),
+        GitError::InvalidInput(m) => ServiceError::invalid(m.clone()),
+        other => ServiceError::internal(format!("git: {other}")),
+    }
+}
+
+/// A project row, as stored.
+fn project_row(
+    id: ProjectId,
+    slug: Slug,
+    name: &CompactString,
+    source: &ProjectSource,
+    mirror_path: &Path,
+    default_branch: CompactString,
+    state: ProjectState,
+) -> Project {
+    Project {
+        rank: None,
+        id,
+        slug,
+        name: name.clone(),
+        source: source.clone(),
+        mirror_path: mirror_path.to_owned(),
+        default_branch,
+        local_repo: match source {
+            ProjectSource::Local { path } => Some(path.clone()),
+            ProjectSource::Remote { .. } => None,
+        },
+        state,
+        created_at: Timestamp::now(),
+        reuse: WorktreeReuse::default(),
+    }
+}
+
+/// The slug to try on attempt `attempt`: the name's own first, then ones with
+/// a random suffix (a concurrent add may have taken it), else a generated one.
+fn attempt_slug(preferred: Option<&Slug>, attempt: usize) -> Slug {
+    match (preferred, attempt) {
+        (Some(s), 0) => s.clone(),
+        (Some(s), _) => suffixed(s),
+        (None, _) => Slug::generate(),
+    }
+}
+
+fn slug_exhausted() -> ServiceError {
+    ServiceError::conflict("could not find a free project slug; retry")
+}
+
+/// A project takes worktrees (and a new local repository) only once its
+/// mirror exists.
+pub(crate) fn require_ready(project: &Project) -> ServiceResult<()> {
+    match &project.state {
+        ProjectState::Ready => Ok(()),
+        ProjectState::Preparing { .. } => Err(ServiceError::conflict(format!(
+            "project {} is still being prepared; wait for it to finish",
+            project.slug
+        ))),
+        ProjectState::Failed { reason } => Err(ServiceError::conflict(format!(
+            "project {} could not be prepared ({reason}); retry it or remove it",
+            project.slug
+        ))),
+        ProjectState::Unknown => Err(ServiceError::conflict(format!(
+            "project {} is in a state this version does not know",
+            project.slug
+        ))),
+    }
+}
+
+/// Lower-cases and collapses everything but `[a-z0-9]` into single dashes.
+pub(crate) fn slug_from_name(name: &str) -> Option<Slug> {
+    let mut s = String::with_capacity(name.len());
+    for c in name.chars().flat_map(char::to_lowercase) {
+        if c.is_ascii_alphanumeric() {
+            s.push(c);
+        } else if !s.is_empty() && !s.ends_with('-') {
+            s.push('-');
+        }
+    }
+    s.truncate(64);
+    Slug::parse(s.trim_end_matches('-'))
+}
+
+/// `<base>-<4 random chars>`, within the slug length limit.
+pub(crate) fn suffixed(base: &Slug) -> Slug {
+    let generated = Slug::generate();
+    let g = generated.as_str();
+    let suffix = &g[g.len().saturating_sub(4)..];
+    let stem = base.as_str();
+    let stem = stem[..stem.len().min(59)].trim_end_matches('-');
+    Slug::parse(&format!("{stem}-{suffix}")).unwrap_or(generated)
+}
+
+async fn remove_dir_blocking(path: &Path) {
+    let path: PathBuf = path.to_owned();
+    let result = tokio::task::spawn_blocking(move || match std::fs::remove_dir_all(&path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err((path, e)),
+        _ => Ok(()),
+    })
+    .await;
+    match result {
+        Ok(Err((path, e))) => {
+            tracing::warn!(path = %path.display(), error = %e, "could not remove directory");
+        }
+        Err(e) => tracing::warn!(error = %e, "directory removal task failed"),
+        Ok(Ok(())) => {}
+    }
+}
+
+// ---- periodic fetch -----------------------------------------------------------
+
+async fn fetch_loop(inner: Arc<Inner>) {
+    let interval = inner
+        .deps
+        .config
+        .fetch_interval
+        .max(Duration::from_millis(10));
+    // First fetch of every existing project, from its persisted freshness.
+    match load_freshness(&inner).await {
+        Ok(projects) => {
+            let now = Timestamp::now();
+            for (id, last_ok) in projects {
+                inner
+                    .fetches
+                    .schedule(id, Instant::now() + first_fetch_in(last_ok, now, interval));
+            }
+        }
+        Err(e) => tracing::error!(error = %e, "could not load projects for fetch scheduling"),
+    }
+    let permits = Arc::new(Semaphore::new(FETCH_CONCURRENCY));
+    loop {
+        let (due, next) = inner.fetches.take_due(Instant::now());
+        for id in due {
+            let permit = tokio::select! {
+                () = inner.deps.shutdown.cancelled() => return,
+                p = Arc::clone(&permits).acquire_owned() => match p {
+                    Ok(p) => p,
+                    Err(_) => return,
+                },
+            };
+            let inner = Arc::clone(&inner);
+            tokio::spawn(async move {
+                fetch_one(&inner, id).await;
+                drop(permit);
+            });
+        }
+        let sleep_until = next.unwrap_or_else(|| Instant::now() + Duration::from_hours(1));
+        tokio::select! {
+            () = inner.deps.shutdown.cancelled() => return,
+            () = inner.fetches.wake.notified() => {}
+            () = tokio::time::sleep_until(sleep_until) => {}
+        }
+    }
+}
+
+/// Every project with the time of its last successful fetch, if recorded.
+async fn load_freshness(inner: &Inner) -> Result<Vec<(ProjectId, Option<Timestamp>)>, StoreError> {
+    inner
+        .deps
+        .store
+        .read(|conn| {
+            let mut out = Vec::new();
+            let mut cursor = None;
+            loop {
+                let page = projects::list(
+                    conn,
+                    &Page {
+                        after: cursor.take(),
+                        limit: MAX_PAGE_LIMIT,
+                    },
+                )?;
+                // A mirror that is not made yet has nothing to fetch.
+                for p in page.rows.iter().filter(|p| p.is_ready()) {
+                    let last_ok = fleet_store::kv::get(conn, &fetch_key(p.id))?
+                        .and_then(|v| serde_json::from_slice::<FetchRecord>(&v).ok())
+                        .map(|r| r.last_ok);
+                    out.push((p.id, last_ok));
+                }
+                match page.next {
+                    Some(c) => cursor = Some(c),
+                    None => break,
+                }
+            }
+            Ok(out)
+        })
+        .await
+}
+
+async fn fetch_one(inner: &Inner, id: ProjectId) {
+    let _serial = inner.locks.lock(format!("project.update.{id}")).await;
+    let mirror_path = inner.deps.paths.mirror(id);
+    let result = tokio::select! {
+        () = inner.deps.shutdown.cancelled() => return,
+        r = mirror::fetch(&inner.deps.git, &mirror_path, Priority::Background) => r,
+    };
+    let failures = inner
+        .fetches
+        .finish(id, result.is_ok(), inner.deps.config.fetch_interval);
+    if result.is_ok()
+        && let Some(cmd) = fetch_record_cmd(id, Timestamp::now())
+        && let Err(e) = inner.deps.store.write(cmd).await
+    {
+        tracing::warn!(project = %id, error = %e, "could not persist fetch freshness");
+    }
+    match result {
+        Ok(()) => tracing::debug!(project = %id, "mirror fetched"),
+        Err(e) if failures <= 1 => {
+            tracing::warn!(project = %id, error = %e, "mirror fetch failed; backing off");
+        }
+        Err(e) => tracing::debug!(project = %id, failures, error = %e, "mirror fetch failed again"),
+    }
+}
+
+/// Policy paths are literal top-level entries; a trailing slash denotes a directory.
+pub(crate) fn validate_reuse(reuse: &WorktreeReuse) -> ServiceResult<()> {
+    reuse.validate().map_err(ServiceError::invalid)?;
+    for path in &reuse.keep {
+        let root = path.trim_end_matches('/');
+        if root == "." || root.contains('/') {
+            return Err(ServiceError::invalid(format!(
+                "bad reuse keep path {path:?}: only top-level paths are kept"
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_url_syntax_accepts_ssh_aliases_and_refuses_paths_and_credentials() {
+        for url in [
+            "host:repo.git",
+            "git@host:repo.git",
+            "ssh://git@host/repo.git",
+            "https://host/repo.git",
+            "file:///repo.git",
+        ] {
+            assert!(validate_source_syntax(url).is_ok(), "{url}");
+        }
+        for url in [
+            "/x/a@b:c",
+            "./a@b:c",
+            "dir/repo://local",
+            "https:///host/repo.git",
+            "ssh:///git@host/repo.git",
+        ] {
+            assert!(validate_source_syntax(url).is_err(), "accepted {url}");
+        }
+    }
+
+    #[test]
+    fn source_url_syntax_refuses_credentials_without_echoing_them() {
+        for url in [
+            "https://name:placeholder@host/repo.git",
+            "https://placeholder@host/repo.git",
+            "ssh://git:placeholder@host/repo.git",
+            "https://host/repo.git?access_token=placeholder",
+            "https:///name:placeholder@host/repo.git",
+            "https:////name:placeholder@host/repo.git",
+            "HTTPS:///placeholder@host/repo.git",
+            "ssh:///git:placeholder@host/repo.git",
+        ] {
+            let error = validate_source_syntax(url).expect_err("credentials must be refused");
+            assert!(!error.message.contains("placeholder"));
+        }
+    }
+
+    #[test]
+    fn source_url_syntax_refuses_remote_helper_wrappers() {
+        for url in [
+            "https::https://name:placeholder@host/repo.git",
+            "https::https://host/repo.git?access_token=placeholder",
+            "https::https://host/repo.git#placeholder",
+            "https::https::https://placeholder@host/repo.git",
+            "file::/repo.git",
+            "https::https://host/repo.git",
+        ] {
+            let error = validate_source_syntax(url).expect_err("helpers must be refused");
+            assert!(!error.message.contains("placeholder"));
+        }
+    }
+
+    #[test]
+    fn slugs_from_names() {
+        let s = |n| slug_from_name(n).map(|s| s.to_string());
+        assert_eq!(s("My Repo_v2"), Some("my-repo-v2".into()));
+        assert_eq!(s("--Hello  World--"), Some("hello-world".into()));
+        assert_eq!(s("日本語"), None);
+        assert_eq!(s(""), None);
+        assert_eq!(s(&"a".repeat(100)).map(|s| s.len()), Some(64));
+    }
+
+    #[test]
+    fn first_fetch_follows_persisted_freshness() {
+        let now = Timestamp(10_000_000_000);
+        let ago = |d: Duration| Timestamp(now.as_millis() - i64::try_from(d.as_millis()).unwrap());
+        let interval = Duration::from_mins(10);
+        // Fetched 9 minutes ago: due in about a minute, not an interval.
+        for _ in 0..50 {
+            let d = first_fetch_in(Some(ago(Duration::from_mins(9))), now, interval);
+            assert!(
+                d <= Duration::from_secs(66) && d >= Duration::from_secs(54),
+                "{d:?}"
+            );
+        }
+        // Overdue: soon, within the spread window.
+        for _ in 0..50 {
+            let d = first_fetch_in(Some(ago(Duration::from_hours(5))), now, interval);
+            assert!(d <= OVERDUE_SPREAD, "{d:?}");
+        }
+        // Unknown: anywhere in the interval.
+        for _ in 0..50 {
+            assert!(first_fetch_in(None, now, interval) <= interval);
+        }
+    }
+
+    #[test]
+    fn suffix_keeps_slug_valid() {
+        let base = Slug::parse(&"a".repeat(64)).unwrap();
+        let s = suffixed(&base);
+        assert!(s.as_str().len() <= 64);
+        assert!(Slug::parse(s.as_str()).is_some());
+        assert_ne!(s, base);
+    }
+
+    #[test]
+    fn backoff_doubles_and_caps() {
+        let i = Duration::from_mins(10);
+        assert_eq!(backoff(i, 0), i);
+        assert_eq!(backoff(i, 1), Duration::from_mins(20));
+        assert_eq!(backoff(i, 2), Duration::from_mins(40));
+        assert_eq!(backoff(i, 6), MAX_BACKOFF);
+        assert_eq!(backoff(Duration::from_hours(3), 4), Duration::from_hours(3));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn due_projects_are_taken_once_and_rescheduled() {
+        let f = Fetches::default();
+        let (a, b) = (ProjectId::new(), ProjectId::new());
+        let now = Instant::now();
+        f.schedule(a, now);
+        f.schedule(b, now + Duration::from_secs(30));
+        let (due, next) = f.take_due(now);
+        assert_eq!(due, vec![a]);
+        assert_eq!(next, Some(now + Duration::from_secs(30)));
+        assert!(f.take_due(now).0.is_empty(), "running projects are not due");
+        assert_eq!(f.finish(a, false, Duration::from_secs(60)), 1);
+        assert_eq!(f.finish(a, true, Duration::from_secs(60)), 0);
+        f.forget(a);
+        assert_eq!(f.finish(a, true, Duration::from_secs(60)), 0);
+    }
+}

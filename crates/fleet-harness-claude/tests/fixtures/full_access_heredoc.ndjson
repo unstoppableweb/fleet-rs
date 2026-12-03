@@ -1,0 +1,1 @@
+{"type":"control_request","request_id":"cli-heredoc","request":{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"tool-heredoc","input":{"command":"WS=.review && grep -c lock $WS/table.tmp; {\ncat <<'EOF'\n# Workspace summary\nEOF\n} > $WS/summary.md"},"decision_reason":"Dangerous rm operation not ruled out","decision_reason_type":"other","permission_suggestions":[]}}

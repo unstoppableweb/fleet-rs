@@ -1,0 +1,2603 @@
+//! The plugin catalog and the materialization of plugin selections.
+//!
+//! # What lives where
+//!
+//! * `$FLEET_HOME/plugins/roots/<sha256>/` — immutable, content-addressed
+//!   roots ([`fleet_plugins::PluginStore`]): the plugins as ingested, and the
+//!   per-selection *effective* roots derived from them.
+//! * the `plugins` table — the catalog ([`PluginEntry`]): name, source, the
+//!   id of the stored root, and the inventory (skills, commands, agents, MCP
+//!   servers) so listings never re-read a tree.
+//! * the `plugin_selections` table — which plugins (and skills) a session, or
+//!   a project as the default for its sessions, has switched on.
+//!
+//! # Materializing a selection
+//!
+//! [`PluginService::materialize`] turns a [`PluginSelection`] into the
+//! [`PluginSet`] one harness loads: for every enabled plugin, an effective
+//! root in the layout that harness reads, without the switched-off skills and
+//! without MCP declarations ([`fleet_plugins::build_effective`]); the plugin's
+//! MCP servers become [`McpServerSpec`]s so they are run by the harness from
+//! the in-memory spec (secrets never land in a root or a harness config file).
+//! Identical selections share roots; effective roots are memoized.
+//!
+//! A [`PluginLease`] ties the result to the harness's lifetime: it pins the
+//! roots in use (unpinned when the selection changes or the harness is gone)
+//! and, for harnesses that re-read plugin directories while they run, owns the
+//! session's [`LinkFarm`] of stable paths that are re-pointed on a change.
+
+mod builtin;
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use compact_str::CompactString;
+use data_encoding::HEXLOWER;
+use fleet_core::mcp_servers::{McpServerName, McpServerUsage};
+use fleet_core::model::{HarnessKind, HarnessRef};
+use fleet_core::plugins::{
+    CatalogEffect, MAX_MARKETPLACE_PLUGINS, MAX_USAGE_SESSIONS, MarketplacePreview, PluginEntry,
+    PluginInventory, PluginLayoutKind, PluginMcpServer, PluginMember, PluginPatch, PluginPreview,
+    PluginSelection, PluginSource, PluginUpdate, PluginUsage, SelectionRecord, SkippedPlugin,
+};
+use fleet_core::{ProjectId, SessionId, Timestamp};
+use fleet_git::{GitCall, GitRunner, Priority};
+use fleet_harness::{McpServerSpec, McpTransport as SpecTransport, PluginSet};
+use fleet_plugins::{
+    EffectiveError, EffectivePlugin, FileMap, FileMapLimits, GcReport, Layout, LinkFarm, McpServer,
+    McpTransport, Plugin, PluginError, PluginRef, PluginStore, ProjectionError, ReadDirOptions,
+    RootId, build_effective, build_effective_for_agents_dir, declared_mcp_servers, detect_layouts,
+    read_dir, stub_root,
+};
+use fleet_protocol::event::Catalog;
+use fleet_store::{SelectionScope, Store, WriteCmd};
+use parking_lot::Mutex;
+use sha2::{Digest, Sha256};
+use tokio::sync::Mutex as AsyncMutex;
+use tokio_util::sync::CancellationToken;
+
+use crate::catalog_events::CatalogEvents;
+use crate::catalog_events::batched;
+use crate::config::{Paths, PluginsConfig};
+use crate::error::{ServiceError, ServiceResult};
+
+/// Longest accepted plugin name.
+const MAX_PLUGIN_NAME: usize = 128;
+/// Effective roots remembered between materializations.
+const MEMO_CAPACITY: usize = 1024;
+/// Longest a plugin may take to clone.
+const CLONE_TIMEOUT: Duration = Duration::from_secs(300);
+/// Longest generated MCP server key (leaves room for the tool name inside
+/// the 128-byte `mcp__<server>__<tool>` envelope).
+const MAX_MCP_KEY: usize = 48;
+
+/// How a harness consumes plugin roots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Target {
+    /// The layout its roots must be in (`Agy` also accepts Claude roots).
+    pub(crate) layout: Layout,
+    /// Whether it is launched with stable link paths that are re-pointed on a
+    /// change (it can re-read plugin directories while it runs) instead of
+    /// the content-addressed root paths themselves.
+    pub(crate) links: bool,
+}
+
+impl Target {
+    /// The default target of a harness family.
+    pub(crate) const fn for_kind(kind: HarnessKind) -> Self {
+        match kind {
+            HarnessKind::Codex => Self {
+                layout: Layout::Codex,
+                links: false,
+            },
+            HarnessKind::Claude | HarnessKind::Fake => Self {
+                layout: Layout::Claude,
+                links: true,
+            },
+            HarnessKind::Acp => Self {
+                layout: Layout::Claude,
+                links: false,
+            },
+        }
+    }
+
+    /// The Antigravity preset can copy native roots as well as Claude roots.
+    pub(crate) fn for_harness(harness: &HarnessRef) -> Self {
+        if crate::endpoints::is_antigravity(harness) {
+            Self {
+                layout: Layout::Agy,
+                links: false,
+            }
+        } else {
+            Self::for_kind(harness.kind)
+        }
+    }
+
+    /// The layout to materialize, or none for an incompatible native plugin.
+    pub(crate) fn layout_for(self, entry: &PluginEntry) -> Option<Layout> {
+        let native_only = entry.agy_layout && entry.layouts.is_empty();
+        match self.layout {
+            Layout::Agy if !native_only => Some(Layout::Claude),
+            Layout::Agy => Some(Layout::Agy),
+            _ if native_only => None,
+            layout => Some(layout),
+        }
+    }
+
+    pub(crate) fn command_selection<'a>(
+        self,
+        selection: &PluginSelection,
+        catalog: impl Iterator<Item = &'a PluginEntry>,
+    ) -> Option<[u8; 32]> {
+        if self.layout != Layout::Agy || selection.enabled.is_empty() {
+            return None;
+        }
+        let selected: BTreeMap<_, _> = catalog
+            .filter(|entry| selection.is_enabled(&entry.name) && self.layout_for(entry).is_some())
+            .map(|entry| (entry.name.as_str(), entry.root.as_str()))
+            .collect();
+        if selected.is_empty() {
+            return None;
+        }
+        let mut hash = Sha256::new();
+        for (name, root) in selected {
+            hash.update([1]);
+            hash.update(name.as_bytes());
+            hash.update([0]);
+            hash.update(root.as_bytes());
+            hash.update([0]);
+            for skill in selection.disabled_of(name) {
+                hash.update([2]);
+                hash.update(skill.len().to_le_bytes());
+                hash.update(skill.as_bytes());
+            }
+        }
+        Some(hash.finalize().into())
+    }
+}
+
+/// A change to a stored selection.
+#[derive(Debug, Clone)]
+pub enum SelectionChange {
+    /// Replace the selection.
+    Replace(PluginSelection),
+    /// Replace plugin choices while preserving managed MCP choices for old
+    /// clients that do not send the optional request field.
+    ReplaceKeepingMcp {
+        /// Replacement plugin selection.
+        selection: PluginSelection,
+        /// Explicit replacement MCP selection, or `None` to preserve it.
+        mcp_servers: Option<Vec<CompactString>>,
+    },
+    /// Patch the selection.
+    Patch(PluginPatch),
+}
+
+impl SelectionChange {
+    /// The selection that results from applying the change to `current`.
+    #[must_use]
+    pub fn apply(self, current: &PluginSelection) -> PluginSelection {
+        match self {
+            Self::Replace(mut selection) => {
+                selection.normalize();
+                selection
+            }
+            Self::ReplaceKeepingMcp {
+                mut selection,
+                mcp_servers,
+            } => {
+                selection.mcp_servers = mcp_servers.unwrap_or_else(|| current.mcp_servers.clone());
+                selection.normalize();
+                selection
+            }
+            Self::Patch(patch) => {
+                let mut next = current.clone();
+                next.apply(&patch);
+                next
+            }
+        }
+    }
+}
+
+/// What a catalog change did to existing selections.
+#[derive(Debug, Default)]
+pub struct CatalogChange {
+    /// Sessions whose stored selection mentions the plugin and may need a
+    /// new materialization (their generation was bumped).
+    pub affected_sessions: Vec<SessionId>,
+}
+
+/// Startup is read through the initial catalog snapshot; runtime changes
+/// invalidate catalogs clients may already hold.
+#[derive(Clone, Copy)]
+enum CatalogNotice {
+    InitialSnapshot,
+    Announce,
+}
+
+/// The catalog and the machinery that turns selections into plugin sets.
+pub struct PluginService {
+    db: Store,
+    store: PluginStore,
+    git: GitRunner,
+    cfg: PluginsConfig,
+    build_id: Arc<str>,
+    memo: Mutex<HashMap<String, Arc<EffectivePlugin>>>,
+    /// Serializes catalog changes (held across clones: take it first).
+    catalog_lock: AsyncMutex<()>,
+    /// Serializes read-modify-write of stored selections.
+    selection_lock: Arc<AsyncMutex<()>>,
+    /// Where catalog and project-default changes are announced.
+    catalogs: CatalogEvents,
+}
+
+impl std::fmt::Debug for PluginService {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PluginService")
+            .field("store", &self.store.base())
+            .finish_non_exhaustive()
+    }
+}
+
+impl PluginService {
+    /// Opens the plugin store, sweeps stale link farms and re-pins the
+    /// catalog's roots (the pin directory may have been lost). Changes to the
+    /// catalog and to projects' defaults are announced on `bus`.
+    pub async fn new(
+        db: Store,
+        paths: &Paths,
+        git: GitRunner,
+        cfg: PluginsConfig,
+        catalogs: CatalogEvents,
+        build_id: &str,
+    ) -> ServiceResult<Self> {
+        let base = paths.plugins.clone();
+        let store = tokio::task::spawn_blocking(move || {
+            let store = PluginStore::open(&base)?;
+            LinkFarm::sweep_all(store.base());
+            Ok::<_, fleet_plugins::StoreError>(store)
+        })
+        .await
+        .map_err(|e| ServiceError::internal(format!("plugin store task failed: {e}")))?
+        .map_err(|e| ServiceError::internal(format!("opening the plugin store: {e}")))?;
+        let service = Self {
+            db,
+            store,
+            git,
+            cfg,
+            build_id: build_id.into(),
+            memo: Mutex::new(HashMap::new()),
+            catalog_lock: AsyncMutex::new(()),
+            selection_lock: Arc::new(AsyncMutex::new(())),
+            catalogs,
+        };
+        // Refresh before restoring sessions; record bumps enabled selections
+        // when the embedded content changed across builds.
+        let embedded = service.ingest_builtin().await?;
+        let previous = service
+            .db
+            .read(|conn| fleet_store::plugins::get(conn, builtin::NAME))
+            .await?;
+        if previous.as_ref().is_none_or(|entry| {
+            entry.root != embedded.root || !entry.builtin || entry.source != embedded.source
+        }) {
+            service
+                .record_entry(&embedded, CatalogNotice::InitialSnapshot)
+                .await?;
+        }
+        for entry in service.list().await? {
+            match plugin_ref(&entry) {
+                Ok(plugin) => {
+                    if let Err(e) = service.store.pin(&plugin, &catalog_owner(&entry.name)) {
+                        tracing::warn!(plugin = %entry.name, error = %e, "catalog root is missing; re-add the plugin");
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(plugin = %entry.name, error = %e.message, "unreadable catalog entry");
+                }
+            }
+        }
+        Ok(service)
+    }
+
+    /// The underlying root store.
+    #[must_use]
+    pub fn store(&self) -> &PluginStore {
+        &self.store
+    }
+
+    /// Shared lock for MCP catalog mutations and selection writes.
+    #[must_use]
+    pub(crate) fn selection_lock(&self) -> Arc<AsyncMutex<()>> {
+        Arc::clone(&self.selection_lock)
+    }
+
+    /// Catalog lock for the atomic importer migration. Catalog mutations take
+    /// this before the shared selection lock, so a migration holds the same
+    /// order while it rechecks ownership and commits the replacement.
+    pub(crate) async fn lock_for_mcp_migration(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.catalog_lock.lock().await
+    }
+
+    /// Finishes the non-transactional side effects after a migration batch
+    /// committed. The catalog lock remains held by the caller until unpinning
+    /// completes, so a replacement at the same name cannot lose its pin.
+    pub(crate) async fn mcp_migration_committed(
+        &self,
+        entry: &PluginEntry,
+        projects: &[ProjectId],
+    ) {
+        if let Ok(root) = plugin_ref(entry) {
+            let store = self.store.clone();
+            let owner = catalog_owner(&entry.name);
+            match tokio::task::spawn_blocking(move || store.unpin(&root, &owner)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => tracing::warn!(
+                    plugin = %entry.name,
+                    error = %error,
+                    "unpinning migrated MCP wrapper failed"
+                ),
+                Err(error) => tracing::warn!(
+                    plugin = %entry.name,
+                    error = %error,
+                    "unpinning migrated MCP wrapper was interrupted"
+                ),
+            }
+        }
+        self.catalogs.announce(Catalog::Plugins);
+        for project in projects {
+            self.catalogs
+                .announce(Catalog::ProjectPlugins { project: *project });
+        }
+    }
+
+    /// Starts the periodic garbage collection of unpinned roots.
+    pub fn start_gc(self: &Arc<Self>, shutdown: CancellationToken) {
+        let service = Arc::clone(self);
+        let interval = self.cfg.gc_interval.max(Duration::from_secs(1));
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ticker.tick().await; // the first tick is immediate
+            loop {
+                tokio::select! {
+                    () = shutdown.cancelled() => return,
+                    _ = ticker.tick() => {}
+                }
+                match service.gc().await {
+                    Ok(report) => {
+                        if !report.removed.is_empty() {
+                            tracing::debug!(
+                                removed = report.removed.len(),
+                                kept_pinned = report.kept_pinned,
+                                "plugin roots collected"
+                            );
+                        }
+                    }
+                    Err(e) => tracing::warn!(error = %e.message, "plugin root collection failed"),
+                }
+            }
+        });
+    }
+
+    /// Deletes unpinned roots not used for `gc_min_age`.
+    pub async fn gc(&self) -> ServiceResult<GcReport> {
+        self.gc_older_than(self.cfg.gc_min_age).await
+    }
+
+    /// [`Self::gc`] with an explicit minimum age (tests use zero).
+    pub async fn gc_older_than(&self, min_age: Duration) -> ServiceResult<GcReport> {
+        let store = self.store.clone();
+        let report = tokio::task::spawn_blocking(move || store.gc(min_age))
+            .await
+            .map_err(|e| ServiceError::internal(format!("plugin gc task failed: {e}")))?
+            .map_err(|e| ServiceError::internal(format!("plugin gc: {e}")))?;
+        // Memoized roots that were just collected are rebuilt on demand
+        // (`effective` checks the store before trusting a hit).
+        Ok(report)
+    }
+
+    // ---- catalog -----------------------------------------------------------
+
+    /// Every catalog plugin, ordered by name.
+    pub async fn list(&self) -> ServiceResult<Vec<PluginEntry>> {
+        Ok(self.db.read(fleet_store::plugins::list).await?)
+    }
+
+    /// One catalog plugin.
+    pub async fn get(&self, name: &str) -> ServiceResult<PluginEntry> {
+        let key = name.to_owned();
+        self.db
+            .read(move |conn| fleet_store::plugins::get(conn, &key))
+            .await?
+            .ok_or_else(|| ServiceError::not_found(format!("plugin `{name}`")))
+    }
+
+    /// Ingests the plugin at `source` into the store and the catalog,
+    /// replacing an entry of the same name.
+    pub async fn add(
+        self: &Arc<Self>,
+        mut source: PluginSource,
+    ) -> ServiceResult<(PluginEntry, CatalogChange)> {
+        let _guard = self.catalog_lock.lock().await;
+        if let PluginSource::Path { path, root } = &mut source {
+            root.get_or_insert_with(|| path.clone());
+        }
+        let entry = self.ingest_source(source, false).await?;
+        self.ensure_catalog_names_available(std::slice::from_ref(&entry))
+            .await?;
+        let change = self.record(&entry).await?;
+        Ok((entry, change))
+    }
+
+    /// Re-reads the catalog plugin `name` from the source it was added from
+    /// and replaces the entry. `changed` says whether the source's content
+    /// differs from what the catalog held; sessions that enabled the plugin
+    /// are marked for a new materialization only then.
+    ///
+    /// # Errors
+    ///
+    /// `NotFound` for an unknown plugin; `InvalidRequest` when the source can
+    /// no longer be read, a recorded local root or path is not canonical, or the source
+    /// now provides a plugin of another name (adding it would create a second
+    /// catalog entry and leave this one stale).
+    pub async fn update(
+        self: &Arc<Self>,
+        name: &str,
+    ) -> ServiceResult<(PluginUpdate, CatalogChange)> {
+        let _guard = self.catalog_lock.lock().await;
+        let previous = self.get(name).await?;
+        let entry = if previous.builtin {
+            self.ingest_builtin().await
+        } else {
+            self.ingest_source(previous.source.clone(), true).await
+        }
+        .map_err(|e| {
+            ServiceError::new(
+                e.code,
+                format!(
+                    "could not update plugin `{name}` from {}: {}",
+                    describe_source(&previous.source),
+                    e.message
+                ),
+            )
+        })?;
+        if entry.name != previous.name {
+            return Err(ServiceError::invalid(format!(
+                "the source of plugin `{name}` ({}) now provides a plugin called `{}`. \
+                 Add it as a new plugin and remove `{name}`.",
+                describe_source(&previous.source),
+                entry.name
+            )));
+        }
+        let changed = entry.root != previous.root;
+        if !entry.builtin {
+            self.ensure_catalog_names_available(std::slice::from_ref(&entry))
+                .await?;
+        }
+        let change = self.record(&entry).await?;
+        Ok((
+            PluginUpdate {
+                plugin: entry,
+                changed,
+            },
+            change,
+        ))
+    }
+
+    /// Reads the marketplace at `source` and reports what
+    /// [`Self::add_marketplace`] would add, without storing anything or
+    /// touching the catalog. A repository source is cloned into a scratch
+    /// directory that is removed again.
+    ///
+    /// Plugins that cannot be read are listed under `skipped`, not failed:
+    /// the preview is how the user finds out why.
+    pub async fn preview_marketplace(
+        &self,
+        mut source: PluginSource,
+    ) -> ServiceResult<MarketplacePreview> {
+        let (dir, cleanup) = self.resolve_source(&mut source, false).await?;
+        let result = self.preview_dir(&dir, cleanup.as_deref(), &source).await;
+        if let Some(clone) = cleanup {
+            discard_dir(clone).await;
+        }
+        result
+    }
+
+    /// Ingests the plugins a marketplace repository lists: all of them, or
+    /// only those whose manifest name is in `only`.
+    ///
+    /// With `only`, nothing is added unless every named plugin is found.
+    /// The request fails if the selected candidates share a manifest name.
+    pub async fn add_marketplace(
+        self: &Arc<Self>,
+        mut source: PluginSource,
+        only: &[CompactString],
+    ) -> ServiceResult<(Vec<PluginEntry>, CatalogChange)> {
+        let _guard = self.catalog_lock.lock().await;
+        let (dir, cleanup) = self.resolve_source(&mut source, false).await?;
+        let result = self
+            .ingest_marketplace(&dir, cleanup.as_deref(), &source, only)
+            .await;
+        if let Some(clone) = cleanup {
+            discard_dir(clone).await;
+        }
+        let entries = result?;
+        let duplicates = marketplace_duplicate_names(entries.iter());
+        if !duplicates.is_empty() {
+            let names: Vec<_> = duplicates.iter().map(|name| format!("`{name}`")).collect();
+            return Err(ServiceError::invalid(format!(
+                "the marketplace provides more than one plugin for the same name: {}. \
+                 Nothing was added. Preview the marketplace or add an individual plugin by source.",
+                names.join(", ")
+            )));
+        }
+        self.ensure_catalog_names_available(&entries).await?;
+        // One announcement for the lot, also when a write fails part way.
+        let change = batched(&self.catalogs, async {
+            let mut change = CatalogChange::default();
+            for entry in &entries {
+                change
+                    .affected_sessions
+                    .extend(self.record(entry).await?.affected_sessions);
+            }
+            Ok::<_, ServiceError>(change)
+        })
+        .await;
+        let mut change = change?;
+        change.affected_sessions.sort_unstable();
+        change.affected_sessions.dedup();
+        Ok((entries, change))
+    }
+
+    /// Removes a plugin from the catalog and scrubs it from every stored
+    /// selection.
+    pub async fn remove(&self, name: &str) -> ServiceResult<CatalogChange> {
+        let _guard = self.catalog_lock.lock().await;
+        let entry = self.get(name).await?;
+        if entry.builtin {
+            return Err(ServiceError::invalid(
+                "built-in fleet-tools ships with fleetd; disable it in the session or project selection instead",
+            ));
+        }
+        self.db
+            .write(WriteCmd::DeletePlugin(name.to_owned()))
+            .await?;
+        if let Ok(root) = plugin_ref(&entry) {
+            let store = self.store.clone();
+            let owner = catalog_owner(name);
+            let _ = tokio::task::spawn_blocking(move || store.unpin(&root, &owner)).await;
+        }
+        // Announced once the selections no longer name it either, so a
+        // client that re-reads finds a consistent state; the plugin is gone
+        // even if the scrub failed.
+        let scrubbed = self.scrub(name).await;
+        self.catalogs.announce(Catalog::Plugins);
+        scrubbed
+    }
+
+    async fn ensure_catalog_names_available(&self, entries: &[PluginEntry]) -> ServiceResult<()> {
+        let catalog = self.list().await?;
+        for entry in entries {
+            ensure_replaceable(entry)?;
+            ensure_catalog_name_available(entry, catalog.iter().map(|old| old.name.as_str()))?;
+        }
+        Ok(())
+    }
+
+    async fn record(&self, entry: &PluginEntry) -> ServiceResult<CatalogChange> {
+        self.record_entry(entry, CatalogNotice::Announce).await
+    }
+
+    async fn record_entry(
+        &self,
+        entry: &PluginEntry,
+        notice: CatalogNotice,
+    ) -> ServiceResult<CatalogChange> {
+        ensure_replaceable(entry)?;
+        let previous = self.get(&entry.name).await.ok();
+        // Pin the new root before it can be the only thing referencing it.
+        let new_root = plugin_ref(entry)?;
+        let store = self.store.clone();
+        let owner = catalog_owner(&entry.name);
+        tokio::task::spawn_blocking(move || store.pin(&new_root, &owner))
+            .await
+            .map_err(|e| ServiceError::internal(format!("pin task failed: {e}")))?
+            .map_err(|e| ServiceError::internal(format!("pinning the plugin root: {e}")))?;
+        self.db.write(WriteCmd::UpsertPlugin(entry.clone())).await?;
+        if matches!(notice, CatalogNotice::Announce) {
+            self.catalogs.announce(Catalog::Plugins);
+        }
+        let mut change = CatalogChange::default();
+        if previous.as_ref().is_some_and(|p| p.root != entry.root) {
+            if let Some(old) = previous.as_ref().and_then(|p| plugin_ref(p).ok()) {
+                let store = self.store.clone();
+                let owner = catalog_owner(&entry.name);
+                // Same owner on a different root: drop only the old root's pin.
+                let _ = tokio::task::spawn_blocking(move || store.unpin(&old, &owner)).await;
+            }
+            // The content changed under a name sessions may have enabled.
+            change.affected_sessions = self.sessions_enabling(&entry.name).await?;
+        }
+        Ok(change)
+    }
+
+    /// Sessions whose stored selection enables `name`; their generation is
+    /// bumped so a live harness notices at its next turn.
+    async fn sessions_enabling(&self, name: &str) -> ServiceResult<Vec<SessionId>> {
+        let _guard = self.selection_lock.lock().await;
+        let rows = self.db.read(fleet_store::plugins::selections).await?;
+        let mut affected = Vec::new();
+        let mut writes = Vec::new();
+        for (scope, id, mut record) in rows {
+            if scope != "session" || !record.selection.is_enabled(name) {
+                continue;
+            }
+            record.generation += 1;
+            let session = SessionId::from_uuid(uuid::Uuid::from_bytes(id));
+            affected.push(session);
+            writes.push(WriteCmd::PutPluginSelection {
+                scope: SelectionScope::Session(session),
+                record,
+            });
+        }
+        if !writes.is_empty() {
+            self.db.write(WriteCmd::Batch(writes)).await?;
+        }
+        Ok(affected)
+    }
+
+    /// Removes `name` from every stored selection (enabled and disabled
+    /// skills). Sessions get a new generation.
+    async fn scrub(&self, name: &str) -> ServiceResult<CatalogChange> {
+        let _guard = self.selection_lock.lock().await;
+        let rows = self.db.read(fleet_store::plugins::selections).await?;
+        let mut change = CatalogChange::default();
+        let mut writes = Vec::new();
+        let mut projects = Vec::new();
+        for (scope, id, mut record) in rows {
+            let mentions = record.selection.is_enabled(name)
+                || record
+                    .selection
+                    .disabled_skills
+                    .iter()
+                    .any(|s| s.plugin == name);
+            if !mentions {
+                continue;
+            }
+            record.selection.enabled.retain(|p| p != name);
+            record
+                .selection
+                .disabled_skills
+                .retain(|s| s.plugin != name);
+            let scope = match scope.as_str() {
+                "session" => {
+                    record.generation += 1;
+                    let session = SessionId::from_uuid(uuid::Uuid::from_bytes(id));
+                    change.affected_sessions.push(session);
+                    SelectionScope::Session(session)
+                }
+                "project" => {
+                    let project = ProjectId::from_uuid(uuid::Uuid::from_bytes(id));
+                    projects.push(project);
+                    SelectionScope::Project(project)
+                }
+                _ => continue,
+            };
+            writes.push(WriteCmd::PutPluginSelection { scope, record });
+        }
+        if !writes.is_empty() {
+            self.db.write(WriteCmd::Batch(writes)).await?;
+        }
+        // The defaults of these projects lost the plugin.
+        for project in projects {
+            self.catalogs.announce(Catalog::ProjectPlugins { project });
+        }
+        Ok(change)
+    }
+
+    // ---- sources -----------------------------------------------------------
+
+    /// The directory to read for `source`, and a directory to delete after
+    /// (a clone). New rooted sources record their canonical paths. A refresh
+    /// requires the recorded root to remain canonical.
+    async fn resolve_source(
+        &self,
+        source: &mut PluginSource,
+        refreshing: bool,
+    ) -> ServiceResult<(PathBuf, Option<PathBuf>)> {
+        match source {
+            PluginSource::Path {
+                path,
+                root: Some(root),
+            } => {
+                local_source(root).await.map_err(ServiceError::invalid)?;
+                let rel = path.strip_prefix(&*root).map_err(|_| {
+                    ServiceError::invalid(format!(
+                        "{} is not inside its marketplace {}",
+                        path.display(),
+                        root.display()
+                    ))
+                })?;
+                let canonical = tokio::fs::canonicalize(&*root)
+                    .await
+                    .map_err(|e| ServiceError::invalid(format!("{}: {e}", root.display())))?;
+                if refreshing && canonical != *root {
+                    return Err(ServiceError::invalid(
+                        "the recorded local root is not canonical; re-add this plugin from a verified source",
+                    ));
+                }
+                let dir = real_subdir(&canonical, rel).map_err(ServiceError::invalid)?;
+                if !refreshing {
+                    *root = canonical;
+                    path.clone_from(&dir);
+                }
+                Ok((dir, None))
+            }
+            PluginSource::Path { path, root: None } => {
+                local_source(path).await.map_err(ServiceError::invalid)?;
+                let canonical = tokio::fs::canonicalize(&*path)
+                    .await
+                    .map_err(|e| ServiceError::invalid(format!("{}: {e}", path.display())))?;
+                let meta = tokio::fs::metadata(&canonical)
+                    .await
+                    .map_err(|e| ServiceError::invalid(format!("{}: {e}", path.display())))?;
+                if !meta.is_dir() {
+                    return Err(ServiceError::invalid(format!(
+                        "{} is not a directory",
+                        path.display()
+                    )));
+                }
+                Ok((canonical, None))
+            }
+            PluginSource::Git { url, rev, subdir } => {
+                if url.trim().is_empty() || url.starts_with('-') {
+                    return Err(ServiceError::invalid("invalid git URL"));
+                }
+                if let Some(rev) = rev
+                    && (rev.is_empty() || rev.starts_with('-'))
+                {
+                    return Err(ServiceError::invalid("invalid git revision"));
+                }
+                let clone = self
+                    .store
+                    .base()
+                    .join("tmp")
+                    .join(format!("clone-{}", uuid::Uuid::now_v7()));
+                let mut call = GitCall::new(["clone", "--quiet", "--depth=1"])
+                    .priority(Priority::Interactive)
+                    .timeout(CLONE_TIMEOUT);
+                if let Some(rev) = rev {
+                    call = call.arg("--branch").arg(rev.as_str());
+                }
+                let call = call.arg("--").arg(url.as_str()).arg(&clone);
+                if let Err(e) = self.git.run(call).await {
+                    discard_dir(clone).await;
+                    tracing::debug!(error = %e, "plugin clone failed");
+                    return Err(ServiceError::invalid(clone_failure(
+                        url,
+                        rev.as_deref(),
+                        &e,
+                    )));
+                }
+                let root = match subdir {
+                    Some(sub) => {
+                        let rel = Path::new(sub);
+                        let clean = rel
+                            .components()
+                            .all(|c| matches!(c, std::path::Component::Normal(_)));
+                        if !clean {
+                            discard_dir(clone).await;
+                            return Err(ServiceError::invalid(
+                                "the sub-directory must be a relative path without `..`",
+                            ));
+                        }
+                        match real_subdir(&clone, rel) {
+                            Ok(root) => root,
+                            Err(e) => {
+                                discard_dir(clone).await;
+                                return Err(ServiceError::invalid(e));
+                            }
+                        }
+                    }
+                    None => clone.clone(),
+                };
+                Ok((root, Some(clone)))
+            }
+        }
+    }
+
+    /// Publishes this build's payload without reading an external source.
+    async fn ingest_builtin(&self) -> ServiceResult<PluginEntry> {
+        let store = self.store.clone();
+        let build_id = Arc::clone(&self.build_id);
+        tokio::task::spawn_blocking(move || builtin::ingest(&store, &build_id))
+            .await
+            .map_err(|e| ServiceError::internal(format!("built-in plugin task failed: {e}")))?
+    }
+
+    /// Reads `source` and ingests the plugin there. A repository source is
+    /// cloned for the duration; the clone is always discarded.
+    async fn ingest_source(
+        &self,
+        mut source: PluginSource,
+        refreshing: bool,
+    ) -> ServiceResult<PluginEntry> {
+        let resolved = self.resolve_source(&mut source, refreshing).await;
+        let (dir, cleanup) = match &source {
+            PluginSource::Path { path, root: None } => resolved
+                .and_then(|(dir, cleanup)| {
+                    if dir == *path {
+                        Ok((dir, cleanup))
+                    } else {
+                        Err(ServiceError::invalid(
+                            "the recorded local path is not canonical",
+                        ))
+                    }
+                })
+                .map_err(|mut error| {
+                    error
+                        .message
+                        .push_str("; re-add this plugin from a verified source");
+                    error
+                })?,
+            _ => resolved?,
+        };
+        let label = display_dir(cleanup.as_deref(), &dir);
+        let ingested = self.ingest_dir(dir, label, source).await;
+        if let Some(clone) = cleanup {
+            discard_dir(clone).await;
+        }
+        ingested
+    }
+
+    /// Reads `dir` and publishes it. `label` names the directory in error
+    /// messages (see [`display_dir`]).
+    async fn ingest_dir(
+        &self,
+        dir: PathBuf,
+        label: String,
+        source: PluginSource,
+    ) -> ServiceResult<PluginEntry> {
+        let store = self.store.clone();
+        tokio::task::spawn_blocking(move || ingest_blocking(&store, &dir, &label, source))
+            .await
+            .map_err(|e| ServiceError::internal(format!("ingest task failed: {e}")))?
+    }
+
+    /// The plugin directories of the marketplace at `dir`, at most
+    /// [`MAX_MARKETPLACE_PLUGINS`], and whether there were more.
+    async fn candidates(&self, dir: &Path) -> ServiceResult<(Vec<PathBuf>, bool)> {
+        let scan = dir.to_path_buf();
+        let mut candidates = tokio::task::spawn_blocking(move || marketplace_candidates(&scan))
+            .await
+            .map_err(|e| ServiceError::internal(format!("marketplace scan failed: {e}")))?;
+        if candidates.is_empty() {
+            return Err(ServiceError::invalid(
+                "no plugins found: expected `plugins/*/plugin.yaml`, `.claude-plugin/marketplace.json` \
+                 entries, or plugin directories",
+            ));
+        }
+        let truncated = candidates.len() > MAX_MARKETPLACE_PLUGINS;
+        candidates.truncate(MAX_MARKETPLACE_PLUGINS);
+        Ok((candidates, truncated))
+    }
+
+    async fn preview_dir(
+        &self,
+        dir: &Path,
+        clone: Option<&Path>,
+        source: &PluginSource,
+    ) -> ServiceResult<MarketplacePreview> {
+        let (candidates, truncated) = self.candidates(dir).await?;
+        let catalog: HashMap<_, _> = self
+            .list()
+            .await?
+            .into_iter()
+            .map(|entry| (entry.name, entry.root))
+            .collect();
+        let mut preview = MarketplacePreview {
+            truncated,
+            ..MarketplacePreview::default()
+        };
+        let mut entries = Vec::new();
+        let mut sources = MarketplaceSources::new(dir);
+        for candidate in candidates {
+            let origin = candidate_source(source, dir, &candidate);
+            let label = display_dir(clone, &candidate);
+            let scan = candidate.clone();
+            let read = tokio::task::spawn_blocking(move || preview_blocking(&scan, &label))
+                .await
+                .map_err(|e| ServiceError::internal(format!("preview task failed: {e}")))?;
+            match read {
+                Ok((inspected, plugin)) => {
+                    if sources.suppresses(&candidate, &inspected, plugin.layouts()) {
+                        continue;
+                    }
+                    sources.remember(&candidate, &inspected, plugin.layouts());
+                    entries.push((candidate, entry_of(&inspected, origin, &plugin)));
+                }
+                Err(e) => preview
+                    .skipped
+                    .push(skipped_candidate(dir, &candidate, e.message)),
+            }
+        }
+        let duplicates = marketplace_duplicate_names(entries.iter().map(|(_, entry)| entry));
+        for (candidate, entry) in entries {
+            if duplicates.contains(entry.name.to_ascii_lowercase().as_str()) {
+                preview.skipped.push(skipped_candidate(
+                    dir,
+                    &candidate,
+                    format!(
+                        "the marketplace provides more than one plugin called `{}`",
+                        entry.name
+                    ),
+                ));
+                continue;
+            }
+            if let Err(error) = ensure_replaceable(&entry).and_then(|()| {
+                ensure_catalog_name_available(&entry, catalog.keys().map(CompactString::as_str))
+            }) {
+                preview
+                    .skipped
+                    .push(skipped_candidate(dir, &candidate, error.message));
+                continue;
+            }
+            let effect = match catalog.get(&entry.name) {
+                None => CatalogEffect::New,
+                Some(root) if *root == entry.root => CatalogEffect::Unchanged,
+                Some(_) => CatalogEffect::Replaces,
+            };
+            preview.plugins.push(PluginPreview {
+                name: entry.name,
+                version: entry.version,
+                description: entry.description,
+                source: entry.source,
+                layouts: entry.layouts,
+                agy_layout: entry.agy_layout,
+                inventory: entry.inventory,
+                warnings: entry.warnings,
+                effect,
+            });
+        }
+        Ok(preview)
+    }
+
+    async fn ingest_marketplace(
+        &self,
+        dir: &Path,
+        clone: Option<&Path>,
+        source: &PluginSource,
+        only: &[CompactString],
+    ) -> ServiceResult<Vec<PluginEntry>> {
+        let (mut candidates, _) = self.candidates(dir).await?;
+        if !only.is_empty() {
+            candidates = self.select_candidates(candidates, clone, only).await?;
+        }
+        let inputs: Vec<_> = candidates
+            .into_iter()
+            .map(|candidate| {
+                let origin = candidate_source(source, dir, &candidate);
+                let label = display_dir(clone, &candidate);
+                (candidate, label, origin)
+            })
+            .collect();
+        let store = self.store.clone();
+        let mut sources = MarketplaceSources::new(dir);
+        let require_all = !only.is_empty();
+        tokio::task::spawn_blocking(move || {
+            let mut entries = Vec::new();
+            for (candidate, label, origin) in inputs {
+                let ingest = || -> ServiceResult<Option<PluginEntry>> {
+                    let inspected = inspect_blocking(&candidate, &label)?;
+                    let layouts = detect_layouts(&inspected.files);
+                    if sources.suppresses(&candidate, &inspected, layouts) {
+                        return Ok(None);
+                    }
+                    let entry = publish_inspected(&store, &inspected, &label, origin)?;
+                    sources.remember(&candidate, &inspected, layouts);
+                    Ok(Some(entry))
+                };
+                match ingest() {
+                    Ok(Some(entry)) => entries.push(entry),
+                    Ok(None) => {}
+                    Err(error) if require_all => return Err(error),
+                    Err(error) => {
+                        tracing::warn!(dir = %candidate.display(), error = %error.message, "skipping marketplace entry");
+                    }
+                }
+            }
+            if entries.is_empty() {
+                return Err(ServiceError::invalid(
+                    "none of the marketplace's plugins could be ingested; \
+                     preview it to see why each was skipped",
+                ));
+            }
+            Ok(entries)
+        })
+        .await
+        .map_err(|error| ServiceError::internal(format!("marketplace ingest task failed: {error}")))?
+    }
+
+    /// The candidates whose manifest name is in `only`. Reads each candidate
+    /// for its name only, so memory stays bounded by one plugin.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidRequest` naming every requested plugin the marketplace does
+    /// not hold (and the names it does), so nothing is added by halves.
+    async fn select_candidates(
+        &self,
+        candidates: Vec<PathBuf>,
+        clone: Option<&Path>,
+        only: &[CompactString],
+    ) -> ServiceResult<Vec<PathBuf>> {
+        let mut found: Vec<(CompactString, PathBuf)> = Vec::new();
+        let mut unreadable = 0usize;
+        for candidate in candidates {
+            let label = display_dir(clone, &candidate);
+            let scan = candidate.clone();
+            let name = tokio::task::spawn_blocking(move || {
+                inspect_blocking(&scan, &label).map(|i| CompactString::from(i.parsed.manifest.name))
+            })
+            .await
+            .map_err(|e| ServiceError::internal(format!("marketplace scan failed: {e}")))?;
+            match name {
+                Ok(name) => found.push((name, candidate)),
+                Err(_) => unreadable += 1,
+            }
+        }
+        let missing: Vec<String> = only
+            .iter()
+            .filter(|wanted| found.iter().all(|(name, _)| name != *wanted))
+            .map(|wanted| format!("`{wanted}`"))
+            .collect();
+        if !missing.is_empty() {
+            let mut have: Vec<&str> = found.iter().map(|(n, _)| n.as_str()).collect();
+            have.sort_unstable();
+            have.dedup();
+            let mut message = format!(
+                "the marketplace has no plugin called {}. Nothing was added; it provides: {}.",
+                missing.join(", "),
+                if have.is_empty() {
+                    "no readable plugins".to_owned()
+                } else {
+                    have.join(", ")
+                }
+            );
+            if unreadable > 0 {
+                let what = if unreadable == 1 {
+                    "directory"
+                } else {
+                    "directories"
+                };
+                message = format!(
+                    "{message} {unreadable} {what} could not be read; \
+                     preview the marketplace to see why."
+                );
+            }
+            return Err(ServiceError::invalid(message));
+        }
+        Ok(found
+            .into_iter()
+            .filter(|(name, _)| only.contains(name))
+            .map(|(_, dir)| dir)
+            .collect())
+    }
+
+    // ---- usage -------------------------------------------------------------
+
+    /// Where each catalog plugin is selected, from one pass over the stored
+    /// selections: the projects whose default enables it and the sessions
+    /// that enable it (newest first, at most [`MAX_USAGE_SESSIONS`] ids; the
+    /// totals are exact). `is_live` says whether a session has a live
+    /// harness. Plugins nothing enables are not listed; a skill switched off
+    /// in a selection that does not enable its plugin is not usage.
+    pub async fn usage(
+        &self,
+        is_live: impl Fn(SessionId) -> bool,
+    ) -> ServiceResult<Vec<PluginUsage>> {
+        #[derive(Default)]
+        struct Tally {
+            projects: Vec<ProjectId>,
+            sessions: Vec<SessionId>,
+            live: u32,
+        }
+        let rows = self.db.read(fleet_store::plugins::selections).await?;
+        let mut tallies: BTreeMap<CompactString, Tally> = BTreeMap::new();
+        for (scope, id, record) in rows {
+            let uuid = uuid::Uuid::from_bytes(id);
+            match scope.as_str() {
+                "project" => {
+                    let project = ProjectId::from_uuid(uuid);
+                    for name in &record.selection.enabled {
+                        tallies
+                            .entry(name.clone())
+                            .or_default()
+                            .projects
+                            .push(project);
+                    }
+                }
+                "session" if !record.selection.enabled.is_empty() => {
+                    let session = SessionId::from_uuid(uuid);
+                    let live = is_live(session);
+                    for name in &record.selection.enabled {
+                        let tally = tallies.entry(name.clone()).or_default();
+                        tally.sessions.push(session);
+                        tally.live += u32::from(live);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(tallies
+            .into_iter()
+            .map(|(plugin, mut tally)| {
+                tally.projects.sort_unstable();
+                tally.sessions.sort_unstable_by(|a, b| b.cmp(a));
+                let sessions_total = u32::try_from(tally.sessions.len()).unwrap_or(u32::MAX);
+                tally.sessions.truncate(MAX_USAGE_SESSIONS);
+                PluginUsage {
+                    plugin,
+                    projects: tally.projects,
+                    sessions: tally.sessions,
+                    sessions_total,
+                    sessions_live: tally.live,
+                }
+            })
+            .collect())
+    }
+
+    /// Where a managed MCP server is selected, in one pass over stored
+    /// selections. Session ids are newest first and capped like plugin usage.
+    pub async fn mcp_usage(
+        &self,
+        name: &McpServerName,
+        is_live: impl Fn(SessionId) -> bool,
+    ) -> ServiceResult<McpServerUsage> {
+        let rows = self.db.read(fleet_store::plugins::selections).await?;
+        let mut usage = McpServerUsage {
+            project_defaults: Vec::new(),
+            sessions: Vec::new(),
+            session_total: 0,
+            live_sessions: 0,
+        };
+        for (scope, id, record) in rows {
+            if !record
+                .selection
+                .mcp_servers
+                .iter()
+                .any(|server| server.as_str() == name.as_str())
+            {
+                continue;
+            }
+            let id = uuid::Uuid::from_bytes(id);
+            match scope.as_str() {
+                "project" => usage.project_defaults.push(ProjectId::from_uuid(id)),
+                "session" => {
+                    let session = SessionId::from_uuid(id);
+                    usage.session_total = usage.session_total.saturating_add(1);
+                    usage.live_sessions = usage
+                        .live_sessions
+                        .saturating_add(u64::from(is_live(session)));
+                    usage.sessions.push(session);
+                }
+                _ => {}
+            }
+        }
+        usage.project_defaults.sort_unstable();
+        usage.sessions.sort_unstable_by(|a, b| b.cmp(a));
+        usage.sessions.truncate(MAX_USAGE_SESSIONS);
+        Ok(usage)
+    }
+
+    // ---- selections --------------------------------------------------------
+
+    /// The stored selection of a session, if one was ever set.
+    pub async fn session_selection(
+        &self,
+        session: SessionId,
+    ) -> ServiceResult<Option<SelectionRecord>> {
+        Ok(self
+            .db
+            .read(move |conn| {
+                fleet_store::plugins::selection(conn, SelectionScope::Session(session))
+            })
+            .await?)
+    }
+
+    /// Stores a session's selection (durable on return).
+    pub async fn put_session_selection(
+        &self,
+        session: SessionId,
+        record: SelectionRecord,
+    ) -> ServiceResult<()> {
+        let _guard = self.selection_lock.lock().await;
+        self.validate(&record.selection).await?;
+        self.put_session_selection_locked(session, record).await
+    }
+
+    async fn put_session_selection_locked(
+        &self,
+        session: SessionId,
+        record: SelectionRecord,
+    ) -> ServiceResult<()> {
+        self.db
+            .write(WriteCmd::PutPluginSelection {
+                scope: SelectionScope::Session(session),
+                record,
+            })
+            .await?;
+        Ok(())
+    }
+
+    /// A project's default selection (empty when none was set).
+    pub async fn project_selection(&self, project: ProjectId) -> ServiceResult<SelectionRecord> {
+        Ok(self
+            .db
+            .read(move |conn| {
+                fleet_store::plugins::selection(conn, SelectionScope::Project(project))
+            })
+            .await?
+            .unwrap_or_default())
+    }
+
+    /// Applies `change` to a project's default selection (validated; the
+    /// generation moves, and the change is announced, only when the
+    /// selection does).
+    pub async fn change_project_selection(
+        &self,
+        project: ProjectId,
+        change: SelectionChange,
+    ) -> ServiceResult<SelectionRecord> {
+        let _guard = self.selection_lock.lock().await;
+        if let SelectionChange::Patch(patch) = &change {
+            self.validate_mcp_patch(patch).await?;
+        }
+        let current = self.project_selection(project).await?;
+        let next = change.apply(&current.selection);
+        if next == current.selection {
+            return Ok(current);
+        }
+        self.validate(&next).await?;
+        let record = SelectionRecord {
+            selection: next,
+            generation: current.generation + 1,
+        };
+        self.db
+            .write(WriteCmd::PutPluginSelection {
+                scope: SelectionScope::Project(project),
+                record: record.clone(),
+            })
+            .await?;
+        self.catalogs.announce(Catalog::ProjectPlugins { project });
+        Ok(record)
+    }
+
+    /// Applies `change` to a session's selection. Returns the stored record
+    /// and whether the selection changed (the generation moves only then).
+    pub(crate) async fn change_session_selection(
+        &self,
+        session: SessionId,
+        change: SelectionChange,
+    ) -> ServiceResult<(SelectionRecord, bool)> {
+        let _guard = self.selection_lock.lock().await;
+        if let SelectionChange::Patch(patch) = &change {
+            self.validate_mcp_patch(patch).await?;
+        }
+        let current = self.session_selection(session).await?.unwrap_or_default();
+        let next = change.apply(&current.selection);
+        if next == current.selection {
+            return Ok((current, false));
+        }
+        self.validate(&next).await?;
+        let record = SelectionRecord {
+            selection: next,
+            generation: current.generation + 1,
+        };
+        self.put_session_selection_locked(session, record.clone())
+            .await?;
+        Ok((record, true))
+    }
+
+    /// Checks that every plugin and skill a selection names exists in the
+    /// catalog.
+    pub async fn validate(&self, selection: &PluginSelection) -> ServiceResult<()> {
+        selection.validate().map_err(ServiceError::invalid)?;
+        if selection.enabled.is_empty()
+            && selection.disabled_skills.is_empty()
+            && selection.mcp_servers.is_empty()
+        {
+            return Ok(());
+        }
+        if !selection.enabled.is_empty() || !selection.disabled_skills.is_empty() {
+            let catalog: HashMap<CompactString, PluginEntry> = self
+                .list()
+                .await?
+                .into_iter()
+                .map(|e| (e.name.clone(), e))
+                .collect();
+            for name in &selection.enabled {
+                if !catalog.contains_key(name) {
+                    return Err(ServiceError::invalid(format!(
+                        "unknown plugin `{name}`; add it to the catalog first"
+                    )));
+                }
+            }
+            for skill in &selection.disabled_skills {
+                let entry = catalog.get(&skill.plugin).ok_or_else(|| {
+                    ServiceError::invalid(format!("unknown plugin `{}`", skill.plugin))
+                })?;
+                if !entry.inventory.has_member(&skill.skill) {
+                    return Err(ServiceError::invalid(format!(
+                        "plugin `{}` has no skill, command or agent called `{}`",
+                        skill.plugin, skill.skill
+                    )));
+                }
+            }
+        }
+        if !selection.mcp_servers.is_empty() {
+            let mcp_catalog: HashSet<CompactString> = self
+                .db
+                .read(fleet_store::mcp_servers::list)
+                .await?
+                .into_iter()
+                .map(|entry| entry.config.name.as_str().into())
+                .collect();
+            for name in &selection.mcp_servers {
+                if !mcp_catalog.contains(name) {
+                    return Err(ServiceError::invalid(format!(
+                        "unknown MCP server `{name}`; add it to the catalog first"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn validate_mcp_patch(&self, patch: &PluginPatch) -> ServiceResult<()> {
+        if patch.enable_mcp.is_empty() && patch.disable_mcp.is_empty() {
+            return Ok(());
+        }
+        let catalog: HashSet<CompactString> = self
+            .db
+            .read(fleet_store::mcp_servers::list)
+            .await?
+            .into_iter()
+            .map(|entry| entry.config.name.as_str().into())
+            .collect();
+        for name in patch.enable_mcp.iter().chain(&patch.disable_mcp) {
+            if name
+                .parse::<fleet_core::mcp_servers::McpServerName>()
+                .is_err()
+            {
+                return Err(ServiceError::invalid(format!(
+                    "invalid MCP server name `{name}`"
+                )));
+            }
+            if !catalog.contains(name) {
+                return Err(ServiceError::invalid(format!(
+                    "unknown MCP server `{name}`; add it to the catalog first"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    // ---- materialization ---------------------------------------------------
+
+    /// Builds the [`PluginSet`] for `selection` as `target` reads it, pinning
+    /// its roots (and re-pointing the lease's links) on the way.
+    pub(crate) async fn materialize(
+        self: &Arc<Self>,
+        lease: &Arc<PluginLease>,
+        target: Target,
+        selection: &PluginSelection,
+    ) -> ServiceResult<Materialized> {
+        let catalog: HashMap<CompactString, PluginEntry> = self
+            .list()
+            .await?
+            .into_iter()
+            .map(|e| (e.name.clone(), e))
+            .collect();
+        let service = Arc::clone(self);
+        let lease = Arc::clone(lease);
+        let selection = selection.clone();
+        tokio::task::spawn_blocking(move || {
+            service.materialize_blocking(&lease, target, &selection, &catalog)
+        })
+        .await
+        .map_err(|e| ServiceError::internal(format!("plugin materialization task failed: {e}")))?
+    }
+
+    fn materialize_blocking(
+        &self,
+        lease: &PluginLease,
+        target: Target,
+        selection: &PluginSelection,
+        catalog: &HashMap<CompactString, PluginEntry>,
+    ) -> ServiceResult<Materialized> {
+        let mut warnings = Vec::new();
+        let mut built: Vec<(&CompactString, Arc<EffectivePlugin>, PathBuf)> = Vec::new();
+        let mut names = HashSet::new();
+        for name in &selection.enabled {
+            let Some(entry) = catalog.get(name) else {
+                warnings.push(format!(
+                    "plugin `{name}` is not in the catalog any more and was skipped"
+                ));
+                continue;
+            };
+            let Some(layout) = target.layout_for(entry) else {
+                warnings.push(format!(
+                    "plugin `{name}` is native to Antigravity and was skipped"
+                ));
+                continue;
+            };
+            ensure_replaceable(entry)?;
+            if !names.insert(name.to_ascii_lowercase()) {
+                return Err(ServiceError::invalid(format!(
+                    "selected plugins share the name `{name}` (letter case ignored)"
+                )));
+            }
+            let source = plugin_ref(entry)?;
+            let disabled: BTreeSet<String> =
+                selection.disabled_of(name).map(str::to_owned).collect();
+            let effective =
+                match self.effective(&source, layout, &disabled, target.layout == Layout::Agy) {
+                    Ok(effective) => effective,
+                    Err(EffectiveError::Plugin(error @ PluginError::ConflictingNativeSkill(_))) => {
+                        warnings.push(format!("plugin `{name}` was skipped: {error}"));
+                        continue;
+                    }
+                    Err(EffectiveError::Projection(error @ ProjectionError::AgentsMcpPath(_))) => {
+                        warnings.push(format!("plugin `{name}` was skipped: {error}"));
+                        continue;
+                    }
+                    Err(error) => {
+                        return Err(ServiceError::internal(format!(
+                            "building plugin `{name}` for the harness: {error}"
+                        )));
+                    }
+                };
+            warnings.extend(effective.warnings.iter().map(|w| format!("{name}: {w}")));
+            // MCP declarations are written against the plugin as authored, so
+            // `${CLAUDE_PLUGIN_ROOT}` is the stored root: stable across skill
+            // choices, which keeps a skill toggle from looking like a change
+            // of the plugin's MCP servers.
+            built.push((name, effective, self.store.root_path(&source)));
+        }
+
+        let mut state = lease.state.lock();
+        // Stubs for links this lease handed out that are now switched off, so
+        // a harness that already loaded the path sees an empty plugin.
+        let mut stubs: Vec<(String, PluginRef)> = Vec::new();
+        if target.links {
+            for linked in &state.linked {
+                if !built.iter().any(|(n, _, _)| n.as_str() == linked) {
+                    let stub = stub_root(&self.store, target.layout, linked).map_err(|e| {
+                        ServiceError::internal(format!("preparing a stub for `{linked}`: {e}"))
+                    })?;
+                    stubs.push((linked.clone(), stub));
+                }
+            }
+        }
+        let mut pins: Vec<PluginRef> = built.iter().map(|(_, e, _)| e.plugin).collect();
+        pins.extend(stubs.iter().map(|(_, s)| *s));
+        pins.sort_by_key(PluginRef::id);
+        pins.dedup_by_key(|p| p.id());
+        // Pin the new roots before releasing the old ones.
+        for plugin in &pins {
+            self.store
+                .pin(plugin, &lease.owner)
+                .map_err(|e| ServiceError::internal(format!("pinning a plugin root: {e}")))?;
+        }
+        for old in std::mem::take(&mut state.pinned) {
+            if !pins.iter().any(|p| p.id() == old.id()) {
+                let _ = self.store.unpin(&old, &lease.owner);
+            }
+        }
+        state.pinned = pins;
+
+        let mut roots = Vec::with_capacity(built.len());
+        let mut mcp_servers = Vec::new();
+        for (name, effective, authored) in &built {
+            let direct = self.store.root_path(&effective.plugin);
+            if target.links {
+                let link = point_link(&self.store, &mut state, lease, name, &direct)?;
+                state.linked.insert(name.to_string());
+                roots.push(link);
+            } else {
+                roots.push(direct.clone());
+            }
+            for server in &effective.mcp_servers {
+                mcp_servers.push(mcp_spec(name, server, authored, &mut warnings));
+            }
+        }
+        for (name, stub) in &stubs {
+            point_link(
+                &self.store,
+                &mut state,
+                lease,
+                name,
+                &self.store.root_path(stub),
+            )?;
+        }
+        drop(state);
+
+        let fingerprint = fingerprint(
+            target,
+            built.iter().map(|(n, e, _)| (n.as_str(), e.plugin.id())),
+            &mcp_servers,
+        );
+        Ok(Materialized {
+            set: PluginSet {
+                fingerprint,
+                roots,
+                mcp_servers,
+            },
+            warnings,
+            command_selection: target.command_selection(selection, catalog.values()),
+        })
+    }
+
+    /// The effective root of `source` for `layout` without `disabled`.
+    fn effective(
+        &self,
+        source: &PluginRef,
+        layout: Layout,
+        disabled: &BTreeSet<String>,
+        copy_for_agents: bool,
+    ) -> Result<Arc<EffectivePlugin>, fleet_plugins::EffectiveError> {
+        let mut hasher = Sha256::new();
+        hasher.update(source.id().as_bytes());
+        hasher.update([layout as u8, u8::from(copy_for_agents)]);
+        for name in disabled {
+            hasher.update(name.as_bytes());
+            hasher.update([0]);
+        }
+        let key = HEXLOWER.encode(&hasher.finalize());
+        if let Some(hit) = self.memo.lock().get(&key)
+            && self.store.contains(&hit.plugin)
+        {
+            return Ok(Arc::clone(hit));
+        }
+        let built = Arc::new(if copy_for_agents {
+            build_effective_for_agents_dir(&self.store, source, layout, disabled)?
+        } else {
+            build_effective(&self.store, source, layout, disabled)?
+        });
+        let mut memo = self.memo.lock();
+        if memo.len() >= MEMO_CAPACITY {
+            memo.clear();
+        }
+        memo.insert(key, Arc::clone(&built));
+        Ok(built)
+    }
+}
+
+/// The result of [`PluginService::materialize`].
+#[derive(Debug)]
+pub(crate) struct Materialized {
+    /// What to hand the harness.
+    pub(crate) set: PluginSet,
+    /// Problems worth showing to the user (never secrets).
+    pub(crate) warnings: Vec<String>,
+    /// The Antigravity selection that this report may be shared with.
+    pub(crate) command_selection: Option<[u8; 32]>,
+}
+
+/// Points `name`'s link in the lease's farm at `root` (creating the farm
+/// first), returning the link path.
+fn point_link(
+    store: &PluginStore,
+    state: &mut LeaseState,
+    lease: &PluginLease,
+    name: &str,
+    root: &Path,
+) -> ServiceResult<PathBuf> {
+    if state.farm.is_none() {
+        state.farm = Some(LinkFarm::create(store.base(), &lease.owner).map_err(|e| {
+            ServiceError::internal(format!("creating the plugin link directory: {e}"))
+        })?);
+    }
+    let Some(farm) = &state.farm else {
+        return Err(ServiceError::internal("plugin link directory vanished"));
+    };
+    farm.point(name, root)
+        .map_err(|e| ServiceError::internal(format!("linking plugin `{name}`: {e}")))
+}
+
+/// One harness's claim on plugin roots: the roots it pins and, for harnesses
+/// that re-read plugin directories, its link farm. Pins are released and the
+/// links removed when the lease is dropped (the harness is gone).
+pub(crate) struct PluginLease {
+    store: PluginStore,
+    owner: String,
+    state: Mutex<LeaseState>,
+}
+
+#[derive(Default)]
+struct LeaseState {
+    pinned: Vec<PluginRef>,
+    farm: Option<LinkFarm>,
+    /// Names of the plugins that have a link in the farm.
+    linked: BTreeSet<String>,
+}
+
+impl PluginLease {
+    /// A lease for `session` with nothing pinned yet.
+    pub(crate) fn new(service: &PluginService, session: SessionId) -> Arc<Self> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        // Unique per lease: a session that is parked and resumed gets a new
+        // lease while the old one may still be dropping, and the two must not
+        // release each other's pins.
+        static LEASES: AtomicU64 = AtomicU64::new(0);
+        Arc::new(Self {
+            store: service.store.clone(),
+            owner: format!(
+                "session:{session}:{}",
+                LEASES.fetch_add(1, Ordering::Relaxed)
+            ),
+            state: Mutex::new(LeaseState::default()),
+        })
+    }
+
+    /// A lease on `store` for `owner` that no service created (tests).
+    #[cfg(test)]
+    pub(crate) fn detached(store: PluginStore, owner: &str) -> Arc<Self> {
+        Arc::new(Self {
+            store,
+            owner: owner.to_owned(),
+            state: Mutex::new(LeaseState::default()),
+        })
+    }
+}
+
+impl std::fmt::Debug for PluginLease {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PluginLease")
+            .field("owner", &self.owner)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for PluginLease {
+    fn drop(&mut self) {
+        let state = self.state.get_mut();
+        for plugin in state.pinned.drain(..) {
+            if let Err(e) = self.store.unpin(&plugin, &self.owner) {
+                tracing::debug!(error = %e, "releasing a plugin pin failed");
+            }
+        }
+        // The link farm removes its directory when dropped with the state.
+    }
+}
+
+// ---- helpers ---------------------------------------------------------------
+
+fn catalog_owner(name: &str) -> String {
+    format!("catalog:{name}")
+}
+
+/// The [`PluginRef`] of a catalog entry's stored root.
+pub(crate) fn plugin_ref(entry: &PluginEntry) -> ServiceResult<PluginRef> {
+    let id: RootId = entry
+        .root
+        .parse()
+        .map_err(|e| ServiceError::internal(format!("catalog entry `{}`: {e}", entry.name)))?;
+    let mut layouts = fleet_plugins::LayoutSet::EMPTY;
+    for kind in &entry.layouts {
+        layouts = layouts.with(layout_of(*kind));
+    }
+    if entry.agy_layout {
+        layouts = layouts.with(Layout::Agy);
+    }
+    Ok(PluginRef::from_parts(id, layouts))
+}
+
+const fn layout_of(kind: PluginLayoutKind) -> Layout {
+    match kind {
+        PluginLayoutKind::Claude => Layout::Claude,
+        PluginLayoutKind::Codex => Layout::Codex,
+        PluginLayoutKind::Source => Layout::Source,
+    }
+}
+
+const fn kind_of(layout: Layout) -> Option<PluginLayoutKind> {
+    match layout {
+        Layout::Claude => Some(PluginLayoutKind::Claude),
+        Layout::Codex => Some(PluginLayoutKind::Codex),
+        Layout::Source => Some(PluginLayoutKind::Source),
+        Layout::Agy => None,
+    }
+}
+
+/// Plugin names become CLI arguments, link names and config keys.
+fn valid_plugin_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_PLUGIN_NAME
+        && !name.starts_with(['.', '-'])
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+/// The message for a failed clone: what was cloned and why it failed, in
+/// git's own words. The command line (which holds the scratch directory) is
+/// left out.
+fn clone_failure(url: &str, rev: Option<&str>, error: &fleet_git::GitError) -> String {
+    use fleet_git::GitError;
+    let what = match rev {
+        Some(rev) => format!("{} at `{rev}`", redact(url)),
+        None => redact(url),
+    };
+    let why = match error {
+        GitError::Failed { stderr, .. } if !stderr.trim().is_empty() => format!(
+            "{} Check the URL, the revision and your access to the repository.",
+            stderr.trim()
+        ),
+        GitError::Timeout { timeout, .. } => format!("timed out after {timeout:?}"),
+        GitError::Spawn { .. } => "git could not be started; is it installed?".to_owned(),
+        _ => "git failed".to_owned(),
+    };
+    format!("cloning {what}: {why}")
+}
+
+fn redact(url: &str) -> String {
+    // `https://user:token@host/...` must not reach an error message.
+    match url.split_once("://") {
+        Some((scheme, rest)) => match rest.rsplit_once('@') {
+            Some((_, host)) if !rest.split('/').next().unwrap_or("").is_empty() => {
+                format!("{scheme}://***@{host}")
+            }
+            _ => url.to_owned(),
+        },
+        None => url.to_owned(),
+    }
+}
+
+async fn discard_dir(dir: PathBuf) {
+    if let Err(e) = tokio::fs::remove_dir_all(&dir).await
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::debug!(dir = %dir.display(), error = %e, "could not remove scratch directory");
+    }
+}
+
+fn join_subdir(base: Option<&str>, rel: &Path) -> String {
+    let rel = rel.to_string_lossy();
+    match base {
+        Some(base) if !base.is_empty() => format!("{}/{rel}", base.trim_end_matches('/')),
+        _ => rel.into_owned(),
+    }
+}
+
+/// How a directory is named in a message: the path inside the clone for a
+/// repository source (the scratch clone's own path is no use to the user),
+/// the path itself otherwise.
+fn display_dir(clone: Option<&Path>, dir: &Path) -> String {
+    let Some(clone) = clone else {
+        return dir.display().to_string();
+    };
+    match dir.strip_prefix(clone) {
+        Ok(rel) if rel.as_os_str().is_empty() => "the repository root".to_owned(),
+        Ok(rel) => format!("`{}`", rel.display()),
+        Err(_) => dir.display().to_string(),
+    }
+}
+
+/// A source for a message: a repository URL is stripped of credentials.
+fn describe_source(source: &PluginSource) -> String {
+    match source {
+        PluginSource::Path { path, .. } => path.display().to_string(),
+        PluginSource::Git { url, rev, subdir } => {
+            let mut text = redact(url);
+            if let Some(rev) = rev {
+                text.push('@');
+                text.push_str(rev);
+            }
+            if let Some(subdir) = subdir {
+                text.push('#');
+                text.push_str(subdir);
+            }
+            text
+        }
+    }
+}
+
+/// The source the catalog records for the plugin at `candidate`, one of the
+/// plugin directories of the marketplace at `root` that was read from
+/// `source`.
+fn candidate_source(source: &PluginSource, root: &Path, candidate: &Path) -> PluginSource {
+    match source {
+        PluginSource::Path { .. } => PluginSource::Path {
+            path: candidate.to_path_buf(),
+            root: Some(root.to_path_buf()),
+        },
+        PluginSource::Git { .. } if root == candidate => source.clone(),
+        PluginSource::Git { url, rev, subdir } => PluginSource::Git {
+            url: url.clone(),
+            rev: rev.clone(),
+            subdir: Some(join_subdir(
+                subdir.as_deref(),
+                candidate.strip_prefix(root).unwrap_or(candidate),
+            )),
+        },
+    }
+}
+
+fn marketplace_duplicate_names<'a>(
+    entries: impl Iterator<Item = &'a PluginEntry>,
+) -> BTreeSet<CompactString> {
+    let mut seen = HashSet::new();
+    entries
+        .map(|entry| entry.name.to_ascii_lowercase())
+        .filter(|name| !seen.insert(name.clone()))
+        .collect()
+}
+
+struct MarketplaceSources {
+    authored: PathBuf,
+    generated: PathBuf,
+    names: HashSet<String>,
+}
+
+impl MarketplaceSources {
+    fn new(root: &Path) -> Self {
+        Self {
+            authored: root.join("plugins"),
+            generated: root.join("claude-plugins"),
+            names: HashSet::new(),
+        }
+    }
+
+    fn suppresses(
+        &self,
+        path: &Path,
+        inspected: &Inspected,
+        layouts: fleet_plugins::LayoutSet,
+    ) -> bool {
+        path.parent() == Some(self.generated.as_path())
+            && layouts.contains(Layout::Agy)
+            && layouts.contains(Layout::Claude)
+            && self.names.contains(&inspected.parsed.manifest.name)
+    }
+
+    fn remember(&mut self, path: &Path, inspected: &Inspected, layouts: fleet_plugins::LayoutSet) {
+        if path.parent() == Some(self.authored.as_path()) && layouts.contains(Layout::Source) {
+            self.names.insert(inspected.parsed.manifest.name.clone());
+        }
+    }
+}
+
+fn skipped_candidate(dir: &Path, candidate: &Path, reason: String) -> SkippedPlugin {
+    SkippedPlugin {
+        path: candidate
+            .strip_prefix(dir)
+            .unwrap_or(candidate)
+            .to_string_lossy()
+            .into_owned(),
+        reason,
+    }
+}
+
+/// A plugin directory read and parsed, not yet stored.
+struct Inspected {
+    files: FileMap,
+    parsed: Plugin,
+    mcp: Vec<McpServer>,
+    warnings: Vec<String>,
+}
+
+/// Reads `dir` as a plugin: layout, manifest, inventory, MCP declarations.
+/// Stores nothing. `label` names the directory in error messages.
+fn inspect_blocking(dir: &Path, label: &str) -> ServiceResult<Inspected> {
+    let files = read_dir(dir, &ReadDirOptions::default())
+        .map_err(|e| ServiceError::invalid(format!("reading {label}: {e}")))?;
+    let layouts = detect_layouts(&files);
+    // Same preference as `Plugin::detect`: Claude, Codex, Source, Antigravity.
+    let Some(layout) = layouts.iter().next() else {
+        let hint = if marketplace_candidates(dir).is_empty() {
+            ""
+        } else {
+            "; it looks like a marketplace (a directory of plugins): add it as a marketplace instead"
+        };
+        return Err(ServiceError::invalid(format!(
+            "{label} is not a plugin: expected `.claude-plugin/plugin.json`, `.codex-plugin/plugin.json`, \
+             `plugin.yaml`, `plugin.json` or `.antigravity-plugin/plugin.json`{hint}"
+        )));
+    };
+    let parsed = Plugin::parse(&files, layout)
+        .map_err(|e| ServiceError::invalid(format!("{label}: {e}")))?;
+    let name = &parsed.manifest.name;
+    if !valid_plugin_name(name) {
+        return Err(ServiceError::invalid(format!(
+            "plugin name `{name}` must be 1-{MAX_PLUGIN_NAME} characters of letters, digits, `-`, `_` or `.`, \
+             and must not start with `.` or `-`"
+        )));
+    }
+    let mut warnings = parsed.warnings.clone();
+    let mcp = match declared_mcp_servers(&files, layout) {
+        Ok(servers) => servers,
+        Err(e) => {
+            warnings.push(format!("MCP declarations could not be read: {e}"));
+            Vec::new()
+        }
+    };
+    Ok(Inspected {
+        files,
+        parsed,
+        mcp,
+        warnings,
+    })
+}
+
+/// [`inspect_blocking`] plus the checks and the content id a publish would
+/// use, without publishing: what a preview needs.
+fn preview_blocking(dir: &Path, label: &str) -> ServiceResult<(Inspected, PluginRef)> {
+    let inspected = inspect_blocking(dir, label)?;
+    FileMapLimits::default()
+        .check(&inspected.files)
+        .map_err(|e| ServiceError::invalid(format!("ingesting {label}: {e}")))?;
+    let plugin = PluginRef::for_files(&inspected.files);
+    Ok((inspected, plugin))
+}
+
+/// Reads `dir` and publishes it; builds the catalog entry.
+fn ingest_blocking(
+    store: &PluginStore,
+    dir: &Path,
+    label: &str,
+    source: PluginSource,
+) -> ServiceResult<PluginEntry> {
+    let inspected = inspect_blocking(dir, label)?;
+    publish_inspected(store, &inspected, label, source)
+}
+
+fn publish_inspected(
+    store: &PluginStore,
+    inspected: &Inspected,
+    label: &str,
+    source: PluginSource,
+) -> ServiceResult<PluginEntry> {
+    let plugin = store
+        .ingest_map(&inspected.files)
+        .map_err(|e| ServiceError::invalid(format!("ingesting {label}: {e}")))?;
+    Ok(entry_of(inspected, source, &plugin))
+}
+
+/// The catalog entry for an inspected plugin whose content is `plugin`.
+fn entry_of(inspected: &Inspected, source: PluginSource, plugin: &PluginRef) -> PluginEntry {
+    let parsed = &inspected.parsed;
+    let members = |items: &[(String, String)]| -> Vec<PluginMember> {
+        let mut out: Vec<PluginMember> = items
+            .iter()
+            .map(|(name, description)| PluginMember {
+                name: name.as_str().into(),
+                description: description.clone(),
+            })
+            .collect();
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        out.dedup_by(|a, b| a.name == b.name);
+        out
+    };
+    let inventory = PluginInventory {
+        skills: members(
+            &parsed
+                .skills
+                .iter()
+                .map(|s| (s.name.clone(), s.description.clone()))
+                .collect::<Vec<_>>(),
+        ),
+        commands: members(
+            &parsed
+                .commands
+                .iter()
+                .map(|m| (m.name.clone(), m.description.clone()))
+                .collect::<Vec<_>>(),
+        ),
+        agents: members(
+            &parsed
+                .agents
+                .iter()
+                .map(|m| (m.name.clone(), m.description.clone()))
+                .collect::<Vec<_>>(),
+        ),
+        mcp_servers: inspected
+            .mcp
+            .iter()
+            .map(|s| PluginMcpServer {
+                name: s.name.as_str().into(),
+                transport: transport_kind(&s.transport).into(),
+            })
+            .collect(),
+        hooks: u32::try_from(parsed.hooks.len()).unwrap_or(u32::MAX),
+    };
+    PluginEntry {
+        builtin: false,
+        name: parsed.manifest.name.as_str().into(),
+        version: parsed.manifest.version.clone(),
+        description: parsed.manifest.description.clone(),
+        source,
+        root: plugin.id().to_hex(),
+        layouts: plugin.layouts().iter().filter_map(kind_of).collect(),
+        agy_layout: plugin.layouts().contains(Layout::Agy),
+        inventory,
+        warnings: inspected.warnings.clone(),
+        added_at: Timestamp::now(),
+    }
+}
+
+/// A built-in name cannot be replaced by a folder or marketplace source.
+fn ensure_replaceable(entry: &PluginEntry) -> ServiceResult<()> {
+    if entry.name.eq_ignore_ascii_case(builtin::NAME) && !entry.builtin {
+        return Err(ServiceError::invalid(
+            "fleet-tools is reserved for fleetd's built-in skills; use a different plugin name",
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_catalog_name_available<'a>(
+    entry: &PluginEntry,
+    mut names: impl Iterator<Item = &'a str>,
+) -> ServiceResult<()> {
+    if let Some(name) =
+        names.find(|name| *name != entry.name.as_str() && entry.name.eq_ignore_ascii_case(name))
+    {
+        return Err(ServiceError::invalid(format!(
+            "plugin `{}` conflicts with catalog name `{name}` (letter case ignored)",
+            entry.name
+        )));
+    }
+    Ok(())
+}
+
+fn transport_kind(transport: &McpTransport) -> &'static str {
+    match transport {
+        McpTransport::Stdio { .. } => "stdio",
+        McpTransport::Http { sse: true, .. } => "sse",
+        McpTransport::Http { .. } => "http",
+    }
+}
+
+/// Plugin directories a marketplace repository holds, best source first.
+fn marketplace_candidates(dir: &Path) -> Vec<PathBuf> {
+    let listed = marketplace_json(dir)
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|doc| {
+            Some(
+                doc.get("plugins")?
+                    .as_array()?
+                    .iter()
+                    .filter_map(|plugin| plugin.get("source")?.as_str())
+                    .filter_map(|source| {
+                        real_subdir(dir, Path::new(source.trim_start_matches("./"))).ok()
+                    })
+                    .collect::<BTreeSet<_>>(),
+            )
+        });
+    let mut found = BTreeSet::new();
+    // `sub`, each candidate and each marker are reached through real
+    // folders only: a symlink anywhere is never followed.
+    let children = |sub: &str, markers: &[&str]| -> Vec<PathBuf> {
+        let Ok(base) = real_subdir(dir, Path::new(sub)) else {
+            return Vec::new();
+        };
+        std::fs::read_dir(base)
+            .map(|rd| {
+                rd.filter_map(Result::ok)
+                    .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+                    .filter(|entry| {
+                        let name = entry.file_name();
+                        ![".claude-plugin", ".codex-plugin", ".antigravity-plugin"]
+                            .iter()
+                            .any(|marker| name.eq_ignore_ascii_case(marker))
+                    })
+                    .map(|e| e.path())
+                    .filter(|p| markers.iter().any(|marker| real_file(p, marker)))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    // agent-plugins source layout first: it carries the richest metadata.
+    found.extend(children("plugins", Layout::Source.marker_paths()));
+    if let Some(listed) = listed {
+        if found.is_empty() {
+            return listed.into_iter().collect();
+        }
+        let native = listed.into_iter().filter(|candidate| {
+            !found.contains(candidate)
+                && Layout::Agy
+                    .marker_paths()
+                    .iter()
+                    .any(|marker| real_file(candidate, marker))
+        });
+        return found.iter().cloned().chain(native).collect();
+    }
+    if found.is_empty() {
+        found.extend(children("claude-plugins", Layout::Claude.marker_paths()));
+        found.extend(children("codex-plugins", Layout::Codex.marker_paths()));
+    }
+    if found.is_empty() {
+        // The directory's own children are plugins.
+        let markers: Vec<_> = [Layout::Claude, Layout::Codex, Layout::Source]
+            .into_iter()
+            .flat_map(Layout::marker_paths)
+            .copied()
+            .collect();
+        found.extend(children("", &markers));
+    }
+    let native: BTreeSet<_> = ["", "plugins"]
+        .into_iter()
+        .flat_map(|sub| children(sub, Layout::Agy.marker_paths()))
+        .filter(|candidate| !found.contains(candidate))
+        .collect();
+    if found.is_empty()
+        && native.is_empty()
+        && Layout::ALL
+            .into_iter()
+            .flat_map(Layout::marker_paths)
+            .any(|marker| real_file(dir, marker))
+    {
+        return vec![dir.to_path_buf()];
+    }
+    found.into_iter().chain(native).collect()
+}
+
+/// The stable key an MCP server of a plugin is registered under: readable,
+/// unique across plugins, and short enough for the tool-name envelope.
+fn mcp_key(plugin: &str, server: &str) -> CompactString {
+    let sanitize = |s: &str| -> String {
+        s.chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect()
+    };
+    let full = format!("plugin-{}--{}", sanitize(plugin), sanitize(server));
+    if full.len() <= MAX_MCP_KEY {
+        return full.into();
+    }
+    let digest = Sha256::digest(format!("{plugin}\0{server}").as_bytes());
+    let suffix = HEXLOWER.encode(&digest[..4]);
+    let mut head = full;
+    head.truncate(MAX_MCP_KEY - 9);
+    format!("{head}-{suffix}").into()
+}
+
+/// Converts a plugin's MCP declaration into a harness spec.
+/// `${CLAUDE_PLUGIN_ROOT}` is replaced by `root`, the plugin as authored.
+fn mcp_spec(
+    plugin: &str,
+    server: &McpServer,
+    root: &Path,
+    warnings: &mut Vec<String>,
+) -> McpServerSpec {
+    let root = root.to_string_lossy();
+    let sub = |s: &str| s.replace("${CLAUDE_PLUGIN_ROOT}", &root);
+    let transport = match &server.transport {
+        McpTransport::Stdio {
+            command,
+            args,
+            env,
+            cwd,
+        } => {
+            if cwd.is_some() {
+                warnings.push(format!(
+                    "{plugin}: MCP server `{}` declares a working directory, which harnesses do not take; ignored",
+                    server.name
+                ));
+            }
+            SpecTransport::Stdio {
+                command: sub(command),
+                args: args.iter().map(|a| sub(a)).collect(),
+                env: env.iter().map(|(k, v)| (k.clone(), sub(v))).collect(),
+            }
+        }
+        McpTransport::Http { url, headers, sse } => {
+            if *sse {
+                warnings.push(format!(
+                    "{plugin}: MCP server `{}` uses SSE; it is offered as streamable HTTP",
+                    server.name
+                ));
+            }
+            SpecTransport::Http {
+                url: sub(url),
+                headers: headers.iter().map(|(k, v)| (k.clone(), sub(v))).collect(),
+            }
+        }
+    };
+    McpServerSpec {
+        name: mcp_key(plugin, &server.name),
+        transport,
+    }
+}
+
+/// Identity of a materialized selection: harness shape, the roots, and the
+/// MCP servers by name and non-secret shape (command line or URL without
+/// query; never env values or headers).
+fn fingerprint<'a>(
+    target: Target,
+    roots: impl Iterator<Item = (&'a str, RootId)>,
+    mcp: &[McpServerSpec],
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"fleet-plugin-snapshot\0");
+    hasher.update([target.layout as u8, u8::from(target.links)]);
+    for (name, id) in roots {
+        hasher.update(name.as_bytes());
+        hasher.update([0]);
+        hasher.update(id.as_bytes());
+    }
+    let mut keyed: BTreeMap<&str, String> = BTreeMap::new();
+    for server in mcp {
+        let shape = match &server.transport {
+            SpecTransport::Stdio { command, args, env } => {
+                format!("stdio\0{command}\0{}\0{}", args.join("\u{1}"), env.len())
+            }
+            SpecTransport::Http { url, headers } => format!(
+                "http\0{}\0{}",
+                url.split('?').next().unwrap_or_default(),
+                headers.len()
+            ),
+        };
+        keyed.insert(server.name.as_str(), shape);
+    }
+    for (name, shape) in keyed {
+        hasher.update(name.as_bytes());
+        hasher.update([0]);
+        hasher.update(shape.as_bytes());
+        hasher.update([0]);
+    }
+    HEXLOWER.encode(&hasher.finalize())
+}
+
+/// Plugin sources are read without following symlinks: the local plugin
+/// folder the person names must itself be a real folder. The folders above
+/// it are the person's own (macOS `/tmp` and `/var` are symlinks).
+async fn local_source(path: &Path) -> Result<(), String> {
+    match tokio::fs::symlink_metadata(path).await {
+        Ok(meta) if meta.is_dir() => Ok(()),
+        Ok(meta) if meta.file_type().is_symlink() => Err(format!(
+            "{} is a symlink; plugin sources are read without following symlinks",
+            path.display()
+        )),
+        Ok(_) => Err(format!("{} is not a directory", path.display())),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+/// `base/sub`, where every component of `sub` is a real folder (a cloned
+/// repository or a marketplace is untrusted content): a symlink or a file at
+/// any component is refused, never followed.
+fn real_subdir(base: &Path, sub: &Path) -> Result<PathBuf, String> {
+    let mut dir = base.to_path_buf();
+    for part in sub.components() {
+        if !matches!(part, std::path::Component::Normal(_)) {
+            return Err(format!(
+                "the sub-directory `{}` must be a relative path without `..`",
+                sub.display()
+            ));
+        }
+        dir.push(part);
+        match std::fs::symlink_metadata(&dir) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => {
+                return Err(format!(
+                    "the sub-directory `{}` has a symlink or a file at `{}`; plugin sources \
+                     are read without following symlinks",
+                    sub.display(),
+                    dir.strip_prefix(base).unwrap_or(&dir).display()
+                ));
+            }
+            Err(e) => return Err(format!("the sub-directory `{}`: {e}", sub.display())),
+        }
+    }
+    Ok(dir)
+}
+
+/// Whether `base/rel` is a regular file reached through real folders only.
+fn real_file(base: &Path, rel: &str) -> bool {
+    let rel = Path::new(rel);
+    let parent = rel.parent().unwrap_or(Path::new(""));
+    real_subdir(base, parent).is_ok_and(|dir| {
+        rel.file_name().is_some_and(|name| {
+            std::fs::symlink_metadata(dir.join(name)).is_ok_and(|m| m.is_file())
+        })
+    })
+}
+
+/// Largest `marketplace.json` read.
+const MAX_MARKETPLACE_BYTES: u64 = 1024 * 1024;
+
+/// The text of `dir/.claude-plugin/marketplace.json`, read through real
+/// folders only and capped at [`MAX_MARKETPLACE_BYTES`]. The file is opened
+/// without following a link and without blocking (a fifo), and its type is
+/// checked on the opened handle.
+fn marketplace_json(dir: &Path) -> Option<String> {
+    use rustix::fs::{CWD, Mode, OFlags, openat};
+    let folder = real_subdir(dir, Path::new(".claude-plugin")).ok()?;
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let fd = openat(CWD, folder.join("marketplace.json"), flags, Mode::empty()).ok()?;
+    read_marketplace_json(fd.into())
+}
+
+fn read_marketplace_json(file: std::fs::File) -> Option<String> {
+    use std::io::Read as _;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut text = String::new();
+    file.take(MAX_MARKETPLACE_BYTES + 1)
+        .read_to_string(&mut text)
+        .ok()?;
+    if text.len() as u64 > MAX_MARKETPLACE_BYTES {
+        tracing::warn!("marketplace.json is over {MAX_MARKETPLACE_BYTES} bytes; not read");
+        return None;
+    }
+    Some(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_are_validated() {
+        assert!(valid_plugin_name("ud-perf"));
+        assert!(valid_plugin_name("a.b_c-1"));
+        assert!(!valid_plugin_name(""));
+        assert!(!valid_plugin_name("-x"));
+        assert!(!valid_plugin_name(".x"));
+        assert!(!valid_plugin_name("a b"));
+        assert!(!valid_plugin_name("a:b"));
+        assert!(!valid_plugin_name(&"a".repeat(MAX_PLUGIN_NAME + 1)));
+    }
+
+    #[test]
+    fn mcp_keys_are_short_unique_and_readable() {
+        assert_eq!(mcp_key("ud-perf", "perf-mcp"), "plugin-ud-perf--perf-mcp");
+        let long = mcp_key(
+            "a-very-long-plugin-name-indeed",
+            "an-even-longer-server-name-here",
+        );
+        assert!(long.len() <= MAX_MCP_KEY, "{long}");
+        assert_ne!(
+            mcp_key(
+                "a-very-long-plugin-name-indeed",
+                "an-even-longer-server-name-here-1"
+            ),
+            mcp_key(
+                "a-very-long-plugin-name-indeed",
+                "an-even-longer-server-name-here-2"
+            )
+        );
+    }
+
+    #[test]
+    fn urls_with_credentials_are_redacted_in_errors() {
+        assert_eq!(
+            redact("https://user:tok@github.com/x/y.git"),
+            "https://***@github.com/x/y.git"
+        );
+        assert_eq!(
+            redact("https://github.com/x/y.git"),
+            "https://github.com/x/y.git"
+        );
+        assert_eq!(redact("/local/path"), "/local/path");
+    }
+
+    #[test]
+    fn fingerprints_ignore_secrets_but_see_commands() {
+        let target = Target::for_kind(HarnessKind::Claude);
+        let id = fleet_plugins::PluginRef::for_files(&fleet_plugins::FileMap::new()).id();
+        let spec = |token: &str, command: &str| McpServerSpec {
+            name: "s".into(),
+            transport: SpecTransport::Stdio {
+                command: command.into(),
+                args: vec![],
+                env: vec![("TOKEN".into(), token.into())],
+            },
+        };
+        let f = |s: &McpServerSpec| {
+            fingerprint(target, [("p", id)].into_iter(), std::slice::from_ref(s))
+        };
+        assert_eq!(f(&spec("one", "run")), f(&spec("two", "run")));
+        assert_ne!(f(&spec("one", "run")), f(&spec("one", "other")));
+        assert_ne!(
+            fingerprint(target, [("p", id)].into_iter(), &[]),
+            fingerprint(
+                Target::for_kind(HarnessKind::Codex),
+                [("p", id)].into_iter(),
+                &[]
+            )
+        );
+    }
+
+    #[test]
+    fn a_marketplace_plugin_is_recorded_under_the_marketplaces_source() {
+        let root = Path::new("/clone");
+        let candidate = Path::new("/clone/plugins/ud-perf");
+        assert_eq!(
+            candidate_source(
+                &PluginSource::Path {
+                    path: "/src".into(),
+                    root: None,
+                },
+                root,
+                candidate
+            ),
+            PluginSource::Path {
+                path: candidate.to_path_buf(),
+                root: Some(root.to_path_buf()),
+            }
+        );
+        let repo = |subdir: Option<&str>| PluginSource::Git {
+            url: "https://example.com/a.git".into(),
+            rev: Some("main".into()),
+            subdir: subdir.map(Into::into),
+        };
+        // The marketplace's own sub-directory is kept in front.
+        assert_eq!(
+            candidate_source(&repo(Some("catalog")), root, candidate),
+            repo(Some("catalog/plugins/ud-perf"))
+        );
+        assert_eq!(
+            candidate_source(&repo(None), root, candidate),
+            repo(Some("plugins/ud-perf"))
+        );
+    }
+
+    #[test]
+    fn a_failed_clone_names_the_repository_and_git_but_not_the_scratch_path() {
+        use fleet_git::GitError;
+        let failed = GitError::Failed {
+            argv: "git clone --quiet -- https://***@example.com/a.git /h/plugins/tmp/clone-1"
+                .into(),
+            code: Some(128),
+            stderr: "fatal: repository not found\n".into(),
+        };
+        let text = clone_failure("https://user:tok@example.com/a.git", Some("v1"), &failed);
+        assert!(
+            text.starts_with(
+                "cloning https://***@example.com/a.git at `v1`: fatal: repository not found"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("tok") && !text.contains("clone-"), "{text}");
+        let timeout = GitError::Timeout {
+            argv: "git clone /h/plugins/tmp/clone-1".into(),
+            timeout: Duration::from_secs(300),
+        };
+        let text = clone_failure("https://example.com/a.git", None, &timeout);
+        assert_eq!(
+            text,
+            "cloning https://example.com/a.git: timed out after 300s"
+        );
+    }
+
+    #[test]
+    fn a_source_in_a_message_carries_no_credentials() {
+        let source = PluginSource::Git {
+            url: "https://user:token@example.com/a.git".into(),
+            rev: Some("v1".into()),
+            subdir: Some("p".into()),
+        };
+        let text = describe_source(&source);
+        assert_eq!(text, "https://***@example.com/a.git@v1#p");
+        assert!(!text.contains("token"));
+    }
+
+    /// Gate item 3: a symlink at any component of a git sub-directory, or a
+    /// local plugin folder that is a symlink, is refused.
+    #[tokio::test]
+    async fn plugin_sources_are_read_without_following_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let clone = tmp.path().join("clone");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(clone.join("a/b")).unwrap();
+        std::fs::create_dir_all(outside.join("b")).unwrap();
+        std::os::unix::fs::symlink(&outside, clone.join("link")).unwrap();
+        assert_eq!(
+            real_subdir(&clone, Path::new("a/b")).unwrap(),
+            clone.join("a/b")
+        );
+        for sub in ["link", "link/b"] {
+            let error = real_subdir(&clone, Path::new(sub)).unwrap_err();
+            assert!(error.contains("symlink"), "{sub}: {error}");
+        }
+        assert!(local_source(&clone).await.is_ok());
+        let error = local_source(&clone.join("link")).await.unwrap_err();
+        assert!(error.contains("is a symlink"), "{error}");
+    }
+
+    /// Gate re-check item 2: marketplace discovery never follows a symlink
+    /// (at `plugins/`, a candidate, a marker, or any component of a listed
+    /// `source`), and caps the `marketplace.json` read.
+    #[test]
+    fn marketplace_candidates_never_follow_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(outside.join("p")).unwrap();
+        std::fs::write(outside.join("p/plugin.yaml"), "name: p\n").unwrap();
+        let link = |from: &Path, to: &Path| std::os::unix::fs::symlink(from, to).unwrap();
+
+        // `plugins/` itself is a symlink: nothing.
+        let m1 = tmp.path().join("m1");
+        std::fs::create_dir(&m1).unwrap();
+        link(&outside, &m1.join("plugins"));
+        assert_eq!(marketplace_candidates(&m1), Vec::<PathBuf>::new());
+
+        // A candidate or its marker is a symlink: only the real one counts.
+        let m2 = tmp.path().join("m2");
+        std::fs::create_dir_all(m2.join("plugins/real")).unwrap();
+        std::fs::write(m2.join("plugins/real/plugin.yaml"), "name: real\n").unwrap();
+        link(&outside.join("p"), &m2.join("plugins/linked"));
+        std::fs::create_dir_all(m2.join("plugins/marker")).unwrap();
+        link(
+            &outside.join("p/plugin.yaml"),
+            &m2.join("plugins/marker/plugin.yaml"),
+        );
+        assert_eq!(marketplace_candidates(&m2), vec![m2.join("plugins/real")]);
+
+        // A listed source through a symlinked folder is refused.
+        let m3 = tmp.path().join("m3");
+        std::fs::create_dir_all(m3.join(".claude-plugin")).unwrap();
+        std::fs::create_dir_all(m3.join("good")).unwrap();
+        link(&outside, &m3.join("via"));
+        std::fs::write(
+            m3.join(".claude-plugin/marketplace.json"),
+            r#"{"plugins":[{"source":"./good"},{"source":"./via/p"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(marketplace_candidates(&m3), vec![m3.join("good")]);
+
+        // An oversized marketplace.json is not read.
+        let m4 = tmp.path().join("m4");
+        std::fs::create_dir_all(m4.join(".claude-plugin")).unwrap();
+        std::fs::create_dir_all(m4.join("good")).unwrap();
+        let mut big = String::from(r#"{"plugins":[{"source":"./good"}],"pad":""#);
+        big.push_str(&" ".repeat(usize::try_from(MAX_MARKETPLACE_BYTES).unwrap()));
+        big.push_str("\"}");
+        std::fs::write(m4.join(".claude-plugin/marketplace.json"), big).unwrap();
+        assert!(marketplace_json(&m4).is_none());
+    }
+
+    /// A FIFO handle stays a FIFO after the path names a regular file.
+    #[test]
+    fn marketplace_json_checks_the_opened_handle() {
+        use rustix::fs::{CWD, Mode, OFlags, openat};
+
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(tmp.path().join(".claude-plugin")).unwrap();
+        let file = tmp.path().join(".claude-plugin/marketplace.json");
+        let made = std::process::Command::new("/usr/bin/mkfifo")
+            .arg(&file)
+            .status()
+            .unwrap()
+            .success();
+        assert!(made);
+        assert!(marketplace_json(tmp.path()).is_none());
+        let opened_fifo =
+            openat(CWD, &file, OFlags::RDONLY | OFlags::NONBLOCK, Mode::empty()).unwrap();
+        std::fs::rename(&file, tmp.path().join("old-fifo")).unwrap();
+        let real = tmp.path().join("real.json");
+        std::fs::write(&real, r#"{"plugins":[]}"#).unwrap();
+        std::os::unix::fs::symlink(&real, &file).unwrap();
+        assert!(marketplace_json(tmp.path()).is_none());
+        std::fs::remove_file(&file).unwrap();
+        std::fs::write(&file, r#"{"plugins":[]}"#).unwrap();
+        assert_eq!(
+            marketplace_json(tmp.path()).as_deref(),
+            Some(r#"{"plugins":[]}"#)
+        );
+        assert!(read_marketplace_json(opened_fifo.into()).is_none());
+    }
+}

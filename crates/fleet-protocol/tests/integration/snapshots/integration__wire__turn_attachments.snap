@@ -1,0 +1,6 @@
+---
+source: crates/fleet-protocol/tests/integration/wire.rs
+expression: "[json(&ClientMessage::Request(Request::new(1, send))),\njson(&item.body),].join(\"\\n\")"
+---
+{"type":"request","data":{"id":1,"body":{"method":"send_turn","params":{"session":"ses_0000000000000000000000030c","input":{"content":[{"type":"text","text":"what is this?"}],"attachments":[{"path":"/home/me/shot.png"}]}}}}}
+{"type":"message","role":"user","content":[{"type":"text","text":"what is this?"},{"type":"resource","uri":"file:///home/me/.fleet/attachments/s/shot.png","attachment":{"name":"Screenshot 1.png","kind":"image","mime":"image/png","size":48213}}]}

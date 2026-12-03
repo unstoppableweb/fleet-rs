@@ -1,0 +1,808 @@
+//! Status primitives: one worktree's status, one mirror's branch tracking,
+//! and a single-flight scheduler that drains dirty worktrees through the
+//! [`GitRunner`] with bounded concurrency.
+
+use std::collections::{HashMap, VecDeque};
+use std::ffi::OsString;
+use std::hash::Hash;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use compact_str::CompactString;
+use fleet_core::Timestamp;
+use fleet_core::model::{DiffStats, LineDelta, WorktreeStatus};
+use parking_lot::Mutex;
+use tokio::sync::{Notify, mpsc};
+
+use crate::diffstat::{
+    CommittedCache, DiffBase, DiffCache, DiffInputs, UncommittedCache, parse_shortstat,
+};
+use crate::error::GitError;
+use crate::parse::{TRACKING_FORMAT, Tracking, parse_status_v2, parse_tracking, status_paths};
+use crate::runner::{GitCall, GitRunner, Priority};
+use crate::untracked::{MAX_UNTRACKED_LISTING_BYTES, count_untracked, fingerprint};
+
+/// Per-key lookup used by diff-aware [`StatusScheduler`] instances.
+pub type DiffInputsProvider<K> = Arc<dyn Fn(&K) -> Option<DiffInputs> + Send + Sync>;
+
+/// Computes the git status of one worktree (read-only, no index writes).
+///
+/// Runs `git status --porcelain=v2 --branch -z --untracked-files=normal
+/// --no-renames` with `GIT_OPTIONAL_LOCKS=0`.
+///
+/// Repository discovery is fenced with `GIT_CEILING_DIRECTORIES` set to the
+/// worktree's parent: if `worktree` is not itself a checkout (deleted `.git`,
+/// leftovers of a failed create), git must fail rather than walk up into an
+/// unrelated enclosing repository (a dotfiles repo in `~`) and report *its*
+/// status. `worktree` should be a real (canonical) path, as git compares
+/// ceilings textually against the process's real cwd.
+///
+/// `observed_at` is the time the scan *started*: the result reflects the
+/// repository at least as of then, so a file whose mtime is older than
+/// `observed_at` cannot have changed unseen (see the daemon's status snapshot).
+pub async fn status(
+    runner: &GitRunner,
+    worktree: &Path,
+    priority: Priority,
+) -> Result<WorktreeStatus, GitError> {
+    status_snapshot(runner, worktree, priority)
+        .await
+        .map(|(status, _)| status)
+}
+
+/// Computes status and line statistics, reusing committed and uncommitted
+/// cache entries when their inputs are unchanged. A committed diff failure
+/// retains the previous diff and caches. An uncommitted failure keeps only
+/// the previous uncommitted counts. Only a status failure returns an error.
+pub async fn status_with_diff(
+    runner: &GitRunner,
+    worktree: &Path,
+    priority: Priority,
+    inputs: DiffInputs,
+) -> Result<(WorktreeStatus, DiffCache), GitError> {
+    let (status, cache, _) = scan_with_diff(runner, worktree, priority, inputs).await?;
+    Ok((status, cache))
+}
+
+enum DiffScan {
+    Complete,
+    UncommittedFailed,
+    CommittedFailed,
+}
+
+async fn scan_with_diff(
+    runner: &GitRunner,
+    worktree: &Path,
+    priority: Priority,
+    inputs: DiffInputs,
+) -> Result<(WorktreeStatus, DiffCache, DiffScan), GitError> {
+    let (mut status, porcelain) = status_snapshot(runner, worktree, priority).await?;
+    let head = status.head.clone().unwrap_or_default();
+    let (committed, committed_cache) = match committed_delta(
+        runner,
+        worktree,
+        priority,
+        &head,
+        status.head.is_some(),
+        inputs.base,
+        inputs.cache.committed.clone(),
+    )
+    .await
+    {
+        Ok(committed) => committed,
+        Err(error) => {
+            tracing::warn!(stage = "committed", "diff stats refresh failed");
+            tracing::debug!(worktree = %worktree.display(), %error, "diff stats refresh failure details");
+            status.diff = inputs.previous_diff;
+            return Ok((status, inputs.cache, DiffScan::CommittedFailed));
+        }
+    };
+    let (uncommitted, untracked_capped, uncommitted_cache, outcome) = match uncommitted_delta(
+        runner,
+        worktree,
+        priority,
+        &status,
+        porcelain,
+        &head,
+        inputs.cache.uncommitted.as_ref(),
+    )
+    .await
+    {
+        Ok((delta, capped, cache)) => (delta, capped, cache, DiffScan::Complete),
+        Err(error) => {
+            tracing::warn!(stage = "uncommitted", "diff stats refresh failed");
+            tracing::debug!(worktree = %worktree.display(), %error, "diff stats refresh failure details");
+            let (delta, capped) = inputs
+                .previous_diff
+                .map_or((LineDelta::default(), true), |diff| {
+                    (diff.uncommitted, diff.untracked_capped)
+                });
+            (delta, capped, None, DiffScan::UncommittedFailed)
+        }
+    };
+    status.diff = Some(DiffStats {
+        base: committed_cache
+            .base
+            .as_ref()
+            .map_or_else(CompactString::default, |base| base.reference.clone()),
+        committed,
+        uncommitted,
+        untracked_capped,
+    });
+    Ok((
+        status,
+        DiffCache {
+            committed: Some(committed_cache),
+            uncommitted: uncommitted_cache,
+        },
+        outcome,
+    ))
+}
+
+async fn uncommitted_delta(
+    runner: &GitRunner,
+    worktree: &Path,
+    priority: Priority,
+    status: &WorktreeStatus,
+    porcelain: Vec<u8>,
+    head: &CompactString,
+    previous: Option<&UncommittedCache>,
+) -> Result<(LineDelta, bool, Option<UncommittedCache>), GitError> {
+    let fingerprint_head = status.head.clone();
+    let needs_expanded_listing =
+        status.untracked > 0 && status_paths(&porcelain)?.collapsed_untracked_directory;
+    let preloaded_listing = if needs_expanded_listing {
+        let output = runner
+            .run(untracked_listing_call(worktree, priority))
+            .await?;
+        Some((output.stdout, output.stdout_capped))
+    } else {
+        None
+    };
+    let cache_path = worktree.to_owned();
+    let (cache_fingerprint, preloaded_listing) = tokio::task::spawn_blocking(move || {
+        let expanded_untracked = preloaded_listing
+            .as_ref()
+            .filter(|(_, capped)| !capped)
+            .map(|(listing, _)| listing.as_slice());
+        let cache_fingerprint = fingerprint(
+            &cache_path,
+            fingerprint_head.as_ref(),
+            &porcelain,
+            expanded_untracked,
+        );
+        (cache_fingerprint, preloaded_listing)
+    })
+    .await
+    .map_err(|error| {
+        GitError::io(
+            "join status fingerprint worker",
+            std::io::Error::other(error),
+        )
+    })?;
+    let cache_fingerprint = cache_fingerprint?;
+
+    if !status.is_dirty() {
+        let cached = cache_fingerprint.map(|fingerprint| UncommittedCache {
+            head: head.clone(),
+            fingerprint,
+            delta: LineDelta::default(),
+            untracked_capped: false,
+        });
+        Ok((LineDelta::default(), false, cached))
+    } else if let (Some(fingerprint), Some(cached)) = (cache_fingerprint, previous)
+        && cached.head == *head
+        && cached.fingerprint == fingerprint
+    {
+        Ok((cached.delta, cached.untracked_capped, Some(cached.clone())))
+    } else {
+        let has_tracked_changes = status.staged > 0 || status.unstaged > 0 || status.conflicted > 0;
+        let mut delta = if has_tracked_changes {
+            uncommitted_tracked_delta(runner, worktree, priority, status.head.is_some()).await?
+        } else {
+            LineDelta::default()
+        };
+        let mut capped = false;
+        if status.untracked > 0 {
+            let (paths, stdout_capped) = if let Some(listing) = preloaded_listing {
+                listing
+            } else {
+                let output = runner
+                    .run(untracked_listing_call(worktree, priority))
+                    .await?;
+                (output.stdout, output.stdout_capped)
+            };
+            let path = worktree.to_owned();
+            let summary = tokio::task::spawn_blocking(move || count_untracked(&path, &paths))
+                .await
+                .map_err(|error| {
+                    GitError::io("join untracked-file counter", std::io::Error::other(error))
+                })?;
+            delta = delta.saturating_add(summary.delta);
+            capped = summary.capped || stdout_capped;
+        }
+        let cached = cache_fingerprint.map(|fingerprint| UncommittedCache {
+            head: head.clone(),
+            fingerprint,
+            delta,
+            untracked_capped: capped,
+        });
+        Ok((delta, capped, cached))
+    }
+}
+
+fn untracked_listing_call(worktree: &Path, priority: Priority) -> GitCall {
+    worktree_call(
+        worktree,
+        priority,
+        ["ls-files", "--others", "--exclude-standard", "-z"],
+    )
+    .stdout_nul_records(MAX_UNTRACKED_LISTING_BYTES)
+}
+
+async fn status_snapshot(
+    runner: &GitRunner,
+    worktree: &Path,
+    priority: Priority,
+) -> Result<(WorktreeStatus, Vec<u8>), GitError> {
+    let started = Timestamp::now();
+    let args = [
+        "status",
+        "--porcelain=v2",
+        "--branch",
+        "-z",
+        "--untracked-files=normal",
+        "--no-renames",
+    ];
+    let out = runner.run(worktree_call(worktree, priority, args)).await?;
+    let mut st = parse_status_v2(&out.stdout)?;
+    st.observed_at = Some(started);
+    if st.branch.is_none() {
+        // Detached: say which branch a rebase in progress returns to. A few
+        // small file reads, only on this (rare) path, and no git process.
+        let worktree = worktree.to_owned();
+        st.rebasing = tokio::task::spawn_blocking(move || rebasing_branch(&worktree))
+            .await
+            .ok()
+            .flatten();
+    }
+    Ok((st, out.stdout))
+}
+
+async fn committed_delta(
+    runner: &GitRunner,
+    worktree: &Path,
+    priority: Priority,
+    head: &CompactString,
+    has_head: bool,
+    base: Option<DiffBase>,
+    cached: Option<CommittedCache>,
+) -> Result<(LineDelta, CommittedCache), GitError> {
+    if let Some(cached) = cached.filter(|cached| {
+        cached.reusable
+            && cached.head == *head
+            && cached.base.as_ref().map(|base| base.oid.as_str())
+                == base.as_ref().map(|base| base.oid.as_str())
+    }) {
+        return Ok((cached.delta, CommittedCache { base, ..cached }));
+    }
+
+    let delta = match (&base, has_head) {
+        (Some(base), true) => {
+            let revision = format!("{}...{head}", base.oid);
+            let output = runner
+                .run(worktree_call(
+                    worktree,
+                    priority,
+                    [
+                        "diff",
+                        "--shortstat",
+                        "-M",
+                        "--no-ext-diff",
+                        revision.as_str(),
+                        "--",
+                    ],
+                ))
+                .await;
+            match output {
+                Ok(output) => parse_shortstat(&output.stdout)?,
+                Err(GitError::Failed { stderr, .. })
+                    if stderr.trim_end().ends_with(": no merge base") =>
+                {
+                    LineDelta::default()
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        _ => LineDelta::default(),
+    };
+    // In a shallow repository deepening the history can move the merge base
+    // (or reveal one) with both tips unchanged, so nothing computed there may
+    // seed a reusable (HEAD, base) entry. Fleet's mirrors are never shallow.
+    let path = worktree.to_owned();
+    let reusable = tokio::task::spawn_blocking(move || history_is_complete(&path))
+        .await
+        .unwrap_or(false);
+    Ok((
+        delta,
+        CommittedCache {
+            reusable,
+            head: head.clone(),
+            base,
+            delta,
+        },
+    ))
+}
+
+// Whether the repository is not shallow. Blocking (a few small reads, the
+// `commondir` one bounded and non-blocking like every gitfile read); run it
+// off the async workers.
+fn history_is_complete(worktree: &Path) -> bool {
+    let crate::attach::CheckoutLink::GitDir(git_dir) = crate::attach::resolve_link(worktree) else {
+        return false;
+    };
+    let commondir = git_dir.join("commondir");
+    let common = match std::fs::symlink_metadata(&commondir) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => git_dir,
+        Err(_) => return false,
+        Ok(_) => match crate::attach::read_small_file(&commondir)
+            .as_deref()
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+        {
+            Some(relative) => git_dir.join(relative.trim()),
+            None => return false,
+        },
+    };
+    matches!(
+        std::fs::symlink_metadata(common.join("shallow")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    )
+}
+
+async fn uncommitted_tracked_delta(
+    runner: &GitRunner,
+    worktree: &Path,
+    priority: Priority,
+    has_head: bool,
+) -> Result<LineDelta, GitError> {
+    // `--` ends the revisions: a work-tree file named `HEAD` must not be
+    // taken for one (or make the revision ambiguous).
+    let from = if has_head {
+        OsString::from("HEAD")
+    } else {
+        // No commit yet: measure the work tree against the empty tree in one
+        // diff (summing `--cached` and the unstaged diff would count a file
+        // staged and then deleted twice). Its id depends on the repository's
+        // hash, so ask git; this costs a process only on an unborn branch.
+        let empty = runner
+            .run(
+                worktree_call(worktree, priority, ["hash-object", "-t", "tree", "--stdin"])
+                    .stdin(Vec::new()),
+            )
+            .await?;
+        OsString::from(empty.stdout_trimmed())
+    };
+    let output = runner
+        .run(worktree_call(
+            worktree,
+            priority,
+            [
+                OsString::from("diff"),
+                OsString::from("--shortstat"),
+                OsString::from("-M"),
+                OsString::from("--no-ext-diff"),
+                from,
+                OsString::from("--"),
+            ],
+        ))
+        .await?;
+    parse_shortstat(&output.stdout).map_err(Into::into)
+}
+
+fn worktree_call<I, S>(worktree: &Path, priority: Priority, args: I) -> GitCall
+where
+    I: IntoIterator<Item = S>,
+    S: Into<OsString>,
+{
+    let mut command_args = vec![OsString::from("-c"), OsString::from("core.fsmonitor=")];
+    command_args.extend(args.into_iter().map(Into::into));
+    GitCall::new(command_args)
+        .cwd(worktree)
+        .priority(priority)
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("LC_ALL", "C")
+        .env("LANG", "C")
+        .env(
+            "GIT_CEILING_DIRECTORIES",
+            worktree.parent().unwrap_or(worktree),
+        )
+}
+
+/// The branch a rebase in progress in the checkout at `worktree` is
+/// rewriting, from `rebase-merge/head-name` (the merge backend, the default)
+/// or `rebase-apply/head-name` (the apply backend) in the checkout's git dir.
+///
+/// `None` when no rebase is in progress, when it was started on a detached
+/// `HEAD`, and for `git am`, which shares `rebase-apply` with the apply
+/// backend (git tells them apart by `rebase-apply/applying`, and so does
+/// this). Reads only: nothing is written in the repository, which may be the
+/// user's. Blocking; call it off the async workers.
+#[must_use]
+pub fn rebasing_branch(worktree: &Path) -> Option<CompactString> {
+    let crate::attach::CheckoutLink::GitDir(git_dir) = crate::attach::resolve_link(worktree) else {
+        return None;
+    };
+    let head_name = |dir: &str| {
+        crate::attach::read_small_file(&git_dir.join(dir).join("head-name"))
+            .and_then(|bytes| crate::parse::parse_head_name(&bytes))
+    };
+    head_name("rebase-merge").or_else(|| {
+        let applying = git_dir.join("rebase-apply").join("applying");
+        if std::fs::symlink_metadata(applying).is_ok() {
+            return None;
+        }
+        head_name("rebase-apply")
+    })
+}
+
+/// Tracking (upstream, ahead/behind, head) of every local branch in the
+/// mirror from a single `git for-each-ref`.
+pub async fn tracking(
+    runner: &GitRunner,
+    mirror: &Path,
+    priority: Priority,
+) -> Result<HashMap<CompactString, Tracking>, GitError> {
+    let out = runner
+        .run(
+            GitCall::new(["for-each-ref", TRACKING_FORMAT, "refs/heads"])
+                .git_dir(mirror)
+                .priority(priority),
+        )
+        .await?;
+    Ok(parse_tracking(&out.stdout)?)
+}
+
+/// One finished refresh.
+#[derive(Debug)]
+pub struct StatusUpdate<K> {
+    /// The caller's key for the worktree.
+    pub key: K,
+    /// Path that was inspected.
+    pub path: PathBuf,
+    /// Outcome.
+    pub result: Result<WorktreeStatus, GitError>,
+    /// Candidate cache for a future diff-aware refresh, absent if the
+    /// committed part failed or no diff was requested.
+    pub diff_cache: Option<DiffCache>,
+    /// At least one part of the diff failed after a successful status scan.
+    /// Retry the failed part on the next status pass.
+    pub diff_failed: bool,
+}
+
+/// Scheduler counters.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SchedulerStats {
+    /// Worktrees waiting for a worker.
+    pub pending: usize,
+    /// Refreshes executing now.
+    pub running: usize,
+    /// Refreshes completed (results produced).
+    pub refreshed_total: u64,
+    /// `mark_dirty` calls absorbed into an already pending/rerun request.
+    pub coalesced_total: u64,
+}
+
+#[derive(Debug)]
+struct Entry {
+    path: PathBuf,
+    priority: Priority,
+    /// Ticket of this request's slot in `queues`; a queue slot with another
+    /// ticket belongs to a superseded request of the same key.
+    ticket: u64,
+}
+
+#[derive(Debug)]
+struct State<K> {
+    pending: HashMap<K, Entry>,
+    /// `(key, ticket)` per class. Upgrading a key to a better class leaves
+    /// its old slot behind (removing it would be O(queue)); the ticket makes
+    /// that slot unmistakably stale, so it can neither run the key early nor
+    /// be mistaken for a later request of the same key, and it is dropped
+    /// when popped. At most one live slot per pending key.
+    queues: [VecDeque<(K, u64)>; 3],
+    /// Running keys; `Some` means marked dirty again while running.
+    running: HashMap<K, Option<Entry>>,
+    workers: usize,
+    next_ticket: u64,
+}
+
+impl<K: Eq + Hash + Clone> State<K> {
+    fn ticket(&mut self) -> u64 {
+        self.next_ticket += 1;
+        self.next_ticket
+    }
+
+    /// Queues a request that carries no ticket yet.
+    fn enqueue(&mut self, key: K, path: PathBuf, priority: Priority) {
+        let ticket = self.ticket();
+        self.queues[priority.index()].push_back((key.clone(), ticket));
+        self.pending.insert(
+            key,
+            Entry {
+                path,
+                priority,
+                ticket,
+            },
+        );
+    }
+
+    /// Best pending job; stale queue slots (upgraded, forgotten or taken) are
+    /// skipped.
+    fn pop(&mut self) -> Option<(K, Entry)> {
+        for class in 0..3 {
+            while let Some((key, ticket)) = self.queues[class].pop_front() {
+                if self.pending.get(&key).is_some_and(|e| e.ticket == ticket)
+                    && let Some(entry) = self.pending.remove(&key)
+                {
+                    return Some((key, entry));
+                }
+            }
+        }
+        None
+    }
+}
+
+#[derive(Debug)]
+struct Inner<K> {
+    runner: GitRunner,
+    concurrency: usize,
+    results: mpsc::Sender<StatusUpdate<K>>,
+    diff_inputs: Option<DiffInputsLookup<K>>,
+    state: Mutex<State<K>>,
+    idle: Notify,
+    refreshed: AtomicU64,
+    coalesced: AtomicU64,
+}
+
+#[derive(Clone)]
+struct DiffInputsLookup<K>(DiffInputsProvider<K>);
+
+impl<K> std::fmt::Debug for DiffInputsLookup<K> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DiffInputsLookup(..)")
+    }
+}
+
+/// Drains "this worktree is dirty" marks into [`status`] calls.
+///
+/// * single-flight per key: a mark that arrives while the key is being
+///   refreshed schedules exactly one more refresh after it,
+/// * duplicate marks of a queued key collapse into one (latest path wins,
+///   best priority wins),
+/// * at most `concurrency` refreshes run at once (the runner's budget and
+///   priority classes apply on top),
+/// * results go to a bounded channel; a slow consumer pauses workers, not
+///   the producers of marks.
+///
+/// Must be used inside a tokio runtime.
+#[derive(Debug)]
+pub struct StatusScheduler<K> {
+    inner: Arc<Inner<K>>,
+}
+
+impl<K> Clone for StatusScheduler<K> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
+impl<K: Eq + Hash + Clone + Send + 'static> StatusScheduler<K> {
+    /// Creates a scheduler delivering to `results`.
+    #[must_use]
+    pub fn new(
+        runner: GitRunner,
+        concurrency: usize,
+        results: mpsc::Sender<StatusUpdate<K>>,
+    ) -> Self {
+        Self::with_lookup(runner, concurrency, results, None)
+    }
+
+    /// Creates a scheduler whose worker looks up diff inputs as each refresh
+    /// starts. Returning `None` preserves the legacy status-only behavior.
+    #[must_use]
+    pub fn with_diff_inputs(
+        runner: GitRunner,
+        concurrency: usize,
+        results: mpsc::Sender<StatusUpdate<K>>,
+        lookup: DiffInputsProvider<K>,
+    ) -> Self {
+        Self::with_lookup(runner, concurrency, results, Some(DiffInputsLookup(lookup)))
+    }
+
+    fn with_lookup(
+        runner: GitRunner,
+        concurrency: usize,
+        results: mpsc::Sender<StatusUpdate<K>>,
+        diff_inputs: Option<DiffInputsLookup<K>>,
+    ) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                runner,
+                concurrency: concurrency.max(1),
+                results,
+                diff_inputs,
+                state: Mutex::new(State {
+                    pending: HashMap::new(),
+                    queues: Default::default(),
+                    running: HashMap::new(),
+                    workers: 0,
+                    next_ticket: 0,
+                }),
+                idle: Notify::new(),
+                refreshed: AtomicU64::new(0),
+                coalesced: AtomicU64::new(0),
+            }),
+        }
+    }
+
+    /// Marks `key` (whose checkout is at `path`) as needing a refresh.
+    pub fn mark_dirty(&self, key: K, path: PathBuf, priority: Priority) {
+        let inner = &self.inner;
+        let spawn_worker = {
+            let mut st = inner.state.lock();
+            if let Some(rerun) = st.running.get_mut(&key) {
+                let priority = rerun
+                    .as_ref()
+                    .map_or(priority, |e| e.priority.min(priority));
+                // Ticket 0: a rerun owns no queue slot until it is enqueued.
+                *rerun = Some(Entry {
+                    path,
+                    priority,
+                    ticket: 0,
+                });
+                inner.coalesced.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            let ticket = st.ticket();
+            let State {
+                pending, queues, ..
+            } = &mut *st;
+            if let Some(existing) = pending.get_mut(&key) {
+                existing.path = path;
+                inner.coalesced.fetch_add(1, Ordering::Relaxed);
+                if priority < existing.priority {
+                    existing.priority = priority;
+                    existing.ticket = ticket;
+                    queues[priority.index()].push_back((key, ticket));
+                }
+                return;
+            }
+            st.enqueue(key, path, priority);
+            if st.workers < inner.concurrency {
+                st.workers += 1;
+                true
+            } else {
+                false
+            }
+        };
+        if spawn_worker {
+            tokio::spawn(worker(Arc::clone(&self.inner)));
+        }
+    }
+
+    /// Drops a queued request and any pending rerun for `key` (e.g. the
+    /// worktree was removed). A refresh already running still completes.
+    pub fn forget(&self, key: &K) {
+        let mut st = self.inner.state.lock();
+        st.pending.remove(key);
+        if let Some(rerun) = st.running.get_mut(key) {
+            *rerun = None;
+        }
+    }
+
+    /// Completes when nothing is pending or running.
+    pub async fn wait_idle(&self) {
+        loop {
+            let notified = self.inner.idle.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let st = self.inner.state.lock();
+                if st.pending.is_empty() && st.running.is_empty() {
+                    return;
+                }
+            }
+            notified.await;
+        }
+    }
+
+    /// Current counters.
+    #[must_use]
+    pub fn stats(&self) -> SchedulerStats {
+        let st = self.inner.state.lock();
+        SchedulerStats {
+            pending: st.pending.len(),
+            running: st.running.len(),
+            refreshed_total: self.inner.refreshed.load(Ordering::Relaxed),
+            coalesced_total: self.inner.coalesced.load(Ordering::Relaxed),
+        }
+    }
+}
+
+async fn worker<K: Eq + Hash + Clone + Send + 'static>(inner: Arc<Inner<K>>) {
+    loop {
+        let job = {
+            let mut st = inner.state.lock();
+            if let Some((key, entry)) = st.pop() {
+                st.running.insert(key.clone(), None);
+                Some((key, entry))
+            } else {
+                st.workers -= 1;
+                None
+            }
+        };
+        let Some((key, entry)) = job else { return };
+
+        let (result, diff_cache, diff_failed) = match &inner.diff_inputs {
+            Some(lookup) => match (lookup.0)(&key) {
+                Some(inputs) => {
+                    match scan_with_diff(&inner.runner, &entry.path, entry.priority, inputs).await {
+                        Ok((status, cache, outcome)) => (
+                            Ok(status),
+                            (!matches!(outcome, DiffScan::CommittedFailed)).then_some(cache),
+                            !matches!(outcome, DiffScan::Complete),
+                        ),
+                        Err(error) => (Err(error), None, false),
+                    }
+                }
+                None => (
+                    status(&inner.runner, &entry.path, entry.priority).await,
+                    None,
+                    false,
+                ),
+            },
+            None => (
+                status(&inner.runner, &entry.path, entry.priority).await,
+                None,
+                false,
+            ),
+        };
+        inner.refreshed.fetch_add(1, Ordering::Relaxed);
+        let delivered = inner
+            .results
+            .send(StatusUpdate {
+                key: key.clone(),
+                path: entry.path,
+                result,
+                diff_cache,
+                diff_failed,
+            })
+            .await
+            .is_ok();
+
+        let idle = {
+            let mut st = inner.state.lock();
+            if let Some(Some(again)) = st.running.remove(&key)
+                && delivered
+            {
+                st.enqueue(key, again.path, again.priority);
+            }
+            if !delivered {
+                // Nobody is listening any more: drop all queued work.
+                st.pending.clear();
+                st.queues.iter_mut().for_each(VecDeque::clear);
+            }
+            st.pending.is_empty() && st.running.is_empty()
+        };
+        if idle {
+            inner.idle.notify_waiters();
+        }
+        if !delivered {
+            inner.state.lock().workers -= 1;
+            return;
+        }
+    }
+}

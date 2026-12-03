@@ -1,0 +1,234 @@
+//! Session-scoped credentials supplied to agent processes.
+
+use std::fmt;
+use std::str::FromStr;
+
+use data_encoding::HEXLOWER;
+use rand::RngExt as _;
+
+use crate::SessionId;
+
+/// Environment variable fleetd sets on agent processes.
+pub const SESSION_CREDENTIAL_ENV: &str = "FLEET_SESSION_CREDENTIAL";
+
+/// The data roots of the daemons above an agent process, as an OS path list:
+/// first the daemon that issued its session credential, then the daemons
+/// that daemon itself was started under (a test daemon an agent started).
+/// Set by fleetd on agent processes next to `SESSION_CREDENTIAL_ENV`. A
+/// client never starts any of these daemons, and a daemon never trusts an
+/// inherited credential whose chain names its own root.
+pub const SESSION_HOME_ENV: &str = "FLEET_SESSION_HOME";
+
+/// The value of `SESSION_HOME_ENV` when the chain cannot be written (a root
+/// containing the path-list separator, or not valid UTF-8): an agent
+/// process with it must start no daemon at all, and a daemon started with it
+/// trusts no inherited credential.
+pub const SESSION_HOME_UNKNOWN: &str = "?";
+
+/// The chain of data roots in `SESSION_HOME_ENV` (empty when unset, or when it
+/// is [`SESSION_HOME_UNKNOWN`]).
+#[must_use]
+pub fn session_homes_from_env() -> Vec<std::path::PathBuf> {
+    std::env::var_os(SESSION_HOME_ENV)
+        .filter(|value| !value.is_empty() && value != SESSION_HOME_UNKNOWN)
+        .map(|value| {
+            std::env::split_paths(&value)
+                .filter(|p| !p.as_os_str().is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Whether `SESSION_HOME_ENV` says this process runs under daemons whose
+/// chain could not be written ([`SESSION_HOME_UNKNOWN`]).
+#[must_use]
+pub fn session_homes_unknown_from_env() -> bool {
+    std::env::var_os(SESSION_HOME_ENV).is_some_and(|value| value == SESSION_HOME_UNKNOWN)
+}
+
+/// Whether `a` and `b` are the same directory: the same device and inode
+/// when both exist (so a macOS firmlink or a bind mount, two paths to one
+/// directory, still match), the same absolute path when neither exists, and
+/// never otherwise.
+#[must_use]
+pub fn same_dir(a: &std::path::Path, b: &std::path::Path) -> bool {
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        #[cfg(unix)]
+        (Ok(a), Ok(b)) => {
+            use std::os::unix::fs::MetadataExt as _;
+            a.dev() == b.dev() && a.ino() == b.ino()
+        }
+        #[cfg(not(unix))]
+        (Ok(_), Ok(_)) => std::fs::canonicalize(a).ok() == std::fs::canonicalize(b).ok(),
+        (Err(_), Err(_)) => std::path::absolute(a).ok() == std::path::absolute(b).ok(),
+        _ => false,
+    }
+}
+
+/// Secret length in bytes.
+pub const SESSION_SECRET_LEN: usize = 32;
+
+/// A session identifier and its private, session-scoped secret.
+#[derive(Clone)]
+pub struct SessionCredential {
+    session: SessionId,
+    secret: [u8; SESSION_SECRET_LEN],
+}
+
+impl PartialEq for SessionCredential {
+    fn eq(&self, other: &Self) -> bool {
+        let secret_difference = self
+            .secret
+            .iter()
+            .zip(other.secret.iter())
+            .fold(0_u8, |difference, (left, right)| {
+                difference | (*left ^ *right)
+            });
+        self.session == other.session && secret_difference == 0
+    }
+}
+
+impl Eq for SessionCredential {}
+
+impl Drop for SessionCredential {
+    fn drop(&mut self) {
+        self.secret.fill(0);
+        std::hint::black_box(&mut self.secret);
+    }
+}
+
+impl SessionCredential {
+    /// Creates a credential from its session identifier and secret.
+    #[must_use]
+    pub const fn new(session: SessionId, secret: [u8; SESSION_SECRET_LEN]) -> Self {
+        Self { session, secret }
+    }
+
+    /// Generates a fresh random secret for `session`.
+    #[must_use]
+    pub fn generate(session: SessionId) -> Self {
+        let mut secret = [0; SESSION_SECRET_LEN];
+        rand::rng().fill(&mut secret);
+        Self { session, secret }
+    }
+
+    /// The session this credential identifies.
+    #[must_use]
+    pub const fn session(&self) -> &SessionId {
+        &self.session
+    }
+
+    /// The secret bytes used to prove this credential.
+    #[must_use]
+    pub const fn secret(&self) -> &[u8; SESSION_SECRET_LEN] {
+        &self.secret
+    }
+
+    /// Encodes `<session id>.<64 lowercase hex>` for the agent environment.
+    #[must_use]
+    pub fn to_env_value(&self) -> String {
+        format!("{}.{}", self.session, HEXLOWER.encode(&self.secret))
+    }
+
+    /// Reads and parses [`SESSION_CREDENTIAL_ENV`].
+    ///
+    /// Returns `None` when unset, empty, or malformed.
+    #[must_use]
+    pub fn from_env() -> Option<Self> {
+        std::env::var(SESSION_CREDENTIAL_ENV)
+            .ok()
+            .filter(|value| !value.is_empty())?
+            .parse()
+            .ok()
+    }
+}
+
+impl FromStr for SessionCredential {
+    type Err = ParseSessionCredentialError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let (session, encoded_secret) = value
+            .split_once('.')
+            .ok_or(ParseSessionCredentialError::Malformed)?;
+        let session = session
+            .parse()
+            .map_err(|_| ParseSessionCredentialError::InvalidSessionId)?;
+        let encoded_secret: &[u8; SESSION_SECRET_LEN * 2] = encoded_secret
+            .as_bytes()
+            .try_into()
+            .map_err(|_| ParseSessionCredentialError::Malformed)?;
+        let mut lowercase = *encoded_secret;
+        lowercase.make_ascii_lowercase();
+        let mut secret = [0; SESSION_SECRET_LEN];
+        HEXLOWER
+            .decode_mut(&lowercase, &mut secret)
+            .map_err(|_| ParseSessionCredentialError::Malformed)?;
+        Ok(Self { session, secret })
+    }
+}
+
+/// Errors parsing a session credential. Messages never include the secret.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum ParseSessionCredentialError {
+    /// The value did not have the expected `<session id>.<hex>` shape.
+    #[error("malformed session credential")]
+    Malformed,
+    /// The session identifier was invalid.
+    #[error("invalid session id in session credential")]
+    InvalidSessionId,
+}
+
+impl fmt::Debug for SessionCredential {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SessionCredential")
+            .field("session", &self.session)
+            .field("secret", &"<redacted>")
+            .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::SessionId;
+
+    const SECRET: [u8; SESSION_SECRET_LEN] = [0xab; SESSION_SECRET_LEN];
+
+    #[test]
+    fn credential_env_value_round_trips_and_accepts_uppercase_hex() {
+        let credential = SessionCredential::new(SessionId::new(), SECRET);
+        let value = credential.to_env_value();
+        assert_eq!(value.parse::<SessionCredential>().unwrap(), credential);
+
+        let (session, secret) = value.split_once('.').unwrap();
+        let uppercase = format!("{session}.{}", secret.to_ascii_uppercase());
+        assert_eq!(uppercase.parse::<SessionCredential>().unwrap(), credential);
+    }
+
+    #[test]
+    fn malformed_credentials_are_rejected_without_echoing_the_secret() {
+        let session = SessionId::new();
+        let cases = vec![
+            "missing-dot".to_owned(),
+            "bad-session.0000000000000000000000000000000000000000000000000000000000000000"
+                .to_owned(),
+            format!("{session}.{}", "0".repeat(62)),
+            format!("{session}.{}", "z".repeat(64)),
+        ];
+
+        for value in &cases {
+            let error = value.parse::<SessionCredential>().unwrap_err();
+            assert!(!error.to_string().contains(value));
+            assert!(!error.to_string().contains(&"z".repeat(64)));
+        }
+    }
+
+    #[test]
+    fn debug_shows_session_and_redacts_secret() {
+        let credential = SessionCredential::new(SessionId::new(), SECRET);
+        let debug = format!("{credential:?}");
+        assert!(debug.contains(&credential.session().to_string()));
+        assert!(debug.contains("<redacted>"));
+        assert!(!debug.contains(&data_encoding::HEXLOWER.encode(&SECRET)));
+    }
+}

@@ -1,0 +1,116 @@
+{
+ "description": "Reasoning with two summary parts.",
+ "frames": [
+  {
+   "method": "turn/started",
+   "params": {
+    "threadId": "th-0001",
+    "turn": {
+     "id": "turn-0001",
+     "items": [],
+     "itemsView": "notLoaded",
+     "status": "inProgress",
+     "error": null,
+     "startedAt": 1,
+     "completedAt": null,
+     "durationMs": null
+    }
+   }
+  },
+  {
+   "method": "item/started",
+   "params": {
+    "threadId": "th-0001",
+    "turnId": "turn-0001",
+    "item": {
+     "type": "reasoning",
+     "id": "rs-1",
+     "summary": [],
+     "content": []
+    },
+    "startedAtMs": 1
+   }
+  },
+  {
+   "method": "item/reasoning/summaryPartAdded",
+   "params": {
+    "threadId": "th-0001",
+    "turnId": "turn-0001",
+    "itemId": "rs-1",
+    "summaryIndex": 0
+   }
+  },
+  {
+   "method": "item/reasoning/summaryTextDelta",
+   "params": {
+    "threadId": "th-0001",
+    "turnId": "turn-0001",
+    "itemId": "rs-1",
+    "delta": "**Waiting",
+    "summaryIndex": 0
+   }
+  },
+  {
+   "method": "item/reasoning/summaryTextDelta",
+   "params": {
+    "threadId": "th-0001",
+    "turnId": "turn-0001",
+    "itemId": "rs-1",
+    "delta": " for access**",
+    "summaryIndex": 0
+   }
+  },
+  {
+   "method": "item/reasoning/summaryPartAdded",
+   "params": {
+    "threadId": "th-0001",
+    "turnId": "turn-0001",
+    "itemId": "rs-1",
+    "summaryIndex": 1
+   }
+  },
+  {
+   "method": "item/reasoning/summaryTextDelta",
+   "params": {
+    "threadId": "th-0001",
+    "turnId": "turn-0001",
+    "itemId": "rs-1",
+    "delta": "**Editing**",
+    "summaryIndex": 1
+   }
+  },
+  {
+   "method": "item/completed",
+   "params": {
+    "threadId": "th-0001",
+    "turnId": "turn-0001",
+    "item": {
+     "type": "reasoning",
+     "id": "rs-1",
+     "summary": [
+      "**Waiting for access**",
+      "**Editing**"
+     ],
+     "content": []
+    },
+    "completedAtMs": 2
+   }
+  },
+  {
+   "method": "turn/completed",
+   "params": {
+    "threadId": "th-0001",
+    "turn": {
+     "id": "turn-0001",
+     "items": [],
+     "itemsView": "notLoaded",
+     "status": "completed",
+     "error": null,
+     "startedAt": 1,
+     "completedAt": null,
+     "durationMs": null
+    }
+   }
+  }
+ ]
+}

@@ -1,0 +1,15 @@
+{
+  "version": 2,
+  "skills": {
+    "github:example:skills-repo/lint-rules": {
+      "sourceId": "github:example:skills-repo",
+      "source": "example/skills-repo",
+      "sourceType": "github",
+      "sourceUrl": "https://example.test/example/skills-repo",
+      "skillPath": "skills/lint-rules",
+      "skillFolderHash": "deadbeef",
+      "installedAt": "2026-01-01T00:00:00.000Z",
+      "updatedAt": "2026-01-01T00:00:00.000Z"
+    }
+  }
+}

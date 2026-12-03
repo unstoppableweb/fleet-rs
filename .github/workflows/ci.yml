@@ -1,0 +1,158 @@
+name: ci
+# Required checks must report for every PR and merge group, including docs-only
+# changes. Only main's post-merge push can skip prose-only changes.
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "docs/**"
+      - "*.md"
+      - ".claude/**"
+      - "LICENSE*"
+  pull_request:
+  merge_group:
+    types: [checks_requested]
+
+# A newer PR push supersedes its run; main and each distinct merge-group ref
+# run to the end. Never share a concurrency key across queue refs.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# The jobs only read the code; a public repo's fork PRs get no write token.
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+  RUST_BACKTRACE: 1
+  # Line tables keep panic backtraces readable; full debuginfo only slows the
+  # build and bloats the cache. (Dropping them entirely measured only ~4% less
+  # compile work, not worth losing file:line in backtraces.)
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  # Build our own crates unoptimized. The manifest's `opt-level = 1` keeps
+  # local debug builds quick to run, but in CI it made the test build ~32 min
+  # on the 2-vCPU Linux runner (the tests themselves take ~7): rustc spent
+  # ~2400 CPU-s on our ~136 workspace units (fleet-daemon alone is 37 test
+  # binaries). `opt-level = 0` measures ~1050 CPU-s for the same units
+  # (-57%). Dependencies keep their `[profile.dev.package."*"] opt-level = 2`
+  # override (tokio, sqlite, zstd and so on stay fast and cached), and
+  # fleet-gui keeps opt-level 1 through its own override in Cargo.toml.
+  CARGO_PROFILE_DEV_OPT_LEVEL: 0
+
+# CI runs on GitHub-hosted Linux only. macOS checks (fleet-gui and the
+# macOS-only code) run locally: see docs/agents/rust.md.
+#
+# Time budget (2-vCPU ubuntu-latest), measured on `main` earlier: linux 43-59
+# min (it hit the 60 min limit once). Expected now: see each job. A job that exceeds its cold-cache
+# figure is a regression to investigate, not a limit to raise: look at
+# the "Build tests" step first (it is separate from "Run tests" on purpose),
+# then at `cargo test --no-run --timings` for the heavy units. If the test
+# build outgrows a single job again, shard it by crate group (`-p fleet-daemon`
+# against `--exclude fleet-daemon`) into a matrix and keep a final job named
+# `linux (headless crates)` that `needs` the shards.
+
+jobs:
+  # Format and lint on their own runner so they report in minutes and do not
+  # add to the test job's critical path.
+  # Budget, measured: ~2 min warm, ~9 min cold. Timeout 20.
+  lint:
+    name: lint (fmt, clippy)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check Windows file names
+        run: |
+          python3 - <<'PY'
+          import re
+          import subprocess
+
+          forbidden = re.compile(r'[<>:"\\|?*\x00-\x1f]')
+          device = re.compile(r'CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[1-9¹²³]|LPT[0-9¹²³]', re.IGNORECASE)
+          paths = subprocess.check_output(['git', 'ls-files', '-z']).decode('utf-8', 'surrogateescape')
+          invalid = []
+          for path in paths.split('\0'):
+              for part in path.split('/'):
+                  stem = part.split('.', 1)[0].rstrip(' ')
+                  if forbidden.search(part) or part.endswith(('.', ' ')) or device.fullmatch(stem):
+                      invalid.append(path)
+                      break
+          if invalid:
+              for path in invalid:
+                  print(f'Windows does not allow this path: {ascii(path)}')
+              raise SystemExit(1)
+          PY
+      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067 # master
+        with:
+          toolchain: "1.99.0"
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          cache-on-failure: true
+      - run: cargo fmt --all --check
+      # required-features keeps these ignored-only targets out of default test
+      # builds. Lint them here so opt-in coverage still compiles on every PR.
+      - run: >-
+          cargo clippy --workspace --exclude fleet-gui --all-targets --features
+          fleet-daemon/live,fleet-daemon/perf,fleet-git/perf,fleet-remote/perf,fleet-harness-acp/live,fleet-harness-claude/live,fleet-harness-codex/live,fleet-plugins/live
+
+  # Budget, measured: ~23 min with a warm cache (disk 1, build 7, tests 15) and
+  # ~36 min cold (build 19): the first run after a Cargo.lock or env change
+  # rebuilds the ~500 CPU-s of dependencies. Timeout 60 is 1.6x the cold case.
+  # It was 43-59 min before.
+  linux:
+    name: linux (headless crates)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      # The workspace's test build nearly fills the runner's disk, and the
+      # cache save after the tests then fails with "No space left on device".
+      # Drop preinstalled SDKs this job never uses (about 30 GB) first.
+      - name: Free runner disk
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /usr/local/.ghcup /opt/hostedtoolcache /usr/local/share/boost \
+            /opt/microsoft /usr/share/swift
+          df -h /
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067 # master
+        with:
+          toolchain: "1.99.0"
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          # Keep the compiled dependencies when only a test fails.
+          cache-on-failure: true
+      # Split so the step durations show where the time goes.
+      - name: Build tests
+        run: cargo test --workspace --exclude fleet-gui --no-run
+      - name: Run tests
+        run: cargo test --workspace --exclude fleet-gui --no-fail-fast
+      # The headroom left for the cache save that follows.
+      - name: Disk after the build
+        if: always()
+        run: df -h /
+
+  # Budget: expected ~1-2 min, timeout 15.
+  deny:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # `cargo deny` shells out to `cargo metadata`; run it on the toolchain the
+      # repo pins (rust-toolchain.toml) instead of the cargo-deny-action
+      # container's older default, which has to download the pinned one.
+      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067 # master
+        with:
+          toolchain: "1.99.0"
+      - uses: taiki-e/install-action@68a389c788b2cd04016ce8c80ee23b80d2ab3d68 # v2.88.1
+        with:
+          tool: cargo-deny@0.20.2
+      # Cloning GPUI's git dependencies for `cargo metadata` is most of this
+      # job's time; the cargo home (registry + git checkouts) is what is cached.
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          cache-on-failure: true
+      - run: cargo deny --locked check

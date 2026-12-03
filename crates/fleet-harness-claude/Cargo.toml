@@ -1,0 +1,40 @@
+[package]
+name = "fleet-harness-claude"
+description = "Claude Code harness over the stream-json control protocol."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[features]
+# Opt-in ignored-only targets; CI clippy checks them without running them.
+live = []
+
+[dependencies]
+fleet-core.workspace = true
+fleet-harness.workspace = true
+fleet-proc.workspace = true
+async-trait.workspace = true
+compact_str.workspace = true
+futures.workspace = true
+parking_lot.workspace = true
+semver.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+tempfile = { package = "fleet-test-tempdir", path = "../../tests/support" }
+
+[lints]
+workspace = true
+
+[[test]]
+name = "live"
+required-features = ["live"]

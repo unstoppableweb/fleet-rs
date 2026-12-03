@@ -1,0 +1,109 @@
+{
+ "description": "Interrupted turn with a running command and a partial message (T3 fixture turn_interrupt_mid_tool).",
+ "frames": [
+  {
+   "method": "turn/started",
+   "params": {
+    "threadId": "th-0001",
+    "turn": {
+     "id": "turn-0001",
+     "items": [],
+     "itemsView": "notLoaded",
+     "status": "inProgress",
+     "error": null,
+     "startedAt": 1,
+     "completedAt": null,
+     "durationMs": null
+    }
+   }
+  },
+  {
+   "method": "item/started",
+   "params": {
+    "threadId": "th-0001",
+    "turnId": "turn-0001",
+    "item": {
+     "type": "agentMessage",
+     "id": "msg-1",
+     "text": "",
+     "phase": "final_answer",
+     "memoryCitation": null,
+     "delivery": null,
+     "questions": null
+    },
+    "startedAtMs": 1
+   }
+  },
+  {
+   "method": "item/agentMessage/delta",
+   "params": {
+    "threadId": "th-0001",
+    "turnId": "turn-0001",
+    "itemId": "msg-1",
+    "delta": "Running the"
+   }
+  },
+  {
+   "method": "item/agentMessage/delta",
+   "params": {
+    "threadId": "th-0001",
+    "turnId": "turn-0001",
+    "itemId": "msg-1",
+    "delta": " command"
+   }
+  },
+  {
+   "method": "item/started",
+   "params": {
+    "threadId": "th-0001",
+    "turnId": "turn-0001",
+    "item": {
+     "type": "commandExecution",
+     "id": "exec-1",
+     "pluginId": null,
+     "scriptPath": null,
+     "command": "/bin/zsh -lc \"ls\"",
+     "cwd": "/work",
+     "processId": "44027",
+     "source": "agent",
+     "status": "inProgress",
+     "commandActions": [
+      {
+       "type": "unknown",
+       "command": "ls"
+      }
+     ],
+     "aggregatedOutput": null,
+     "exitCode": null,
+     "durationMs": null
+    },
+    "startedAtMs": 1
+   }
+  },
+  {
+   "method": "item/commandExecution/outputDelta",
+   "params": {
+    "threadId": "th-0001",
+    "turnId": "turn-0001",
+    "itemId": "exec-1",
+    "delta": "partial\n"
+   }
+  },
+  {
+   "method": "turn/completed",
+   "params": {
+    "threadId": "th-0001",
+    "turn": {
+     "id": "turn-0001",
+     "items": [],
+     "itemsView": "notLoaded",
+     "status": "interrupted",
+     "error": null,
+     "startedAt": 1,
+     "completedAt": null,
+     "durationMs": null
+    }
+   }
+  }
+ ]
+}

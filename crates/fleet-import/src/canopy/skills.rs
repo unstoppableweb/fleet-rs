@@ -1,0 +1,522 @@
+//! Canopy's standalone skills as import items.
+//!
+//! The directory tree is the truth (`skills/<sourceId>/<skill>/SKILL.md`);
+//! `skills-lock.json` and each source's `source.json` only add provenance, so
+//! a missing or unreadable lock costs the origin URL and nothing else. Version
+//! 1 of the layout was flat (`skills/<skill>/SKILL.md`, lock keyed by skill
+//! name) and is still listed.
+//!
+//! fleet has no standalone skills, only plugins, so skills of one source are
+//! wrapped in one local plugin (the daemon builds it from the intents).
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use fleet_core::import::{ImportFact, ImportItemId, ImportItemKind, ImportNote};
+use fleet_plugins::parse_frontmatter;
+
+use super::files::{Loaded, Notes, is_dir, is_safe_segment, read_head, read_plain, read_versioned};
+use super::model::{LockEntry, SkillsLock, SourceJson};
+use crate::source::{Intent, SkillIntent, SourceItem, slugify};
+
+/// Sources that ship with the app and are not the user's.
+const BUILTIN_PREFIX: &str = "builtin";
+/// Source ids of skills fetched from a hosted repository start with this.
+const HOSTED_PREFIX: &str = "github:";
+/// The user's own skills.
+const CUSTOM_SOURCE_ID: &str = "custom:app";
+/// Most skills one scan lists.
+const MAX_SKILLS: usize = 2000;
+/// Most entries counted while sizing one skill.
+const MAX_COUNTED_ENTRIES: usize = 5000;
+/// Deepest nesting counted inside one skill.
+const MAX_COUNT_DEPTH: usize = 8;
+/// How much of `SKILL.md` is read for its front matter.
+const HEAD_BYTES: u64 = 64 * 1024;
+/// Longest description shown.
+const MAX_DESCRIPTION: usize = 200;
+/// Longest skill directory name accepted (it becomes a path in a plugin).
+const MAX_SKILL_NAME: usize = 64;
+
+/// Reads every skill under `root`.
+pub(super) fn scan(root: &Path, notes: &mut Notes) -> Vec<SourceItem> {
+    let skills_dir = root.join("skills");
+    let Ok(entries) = fs::read_dir(&skills_dir) else {
+        return Vec::new();
+    };
+    let lock = read_lock(&skills_dir, notes);
+    let mut dirs: Vec<(String, PathBuf)> = entries
+        .filter_map(Result::ok)
+        .filter(|e| is_dir(&e.path()))
+        .filter_map(|e| Some((e.file_name().into_string().ok()?, e.path())))
+        .collect();
+    dirs.sort();
+    let mut items = Vec::new();
+    for (dir_name, dir) in dirs {
+        if dir_name.starts_with('.') || is_builtin(&dir_name) {
+            continue;
+        }
+        if dir.join("SKILL.md").is_file() {
+            // Version 1 layout: the skill sits directly under `skills/`.
+            let source = legacy_source(&dir_name, &lock);
+            items.extend(skill_item(&source, &dir_name, &dir, false));
+        } else {
+            items.extend(source_items(&dir_name, &dir, &lock, notes));
+        }
+        if items.len() >= MAX_SKILLS {
+            notes.warn(
+                "skills",
+                format!("more than {MAX_SKILLS} skills; the rest are not listed"),
+            );
+            items.truncate(MAX_SKILLS);
+            break;
+        }
+    }
+    items
+}
+
+/// How many skills `root` holds, without reading any of them (detection).
+pub(super) fn count(root: &Path) -> usize {
+    let Ok(entries) = fs::read_dir(root.join("skills")) else {
+        return 0;
+    };
+    let mut total = 0;
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with('.') || is_builtin(&name) || !is_dir(&path) {
+            continue;
+        }
+        if path.join("SKILL.md").is_file() {
+            total += 1;
+        } else if let Ok(children) = fs::read_dir(&path) {
+            total += children
+                .filter_map(Result::ok)
+                .filter(|c| c.path().join("SKILL.md").is_file())
+                .count();
+        }
+    }
+    total
+}
+
+fn is_builtin(dir_name: &str) -> bool {
+    dir_name == BUILTIN_PREFIX
+        || dir_name.starts_with("builtin:")
+        || dir_name.starts_with("builtin/")
+}
+
+fn read_lock(skills_dir: &Path, notes: &mut Notes) -> Lock {
+    // Version 1 (flat) keys entries by skill name, version 2 by
+    // `<sourceId>/<skill>`; nothing else is read from either.
+    match read_versioned::<SkillsLock>(
+        &skills_dir.join("skills-lock.json"),
+        "skills/skills-lock.json",
+        &[1, 2],
+        notes,
+    ) {
+        Loaded::Found(lock) => Lock {
+            entries: lock.skills,
+        },
+        Loaded::Missing | Loaded::Unusable => Lock::default(),
+    }
+}
+
+#[derive(Debug, Default)]
+struct Lock {
+    entries: BTreeMap<String, LockEntry>,
+}
+
+impl Lock {
+    fn get(&self, source_id: &str, skill: &str) -> Option<&LockEntry> {
+        self.entries
+            .get(&format!("{source_id}/{skill}"))
+            .or_else(|| self.entries.get(skill))
+    }
+}
+
+/// Where the skills of one directory come from.
+#[derive(Debug, Clone)]
+struct Source {
+    /// Canopy's logical source id.
+    id: String,
+    /// What the user sees.
+    label: String,
+    /// The origin URL, when there is one.
+    origin: Option<String>,
+}
+
+fn source_items(dir_name: &str, dir: &Path, lock: &Lock, notes: &mut Notes) -> Vec<SourceItem> {
+    let rel = format!("skills/{dir_name}/source.json");
+    let meta: SourceJson = read_plain(&dir.join("source.json"), &rel, notes)
+        .found()
+        .unwrap_or_default();
+    let id = if meta.source_id.is_empty() {
+        percent_decode(dir_name)
+    } else {
+        meta.source_id.clone()
+    };
+    if is_builtin(&id) {
+        return Vec::new();
+    }
+    let source = Source {
+        label: source_label(&id, &meta.kind),
+        origin: Some(meta.url.trim().to_owned()).filter(|u| !u.is_empty()),
+        id,
+    };
+    let Ok(children) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let source_linked = is_symlink(dir);
+    let mut skills: Vec<(String, PathBuf)> = children
+        .filter_map(Result::ok)
+        .filter(|e| is_dir(&e.path()))
+        .filter_map(|e| Some((e.file_name().into_string().ok()?, e.path())))
+        .filter(|(_, path)| path.join("SKILL.md").is_file())
+        .collect();
+    skills.sort();
+    skills
+        .into_iter()
+        .filter_map(|(name, path)| {
+            let mut source = source.clone();
+            if source.origin.is_none() {
+                source.origin = lock
+                    .get(&source.id, &name)
+                    .map(|e| e.source_url.trim().to_owned())
+                    .filter(|u| !u.is_empty());
+            }
+            skill_item(&source, &name, &path, source_linked)
+        })
+        .collect()
+}
+
+fn legacy_source(skill: &str, lock: &Lock) -> Source {
+    let entry = lock.entries.get(skill);
+    let (id, label) = entry.map_or_else(
+        || ("legacy".to_owned(), "Skills".to_owned()),
+        |e| {
+            let id = derive_source_id(&e.source_type, &e.source);
+            let label = source_label(&id, &e.source_type);
+            (id, label)
+        },
+    );
+    Source {
+        id,
+        label,
+        origin: entry
+            .map(|e| e.source_url.trim().to_owned())
+            .filter(|u| !u.is_empty()),
+    }
+}
+
+/// Canopy's `deriveSourceId` (`skills/paths.ts`): `github:owner:repo`, else
+/// `<type>:<path with separators replaced>`.
+fn derive_source_id(source_type: &str, source: &str) -> String {
+    if source_type == "github" {
+        return format!("github:{}", source.replace('/', ":"));
+    }
+    let escaped: String = source
+        .chars()
+        .map(|c| if matches!(c, '/' | '\\') { '_' } else { c })
+        .collect();
+    let tail: String = escaped
+        .chars()
+        .rev()
+        .take(100)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    format!("{source_type}:{tail}")
+}
+
+fn source_label(id: &str, kind: &str) -> String {
+    if id == CUSTOM_SOURCE_ID {
+        return "Your own skills".to_owned();
+    }
+    if let Some(rest) = id.strip_prefix("github:") {
+        return format!("GitHub {}", rest.replacen(':', "/", 1));
+    }
+    match id.split_once(':').map_or(kind, |(prefix, _)| prefix) {
+        "local" => "A local folder".to_owned(),
+        "url" => "A web address".to_owned(),
+        _ => id.to_owned(),
+    }
+}
+
+/// Decodes the `%XX` escapes Canopy uses for source directory names on
+/// Windows (`:` becomes `%3A`); text without escapes is returned unchanged.
+fn percent_decode(name: &str) -> String {
+    if !name.contains('%') {
+        return name.to_owned();
+    }
+    let bytes = name.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && let Some(hex) = name.get(i + 1..i + 3)
+            && let Ok(byte) = u8::from_str_radix(hex, 16)
+        {
+            out.push(byte);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|_| name.to_owned())
+}
+
+/// The local plugin that wraps the skills of a source.
+///
+/// Distinct sources always get distinct names. The readable form
+/// (`canopy-skills-<owner>-<repo>`) is used only when it is lossless, which
+/// it is for a hosted-repository source whose owner is lower-case letters and
+/// digits and whose repository adds only hyphens: otherwise `<host>:a:b-c`
+/// and `<host>:a-b:c` (or a `local:` path that slugs like a repository) would
+/// share one plugin and overwrite each other's skills. Any other id keeps its readable part
+/// and gets a short stable hash of the full id after it.
+fn wrapper_plugin(source_id: &str) -> String {
+    if source_id == CUSTOM_SOURCE_ID {
+        return "canopy-custom-skills".to_owned();
+    }
+    let hosted = source_id.strip_prefix(HOSTED_PREFIX);
+    let base = hosted.unwrap_or(source_id).replace(':', "-");
+    let slug = slugify(&base, 50);
+    // `owner:repo` with an owner that has no hyphen: the first hyphen of the
+    // slug is then the separator, so the pair can be read back.
+    let lossless = slug == base
+        && hosted.is_some_and(|rest| {
+            rest.split_once(':').is_some_and(|(owner, repo)| {
+                !owner.is_empty()
+                    && owner
+                        .chars()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+                    && repo
+                        .chars()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+            })
+        });
+    let digest = super::short_hash(source_id);
+    if slug.is_empty() {
+        format!("canopy-skills-{digest}")
+    } else if lossless {
+        format!("canopy-skills-{slug}")
+    } else {
+        format!("canopy-skills-{slug}-{digest}")
+    }
+}
+
+fn valid_skill_name(name: &str) -> bool {
+    is_safe_segment(name)
+        && name.len() <= MAX_SKILL_NAME
+        && !name.starts_with('.')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+/// Whether `path` is itself a symbolic link (not what it points at).
+fn is_symlink(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+}
+
+/// `source_linked`: the directory holding the skill is a symbolic link.
+fn skill_item(source: &Source, name: &str, dir: &Path, source_linked: bool) -> Option<SourceItem> {
+    if !valid_skill_name(name) {
+        return None;
+    }
+    // ARCHITECTURE section 10: a symbolic link is not followed. The skill is
+    // still listed, so the user sees why it is not importable.
+    let linked = source_linked || is_symlink(dir) || is_symlink(&dir.join("SKILL.md"));
+    let head = if linked {
+        String::new()
+    } else {
+        read_head(&dir.join("SKILL.md"), HEAD_BYTES).unwrap_or_default()
+    };
+    let (front, _) = parse_frontmatter(&head);
+    let description = front
+        .str("description")
+        .map(|d| {
+            truncate(
+                &d.split_whitespace().collect::<Vec<_>>().join(" "),
+                MAX_DESCRIPTION,
+            )
+        })
+        .filter(|d| !d.is_empty());
+    let (files, truncated) = if linked { (0, false) } else { count_files(dir) };
+    let mut facts = vec![ImportFact::new("Source", source.label.clone())];
+    if let Some(origin) = &source.origin {
+        facts.push(ImportFact::new(
+            "Origin",
+            super::projects::strip_credentials(origin),
+        ));
+    }
+    facts.push(ImportFact::new("Format", "SKILL.md"));
+    facts.push(ImportFact::new(
+        "Files",
+        if truncated {
+            format!("{files}+")
+        } else {
+            files.to_string()
+        },
+    ));
+    if let Some(description) = description {
+        facts.push(ImportFact::new("Description", description));
+    }
+    let member = front
+        .str("name")
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .unwrap_or(name)
+        .to_owned();
+    let mut notes = Vec::new();
+    if member != name {
+        notes.push(ImportNote::info(format!(
+            "SKILL.md names it `{member}`; that is the name it has in a plugin"
+        )));
+    }
+    Some(SourceItem {
+        id: ImportItemId::new(format!("skill:{}/{name}", source.id)),
+        kind: ImportItemKind::Skill,
+        name: name.to_owned(),
+        group: Some(source.label.clone()),
+        facts,
+        notes,
+        selected: true,
+        unavailable: linked.then(|| {
+            "The skill is (or sits in) a symbolic link, which fleet does not follow".to_owned()
+        }),
+        intent: Intent::Skill(SkillIntent {
+            plugin: wrapper_plugin(&source.id),
+            plugin_description: format!("Skills imported from Canopy ({})", source.label),
+            skill: name.to_owned(),
+            member,
+            dir: dir.to_path_buf(),
+        }),
+    })
+}
+
+fn truncate(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_owned();
+    }
+    let mut out: String = text.chars().take(max.saturating_sub(1)).collect();
+    out.push('\u{2026}');
+    out
+}
+
+/// Regular files under `dir`, bounded; the flag says the bound was hit.
+fn count_files(dir: &Path) -> (usize, bool) {
+    let mut count = 0usize;
+    let mut seen = 0usize;
+    let mut stack = vec![(dir.to_path_buf(), 0usize)];
+    while let Some((current, depth)) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&current) else {
+            continue;
+        };
+        for entry in entries.filter_map(Result::ok) {
+            seen += 1;
+            if seen > MAX_COUNTED_ENTRIES {
+                return (count, true);
+            }
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_file() {
+                count += 1;
+            } else if kind.is_dir() && depth < MAX_COUNT_DEPTH {
+                stack.push((entry.path(), depth + 1));
+            }
+        }
+    }
+    (count, false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_ids_follow_canopys_derivation() {
+        assert_eq!(derive_source_id("github", "o/r"), "github:o:r");
+        assert_eq!(derive_source_id("local", "/a/b"), "local:_a_b");
+        assert_eq!(source_label("github:o:r", "github"), "GitHub o/r");
+        assert_eq!(source_label("custom:app", "custom"), "Your own skills");
+        assert_eq!(source_label("local:_a", "local"), "A local folder");
+    }
+
+    #[test]
+    fn wrapper_plugins_are_named_after_their_source() {
+        assert_eq!(wrapper_plugin("custom:app"), "canopy-custom-skills");
+        assert_eq!(
+            wrapper_plugin("github:acme:workflow"),
+            "canopy-skills-acme-workflow"
+        );
+        assert!(wrapper_plugin("???").starts_with("canopy-skills-"));
+    }
+
+    #[test]
+    fn wrapper_plugin_names_are_injective() {
+        let ids = [
+            "github:a:b-c",
+            "github:a-b:c",
+            "github:a:b:c",
+            "github:A:b-c",
+            "local:_a_b",
+            "local:a-b",
+            "url:a-b",
+            "github:a:b",
+            "a:b",
+            "custom:app",
+            "???",
+            "!!!",
+        ];
+        let names: std::collections::HashSet<String> =
+            ids.iter().map(|id| wrapper_plugin(id)).collect();
+        assert_eq!(names.len(), ids.len(), "{names:?}");
+        let long = wrapper_plugin(&format!("github:{}:{}", "o".repeat(80), "r".repeat(80)));
+        assert!(long.len() <= 80, "{long}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_skills_are_listed_as_unavailable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let source = root.join("skills/github:o:r");
+        let real = root.join("elsewhere/real");
+        fs::create_dir_all(&real).unwrap();
+        fs::write(real.join("SKILL.md"), "body").unwrap();
+        fs::create_dir_all(source.join("plain")).unwrap();
+        fs::write(source.join("plain/SKILL.md"), "body").unwrap();
+        std::os::unix::fs::symlink(&real, source.join("linked")).unwrap();
+        let mut notes = Notes::default();
+        let items = scan(root, &mut notes);
+        let by_name = |n: &str| items.iter().find(|i| i.name == n).unwrap();
+        assert!(by_name("plain").unavailable.is_none());
+        assert!(
+            by_name("linked")
+                .unavailable
+                .as_deref()
+                .is_some_and(|why| why.contains("symbolic link"))
+        );
+    }
+
+    #[test]
+    fn windows_escapes_are_decoded() {
+        assert_eq!(percent_decode("github%3Ao%3Ar"), "github:o:r");
+        assert_eq!(percent_decode("github:o:r"), "github:o:r");
+        assert_eq!(percent_decode("100%"), "100%");
+    }
+
+    #[test]
+    fn skill_names_must_be_plain() {
+        assert!(valid_skill_name("my-skill_2.0"));
+        for bad in ["", ".hidden", "a b", "a/b", &"x".repeat(65)] {
+            assert!(!valid_skill_name(bad), "{bad}");
+        }
+    }
+}

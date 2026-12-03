@@ -1,0 +1,49 @@
+[package]
+build = "../../scripts/build-id.rs"
+name = "fleetd"
+description = "The fleet daemon."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+fleet-core.workspace = true
+fleet-daemon.workspace = true
+fleet-client.workspace = true
+fleet-mcp.workspace = true
+fleet-protocol.workspace = true
+fleet-remote.workspace = true
+fleet-relay.workspace = true
+fleet-oauth.workspace = true
+parking_lot.workspace = true
+fleet-harness.workspace = true
+fleet-harness-claude.workspace = true
+fleet-harness-acp.workspace = true
+fleet-harness-codex.workspace = true
+fleet-proc.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+compact_str.workspace = true
+rustix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+# tests/drills.rs: state checks after a SIGKILL, and the stalled-socket drill
+# (fleet-core, a normal dependency, is used there too).
+fleet-daemon = { workspace = true, features = ["test-support"] }
+fleet-harness-acp = { workspace = true, features = ["test-support"] }
+fleet-relay = { workspace = true, features = ["testing"] }
+futures.workspace = true
+rusqlite.workspace = true
+tempfile = { package = "fleet-test-tempdir", path = "../../tests/support" }
+
+[lints]
+workspace = true

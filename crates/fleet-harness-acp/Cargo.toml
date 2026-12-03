@@ -1,0 +1,57 @@
+[package]
+name = "fleet-harness-acp"
+description = "Agent Client Protocol (ACP) harness."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[features]
+# Opt-in ignored-only targets; CI clippy checks them without running them.
+live = []
+test-support = []
+
+[dependencies]
+fleet-core.workspace = true
+fleet-harness.workspace = true
+fleet-plugins.workspace = true
+rustix.workspace = true
+fleet-proc.workspace = true
+agent-client-protocol = { workspace = true, features = ["unstable_end_turn_token_usage", "unstable_session_fork"] }
+async-trait.workspace = true
+compact_str.workspace = true
+futures.workspace = true
+jiff.workspace = true
+iri-string = "0.7.14"
+num-bigint = "0.4.8"
+parking_lot.workspace = true
+regex-automata = { version = "0.4", default-features = false, features = ["std", "meta", "perf", "unicode", "hybrid", "nfa-backtrack", "dfa-onepass"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+time = { version = "0.3.55", features = ["macros", "parsing"] }
+tokio = { workspace = true, features = ["io-std"] }
+tokio-util.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+fleet-harness-acp = { path = ".", features = ["test-support"] }
+fleet-store.workspace = true
+tempfile = { package = "fleet-test-tempdir", path = "../../tests/support" }
+tokio = { workspace = true, features = ["test-util"] }
+tracing-subscriber.workspace = true
+
+[[bin]]
+name = "fleet-acp-mock-agent"
+path = "tests/support/mock_agent.rs"
+test = false
+doc = false
+
+[[test]]
+name = "live"
+required-features = ["live"]
+
+[lints]
+workspace = true

@@ -1,0 +1,53 @@
+{
+  "version": 1,
+  "servers": [
+    {
+      "id": "search-tool",
+      "name": "search-tool",
+      "description": "",
+      "type": "command",
+      "configs": [],
+      "updatedAt": "x"
+    },
+    {
+      "id": "remote-oauth",
+      "name": "remote-oauth",
+      "description": "",
+      "type": "command",
+      "configs": [],
+      "updatedAt": "x"
+    },
+    {
+      "id": "headers-demo",
+      "name": "headers-demo",
+      "description": "",
+      "type": "command",
+      "configs": [],
+      "updatedAt": "x"
+    },
+    {
+      "id": "broken",
+      "name": "broken",
+      "description": "",
+      "type": "command",
+      "configs": [],
+      "updatedAt": "x"
+    },
+    {
+      "id": "ghost",
+      "name": "ghost",
+      "description": "",
+      "type": "command",
+      "configs": [],
+      "updatedAt": "x"
+    },
+    {
+      "id": "../escape",
+      "name": "../escape",
+      "description": "",
+      "type": "command",
+      "configs": [],
+      "updatedAt": "x"
+    }
+  ]
+}

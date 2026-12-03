@@ -1,0 +1,2 @@
+ALTER TABLE turns ADD COLUMN token_usage TEXT;
+ALTER TABLE turns ADD COLUMN token_usage_inherited INTEGER NOT NULL DEFAULT 0;

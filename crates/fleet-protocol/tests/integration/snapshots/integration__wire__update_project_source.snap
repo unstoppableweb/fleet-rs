@@ -1,0 +1,11 @@
+---
+source: crates/fleet-protocol/tests/integration/wire.rs
+expression: changed
+---
+{
+  "method": "update_project",
+  "params": {
+    "id": "prj_00000000000000000000000104",
+    "source": "https://example.com/demo.git"
+  }
+}

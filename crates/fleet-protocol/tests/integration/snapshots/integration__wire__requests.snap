@@ -1,0 +1,142 @@
+---
+source: crates/fleet-protocol/tests/integration/wire.rs
+expression: "lines.join(\"\\n\")"
+---
+{"type":"request","data":{"id":0,"body":{"method":"ping"}}}
+{"type":"request","data":{"id":1,"body":{"method":"daemon_status"}}}
+{"type":"request","data":{"id":2,"body":{"method":"shutdown"}}}
+{"type":"request","data":{"id":3,"body":{"method":"subscribe","params":{"filter":{"projects":["prj_00000000000000000000000104"],"sessions":["ses_0000000000000000000000030c"],"include_deltas":true,"include_commands":true,"topics":{"sessions":true,"projects":false,"worktrees":true}},"after":{"epoch":3,"seq":77}}}}}
+{"type":"request","data":{"id":4,"body":{"method":"unsubscribe","params":{"sub":5}}}}
+{"type":"request","data":{"id":5,"body":{"method":"list_projects","params":{"page":{"limit":50}}}}}
+{"type":"request","data":{"id":6,"body":{"method":"add_project","params":{"name":"demo","source":{"kind":"local","path":"/src/demo"},"default_branch":"main","background":true}}}}
+{"type":"request","data":{"id":7,"body":{"method":"retry_project","params":{"id":"prj_00000000000000000000000104"}}}}
+{"type":"request","data":{"id":8,"body":{"method":"remove_project","params":{"id":"prj_00000000000000000000000104"}}}}
+{"type":"request","data":{"id":9,"body":{"method":"update_project","params":{"id":"prj_00000000000000000000000104","source":"https://example.com/demo.git","local_repo":"/src/demo","reuse":{"warm_pool":4,"keep":["references/"]}}}}}
+{"type":"request","data":{"id":10,"body":{"method":"list_worktrees","params":{"project":"prj_00000000000000000000000104","page":{"limit":10,"after":"cur"},"pinned":true}}}}
+{"type":"request","data":{"id":11,"body":{"method":"create_worktree","params":{"project":"prj_00000000000000000000000104","slug":"fern-a1b2","base_ref":"main"}}}}
+{"type":"request","data":{"id":12,"body":{"method":"recycle_worktree","params":{"id":"wt_00000000000000000000000208","recyclable":false,"force":true}}}}
+{"type":"request","data":{"id":13,"body":{"method":"reuse_worktree","params":{"project":"prj_00000000000000000000000104","worktree":"wt_00000000000000000000000208","base_ref":"main","branch":"feature/next","label":"Next task","create_if_none":true,"force":true}}}}
+{"type":"request","data":{"id":14,"body":{"method":"worktree_hints","params":{"project":"prj_00000000000000000000000104"}}}}
+{"type":"request","data":{"id":15,"body":{"method":"remove_worktree","params":{"id":"wt_00000000000000000000000208","force":true}}}}
+{"type":"request","data":{"id":16,"body":{"method":"refresh_worktree_status","params":{"ids":["wt_00000000000000000000000208"]}}}}
+{"type":"request","data":{"id":17,"body":{"method":"discover_worktrees","params":{"project":"prj_00000000000000000000000104"}}}}
+{"type":"request","data":{"id":18,"body":{"method":"attach_worktree","params":{"project":"prj_00000000000000000000000104","path":"/src/demo-feature","slug":"feature"}}}}
+{"type":"request","data":{"id":19,"body":{"method":"attach_worktrees","params":{"project":"prj_00000000000000000000000104","paths":["/src/demo-feature","/src/demo-fix"]}}}}
+{"type":"request","data":{"id":20,"body":{"method":"detach_worktree","params":{"id":"wt_00000000000000000000000208","force":false}}}}
+{"type":"request","data":{"id":21,"body":{"method":"list_sessions","params":{"filter":{"project":"prj_00000000000000000000000104","states":["idle","running"],"title_contains":"bug","pinned":true},"page":{"limit":100}}}}}
+{"type":"request","data":{"id":22,"body":{"method":"get_session","params":{"id":"ses_0000000000000000000000030c"}}}}
+{"type":"request","data":{"id":23,"body":{"method":"create_session","params":{"harness":{"kind":"codex"},"worktree":"wt_00000000000000000000000208","cwd":"/tmp/x","model":"gpt","reasoning_effort":"xhigh","speed":"fast","permission_mode":"accept_edits","endpoint":"ep_0000000000000000000000070s","title":"t","initial_prompt":{"content":[{"type":"text","text":"go"}]},"no_endpoint":true}}}}
+{"type":"request","data":{"id":137,"body":{"method":"create_session_with_turn","params":{"harness":{"kind":"codex"},"worktree":"wt_00000000000000000000000208","cwd":"/tmp/x","model":"gpt","reasoning_effort":"xhigh","speed":"fast","permission_mode":"accept_edits","endpoint":"ep_0000000000000000000000070s","title":"t","initial_prompt":{"content":[{"type":"text","text":"go"}]},"no_endpoint":true}}}}
+{"type":"request","data":{"id":138,"body":{"method":"create_session_with_turn_and_subscribe","params":{"harness":{"kind":"codex"},"worktree":"wt_00000000000000000000000208","cwd":"/tmp/x","model":"gpt","reasoning_effort":"xhigh","speed":"fast","permission_mode":"accept_edits","endpoint":"ep_0000000000000000000000070s","title":"t","initial_prompt":{"content":[{"type":"text","text":"go"}]},"no_endpoint":true}}}}
+{"type":"request","data":{"id":24,"body":{"method":"send_turn","params":{"session":"ses_0000000000000000000000030c","input":{"content":[{"type":"text","text":"hi"}]},"source_label":"fleet board"}}}}
+{"type":"request","data":{"id":25,"body":{"method":"steer","params":{"session":"ses_0000000000000000000000030c","input":{"content":[{"type":"text","text":"left"}]}}}}}
+{"type":"request","data":{"id":26,"body":{"method":"interrupt","params":{"session":"ses_0000000000000000000000030c","scope":"tree"}}}}
+{"type":"request","data":{"id":27,"body":{"method":"respond_approval","params":{"session":"ses_0000000000000000000000030c","request":"req_0000000000000000000000060o","decision":{"decision":"selected","option":"allow","effect":"allow_once"}}}}}
+{"type":"request","data":{"id":28,"body":{"method":"park_session","params":{"id":"ses_0000000000000000000000030c"}}}}
+{"type":"request","data":{"id":29,"body":{"method":"stop_session","params":{"id":"ses_0000000000000000000000030c"}}}}
+{"type":"request","data":{"id":30,"body":{"method":"get_transcript","params":{"session":"ses_0000000000000000000000030c","page":{"limit":100},"before":"41"}}}}
+{"type":"request","data":{"id":31,"body":{"method":"update_session","params":{"id":"ses_0000000000000000000000030c","title":"renamed","hidden":true,"tab_order":2,"pinned":true,"focus":true}}}}
+{"type":"request","data":{"id":32,"body":{"method":"update_session_settings","params":{"id":"ses_0000000000000000000000030c","model":"opus","reasoning_effort":null,"speed":"fast"}}}}
+{"type":"request","data":{"id":33,"body":{"method":"reorder_tabs","params":{"worktree":"wt_00000000000000000000000208","sessions":["ses_0000000000000000000000030c"]}}}}
+{"type":"request","data":{"id":34,"body":{"method":"move_project","params":{"project":"prj_00000000000000000000000104","anchor":"prj_00000000000000000000000108","place":"before"}}}}
+{"type":"request","data":{"id":35,"body":{"method":"move_worktree","params":{"worktree":"wt_00000000000000000000000208","anchor":"wt_0000000000000000000000020c","place":"after"}}}}
+{"type":"request","data":{"id":36,"body":{"method":"move_session","params":{"session":"ses_0000000000000000000000030c","anchor":"ses_0000000000000000000000030g","place":"before"}}}}
+{"type":"request","data":{"id":37,"body":{"method":"open_session","params":{"session":"ses_0000000000000000000000030c","tail":200,"include_deltas":true,"include_commands":true}}}}
+{"type":"request","data":{"id":38,"body":{"method":"list_delegations","params":{"parent":"ses_0000000000000000000000030c","page":{"limit":100}}}}}
+{"type":"request","data":{"id":39,"body":{"method":"get_blob","params":{"blob":"sha256:abcd","offset":65536,"limit":0}}}}
+{"type":"request","data":{"id":40,"body":{"method":"get_session_detail","params":{"id":"ses_0000000000000000000000030c"}}}}
+{"type":"request","data":{"id":41,"body":{"method":"list_harnesses"}}}
+{"type":"request","data":{"id":42,"body":{"method":"list_endpoints"}}}
+{"type":"request","data":{"id":43,"body":{"method":"put_endpoint","params":{"profile":{"id":"ep_0000000000000000000000070s","name":"cpa","api":"anthropic","base_url":"http://127.0.0.1:8317","auth":{"kind":"bearer","secret":"env:CPA_KEY"},"compat":{"disable_betas":false,"disable_prompt_caching":false,"no_inline_tools":false},"via":"gateway"}}}}}
+{"type":"request","data":{"id":44,"body":{"method":"remove_endpoint","params":{"id":"ep_0000000000000000000000070s"}}}}
+{"type":"request","data":{"id":45,"body":{"method":"test_endpoint","params":{"id":"ep_0000000000000000000000070s"}}}}
+{"type":"request","data":{"id":46,"body":{"method":"get_session_route","params":{"id":"ses_0000000000000000000000030c"}}}}
+{"type":"request","data":{"id":47,"body":{"method":"list_plugins"}}}
+{"type":"request","data":{"id":48,"body":{"method":"add_plugin","params":{"source":{"kind":"git","url":"https://example.com/plugins.git","rev":"main","subdir":"plugins/ud-perf"}}}}}
+{"type":"request","data":{"id":49,"body":{"method":"remove_plugin","params":{"name":"ud-perf"}}}}
+{"type":"request","data":{"id":50,"body":{"method":"add_marketplace","params":{"source":{"kind":"path","path":"/src/agent-plugins"},"only":["ud-perf"]}}}}
+{"type":"request","data":{"id":51,"body":{"method":"preview_marketplace","params":{"source":{"kind":"path","path":"/src/agent-plugins"}}}}}
+{"type":"request","data":{"id":52,"body":{"method":"update_plugin","params":{"name":"ud-perf"}}}}
+{"type":"request","data":{"id":53,"body":{"method":"list_plugin_usage"}}}
+{"type":"request","data":{"id":54,"body":{"method":"get_session_plugins","params":{"session":"ses_0000000000000000000000030c"}}}}
+{"type":"request","data":{"id":55,"body":{"method":"set_session_plugins","params":{"session":"ses_0000000000000000000000030c","enabled_plugins":["ud-perf"],"disabled_skills":[{"plugin":"ud-perf","skill":"memory-audit"}]}}}}
+{"type":"request","data":{"id":56,"body":{"method":"update_session_plugins","params":{"session":"ses_0000000000000000000000030c","patch":{"enable":["ud-perf"],"disable":[],"enable_skills":[],"disable_skills":[{"plugin":"ud-perf","skill":"memory-audit"}]}}}}}
+{"type":"request","data":{"id":57,"body":{"method":"get_project_plugins","params":{"project":"prj_00000000000000000000000104"}}}}
+{"type":"request","data":{"id":58,"body":{"method":"set_project_plugins","params":{"project":"prj_00000000000000000000000104","selection":{"enabled":["ud-perf"],"disabled_skills":[{"plugin":"ud-perf","skill":"memory-audit"}]}}}}}
+{"type":"request","data":{"id":59,"body":{"method":"update_project_plugins","params":{"project":"prj_00000000000000000000000104","patch":{"enable":["ud-perf"],"disable":[],"enable_skills":[],"disable_skills":[{"plugin":"ud-perf","skill":"memory-audit"}]}}}}}
+{"type":"request","data":{"id":60,"body":{"method":"detect_imports","params":{"source":"canopy","extra_roots":["/home/me/.canopy-dev"]}}}}
+{"type":"request","data":{"id":61,"body":{"method":"scan_import","params":{"source":"canopy","root":"/home/me/.canopy"}}}}
+{"type":"request","data":{"id":62,"body":{"method":"apply_import","params":{"source":"canopy","root":"/home/me/.canopy","items":["project:demo","skill:custom:app/notes"],"options":{"attach_worktrees":true}}}}}
+{"type":"request","data":{"id":63,"body":{"method":"get_session_commands","params":{"session":"ses_0000000000000000000000030c"}}}}
+{"type":"request","data":{"id":64,"body":{"method":"resume_session","params":{"id":"ses_0000000000000000000000030c","scope":"tree"}}}}
+{"type":"request","data":{"id":65,"body":{"method":"update_worktree","params":{"id":"wt_00000000000000000000000208","label":"Fix login","pinned":false}}}}
+{"type":"request","data":{"id":66,"body":{"method":"stage_attachment","params":{"session":"ses_0000000000000000000000030c","name":"Screenshot 1.png","data":[137,80,78,71]}}}}
+{"type":"request","data":{"id":67,"body":{"method":"get_claude_setting_sources"}}}
+{"type":"request","data":{"id":68,"body":{"method":"set_claude_setting_sources","params":{"sources":{"project":true,"local":true}}}}}
+{"type":"request","data":{"id":69,"body":{"method":"get_limits"}}}
+{"type":"request","data":{"id":70,"body":{"method":"set_limits","params":{"changes":[{"key":"max_tree_concurrency","value":128},{"key":"max_delegation_depth","value":null}]}}}}
+{"type":"request","data":{"id":71,"body":{"method":"get_on_restart"}}}
+{"type":"request","data":{"id":72,"body":{"method":"set_on_restart","params":{"on_restart":"manual"}}}}
+{"type":"request","data":{"id":73,"body":{"method":"resume_interrupted","params":{"sessions":["ses_00000000000000000000002uak"],"continue_turns":false,"cause":"usage_limit"}}}}
+{"type":"request","data":{"id":74,"body":{"method":"dismiss_interrupted","params":{"all":true}}}}
+{"type":"request","data":{"id":75,"body":{"method":"get_account_proxy"}}}
+{"type":"request","data":{"id":76,"body":{"method":"set_account_proxy","params":{"url":"http://127.0.0.1:8317","key":"env:CPA_KEY"}}}}
+{"type":"request","data":{"id":77,"body":{"method":"test_account_proxy"}}}
+{"type":"request","data":{"id":78,"body":{"method":"remove_account_proxy"}}}
+{"type":"request","data":{"id":79,"body":{"method":"list_queued_delegations","params":{"page":{"limit":100}}}}}
+{"type":"request","data":{"id":80,"body":{"method":"list_mcp_servers"}}}
+{"type":"request","data":{"id":81,"body":{"method":"get_mcp_server","params":{"name":"sample-mcp"}}}}
+{"type":"request","data":{"id":82,"body":{"method":"put_mcp_server","params":{"config":{"name":"sample-mcp","description":"Sample MCP server","transport":{"kind":"http","url":"https://mcp.example.com/mcp","headers":[["x-api-key",{"kind":"unset"}]]},"auth":{"kind":"none"},"source":{"kind":"user"}},"expected_revision":3}}}}
+{"type":"request","data":{"id":83,"body":{"method":"remove_mcp_server","params":{"name":"sample-mcp"}}}}
+{"type":"request","data":{"id":84,"body":{"method":"set_mcp_server_secret","params":{"name":"sample-mcp","slot":{"kind":"header","name":"x-api-key"},"value":"","expected_revision":4}}}}
+{"type":"request","data":{"id":85,"body":{"method":"clear_mcp_server_secret","params":{"name":"sample-mcp","slot":{"kind":"header","name":"x-api-key"},"expected_revision":4}}}}
+{"type":"request","data":{"id":86,"body":{"method":"list_mcp_server_usage","params":{"name":"docs"}}}}
+{"type":"request","data":{"id":87,"body":{"method":"start_mcp_sign_in","params":{"name":"docs"}}}}
+{"type":"request","data":{"id":88,"body":{"method":"wait_mcp_sign_in","params":{"attempt":"msi_00000000000000000000000914"}}}}
+{"type":"request","data":{"id":89,"body":{"method":"finish_mcp_sign_in","params":{"attempt":"msi_00000000000000000000000914","callback_url":"http://127.0.0.1:3118/callback?code=example&state=example"}}}}
+{"type":"request","data":{"id":90,"body":{"method":"cancel_mcp_sign_in","params":{"attempt":"msi_00000000000000000000000914"}}}}
+{"type":"request","data":{"id":91,"body":{"method":"mcp_sign_out","params":{"name":"docs"}}}}
+{"type":"request","data":{"id":110,"body":{"method":"get_canopy_account"}}}
+{"type":"request","data":{"id":116,"body":{"method":"refresh_canopy_account"}}}
+{"type":"request","data":{"id":117,"body":{"method":"set_canopy_telemetry","params":{"turn_signal":true}}}}
+{"type":"request","data":{"id":118,"body":{"method":"set_canopy_ingest","params":{"ingest":true}}}}
+{"type":"request","data":{"id":111,"body":{"method":"start_canopy_sign_in"}}}
+{"type":"request","data":{"id":112,"body":{"method":"wait_canopy_sign_in","params":{"attempt":"csi_00000000000000000000000a18"}}}}
+{"type":"request","data":{"id":113,"body":{"method":"finish_canopy_sign_in","params":{"attempt":"csi_00000000000000000000000a18","callback_url":"http://127.0.0.1:4118/callback?code=example&state=example"}}}}
+{"type":"request","data":{"id":114,"body":{"method":"cancel_canopy_sign_in","params":{"attempt":"csi_00000000000000000000000a18"}}}}
+{"type":"request","data":{"id":115,"body":{"method":"canopy_sign_out","params":null}}}
+{"type":"request","data":{"id":92,"body":{"method":"fork_session","params":{"id":"ses_0000000000000000000000030c"}}}}
+{"type":"request","data":{"id":93,"body":{"method":"compact_session","params":{"id":"ses_0000000000000000000000030c","instructions":"keep the plan","confirm":true,"observe":true}}}}
+{"type":"request","data":{"id":130,"body":{"method":"repair_compaction_marker","params":{"session":"ses_0000000000000000000000030c","apply":"00000000-0000-0000-0000-000000000102"}}}}
+{"type":"request","data":{"id":94,"body":{"method":"update_session_endpoint","params":{"id":"ses_0000000000000000000000030c","endpoint":null}}}}
+{"type":"request","data":{"id":95,"body":{"method":"schedule_send","params":{"session":"ses_0000000000000000000000030c","input":{"content":[{"type":"text","text":"check the build"}]},"options":{"if_state":["running"],"steer":true},"due_at":1700000000000}}}}
+{"type":"request","data":{"id":96,"body":{"method":"list_scheduled_sends","params":{"session":"ses_0000000000000000000000030c","states":["pending"],"page":{"limit":100}}}}}
+{"type":"request","data":{"id":97,"body":{"method":"get_scheduled_send","params":{"id":"sch_00000000000000000000000914"}}}}
+{"type":"request","data":{"id":98,"body":{"method":"update_scheduled_send","params":{"id":"sch_00000000000000000000000914","due_at":1700000000000,"text":"check it again","expected_revision":3}}}}
+{"type":"request","data":{"id":99,"body":{"method":"cancel_scheduled_send","params":{"id":"sch_00000000000000000000000914"}}}}
+{"type":"request","data":{"id":100,"body":{"method":"get_worktree_base","params":{"id":"wt_00000000000000000000000208"}}}}
+{"type":"request","data":{"id":101,"body":{"method":"set_worktree_base","params":{"id":"wt_00000000000000000000000208","base_branch":"feature/parent"}}}}
+{"type":"request","data":{"id":102,"body":{"method":"get_usage_resume"}}}
+{"type":"request","data":{"id":103,"body":{"method":"set_usage_resume","params":{"enabled":false}}}}
+{"type":"request","data":{"id":119,"body":{"method":"list_worktree_groups","params":{"project":"prj_00000000000000000000000104"}}}}
+{"type":"request","data":{"id":120,"body":{"method":"set_worktree_group","params":{"worktree":"wt_00000000000000000000000208","group":"In Progress","position":{"anchor":{"worktree":"wt_00000000000000000000000208"},"place":"after"}}}}}
+{"type":"request","data":{"id":121,"body":{"method":"update_worktree_group","params":{"project":"prj_00000000000000000000000104","group":"In Progress","label":"Almost done","color":"categorical_4","retain":false}}}}
+{"type":"request","data":{"id":122,"body":{"method":"remove_worktree_group","params":{"project":"prj_00000000000000000000000104","group":"grp_00000000000000000000000c1g","ungroup":true}}}}
+{"type":"request","data":{"id":123,"body":{"method":"move_worktree_group","params":{"group":"grp_00000000000000000000000c1g","anchor":{"group":"grp_00000000000000000000000c1g"},"place":"before"}}}}
+{"type":"request","data":{"id":124,"body":{"method":"open_canopy_web","params":{"path":"/projects/demo"}}}}
+{"type":"request","data":{"id":125,"body":{"method":"get_session_usage","params":{"session":"ses_0000000000000000000000030c","page":{"limit":100}}}}}
+{"type":"request","data":{"id":104,"body":{"method":"get_remote_control"}}}
+{"type":"request","data":{"id":105,"body":{"method":"set_remote_control","params":{"enabled":true,"name":"Office fleet"}}}}
+{"type":"request","data":{"id":106,"body":{"method":"decide_remote_pairing","params":{"request":"pairing_1","approve":true}}}}
+{"type":"request","data":{"id":107,"body":{"method":"remove_remote_device","params":{"device":"device_1"}}}}
+{"type":"request","data":{"id":108,"body":{"method":"disconnect_remote_session","params":{"session":"session_1"}}}}
+{"type":"request","data":{"id":126,"body":{"method":"open_remote_pairing"}}}
+{"type":"request","data":{"id":127,"body":{"method":"close_remote_pairing"}}}
+{"type":"request","data":{"id":128,"body":{"method":"reaffirm_model_choice","params":{"id":"ses_0000000000000000000000030c","revision":"req_0000000000000000000000060o"}}}}
+{"type":"request","data":{"id":129,"body":{"method":"list_delegation_delivery","params":{"parent":"ses_0000000000000000000000030c","page":{"limit":100}}}}}
+{"type":"request","data":{"id":131,"body":{"method":"fork_fresh_history","params":{"id":"ses_0000000000000000000000030c"}}}}
+{"type":"request","data":{"id":132,"body":{"method":"preview_dispatch_repair","params":{"session":"ses_0000000000000000000000030c"}}}}
+{"type":"request","data":{"id":133,"body":{"method":"repair_dispatch","params":{"challenge":"req_00000000000000000000000a18","session":"ses_0000000000000000000000030c","turn":"turn_0000000000000000000000040g"}}}}
+{"type":"request","data":{"id":134,"body":{"method":"get_dispatch_repair_outcome","params":{"session":"ses_0000000000000000000000030c","turn":"turn_0000000000000000000000040g","attempt":"req_0000000000000000000000060o"}}}}
+{"type":"request","data":{"id":135,"body":{"method":"repair_acp_binding","params":{"id":"ses_0000000000000000000000030c"}}}}
+{"type":"request","data":{"id":136,"body":{"method":"acp_fences","params":{}}}}

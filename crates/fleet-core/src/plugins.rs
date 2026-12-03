@@ -1,0 +1,659 @@
+//! Plugin catalog entries and per-session / per-project plugin selections.
+//!
+//! The *catalog* is the set of plugins the daemon ingested (`AddPlugin`); a
+//! *selection* says which of them a session (or a project's default) has
+//! switched on, and which of their individual skills are switched off again.
+//! Nothing here touches the disk: the content-addressed roots, projections and
+//! injection plans live in `fleet-plugins`.
+//!
+//! A plugin is addressed by its manifest `name`. A *skill* is addressed by
+//! [`SkillRef`] (`plugin:skill`); the `skill` part names a skill, a command or
+//! an agent of the plugin (commands and agents are skills in Codex's layout,
+//! so one vocabulary toggles all three).
+
+use std::fmt;
+use std::path::PathBuf;
+use std::str::FromStr;
+
+use compact_str::CompactString;
+use serde::{Deserialize, Serialize};
+
+use crate::time::Timestamp;
+use crate::{ProjectId, SessionId};
+
+/// Longest plugin or skill name accepted.
+pub const MAX_NAME_LEN: usize = 128;
+
+/// Most plugins one selection may enable.
+pub const MAX_ENABLED_PLUGINS: usize = 256;
+
+/// Most managed MCP servers one selection may enable.
+pub const MAX_ENABLED_MCP_SERVERS: usize = 64;
+
+/// Most disabled-skill entries one selection may carry.
+pub const MAX_DISABLED_SKILLS: usize = 4096;
+
+/// Where a catalog plugin was read from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PluginSource {
+    /// A directory on the daemon's machine.
+    Path {
+        /// The directory (the plugin root, or a repository holding one).
+        path: PathBuf,
+        /// The chosen local directory, or the marketplace root containing
+        /// `path`. An update checks each folder below it without following a
+        /// link. `None` is an add request with no explicit root or a legacy
+        /// catalog entry.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        root: Option<PathBuf>,
+    },
+    /// A git repository (cloned into a scratch directory, then ingested).
+    Git {
+        /// Clone URL.
+        url: String,
+        /// Branch, tag or commit; `None` = the remote's default.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rev: Option<String>,
+        /// Plugin directory inside the repository; `None` = the repository root.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subdir: Option<String>,
+    },
+}
+
+impl fmt::Display for PluginSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Path { path, .. } => write!(f, "{}", path.display()),
+            Self::Git { url, rev, subdir } => {
+                f.write_str(url)?;
+                if let Some(rev) = rev {
+                    write!(f, "@{rev}")?;
+                }
+                if let Some(subdir) = subdir {
+                    write!(f, "#{subdir}")?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// The on-disk layout a plugin was authored in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginLayoutKind {
+    /// `.claude-plugin/plugin.json`.
+    Claude,
+    /// `.codex-plugin/plugin.json`.
+    Codex,
+    /// agent-plugins `plugin.yaml` source layout.
+    Source,
+}
+
+impl fmt::Display for PluginLayoutKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Source => "source",
+        })
+    }
+}
+
+/// One skill, command or agent a plugin provides.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginMember {
+    /// Name (what [`SkillRef::skill`] refers to).
+    pub name: CompactString,
+    /// One-line description from the front matter; empty when absent.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+}
+
+/// An MCP server a plugin declares. Never carries the command, URL, env or
+/// headers: those can hold secrets and stay inside the daemon.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginMcpServer {
+    /// Server name.
+    pub name: CompactString,
+    /// `stdio`, `http` or `sse`.
+    pub transport: CompactString,
+}
+
+/// What a plugin provides, as read from its manifest and files.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PluginInventory {
+    /// Skills (`skills/<name>/SKILL.md`), sorted by name.
+    pub skills: Vec<PluginMember>,
+    /// Commands (`commands/*.md`).
+    pub commands: Vec<PluginMember>,
+    /// Agents (`agents/*.md`).
+    pub agents: Vec<PluginMember>,
+    /// MCP servers (run by the daemon, never written into harness config).
+    pub mcp_servers: Vec<PluginMcpServer>,
+    /// Number of configured hooks (carried inert; hooks are not translated).
+    pub hooks: u32,
+}
+
+impl PluginInventory {
+    /// Whether the plugin has a skill, command or agent called `name`.
+    #[must_use]
+    pub fn has_member(&self, name: &str) -> bool {
+        self.skills
+            .iter()
+            .chain(&self.commands)
+            .chain(&self.agents)
+            .any(|m| m.name == name)
+    }
+
+    /// Every toggleable member name (skills, then commands, then agents),
+    /// without duplicates.
+    #[must_use]
+    pub fn member_names(&self) -> Vec<&str> {
+        let mut names: Vec<&str> = Vec::new();
+        for member in self.skills.iter().chain(&self.commands).chain(&self.agents) {
+            if !names.contains(&member.name.as_str()) {
+                names.push(&member.name);
+            }
+        }
+        names
+    }
+}
+
+/// A plugin in the daemon's catalog.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginEntry {
+    /// Owned by this fleetd build; updated with the daemon, never removed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub builtin: bool,
+    /// Catalog key: the manifest name.
+    pub name: CompactString,
+    /// Manifest version, if declared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// Manifest description, if declared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Where it was added from.
+    pub source: PluginSource,
+    /// Content id (hex SHA-256) of the stored canonical root.
+    pub root: String,
+    /// Claude, Codex and source layouts the stored root carries.
+    pub layouts: Vec<PluginLayoutKind>,
+    /// Whether the stored root also carries a native Antigravity layout.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub agy_layout: bool,
+    /// What it provides.
+    pub inventory: PluginInventory,
+    /// Non-fatal problems found while ingesting.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    /// When it was added (or last re-added).
+    pub added_at: Timestamp,
+}
+
+/// Most plugins one marketplace preview or `add_marketplace` handles.
+pub const MAX_MARKETPLACE_PLUGINS: usize = 256;
+
+/// Most session ids a [`PluginUsage`] lists (the total is always exact).
+pub const MAX_USAGE_SESSIONS: usize = 64;
+
+/// What adding a previewed plugin would do to the catalog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CatalogEffect {
+    /// No catalog plugin has this name: it would be added.
+    New,
+    /// A plugin of this name exists with exactly this content: adding it
+    /// changes nothing.
+    Unchanged,
+    /// A plugin of this name exists with other content: adding it replaces
+    /// the entry, and sessions that enabled it pick the new content up at
+    /// their next turn.
+    Replaces,
+    /// A newer daemon's effect this build does not know.
+    #[serde(other)]
+    Unknown,
+}
+
+/// One plugin a marketplace preview found, read but not yet stored.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginPreview {
+    /// Manifest name (the catalog key it would be added under).
+    pub name: CompactString,
+    /// Manifest version, if declared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// Manifest description, if declared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// The source the catalog would record for it (a marketplace's plugin is
+    /// a sub-directory of the marketplace's source).
+    pub source: PluginSource,
+    /// Claude, Codex and source layouts its files carry.
+    pub layouts: Vec<PluginLayoutKind>,
+    /// Whether its files also carry a native Antigravity layout.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub agy_layout: bool,
+    /// What it provides.
+    pub inventory: PluginInventory,
+    /// Non-fatal problems found while reading it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    /// What adding it would do.
+    pub effect: CatalogEffect,
+}
+
+/// A directory of a marketplace that looked like a plugin but could not be
+/// read as one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkippedPlugin {
+    /// The directory, relative to the marketplace's source.
+    pub path: String,
+    /// Why it is not a plugin (the message `add_plugin` would answer with).
+    pub reason: String,
+}
+
+/// What `add_marketplace` would find at a source, without storing anything.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarketplacePreview {
+    /// The readable plugins, in the order `add_marketplace` would add them.
+    pub plugins: Vec<PluginPreview>,
+    /// Directories that looked like plugins but were not readable.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<SkippedPlugin>,
+    /// The source holds more than [`MAX_MARKETPLACE_PLUGINS`] candidates; the
+    /// rest are ignored, as `add_marketplace` ignores them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+}
+
+/// The answer to `update_plugin`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginUpdate {
+    /// The catalog entry after the update (the old one when nothing changed
+    /// but the timestamp).
+    pub plugin: PluginEntry,
+    /// The source had different content than the catalog held. Sessions that
+    /// enabled the plugin pick the new content up at their next turn.
+    pub changed: bool,
+}
+
+/// Where one catalog plugin is selected. Answered by `list_plugin_usage`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginUsage {
+    /// The plugin's catalog name.
+    pub plugin: CompactString,
+    /// Projects whose default selection enables it.
+    pub projects: Vec<ProjectId>,
+    /// Sessions whose selection enables it: the newest
+    /// [`MAX_USAGE_SESSIONS`], newest first. `sessions_total` is exact.
+    pub sessions: Vec<SessionId>,
+    /// How many sessions enable it, ended ones included.
+    pub sessions_total: u32,
+    /// How many of those have a live harness right now.
+    pub sessions_live: u32,
+}
+
+impl PluginUsage {
+    /// Whether any project default or session selects the plugin.
+    #[must_use]
+    pub fn is_used(&self) -> bool {
+        !self.projects.is_empty() || self.sessions_total > 0
+    }
+}
+
+/// A skill, command or agent of a plugin.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct SkillRef {
+    /// Plugin name.
+    pub plugin: CompactString,
+    /// Skill, command or agent name.
+    pub skill: CompactString,
+}
+
+impl SkillRef {
+    /// A reference to `plugin:skill`.
+    #[must_use]
+    pub fn new(plugin: impl Into<CompactString>, skill: impl Into<CompactString>) -> Self {
+        Self {
+            plugin: plugin.into(),
+            skill: skill.into(),
+        }
+    }
+}
+
+impl fmt::Display for SkillRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}", self.plugin, self.skill)
+    }
+}
+
+/// `plugin:skill` did not parse.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("expected `<plugin>:<skill>`, got `{0}`")]
+pub struct SkillRefParseError(pub String);
+
+impl FromStr for SkillRef {
+    type Err = SkillRefParseError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.split_once(':') {
+            Some((plugin, skill)) if !plugin.is_empty() && !skill.is_empty() => {
+                Ok(Self::new(plugin, skill))
+            }
+            _ => Err(SkillRefParseError(s.to_owned())),
+        }
+    }
+}
+
+/// Enabled plugins and managed MCP servers, with individually disabled skills.
+///
+/// Skills default to on when their plugin is on. All lists are kept sorted
+/// and without duplicates ([`Self::normalize`]), so equal selections compare
+/// and hash equal. Disabled-skill entries survive switching their plugin off,
+/// so switching it back on restores the earlier skill choices.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PluginSelection {
+    /// Enabled managed MCP server names.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp_servers: Vec<CompactString>,
+    /// Enabled plugins (manifest names).
+    pub enabled: Vec<CompactString>,
+    /// Individually disabled skills.
+    pub disabled_skills: Vec<SkillRef>,
+}
+
+/// A change to a [`PluginSelection`]: applied in the order enable, disable,
+/// enable skills, disable skills.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PluginPatch {
+    /// Managed MCP servers to switch on.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub enable_mcp: Vec<CompactString>,
+    /// Managed MCP servers to switch off.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disable_mcp: Vec<CompactString>,
+    /// Plugins to switch on.
+    pub enable: Vec<CompactString>,
+    /// Plugins to switch off.
+    pub disable: Vec<CompactString>,
+    /// Skills to switch (back) on.
+    pub enable_skills: Vec<SkillRef>,
+    /// Skills to switch off.
+    pub disable_skills: Vec<SkillRef>,
+}
+
+impl PluginPatch {
+    /// Whether the patch changes nothing.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.enable_mcp.is_empty()
+            && self.disable_mcp.is_empty()
+            && self.enable.is_empty()
+            && self.disable.is_empty()
+            && self.enable_skills.is_empty()
+            && self.disable_skills.is_empty()
+    }
+}
+
+impl PluginSelection {
+    /// The empty selection: no plugins.
+    #[must_use]
+    pub fn none() -> Self {
+        Self::default()
+    }
+
+    /// A selection enabling `plugins` with no skill switched off.
+    #[must_use]
+    pub fn of(plugins: impl IntoIterator<Item = impl Into<CompactString>>) -> Self {
+        let mut selection = Self {
+            enabled: plugins.into_iter().map(Into::into).collect(),
+            disabled_skills: Vec::new(),
+            mcp_servers: Vec::new(),
+        };
+        selection.normalize();
+        selection
+    }
+
+    /// Sorts and de-duplicates all lists.
+    pub fn normalize(&mut self) {
+        self.mcp_servers.sort_unstable();
+        self.mcp_servers.dedup();
+        self.enabled.sort_unstable();
+        self.enabled.dedup();
+        self.disabled_skills.sort_unstable();
+        self.disabled_skills.dedup();
+    }
+
+    /// Whether `plugin` is switched on.
+    #[must_use]
+    pub fn is_enabled(&self, plugin: &str) -> bool {
+        self.enabled
+            .binary_search_by(|p| p.as_str().cmp(plugin))
+            .is_ok()
+    }
+
+    /// Whether `plugin:skill` is switched off.
+    #[must_use]
+    pub fn is_skill_disabled(&self, plugin: &str, skill: &str) -> bool {
+        self.disabled_skills
+            .iter()
+            .any(|s| s.plugin == plugin && s.skill == skill)
+    }
+
+    /// The names of `plugin`'s switched-off skills.
+    pub fn disabled_of<'a>(&'a self, plugin: &'a str) -> impl Iterator<Item = &'a str> + 'a {
+        self.disabled_skills
+            .iter()
+            .filter(move |s| s.plugin == plugin)
+            .map(|s| s.skill.as_str())
+    }
+
+    /// Applies `patch` and re-normalizes.
+    pub fn apply(&mut self, patch: &PluginPatch) {
+        self.mcp_servers.extend(patch.enable_mcp.iter().cloned());
+        self.mcp_servers.retain(|p| !patch.disable_mcp.contains(p));
+        self.enabled.extend(patch.enable.iter().cloned());
+        self.enabled.retain(|p| !patch.disable.contains(p));
+        self.disabled_skills
+            .retain(|s| !patch.enable_skills.contains(s));
+        self.disabled_skills
+            .extend(patch.disable_skills.iter().cloned());
+        self.normalize();
+    }
+
+    /// Checks the size bounds and name syntax (not catalog membership).
+    ///
+    /// # Errors
+    ///
+    /// A message naming the offending entry.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.mcp_servers.len() > MAX_ENABLED_MCP_SERVERS {
+            return Err(format!(
+                "a selection enables at most {MAX_ENABLED_MCP_SERVERS} MCP servers"
+            ));
+        }
+        for name in &self.mcp_servers {
+            if name.parse::<crate::mcp_servers::McpServerName>().is_err() {
+                return Err(format!("invalid MCP server name `{name}`"));
+            }
+        }
+        if self.enabled.len() > MAX_ENABLED_PLUGINS {
+            return Err(format!(
+                "a selection enables at most {MAX_ENABLED_PLUGINS} plugins"
+            ));
+        }
+        if self.disabled_skills.len() > MAX_DISABLED_SKILLS {
+            return Err(format!(
+                "a selection disables at most {MAX_DISABLED_SKILLS} skills"
+            ));
+        }
+        let names = self.enabled.iter().map(CompactString::as_str).chain(
+            self.disabled_skills
+                .iter()
+                .flat_map(|s| [s.plugin.as_str(), s.skill.as_str()]),
+        );
+        for name in names {
+            if name.is_empty() || name.len() > MAX_NAME_LEN || name.chars().any(char::is_control) {
+                return Err(format!("invalid plugin or skill name `{name}`"));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A stored selection: the choice plus how many times it changed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SelectionRecord {
+    /// The choice.
+    pub selection: PluginSelection,
+    /// Increases on every change of the choice (starts at 0 for the initial
+    /// selection a session was created with).
+    pub generation: u64,
+}
+
+/// A session's plugin selection and whether its harness has caught up.
+///
+/// Sent as the answer to the session-plugin requests, inside session detail,
+/// and as the `session_plugins` event whenever it changes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionPluginsInfo {
+    /// The session.
+    pub session: SessionId,
+    /// Its project (carried so subscription filtering needs no lookup).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<ProjectId>,
+    /// The selection the next turn will run with.
+    pub selection: PluginSelection,
+    /// Increases on every change of the selection.
+    pub generation: u64,
+    /// A live harness is still running an older selection; it is applied
+    /// right before the next turn starts (never mid-turn).
+    pub pending: bool,
+    /// The session's harness can load plugins at all.
+    pub supported: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn managed_mcp_patch_is_additive_bounded_and_normalized() {
+        let mut selection: PluginSelection =
+            serde_json::from_str(r#"{"enabled":["plugin"],"disabled_skills":[]}"#).unwrap();
+        assert_eq!(selection.mcp_servers, [] as [CompactString; 0]);
+        assert!(
+            serde_json::to_value(&selection)
+                .unwrap()
+                .get("mcp_servers")
+                .is_none()
+        );
+        selection.apply(&PluginPatch {
+            enable_mcp: vec!["docs".into(), "docs".into(), "remove".into()],
+            disable_mcp: vec!["remove".into()],
+            ..Default::default()
+        });
+        assert_eq!(selection.mcp_servers, ["docs"]);
+        assert_eq!(selection.enabled, ["plugin"]);
+        assert!(
+            !PluginPatch {
+                disable_mcp: vec!["docs".into()],
+                ..Default::default()
+            }
+            .is_empty()
+        );
+        selection.validate().unwrap();
+        selection.mcp_servers = vec!["docs".into(); MAX_ENABLED_MCP_SERVERS + 1];
+        assert!(selection.validate().is_err());
+        selection.mcp_servers = vec!["fleet".into()];
+        assert!(selection.validate().unwrap_err().contains("fleet"));
+    }
+
+    fn sel(enabled: &[&str], off: &[&str]) -> PluginSelection {
+        let mut s = PluginSelection {
+            enabled: enabled.iter().map(|p| (*p).into()).collect(),
+            disabled_skills: off.iter().map(|s| s.parse().unwrap()).collect(),
+            ..Default::default()
+        };
+        s.normalize();
+        s
+    }
+
+    #[test]
+    fn skill_refs_parse_and_print() {
+        let r: SkillRef = "ud-perf:memory-audit".parse().unwrap();
+        assert_eq!(r, SkillRef::new("ud-perf", "memory-audit"));
+        assert_eq!(r.to_string(), "ud-perf:memory-audit");
+        assert!("nocolon".parse::<SkillRef>().is_err());
+        assert!(":x".parse::<SkillRef>().is_err());
+        assert!("x:".parse::<SkillRef>().is_err());
+        // Only the first colon splits: skill names may not contain one, but
+        // the error is left to catalog validation.
+        assert_eq!("a:b:c".parse::<SkillRef>().unwrap().skill, "b:c");
+    }
+
+    #[test]
+    fn patch_applies_in_order_and_normalizes() {
+        let mut s = sel(&["b"], &["b:x"]);
+        s.apply(&PluginPatch {
+            enable: vec!["a".into(), "b".into()],
+            disable: vec!["b".into()],
+            enable_skills: vec![],
+            disable_skills: vec![SkillRef::new("a", "y"), SkillRef::new("a", "y")],
+            ..Default::default()
+        });
+        assert_eq!(s.enabled, ["a"]);
+        // Skill choices of a switched-off plugin are kept.
+        assert_eq!(
+            s.disabled_skills,
+            [SkillRef::new("a", "y"), SkillRef::new("b", "x")]
+        );
+        s.apply(&PluginPatch {
+            enable_skills: vec![SkillRef::new("b", "x")],
+            ..PluginPatch::default()
+        });
+        assert!(!s.is_skill_disabled("b", "x"));
+        assert!(s.is_enabled("a") && !s.is_enabled("b"));
+    }
+
+    #[test]
+    fn equal_selections_are_equal_regardless_of_construction_order() {
+        assert_eq!(
+            sel(&["z", "a"], &["a:2", "a:1"]),
+            sel(&["a", "z", "a"], &["a:1", "a:2"])
+        );
+    }
+
+    #[test]
+    fn validation_bounds() {
+        assert!(sel(&["a"], &["a:b"]).validate().is_ok());
+        let mut bad = sel(&["a"], &[]);
+        bad.enabled.push("x\ny".into());
+        assert!(bad.validate().is_err());
+        let many = PluginSelection {
+            enabled: (0..=MAX_ENABLED_PLUGINS)
+                .map(|i| format!("p{i}").into())
+                .collect(),
+            ..PluginSelection::default()
+        };
+        assert!(many.validate().is_err());
+    }
+
+    #[test]
+    fn selection_round_trips_through_json_and_defaults_missing_fields() {
+        let s = sel(&["a"], &["a:x"]);
+        let json = serde_json::to_string(&s).unwrap();
+        assert_eq!(serde_json::from_str::<PluginSelection>(&json).unwrap(), s);
+        assert_eq!(
+            serde_json::from_str::<PluginSelection>("{}").unwrap(),
+            PluginSelection::none()
+        );
+    }
+}

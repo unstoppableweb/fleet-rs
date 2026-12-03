@@ -1,0 +1,148 @@
+diff --git a/crates/fleet-daemon/src/broker/reopen_tests.rs b/crates/fleet-daemon/src/broker/reopen_tests.rs
+index ca86151..56ca43b 100644
+--- a/crates/fleet-daemon/src/broker/reopen_tests.rs
++++ b/crates/fleet-daemon/src/broker/reopen_tests.rs
+@@ -146,0 +147,16 @@ fn stopped(session: SessionId) -> SessionEnd {
++const TRACE_APPROVAL_BASELINE: bool = true;
++
++fn trace_approval_wait_event(
++    item: fleet_core::event::Item,
++    _: Option<fleet_core::event::ToolStatus>,
++    _: bool,
++) -> HarnessEvent {
++    HarnessEvent::Event(fleet_core::event::EventKind::ItemUpserted { item })
++}
++
++include!("approval_projection_native_wait.rs");
++
++async fn send_approval_projection(_: &fleet_harness::EventSink, _: HarnessEvent) {
++    unreachable!();
++}
++
+diff --git a/crates/fleet-harness-acp/src/router.rs b/crates/fleet-harness-acp/src/router.rs
+index 36a7693..e7395b5 100644
+--- a/crates/fleet-harness-acp/src/router.rs
++++ b/crates/fleet-harness-acp/src/router.rs
+@@ -89,0 +90,5 @@ impl HeldRequests {
++    #[cfg(test)]
++    pub(crate) fn trace_queued_permission_bytes(&self) -> usize {
++        self.queued_permission_bytes.load(Ordering::SeqCst)
++    }
++
+diff --git a/crates/fleet-harness-acp/src/session.rs b/crates/fleet-harness-acp/src/session.rs
+index 5ed783f..af28eb5 100644
+--- a/crates/fleet-harness-acp/src/session.rs
++++ b/crates/fleet-harness-acp/src/session.rs
+@@ -153,0 +154,5 @@ pub(crate) enum Cmd {
++    #[cfg(test)]
++    ApprovalTrace {
++        observe: Box<permission_tests::TraceObservation>,
++        release: Option<oneshot::Receiver<()>>,
++    },
+@@ -1586,0 +1592,2 @@ impl Launch {
++            #[cfg(test)]
++            approval_trace: None,
+@@ -4157,0 +4165,2 @@ struct Actor {
++    #[cfg(test)]
++    approval_trace: Option<permission_tests::ApprovalTraceOutput>,
+@@ -4398,0 +4408,4 @@ impl Actor {
++        #[cfg(test)]
++        if let Some(trace) = &mut self.approval_trace {
++            trace.record(&self.out);
++        }
+@@ -4719,0 +4733,8 @@ impl Actor {
++            #[cfg(test)]
++            Cmd::ApprovalTrace { observe, release } => {
++                observe(&mut self.norm, self.approval_trace.get_or_insert_default());
++                if let Some(release) = release {
++                    let _ = tokio::time::timeout(Duration::from_secs(2), release).await;
++                }
++                Flow::Continue
++            }
+@@ -5897,0 +5919,2 @@ impl Actor {
++                        #[cfg(test)]
++                        Cmd::ApprovalTrace { .. } => {}
+diff --git a/crates/fleet-harness-acp/src/session/permission_tests.rs b/crates/fleet-harness-acp/src/session/permission_tests.rs
+index e6709c9..6bebe5a 100644
+--- a/crates/fleet-harness-acp/src/session/permission_tests.rs
++++ b/crates/fleet-harness-acp/src/session/permission_tests.rs
+@@ -9,0 +10,55 @@ use serde_json::{Value, json};
++mod approval_projection_preserves_main_raw_trace;
++
++pub(super) type TraceObservation = dyn FnOnce(&mut Normalizer, &mut ApprovalTraceOutput) + Send;
++
++const TRACE_BASELINE: bool = true;
++
++#[derive(Default)]
++pub(super) struct ApprovalTraceOutput {
++    raw: Vec<Value>,
++    display_gate: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
++}
++
++impl ApprovalTraceOutput {
++    pub(super) fn record(&mut self, events: &[EventKind]) {
++        self.raw.extend(events.iter().filter_map(|event| match event {
++            EventKind::ItemUpserted { item } => match &item.body {
++                ItemBody::ToolCall(call) => Some(json!({
++                    "tool": [item.native_id, item.id, call.status]
++                })),
++                _ => None,
++            },
++            EventKind::ApprovalRequested { request } => Some(json!({
++                "requested": [request.id, request.item]
++            })),
++            EventKind::ApprovalResolved { request, decision } => Some(json!({
++                "resolved": [request, decision]
++            })),
++            _ => None,
++        }));
++    }
++}
++
++fn trace_routing(event: &HarnessEvent) -> Option<(fleet_core::ItemId, bool)> {
++    if let HarnessEvent::Event(EventKind::ItemUpserted { item }) = event
++        && let ItemBody::ToolCall(call) = &item.body
++        && call.name == fleet_core::event::NATIVE_WAIT_TOOL
++    {
++        return Some((item.id, !call.status.is_terminal()));
++    }
++    None
++}
++
++fn trace_item(event: HarnessEvent) -> Option<Item> {
++    match event {
++        HarnessEvent::Event(EventKind::ItemUpserted { item }) => Some(item),
++        _ => None,
++    }
++}
++
++fn trace_pending_key(pending: &PendingApproval) -> &str {
++    &pending.tool_key
++}
++
++fn trace_display(_: &HarnessEvent) -> Option<ToolStatus> { None }
++
+diff --git a/crates/fleet-harness-acp/src/translate.rs b/crates/fleet-harness-acp/src/translate.rs
+index 548bcf4..691ac54 100644
+--- a/crates/fleet-harness-acp/src/translate.rs
++++ b/crates/fleet-harness-acp/src/translate.rs
+@@ -45 +45 @@ const MAX_TOOL_INPUT_BYTES: usize = 64 * 1024;
+-const MAX_TOOLS: usize = 4096;
++pub(crate) const MAX_TOOLS: usize = 4096;
+@@ -113,0 +114,16 @@ impl Normalizer {
++    #[cfg(test)]
++    pub(crate) fn trace_disable_projection(&mut self, _: bool) {}
++
++    #[cfg(test)]
++    pub(crate) fn trace_tools(&self, tracked: &[&str]) -> serde_json::Value {
++        let entries: Vec<_> = tracked.iter().map(|key| {
++            self.tools.get(*key).map(|entry| (entry.item, entry.call.status, self.turn.is_some() && self.turn == entry.started_in))
++        }).collect();
++        serde_json::json!({
++            "entries": entries,
++            "size": self.tools.len(),
++            "first": self.settled.front(),
++            "last": self.settled.back(),
++            "settled": self.settled.len(),
++        })
++    }

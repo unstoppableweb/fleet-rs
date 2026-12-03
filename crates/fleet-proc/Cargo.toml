@@ -1,0 +1,34 @@
+[package]
+name = "fleet-proc"
+description = "Child process supervision: process groups, kill ladder, stderr capture, orphan sweep."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+parking_lot = { workspace = true }
+rustix = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+# macOS only: the start-time probe (`proc_pidinfo`) needs raw libc, and the
+# kqueue reaper uses rustix's `event::kqueue`.
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = { workspace = true }
+rustix = { workspace = true, features = ["event"] }
+
+# Linux only: clock ticks per second, to turn a start time into wall time.
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = { workspace = true }
+rustix = { workspace = true, features = ["param"] }
+
+[dev-dependencies]
+tempfile = { package = "fleet-test-tempdir", path = "../../tests/support" }
+
+[lints]
+workspace = true

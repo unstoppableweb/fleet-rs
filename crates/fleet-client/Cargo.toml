@@ -1,0 +1,31 @@
+[package]
+name = "fleet-client"
+description = "Rust client for fleetd: discovery, auth, requests, resumable subscriptions."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+fleet-core.workspace = true
+fleet-protocol.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+futures.workspace = true
+bytes.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+compact_str.workspace = true
+parking_lot.workspace = true
+rustix.workspace = true
+jiff.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+tempfile = { package = "fleet-test-tempdir", path = "../../tests/support" }
+
+[lints]
+workspace = true

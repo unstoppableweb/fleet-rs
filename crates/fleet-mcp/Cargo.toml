@@ -1,0 +1,42 @@
+[package]
+name = "fleet-mcp"
+description = "MCP servers: fleet tool surface over stdio and streamable HTTP."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+fleet-core.workspace = true
+fleet-protocol.workspace = true
+fleet-client.workspace = true
+fleet-harness.workspace = true
+rmcp = { workspace = true, features = ["server", "macros", "transport-io", "transport-streamable-http-server"] }
+schemars.workspace = true
+axum.workspace = true
+http.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+futures.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+compact_str.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+parking_lot.workspace = true
+rmcp = { workspace = true, features = ["client"] }
+tokio = { workspace = true, features = ["test-util"] }
+tempfile = { package = "fleet-test-tempdir", path = "../../tests/support" }
+hyper.workspace = true
+hyper-util.workspace = true
+http-body-util.workspace = true
+bytes.workspace = true
+rustix.workspace = true
+
+[lints]
+workspace = true

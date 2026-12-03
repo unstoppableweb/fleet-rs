@@ -1,0 +1,220 @@
+{
+ "description": "One text-only turn (shape of T3 fixture 'simple').",
+ "frames": [
+  {
+   "method": "configWarning",
+   "params": {
+    "summary": "bubblewrap missing",
+    "details": null
+   },
+   "emittedAtMs": 1
+  },
+  {
+   "method": "turn/started",
+   "params": {
+    "threadId": "th-0001",
+    "turn": {
+     "id": "turn-0001",
+     "items": [],
+     "itemsView": "notLoaded",
+     "status": "inProgress",
+     "error": null,
+     "startedAt": 1,
+     "completedAt": null,
+     "durationMs": null
+    }
+   }
+  },
+  {
+   "method": "thread/status/changed",
+   "params": {
+    "threadId": "th-0001",
+    "status": {
+     "type": "active",
+     "activeFlags": []
+    }
+   }
+  },
+  {
+   "method": "item/started",
+   "params": {
+    "threadId": "th-0001",
+    "turnId": "turn-0001",
+    "item": {
+     "type": "userMessage",
+     "id": "um-1",
+     "clientId": null,
+     "content": [
+      {
+       "type": "text",
+       "text": "Reply with just the word pong",
+       "text_elements": []
+      }
+     ]
+    },
+    "startedAtMs": 1
+   }
+  },
+  {
+   "method": "item/completed",
+   "params": {
+    "threadId": "th-0001",
+    "turnId": "turn-0001",
+    "item": {
+     "type": "userMessage",
+     "id": "um-1",
+     "clientId": null,
+     "content": [
+      {
+       "type": "text",
+       "text": "Reply with just the word pong",
+       "text_elements": []
+      }
+     ]
+    },
+    "completedAtMs": 2
+   }
+  },
+  {
+   "method": "mcpServer/startupStatus/updated",
+   "params": {
+    "threadId": "th-0001",
+    "turnId": "turn-0001",
+    "name": "codex_apps",
+    "status": "ready",
+    "error": null,
+    "failureReason": null
+   }
+  },
+  {
+   "method": "item/started",
+   "params": {
+    "threadId": "th-0001",
+    "turnId": "turn-0001",
+    "item": {
+     "type": "agentMessage",
+     "id": "msg-1",
+     "text": "",
+     "phase": "final_answer",
+     "memoryCitation": null,
+     "delivery": null,
+     "questions": null
+    },
+    "startedAtMs": 1
+   }
+  },
+  {
+   "method": "item/agentMessage/delta",
+   "params": {
+    "threadId": "th-0001",
+    "turnId": "turn-0001",
+    "itemId": "msg-1",
+    "delta": "po"
+   }
+  },
+  {
+   "method": "item/agentMessage/delta",
+   "params": {
+    "threadId": "th-0001",
+    "turnId": "turn-0001",
+    "itemId": "msg-1",
+    "delta": "ng"
+   }
+  },
+  {
+   "method": "item/completed",
+   "params": {
+    "threadId": "th-0001",
+    "turnId": "turn-0001",
+    "item": {
+     "type": "agentMessage",
+     "id": "msg-1",
+     "text": "pong",
+     "phase": "final_answer",
+     "memoryCitation": null,
+     "delivery": null,
+     "questions": null
+    },
+    "completedAtMs": 2
+   }
+  },
+  {
+   "method": "thread/tokenUsage/updated",
+   "params": {
+    "threadId": "th-0001",
+    "turnId": "turn-0001",
+    "tokenUsage": {
+     "total": {
+      "totalTokens": 22737,
+      "inputTokens": 22730,
+      "cachedInputTokens": 6912,
+      "cacheWriteInputTokens": 0,
+      "outputTokens": 7,
+      "reasoningOutputTokens": 0
+     },
+     "last": {
+      "totalTokens": 22737,
+      "inputTokens": 22730,
+      "cachedInputTokens": 6912,
+      "cacheWriteInputTokens": 0,
+      "outputTokens": 7,
+      "reasoningOutputTokens": 0
+     },
+     "modelContextWindow": 258400
+    }
+   }
+  },
+  {
+   "method": "thread/tokenUsage/updated",
+   "params": {
+    "threadId": "th-0001",
+    "turnId": "turn-0001",
+    "tokenUsage": {
+     "total": {
+      "totalTokens": 22737,
+      "inputTokens": 22730,
+      "cachedInputTokens": 6912,
+      "cacheWriteInputTokens": 0,
+      "outputTokens": 7,
+      "reasoningOutputTokens": 0
+     },
+     "last": {
+      "totalTokens": 22737,
+      "inputTokens": 22730,
+      "cachedInputTokens": 6912,
+      "cacheWriteInputTokens": 0,
+      "outputTokens": 7,
+      "reasoningOutputTokens": 0
+     },
+     "modelContextWindow": 258400
+    }
+   }
+  },
+  {
+   "method": "turn/completed",
+   "params": {
+    "threadId": "th-0001",
+    "turn": {
+     "id": "turn-0001",
+     "items": [
+      {
+       "type": "agentMessage",
+       "id": "msg-1",
+       "text": "pong",
+       "phase": "final_answer",
+       "memoryCitation": null,
+       "delivery": null,
+       "questions": null
+      }
+     ],
+     "itemsView": "notLoaded",
+     "status": "completed",
+     "error": null,
+     "startedAt": 1,
+     "completedAt": null,
+     "durationMs": 4289
+    }
+   }
+  }
+ ]
+}

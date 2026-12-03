@@ -1,0 +1,511 @@
+//! Import from other tools: detect, scan into a plan, apply.
+//!
+//! The readers live in `fleet-import` (one per tool, synchronous, read-only).
+//! This service is the part that knows fleet:
+//!
+//! * **detect** asks the readers which data roots exist on this machine;
+//! * **scan** reads one root and judges every item against what fleet has
+//!   (projects by checkout and remote, plugins by catalog name and wrapper
+//!   ledger, MCP servers by import provenance), answering a plan an interface
+//!   can show as a checklist;
+//! * **apply** imports the items the caller names, one at a time and each on
+//!   its own, through the services interfaces already use (`ProjectService`,
+//!   `WorktreeService`, `PluginService`, `McpServerService`), and answers one
+//!   result per item.
+//!
+//! Applying is idempotent: the judgement is made again from the source and
+//! from fleet's current state, an item that is already there is reported as
+//! such, and a failed item can simply be tried again. The source is never
+//! written to; writes go to fleet's own project, plugin and MCP catalogs and
+//! wrapper-plugin staging under `$FLEET_HOME/imports`.
+//!
+//! See ARCHITECTURE section 10 ("Importing from another tool") for how
+//! standalone skills and MCP servers are represented.
+
+mod exec;
+mod plan;
+mod wrapper;
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use data_encoding::HEXLOWER;
+use fleet_core::import::{
+    ImportInstall, ImportItem, ImportItemId, ImportItemKind, ImportNote, ImportOptions,
+    ImportOutcome, ImportPlan, ImportReport, ImportSourceKind, ImportState, MAX_IMPORT_ITEMS,
+    MAX_PLAN_ITEMS,
+};
+use fleet_import::{DetectEnv, Intent, SourceItem, SourceScan};
+use fleet_store::{MAX_PAGE_LIMIT, Page, projects};
+use futures::StreamExt as _;
+use parking_lot::Mutex as SyncMutex;
+use sha2::{Digest, Sha256};
+use tokio::sync::Mutex;
+
+use self::plan::{Action, FleetView, Judged, Probe, ProjectIndex, judge};
+use crate::ctx::RequestCtx;
+use crate::error::{ServiceError, ServiceResult};
+use crate::kernel::Deps;
+use crate::projects::{ProjectService, require_absolute};
+use crate::sessions::SessionManager;
+use crate::worktrees::WorktreeService;
+
+/// Git probes of checkouts that run at once while planning.
+const PROBE_CONCURRENCY: usize = 8;
+
+/// How long a scan nobody asked for again is kept for the next apply.
+///
+/// An interface that shows progress sends one `ApplyImport` per item, and
+/// each would otherwise read the whole data root again (every workspace and
+/// server file, every skill directory): N items, N full reads. A stepwise
+/// apply keeps hitting the entry, so this only has to outlast the gap
+/// between two of its steps.
+const SCAN_IDLE: Duration = Duration::from_secs(120);
+
+/// A scan kept for the requests that follow it.
+#[derive(Debug)]
+struct CachedScan {
+    kind: ImportSourceKind,
+    root: PathBuf,
+    /// `ImportSource::stamp` of the root when it was read.
+    stamp: u64,
+    /// When the entry was made or last used.
+    used: Instant,
+    scan: Arc<SourceScan>,
+}
+
+/// Everything `run` needs besides the item.
+#[derive(Debug)]
+pub(super) struct RunCtx {
+    /// Identifies the data root in idempotency keys.
+    pub(super) root_key: String,
+    /// Where this source's wrapper plugins are staged.
+    pub(super) staging: PathBuf,
+    /// The scan used for this plan/apply. MCP migration facts are recomputed
+    /// against staged wrappers instead of cached with the source scan.
+    pub(super) scan: Arc<SourceScan>,
+    /// Attach the known worktrees of imported projects.
+    pub(super) attach_worktrees: bool,
+}
+
+/// Detects, plans and applies imports.
+#[derive(Debug)]
+pub struct ImportService {
+    pub(crate) deps: Deps,
+    pub(crate) projects: Arc<ProjectService>,
+    pub(crate) worktrees: Arc<WorktreeService>,
+    pub(crate) sessions: Arc<SessionManager>,
+    /// One apply at a time: wrapper plugins are staged on disk and a plan
+    /// must not be judged while another apply is half done.
+    apply_lock: Mutex<()>,
+    /// The latest scan of one root (see [`SCAN_IDLE`]).
+    scans: SyncMutex<Option<CachedScan>>,
+}
+
+impl ImportService {
+    /// Creates the service.
+    #[must_use]
+    pub fn new(
+        deps: Deps,
+        projects: Arc<ProjectService>,
+        worktrees: Arc<WorktreeService>,
+        sessions: Arc<SessionManager>,
+    ) -> Self {
+        Self {
+            deps,
+            projects,
+            worktrees,
+            sessions,
+            apply_lock: Mutex::new(()),
+            scans: SyncMutex::new(None),
+        }
+    }
+
+    /// The data roots of `source` (every source if `None`) on this machine:
+    /// the standard locations of this process's user, plus `extra_roots`.
+    pub async fn detect(
+        &self,
+        source: Option<ImportSourceKind>,
+        extra_roots: Vec<PathBuf>,
+    ) -> ServiceResult<Vec<ImportInstall>> {
+        for root in &extra_roots {
+            require_absolute(root, "import root")?;
+        }
+        self.detect_with(source, DetectEnv::from_process(extra_roots))
+            .await
+    }
+
+    /// [`Self::detect`] for an explicit environment (tests point it at a
+    /// temporary home).
+    pub async fn detect_with(
+        &self,
+        source: Option<ImportSourceKind>,
+        env: DetectEnv,
+    ) -> ServiceResult<Vec<ImportInstall>> {
+        tokio::task::spawn_blocking(move || {
+            fleet_import::all_sources()
+                .into_iter()
+                .filter(|s| source.is_none_or(|kind| s.kind() == kind))
+                .flat_map(|s| s.detect(&env))
+                .collect()
+        })
+        .await
+        .map_err(|e| ServiceError::internal(format!("detect task failed: {e}")))
+    }
+
+    /// Reads `root` and judges every item against fleet.
+    pub async fn scan(&self, kind: ImportSourceKind, root: &Path) -> ServiceResult<ImportPlan> {
+        // Always afresh: this is what the user is about to choose from, and
+        // it is what the applies that follow reuse.
+        let scan = self.read_source(kind, root, false).await?;
+        let view = self.view(kind).await?;
+        let probes = self.probe_projects(&scan.items, None).await;
+        let judged = judge(&view, &scan.items, &probes);
+        let mut items: Vec<ImportItem> = judged.iter().map(Judged::to_item).collect();
+        let truncated = items.len().saturating_sub(MAX_PLAN_ITEMS);
+        items.truncate(MAX_PLAN_ITEMS);
+        Ok(ImportPlan {
+            source: kind,
+            install: scan.install.clone(),
+            items,
+            notes: scan.notes.clone(),
+            truncated: u32::try_from(truncated).unwrap_or(u32::MAX),
+        })
+    }
+
+    /// Imports the items `ids` names, in request order, and reports each.
+    /// With `options.dry_run` nothing changes and the report says what would.
+    pub async fn apply(
+        &self,
+        ctx: &RequestCtx,
+        kind: ImportSourceKind,
+        root: &Path,
+        ids: Vec<ImportItemId>,
+        options: ImportOptions,
+    ) -> ServiceResult<ImportReport> {
+        if ids.len() > MAX_IMPORT_ITEMS {
+            return Err(ServiceError::invalid(format!(
+                "at most {MAX_IMPORT_ITEMS} items per request ({} sent)",
+                ids.len()
+            )));
+        }
+        if let Some(bad) = ids.iter().find(|id| !id.is_valid()) {
+            return Err(ServiceError::invalid(format!(
+                "invalid item id {:?}",
+                bad.as_str().chars().take(40).collect::<String>()
+            )));
+        }
+        let _applying = if options.dry_run {
+            None
+        } else {
+            Some(self.apply_lock.lock().await)
+        };
+        let scan = self.read_source(kind, root, true).await?;
+        let view = self.view(kind).await?;
+        let wanted: HashSet<&str> = ids.iter().map(ImportItemId::as_str).collect();
+        let wanted_at: HashSet<usize> = scan
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| wanted.contains(item.id.as_str()))
+            .map(|(index, _)| index)
+            .collect();
+        let probes = self.probe_projects(&scan.items, Some(&wanted_at)).await;
+        let judged = judge(&view, &scan.items, &probes);
+        let by_id: HashMap<&str, &Judged<'_>> =
+            judged.iter().map(|j| (j.item.id.as_str(), j)).collect();
+        let run = RunCtx {
+            root_key: format!("{kind}:{}", root.display()),
+            staging: view.staging.clone(),
+            scan: Arc::clone(&scan),
+            attach_worktrees: options.attach_worktrees,
+        };
+
+        let mut results: Vec<Option<fleet_core::import::ImportItemResult>> = vec![None; ids.len()];
+        let mut skills: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        let mut seen: HashSet<&str> = HashSet::new();
+        for (n, id) in ids.iter().enumerate() {
+            if !seen.insert(id.as_str()) {
+                results[n] = Some(skipped_unknown(id, "listed more than once"));
+                continue;
+            }
+            let Some(judged) = by_id.get(id.as_str()) else {
+                results[n] = Some(skipped_unknown(id, &format!("no longer in {kind}")));
+                continue;
+            };
+            if let Some(result) = self.settle(ctx, judged, options).await {
+                results[n] = Some(result);
+            } else if let Action::AddSkill = judged.action {
+                if let Some(plugin) = exec::skill_plugin(judged.item) {
+                    skills.entry(plugin.to_owned()).or_default().push(n);
+                }
+            } else {
+                results[n] = Some(self.run(ctx, &run, judged).await);
+            }
+        }
+        for (plugin, indices) in skills {
+            let group: Vec<&Judged<'_>> = indices
+                .iter()
+                .filter_map(|n| by_id.get(ids[*n].as_str()).copied())
+                .collect();
+            for (n, result) in indices
+                .into_iter()
+                .zip(self.add_skills(&run, &plugin, &group).await)
+            {
+                results[n] = Some(result);
+            }
+        }
+        Ok(ImportReport {
+            source: kind,
+            dry_run: options.dry_run,
+            results: results
+                .into_iter()
+                .zip(&ids)
+                .map(|(result, id)| result.unwrap_or_else(|| skipped_unknown(id, "not attempted")))
+                .collect(),
+        })
+    }
+
+    /// The result of an item that needs no work (settled, or a dry run);
+    /// `None` when it has to be executed.
+    async fn settle(
+        &self,
+        ctx: &RequestCtx,
+        judged: &Judged<'_>,
+        options: ImportOptions,
+    ) -> Option<fleet_core::import::ImportItemResult> {
+        match judged.state {
+            ImportState::New if options.dry_run => {
+                let mut result = exec::result_for(judged, ImportOutcome::WouldImport);
+                result.notes.clone_from(&judged.item.notes);
+                Some(result)
+            }
+            ImportState::New => None,
+            ImportState::AlreadyImported => {
+                let mut result = exec::result_for(judged, ImportOutcome::AlreadyImported);
+                result.message.clone_from(&judged.reason);
+                if options.attach_worktrees
+                    && !options.dry_run
+                    && let Some(project) = judged.existing_project
+                    && let Some((stats, notes)) =
+                        self.attach_to_existing(ctx, judged, project).await
+                {
+                    result.worktrees = Some(stats);
+                    result.notes.extend(notes);
+                }
+                Some(result)
+            }
+            ImportState::Conflict | ImportState::Unavailable | ImportState::Unknown => {
+                let mut result = exec::result_for(judged, ImportOutcome::Skipped);
+                result.message = Some(
+                    judged
+                        .reason
+                        .clone()
+                        .or_else(|| judged.item.unavailable.clone())
+                        .unwrap_or_else(|| "cannot be imported".to_owned()),
+                );
+                Some(result)
+            }
+        }
+    }
+
+    // ---- inputs ----------------------------------------------------------------
+
+    /// Reads `root`. With `reuse`, a scan of the same root made (or used)
+    /// within [`SCAN_IDLE`] is returned instead, provided the root's
+    /// structural files are unchanged since (`ImportSource::stamp`); a source
+    /// that cannot stamp is always read.
+    async fn read_source(
+        &self,
+        kind: ImportSourceKind,
+        root: &Path,
+        reuse: bool,
+    ) -> ServiceResult<Arc<SourceScan>> {
+        require_absolute(root, "import root")?;
+        let source = fleet_import::source_for(kind).ok_or_else(|| {
+            ServiceError::unsupported(format!("this daemon cannot import from `{kind}`"))
+        })?;
+        let root = root.to_owned();
+        let kept = reuse.then(|| self.kept_scan(kind, &root)).flatten();
+        let (source_scan, stamp) = {
+            let root = root.clone();
+            tokio::task::spawn_blocking(move || {
+                let stamp = source.stamp(&root);
+                if let (Some((kept, was)), Some(now)) = (kept, stamp)
+                    && was == now
+                {
+                    return Ok((kept, stamp));
+                }
+                source.scan(&root).map(|scan| (Arc::new(scan), stamp))
+            })
+            .await
+            .map_err(|e| ServiceError::internal(format!("scan task failed: {e}")))?
+            .map_err(|e| ServiceError::invalid(e.to_string()))?
+        };
+        *self.scans.lock() = stamp.map(|stamp| CachedScan {
+            kind,
+            root: root.clone(),
+            stamp,
+            used: Instant::now(),
+            scan: Arc::clone(&source_scan),
+        });
+        if kind == ImportSourceKind::Canopy {
+            // Wrapper plugins are fleet-owned and user-editable, so the
+            // migration parser must run on every plan/apply. Keep these items
+            // out of CachedScan so edits under `$FLEET_HOME/imports` appear
+            // even when Canopy's source scan is reused.
+            let staging = self.staging_dir(kind);
+            let scan = Arc::clone(&source_scan);
+            let migrations = tokio::task::spawn_blocking(move || {
+                fleet_import::canopy::mcp_migrations(&scan, &staging)
+            })
+            .await
+            .map_err(|e| ServiceError::internal(format!("MCP migration scan failed: {e}")))?;
+            let mut combined = (*source_scan).clone();
+            combined.items.extend(migrations);
+            Ok(Arc::new(combined))
+        } else {
+            Ok(source_scan)
+        }
+    }
+
+    /// The kept scan of `root`, with the stamp it was made under, if it is
+    /// recent enough to be tried.
+    fn kept_scan(&self, kind: ImportSourceKind, root: &Path) -> Option<(Arc<SourceScan>, u64)> {
+        let kept = self.scans.lock();
+        let kept = kept.as_ref()?;
+        (kept.kind == kind && kept.root == root && kept.used.elapsed() < SCAN_IDLE)
+            .then(|| (Arc::clone(&kept.scan), kept.stamp))
+    }
+
+    /// What fleet has now.
+    async fn view(&self, kind: ImportSourceKind) -> ServiceResult<FleetView> {
+        let projects = self
+            .deps
+            .store
+            .read(|conn| {
+                let mut out = Vec::new();
+                let mut cursor = None;
+                loop {
+                    let page = projects::list(
+                        conn,
+                        &Page {
+                            after: cursor.take(),
+                            limit: MAX_PAGE_LIMIT,
+                        },
+                    )?;
+                    out.extend(page.rows);
+                    match page.next {
+                        Some(next) => cursor = Some(next),
+                        None => break,
+                    }
+                }
+                Ok(out)
+            })
+            .await?;
+        let plugins = self
+            .deps
+            .plugins
+            .list()
+            .await?
+            .into_iter()
+            .map(|entry| (entry.name.to_string(), entry))
+            .collect();
+        let mcp_servers = self
+            .deps
+            .mcp_servers
+            .list()
+            .await?
+            .into_iter()
+            .map(|entry| (entry.config.name.to_string(), entry))
+            .collect();
+        let configured_staging = self.staging_dir(kind);
+        let staging = tokio::fs::canonicalize(&configured_staging)
+            .await
+            .unwrap_or_else(|_| configured_staging.clone());
+        let dir = staging.clone();
+        let ledgers = tokio::task::spawn_blocking(move || wrapper::read_ledgers(&dir))
+            .await
+            .map_err(|e| ServiceError::internal(format!("ledger task failed: {e}")))?;
+        let home = &self.deps.paths.home;
+        Ok(FleetView {
+            index: ProjectIndex::build(&projects),
+            projects,
+            plugins,
+            mcp_servers,
+            staging,
+            configured_staging,
+            ledgers,
+            home: tokio::fs::canonicalize(home)
+                .await
+                .unwrap_or_else(|_| home.clone()),
+            seeding: Self::seeding_supported(),
+        })
+    }
+
+    /// Whether `AddProject` can build a remote project's mirror from a local
+    /// clone (hardlinks, `origin` set to the real remote), so a clone Canopy
+    /// keeps privately is not downloaded again.
+    ///
+    /// This is a property of the daemon build, not of a connection, and it
+    /// is the capability `add_project` advertises as the
+    /// `add_project.seed_from` manifest feature: the plan only promises
+    /// "Seeded from Canopy's clone (no download)" when `exec::add_project`
+    /// can hand the seed on. (A seed that turns out unusable at run time is
+    /// not a failure: the project is cloned from its remote and the result
+    /// says so.)
+    #[must_use]
+    pub(crate) fn seeding_supported() -> bool {
+        fleet_protocol::handshake::feature::serves(
+            fleet_protocol::handshake::feature::ADD_PROJECT_SEED_FROM,
+        )
+    }
+
+    fn staging_dir(&self, kind: ImportSourceKind) -> PathBuf {
+        wrapper::source_dir(&self.deps.paths.home, kind.as_str())
+    }
+
+    /// Git probes of the project items (those in `only`, or all).
+    async fn probe_projects(
+        &self,
+        items: &[SourceItem],
+        only: Option<&HashSet<usize>>,
+    ) -> HashMap<usize, Probe> {
+        let targets: Vec<(usize, PathBuf)> = items
+            .iter()
+            .enumerate()
+            .filter(|(index, item)| {
+                item.unavailable.is_none() && only.is_none_or(|o| o.contains(index))
+            })
+            .filter_map(|(index, item)| match &item.intent {
+                Intent::Project(p) => p.repo.clone().map(|repo| (index, repo)),
+                _ => None,
+            })
+            .collect();
+        futures::stream::iter(targets)
+            .map(|(index, repo)| async move { (index, plan::probe(&self.deps, &repo).await) })
+            .buffer_unordered(PROBE_CONCURRENCY)
+            .collect()
+            .await
+    }
+}
+
+fn skipped_unknown(id: &ImportItemId, why: &str) -> fleet_core::import::ImportItemResult {
+    fleet_core::import::ImportItemResult {
+        id: id.clone(),
+        kind: ImportItemKind::Other,
+        name: id.to_string(),
+        outcome: ImportOutcome::Skipped,
+        message: Some(why.to_owned()),
+        fleet_ref: None,
+        notes: Vec::<ImportNote>::new(),
+        worktrees: None,
+    }
+}
+
+/// First eight hex digits of the SHA-256 of `text`.
+pub(crate) fn short_hash(text: &str) -> String {
+    HEXLOWER.encode(&Sha256::digest(text.as_bytes())[..4])
+}

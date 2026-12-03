@@ -1,0 +1,518 @@
+use std::collections::{HashMap, hash_map::Entry};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use agent_client_protocol::v1::schema::{CancelNotification, SessionId};
+use agent_client_protocol::{RawJsonRpcId, RawJsonRpcMessage, RawJsonRpcParams, TransportFrame};
+use parking_lot::Mutex;
+use tokio::sync::watch;
+use tokio::time::Instant;
+
+use crate::guard::PromptKey;
+use crate::lifecycle::DispatchProof;
+use crate::pool::NativeClaim;
+use crate::router::CloseReservation;
+
+const CANCEL_TICKET: &str = "fleet.cancelPublication";
+
+#[derive(Default)]
+pub(crate) struct Publications {
+    prompts: Mutex<HashMap<RawJsonRpcId, watch::Sender<bool>>>,
+    cancels: Mutex<HashMap<u64, watch::Sender<bool>>>,
+    controls: Mutex<ControlLedger>,
+    next_cancel: AtomicU64,
+    #[cfg(test)]
+    pub(crate) cancel_gate: Mutex<Option<PublicationGate>>,
+    #[cfg(test)]
+    pub(crate) close_started: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    #[cfg(test)]
+    pub(crate) disconnect_before_restore_init: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    pub(crate) control_writer_gate: Mutex<Option<PublicationGate>>,
+    #[cfg(test)]
+    pub(crate) full_unattributed_backlog_gate: Mutex<Option<(RawJsonRpcId, PublicationGate)>>,
+    #[cfg(test)]
+    pub(crate) close_submitted: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    pub(crate) pause_sdk_until_response: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    pub(super) sdk_dispatch_waker: futures::task::AtomicWaker,
+}
+
+#[cfg(test)]
+pub(crate) type PublicationGate = (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+);
+
+#[derive(Default)]
+struct ControlLedger {
+    closed: bool,
+    shutdown_cutoff: Option<Instant>,
+    closes: HashMap<RawJsonRpcId, (CloseOwner, CloseState, Arc<DispatchProof>)>,
+    opens: HashMap<RawJsonRpcId, OpenDispatch>,
+}
+
+struct OpenDispatch {
+    native: Option<Arc<NativeClaim>>,
+    proof: Arc<DispatchProof>,
+}
+
+enum CloseOwner {
+    Routed { _reservation: CloseReservation },
+    Unrouted { _claim: Option<Arc<NativeClaim>> },
+}
+
+enum CloseState {
+    Prepared(Instant),
+    Queued(Instant),
+    Writing { replied: bool },
+    Written,
+}
+
+enum HandoffKind {
+    Close,
+    Open,
+}
+
+pub(crate) struct HandoffTicket<'wire> {
+    owner: &'wire Publications,
+    id: RawJsonRpcId,
+    kind: HandoffKind,
+    proof: Arc<DispatchProof>,
+}
+
+impl HandoffTicket<'_> {
+    pub(crate) fn dispatch_proof(&self) -> Arc<DispatchProof> {
+        Arc::clone(&self.proof)
+    }
+}
+
+impl Drop for HandoffTicket<'_> {
+    fn drop(&mut self) {
+        match self.kind {
+            HandoffKind::Close => self.owner.refuse_unqueued_close(&self.id),
+            HandoffKind::Open => self.owner.refuse_unwritten_open(&self.id),
+        }
+    }
+}
+
+pub(crate) struct PromptTicket {
+    owner: Arc<Publications>,
+    id: RawJsonRpcId,
+    pub(crate) key: PromptKey,
+    pub(crate) published: watch::Receiver<bool>,
+}
+
+pub(crate) struct CancelTicket {
+    owner: Arc<Publications>,
+    id: u64,
+    pub(crate) published: watch::Receiver<bool>,
+}
+
+impl Publications {
+    #[cfg(test)]
+    pub(super) async fn pause_in_full_unattributed_backlog(
+        &self,
+        frame: &TransportFrame,
+        timeout: std::time::Duration,
+    ) {
+        let TransportFrame::Single(RawJsonRpcMessage::Request(request)) = frame else {
+            return;
+        };
+        let gate = {
+            let mut gate = self.full_unattributed_backlog_gate.lock();
+            if gate
+                .as_ref()
+                .is_some_and(|(expected, _)| expected == &request.id)
+            {
+                gate.take()
+            } else {
+                None
+            }
+        };
+        if let Some((_, (entered, release))) = gate {
+            let _ = entered.send(());
+            tokio::time::timeout(timeout, release)
+                .await
+                .expect("the test must release the full-backlog reader gate")
+                .expect("the full-backlog reader release channel must stay open");
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn resume_sdk_dispatch(&self) {
+        if self
+            .pause_sdk_until_response
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            self.sdk_dispatch_waker.wake();
+        }
+    }
+
+    pub(crate) fn track(self: &Arc<Self>, id: &RawJsonRpcId, key: PromptKey) -> PromptTicket {
+        let (acknowledge, published) = watch::channel(false);
+        self.prompts.lock().insert(id.clone(), acknowledge);
+        PromptTicket {
+            owner: Arc::clone(self),
+            id: id.clone(),
+            key,
+            published,
+        }
+    }
+
+    pub(crate) fn prompt_published(&self, id: &RawJsonRpcId) {
+        if let Some(acknowledge) = self.prompts.lock().remove(id) {
+            acknowledge.send_replace(true);
+        }
+    }
+
+    pub(crate) fn track_cancel(
+        self: &Arc<Self>,
+        session: SessionId,
+    ) -> (CancelNotification, CancelTicket) {
+        let id = self.next_cancel.fetch_add(1, Ordering::Relaxed);
+        let (acknowledge, published) = watch::channel(false);
+        self.cancels.lock().insert(id, acknowledge);
+        let cancel = CancelNotification::new(session).meta(serde_json::Map::from_iter([(
+            CANCEL_TICKET.into(),
+            id.into(),
+        )]));
+        (
+            cancel,
+            CancelTicket {
+                owner: Arc::clone(self),
+                id,
+                published,
+            },
+        )
+    }
+
+    pub(super) fn take_cancel(frame: &mut TransportFrame) -> Option<u64> {
+        let TransportFrame::Single(RawJsonRpcMessage::Notification(notification)) = frame else {
+            return None;
+        };
+        if notification.method.as_ref() != "session/cancel" {
+            return None;
+        }
+        let Some(RawJsonRpcParams::Object(params)) = &mut notification.params else {
+            return None;
+        };
+        let meta = params.get_mut("_meta")?.as_object_mut()?;
+        let id = meta.remove(CANCEL_TICKET)?.as_u64();
+        if meta.is_empty() {
+            params.remove("_meta");
+        }
+        id
+    }
+
+    pub(super) fn cancel_published(&self, id: u64) {
+        if let Some(acknowledge) = self.cancels.lock().remove(&id) {
+            acknowledge.send_replace(true);
+        }
+    }
+
+    pub(crate) fn track_close(
+        &self,
+        id: &RawJsonRpcId,
+        reservation: CloseReservation,
+        deadline: Instant,
+    ) -> Option<HandoffTicket<'_>> {
+        self.track_close_owner(
+            id,
+            CloseOwner::Routed {
+                _reservation: reservation,
+            },
+            deadline,
+        )
+    }
+
+    pub(crate) fn track_unrouted_close(
+        &self,
+        id: &RawJsonRpcId,
+        claim: Option<Arc<NativeClaim>>,
+        deadline: Instant,
+    ) -> Option<HandoffTicket<'_>> {
+        self.track_close_owner(id, CloseOwner::Unrouted { _claim: claim }, deadline)
+    }
+
+    fn track_close_owner(
+        &self,
+        id: &RawJsonRpcId,
+        owner: CloseOwner,
+        deadline: Instant,
+    ) -> Option<HandoffTicket<'_>> {
+        let mut controls = self.controls.lock();
+        if controls.closed {
+            return None;
+        }
+        let Entry::Vacant(entry) = controls.closes.entry(id.clone()) else {
+            return None;
+        };
+        let proof = Arc::new(DispatchProof::default());
+        entry.insert((owner, CloseState::Prepared(deadline), Arc::clone(&proof)));
+        Some(HandoffTicket {
+            owner: self,
+            id: id.clone(),
+            kind: HandoffKind::Close,
+            proof,
+        })
+    }
+
+    pub(super) fn enqueue_close<T, E>(
+        &self,
+        id: &RawJsonRpcId,
+        enqueue: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
+        let (result, refused) = {
+            let mut controls = self.controls.lock();
+            let result = enqueue();
+            let refused = match controls.closes.entry(id.clone()) {
+                Entry::Occupied(mut entry) => match entry.get().1 {
+                    CloseState::Prepared(deadline) if result.is_ok() => {
+                        entry.get_mut().1 = CloseState::Queued(deadline);
+                        None
+                    }
+                    CloseState::Prepared(_) => Some(entry.remove()),
+                    _ => None,
+                },
+                Entry::Vacant(_) => None,
+            };
+            (result, refused)
+        };
+        drop(refused);
+        result
+    }
+
+    pub(super) fn refuse_unqueued_close(&self, id: &RawJsonRpcId) {
+        let suppressed = {
+            let mut controls = self.controls.lock();
+            match controls.closes.get(id) {
+                Some((_, CloseState::Prepared(_), _)) => controls.closes.remove(id),
+                _ => None,
+            }
+        };
+        drop(suppressed);
+    }
+
+    pub(super) fn close_request(frame: &TransportFrame) -> Option<&RawJsonRpcId> {
+        let TransportFrame::Single(RawJsonRpcMessage::Request(request)) = frame else {
+            return None;
+        };
+        (request.method.as_ref() == "session/close").then_some(&request.id)
+    }
+
+    pub(super) fn open_request(frame: &TransportFrame) -> Option<&RawJsonRpcId> {
+        let TransportFrame::Single(RawJsonRpcMessage::Request(request)) = frame else {
+            return None;
+        };
+        matches!(
+            request.method.as_ref(),
+            "session/resume" | "session/load" | "session/fork"
+        )
+        .then_some(&request.id)
+    }
+
+    pub(crate) fn track_restore(
+        &self,
+        id: &RawJsonRpcId,
+        native: Arc<NativeClaim>,
+    ) -> Option<HandoffTicket<'_>> {
+        self.track_open(id, Some(native), Arc::default())
+    }
+
+    pub(crate) fn track_fork(
+        &self,
+        id: &RawJsonRpcId,
+        proof: Arc<DispatchProof>,
+    ) -> Option<HandoffTicket<'_>> {
+        self.track_open(id, None, proof)
+    }
+
+    fn track_open(
+        &self,
+        id: &RawJsonRpcId,
+        native: Option<Arc<NativeClaim>>,
+        proof: Arc<DispatchProof>,
+    ) -> Option<HandoffTicket<'_>> {
+        let mut controls = self.controls.lock();
+        if controls.closed {
+            return None;
+        }
+        let Entry::Vacant(entry) = controls.opens.entry(id.clone()) else {
+            return None;
+        };
+        entry.insert(OpenDispatch {
+            native,
+            proof: Arc::clone(&proof),
+        });
+        Some(HandoffTicket {
+            owner: self,
+            id: id.clone(),
+            kind: HandoffKind::Open,
+            proof,
+        })
+    }
+
+    pub(super) fn refuse_unwritten_open(&self, id: &RawJsonRpcId) {
+        let suppressed = self.controls.lock().opens.remove(id);
+        drop(suppressed);
+    }
+
+    pub(super) fn admit_open<T>(&self, id: &RawJsonRpcId, admit: impl FnOnce() -> T) -> Option<T> {
+        let (result, open) = {
+            let mut controls = self.controls.lock();
+            let within_cutoff = controls
+                .shutdown_cutoff
+                .is_none_or(|cutoff| Instant::now() < cutoff);
+            let open = controls.opens.remove(id)?;
+            let result = (within_cutoff && open.proof.start()).then(|| {
+                if let Some(native) = &open.native {
+                    native.begin_restore();
+                }
+                admit()
+            });
+            (result, open)
+        };
+        drop(open);
+        result
+    }
+
+    pub(crate) fn set_shutdown_cutoff(&self, cutoff: Instant) {
+        let mut controls = self.controls.lock();
+        controls.shutdown_cutoff = Some(
+            controls
+                .shutdown_cutoff
+                .map_or(cutoff, |old| old.min(cutoff)),
+        );
+    }
+
+    pub(crate) fn shutdown_cutoff(&self) -> Option<Instant> {
+        self.controls.lock().shutdown_cutoff
+    }
+
+    pub(super) fn admit_close<T>(&self, id: &RawJsonRpcId, admit: impl FnOnce() -> T) -> Option<T> {
+        let suppressed = {
+            let mut controls = self.controls.lock();
+            let cutoff = controls.shutdown_cutoff;
+            let Entry::Occupied(mut close) = controls.closes.entry(id.clone()) else {
+                return None;
+            };
+            let CloseState::Queued(deadline) = close.get().1 else {
+                return None;
+            };
+            let deadline = cutoff.map_or(deadline, |cutoff| deadline.min(cutoff));
+            if Instant::now() < deadline && close.get().2.start() {
+                close.get_mut().1 = CloseState::Writing { replied: false };
+                return Some(admit());
+            }
+            close.remove()
+        };
+        drop(suppressed);
+        None
+    }
+
+    pub(super) fn close_written(&self, id: &RawJsonRpcId) {
+        let settled = {
+            let mut controls = self.controls.lock();
+            match controls.closes.get_mut(id).map(|(_, state, _)| state) {
+                Some(CloseState::Writing { replied: true }) => controls.closes.remove(id),
+                Some(state @ CloseState::Writing { replied: false }) => {
+                    *state = CloseState::Written;
+                    None
+                }
+                _ => None,
+            }
+        };
+        drop(settled);
+    }
+
+    pub(super) fn settle_close_response(&self, id: &RawJsonRpcId) {
+        let settled = {
+            let mut controls = self.controls.lock();
+            match controls.closes.get_mut(id).map(|(_, state, _)| state) {
+                Some(CloseState::Prepared(_) | CloseState::Queued(_)) | None => None,
+                Some(CloseState::Writing { replied }) => {
+                    *replied = true;
+                    None
+                }
+                Some(CloseState::Written) => controls.closes.remove(id),
+            }
+        };
+        drop(settled);
+    }
+
+    pub(super) fn bridge_closed(&self) {
+        self.prompts.lock().clear();
+        self.cancels.lock().clear();
+        let pending = {
+            let mut controls = self.controls.lock();
+            controls.closed = true;
+            (
+                std::mem::take(&mut controls.closes),
+                std::mem::take(&mut controls.opens),
+            )
+        };
+        drop(pending);
+    }
+}
+
+impl Drop for PromptTicket {
+    fn drop(&mut self) {
+        self.owner.prompts.lock().remove(&self.id);
+    }
+}
+
+impl CancelTicket {
+    pub(crate) fn abandon(&self) {
+        self.owner.cancels.lock().remove(&self.id);
+    }
+}
+
+impl Drop for CancelTicket {
+    fn drop(&mut self) {
+        self.abandon();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::connection::Connection;
+    use crate::env::InheritedEnv;
+    use crate::pool::{Placement, Pool};
+    use fleet_core::model::PermissionMode;
+    use std::time::Duration;
+
+    #[tokio::test(start_paused = true)]
+    async fn refuse_unwritten_restore_releases_only_the_matching_claim() {
+        let budget = Duration::from_secs(1);
+        let conn = Connection::in_memory(budget);
+        let pool = Pool::with_test_connection(Arc::clone(&conn));
+        let placement = || Placement {
+            agent: &conn.agent,
+            mode: PermissionMode::Ask,
+            env: Vec::new(),
+            inherited: InheritedEnv::Vars(Vec::new()),
+            plugins: None,
+            native: Some("synthetic-session"),
+            deadline: Instant::now() + budget,
+            model_choice: None,
+        };
+        let slot = pool.acquire(placement()).await.unwrap();
+        let publications = Publications::default();
+        let request = RawJsonRpcId::Number(1);
+        let _handoff = publications
+            .track_restore(&request, slot.restore_claim().unwrap())
+            .unwrap();
+        drop(slot);
+        publications.refuse_unwritten_open(&RawJsonRpcId::Number(2));
+        assert!(matches!(
+            pool.acquire(placement()).await,
+            Err(fleet_harness::HarnessError::Busy)
+        ));
+        publications.refuse_unwritten_open(&request);
+        assert_eq!(publications.admit_open(&request, || "written"), None);
+        assert!(pool.acquire(placement()).await.is_ok());
+    }
+}

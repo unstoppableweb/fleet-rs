@@ -1,0 +1,8 @@
+---
+source: crates/fleet-protocol/tests/integration/wire.rs
+expression: "[json(&EventBody::SessionUpserted(row)), json(&end.body), json(&notice.body),\njson(&interrupted.body),].join(\"\\n\")"
+---
+{"type":"session_upserted","data":{"id":"ses_0000000000000000000000030c","root":"ses_0000000000000000000000030c","depth":0,"project_id":"prj_00000000000000000000000104","worktree_id":"wt_00000000000000000000000208","cwd":"/fleet/worktrees/fern-a1b2","harness":{"kind":"claude"},"model":"sonnet","reasoning_effort":"high","speed":"normal","permission_mode":"ask","title":"fix the bug","state":{"state":"running","turn":"turn_0000000000000000000000040g"},"native":{},"created_at":1700000000000,"last_active_at":1700000000000,"tab_order":3,"hidden":true,"pinned":true,"last_turn":{"turn":"turn_0000000000000000000000040g","ended_at":1700000000000,"outcome":{"outcome":"failed","message":"workspace routing discovery unauthorized (401)","retryable":false}}}}
+{"type":"turn_end","outcome":"failed","message":"workspace routing discovery unauthorized (401)","retryable":false}
+{"type":"notice","severity":"error","code":"rate_limited","message":"slow down"}
+{"type":"turn_end","outcome":"interrupted"}

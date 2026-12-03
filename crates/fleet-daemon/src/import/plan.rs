@@ -1,0 +1,904 @@
+//! Judging items against what fleet already has.
+//!
+//! A reader (`fleet-import`) says what a source holds; this module says what
+//! each item would be in fleet: new, already there, in the way of something
+//! else, or impossible, and, for a new one, the [`Action`] that brings it in.
+//! The same judgement produces the plan an interface shows and the work
+//! `apply` does, so the two cannot disagree about a name or a source.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use fleet_core::ProjectId;
+use fleet_core::import::{ImportFact, ImportItem, ImportNote, ImportState};
+use fleet_core::mcp_servers::{McpServerEntry, McpServerSource};
+use fleet_core::model::{Project, ProjectSource};
+use fleet_core::plugins::{PluginEntry, PluginSource};
+use fleet_git::{Priority, attach};
+use fleet_import::{GitOrigin, Intent, McpIntent, ProjectIntent, SkillIntent, SourceItem};
+
+use crate::kernel::Deps;
+
+/// What fleet has, read once per scan or apply.
+#[derive(Debug)]
+pub(super) struct FleetView {
+    /// Every project.
+    pub(super) projects: Vec<Project>,
+    /// Lookups into `projects`.
+    pub(super) index: ProjectIndex,
+    /// The plugin catalog, by name.
+    pub(super) plugins: HashMap<String, PluginEntry>,
+    /// Managed MCP servers, by catalog name.
+    pub(super) mcp_servers: HashMap<String, McpServerEntry>,
+    /// Where wrapper plugins of this source are staged.
+    pub(super) staging: PathBuf,
+    /// The configured spelling, retained for catalog paths recorded before
+    /// the staging directory existed and could be canonicalized.
+    pub(super) configured_staging: PathBuf,
+    /// `item id -> wrapper plugin` from the staging ledgers.
+    pub(super) ledgers: HashMap<String, String>,
+    /// Fleet's own data directory (never a project's checkout).
+    pub(super) home: PathBuf,
+    /// Whether `AddProject` can seed a remote project from a local clone.
+    pub(super) seeding: bool,
+}
+
+impl FleetView {
+    pub(super) fn is_owned(&self, entry: &PluginEntry, name: &str) -> bool {
+        matches!(&entry.source, PluginSource::Path { path, .. }
+            if path == &self.staging.join(name).join("plugin")
+                || path == &self.configured_staging.join(name).join("plugin"))
+    }
+}
+
+/// What the git probe of a checkout found.
+#[derive(Debug, Clone, Default)]
+pub(super) struct Probe {
+    /// The checkout's canonical path.
+    pub(super) canonical: Option<PathBuf>,
+    /// `remote.origin.url`, credentials removed.
+    pub(super) origin: Option<String>,
+}
+
+/// Reads a checkout without changing it: its canonical path and `origin`.
+pub(super) async fn probe(deps: &Deps, repo: &Path) -> Probe {
+    let canonical = tokio::fs::canonicalize(repo).await.ok();
+    let target = canonical.as_deref().unwrap_or(repo);
+    // The config file answers almost always, at the cost of a few small reads;
+    // `git config` (35-60 ms a process, per project) only for what it cannot
+    // read with certainty.
+    let read = {
+        let target = target.to_owned();
+        tokio::task::spawn_blocking(move || attach::read_origin_url(&target))
+            .await
+            .unwrap_or(attach::OriginRead::NeedsGit)
+    };
+    let origin = match read {
+        attach::OriginRead::Url(url) => Some(url),
+        attach::OriginRead::NoOrigin => None,
+        attach::OriginRead::NeedsGit => attach::origin_url(&deps.git, target, Priority::Background)
+            .await
+            .ok()
+            .flatten(),
+    }
+    .map(|url| strip_credentials(&url))
+    .filter(|url| !url.is_empty());
+    Probe { canonical, origin }
+}
+
+/// `https://user:pass@host/x` -> `https://host/x`.
+pub(super) fn strip_credentials(url: &str) -> String {
+    let url = url.trim();
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_owned();
+    };
+    let (authority, tail) = rest
+        .split_once('/')
+        .map_or((rest, None), |(a, t)| (a, Some(t)));
+    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    match tail {
+        Some(tail) => format!("{scheme}://{host}/{tail}"),
+        None => format!("{scheme}://{host}"),
+    }
+}
+
+/// What to do to import one item.
+#[derive(Debug, Clone)]
+pub(super) enum Action {
+    /// Nothing: it is settled (already imported, in conflict, unavailable).
+    None,
+    /// Register a project.
+    AddProject {
+        source: ProjectSource,
+        /// A local clone to seed the mirror from (see [`managed_clone`]).
+        seed_from: Option<PathBuf>,
+    },
+    /// Ingest every plugin of a marketplace repository.
+    AddMarketplace { url: String },
+    /// Ingest one plugin from git.
+    AddPlugin { origin: GitOrigin },
+    /// Add a skill to its wrapper plugin.
+    AddSkill,
+    /// Add one managed server.
+    AddMcp { name: String },
+    /// Atomically replace an importer-owned wrapper with a managed server.
+    MigrateMcp {
+        plugin: String,
+        expected_root: String,
+        source_item: String,
+    },
+}
+
+/// The verdict on one item.
+#[derive(Debug)]
+pub(super) struct Judged<'a> {
+    pub(super) item: &'a SourceItem,
+    pub(super) state: ImportState,
+    pub(super) reason: Option<String>,
+    pub(super) fleet_ref: Option<String>,
+    /// Facts fleet adds to the reader's.
+    pub(super) facts: Vec<ImportFact>,
+    /// Notes fleet adds to the reader's.
+    pub(super) notes: Vec<ImportNote>,
+    pub(super) action: Action,
+    /// The fleet project the item already is, for attaching its worktrees.
+    pub(super) existing_project: Option<ProjectId>,
+}
+
+impl Judged<'_> {
+    fn settled(item: &SourceItem, state: ImportState, reason: impl Into<String>) -> Judged<'_> {
+        Judged {
+            item,
+            state,
+            reason: Some(reason.into()),
+            fleet_ref: None,
+            facts: Vec::new(),
+            notes: Vec::new(),
+            action: Action::None,
+            existing_project: None,
+        }
+    }
+
+    fn new_item(item: &SourceItem, action: Action) -> Judged<'_> {
+        Judged {
+            item,
+            state: ImportState::New,
+            reason: None,
+            fleet_ref: None,
+            facts: Vec::new(),
+            notes: Vec::new(),
+            action,
+            existing_project: None,
+        }
+    }
+
+    fn already<'a>(item: &'a SourceItem, fleet_ref: &str, reason: impl Into<String>) -> Judged<'a> {
+        Judged {
+            fleet_ref: Some(fleet_ref.to_owned()),
+            ..Judged::settled(item, ImportState::AlreadyImported, reason)
+        }
+    }
+
+    /// The wire item.
+    pub(super) fn to_item(&self) -> ImportItem {
+        let worktrees = match &self.item.intent {
+            Intent::Project(p) => u32::try_from(p.worktrees.len()).unwrap_or(u32::MAX),
+            _ => 0,
+        };
+        let mut out = self.item.to_item(
+            self.state,
+            self.reason
+                .clone()
+                .or_else(|| self.item.unavailable.clone()),
+            self.fleet_ref.clone(),
+            worktrees,
+        );
+        out.facts.extend(self.facts.iter().cloned());
+        out.notes.extend(self.notes.iter().cloned());
+        out
+    }
+}
+
+/// Judges `items`. `probes` holds the git probe of every project item that is
+/// to be judged (by index); a project item without one is judged from the
+/// source's facts alone.
+pub(super) fn judge<'a>(
+    view: &FleetView,
+    items: &'a [SourceItem],
+    probes: &HashMap<usize, Probe>,
+) -> Vec<Judged<'a>> {
+    let mcp_names = assign_mcp_names(view, items);
+    items
+        .iter()
+        .enumerate()
+        .map(|(index, item)| {
+            if let Some(reason) = &item.unavailable {
+                return Judged::settled(item, ImportState::Unavailable, reason.clone());
+            }
+            match &item.intent {
+                Intent::Project(intent) => judge_project(view, item, intent, probes.get(&index)),
+                Intent::Marketplace(m) => judge_marketplace(view, item, &m.url),
+                Intent::Plugin(p) => judge_plugin(view, item, &p.name, &p.origin),
+                Intent::Skill(s) => judge_skill(view, item, s),
+                Intent::McpServer(m) => judge_mcp(view, item, m, mcp_names.get(&index)),
+                Intent::McpMigration { plugin, server } => {
+                    judge_mcp_migration(view, items, item, plugin, server)
+                }
+            }
+        })
+        .collect()
+}
+
+// ---- projects ------------------------------------------------------------------
+
+fn judge_project<'a>(
+    view: &FleetView,
+    item: &'a SourceItem,
+    intent: &ProjectIntent,
+    probe: Option<&Probe>,
+) -> Judged<'a> {
+    let probe = probe.cloned().unwrap_or_default();
+    if let Some(repo) = probe.canonical.as_ref().or(intent.repo.as_ref())
+        && repo.starts_with(&view.home)
+    {
+        return Judged::settled(
+            item,
+            ImportState::Unavailable,
+            "The checkout is inside fleet's own data directory",
+        );
+    }
+    let remote = probe.origin.clone().or_else(|| {
+        intent
+            .remote_hint
+            .as_deref()
+            .map(strip_credentials)
+            .filter(|u| !u.is_empty())
+    });
+    let mut facts = Vec::new();
+    if let Some(origin) = &probe.origin {
+        facts.push(ImportFact::new("Remote", origin.clone()));
+    }
+    if let Some(existing) = find_project(view, probe.canonical.as_deref(), remote.as_deref()) {
+        let mut judged = Judged::already(
+            item,
+            existing.slug.as_str(),
+            format!("Already a fleet project ({})", existing.slug),
+        );
+        judged.facts = facts;
+        judged.existing_project = Some(existing.id);
+        return judged;
+    }
+    let mapping = match (&intent.repo, &probe, &remote) {
+        (Some(path), probe, Some(url)) if intent.managed_by_source => {
+            let clone = probe.canonical.clone().unwrap_or_else(|| path.clone());
+            managed_clone(url, &clone, view.seeding)
+        }
+        (Some(path), probe, None) if intent.managed_by_source => {
+            let path = probe.canonical.clone().unwrap_or_else(|| path.clone());
+            Mapping {
+                how: format!("Mirror of {}", path.display()),
+                note: Some(ImportNote::warning(
+                    "Canopy keeps this clone in its own data directory and it has no remote; \
+                     fleet mirrors it from there, so it will not follow upstream changes",
+                )),
+                source: ProjectSource::Local { path },
+                seed_from: None,
+            }
+        }
+        (Some(path), probe, _) => {
+            let path = probe.canonical.clone().unwrap_or_else(|| path.clone());
+            Mapping {
+                how: format!("Mirror of {}", path.display()),
+                note: None,
+                source: ProjectSource::Local { path },
+                seed_from: None,
+            }
+        }
+        (None, _, Some(url)) => Mapping {
+            how: format!("Will clone from {url}"),
+            note: None,
+            source: ProjectSource::Remote { url: url.clone() },
+            seed_from: None,
+        },
+        (None, _, None) => {
+            return Judged::settled(
+                item,
+                ImportState::Unavailable,
+                "There is no checkout and no remote URL to import from",
+            );
+        }
+    };
+    facts.push(ImportFact::new("Imported as", mapping.how));
+    let mut judged = Judged::new_item(
+        item,
+        Action::AddProject {
+            source: mapping.source,
+            seed_from: mapping.seed_from,
+        },
+    );
+    judged.facts = facts;
+    judged.notes = mapping.note.into_iter().collect();
+    judged
+}
+
+/// How a repository enters fleet: what `AddProject` is given, and the words
+/// the plan uses for it.
+#[derive(Debug, PartialEq, Eq)]
+struct Mapping {
+    source: ProjectSource,
+    /// A local clone to build the mirror from instead of downloading it
+    /// (`AddProject` "remote source + local seed"); only ever set while
+    /// seeding is available.
+    seed_from: Option<PathBuf>,
+    /// The plan's "Imported as" fact.
+    how: String,
+    note: Option<ImportNote>,
+}
+
+/// A clone Canopy keeps in its own data directory and that has a remote.
+///
+/// Mirroring that folder would make the mirror's `origin` a private path that
+/// stops updating, so the project is a `Remote` one. With seeding the mirror
+/// is built from Canopy's clone (nothing is downloaded, `origin` is the real
+/// remote, Canopy's clone is only read); without it, the repository is cloned
+/// from the remote.
+///
+/// `seeding` says whether the daemon can build a mirror from a local clone
+/// (`ImportService::seeding_supported`, the `add_project.seed_from` feature).
+fn managed_clone(url: &str, clone: &Path, seeding: bool) -> Mapping {
+    let source = ProjectSource::Remote {
+        url: url.to_owned(),
+    };
+    if seeding {
+        Mapping {
+            how: format!("Seeded from Canopy's clone (no download); remote {url}"),
+            note: Some(ImportNote::info(
+                "Canopy keeps this clone in its own data directory. fleet builds its own \
+                 mirror from it and points it at the remote, so nothing is downloaded; \
+                 Canopy's clone is only read, and not kept as the project's checkout",
+            )),
+            source,
+            seed_from: Some(clone.to_path_buf()),
+        }
+    } else {
+        Mapping {
+            how: format!("Will clone from {url}"),
+            note: Some(ImportNote::info(
+                "Canopy keeps this clone in its own data directory, so fleet clones the \
+                 repository from its remote instead of mirroring that folder",
+            )),
+            source,
+            seed_from: None,
+        }
+    }
+}
+
+/// The project that is already this repository: same checkout, or a remote
+/// project with the same (normalized) URL.
+fn find_project<'v>(
+    view: &'v FleetView,
+    canonical: Option<&Path>,
+    remote: Option<&str>,
+) -> Option<&'v Project> {
+    let remote = remote.map(attach::normalize_url);
+    view.index
+        .find(canonical, remote.as_deref())
+        .map(|at| &view.projects[at])
+}
+
+/// Projects by the checkout and the remote they stand for, so judging an item
+/// is a lookup and not a walk over every project (with two allocations per
+/// project to normalise its URL). Built once per request.
+#[derive(Debug, Default)]
+pub(super) struct ProjectIndex {
+    /// Local path (a project's `local_repo` or `Local` source) -> position of
+    /// the first project that has it.
+    by_checkout: HashMap<PathBuf, usize>,
+    /// Normalised URL of a `Remote` project -> position of the first one.
+    by_remote: HashMap<String, usize>,
+}
+
+impl ProjectIndex {
+    pub(super) fn build(projects: &[Project]) -> Self {
+        let mut index = Self::default();
+        for (at, project) in projects.iter().enumerate() {
+            if let Some(repo) = &project.local_repo {
+                index.by_checkout.entry(repo.clone()).or_insert(at);
+            }
+            match &project.source {
+                ProjectSource::Local { path } => {
+                    index.by_checkout.entry(path.clone()).or_insert(at);
+                }
+                ProjectSource::Remote { url } => {
+                    index
+                        .by_remote
+                        .entry(attach::normalize_url(url))
+                        .or_insert(at);
+                }
+            }
+        }
+        index
+    }
+
+    /// The earliest project that is the same checkout or the same (already
+    /// normalised) remote.
+    fn find(&self, checkout: Option<&Path>, remote: Option<&str>) -> Option<usize> {
+        let by_checkout = checkout.and_then(|c| self.by_checkout.get(c));
+        let by_remote = remote.and_then(|r| self.by_remote.get(r));
+        by_checkout.into_iter().chain(by_remote).min().copied()
+    }
+}
+
+// ---- plugins --------------------------------------------------------------------
+
+fn judge_marketplace<'a>(view: &FleetView, item: &'a SourceItem, url: &str) -> Judged<'a> {
+    let wanted = attach::normalize_url(url);
+    let existing = view.plugins.values().find(|entry| {
+        matches!(&entry.source, PluginSource::Git { url, .. } if attach::normalize_url(url) == wanted)
+    });
+    match existing {
+        Some(entry) => Judged::already(
+            item,
+            entry.name.as_str(),
+            "Plugins from this repository are already in the catalog",
+        ),
+        None => Judged::new_item(
+            item,
+            Action::AddMarketplace {
+                url: url.to_owned(),
+            },
+        ),
+    }
+}
+
+fn judge_plugin<'a>(
+    view: &FleetView,
+    item: &'a SourceItem,
+    name: &str,
+    origin: &GitOrigin,
+) -> Judged<'a> {
+    if let Some(entry) = view.plugins.get(name) {
+        return Judged::already(item, entry.name.as_str(), "Already in the plugin catalog");
+    }
+    Judged::new_item(
+        item,
+        Action::AddPlugin {
+            origin: origin.clone(),
+        },
+    )
+}
+
+fn judge_skill<'a>(view: &FleetView, item: &'a SourceItem, intent: &SkillIntent) -> Judged<'a> {
+    let Some(entry) = view.plugins.get(&intent.plugin) else {
+        return Judged::new_item(item, Action::AddSkill);
+    };
+    if !view.is_owned(entry, &intent.plugin) {
+        return Judged::settled(
+            item,
+            ImportState::Conflict,
+            format!(
+                "A plugin named `{}` is already in the catalog and was not made by an import",
+                intent.plugin
+            ),
+        );
+    }
+    let in_catalog = entry
+        .inventory
+        .skills
+        .iter()
+        .any(|s| s.name == intent.member);
+    let ledgered = view.ledgers.get(item.id.as_str()) == Some(&intent.plugin);
+    if in_catalog && ledgered {
+        return Judged::already(
+            item,
+            &intent.plugin,
+            format!("Already in the plugin `{}`", intent.plugin),
+        );
+    }
+    Judged::new_item(item, Action::AddSkill)
+}
+
+fn judge_mcp<'a>(
+    view: &FleetView,
+    item: &'a SourceItem,
+    intent: &McpIntent,
+    name: Option<&Option<String>>,
+) -> Judged<'a> {
+    if let Some(entry) = imported_mcp(view, item.id.as_str()) {
+        return Judged::already(
+            item,
+            entry.config.name.as_str(),
+            format!(
+                "Already imported as the managed server `{}`",
+                entry.config.name
+            ),
+        );
+    }
+
+    if let Some(plugin) = view.ledgers.get(item.id.as_str())
+        && let Some(entry) = view.plugins.get(plugin)
+    {
+        let reason = if view.is_owned(entry, plugin) {
+            format!(
+                "This server is already wrapped by `{plugin}`; select its MCP migration item instead"
+            )
+        } else {
+            format!(
+                "The import ledger points to `{plugin}`, but fleet cannot verify that wrapper's exact staged path"
+            )
+        };
+        return Judged::settled(item, ImportState::Conflict, reason);
+    }
+
+    let Some(Some(name)) = name else {
+        return Judged::settled(
+            item,
+            ImportState::Conflict,
+            format!(
+                "No managed MCP server name is available for `{}`",
+                intent.name
+            ),
+        );
+    };
+    if view.mcp_servers.contains_key(name) {
+        return Judged::settled(
+            item,
+            ImportState::Conflict,
+            format!("A managed MCP server named `{name}` already exists and was not replaced"),
+        );
+    }
+    let mut judged = Judged::new_item(item, Action::AddMcp { name: name.clone() });
+    if name != &intent.name {
+        judged
+            .facts
+            .push(ImportFact::new("Managed name", name.clone()));
+    }
+    judged
+}
+
+fn judge_mcp_migration<'a>(
+    view: &FleetView,
+    items: &[SourceItem],
+    item: &'a SourceItem,
+    plugin: &str,
+    server: &Result<McpIntent, String>,
+) -> Judged<'a> {
+    let server = match server {
+        Ok(server) => server,
+        Err(reason) => return Judged::settled(item, ImportState::Unavailable, reason.clone()),
+    };
+    let Some(source_item) = source_item_fact(item) else {
+        return Judged::settled(
+            item,
+            ImportState::Conflict,
+            "The wrapper ledger does not identify its original MCP item",
+        );
+    };
+    let source_matches = items.iter().any(|candidate| {
+        candidate.id.as_str() == source_item
+            && matches!(&candidate.intent, Intent::McpServer(scanned) if scanned.name == server.name)
+    });
+    if !source_matches {
+        return Judged::settled(
+            item,
+            ImportState::Conflict,
+            "The wrapper no longer matches its scanned Canopy server; rescan before migrating",
+        );
+    }
+    if view
+        .ledgers
+        .get(source_item)
+        .is_none_or(|ledger_plugin| ledger_plugin != plugin)
+    {
+        return Judged::settled(
+            item,
+            ImportState::Conflict,
+            format!("The original MCP item is not recorded in `{plugin}`'s importer ledger"),
+        );
+    }
+    if let Some(existing) = imported_mcp(view, source_item) {
+        return Judged::already(
+            item,
+            existing.config.name.as_str(),
+            format!(
+                "Already imported as the managed server `{}`",
+                existing.config.name
+            ),
+        );
+    }
+    let Some(entry) = view.plugins.get(plugin) else {
+        return Judged::settled(
+            item,
+            ImportState::Conflict,
+            format!("The wrapper plugin `{plugin}` is no longer in the catalog"),
+        );
+    };
+    if !view.is_owned(entry, plugin) {
+        return Judged::settled(
+            item,
+            ImportState::Conflict,
+            format!("A plugin named `{plugin}` is not the exact staged importer-owned wrapper"),
+        );
+    }
+    if view.mcp_servers.contains_key(&server.name) {
+        return Judged::settled(
+            item,
+            ImportState::Conflict,
+            format!(
+                "A managed MCP server named `{}` already exists and was not replaced",
+                server.name
+            ),
+        );
+    }
+    let mut judged = Judged::new_item(
+        item,
+        Action::MigrateMcp {
+            plugin: plugin.to_owned(),
+            expected_root: entry.root.clone(),
+            source_item: source_item.to_owned(),
+        },
+    );
+    judged.fleet_ref = Some(server.name.clone());
+    judged.facts.push(ImportFact::new("Plugin", plugin));
+    judged
+}
+
+fn source_item_fact(item: &SourceItem) -> Option<&str> {
+    item.facts
+        .iter()
+        .find(|fact| fact.label == "Source item")
+        .map(|fact| fact.value.as_str())
+}
+
+fn imported_mcp<'a>(view: &'a FleetView, item: &str) -> Option<&'a McpServerEntry> {
+    view.mcp_servers.values().find(|entry| {
+        matches!(
+            &entry.config.source,
+            McpServerSource::Import { tool, item: imported }
+                if tool == "canopy" && imported == item
+        )
+    })
+}
+
+/// Assign managed-server names in source order. Distinct source items with a
+/// repeated candidate get a stable four-hex suffix; an existing catalog name
+/// remains a conflict so a user's server is never silently renamed around.
+fn assign_mcp_names(view: &FleetView, items: &[SourceItem]) -> HashMap<usize, Option<String>> {
+    let mut assigned: HashMap<usize, Option<String>> = HashMap::new();
+    let mut used: HashSet<String> = HashSet::new();
+    let mcp: Vec<(usize, &McpIntent, &SourceItem)> = items
+        .iter()
+        .enumerate()
+        .filter_map(|(i, item)| match &item.intent {
+            Intent::McpServer(m) if item.unavailable.is_none() => Some((i, m, item)),
+            _ => None,
+        })
+        .collect();
+    for (index, intent, item) in &mcp {
+        if imported_mcp(view, item.id.as_str()).is_some() {
+            assigned.insert(*index, None);
+            continue;
+        }
+        if let Some(plugin) = view.ledgers.get(item.id.as_str())
+            && view.plugins.contains_key(plugin)
+        {
+            assigned.insert(*index, None);
+            continue;
+        }
+        if view.mcp_servers.contains_key(&intent.name) {
+            assigned.insert(*index, Some(intent.name.clone()));
+            continue;
+        }
+        let name = if used.insert(intent.name.clone()) {
+            intent.name.clone()
+        } else {
+            let suffix = &super::short_hash(item.id.as_str())[..4];
+            let stem: String = intent.name.chars().take(59).collect();
+            let mut candidate = format!("{}-{suffix}", stem.trim_end_matches('-'));
+            let mut collision = 0_u32;
+            while used.contains(&candidate) || view.mcp_servers.contains_key(&candidate) {
+                collision += 1;
+                candidate = format!("{}-{suffix}-{collision}", stem.trim_end_matches('-'));
+            }
+            used.insert(candidate.clone());
+            candidate
+        };
+        assigned.insert(*index, Some(name));
+    }
+    assigned
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mcp_item(id: &str, name: &str) -> SourceItem {
+        use fleet_core::import::ImportItemKind;
+        use fleet_core::mcp_servers::McpAuth;
+        use fleet_import::{McpIntent, McpSpec};
+        SourceItem {
+            id: id.into(),
+            kind: ImportItemKind::McpServer,
+            name: id.to_owned(),
+            group: None,
+            facts: Vec::new(),
+            notes: Vec::new(),
+            selected: true,
+            unavailable: None,
+            intent: Intent::McpServer(McpIntent {
+                name: name.to_owned(),
+                description: String::new(),
+                spec: McpSpec::Http {
+                    url: "https://h.test/mcp".into(),
+                    headers: std::collections::BTreeMap::new(),
+                },
+                auth: McpAuth::None,
+            }),
+        }
+    }
+
+    fn view(ledgers: &[(&str, &str)]) -> FleetView {
+        FleetView {
+            index: ProjectIndex::default(),
+            projects: Vec::new(),
+            plugins: HashMap::new(),
+            mcp_servers: HashMap::new(),
+            staging: PathBuf::from("/fleet/imports/canopy"),
+            configured_staging: PathBuf::from("/fleet/imports/canopy"),
+            ledgers: ledgers
+                .iter()
+                .map(|(a, b)| ((*a).to_owned(), (*b).to_owned()))
+                .collect(),
+            home: PathBuf::from("/fleet"),
+            seeding: false,
+        }
+    }
+
+    fn project(source: ProjectSource, local_repo: Option<&str>) -> Project {
+        Project {
+            rank: None,
+            id: ProjectId::new(),
+            slug: fleet_core::Slug::generate(),
+            name: "p".into(),
+            source,
+            mirror_path: PathBuf::from("/fleet/repos/p.git"),
+            default_branch: "main".into(),
+            local_repo: local_repo.map(PathBuf::from),
+            state: fleet_core::model::ProjectState::Ready,
+            created_at: fleet_core::Timestamp::now(),
+            reuse: fleet_core::model::WorktreeReuse::default(),
+        }
+    }
+
+    #[test]
+    fn wrapper_ownership_accepts_configured_and_canonical_spellings_only() {
+        let mut view = view(&[]);
+        view.configured_staging = PathBuf::from("/alias/fleet/imports/canopy");
+        let mut entry = PluginEntry {
+            builtin: false,
+            name: "canopy-custom-skills".into(),
+            version: None,
+            description: None,
+            source: PluginSource::Path {
+                path: view.configured_staging.join("canopy-custom-skills/plugin"),
+                root: None,
+            },
+            root: "root".into(),
+            layouts: Vec::new(),
+            agy_layout: false,
+            inventory: fleet_core::plugins::PluginInventory::default(),
+            warnings: Vec::new(),
+            added_at: fleet_core::Timestamp::now(),
+        };
+        assert!(view.is_owned(&entry, "canopy-custom-skills"));
+        entry.source = PluginSource::Path {
+            path: view.staging.join("canopy-custom-skills/plugin"),
+            root: None,
+        };
+        assert!(view.is_owned(&entry, "canopy-custom-skills"));
+        entry.source = PluginSource::Path {
+            path: view.staging.join("other/plugin"),
+            root: None,
+        };
+        assert!(!view.is_owned(&entry, "canopy-custom-skills"));
+    }
+
+    #[test]
+    fn projects_are_found_by_checkout_or_normalised_remote_earliest_first() {
+        let remote = |url: &str| ProjectSource::Remote { url: url.into() };
+        let projects = vec![
+            project(remote("https://h.test/o/other.git"), None),
+            project(remote("git@H.test:o/Repo.git"), Some("/work/repo")),
+            project(
+                ProjectSource::Local {
+                    path: "/work/local".into(),
+                },
+                Some("/work/local"),
+            ),
+            project(remote("https://h.test/o/repo"), None),
+        ];
+        let mut view = view(&[]);
+        view.index = ProjectIndex::build(&projects);
+        view.projects = projects;
+        let at = |checkout: Option<&str>, remote: Option<&str>| {
+            find_project(&view, checkout.map(Path::new), remote)
+                .map(|p| view.projects.iter().position(|q| q.id == p.id).unwrap())
+        };
+        // By the remote in any spelling, and by a checkout, both reaching
+        // the first project that has them (not the later duplicate).
+        assert_eq!(at(None, Some("https://h.test/o/repo.git")), Some(1));
+        assert_eq!(at(Some("/work/repo"), None), Some(1));
+        assert_eq!(at(Some("/work/local"), None), Some(2));
+        // When the two disagree the earliest wins, as a walk in order would.
+        assert_eq!(
+            at(Some("/work/local"), Some("https://h.test/o/repo")),
+            Some(1)
+        );
+        assert_eq!(at(Some("/work/other"), Some("https://h.test/o/none")), None);
+        assert_eq!(at(None, None), None);
+    }
+
+    #[test]
+    fn two_servers_with_one_name_get_distinct_stable_managed_names() {
+        let items = [
+            mcp_item("mcp:a/default", "search"),
+            mcp_item("mcp:b/default", "search"),
+        ];
+        let fresh = assign_mcp_names(&view(&[]), &items);
+        let first = fresh[&0].clone().unwrap();
+        let second = fresh[&1].clone().unwrap();
+        assert_eq!(first, "search");
+        assert!(second.starts_with("search-") && second.len() == first.len() + 5);
+        let later = assign_mcp_names(&view(&[]), &items);
+        assert_eq!(later[&0].as_deref(), Some(first.as_str()));
+        assert_eq!(later[&1].as_deref(), Some(second.as_str()));
+    }
+
+    #[test]
+    fn a_managed_clone_with_a_remote_is_seeded_when_it_can_be_and_downloaded_when_not() {
+        let clone = Path::new("/canopy/repos/app");
+        let url = "https://example.test/o/app.git";
+        let remote = ProjectSource::Remote {
+            url: url.to_owned(),
+        };
+
+        let download = managed_clone(url, clone, false);
+        assert_eq!(download.source, remote);
+        assert_eq!(download.seed_from, None);
+        assert_eq!(download.how, format!("Will clone from {url}"));
+
+        let seeded = managed_clone(url, clone, true);
+        assert_eq!(
+            seeded.source, remote,
+            "the project is the remote one either way"
+        );
+        assert_eq!(seeded.seed_from.as_deref(), Some(clone));
+        assert!(
+            seeded
+                .how
+                .starts_with("Seeded from Canopy's clone (no download)"),
+            "{}",
+            seeded.how
+        );
+        assert!(
+            seeded
+                .note
+                .is_some_and(|n| n.text.contains("nothing is downloaded"))
+        );
+        // This daemon can seed (`add_project.seed_from`), so the plan promises it.
+        assert!(super::super::ImportService::seeding_supported());
+    }
+
+    #[test]
+    fn credentials_never_reach_a_project_source() {
+        assert_eq!(
+            strip_credentials("https://user:token@github.test/o/r.git"),
+            "https://github.test/o/r.git"
+        );
+        assert_eq!(
+            strip_credentials("git@github.test:o/r.git"),
+            "git@github.test:o/r.git"
+        );
+        assert_eq!(strip_credentials("/local/path"), "/local/path");
+    }
+}

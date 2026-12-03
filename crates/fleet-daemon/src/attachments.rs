@@ -1,0 +1,1043 @@
+//! Files people attach to messages (ARCHITECTURE section 3, "Attachments").
+//!
+//! A client names files in `TurnInput::attachments`; [`Attachments::resolve`]
+//! checks each one and copies it into the session's folder,
+//! `$FLEET_HOME/attachments/<session>/`, before the turn reaches the harness,
+//! so the agent reads a stable file fleet owns and never the person's own
+//! (which may change or go away). Bytes without a path (a pasted screenshot)
+//! are uploaded first with [`Attachments::stage`] into the session's
+//! `staged/` folder; sending one moves it next to the others.
+//!
+//! What is refused, with the reason, before anything is sent: a relative
+//! path, a folder or any other non-regular file (links are followed once, so
+//! a link to a file attaches the file), a file over
+//! [`MAX_FILE_BYTES`], more than [`MAX_PER_MESSAGE`] files or
+//! [`MAX_MESSAGE_BYTES`] in one message, and anything else inside the data
+//! root (fleet's database, tokens, other sessions' attachments). A client
+//! cannot set an attachment's metadata itself.
+//!
+//! Lifetime: Canopy's, per session instead of per worktree. Sent files stay
+//! as long as the session's transcript can show them; the folder goes when
+//! the session or its worktree is gone ([`Attachments::sweep`], after a
+//! worktree or project removal and at start). Uploads that were never sent
+//! go when the session stops and after a day.
+//!
+//! Every filesystem step runs on tokio's blocking pool.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read as _, Write as _};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+use compact_str::CompactString;
+use fleet_core::SessionId;
+use fleet_core::attachment::{
+    Attachment, AttachmentRequest, MAX_FILE_BYTES, MAX_MESSAGE_BYTES, MAX_NAME_BYTES,
+    MAX_PER_MESSAGE, MAX_STAGED_BYTES, MAX_STAGED_PER_SESSION, SNIFF_BYTES, Size, classify,
+    disk_name,
+};
+use fleet_core::event::{ContentBlock, TurnInput};
+use fleet_protocol::StagedAttachment;
+
+use crate::config::Paths;
+use crate::error::{ServiceError, ServiceResult};
+use crate::worktrees::ledger::{KeyGuard, KeyedLocks};
+
+/// The folder of uploads not sent yet, inside a session's folder.
+const STAGED: &str = "staged";
+/// How long an upload that was never sent is kept.
+pub const STAGED_MAX_AGE: Duration = Duration::from_hours(24);
+/// Most `-N` suffixes tried for a free name.
+const MAX_SUFFIX: u32 = 999;
+
+type ReferenceReceiver = (
+    std::sync::Arc<crate::worktrees::WorktreeService>,
+    ReferenceScope,
+);
+
+pub(crate) struct ReferenceScope {
+    kind: fleet_core::model::HarnessKind,
+    owner: Option<fleet_core::WorktreeId>,
+    cwd: PathBuf,
+}
+
+impl ReferenceScope {
+    pub(crate) fn new(
+        row: &fleet_core::model::Session,
+        kind: fleet_core::model::HarnessKind,
+    ) -> Self {
+        Self {
+            kind,
+            owner: row.worktree_id.or(row.checkout),
+            cwd: row.cwd.clone(),
+        }
+    }
+}
+
+/// The attachments store: one folder per session under the data root.
+#[derive(Debug, Clone)]
+pub struct Attachments {
+    /// `$FLEET_HOME/attachments`.
+    root: PathBuf,
+    /// `$FLEET_HOME`, to refuse fleet's own files.
+    home: PathBuf,
+    creates: std::sync::Arc<KeyedLocks>,
+}
+
+/// Input whose attachments were copied, and how to take the copies back if
+/// the turn is refused after all.
+#[derive(Debug)]
+#[must_use = "a refused turn must undo its copies"]
+pub struct Resolved {
+    /// The input with each attachment appended as an attached block and the
+    /// request list emptied.
+    pub input: TurnInput,
+    undo: Undo,
+}
+
+/// What [`Attachments::undo`] reverses.
+#[derive(Debug, Default)]
+#[must_use]
+pub struct Undo(Vec<Step>);
+
+pub(crate) struct InitialCopies {
+    undo: Option<Undo>,
+    dispatched: std::sync::atomic::AtomicBool,
+}
+
+impl InitialCopies {
+    pub(crate) fn arm(undo: Undo) -> Option<std::sync::Arc<Self>> {
+        (!undo.0.is_empty()).then(|| {
+            std::sync::Arc::new(Self {
+                undo: Some(undo),
+                dispatched: false.into(),
+            })
+        })
+    }
+
+    pub(crate) fn dispatched(&self, possible: bool) {
+        self.dispatched
+            .store(possible, std::sync::atomic::Ordering::Release);
+    }
+
+    fn take_unsent(&mut self) -> Option<Undo> {
+        (!*self.dispatched.get_mut())
+            .then(|| self.undo.take())
+            .flatten()
+    }
+
+    pub(crate) async fn finish(this: std::sync::Arc<Self>, store: &Attachments) {
+        if let Ok(mut last) = std::sync::Arc::try_unwrap(this)
+            && let Some(undo) = last.take_unsent()
+        {
+            store.undo(undo).await;
+        }
+    }
+}
+
+impl Drop for InitialCopies {
+    fn drop(&mut self) {
+        if let Some(undo) = self.take_unsent() {
+            tokio::task::spawn_blocking(move || undo.apply());
+        }
+    }
+}
+
+#[derive(Debug)]
+enum Step {
+    /// A copy made for the message.
+    Remove(PathBuf),
+    /// An upload moved out of `staged/`: put it back.
+    Restore { now: PathBuf, was: PathBuf },
+}
+
+impl Resolved {
+    /// The input and the undo handle.
+    pub fn into_parts(self) -> (TurnInput, Undo) {
+        (self.input, self.undo)
+    }
+}
+
+impl Attachments {
+    /// The store under `paths.attachments`.
+    #[must_use]
+    pub fn new(paths: &Paths) -> Self {
+        Self {
+            root: paths.attachments.clone(),
+            home: paths.home.clone(),
+            creates: std::sync::Arc::default(),
+        }
+    }
+
+    /// The folder of `session`'s attachments.
+    #[must_use]
+    pub fn session_dir(&self, session: SessionId) -> PathBuf {
+        self.root.join(session.to_string())
+    }
+
+    fn staged_dir(&self, session: SessionId) -> PathBuf {
+        self.session_dir(session).join(STAGED)
+    }
+
+    pub(crate) async fn hold_create(&self, session: SessionId) -> KeyGuard {
+        self.creates.lock(session.to_string()).await
+    }
+
+    /// Checks and copies what `input` attaches for `session` (see the module
+    /// docs). Input without attachments or local references needs no file I/O.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidRequest` naming the file and the reason when one cannot be
+    /// attached (nothing is left behind), or when `content` carries
+    /// attachment metadata (only the daemon sets it); `Internal` when the
+    /// session's folder cannot be written.
+    pub async fn resolve(&self, session: SessionId, input: TurnInput) -> ServiceResult<Resolved> {
+        self.resolve_with_privacy(session, input, false, None).await
+    }
+
+    pub(crate) async fn reference_blocks(
+        &self,
+        input: &TurnInput,
+        receiver: Option<ReferenceReceiver>,
+        compact: bool,
+    ) -> ServiceResult<Vec<(usize, ContentBlock)>> {
+        use fleet_core::model::HarnessKind;
+        let kind = receiver
+            .as_ref()
+            .map_or(HarnessKind::Fake, |(_, scope)| scope.kind);
+        let targets: Vec<_> = input
+            .content
+            .iter()
+            .enumerate()
+            .filter(|(index, block)| {
+                is_local_reference(block)
+                    && (!matches!(block, ContentBlock::Text { .. })
+                        || (kind == HarnessKind::Claude
+                            && input.meta.checks_text_references(*index)))
+            })
+            .map(|(index, block)| {
+                (
+                    index,
+                    input.meta.authored_start(index).unwrap_or(0),
+                    block.clone(),
+                )
+            })
+            .collect();
+        if targets.is_empty() {
+            return Ok(Vec::new());
+        }
+        if let Some((index, _)) = &receiver {
+            index.wait_for_reference_index().await?;
+        }
+        let home = self.home.clone();
+        tokio::task::spawn_blocking(move || {
+            let bind = |target: PathBuf, literal: bool| -> ServiceResult<Option<PathBuf>> {
+                let target = if target.is_absolute() {
+                    target
+                } else {
+                    let (_, scope) = receiver
+                        .as_ref()
+                        .filter(|(_, scope)| scope.cwd.is_absolute())
+                        .ok_or_else(refused_reference)?;
+                    scope.cwd.join(target)
+                };
+                let real = match target.canonicalize() {
+                    Ok(real) => real,
+                    Err(error) if literal && unresolved_name(&error) => return Ok(None),
+                    Err(_) => return Err(refused_reference()),
+                };
+                check_target(&real, &home, |real| match &receiver {
+                    Some((index, scope)) => index.reference_checkout(real, scope.owner, &scope.cwd),
+                    None => Ok(None),
+                })?;
+                Ok(Some(real))
+            };
+            let mut bound = Vec::new();
+            for (index, body_start, mut block) in targets {
+                match &mut block {
+                    ContentBlock::Text { text } => {
+                        let mut replacements = Vec::new();
+                        let mut offset = body_start;
+                        for span in text[body_start..].split_inclusive(char::is_whitespace) {
+                            let word = span.trim_end();
+                            let start = offset;
+                            offset += span.len();
+                            let name = if start == body_start
+                                && let Some(name) =
+                                    word.strip_prefix("file://").filter(|name| !name.is_empty())
+                            {
+                                name
+                            } else if let Some(name) = word.strip_prefix('@').filter(|name| {
+                                (name.starts_with(['/', '.']) && !name.contains(':'))
+                                    || (!name.is_empty()
+                                        && name.bytes().all(|byte| {
+                                            byte.is_ascii_alphanumeric() || b"._-".contains(&byte)
+                                        }))
+                            }) {
+                                name
+                            } else {
+                                continue;
+                            };
+                            if let Some(path) = bind(name.into(), true)? {
+                                let path = path.to_str().ok_or_else(refused_reference)?;
+                                if compact && (path.chars().any(char::is_control) || path.trim_end() != path) {
+                                    return Err(ServiceError::invalid("native compaction cannot represent the checked file location exactly; use a different file location"));
+                                }
+                                replacements.push((
+                                    start..start + word.len(),
+                                    if compact {
+                                        path.to_owned()
+                                    } else {
+                                        format!("@{path}")
+                                    },
+                                ));
+                            }
+                        }
+                        if replacements.is_empty() {
+                            continue;
+                        }
+                        for (range, value) in replacements.into_iter().rev() {
+                            text.replace_range(range, &value);
+                        }
+                    }
+                    ContentBlock::Resource { uri, .. } => {
+                        let path = bind(
+                            reference_path(
+                                uri,
+                                kind,
+                                receiver.as_ref().map(|(_, scope)| scope.cwd.as_path()),
+                            )?,
+                            false,
+                        )?
+                        .ok_or_else(refused_reference)?;
+                        *uri = if matches!(kind, HarnessKind::Claude | HarnessKind::Codex) {
+                            format!("file://{}", path.to_str().ok_or_else(refused_reference)?)
+                        } else {
+                            url::Url::from_file_path(path)
+                                .map_err(|()| refused_reference())?
+                                .into()
+                        };
+                    }
+                    ContentBlock::Image { .. } => continue,
+                }
+                bound.push((index, block));
+            }
+            Ok(bound)
+        })
+        .await
+        .map_err(|_| ServiceError::internal("could not check file references"))?
+    }
+
+    pub(crate) async fn resolve_with_privacy(
+        &self,
+        session: SessionId,
+        mut input: TurnInput,
+        hide_diagnostics: bool,
+        receiver: Option<ReferenceReceiver>,
+    ) -> ServiceResult<Resolved> {
+        refuse_forged(&input)?;
+        self.reference_blocks(&input, receiver, false).await?;
+        if input.attachments.is_empty() {
+            return Ok(Resolved {
+                input,
+                undo: Undo::default(),
+            });
+        }
+        if input.attachments.len() > MAX_PER_MESSAGE {
+            return Err(ServiceError::invalid(format!(
+                "{} files attached; a message can carry at most {MAX_PER_MESSAGE}",
+                input.attachments.len()
+            )));
+        }
+        let requests = std::mem::take(&mut input.attachments);
+        let this = self.clone();
+        let (mut input, blocks, undo) = tokio::task::spawn_blocking(move || {
+            let mut undo = Undo::default();
+            if requests.is_empty() {
+                return Ok((input, Vec::new(), undo));
+            }
+            match this.copy_in(session, &requests, &mut undo, hide_diagnostics) {
+                Ok(blocks) => Ok((input, blocks, undo)),
+                Err(e) => {
+                    undo.apply();
+                    Err(e)
+                }
+            }
+        })
+        .await
+        .map_err(|error| {
+            if hide_diagnostics {
+                ServiceError::internal("could not prepare the attachments; retry")
+            } else {
+                ServiceError::internal(format!("attachment task: {error}"))
+            }
+        })??;
+        input.content.extend(blocks);
+        Ok(Resolved { input, undo })
+    }
+
+    /// Reverses a [`Resolved`] whose turn was refused: copies are removed and
+    /// uploads go back to `staged/`, so the person can send again.
+    pub async fn undo(&self, undo: Undo) {
+        if undo.0.is_empty() {
+            return;
+        }
+        let _ = tokio::task::spawn_blocking(move || undo.apply()).await;
+    }
+
+    fn copy_in(
+        &self,
+        session: SessionId,
+        requests: &[AttachmentRequest],
+        undo: &mut Undo,
+        hide_diagnostics: bool,
+    ) -> ServiceResult<Vec<ContentBlock>> {
+        let io_failure = |action, error: &std::io::Error| {
+            if let Some(reason) = filesystem_refusal(error) {
+                reason
+            } else if hide_diagnostics {
+                ServiceError::internal(format!("could not {action}; retry"))
+            } else {
+                internal(action, error)
+            }
+        };
+        let dir = self.session_dir(session);
+        create_private_dir(&dir).map_err(|e| io_failure("create the attachments folder", &e))?;
+        let dir =
+            fs::canonicalize(&dir).map_err(|e| io_failure("open the attachments folder", &e))?;
+        if dir.to_str().is_none_or(|d| d.contains(['\n', '\r'])) {
+            // The path goes into prompts one per line.
+            return Err(ServiceError::internal(
+                "the data root's path cannot be given to an agent",
+            ));
+        }
+        let staged = dir.join(STAGED);
+        let home = fs::canonicalize(&self.home).unwrap_or_else(|_| self.home.clone());
+        let mut total = 0u64;
+        let mut blocks = Vec::with_capacity(requests.len());
+        for request in requests {
+            let shown = request.path.display();
+            let read_failure = |error: std::io::Error| {
+                if let Some(reason) = filesystem_refusal(&error) {
+                    reason
+                } else if hide_diagnostics {
+                    ServiceError::invalid(
+                        "an attachment could not be read; check its file and retry",
+                    )
+                } else {
+                    ServiceError::invalid(format!("cannot attach {shown}: {error}"))
+                }
+            };
+            if !request.path.is_absolute() {
+                return Err(ServiceError::invalid(format!(
+                    "cannot attach {shown}: the path must be absolute"
+                )));
+            }
+            let real = fs::canonicalize(&request.path).map_err(read_failure)?;
+            let meta = fs::metadata(&real).map_err(read_failure)?;
+            if meta.is_dir() {
+                return Err(ServiceError::invalid(format!(
+                    "cannot attach {shown}: it is a folder; attach the files in it"
+                )));
+            }
+            if !meta.is_file() {
+                return Err(ServiceError::invalid(format!(
+                    "cannot attach {shown}: it is not a regular file"
+                )));
+            }
+            if meta.len() > MAX_FILE_BYTES {
+                return Err(ServiceError::invalid(format!(
+                    "cannot attach {shown}: it is {}; a file can be at most {}",
+                    Size(meta.len()),
+                    Size(MAX_FILE_BYTES)
+                )));
+            }
+            total += meta.len();
+            if total > MAX_MESSAGE_BYTES {
+                return Err(ServiceError::invalid(format!(
+                    "the attached files add up to more than {}",
+                    Size(MAX_MESSAGE_BYTES)
+                )));
+            }
+            let file_name = real
+                .file_name()
+                .map_or_else(|| "attachment".into(), |n| n.to_string_lossy().into_owned());
+            let stored = if real.parent() == Some(staged.as_path()) {
+                // An upload: move it beside the sent ones.
+                let to = free_name(&dir, &file_name);
+                move_file(&real, &to).map_err(|e| io_failure("move an uploaded attachment", &e))?;
+                undo.0.push(Step::Restore {
+                    now: to.clone(),
+                    was: real,
+                });
+                to
+            } else if real.parent() == Some(dir.as_path()) {
+                // Already this session's (sent before): attach it again.
+                real
+            } else if real.starts_with(&home) {
+                return Err(ServiceError::invalid(format!(
+                    "cannot attach {shown}: files in fleet's data folder cannot be attached"
+                )));
+            } else {
+                let source = fleet_core::attachment::paths::open_attachment(&request.path, &home)
+                    .map_err(read_failure)?;
+                let to = copy_file(source, &dir, &file_name).map_err(read_failure)?;
+                undo.0.push(Step::Remove(to.clone()));
+                to
+            };
+            let name = match &request.name {
+                Some(name) => display_name(name)?,
+                None => CompactString::from(file_name),
+            };
+            let (size, head) =
+                size_and_head(&stored).map_err(|e| io_failure("read an attachment", &e))?;
+            let (kind, mime) = classify(&name, &head);
+            let path = stored
+                .to_str()
+                .ok_or_else(|| ServiceError::internal("attachment path is not UTF-8"))?;
+            blocks.push(ContentBlock::attached(
+                path,
+                Attachment {
+                    name,
+                    kind,
+                    mime: mime.into(),
+                    size,
+                },
+            ));
+        }
+        Ok(blocks)
+    }
+
+    /// Stores uploaded bytes for a message to `session` (see
+    /// `RequestBody::StageAttachment`).
+    ///
+    /// # Errors
+    ///
+    /// `InvalidRequest` for an empty or oversized upload or a bad name,
+    /// `Conflict` when the session already holds
+    /// [`MAX_STAGED_PER_SESSION`] unsent uploads, `Internal` when the folder
+    /// cannot be written.
+    pub async fn stage(
+        &self,
+        session: SessionId,
+        name: String,
+        data: Vec<u8>,
+    ) -> ServiceResult<StagedAttachment> {
+        let name = display_name(&name)?;
+        if data.is_empty() {
+            return Err(ServiceError::invalid("the upload is empty"));
+        }
+        if data.len() > MAX_STAGED_BYTES {
+            return Err(ServiceError::invalid(format!(
+                "the upload is {}; uploads can be at most {} (attach a file by path instead)",
+                Size(data.len() as u64),
+                Size(MAX_STAGED_BYTES as u64)
+            )));
+        }
+        let dir = self.staged_dir(session);
+        tokio::task::spawn_blocking(move || {
+            create_private_dir(&dir).map_err(|e| internal("create the uploads folder", &e))?;
+            let waiting = fs::read_dir(&dir)
+                .map_err(|e| internal("list the uploads folder", &e))?
+                .count();
+            if waiting >= MAX_STAGED_PER_SESSION {
+                return Err(ServiceError::conflict(format!(
+                    "{waiting} uploads are waiting to be sent in this session; send or remove some first"
+                )));
+            }
+            let (path, mut file) = create_free(&dir, &disk_name(&name))
+                .map_err(|e| internal("store an upload", &e))?;
+            if let Err(e) = file.write_all(&data).and_then(|()| file.sync_all()) {
+                let _ = fs::remove_file(&path);
+                return Err(internal("store an upload", &e));
+            }
+            let (kind, mime) = classify(&name, &data[..data.len().min(SNIFF_BYTES)]);
+            Ok(StagedAttachment {
+                path,
+                attachment: Attachment {
+                    name,
+                    kind,
+                    mime: mime.into(),
+                    size: data.len() as u64,
+                },
+            })
+        })
+        .await
+        .map_err(|e| ServiceError::internal(format!("attachment task: {e}")))?
+    }
+
+    /// Removes `session`'s uploads that were never sent (it stopped).
+    pub async fn discard_staged(&self, session: SessionId) {
+        let dir = self.staged_dir(session);
+        let _ = tokio::task::spawn_blocking(move || remove_dir(&dir)).await;
+    }
+
+    /// Pins listed folders not in use by a create until the sweep finishes.
+    pub(crate) async fn sweep_snapshot(&self) -> Vec<(SessionId, KeyGuard)> {
+        let root = self.root.clone();
+        let creates = self.creates.clone();
+        tokio::task::spawn_blocking(move || {
+            fs::read_dir(&root)
+                .map(|entries| {
+                    entries
+                        .flatten()
+                        .filter_map(|e| e.file_name().to_string_lossy().parse().ok())
+                        .filter_map(|id: SessionId| Some((id, creates.try_lock(id.to_string())?)))
+                        .collect()
+                })
+                .unwrap_or_default()
+        })
+        .await
+        .unwrap_or_default()
+    }
+
+    /// Removes the folders of sessions `keep` says are gone (the session row
+    /// or its worktree no longer exists), and uploads older than
+    /// [`STAGED_MAX_AGE`] everywhere. Returns how many folders went.
+    ///
+    /// `keep` is asked once per session folder, on a blocking thread.
+    pub(crate) async fn sweep<F>(&self, folders: Vec<(SessionId, KeyGuard)>, keep: F) -> usize
+    where
+        F: Fn(SessionId) -> bool + Send + 'static,
+    {
+        let root = self.root.clone();
+        tokio::task::spawn_blocking(move || sweep_blocking(&root, folders, &keep))
+            .await
+            .unwrap_or(0)
+    }
+}
+
+fn sweep_blocking(
+    root: &Path,
+    folders: Vec<(SessionId, KeyGuard)>,
+    keep: &dyn Fn(SessionId) -> bool,
+) -> usize {
+    let now = SystemTime::now();
+    let mut removed = 0;
+    for (session, _reservation) in folders {
+        let dir = root.join(session.to_string());
+        if !keep(session) {
+            if remove_dir(&dir) {
+                removed += 1;
+            }
+            continue;
+        }
+        let Ok(staged) = fs::read_dir(dir.join(STAGED)) else {
+            continue;
+        };
+        for upload in staged.flatten() {
+            let old = upload
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| now.duration_since(t).ok())
+                .is_some_and(|age| age > STAGED_MAX_AGE);
+            if old {
+                let _ = fs::remove_file(upload.path());
+            }
+        }
+    }
+    removed
+}
+
+impl Undo {
+    fn apply(self) {
+        for step in self.0.into_iter().rev() {
+            match step {
+                Step::Remove(path) => {
+                    let _ = fs::remove_file(path);
+                }
+                Step::Restore { now, was } => {
+                    let _ = move_file(&now, &was);
+                }
+            }
+        }
+    }
+}
+
+/// Refuses input whose content already carries attachment metadata: only
+/// the daemon sets it, so a client cannot point an adapter at any path it
+/// likes as an "attachment".
+fn refuse_forged(input: &TurnInput) -> ServiceResult<()> {
+    let forged = input.content.iter().any(|b| {
+        matches!(
+            b,
+            ContentBlock::Resource {
+                attachment: Some(_),
+                ..
+            }
+        )
+    });
+    if forged {
+        return Err(ServiceError::invalid(
+            "attachment metadata is set by the daemon; name the files in `attachments`",
+        ));
+    }
+    Ok(())
+}
+
+fn local_reference(block: &ContentBlock, claude_text: bool) -> Option<&str> {
+    if let ContentBlock::Text { text } = block {
+        return if claude_text && text.starts_with("file://") {
+            text.split_whitespace().next()
+        } else {
+            None
+        };
+    }
+    let ContentBlock::Resource {
+        uri,
+        attachment: None,
+    } = block
+    else {
+        return None;
+    };
+    uri.trim_start()
+        .get(..5)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("file:"))
+        .then_some(uri)
+}
+
+pub(crate) fn is_local_reference(block: &ContentBlock) -> bool {
+    local_reference(block, true).is_some()
+        || matches!(block, ContentBlock::Text { text } if text.contains('@') || text.contains("file://"))
+        || matches!(block, ContentBlock::Resource { uri, attachment: None } if matches!(url::Url::parse(uri), Err(url::ParseError::RelativeUrlWithoutBase)))
+}
+
+fn refused_reference() -> ServiceError {
+    ServiceError::invalid("local file reference is unresolved or in a protected store")
+}
+
+#[cfg(test)]
+fn check_reference_for(
+    uri: &str,
+    fleet_home: &Path,
+    kind: fleet_core::model::HarnessKind,
+    checkout: impl FnOnce(&Path) -> ServiceResult<Option<PathBuf>>,
+) -> ServiceResult<()> {
+    let target = reference_path(uri, kind, None)?;
+    if !target.is_absolute() {
+        return Err(refused_reference());
+    }
+    check_target(
+        &target.canonicalize().map_err(|_| refused_reference())?,
+        fleet_home,
+        checkout,
+    )
+}
+
+fn unresolved_name(error: &io::Error) -> bool {
+    #[cfg(unix)]
+    if error.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) {
+        return true;
+    }
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotFound
+            | io::ErrorKind::NotADirectory
+            | io::ErrorKind::InvalidInput
+            | io::ErrorKind::InvalidFilename
+    )
+}
+
+fn reference_path(
+    uri: &str,
+    kind: fleet_core::model::HarnessKind,
+    cwd: Option<&Path>,
+) -> ServiceResult<PathBuf> {
+    use fleet_core::model::HarnessKind::{Claude, Codex};
+    if uri.trim().is_empty() || uri.eq_ignore_ascii_case("file://") {
+        return Err(refused_reference());
+    }
+    let target = if matches!(kind, Claude | Codex)
+        && let Some(literal) = fleet_core::attachment::paths::literal_reference(uri)
+    {
+        PathBuf::from(literal)
+    } else {
+        let location = uri.trim_start();
+        let relative = location
+            .get(..5)
+            .filter(|scheme| scheme.eq_ignore_ascii_case("file:"))
+            .map_or(location, |_| &location[5..]);
+        let url = if !relative.starts_with("//")
+            && let Some(cwd) = cwd
+        {
+            url::Url::from_directory_path(cwd)
+                .map_err(|()| refused_reference())?
+                .join(relative)
+        } else {
+            url::Url::parse(location)
+        };
+        url.map_err(|_| refused_reference())?
+            .to_file_path()
+            .map_err(|()| refused_reference())?
+    };
+    Ok(target)
+}
+
+fn check_target(
+    real: &Path,
+    fleet_home: &Path,
+    checkout: impl FnOnce(&Path) -> ServiceResult<Option<PathBuf>>,
+) -> ServiceResult<()> {
+    let allowed = checkout(real)?;
+    if fleet_core::attachment::paths::checked_reference(real, fleet_home, allowed.as_deref())
+        .map_err(|error| filesystem_refusal(&error).unwrap_or_else(refused_reference))?
+        != real
+    {
+        return Err(refused_reference());
+    }
+    Ok(())
+}
+
+fn filesystem_refusal(error: &io::Error) -> Option<ServiceError> {
+    error
+        .get_ref()?
+        .downcast_ref::<fleet_core::attachment::paths::RefusedFilesystem>()
+        .map(|reason| ServiceError::invalid(reason.to_string()))
+}
+
+/// A name to show: trimmed, 1 to [`MAX_NAME_BYTES`] bytes, no control
+/// characters.
+fn display_name(name: &str) -> ServiceResult<CompactString> {
+    let name = name.trim();
+    if name.is_empty() || name.len() > MAX_NAME_BYTES || name.chars().any(char::is_control) {
+        return Err(ServiceError::invalid(format!(
+            "an attachment's name must be 1 to {MAX_NAME_BYTES} bytes without control characters"
+        )));
+    }
+    Ok(name.into())
+}
+
+fn internal(what: &str, e: &io::Error) -> ServiceError {
+    ServiceError::internal(format!("could not {what}: {e}"))
+}
+
+/// Creates `dir` and its missing parents with mode 0700.
+fn create_private_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(dir)
+    }
+}
+
+/// Removes a folder and everything in it; whether it is gone.
+fn remove_dir(dir: &Path) -> bool {
+    match fs::remove_dir_all(dir) {
+        Ok(()) => true,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e) => {
+            tracing::warn!(dir = %dir.display(), error = %e, "could not remove attachments");
+            false
+        }
+    }
+}
+
+/// The `n`th candidate for `name`: `name` itself, then `stem-2.ext`, ...
+fn candidate(name: &str, n: u32) -> String {
+    if n < 2 {
+        return name.to_owned();
+    }
+    match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => format!("{stem}-{n}.{ext}"),
+        _ => format!("{name}-{n}"),
+    }
+}
+
+/// Creates a new file for `name` (made safe with [`disk_name`]) in `dir`,
+/// never replacing one: the first free of `name`, `name-2`, ... (mode 0600).
+fn create_free(dir: &Path, name: &str) -> io::Result<(PathBuf, File)> {
+    let name = disk_name(name);
+    for n in 1..=MAX_SUFFIX {
+        let path = dir.join(candidate(&name, n));
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        match options.open(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "too many files with that name",
+    ))
+}
+
+/// A free path for `name` in `dir` (see [`create_free`]), not created.
+fn free_name(dir: &Path, name: &str) -> PathBuf {
+    let name = disk_name(name);
+    (1..=MAX_SUFFIX)
+        .map(|n| dir.join(candidate(&name, n)))
+        .find(|p| !p.exists())
+        .unwrap_or_else(|| dir.join(candidate(&name, MAX_SUFFIX + 1)))
+}
+
+/// Moves `from` to `to` without replacing a file at `to`.
+fn move_file(from: &Path, to: &Path) -> io::Result<()> {
+    fs::hard_link(from, to)?;
+    fs::remove_file(from)
+}
+
+/// Copies the open source (already checked to be a regular file within the limit)
+/// into `dir` under a safe free name. At most [`MAX_FILE_BYTES`] are copied:
+/// a file that grew past it meanwhile is refused.
+fn copy_file(mut source: File, dir: &Path, name: &str) -> io::Result<PathBuf> {
+    let (path, mut dest) = create_free(dir, name)?;
+    let copied = io::copy(&mut (&mut source).take(MAX_FILE_BYTES + 1), &mut dest)
+        .and_then(|n| dest.sync_all().map(|()| n));
+    match copied {
+        Ok(n) if n <= MAX_FILE_BYTES => Ok(path),
+        Ok(_) => {
+            let _ = fs::remove_file(&path);
+            Err(io::Error::other(format!(
+                "it grew past {} while it was copied",
+                Size(MAX_FILE_BYTES)
+            )))
+        }
+        Err(e) => {
+            let _ = fs::remove_file(&path);
+            Err(e)
+        }
+    }
+}
+
+/// The size of the file at `path` and its first bytes.
+fn size_and_head(path: &Path) -> io::Result<(u64, Vec<u8>)> {
+    let mut file = fleet_core::attachment::paths::open_regular(path)?;
+    let size = file.metadata()?.len();
+    let mut head = Vec::with_capacity(SNIFF_BYTES);
+    (&mut file)
+        .take(SNIFF_BYTES as u64)
+        .read_to_end(&mut head)?;
+    Ok((size, head))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reference_interpretation_matches_the_adapter() {
+        use fleet_core::model::HarnessKind::{Acp, Claude, Codex};
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("fleet");
+        fs::create_dir(&home).unwrap();
+        for name in ["note#appendix", "notes%20here"] {
+            let literal = dir.path().join(name);
+            fs::write(&literal, b"synthetic").unwrap();
+            let uri = format!("file://{}", literal.display());
+            for kind in [Claude, Codex] {
+                check_reference_for(&uri, &home, kind, |_| Ok(None)).unwrap();
+            }
+            assert!(check_reference_for(&uri, &home, Acp, |_| Ok(None)).is_err());
+        }
+        fs::write(dir.path().join("notes here"), b"synthetic").unwrap();
+        let uri = format!("file://{}/notes%20here", dir.path().display());
+        check_reference_for(&uri, &home, Acp, |_| Ok(None)).unwrap();
+    }
+
+    #[test]
+    fn only_the_receiving_checkout_can_qualify_for_a_reference() {
+        use fleet_core::model::HarnessKind::Codex;
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("fleet");
+        let own = home.join("worktrees").join("project").join("checkout");
+        fs::create_dir_all(&own).unwrap();
+        let own = own.canonicalize().unwrap();
+        let note = own.join("note");
+        fs::write(&note, b"synthetic").unwrap();
+        let uri = format!("file://{}", note.display());
+        check_reference_for(&uri, &home, Codex, |_| Ok(Some(own.clone()))).unwrap();
+        assert!(check_reference_for(&uri, &home, Codex, |_| Ok(None)).is_err());
+        let private = home.join("run");
+        fs::create_dir(&private).unwrap();
+        let uri = format!("file://{}", private.display());
+        assert!(check_reference_for(&uri, &home, Codex, |_| Ok(Some(own.clone()))).is_err());
+    }
+
+    #[tokio::test]
+    async fn an_uncommitted_create_does_not_queue_unrelated_creates_behind_a_sweep() {
+        let base = tempfile::tempdir().unwrap();
+        let store = Attachments::new(&Paths::new(base.path()));
+        let first = SessionId::new();
+        let orphan = SessionId::new();
+        let _first = store.hold_create(first).await;
+        fs::create_dir_all(store.session_dir(first)).unwrap();
+        fs::create_dir_all(store.session_dir(orphan)).unwrap();
+        let snapshot = store.sweep_snapshot().await;
+        assert_eq!(
+            snapshot.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            [orphan]
+        );
+        let second = store.hold_create(SessionId::new());
+        tokio::pin!(second);
+        assert!(futures::poll!(&mut second).is_ready());
+        assert_eq!(store.sweep(snapshot, |_| false).await, 1);
+        assert!(store.session_dir(first).exists());
+    }
+
+    #[test]
+    fn claude_text_reference_leaves_the_instruction_outside_the_path() {
+        let block = ContentBlock::Text {
+            text: "file:///fixture/notes.md summarize this".into(),
+        };
+        assert_eq!(
+            local_reference(&block, true),
+            Some("file:///fixture/notes.md")
+        );
+    }
+
+    #[tokio::test]
+    async fn orphan_pass_waits_for_uncommitted_initial_copies() {
+        let base = tempfile::tempdir().unwrap();
+        let store = Attachments::new(&Paths::new(base.path()));
+        let session = SessionId::new();
+        let writing = store.hold_create(session).await;
+        let folder = store.session_dir(session);
+        fs::create_dir_all(&folder).unwrap();
+        let copy = folder.join("note");
+        fs::write(&copy, b"fixture").unwrap();
+        let snapshot = store.sweep_snapshot().await;
+        assert_eq!(store.sweep(snapshot, |_| false).await, 0);
+        assert!(copy.exists());
+        drop(writing);
+        let snapshot = store.sweep_snapshot().await;
+        assert_eq!(store.sweep(snapshot, |_| false).await, 1);
+        assert!(!folder.exists());
+    }
+
+    #[test]
+    fn free_names_never_replace_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (first, _) = create_free(dir.path(), "Shot 1.png").unwrap();
+        let (second, _) = create_free(dir.path(), "Shot 1.png").unwrap();
+        assert_eq!(first.file_name().unwrap(), "shot-1.png");
+        assert_eq!(second.file_name().unwrap(), "shot-1-2.png");
+        assert_eq!(
+            free_name(dir.path(), "shot 1.png").file_name().unwrap(),
+            "shot-1-3.png"
+        );
+    }
+
+    #[test]
+    fn names_to_show_are_checked() {
+        assert_eq!(display_name("  Shot.png ").unwrap(), "Shot.png");
+        assert!(display_name("").is_err());
+        assert!(display_name("a\nb").is_err());
+        assert!(display_name(&"x".repeat(300)).is_err());
+    }
+}

@@ -1,0 +1,55 @@
+{
+  "workspaces": [
+    {
+      "localId": "prj_00000000000000000000000000",
+      "name": "Repo",
+      "type": "single-repo",
+      "layout": "tree",
+      "owner": {
+        "type": "personal"
+      },
+      "status": "ready",
+      "rootPath": "/repo",
+      "order": 0,
+      "itemSortMode": "manual",
+      "itemGroups": [],
+      "repos": []
+    }
+  ],
+  "worktrees": [
+    {
+      "localId": "wt_00000000000000000000000000",
+      "workspaceLocalId": "prj_00000000000000000000000000",
+      "branch": "main",
+      "trackedBaseBranch": "main",
+      "order": 0,
+      "createdAt": "1970-01-01T00:00:00.000Z",
+      "status": "active",
+      "hidden": false,
+      "isStreaming": false,
+      "awaitingApproval": false,
+      "setupPhase": "idle"
+    }
+  ],
+  "chatProjects": [],
+  "standaloneChats": [],
+  "scriptDescriptors": [],
+  "scriptRuns": [],
+  "hookDescriptors": [],
+  "hookRuns": [],
+  "plans": [],
+  "pipelines": [],
+  "pipelineRuns": [],
+  "chatMessages": [],
+  "chatSummaries": [],
+  "terminalSessions": [],
+  "fileRoots": [],
+  "terminalBuffers": {},
+  "changedFiles": {},
+  "diffSnapshots": {},
+  "prStatuses": {},
+  "fileTree": {},
+  "filePreviews": {},
+  "refreshing": false,
+  "connectionStatus": "active"
+}

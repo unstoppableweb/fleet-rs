@@ -1,0 +1,359 @@
+# Delegation and session tools
+
+The daemon injects eleven tools into every session it runs (when `[daemon] delegation`
+is on, the default). Agents use them to delegate work, read results, exchange messages,
+and read token usage. Management MCP exposes separate tools. Some names occur on both
+surfaces, including `fleet_sessions` and `fleet_session_usage`.
+Claude shows session tools as `mcp__fleet__fleet_delegate` and so on.
+Use the bare name in the tool call.
+
+The connection supplies the caller's identity. Delegation actions affect only the
+caller's delegates and descendants. Discovery, peer messages and usage reads use
+the scopes below.
+
+| Tool | Use it to |
+|---|---|
+| `fleet_delegate` | start a background agent session on a task |
+| `fleet_delegate_output` | read a delegate's status and answer (paged) |
+| `fleet_delegates` | list your delegates (or a descendant's) |
+| `fleet_delegate_message` | give a delegate a follow-up task, or steer its current run |
+| `fleet_delegate_stop` | stop a delegate (and optionally everything beneath it) |
+| `fleet_send_message` | tell a peer session in your project something |
+| `fleet_sessions` | discover sessions in your project (not the management tool of the same name) |
+| `fleet_get_base_branch` | inspect this session's tracked and effective worktree base |
+| `fleet_set_base_branch` | set or clear this session's tracked worktree base |
+| `fleet_session_usage` | read native token totals and a bounded page of turn reports |
+| `fleet_send_focused_response` | show the person a focused response (what they see in Focus Mode) |
+
+## The flow: spawn, do not poll, read
+
+1. `fleet_delegate {prompt, description?, harness?, model?, reasoning_effort?, worktree?,
+   permission_mode?, if_busy?}` returns at once with `{ok, delegate, title, generation, depth,
+   harness, model?, reasoning_effort?, permission_mode, status, phase,
+   settings_provisional?, note}`. Save `delegate`.
+   When it cannot start yet, `status` is `queued` with `waiting_on` (`max_tree_concurrency`
+   or `max_live_sessions`), `queue_position` and `limit`: it starts by itself, in order.
+   When `phase` is `queued` or `starting`, `settings_provisional: true` marks the
+   model and effort from the plan. A `running` reply omits this flag.
+2. **Do not poll and do not wait in a loop.** When the delegate finishes, a short completion
+   notice arrives in your conversation as a new message (several finishing together are
+   batched into one, after about 0.75 s of quiet and at most 2.5 s). You may end your turn
+   after starting delegates; the notice wakes you. A parked top-level session is not woken
+   for a notice: it is held and delivered with the next turn a person starts. While your
+   turn runs, a notice waits for it to end, except while you sit in Codex's own
+   `collab_wait` (it waits only for Codex sub-agents, never for fleet delegates): then the
+   notice is steered into your turn, headed `[delegate update]`. Prefer ending your turn
+   over `collab_wait` to wait for fleet delegates.
+   Each notice ends with how many of your delegates are still running. If the count is
+   zero, you can use `fleet_delegates` and `fleet_delegate_output` to inspect any results
+   outside the notice instead of waiting for active delegates.
+3. On a notice, `fleet_delegate_output {delegate}` returns the status and the final answer.
+   While it is still running you get the status and a short preview of what it has written
+   so far, not a result. A `transcript_notice` on either response means earlier transcript
+   items may be missing. Reading never changes the delegate.
+4. For a follow-up, `fleet_delegate_message {delegate, message}`: the delegate keeps its
+   conversation, so you can refer to earlier work. If it is idle a new run (generation 2,
+   3, ...) starts at once and ends with a new notice; if it is working the message waits
+   and starts the next run when the current one ends. After a daemon restart the notice
+   says which delegates were interrupted (`status: stopped`, `reason: daemon_restarted`):
+   their sessions are kept, so `fleet_delegate_message` continues them where they stopped.
+5. `fleet_delegate_stop {delegate}` when you no longer need it.
+
+Real output, for orientation:
+
+```
+fleet_delegate         -> {"ok":true,"delegate":"ses_...","title":"haiku","generation":1,"depth":1,
+                           "harness":"fake","permission_mode":"ask","status":"running","phase":"running", ...}
+fleet_delegate_output  -> {"ok":true,"delegate":"ses_...","status":"completed","phase":"idle",
+                           "generation":1,"result_available":true,"result_generation":1,
+                           "result_status":"completed",
+                           "answer":{"text":"...","offset":0,"bytes":19,"total_bytes":19,"truncated":false}}
+fleet_delegate_message -> {"ok":true,"delegate":"ses_...","generation":2,"status":"running",
+                           "phase":"starting","delivery":"started"}
+fleet_delegate_stop    -> {"ok":true,"delegate":"ses_...","stopped":true,"scope":"tree","was_queued":false}
+fleet_send_message     -> {"ok":true,"accepted":true,"to":"ses_...","delivery":"started_turn"}
+errors                 -> {"ok":false,"error":{"code":"invalid_request","message":"...","retryable":false}}
+```
+
+## Arguments
+
+`fleet_delegate`
+- `prompt`* (also accepted as `message`): the delegate starts with an **empty conversation**
+  and none of your context. Include the goal, relevant file paths, constraints and what to
+  report back. At most 64 KiB by default (the daemon's `max_prompt_bytes`).
+- `description` (aliases `task_name`, `title`, `name`): label, at most 80 characters, shown in
+  notices and the UI. Defaults to the first line of the prompt.
+- `harness`: `claude`, `codex`, `acp`, `fake`. Omit for your own family. `agent`: an agent
+  within the family (an ACP id). `model`: omit to inherit yours when the family is the same.
+  A delegate inherits the parent's endpoint only within the same family and only when the
+  child can use its API. Otherwise the child's own endpoint default applies.
+  Exception: an explicit native choice on any ancestor keeps Antigravity
+  descendants native, regardless of the ancestor's harness. A legacy ancestor
+  with no endpoint and no recorded choice also keeps them native. Fleet checks
+  this again at driver open, including queued starts and cold reopens after a
+  resume, follow-up, or daemon restart. `fleet_delegate` has no endpoint
+  selection argument. If you supply an `endpoint` for a delegate that inherits
+  this opt-out, the broker refuses it with `invalid_request`. This also applies
+  if the delegate waits in a queue and no proxy endpoint resolves.
+  Fleet refuses to reopen a cold delegate with a conflicting proxy route.
+  Start a new delegate instead. A later ancestor opt-out does not move live
+  descendants: they keep their route until they end or the person stops them.
+  Setting `[antigravity] account_proxy` is the user's daemon-wide opt-in. A root
+  session an agent creates outside the delegation tree uses that default.
+  An Antigravity delegate on a different route does not inherit the parent's
+  model or effort. If it switches to native while queued, Fleet drops inherited
+  proxy model and effort settings. It keeps explicit settings, including queued
+  edits, and uses native defaults for omitted settings.
+- `reasoning_effort` (aliases `effort`, `thinking_effort`): the delegate's thinking effort.
+  Levels depend on the agent and model: Claude takes `low`, `medium`, `high`, `xhigh`, `max`;
+  Codex and ACP agents list theirs per model (commonly `low`, `medium`, `high`). Omit it
+  to inherit yours when the delegate runs on your own agent **and** your model (naming
+  your own model counts), else the model's default. A level the agent or model does not
+  accept fails at once with `invalid_request`, which names the accepted levels, before
+  anything is created. The start reply with `phase: running` shows the effective `model`
+  and `reasoning_effort` (absent = the agent's default). `fleet_delegates` rows and
+  `fleet_delegate_output` include `settings_provisional: true` while the session
+  is starting. After it opens, they report the effective settings.
+  The management tool `fleet_harnesses` lists the levels, but session tools
+  cannot call it: use the values above, or read them from the error.
+- `worktree`: `inherit` (default; shares your checkout, so concurrent edits can collide),
+  `new` (a fresh worktree of your project on its own branch; use it for edits that could
+  collide), `none` (your working directory, not bound to a worktree; a cwd inside a
+  fleet-owned checkout still holds it, so it is not recycled under you), or the id of another
+  worktree of your project that **fleet created**. `base_ref` applies to `new` and `reuse`.
+  `reuse` takes over a finished, recycled worktree of your project with its build output, on a
+  fresh branch; it falls back to `new` when none is recyclable. See "Reusing a finished worktree".
+  The `worktree` argument is one of `inherit`, `new`, `reuse`, `none` or an id.
+- `permission_mode`: `plan`, `ask`, `accept_edits`, `full_access`. Defaults to yours.
+- `if_busy`: `queue` (default) or `reject`.
+
+`fleet_delegate_output`: `delegate`* (aliases `delegate_id`, `id`), `generation` (default the
+latest finished run), `offset` (byte position; use `next_offset`), `limit` (4 to 65536 bytes).
+If `answer.truncated` is true, call again with `offset` = `next_offset`. Each generation keeps
+its own result. A failed or stopped run includes `reason` and any partial answer.
+Retired queued work is shown as `stopped` in both the list and the output.
+If it never ran, there is no result and no completion notice to wait for.
+
+`fleet_delegates`: `under` (list a descendant's delegates), `status` (`all`, `active`, or `delivery`),
+`limit` (1-50, default 20), `cursor` (the previous `next_cursor`). To inspect outcomes,
+use `status: "delivery"`. Read the `delivery` rows and follow `next_cursor`. Each row
+names the parent, child, and exact generation, including older reports omitted from a notice.
+Outcomes are `report_unread`, `report_accepted`, `delivery_unknown`, `requires_new_request`,
+`delivery_unresolved`, or `storage_error`. Unread includes held reports. Accepted means the
+report is stored on a turn, not necessarily read by the agent. Use the row's `child` and
+`generation` with `fleet_delegate_output` to read that result.
+A storage error means no settlement report committed for that generation. An unresolved
+delivery is not retried. Inspection does not accept a report or change its wake.
+
+Rows in the other views carry `status`
+(`queued`, `running`, `completed`, `failed`, `stopped`), `phase` (`queued`, `starting`,
+`running`, `idle`), `generation`, `depth`, `result_available`, `notified`, and, once the
+session exists, `harness`, `model` and `reasoning_effort` (absent = the agent's default). Status `running` with
+phase `idle` means the delegate is waiting on delegates of its own or reported
+background work. An optional `notice_overdue` diagnostic is on the receiving
+delegate's row: that delegate is still owed a completion notice from one of its
+own children. The receiving delegate can read the child's result with
+`fleet_delegate_output`. This does not mark the report read or change the
+delegate's status or queue place. A queued one (status or
+phase `queued`) carries `waiting_on`: `max_tree_concurrency` (a slot of your tree) or
+`max_live_sessions` (a free session of the daemon), and its `queue_position`
+(far back in the daemon's queue, `queue_position_over: 1000` instead). The tools
+name the limit as the person sets it (`max_tree_concurrency`, `max_live_sessions`);
+the delegation record that the CLI's `--json` and the app see says
+`tree_concurrency` / `live_sessions` for the same two. A row whose
+`session_state` is `idle` and that carries `background` (`task`, `kind`, `description`,
+`running_secs`) is waiting on a shell job or subagent it started itself; its delegation
+stays `running` in the same generation after a completed turn. No finished notice
+is sent until a follow-up turn ends without background work or active delegates.
+An empty task set alone does not settle it: the follow-up may be about to start.
+The session stays non-parkable through this gap so eviction cannot lose that turn.
+The background wait is bounded to one hour, including a missing follow-up; stopping the
+delegate can end it sooner. The timer ends when the next turn starts; expiry stops
+the session and fails the run with `background_wait_timeout`. The delegate cannot be parked between its
+background tasks clearing and the follow-up starting. Only Claude reports
+this work. Codex app-server and ACP have no live-task set, so their turn-end
+settlement stays unchanged.
+
+`fleet_delegate_message`: `delegate`*, `message`* (aliases `prompt`, `text`), `operation`
+(`follow_up` default, or `steer` to inject into the run in progress where the agent supports
+it, otherwise queued like a follow-up), `if_busy`, `model` and `reasoning_effort` (aliases
+`effort`, `thinking_effort`): switch the delegate's model and/or thinking effort from its
+next run on, checked like `fleet_delegate`'s (a bad level is `invalid_request` and nothing
+is sent or changed). Omitted means unchanged; the delegate keeps the new values for later
+runs. The result echoes the effective `model` / `reasoning_effort` when you passed either.
+For a follow-up (not a steer), the result includes a `followup_id` when the daemon
+supports it. If the daemon restarts before the follow-up is admitted, the sender's
+transcript shows one `followup_requires_new_request` notice with its ID and target.
+Fleet does not replay the prompt. Send a new request if the work is still needed.
+A `steer` is your message, not the user's: it does not settle the delegate's open async
+questions or its offered plan, which stay for the user. A `steer` never alters the run in progress. A delegate still waiting in the queue for its
+first slot takes them on its launch. If another edit changes those queued settings during
+validation, the tool returns a retryable `conflict` before applying the edit or message.
+A delegate that runs with more autonomy than you have
+now (because your mode was lowered since you started it, or your harness process also
+serves a lower session) is refused with `policy_blocked`, and nothing is changed: no
+setting, no queue, no steer. Ask the person to raise you, or work at your own level.
+What was accepted is checked again when it is delivered. If you (or anyone whose message
+was merged with yours) were narrowed by then, a follow-up held behind the delegate's run
+does not start, and that run ends `failed`; a delegate still queued for its first slot is
+not started, and its delegation ends `failed`. The same holds for `fleet_send_message` mail held for a busy or parked
+recipient: it is dropped from the recipient's next turn instead of delivered.
+
+`fleet_delegate_stop`: `delegate`*, `scope` (`session` default: only this delegate, its own
+delegates keep running; `tree`: it and everything below). Stopping is idempotent and, for
+you, final: only a user can reopen it (`fleet session resume`). A
+queued delegate (waiting for a slot or a live session) is cancelled. Its result so far
+stays readable.
+
+`fleet_send_message`: `to`* (aliases `session`, `target`), `message`*. For peers; to hand
+work to a subordinate use `fleet_delegate`. Returns a receipt, never the reply.
+`delivery`: `started_turn`, `steered`, `queued` (behind its current turn) or
+`held_until_next_turn` (the recipient is parked and is not woken). The turn your message
+starts on a top-level session carries your message (with any other agents' messages queued
+for it), but none of the delegate reports held for that session: they wait for its person's
+next turn.
+
+`fleet_sessions` (session version): `scope` (`project` default, `tree`, `children`),
+`title_contains`, `interrupted` (optional; `true` lists only sessions interrupted by a daemon
+shutdown, a crash or a usage limit), `interrupted_cause` (optional; `shutdown`, `crash` or
+`usage_limit`; lists one cause and implies `interrupted`), `limit` (1-50, default 20), `cursor`.
+Rows: `session`, `title`, `harness`, `state`, `depth`, `you`, `parent`, `worktree`. Interrupted
+rows include `interrupted: {at, cause, mid_turn, resume_error?, limit?}`; `cause` is `shutdown`,
+`crash`, `usage_limit` or `unknown`. `resume_error` appears only after a failed resume attempt.
+`limit` appears on a usage-limit stop: `kind` is `account`, `rate` or `unknown`, and `resets_at`
+is Unix seconds, absent when the reset is unknown. Hidden (closed) sessions are not listed.
+
+## Reusing a finished worktree
+
+`worktree: "reuse"` takes the most recently recycled checkout of your project: the same path
+and slug, so its `target/` build output is warm, on a fresh branch from `base_ref` (default: the
+project's default branch). Only recycled checkouts with no live session are candidates, so your
+own checkout is never picked. The reset discards whatever the previous task left there, except
+`target/` and the project's kept paths. A delegate never forces a reuse, so a checkout that was
+not recycled is never taken. With no recyclable checkout you get a new worktree, as with `new`.
+Permissions are the same as for `new`: the mode you give cannot exceed your own. The creation
+record says `via: delegate` and names your session and worktree.
+
+## Limits
+
+The person running fleet sets these (the app's Settings > Limits, or `fleet daemon limits
+set`); the numbers below are the defaults, and a change applies to your next call. There
+is no tool to change them. Errors name the limit in force.
+
+- **Depth**: delegates may delegate, default depth 10 (hard ceiling 32; 0 turns delegation
+  off). At the limit you get `depth_limit_reached`: do the work yourself.
+- **Concurrency**: each delegation tree runs up to 64 delegates at once by default (1 to
+  1024). More are queued first-in-first-out (`status: queued`, `waiting_on:
+  max_tree_concurrency`, with `queue_position` and the `limit` in force) and start on their
+  own, also when the limit is raised. A lower limit stops nothing that runs. `if_busy:
+  reject` fails with `capacity_exceeded` instead.
+- **Live sessions**: the daemon runs at most 256 agent processes by default, shared with
+  everyone. A delegate that needs one while all are busy waits queued (`waiting_on:
+  max_live_sessions`), oldest first across all trees and after the person's own sessions,
+  and starts on its own when one frees or the limit is raised. It never fails for that; do
+  not poll or retry it.
+- **Queue**: a tree keeps at most 512 delegations waiting; beyond that `capacity_exceeded`.
+- **Lifetime**: one tree may create at most 4096 delegations (`lifetime_limit_reached`).
+- **Sizes**: prompts and messages at most 64 KiB by default (up to 1 MiB if the person
+  raised it); answers are paged at 64 KiB; listings at 50 rows. Daemon-wide, queued prompts
+  are bounded (64 MiB): beyond that `capacity_exceeded` with `retryable: true`.
+- `fleet_send_message` is rate limited per sender (by default a burst of 10, then one per
+  3 s), and at most 16 messages wait for one recipient.
+- Notices travel exactly one level up: a parent hears only from its direct delegates, and
+  a delegate that has delegates of its own counts as still running until they are done.
+
+## What a delegate can and cannot do
+
+- It has the same eleven tools, so it can delegate further (within depth and budget).
+- Its `permission_mode` can never exceed yours. Nothing a delegate does widens it.
+- A delegate in a checkout other than yours is limited to `ask` (a `new` worktree is not
+  "other": nobody else uses it). It cannot be placed in a checkout the user attached from
+  their own repository.
+- `fleet_send_message` is refused for another project, for yourself, for a stopped or
+  failed session, and for a recipient running with more autonomy than you (a message
+  makes the recipient act on its own authority).
+- A delegate cannot see your conversation: only the prompt you gave it and whatever it can
+  find in the files.
+- Stopping, interrupting or parking a parent does not stop its delegates. Only
+  `fleet_delegate_stop {scope: tree}` (or the CLI's `fleet session stop <ses> --tree`) does.
+  Completion notices that could not be delivered are recorded and shown later.
+
+## Errors (`error.code`)
+
+`invalid_request` (bad arguments, or messaging yourself), `not_found`, `conflict` (the
+delegate is stopped or failed; start a new one), `capability_unavailable`,
+`route_unavailable` (that agent family is not available on this daemon),
+`policy_blocked` (permission above yours, other project, more-autonomous recipient),
+`capacity_exceeded` (queue full, `if_busy: reject`, or sending too fast: retry later),
+`lifetime_limit_reached`, `depth_limit_reached`, `parent_unavailable` (not your
+descendant), `launch_failed`, `runtime_error`. `retryable` says whether trying again can
+help. A settled delegation carries a `reason` such as `stopped_by_parent`,
+`ancestor_stopped`, `interrupted`, `daemon_restarted` or `launch_failed: ...`.
+
+## Patterns
+
+- Parallelise independent work: start N delegates (`worktree: new` if they edit files),
+  end your turn, and merge their answers as the notices arrive.
+- Give each delegate a complete, self-contained prompt, a deliverable ("reply with a bullet
+  list of file paths and one sentence each"), and a stopping condition.
+- Choose the harness for the job (`codex` for one task, `claude` for another); omit `model`
+  unless you need a specific one. Set `reasoning_effort` low for mechanical work and high
+  for hard analysis; the delegate inherits yours when it runs on your agent and model.
+- Check `fleet_delegates {status: "active"}` rather than re-reading outputs when you only
+  need to know whether work is still going.
+- Observe from outside with the CLI: `fleet session delegates <ses>` and `fleet session tree <ses>`.
+
+## Trying it without an agent
+
+With a throwaway data root and the fake harness, a prompt line `!tool <name> <json>` makes the
+fake session call one of its injected tools, and the reply echoes the result:
+
+```bash
+fleet session send <ses> '!tool fleet_delegate {"prompt":"say hi","harness":"fake"}' --wait
+```
+
+## Focused responses
+
+`fleet_send_focused_response` takes `{"text": "..."}`: Markdown, 1 to 32 KiB after
+trimming. It writes one focused response into your own session's transcript, in your
+current turn, and returns `{"ok": true, "item": "<item id>"}`. The session is the one the
+tool call comes from; no argument can name another. It works with Focus Mode on or off.
+
+Use it for anything that needs the person's attention (a question, a decision, a
+blocker, a finished result) and for replies the person asked for. In Focus Mode the
+person's app shows only their own messages and these responses: everything else you
+write stays hidden from them. While Focus Mode is on, fleet adds a short
+`<fleet-focus>` note to your input to remind you; it is not the person's text. A client
+that does not know focused responses shows the text as an assistant message that starts
+with a bold "Focused Response" line, and so do `fleet_delegate_output` and the CLI.
+
+Errors: `invalid_request` (empty or longer than 32 KiB), `capability_unavailable` (no
+running session is bound to the call), `runtime_error` (the write failed; retry).
+
+## Worktree base
+
+`fleet_get_base_branch` takes `{}` and reads this session's worktree base:
+`{worktree, base_branch, effective_base}`. The tracked override and resolved
+base are nullable. `fleet_set_base_branch` takes a nonempty `base_branch` to
+track an existing ref, or `clear: true` to return to the project default.
+Names are normalized to full refs; choosing the resolved default ref also
+clears the override. Explicit local refs remain tracked while origin supplies
+the default. The checked-out or rebasing local branch and revision expressions
+are refused; detached checkouts may compare their former branch. Codex receives the base nudge through tool descriptions, preserving
+its configured developer instructions.
+Omitting the branch (or passing null) without `clear: true` is refused.
+Both tools reject caller-supplied session, project and worktree ids; identity
+is bound by the daemon. A session without a worktree receives an error.
+Set the base for stacked, phase or feature work on a nondefault branch and PRs
+with a nondefault target. Use the read tool to inspect the current base.
+
+### Consumption of a review step
+
+Call `fleet_session_usage` after a delegate finishes to read its native token
+reports. Omit `session` to read your own session. Supply a session id to read
+another session in your project or delegation tree. Use `cursor` and `limit`
+for turn pages. The response uses `turns.next` for the next cursor.
+Do not treat `null` as zero. Check report coverage before you compare totals.
+Claude/Codex output includes reasoning. Generic ACP leaves category overlap
+unknown. Check `input_includes_cache` and `output_includes_reasoning` before
+combining categories. Forked history is excluded.

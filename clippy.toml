@@ -1,0 +1,17 @@
+msrv = "1.99"
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+disallowed-methods = [
+    { path = "tempfile::tempdir", reason = "use the test tempdir guard for sealed directories" },
+    { path = "tempfile::tempdir_in", reason = "use the test tempdir guard for sealed directories" },
+    { path = "tempfile::TempDir::new", reason = "use the test tempdir guard for sealed directories" },
+    { path = "tempfile::TempDir::new_in", reason = "use the test tempdir guard for sealed directories" },
+    { path = "tempfile::TempDir::with_prefix", reason = "use the test tempdir guard for sealed directories" },
+    { path = "tempfile::TempDir::with_prefix_in", reason = "use the test tempdir guard for sealed directories" },
+    { path = "tempfile::Builder::tempdir", reason = "use the test tempdir guard for sealed directories" },
+    { path = "tempfile::Builder::tempdir_in", reason = "use the test tempdir guard for sealed directories" },
+]
+disallowed-types = [
+    { path = "tempfile::TempDir", reason = "use the test tempdir guard for sealed directories" },
+]

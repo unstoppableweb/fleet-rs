@@ -1,0 +1,214 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "tests/support"]
+# `fleet-gui` pulls in GPUI and only builds on desktop targets; everything else
+# must build headless. Plain `cargo build`/`cargo test` at the root skip it.
+default-members = [
+    "crates/fleet-core",
+    "crates/fleet-protocol",
+    "crates/fleet-store",
+    "crates/fleet-proc",
+    "crates/fleet-git",
+    "crates/fleet-harness",
+    "crates/fleet-harness-claude",
+    "crates/fleet-harness-codex",
+    "crates/fleet-harness-acp",
+    "crates/fleet-mcp",
+    "crates/fleet-plugins",
+    "crates/fleet-import",
+    "crates/fleet-gateway",
+    "crates/fleet-oauth",
+    "crates/fleet-canopy",
+    "crates/fleet-github",
+    "crates/fleet-relay",
+    "crates/fleet-remote",
+    "crates/fleet-daemon",
+    "crates/fleet-client",
+    "crates/fleetd",
+    "crates/fleet",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+publish = false
+license = "MIT"
+
+[workspace.dependencies]
+# Internal crates.
+fleet-core = { path = "crates/fleet-core" }
+fleet-protocol = { path = "crates/fleet-protocol" }
+fleet-store = { path = "crates/fleet-store" }
+fleet-proc = { path = "crates/fleet-proc" }
+fleet-git = { path = "crates/fleet-git" }
+fleet-harness = { path = "crates/fleet-harness" }
+fleet-harness-claude = { path = "crates/fleet-harness-claude" }
+fleet-harness-codex = { path = "crates/fleet-harness-codex" }
+fleet-harness-acp = { path = "crates/fleet-harness-acp" }
+fleet-mcp = { path = "crates/fleet-mcp" }
+fleet-plugins = { path = "crates/fleet-plugins" }
+fleet-import = { path = "crates/fleet-import" }
+fleet-gateway = { path = "crates/fleet-gateway" }
+fleet-oauth = { path = "crates/fleet-oauth" }
+fleet-canopy = { path = "crates/fleet-canopy" }
+fleet-github = { path = "crates/fleet-github" }
+fleet-relay = { path = "crates/fleet-relay" }
+fleet-remote = { path = "crates/fleet-remote" }
+fleet-daemon = { path = "crates/fleet-daemon" }
+fleet-client = { path = "crates/fleet-client" }
+fleet-test-tempdir = { path = "tests/support" }
+
+# Async runtime and plumbing.
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "process", "signal", "fs"] }
+tokio-util = { version = "0.7.20", features = ["codec", "compat", "rt"] }
+futures = "0.3.34"
+async-trait = "0.1"
+bytes = "1.12"
+
+# Serialization.
+semver = "1"
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = { version = "1.0.154", features = ["raw_value"] }
+serde_bytes = "0.11"
+rmp-serde = "1.3"
+zstd = "0.14"
+flate2 = "1.1" # fleet-relay: raw DEFLATE of Canopy remote-control messages
+schemars = "1.2"
+toml = "1.1"
+regex = "1" # fleet-plugins: markdown/frontmatter rewrite rules ported from agent-plugins and Canopy
+
+# Time: RFC 3339 and local time (resolving `HH:MM`, showing due times).
+# jiff, as fleet-board uses; chrono is unmaintained (RUSTSEC-2026-0543) and
+# stays in the build only through rmcp and gpui. jiff is
+# already in the build through serde_with.
+jiff = "0.2.38"
+
+# Errors and observability.
+thiserror = "2.0"
+anyhow = "1.0"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt", "json"] }
+
+# Data structures / sync.
+parking_lot = "0.13"
+dashmap = "6"
+smallvec = { version = "1", features = ["union", "const_generics"] }
+compact_str = { version = "0.10", features = ["serde"] }
+uuid = { version = "1.29", features = ["v7", "serde"] }
+
+# Crypto / ids.
+hmac = "0.13"
+sha2 = "0.11"
+rand = "0.10"
+data-encoding = "2"
+
+# Storage, git, fs.
+rusqlite = { version = "0.41", features = ["bundled"] }
+notify = "8"
+directories = "6"
+tempfile = "3.27"
+
+# OS.
+rustix = { version = "1.1", features = ["process", "fs", "system"] }
+libc = "0.2"
+
+# Network / HTTP / MCP.
+hyper = { version = "1.12", features = ["http1", "server", "client"] }
+hyper-util = { version = "0.1.21", features = ["tokio", "server", "client-legacy", "http1"] }
+tower-service = "0.3.3"
+http-body-util = "0.1.5"
+http = "1.5"
+httparse = "1.10.1"
+hyper-rustls = { version = "0.27.10", default-features = false, features = ["http1", "ring", "tls12"] }
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "1.0.11"
+rustls-native-certs = "0.8.5"
+axum = "0.8.9"
+rmcp = "3.8"
+# Canopy's device relay (fleet-relay, decision O11). Handshake only: TLS is the
+# caller's rustls config through tokio-rustls, so no native-tls and no roots here.
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+
+# Agent protocols.
+agent-client-protocol = "5.0"
+
+# CLI.
+clap = { version = "4.6", features = ["derive", "env"] }
+
+# GUI (only `fleet-gui` may depend on these). Pinned Zed rev; Apache-2.0 crates only.
+gpui = { git = "https://github.com/zed-industries/zed", rev = "e38d4ec9809971403cb21cadaaf4cb4edc26c19d" }
+gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "e38d4ec9809971403cb21cadaaf4cb4edc26c19d" }
+gpui_tokio = { git = "https://github.com/zed-industries/zed", rev = "e38d4ec9809971403cb21cadaaf4cb4edc26c19d" }
+
+# GUI text: markdown parsing for transcripts (MIT) and grapheme-aware editing (MIT/Apache-2.0).
+pulldown-cmark = { version = "0.13", default-features = false }
+unicode-segmentation = "1"
+
+# Testing / benches.
+proptest = "1.12"
+insta = { version = "1.49", features = ["json", "yaml"] }
+criterion = { version = "0.8", features = ["html_reports"] }
+pretty_assertions = "1"
+# Vault sealing: AEAD (already in the tree via rustls), key buffers wiped on
+# drop (`zeroize`, already in the tree), and the OS keychain holding the
+# key-encryption key (ARCHITECTURE section 8, "Sealed vault records").
+ring = "0.17.14"
+zeroize = "1.9.1"
+security-framework = { version = "3.7.0", default-features = false }
+secret-service = { version = "5.2.0", features = ["rt-async-io-crypto-rust"] }
+rcgen = { version = "0.14.10", default-features = false, features = ["ring", "pem"] }
+
+[patch.crates-io]
+# Same async-task fork Zed builds GPUI's scheduler against.
+async-task = { git = "https://github.com/zed-industries/async-task.git", rev = "015845a19fc31752c02367567d3b8900a406f9da" }
+
+[workspace.lints.rust]
+unsafe_code = "deny" # crates that need it opt in with a crate-level `#![expect(unsafe_code, reason = "...")]`
+unsafe_op_in_unsafe_fn = "deny"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+disallowed_methods = "deny"
+disallowed_types = "deny"
+undocumented_unsafe_blocks = "deny"
+missing_safety_doc = "deny"
+allow_attributes_without_reason = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+dbg_macro = "deny"
+print_stdout = "warn" # binaries opt out where stdout is the product
+pedantic = { level = "warn", priority = -1 }
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+struct_excessive_bools = "allow"
+too_many_lines = "allow"
+similar_names = "allow"
+
+[profile.dev]
+debug = "line-tables-only"
+# Keep debug builds snappy for iteration but not glacial at runtime.
+opt-level = 1
+[profile.dev.package."*"]
+opt-level = 2
+# CI builds the other workspace crates at opt-level 0 (CARGO_PROFILE_DEV_OPT_LEVEL
+# in .github/workflows/ci.yml). fleet-gui keeps 1: its per-keystroke search test
+# asserts a time budget that an unoptimized build misses (203 ms vs 100 ms).
+[profile.dev.package.fleet-gui]
+opt-level = 1
+
+[profile.test]
+debug = "line-tables-only"
+
+[profile.release]
+lto = "thin"
+codegen-units = 16
+debug = "line-tables-only"
+
+[profile.bench]
+inherits = "release"

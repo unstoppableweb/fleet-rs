@@ -1,0 +1,21 @@
+{
+ "description": "turn/completed for a turn that was force-ended earlier.",
+ "frames": [
+  {
+   "method": "turn/completed",
+   "params": {
+    "threadId": "th-0001",
+    "turn": {
+     "id": "turn-0001",
+     "items": [],
+     "itemsView": "notLoaded",
+     "status": "interrupted",
+     "error": null,
+     "startedAt": 1,
+     "completedAt": null,
+     "durationMs": null
+    }
+   }
+  }
+ ]
+}

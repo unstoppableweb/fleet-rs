@@ -1,0 +1,21 @@
+---
+source: crates/fleet-protocol/tests/integration/wire.rs
+expression: "lines.join(\"\\n\")"
+---
+{"kind":"none"}
+{"kind":"signed_out","reason":null}
+{"kind":"signed_out","reason":"expired"}
+{"kind":"signed_out","reason":"refresh_refused"}
+{"kind":"signing_in"}
+{"kind":"signed_in","expires_at":1700000000000,"scopes":["tools.read"]}
+{"kind":"refresh_failing","since":1700000000000,"retry_at":1700000030000}
+{"kind":"denied"}
+{"kind":"state_mismatch"}
+{"kind":"expired"}
+{"kind":"cancelled"}
+{"kind":"replaced"}
+{"kind":"server_changed"}
+{"kind":"discovery_failed","reason":"invalid_metadata"}
+{"kind":"registration_failed","reason":"registration_unavailable"}
+{"kind":"exchange_failed","status":400}
+{"kind":"storage"}

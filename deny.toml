@@ -1,0 +1,62 @@
+[graph]
+all-features = false
+
+[advisories]
+version = 2
+yanked = "deny"
+ignore = [
+    # 2026-11-17: this is an unmaintained notice, not a vulnerability advisory.
+    # No upgrade exists. Fleet's headless code no longer uses chrono (it uses
+    # jiff); chrono stays in the build only because rmcp (every release
+    # through 3.10.0, also through schemars/chrono04) and gpui need it, and
+    # fleet-gui keeps it for localized strftime. Delete this entry when rmcp
+    # and gpui drop chrono.
+    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained; it stays only through rmcp and gpui (and fleet-gui's localized time), no headless fleet code uses it." },
+
+# Unmaintained-crate notices that arrive only through GPUI (Zed's UI framework,
+# pinned by git rev in Cargo.toml; the one path in is fleet-gui -> gpui*).
+# Each is a transitive dependency we do not control and none has a drop-in we
+# could substitute from here: the fix is a GPUI bump upstream. Re-check on
+# every GPUI bump and delete an entry once its crate leaves the tree.
+# `cargo tree -i <crate> --workspace` must keep showing fleet-gui as the only
+# workspace crate above it; a headless crate pulling one in is a bug.
+    { id = "RUSTSEC-2024-0436", reason = "paste: via gpui -> image -> exr -> pulp; archived upstream, no known vulnerability; GPUI-only" },
+    { id = "RUSTSEC-2026-0206", reason = "rustybuzz: via gpui -> usvg; the maintained alternative (harfrust) needs a usvg/GPUI change; GPUI-only" },
+    { id = "RUSTSEC-2026-0192", reason = "ttf-parser: via gpui_wgpu -> cosmic-text -> fontdb and via usvg; the alternative (skrifa) needs a GPUI change; GPUI-only" },
+    { id = "RUSTSEC-2026-0371", reason = "zbus_names: via gpui_linux -> accesskit_unix -> atspi (Linux desktop accessibility); folded into zbus 6, which that chain does not use yet; GPUI-only" },
+    { id = "RUSTSEC-2026-0370", reason = "zvariant: via gpui_linux -> accesskit_unix -> zbus 5; folded into zbus 6, which that chain does not use yet; GPUI-only" },
+    { id = "RUSTSEC-2026-0372", reason = "zvariant_derive: via zvariant (same chain as RUSTSEC-2026-0370); GPUI-only" },
+]
+
+[licenses]
+version = 2
+confidence-threshold = 0.9
+allow = [
+    "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "MIT", "BSD-2-Clause", "BSD-3-Clause",
+    "ISC", "Unicode-3.0", "Zlib", "MPL-2.0", "CC0-1.0", "BSL-1.0", "0BSD", "CDLA-Permissive-2.0",
+]
+# Our crates inherit MIT from `[workspace.package].license` in Cargo.toml.
+# GPL crates (Zed's ui/theme/editor/markdown/terminal) are deliberately not allowed.
+# `[licenses.private] ignore` is deliberately not used: it would also skip every
+# `publish = false` git dependency, which is what Zed's GPL crates are.
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+# Exactly the git sources GPUI's pinned tree needs; nothing else may come from
+# git. Cargo.toml pins `zed` and the `async-task` patch by rev; the rest are
+# Zed forks (plus the wgpu rev Zed pins) reached only through gpui.
+allow-git = [
+    "https://github.com/zed-industries/zed",
+    "https://github.com/zed-industries/async-task.git",
+    "https://github.com/zed-industries/font-kit",
+    "https://github.com/zed-industries/oo7",
+    "https://github.com/zed-industries/wasm_thread",
+    "https://github.com/zed-industries/xim-rs.git",
+    "https://github.com/gfx-rs/wgpu",
+]

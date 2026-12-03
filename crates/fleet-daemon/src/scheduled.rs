@@ -1,0 +1,3598 @@
+//! Scheduled sends: messages sent to a session at a due time, through the
+//! same path as an immediate `send_turn`.
+//!
+//! The store holds every record; this service keeps the open ones (`pending`
+//! and `sending`) in memory, ordered by due time, and one timer task fires
+//! them. Every transition is written to the store first, then applied in
+//! memory and announced (`scheduled_send_upserted`), all under one async
+//! mutex: firing takes a record from `pending` to `sending` under it, and
+//! cancel and update check `pending` under it, so whichever comes first wins
+//! and the other gets `Conflict`.
+//!
+//! `sending` is written with the turn id before delivery. A daemon that stops
+//! mid-send never sends twice: the next start checks the exact turn for evidence.
+
+pub(crate) mod outcome;
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::fmt;
+use std::path::PathBuf;
+use std::sync::Arc;
+#[cfg(feature = "test-support")]
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use compact_str::CompactString;
+use fleet_core::attachment::MAX_PER_MESSAGE;
+use fleet_core::event::{Provenance, TurnInput};
+use fleet_core::limits::MAX_PROMPT_BYTES;
+use fleet_core::model::{InterruptionCause, UsageLimitKind};
+use fleet_core::model::{SendOptions, SessionStateKind};
+use fleet_core::scheduled::{
+    CreatorProcess, MAX_AHEAD_MS, ScheduledBy, ScheduledClient, ScheduledCreator, ScheduledError,
+    ScheduledSend, ScheduledState,
+};
+use fleet_core::{EndpointId, ScheduledSendId, SessionId, Timestamp, TurnId};
+use fleet_protocol::event::EventBody;
+use fleet_protocol::{ErrorCode, Page, PageRequest};
+use fleet_store::scheduled::{self, ScheduledFilter};
+use fleet_store::{Store, WriteCmd};
+use futures::future::BoxFuture;
+use outcome::{DeliveryEvidence, DeliveryOutcome, classify_scheduled_send};
+#[cfg(feature = "test-support")]
+use tokio::sync::oneshot;
+use tokio::sync::{Mutex, Notify, Semaphore};
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
+
+use crate::bus::EventBus;
+use crate::ctx::{ProcessIdentity, RequestCtx};
+use crate::error::{ServiceError, ServiceResult};
+use crate::sessions::{Activity, SessionManager, UsageLimitHit};
+use crate::worktrees::WorktreeService;
+
+/// Most scheduled sends in flight at once, so a thousand due together (a
+/// restart after downtime) do not flood admission with resumes. A send whose
+/// session is resuming or running a turn waits in line without a slot
+/// ([`DEFER_LIMIT_MS`]), so the slots go to sends that can be delivered.
+const MAX_IN_FLIGHT: usize = 8;
+/// Final records older than this are pruned at start.
+const KEEP_FINAL: Duration = Duration::from_hours(30 * 24);
+/// Most record JSON one `list_scheduled_sends` page carries: half the 8 MiB
+/// frame, leaving room for the envelope and the codec's own expansion.
+const MAX_PAGE_BYTES: usize = 4 * 1024 * 1024;
+/// How long a due send waits, in line and without a delivery slot, for its
+/// session to finish resuming or its running turn (then it fires anyway, and
+/// a still-busy session refuses it `conflict`).
+const DEFER_LIMIT_MS: i64 = 120_000;
+/// How long shutdown waits for sends being delivered to record their outcome.
+const DRAIN_WAIT: Duration = Duration::from_secs(10);
+/// How often a waiting send looks at its session again.
+const DEFER_STEP_MS: i64 = 1_000;
+/// Most pending (or sending) scheduled sends one session may have.
+const MAX_OPEN_PER_SESSION: usize = 100;
+/// Most pending (or sending) scheduled sends in all.
+const MAX_OPEN: usize = 10_000;
+/// Most text, attachment paths and creator trees the pending scheduled sends
+/// hold in all; they are kept in memory.
+const MAX_OPEN_BYTES: usize = 64 * 1024 * 1024;
+/// How often old final records are pruned while the daemon runs.
+const PRUNE_EVERY: Duration = Duration::from_hours(24);
+/// Longest the system clock sleeps before reading the wall clock again.
+const MAX_SLEEP: Duration = Duration::from_secs(30);
+/// How often the outcome of a fired send is written before it is given up
+/// to the next start's recovery.
+const FINISH_ATTEMPTS: u32 = 30;
+const ACCEPTED_TURN_PENDING: &str = "accepted_turn_pending";
+/// How long the timer waits before trying again after a store write failed.
+const RETRY_AFTER_ERROR: Duration = Duration::from_secs(1);
+/// What a usage-limit resume says.
+pub const USAGE_RESUME_TEXT: &str = "Your usage limit has reset. Continue where you left off.";
+/// How long after the harness's reset time a usage-limit resume is sent, and
+/// the least it waits from now.
+const USAGE_RESUME_MARGIN_MS: i64 = 60_000;
+/// The first wait of a usage-limit resume when no reset time is known.
+const USAGE_RESUME_BACKOFF_MS: i64 = 5 * 60_000;
+/// The longest unknown-reset wait.
+const USAGE_RESUME_MAX_BACKOFF_MS: i64 = 60 * 60_000;
+/// Probe turns that do not end within this window hand the endpoint to the
+/// next held retry.
+const USAGE_PROBE_TIMEOUT_MS: i64 = 30 * 60_000;
+/// Spacing between held retries after an endpoint probe succeeds.
+const USAGE_RELEASE_SPACING_MS: i64 = 15_000;
+
+/// One-shot pause immediately before a scheduled send reaches session
+/// admission. Available only to daemon integration tests.
+#[cfg(feature = "test-support")]
+#[derive(Debug, Default)]
+pub struct DeliveryGate(parking_lot::Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>);
+
+#[cfg(feature = "test-support")]
+impl DeliveryGate {
+    /// Pauses the next delivery and returns its arrival and release handles.
+    pub fn arm(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (reached_tx, reached) = oneshot::channel();
+        let (release, release_rx) = oneshot::channel();
+        *self.0.lock() = Some((reached_tx, release_rx));
+        (reached, release)
+    }
+
+    async fn pause(&self) {
+        let armed = self.0.lock().take();
+        if let Some((reached, release)) = armed {
+            let _ = reached.send(());
+            let _ = release.await;
+        }
+    }
+}
+
+/// One-shot pause after a probe turn ends but before its outcome is resolved.
+/// Available only to daemon integration tests.
+#[cfg(feature = "test-support")]
+#[derive(Debug, Default)]
+pub struct UsageOutcomeGate(
+    parking_lot::Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
+);
+
+#[cfg(feature = "test-support")]
+impl UsageOutcomeGate {
+    /// Pauses the next outcome and returns its arrival and release handles.
+    pub fn arm(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (reached_tx, reached) = oneshot::channel();
+        let (release, release_rx) = oneshot::channel();
+        *self.0.lock() = Some((reached_tx, release_rx));
+        (reached, release)
+    }
+
+    async fn pause(&self) {
+        let armed = self.0.lock().take();
+        if let Some((reached, release)) = armed {
+            let _ = reached.send(());
+            let _ = release.await;
+        }
+    }
+}
+
+/// Wall-clock time for the scheduler: the system clock, or in tests one they
+/// move by hand (`test_support::ManualClock`).
+pub trait Clock: Send + Sync + fmt::Debug {
+    /// Now.
+    fn now(&self) -> Timestamp;
+    /// Resolves at or after `at`; it may resolve early (the caller checks
+    /// the time again).
+    fn sleep_until(&self, at: Timestamp) -> BoxFuture<'_, ()>;
+}
+
+/// The system clock.
+#[derive(Debug, Default)]
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now(&self) -> Timestamp {
+        Timestamp::now()
+    }
+
+    fn sleep_until(&self, at: Timestamp) -> BoxFuture<'_, ()> {
+        // Tokio sleeps on the monotonic clock, which stops while the machine
+        // is suspended: wake at least every `MAX_SLEEP` to read the wall clock
+        // again, so a send never fires late by the time a laptop was closed.
+        let wait = at.since(Timestamp::now()).min(MAX_SLEEP);
+        Box::pin(tokio::time::sleep(wait))
+    }
+}
+
+/// The open records: every `pending` one in `due` order, and the `sending`
+/// ones too in `by_id` (so cancel and update see them and refuse). They are
+/// held whole, so their number and size are capped (`schedule` refuses
+/// beyond [`MAX_OPEN_PER_SESSION`], [`MAX_OPEN`] and [`MAX_OPEN_BYTES`]).
+#[derive(Debug, Default)]
+struct Open {
+    by_id: HashMap<ScheduledSendId, ScheduledSend>,
+    due: BTreeSet<(Timestamp, ScheduledSendId)>,
+    unavailable_usage_retries: HashSet<ScheduledSendId>,
+    per_session: HashMap<SessionId, usize>,
+    bytes: usize,
+    /// Due records waiting for their session (resuming or running a turn)
+    /// without a delivery slot: the time they wait under in `due` instead of
+    /// their `due_at`, and when they first waited. In memory only.
+    deferred: HashMap<ScheduledSendId, (Timestamp, Timestamp)>,
+    /// Sessions a send is being delivered to: at most one at a time each, so
+    /// two sends due together go one after the other.
+    sending: std::collections::HashSet<SessionId>,
+    /// Per session, the turn the last usage-limit resume started and its
+    /// attempt: that turn failing on the limit again makes the next one
+    /// `attempt + 1`. In memory only (a restart starts again at 1).
+    usage_turns: HashMap<SessionId, (TurnId, u32)>,
+    /// Durable usage-limit stops whose automatic retry could not fit yet.
+    /// Each value is `(stop_at, retry_at)`; capacity release wakes it early.
+    deferred_usage_resumes: HashMap<SessionId, (Timestamp, Timestamp)>,
+    /// Endpoint identity captured on the usage-limit hit. None means the
+    /// retry is ungrouped. The source is the session's effective endpoint,
+    /// never the proxy's attribution header.
+    usage_endpoints: HashMap<ScheduledSendId, EndpointId>,
+    /// Active probe turns, indexed for exact outcome lookup.
+    usage_probe_turns: HashMap<(SessionId, TurnId), EndpointId>,
+    /// shortcut: Probe state exists only in memory. Restart rebuilds it from
+    /// pending retries and their persisted usage-stop endpoint.
+    usage_groups: HashMap<EndpointId, UsageProbeGroup>,
+    /// Retries released by a successful probe. Their due dates are paced when
+    /// the scheduler actually dispatches them, including after overdue wake.
+    released_usage: HashSet<ScheduledSendId>,
+    release_pending: HashMap<EndpointId, BTreeSet<ScheduledSendId>>,
+    /// Stable pacing order for released retries; deferral may change `due_at`.
+    release_order: HashMap<ScheduledSendId, Timestamp>,
+    release_after: HashMap<EndpointId, Timestamp>,
+}
+
+#[derive(Debug, Default)]
+struct UsageProbeGroup {
+    state: UsageProbeState,
+    candidate: Option<ScheduledSendId>,
+    /// A retry with a known reset is not a group member, but its turn can
+    /// resolve a group whose unknown probe hit the limit again.
+    waiting_probe: Option<ScheduledSendId>,
+    held: BTreeSet<ScheduledSendId>,
+    next_cycle: BTreeSet<ScheduledSendId>,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+enum UsageProbeState {
+    #[default]
+    Idle,
+    Probing {
+        schedule: ScheduledSendId,
+        session: SessionId,
+        turn: TurnId,
+        since: Timestamp,
+    },
+    Waiting {
+        until: Timestamp,
+    },
+    HandingOff {
+        schedule: ScheduledSendId,
+        retry_at: Timestamp,
+    },
+    Releasing {
+        schedule: ScheduledSendId,
+        session: SessionId,
+        turn: TurnId,
+        retry_at: Timestamp,
+    },
+}
+
+impl Open {
+    fn insert(&mut self, send: ScheduledSend) {
+        if send.state == ScheduledState::Pending && self.usage_eligible(send.id) {
+            self.due.insert((send.due_at, send.id));
+        }
+        *self.per_session.entry(send.session).or_default() += 1;
+        self.bytes += weight(&send);
+        if let Some(old) = self.by_id.insert(send.id, send) {
+            self.forget(&old);
+        }
+    }
+
+    fn remove(&mut self, id: ScheduledSendId) -> Option<ScheduledSend> {
+        let send = self.by_id.remove(&id)?;
+        let key = self.deferred.remove(&id).map_or(send.due_at, |(at, _)| at);
+        self.due.remove(&(key, id));
+        if send.state == ScheduledState::Sending {
+            self.sending.remove(&send.session);
+        }
+        self.forget(&send);
+        Some(send)
+    }
+
+    fn usage_eligible(&self, id: ScheduledSendId) -> bool {
+        if self.unavailable_usage_retries.contains(&id) {
+            return false;
+        }
+        if self.released_usage.contains(&id) {
+            return true;
+        }
+        let Some(endpoint) = self.usage_endpoints.get(&id) else {
+            return true;
+        };
+        let Some(group) = self.usage_groups.get(endpoint) else {
+            return true;
+        };
+        match group.state {
+            UsageProbeState::Idle | UsageProbeState::Waiting { .. } => group.candidate == Some(id),
+            UsageProbeState::Probing { .. }
+            | UsageProbeState::HandingOff { .. }
+            | UsageProbeState::Releasing { .. } => false,
+        }
+    }
+
+    fn forget_usage(&mut self, id: ScheduledSendId) {
+        self.released_usage.remove(&id);
+        self.release_order.remove(&id);
+        let Some(endpoint) = self.usage_endpoints.remove(&id) else {
+            return;
+        };
+        if let Some(group) = self.usage_groups.get_mut(&endpoint) {
+            group.held.remove(&id);
+            group.next_cycle.remove(&id);
+            if group.waiting_probe == Some(id) {
+                group.waiting_probe = None;
+            }
+            if group.candidate == Some(id) {
+                group.candidate = None;
+            }
+        }
+        let release_empty = if let Some(pending) = self.release_pending.get_mut(&endpoint) {
+            pending.remove(&id);
+            pending.is_empty()
+        } else {
+            false
+        };
+        if release_empty {
+            self.release_pending.remove(&endpoint);
+            self.release_after.remove(&endpoint);
+        }
+    }
+
+    /// Puts the due record keyed `at` back in line until `until`, unless it
+    /// has waited [`DEFER_LIMIT_MS`] already. Whether it was deferred.
+    fn defer(&mut self, at: Timestamp, id: ScheduledSendId, now: Timestamp) -> bool {
+        let since = self.deferred.get(&id).map_or(now, |&(_, since)| since);
+        if now.as_millis().saturating_sub(since.as_millis()) >= DEFER_LIMIT_MS {
+            return false;
+        }
+        let until = Timestamp(now.as_millis().saturating_add(DEFER_STEP_MS));
+        self.due.remove(&(at, id));
+        self.due.insert((until, id));
+        self.deferred.insert(id, (until, since));
+        true
+    }
+
+    fn forget(&mut self, send: &ScheduledSend) {
+        if let Some(n) = self.per_session.get_mut(&send.session) {
+            *n -= 1;
+            if *n == 0 {
+                self.per_session.remove(&send.session);
+            }
+        }
+        self.bytes -= weight(send);
+    }
+
+    /// The pending automatic usage-limit retry of `session`, if any.
+    fn usage_resume(&self, session: SessionId) -> Option<&ScheduledSend> {
+        self.by_id.values().find(|s| {
+            s.session == session
+                && s.state == ScheduledState::Pending
+                && is_automatic_usage_retry(s)
+        })
+    }
+
+    fn capacity_freed(&mut self, session: SessionId, now: Timestamp) {
+        if let Some((_, retry_at)) = self.deferred_usage_resumes.get_mut(&session) {
+            *retry_at = now;
+        }
+    }
+
+    /// Refuses a new or grown record (`added` more bytes) past the caps.
+    fn room_for(&self, session: SessionId, new: bool, added: usize) -> ServiceResult<()> {
+        let full = |what: &str| {
+            Err(ServiceError::exhausted(
+                format!("{what}; cancel some or wait for them to be sent"),
+                60_000,
+            ))
+        };
+        if new && self.per_session.get(&session).copied().unwrap_or(0) >= MAX_OPEN_PER_SESSION {
+            return full(&format!(
+                "session {session} already has {MAX_OPEN_PER_SESSION} pending scheduled sends"
+            ));
+        }
+        if new && self.by_id.len() >= MAX_OPEN {
+            return full(&format!(
+                "fleet already has {MAX_OPEN} pending scheduled sends"
+            ));
+        }
+        if self.bytes + added > MAX_OPEN_BYTES {
+            return full("pending scheduled sends already use 64 MiB of memory");
+        }
+        Ok(())
+    }
+}
+
+/// What an open record costs in memory, roughly: its text, paths and creator
+/// tree.
+fn weight(send: &ScheduledSend) -> usize {
+    let text: usize = send
+        .input
+        .content
+        .iter()
+        .map(|b| match b {
+            fleet_core::event::ContentBlock::Text { text } => text.len(),
+            _ => 0,
+        })
+        .sum();
+    let tree = match &send.creator {
+        Some(ScheduledCreator::Session { tree, .. }) => tree
+            .capacity()
+            .saturating_mul(std::mem::size_of::<SessionId>()),
+        Some(ScheduledCreator::Person | ScheduledCreator::Unknown) | None => 0,
+    };
+    text + send
+        .input
+        .attachments
+        .iter()
+        .map(|a| a.path.as_os_str().len())
+        .sum::<usize>()
+        + tree
+}
+
+fn is_automatic_usage_retry(send: &ScheduledSend) -> bool {
+    send.creator.is_none() && matches!(send.created_by, ScheduledBy::UsageLimit { .. })
+}
+
+/// Whether the verified person makes a scheduling request, and from which
+/// interface: never the daemon itself (the same person-level authority), an
+/// agent or an unverified caller, and never from the client's name.
+fn person_of(ctx: &RequestCtx) -> (bool, Option<ScheduledClient>) {
+    use fleet_protocol::handshake::ClientKind;
+    if !matches!(ctx.caller, crate::ctx::Caller::Person) {
+        return (false, None);
+    }
+    let client = match ctx.client.kind {
+        ClientKind::Gui => ScheduledClient::Gui,
+        ClientKind::Cli => ScheduledClient::Cli,
+        ClientKind::McpStdio | ClientKind::McpHttp => ScheduledClient::Mcp,
+        ClientKind::Remote | ClientKind::Other => ScheduledClient::Other,
+    };
+    (true, Some(client))
+}
+
+/// The creator a request's caller gets (the same as `schedule_send` builds today).
+pub(crate) fn creator_for(authority: &crate::reach::CallerAuthority) -> ScheduledCreator {
+    match authority.floor {
+        None => ScheduledCreator::Person,
+        Some(floor) => ScheduledCreator::Session {
+            tree: authority.tree.clone(),
+            floor,
+            process: authority.process.map(|identity| CreatorProcess {
+                pid: identity.pid,
+                start_time: identity.start_time,
+            }),
+        },
+    }
+}
+
+/// A session's usage-limit mark at one moment (see
+/// [`ScheduledSendService::usage_mark`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UsageMark(Option<Mark>);
+
+/// Why a session may have a usage-limit resume.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mark {
+    /// The hit of this turn made or moved it.
+    Hit { turn: TurnId, stop_at: Timestamp },
+    /// A loaded or explicitly queued retry, without the turn of its hit.
+    Loaded(Option<Timestamp>),
+    /// Exact stop identity for a retry deferred for capacity, including the
+    /// pending record created when that capacity becomes available.
+    Stop(Timestamp),
+}
+
+impl Mark {
+    fn stop_at(self) -> Option<Timestamp> {
+        match self {
+            Self::Hit { stop_at, .. } | Self::Stop(stop_at) => Some(stop_at),
+            Self::Loaded(stop_at) => stop_at,
+        }
+    }
+}
+
+/// A change [`ScheduledSendService::update`] makes.
+#[derive(Debug, Default)]
+pub struct ScheduledUpdate {
+    /// The new due time.
+    pub due_at: Option<Timestamp>,
+    /// The new text.
+    pub text: Option<String>,
+    /// Refuse unless the record is at this revision.
+    pub expected_revision: Option<u64>,
+}
+
+/// Stores, fires, lists, updates and cancels scheduled sends.
+#[derive(Debug)]
+pub struct ScheduledSendService {
+    store: Store,
+    bus: EventBus,
+    clock: Arc<dyn Clock>,
+    open: Mutex<Open>,
+    wake: Notify,
+    in_flight: Arc<Semaphore>,
+    deliveries: TaskTracker,
+    sessions: Arc<SessionManager>,
+    /// The caller authority checks (session-credentials phase 04): who may
+    /// schedule for, change and cancel a send, and the re-check at delivery.
+    reach: Arc<crate::reach::Reach>,
+    /// fleet's attachment folders (`$FLEET_HOME/attachments`): what a send
+    /// attaches from there (a staged upload) is swept after a day or when its
+    /// session stops, so it cannot wait for a due time.
+    attachments: PathBuf,
+    started: AtomicBool,
+    shutdown: CancellationToken,
+    /// Sessions that may have a usage-limit resume, and the turn whose hit
+    /// made it (`None` for one loaded at start). Noted on the actor's task,
+    /// so a person's send that follows the failed turn clears the hit even
+    /// when it is handled before the record is written, and a send cancels
+    /// only a resume older than itself (see [`UsageMark`]). A send to any
+    /// other session skips the scheduler's lock.
+    usage_marks: parking_lot::Mutex<HashMap<SessionId, Mark>>,
+    /// Sending retries whose usage stop was superseded after dispatch began.
+    /// Delivery checks this set immediately before the actor starts the turn.
+    superseded_usage: parking_lot::Mutex<HashSet<ScheduledSendId>>,
+    /// Synchronous fast path for filtering exact-turn hooks to active probes.
+    probe_turns: parking_lot::RwLock<HashSet<(SessionId, TurnId)>>,
+    /// One-shot delivery pause for race tests.
+    #[cfg(feature = "test-support")]
+    delivery_gate: DeliveryGate,
+    /// One-shot pause after a send is claimed but before the session actor
+    /// admits its turn.
+    #[cfg(feature = "test-support")]
+    endpoint_admission_gate: DeliveryGate,
+    /// One-shot pause before probe outcome resolution.
+    #[cfg(feature = "test-support")]
+    usage_outcome_gate: UsageOutcomeGate,
+    #[cfg(feature = "test-support")]
+    expedite_persisted_gate: DeliveryGate,
+    /// Number of send dispatch attempts, for timer regressions.
+    #[cfg(feature = "test-support")]
+    fire_attempts: AtomicUsize,
+}
+
+impl ScheduledSendService {
+    /// Loads the open records, recovers interrupted sends without replaying
+    /// them, and prunes old final records. Nothing fires until [`Self::start`].
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the kernel supplies distinct scheduler dependencies and open-time policy"
+    )]
+    pub(crate) async fn open(
+        store: Store,
+        bus: EventBus,
+        clock: Arc<dyn Clock>,
+        sessions: Arc<SessionManager>,
+        reach: Arc<crate::reach::Reach>,
+        attachments: PathBuf,
+        auto_resume_usage_limit: bool,
+        shutdown: CancellationToken,
+    ) -> ServiceResult<Arc<Self>> {
+        let now = clock.now();
+        let keep_ms = i64::try_from(KEEP_FINAL.as_millis()).unwrap_or(i64::MAX);
+        if let Err(error) = store
+            .write(WriteCmd::PruneScheduledSends {
+                before: Timestamp(now.as_millis().saturating_sub(keep_ms)),
+            })
+            .await
+        {
+            tracing::warn!(%error, "could not prune old scheduled sends");
+        }
+        let (open, interrupted) = store
+            .read(|conn| {
+                let mut open = Open::default();
+                let mut interrupted = Vec::new();
+                for send in scheduled::open(conn)? {
+                    if send.state == ScheduledState::Sending {
+                        let native_end = if let Some(turn) = send.turn {
+                            fleet_store::turns::get(conn, send.session, turn)?.is_some_and(|row| {
+                                row.ended_at.is_some()
+                                    && matches!(
+                                        row.native_end,
+                                        Some(fleet_store::NativeTurnEnd::Native { .. })
+                                    )
+                            })
+                        } else {
+                            false
+                        };
+                        interrupted.push((send, native_end));
+                    } else {
+                        open.insert(send);
+                    }
+                }
+                Ok((open, interrupted))
+            })
+            .await?;
+        let service = Arc::new(Self {
+            store,
+            bus,
+            clock,
+            open: Mutex::new(open),
+            wake: Notify::new(),
+            in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
+            deliveries: TaskTracker::new(),
+            sessions,
+            reach,
+            attachments,
+            started: AtomicBool::new(false),
+            shutdown,
+            usage_marks: parking_lot::Mutex::default(),
+            superseded_usage: parking_lot::Mutex::new(HashSet::new()),
+            probe_turns: parking_lot::RwLock::new(HashSet::new()),
+            #[cfg(feature = "test-support")]
+            delivery_gate: DeliveryGate::default(),
+            #[cfg(feature = "test-support")]
+            endpoint_admission_gate: DeliveryGate::default(),
+            #[cfg(feature = "test-support")]
+            usage_outcome_gate: UsageOutcomeGate::default(),
+            #[cfg(feature = "test-support")]
+            expedite_persisted_gate: DeliveryGate::default(),
+            #[cfg(feature = "test-support")]
+            fire_attempts: AtomicUsize::new(0),
+        });
+        service
+            .reconcile_usage_limits(auto_resume_usage_limit, &interrupted)
+            .await?;
+        for (mut send, native_end) in interrupted {
+            let outcome = classify_scheduled_send(DeliveryEvidence::Interrupted { native_end });
+            let verdict = match (outcome, send.turn) {
+                (DeliveryOutcome::Delivered, Some(turn)) => Ok(turn),
+                _ => Err(ServiceError::unavailable(
+                    "the daemon stopped while sending it; check the session before sending it again",
+                )),
+            };
+            Self::apply_delivery_outcome(&mut send, outcome, verdict);
+            if let Some(error) = &mut send.error {
+                error.code = "interrupted".into();
+            }
+            match service.persist(&mut send, now).await {
+                Ok(()) => {
+                    tracing::warn!(id = %send.id, session = %send.session, "scheduled send interrupted mid-send");
+                    service.announce(&send);
+                }
+                Err(error) => {
+                    tracing::warn!(%error, id = %send.id, "could not record an interrupted scheduled send");
+                }
+            }
+        }
+        service.rebuild_usage_groups().await?;
+        Ok(service)
+    }
+
+    /// Reconciles durable usage-limit stops before the scheduler's timer can
+    /// fire. Cancel siblings before finalizing an ambiguous send, so another
+    /// crash during recovery cannot erase the ambiguity before the siblings.
+    async fn reconcile_usage_limits(
+        &self,
+        auto_resume: bool,
+        interrupted: &[(ScheduledSend, bool)],
+    ) -> ServiceResult<()> {
+        let mut ambiguous = HashSet::new();
+        let mut ambiguous_legacy = HashMap::<SessionId, Timestamp>::new();
+        for (send, _) in interrupted {
+            if let ScheduledBy::UsageLimit { stop_at, .. } = send.created_by {
+                if stop_at.is_none() {
+                    ambiguous_legacy
+                        .entry(send.session)
+                        .and_modify(|created_at| *created_at = (*created_at).max(send.created_at))
+                        .or_insert(send.created_at);
+                } else {
+                    ambiguous.insert((send.session, stop_at));
+                    ambiguous.insert((send.session, None));
+                }
+            }
+        }
+        let pending: Vec<_> = self
+            .open
+            .lock()
+            .await
+            .by_id
+            .values()
+            .filter(|send| {
+                send.state == ScheduledState::Pending
+                    && matches!(&send.created_by, ScheduledBy::UsageLimit { .. })
+            })
+            .cloned()
+            .collect();
+
+        for send in pending {
+            let row = match self.sessions.get(send.session).await {
+                Ok(row) => Some(row),
+                Err(error) if error.code == ErrorCode::NotFound => None,
+                Err(error) => return Err(error),
+            };
+            let mut unavailable = false;
+            if is_automatic_usage_retry(&send)
+                && let Some(row) = &row
+                && let Err(error) = self.sessions.check_usage_retry(row, true).await
+            {
+                if error.code == ErrorCode::Unavailable {
+                    unavailable = true;
+                } else {
+                    let mut open = self.open.lock().await;
+                    self.cancel_usage_retry(&mut open, send, self.clock.now(), error)
+                        .await?;
+                    continue;
+                }
+            }
+            let stop_at = match &send.created_by {
+                ScheduledBy::UsageLimit { stop_at, .. } => *stop_at,
+                ScheduledBy::Client { .. } | ScheduledBy::Unknown => None,
+            };
+            let valid = if ambiguous_legacy
+                .get(&send.session)
+                .is_some_and(|created_at| stop_at.is_none_or(|at| at <= *created_at))
+                || ambiguous.contains(&(send.session, stop_at))
+                || {
+                    let session = send.session;
+                    self.store
+                        .read(move |conn| scheduled::accepted_usage_sibling(conn, session, stop_at))
+                        .await?
+                } {
+                false
+            } else if let Some(stop_at) = stop_at {
+                row.as_ref()
+                    .and_then(|row| row.interrupted.as_ref())
+                    .is_some_and(|stop| {
+                        stop.cause == InterruptionCause::UsageLimit && stop.at == stop_at
+                    })
+            } else {
+                true
+            };
+            if valid {
+                if unavailable {
+                    let mut open = self.open.lock().await;
+                    open.due.remove(&(send.due_at, send.id));
+                    open.unavailable_usage_retries.insert(send.id);
+                }
+                self.remember_usage_stop(send.session, stop_at);
+            } else {
+                let mut open = self.open.lock().await;
+                self.cancel_superseded_usage(&mut open, send, self.clock.now())
+                    .await?;
+            }
+        }
+
+        if !auto_resume {
+            return Ok(());
+        }
+
+        let filter = fleet_protocol::request::SessionFilter {
+            interrupted: true,
+            include_hidden: true,
+            ..Default::default()
+        };
+        let mut after = None;
+        loop {
+            let page = self
+                .sessions
+                .list(filter.clone(), PageRequest { limit: 500, after })
+                .await?;
+            for row in page.items {
+                let Some(interruption) = row.interrupted.as_deref() else {
+                    continue;
+                };
+                if interruption.cause != InterruptionCause::UsageLimit
+                    || self.sessions.check_usage_retry(&row, true).await.is_err()
+                {
+                    continue;
+                }
+                let has_pending = self.open.lock().await.by_id.values().any(|send| {
+                    send.session == row.id
+                        && send.state == ScheduledState::Pending
+                        && is_automatic_usage_retry(send)
+                        && matches!(
+                            &send.created_by,
+                            ScheduledBy::UsageLimit {
+                                stop_at: Some(at),
+                                ..
+                            } if *at == interruption.at
+                        )
+                });
+                let has_record = ambiguous_legacy
+                    .get(&row.id)
+                    .is_some_and(|created_at| interruption.at <= *created_at)
+                    || has_pending
+                    || self
+                        .has_usage_retry_or_send_since_stop(row.id, interruption.at)
+                        .await?;
+                if has_record {
+                    self.remember_usage_stop(row.id, Some(interruption.at));
+                } else if !row.hidden {
+                    match self
+                        .schedule_usage_resume_for_stop(&row, interruption.at, None)
+                        .await
+                    {
+                        Ok(()) => {}
+                        Err(error) if error.code == ErrorCode::ResourceExhausted => {
+                            tracing::warn!(
+                                %error,
+                                session = %row.id,
+                                stop_at = ?interruption.at,
+                                "usage-limit retry deferred until scheduled-send capacity opens"
+                            );
+                            self.defer_usage_resume(row.id, interruption.at).await;
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+            }
+            after = page.next;
+            if after.is_none() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a retained automatic retry already represents this exact
+    /// usage-limit stop, regardless of the retry's delivery state.
+    async fn has_usage_retry_for_stop(
+        &self,
+        session: SessionId,
+        stop_at: Timestamp,
+    ) -> ServiceResult<bool> {
+        let filter = ScheduledFilter {
+            session: Some(session),
+            states: Vec::new(),
+        };
+        let mut page = fleet_store::Page::first(500);
+        loop {
+            let filter = filter.clone();
+            let requested = page.clone();
+            let listed = self
+                .store
+                .read(move |conn| scheduled::list(conn, &filter, &requested, MAX_PAGE_BYTES))
+                .await?;
+            if listed.rows.iter().any(|send| {
+                is_automatic_usage_retry(send)
+                    && matches!(
+                        &send.created_by,
+                        ScheduledBy::UsageLimit {
+                            stop_at: Some(at),
+                            ..
+                        } if *at == stop_at
+                    )
+            }) {
+                return Ok(true);
+            }
+            let Some(after) = listed.next else {
+                return Ok(false);
+            };
+            page = fleet_store::Page::after(after, 500);
+        }
+    }
+
+    /// Whether a retry already represents this stop or a send handled it.
+    /// A caller-created usage send counts only if it reached or may have
+    /// reached the harness.
+    async fn has_usage_retry_or_send_since_stop(
+        &self,
+        session: SessionId,
+        stop_at: Timestamp,
+    ) -> ServiceResult<bool> {
+        let filter = ScheduledFilter {
+            session: Some(session),
+            states: Vec::new(),
+        };
+        let mut page = fleet_store::Page::first(500);
+        loop {
+            let filter = filter.clone();
+            let requested = page.clone();
+            let listed = self
+                .store
+                .read(move |conn| scheduled::list(conn, &filter, &requested, MAX_PAGE_BYTES))
+                .await?;
+            if listed.rows.iter().any(|send| match &send.created_by {
+                ScheduledBy::UsageLimit {
+                    stop_at: guarded, ..
+                } => {
+                    let interrupted = send.state == ScheduledState::OutcomeUnknown
+                        || send.state == ScheduledState::Failed
+                            && send
+                                .error
+                                .as_ref()
+                                .is_some_and(|error| error.code == "interrupted");
+                    if guarded.is_none() && interrupted {
+                        send.created_at >= stop_at
+                    } else if is_automatic_usage_retry(send) {
+                        *guarded == Some(stop_at) || send.created_at >= stop_at
+                    } else {
+                        *guarded == Some(stop_at)
+                            && (matches!(
+                                send.state,
+                                ScheduledState::Sending | ScheduledState::Sent
+                            ) || interrupted)
+                    }
+                }
+                _ => send.created_at >= stop_at,
+            }) {
+                return Ok(true);
+            }
+            let Some(after) = listed.next else {
+                return Ok(false);
+            };
+            page = fleet_store::Page::after(after, 500);
+        }
+    }
+
+    async fn defer_usage_resume(&self, session: SessionId, stop_at: Timestamp) {
+        let now = self.clock.now();
+        let retry_at = Timestamp(
+            now.as_millis()
+                .saturating_add(i64::try_from(MAX_SLEEP.as_millis()).unwrap_or(i64::MAX)),
+        );
+        let mut open = self.open.lock().await;
+        open.deferred_usage_resumes
+            .insert(session, (stop_at, retry_at));
+        let mut marks = self.usage_marks.lock();
+        if !matches!(marks.get(&session), Some(Mark::Hit { .. })) {
+            marks.insert(session, Mark::Stop(stop_at));
+        }
+    }
+
+    /// Retries capacity-deferred stops on timer ticks. A terminal scheduled
+    /// send marks the same session due immediately; `MAX_SLEEP` is the fallback
+    /// for capacity released outside this service.
+    async fn retry_deferred_usage_resumes(&self) {
+        let now = self.clock.now();
+        let due: Vec<_> = self
+            .open
+            .lock()
+            .await
+            .deferred_usage_resumes
+            .iter()
+            .filter_map(|(session, (stop_at, retry_at))| {
+                (*retry_at <= now).then_some((*session, *stop_at))
+            })
+            .collect();
+
+        for (session, stop_at) in due {
+            let row = match self.sessions.get(session).await {
+                Ok(row) => row,
+                Err(error) if error.code == ErrorCode::NotFound => {
+                    self.remove_deferred_usage_resume(session, stop_at).await;
+                    continue;
+                }
+                Err(error) => {
+                    tracing::warn!(%error, %session, "could not reload a deferred usage-limit stop");
+                    self.reschedule_deferred_usage_resume(session, stop_at, now)
+                        .await;
+                    continue;
+                }
+            };
+            let still_current = row.interrupted.as_deref().is_some_and(|stop| {
+                stop.cause == InterruptionCause::UsageLimit && stop.at == stop_at
+            });
+            if !still_current
+                || row.hidden
+                || self.sessions.check_usage_retry(&row, true).await.is_err()
+            {
+                self.remove_deferred_usage_resume(session, stop_at).await;
+                continue;
+            }
+            match self.has_usage_retry_for_stop(session, stop_at).await {
+                Ok(true) => {
+                    self.remove_deferred_usage_resume(session, stop_at).await;
+                    continue;
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::warn!(%error, %session, "could not check a deferred usage-limit retry");
+                    self.reschedule_deferred_usage_resume(session, stop_at, now)
+                        .await;
+                    continue;
+                }
+            }
+            match self
+                .schedule_usage_resume_for_stop(&row, stop_at, Some(stop_at))
+                .await
+            {
+                Ok(()) => self.remove_deferred_usage_resume(session, stop_at).await,
+                Err(error) => {
+                    tracing::warn!(%error, %session, "deferred usage-limit retry could not be scheduled");
+                    self.reschedule_deferred_usage_resume(session, stop_at, now)
+                        .await;
+                }
+            }
+        }
+    }
+
+    async fn remove_deferred_usage_resume(&self, session: SessionId, stop_at: Timestamp) {
+        let mut open = self.open.lock().await;
+        if open
+            .deferred_usage_resumes
+            .get(&session)
+            .is_some_and(|(current, _)| *current == stop_at)
+        {
+            open.deferred_usage_resumes.remove(&session);
+            let mut marks = self.usage_marks.lock();
+            let pending = open.usage_resume(session).is_some();
+            if !pending && marks.get(&session) == Some(&Mark::Stop(stop_at)) {
+                marks.remove(&session);
+            }
+        }
+    }
+
+    async fn reschedule_deferred_usage_resume(
+        &self,
+        session: SessionId,
+        stop_at: Timestamp,
+        now: Timestamp,
+    ) {
+        let retry_at = Timestamp(
+            now.as_millis()
+                .saturating_add(i64::try_from(MAX_SLEEP.as_millis()).unwrap_or(i64::MAX)),
+        );
+        let mut open = self.open.lock().await;
+        if let Some((current_stop, current_retry)) = open.deferred_usage_resumes.get_mut(&session)
+            && *current_stop == stop_at
+        {
+            *current_retry = retry_at;
+        }
+    }
+
+    /// Rebuilds endpoint probe groups from pending retries and the endpoint
+    /// persisted with their usage-limit stop. Group state is in memory only.
+    async fn rebuild_usage_groups(&self) -> ServiceResult<()> {
+        let pending: Vec<_> = {
+            let mut open = self.open.lock().await;
+            open.usage_endpoints.clear();
+            open.usage_probe_turns.clear();
+            open.usage_groups.clear();
+            open.released_usage.clear();
+            open.release_pending.clear();
+            open.release_order.clear();
+            open.release_after.clear();
+            open.by_id
+                .values()
+                .filter(|send| {
+                    send.state == ScheduledState::Pending
+                        && !open.unavailable_usage_retries.contains(&send.id)
+                        && send.creator.is_none()
+                        && matches!(
+                            &send.created_by,
+                            ScheduledBy::UsageLimit {
+                                resets_at: None,
+                                ..
+                            }
+                        )
+                })
+                .cloned()
+                .collect()
+        };
+
+        let mut by_endpoint: HashMap<EndpointId, Vec<ScheduledSend>> = HashMap::new();
+        for send in pending {
+            let row = match self.sessions.get(send.session).await {
+                Ok(row) => row,
+                Err(error) if error.code == ErrorCode::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            let endpoint = row
+                .interrupted
+                .as_deref()
+                .filter(|stop| stop.cause == InterruptionCause::UsageLimit)
+                .and_then(|stop| stop.limit.as_ref())
+                .and_then(|limit| limit.endpoint);
+            if let Some(endpoint) = endpoint {
+                by_endpoint.entry(endpoint).or_default().push(send);
+            }
+        }
+
+        for (endpoint, mut sends) in by_endpoint {
+            sends.sort_by_key(|send| (send.due_at, send.id));
+            let Some(candidate) = sends.first().map(|send| send.id) else {
+                continue;
+            };
+            {
+                let mut open = self.open.lock().await;
+                {
+                    let group = open.usage_groups.entry(endpoint).or_default();
+                    group.candidate = Some(candidate);
+                    for send in &sends {
+                        if send.id != candidate {
+                            group.held.insert(send.id);
+                        }
+                    }
+                }
+                for send in &sends {
+                    open.usage_endpoints.insert(send.id, endpoint);
+                }
+                for send in &sends {
+                    open.due.remove(&(send.due_at, send.id));
+                    if send.id == candidate {
+                        open.due.insert((send.due_at, send.id));
+                    }
+                }
+            }
+            let now = self.clock.now();
+            let mut open = self.open.lock().await;
+            self.reschedule_probe_holders(&mut open, endpoint, now)
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn attach_usage_retry(
+        &self,
+        open: &mut Open,
+        endpoint: EndpointId,
+        id: ScheduledSendId,
+        now: Timestamp,
+        rehit: Option<(SessionId, TurnId)>,
+    ) -> ServiceResult<()> {
+        self.handoff_mismatched_probe(open, rehit, Some(endpoint), now)
+            .await;
+        if open.released_usage.contains(&id) {
+            self.detach_usage_retry(open, id, now).await?;
+        }
+        open.usage_endpoints.insert(id, endpoint);
+        let current_due = open.by_id.get(&id).map_or(now, |send| send.due_at);
+        let active_rehit = rehit.and_then(|turn| {
+            open.usage_probe_turns
+                .get(&turn)
+                .copied()
+                .filter(|active_endpoint| *active_endpoint == endpoint)
+                .map(|_| turn)
+        });
+        let group = open.usage_groups.entry(endpoint).or_default();
+        let rehit_probe_schedule = match (active_rehit, group.state) {
+            (
+                Some((session, turn)),
+                UsageProbeState::Probing {
+                    schedule: probe_schedule,
+                    session: probe_session,
+                    turn: probe_turn,
+                    ..
+                },
+            ) if session == probe_session && turn == probe_turn => {
+                group.state = UsageProbeState::Waiting { until: current_due };
+                group.candidate = Some(id);
+                group.waiting_probe = None;
+                group.held.append(&mut group.next_cycle);
+                group.held.remove(&id);
+                Some((session, turn, probe_schedule))
+            }
+            _ if group.candidate == Some(id) || group.held.contains(&id) => {
+                // The same pending record was moved to a new reset time.
+                None
+            }
+            (
+                _,
+                UsageProbeState::Probing { .. }
+                | UsageProbeState::HandingOff { .. }
+                | UsageProbeState::Releasing { .. },
+            ) => {
+                group.next_cycle.insert(id);
+                open.due.remove(&(current_due, id));
+                return Ok(());
+            }
+            _ if group.candidate.is_none() && group.waiting_probe.is_none() => {
+                group.candidate = Some(id);
+                None
+            }
+            _ if matches!(group.state, UsageProbeState::Idle)
+                && let Some(candidate) = group.candidate
+                && open
+                    .by_id
+                    .get(&candidate)
+                    .is_some_and(|old| (current_due, id) < (old.due_at, candidate)) =>
+            {
+                group.held.insert(candidate);
+                group.candidate = Some(id);
+                None
+            }
+            _ => {
+                group.held.insert(id);
+                None
+            }
+        };
+        if let Some((session, turn, schedule)) = rehit_probe_schedule {
+            open.usage_probe_turns.remove(&(session, turn));
+            self.probe_turns.write().remove(&(session, turn));
+            open.forget_usage(schedule);
+            self.set_usage_due(open, id, current_due, now).await?;
+        }
+        self.reschedule_probe_holders(open, endpoint, now).await
+    }
+
+    /// A probe outcome belongs to the endpoint used by its turn. If that
+    /// endpoint differs from the group it was probing, hand the old group to
+    /// its next retry instead of retiming the old group's members.
+    async fn handoff_mismatched_probe(
+        &self,
+        open: &mut Open,
+        source_turn: Option<(SessionId, TurnId)>,
+        actual_endpoint: Option<EndpointId>,
+        now: Timestamp,
+    ) -> bool {
+        let Some(source_turn) = source_turn else {
+            return false;
+        };
+        let Some(group_endpoint) = open.usage_probe_turns.get(&source_turn).copied() else {
+            return false;
+        };
+        if actual_endpoint == Some(group_endpoint) {
+            return false;
+        }
+        let schedule = open
+            .usage_groups
+            .get(&group_endpoint)
+            .and_then(|group| match group.state {
+                UsageProbeState::Probing {
+                    schedule,
+                    session,
+                    turn,
+                    ..
+                } if (session, turn) == source_turn => Some(schedule),
+                UsageProbeState::Idle
+                | UsageProbeState::Probing { .. }
+                | UsageProbeState::HandingOff { .. }
+                | UsageProbeState::Releasing { .. }
+                | UsageProbeState::Waiting { .. } => None,
+            });
+        if let Some(schedule) = schedule {
+            self.handoff_probe(open, group_endpoint, schedule, now)
+                .await;
+        } else {
+            open.usage_probe_turns.remove(&source_turn);
+            self.probe_turns.write().remove(&source_turn);
+        }
+        true
+    }
+
+    async fn wait_for_retry_after_rehit(
+        &self,
+        open: &mut Open,
+        source_turn: Option<(SessionId, TurnId)>,
+        id: ScheduledSendId,
+        due_at: Timestamp,
+        actual_endpoint: Option<EndpointId>,
+        now: Timestamp,
+    ) -> ServiceResult<()> {
+        if self
+            .handoff_mismatched_probe(open, source_turn, actual_endpoint, now)
+            .await
+        {
+            return Ok(());
+        }
+        let Some(source_turn) = source_turn else {
+            return Ok(());
+        };
+        let Some(endpoint) = open.usage_probe_turns.get(&source_turn).copied() else {
+            return Ok(());
+        };
+        let probe_schedule = {
+            let Some(group) = open.usage_groups.get_mut(&endpoint) else {
+                return Ok(());
+            };
+            let UsageProbeState::Probing {
+                session,
+                turn,
+                schedule,
+                ..
+            } = group.state
+            else {
+                return Ok(());
+            };
+            if (session, turn) != source_turn {
+                return Ok(());
+            }
+            group.state = UsageProbeState::Waiting { until: due_at };
+            group.candidate = None;
+            group.waiting_probe = Some(id);
+            group.held.append(&mut group.next_cycle);
+            schedule
+        };
+        open.usage_probe_turns.remove(&source_turn);
+        self.probe_turns.write().remove(&source_turn);
+        open.forget_usage(probe_schedule);
+        self.reschedule_probe_holders(open, endpoint, now).await
+    }
+
+    async fn detach_usage_retry(
+        &self,
+        open: &mut Open,
+        id: ScheduledSendId,
+        now: Timestamp,
+    ) -> ServiceResult<()> {
+        open.released_usage.remove(&id);
+        let endpoint = open.usage_endpoints.remove(&id).or_else(|| {
+            open.usage_groups.iter().find_map(|(endpoint, group)| {
+                (group.waiting_probe == Some(id)).then_some(*endpoint)
+            })
+        });
+        let Some(endpoint) = endpoint else {
+            return Ok(());
+        };
+        let release_empty = if let Some(pending) = open.release_pending.get_mut(&endpoint) {
+            pending.remove(&id);
+            pending.is_empty()
+        } else {
+            false
+        };
+        open.release_order.remove(&id);
+        if release_empty {
+            open.release_pending.remove(&endpoint);
+            open.release_after.remove(&endpoint);
+        }
+        let Some(group) = open.usage_groups.get_mut(&endpoint) else {
+            return Ok(());
+        };
+        group.held.remove(&id);
+        group.next_cycle.remove(&id);
+        let waiting_probe = group.waiting_probe == Some(id);
+        if waiting_probe {
+            group.waiting_probe = None;
+        }
+        let promote = group.candidate == Some(id) || waiting_probe;
+        if promote {
+            group.candidate = None;
+            if matches!(group.state, UsageProbeState::Waiting { .. }) {
+                group.state = UsageProbeState::Idle;
+            }
+        }
+        if promote {
+            promote_probe_candidate(open, endpoint);
+        }
+        let empty = open.usage_groups.get(&endpoint).is_some_and(|group| {
+            group.candidate.is_none()
+                && group.waiting_probe.is_none()
+                && group.held.is_empty()
+                && group.next_cycle.is_empty()
+                && !matches!(
+                    group.state,
+                    UsageProbeState::Probing { .. }
+                        | UsageProbeState::HandingOff { .. }
+                        | UsageProbeState::Releasing { .. }
+                )
+        });
+        if empty {
+            open.usage_groups.remove(&endpoint);
+            return Ok(());
+        }
+        self.reschedule_probe_holders(open, endpoint, now).await
+    }
+
+    async fn rebalance_usage_retry(
+        &self,
+        open: &mut Open,
+        id: ScheduledSendId,
+        now: Timestamp,
+    ) -> ServiceResult<()> {
+        let endpoint = open.usage_endpoints.get(&id).copied().or_else(|| {
+            open.usage_groups.iter().find_map(|(endpoint, group)| {
+                (group.waiting_probe == Some(id)).then_some(*endpoint)
+            })
+        });
+        let Some(endpoint) = endpoint else {
+            return Ok(());
+        };
+        if open.released_usage.contains(&id) {
+            return Ok(());
+        }
+        let Some((state, candidate, waiting_probe)) = open
+            .usage_groups
+            .get(&endpoint)
+            .map(|group| (group.state, group.candidate, group.waiting_probe))
+        else {
+            return Ok(());
+        };
+        if waiting_probe == Some(id)
+            && let Some(send) = open.by_id.get(&id)
+            && let Some(group) = open.usage_groups.get_mut(&endpoint)
+        {
+            group.state = UsageProbeState::Waiting { until: send.due_at };
+            return self.reschedule_probe_holders(open, endpoint, now).await;
+        }
+        if matches!(state, UsageProbeState::Waiting { .. })
+            && candidate == Some(id)
+            && let Some(send) = open.by_id.get(&id)
+            && let Some(group) = open.usage_groups.get_mut(&endpoint)
+        {
+            group.state = UsageProbeState::Waiting { until: send.due_at };
+        }
+        if !matches!(state, UsageProbeState::Idle) {
+            return self.reschedule_probe_holders(open, endpoint, now).await;
+        }
+        let ids: Vec<_> = open
+            .usage_groups
+            .get(&endpoint)
+            .into_iter()
+            .flat_map(|group| {
+                group
+                    .candidate
+                    .into_iter()
+                    .chain(group.held.iter().copied())
+            })
+            .filter_map(|candidate| {
+                open.by_id
+                    .get(&candidate)
+                    .filter(|send| send.state == ScheduledState::Pending)
+                    .map(|send| (candidate, send.due_at))
+            })
+            .collect();
+        let Some((candidate, _)) = ids.iter().copied().min_by_key(|(id, due)| (*due, *id)) else {
+            return Ok(());
+        };
+        if let Some(group) = open.usage_groups.get_mut(&endpoint) {
+            group.candidate = Some(candidate);
+            group.held = ids
+                .iter()
+                .map(|(schedule, _)| *schedule)
+                .filter(|schedule| *schedule != candidate)
+                .collect();
+        }
+        for (schedule, _) in ids {
+            if let Some(send) = open.by_id.get(&schedule).cloned() {
+                open.remove(schedule);
+                open.insert(send);
+            }
+        }
+        self.reschedule_probe_holders(open, endpoint, now).await
+    }
+
+    async fn set_usage_due(
+        &self,
+        open: &mut Open,
+        id: ScheduledSendId,
+        due_at: Timestamp,
+        now: Timestamp,
+    ) -> ServiceResult<()> {
+        let Some(mut send) = open.by_id.get(&id).cloned() else {
+            return Ok(());
+        };
+        if send.state != ScheduledState::Pending {
+            return Ok(());
+        }
+        let changed = send.due_at != due_at;
+        if changed {
+            send.due_at = due_at;
+            self.persist(&mut send, now).await?;
+        }
+        open.remove(id);
+        open.insert(send.clone());
+        if changed {
+            self.announce(&send);
+        }
+        Ok(())
+    }
+
+    async fn reschedule_probe_holders(
+        &self,
+        open: &mut Open,
+        endpoint: EndpointId,
+        now: Timestamp,
+    ) -> ServiceResult<()> {
+        let Some(group) = open.usage_groups.get(&endpoint) else {
+            return Ok(());
+        };
+        let held: Vec<_> = group.held.iter().copied().collect();
+        let base = match group.state {
+            UsageProbeState::Idle => group
+                .candidate
+                .and_then(|id| open.by_id.get(&id))
+                .map_or(now, |send| send.due_at),
+            UsageProbeState::Waiting { until } => until,
+            UsageProbeState::Probing { since, .. } => {
+                Timestamp(since.as_millis().saturating_add(USAGE_PROBE_TIMEOUT_MS))
+            }
+            UsageProbeState::HandingOff { .. } | UsageProbeState::Releasing { .. } => {
+                return Ok(());
+            }
+        };
+        let due_at: Vec<_> = held
+            .into_iter()
+            .filter_map(|id| {
+                open.by_id.get(&id).map(|send| {
+                    (
+                        id,
+                        Timestamp(
+                            base.as_millis()
+                                .saturating_add(usage_stagger_ms(send.session, 30_000)),
+                        ),
+                    )
+                })
+            })
+            .collect();
+        for (id, due) in due_at {
+            self.set_usage_due(open, id, due, now).await?;
+        }
+        Ok(())
+    }
+
+    async fn handoff_probe(
+        &self,
+        open: &mut Open,
+        endpoint: EndpointId,
+        schedule: ScheduledSendId,
+        now: Timestamp,
+    ) {
+        let Some(group) = open.usage_groups.get_mut(&endpoint) else {
+            return;
+        };
+        let UsageProbeState::Probing {
+            schedule: active,
+            session,
+            turn,
+            ..
+        } = group.state
+        else {
+            return;
+        };
+        if active != schedule {
+            return;
+        }
+        let active_turn = (session, turn);
+        open.usage_probe_turns.remove(&active_turn);
+        self.probe_turns.write().remove(&active_turn);
+        group.state = UsageProbeState::HandingOff {
+            schedule,
+            retry_at: now,
+        };
+        self.advance_probe_handoff(open, endpoint, schedule, now)
+            .await;
+    }
+
+    async fn advance_probe_handoff(
+        &self,
+        open: &mut Open,
+        endpoint: EndpointId,
+        schedule: ScheduledSendId,
+        now: Timestamp,
+    ) {
+        let Some(group) = open.usage_groups.get(&endpoint) else {
+            return;
+        };
+        let waiting: Vec<_> = group
+            .held
+            .iter()
+            .filter_map(|id| {
+                open.by_id
+                    .get(id)
+                    .map(|send| (*id, usage_stagger_ms(send.session, 30_000)))
+            })
+            .collect();
+        if let Some((candidate, first_stagger)) = waiting
+            .iter()
+            .copied()
+            .min_by_key(|(id, stagger)| (*stagger, *id))
+        {
+            for (id, stagger) in waiting {
+                let offset = if id == candidate {
+                    first_stagger
+                } else {
+                    first_stagger + stagger
+                };
+                let due = Timestamp(now.as_millis().saturating_add(offset));
+                if let Err(error) = self.set_usage_due(open, id, due, now).await {
+                    if let Some(group) = open.usage_groups.get_mut(&endpoint) {
+                        group.state = UsageProbeState::HandingOff {
+                            schedule,
+                            retry_at: probe_write_retry_at(now),
+                        };
+                    }
+                    tracing::warn!(%error, %endpoint, %schedule, "could not persist usage probe handoff; retrying");
+                    self.wake.notify_one();
+                    return;
+                }
+            }
+        }
+        if let Some(group) = open.usage_groups.get_mut(&endpoint) {
+            group.state = UsageProbeState::Idle;
+            group.waiting_probe = None;
+            group.held.append(&mut group.next_cycle);
+        }
+        let next = promote_probe_candidate(open, endpoint);
+        if let Some(next) = next {
+            let due = open.by_id.get(&next).map_or(now, |send| send.due_at);
+            if let Some(group) = open.usage_groups.get_mut(&endpoint) {
+                group.state = UsageProbeState::Waiting { until: due };
+            }
+        } else {
+            open.usage_groups.remove(&endpoint);
+        }
+        open.forget_usage(schedule);
+    }
+
+    async fn release_probe(
+        &self,
+        open: &mut Open,
+        endpoint: EndpointId,
+        schedule: ScheduledSendId,
+        now: Timestamp,
+    ) -> ServiceResult<()> {
+        let Some(state) = open.usage_groups.get(&endpoint).map(|group| group.state) else {
+            return Ok(());
+        };
+        let (session, turn) = match state {
+            UsageProbeState::Probing {
+                schedule: active,
+                session,
+                turn,
+                ..
+            } if active == schedule => (session, turn),
+            UsageProbeState::Releasing {
+                schedule: active, ..
+            } if active == schedule => {
+                return self
+                    .advance_probe_release(open, endpoint, schedule, now)
+                    .await;
+            }
+            UsageProbeState::Idle
+            | UsageProbeState::Probing { .. }
+            | UsageProbeState::HandingOff { .. }
+            | UsageProbeState::Releasing { .. }
+            | UsageProbeState::Waiting { .. } => return Ok(()),
+        };
+        open.usage_probe_turns.remove(&(session, turn));
+        self.probe_turns.write().remove(&(session, turn));
+        if let Some(group) = open.usage_groups.get_mut(&endpoint) {
+            group.state = UsageProbeState::Releasing {
+                schedule,
+                session,
+                turn,
+                retry_at: now,
+            };
+        }
+        self.advance_probe_release(open, endpoint, schedule, now)
+            .await
+    }
+
+    async fn advance_probe_release(
+        &self,
+        open: &mut Open,
+        endpoint: EndpointId,
+        schedule: ScheduledSendId,
+        now: Timestamp,
+    ) -> ServiceResult<()> {
+        let Some(group) = open.usage_groups.get(&endpoint) else {
+            return Ok(());
+        };
+        let (session, turn) = match group.state {
+            UsageProbeState::Releasing {
+                schedule: active,
+                session,
+                turn,
+                ..
+            } if active == schedule => (session, turn),
+            UsageProbeState::Idle
+            | UsageProbeState::Probing { .. }
+            | UsageProbeState::HandingOff { .. }
+            | UsageProbeState::Releasing { .. }
+            | UsageProbeState::Waiting { .. } => return Ok(()),
+        };
+        let mut held: Vec<_> = group
+            .held
+            .iter()
+            .filter_map(|id| open.by_id.get(id).map(|send| (*id, send.due_at)))
+            .collect();
+        held.sort_by_key(|(id, due)| (*due, *id));
+
+        for (id, _) in held {
+            let last_order = open
+                .release_pending
+                .get(&endpoint)
+                .into_iter()
+                .flat_map(|ids| ids.iter())
+                .filter(|release_id| **release_id != id)
+                .filter_map(|release_id| open.release_order.get(release_id).copied())
+                .max()
+                .unwrap_or(now);
+            let due_at = Timestamp(
+                last_order
+                    .max(now)
+                    .as_millis()
+                    .saturating_add(USAGE_RELEASE_SPACING_MS),
+            );
+            open.released_usage.insert(id);
+            open.release_pending.entry(endpoint).or_default().insert(id);
+            open.release_order.insert(id, due_at);
+            if let Err(error) = self.set_usage_due(open, id, due_at, now).await {
+                open.released_usage.remove(&id);
+                open.release_order.remove(&id);
+                let empty = if let Some(pending) = open.release_pending.get_mut(&endpoint) {
+                    pending.remove(&id);
+                    pending.is_empty()
+                } else {
+                    false
+                };
+                if empty {
+                    open.release_pending.remove(&endpoint);
+                    open.release_after.remove(&endpoint);
+                }
+                if let Some(group) = open.usage_groups.get_mut(&endpoint) {
+                    group.state = UsageProbeState::Releasing {
+                        schedule,
+                        session,
+                        turn,
+                        retry_at: probe_write_retry_at(now),
+                    };
+                }
+                self.wake.notify_one();
+                return Err(error);
+            }
+            if let Some(group) = open.usage_groups.get_mut(&endpoint) {
+                group.held.remove(&id);
+            }
+        }
+
+        let all_released = open
+            .usage_groups
+            .get(&endpoint)
+            .is_some_and(|group| group.held.is_empty());
+        if all_released {
+            if let Some(group) = open.usage_groups.get_mut(&endpoint) {
+                group.held.append(&mut group.next_cycle);
+                group.state = UsageProbeState::Idle;
+            }
+            if promote_probe_candidate(open, endpoint).is_none() {
+                open.usage_groups.remove(&endpoint);
+            }
+            open.forget_usage(schedule);
+            if open
+                .usage_turns
+                .get(&session)
+                .is_some_and(|(active, _)| *active == turn)
+            {
+                open.usage_turns.remove(&session);
+            }
+        }
+        Ok(())
+    }
+
+    async fn schedule_usage_resume_for_stop(
+        &self,
+        row: &fleet_core::model::Session,
+        stop_at: Timestamp,
+        deferred_stop: Option<Timestamp>,
+    ) -> ServiceResult<()> {
+        let Some(interruption) = row.interrupted.as_deref() else {
+            return Ok(());
+        };
+        let limit = interruption.limit.as_ref();
+        self.save_usage_resume(
+            row.id,
+            row.project_id,
+            1,
+            limit.and_then(|limit| limit.resets_at),
+            limit.map_or(UsageLimitKind::Unknown, |limit| limit.kind),
+            Some(stop_at),
+            limit.and_then(|limit| limit.endpoint),
+            false,
+            None,
+            deferred_stop,
+        )
+        .await
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the durable usage stop and its scheduler evidence have separate fields"
+    )]
+    async fn save_usage_resume(
+        &self,
+        session: SessionId,
+        project: Option<fleet_core::ProjectId>,
+        attempt: u32,
+        resets_at: Option<i64>,
+        limit_kind: UsageLimitKind,
+        stop_at: Option<Timestamp>,
+        endpoint: Option<EndpointId>,
+        short_retry_after: bool,
+        source_turn: Option<TurnId>,
+        deferred_stop: Option<Timestamp>,
+    ) -> ServiceResult<()> {
+        let now = self.clock.now();
+        let created_by = ScheduledBy::UsageLimit {
+            attempt,
+            resets_at,
+            limit_kind,
+            stop_at,
+        };
+        let due_at = usage_resume_due(
+            now,
+            session,
+            resets_at,
+            limit_kind,
+            attempt,
+            short_retry_after,
+        );
+        let mut open = self.open.lock().await;
+        if let Some(stop_at) = deferred_stop {
+            let still_deferred = open
+                .deferred_usage_resumes
+                .get(&session)
+                .is_some_and(|(current_stop, _)| *current_stop == stop_at)
+                && self.usage_marks.lock().get(&session) == Some(&Mark::Stop(stop_at));
+            if !still_deferred || open.usage_resume(session).is_some() {
+                return Ok(());
+            }
+        }
+        if source_turn.is_some_and(|turn| !self.is_current_usage_hit(session, turn)) {
+            return Ok(());
+        }
+        let previous = open.usage_resume(session).cloned();
+        let mut send = if let Some(mut send) = previous {
+            send.due_at = due_at;
+            send.created_by = created_by;
+            send
+        } else {
+            let send = ScheduledSend {
+                id: ScheduledSendId::new(),
+                session,
+                project,
+                input: TurnInput::text(USAGE_RESUME_TEXT),
+                options: SendOptions {
+                    if_state: Some(vec![SessionStateKind::Idle, SessionStateKind::Parked]),
+                    steer: false,
+                },
+                due_at,
+                created_by,
+                state: ScheduledState::Pending,
+                turn: None,
+                error: None,
+                created_at: now,
+                updated_at: now,
+                revision: 0,
+                by_person: false,
+                client: None,
+                creator: None,
+            };
+            open.room_for(session, true, weight(&send))?;
+            send
+        };
+        self.persist(&mut send, now).await?;
+        self.superseded_usage.lock().remove(&send.id);
+        open.remove(send.id);
+        let previous_endpoint = open.usage_endpoints.get(&send.id).copied();
+        if previous_endpoint.is_some() && previous_endpoint != endpoint {
+            self.detach_usage_retry(&mut open, send.id, now).await?;
+        }
+        open.insert(send.clone());
+        let groupable = resets_at.is_none();
+        if groupable && let Some(endpoint) = endpoint {
+            self.attach_usage_retry(
+                &mut open,
+                endpoint,
+                send.id,
+                now,
+                source_turn.map(|turn| (session, turn)),
+            )
+            .await?;
+        } else {
+            if previous_endpoint.is_some() {
+                self.detach_usage_retry(&mut open, send.id, now).await?;
+                open.remove(send.id);
+                open.insert(send.clone());
+            }
+            self.wait_for_retry_after_rehit(
+                &mut open,
+                source_turn.map(|turn| (session, turn)),
+                send.id,
+                due_at,
+                endpoint,
+                now,
+            )
+            .await?;
+        }
+        self.remember_usage_stop(session, stop_at);
+        self.announce(&send);
+        drop(open);
+        self.wake.notify_one();
+        tracing::info!(id = %send.id, session = %session, attempt, "usage-limit resume scheduled");
+        Ok(())
+    }
+
+    /// Starts the timer (later calls do nothing). The server calls it once it
+    /// serves, after the session MCP listener exists, so a session an overdue
+    /// send opens gets its fleet tools; the timer then also waits for the
+    /// worktrees, so such a send does not fail on a worktree not restored yet.
+    pub(crate) fn start(self: &Arc<Self>, worktrees: Arc<WorktreeService>) {
+        if self.started.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let this = Arc::clone(self);
+        tokio::spawn(async move {
+            if let Err(error) = worktrees.wait_ready().await {
+                tracing::warn!(%error, "scheduled sends start without ready worktrees");
+            }
+            this.run().await;
+        });
+        let this = Arc::clone(self);
+        tokio::spawn(async move {
+            // The start prunes too; a daemon that stays up for weeks (a
+            // pending send keeps it from exiting idle) prunes every day.
+            loop {
+                tokio::select! {
+                    () = this.shutdown.cancelled() => return,
+                    () = tokio::time::sleep(PRUNE_EVERY) => {}
+                }
+                let before = Timestamp(
+                    this.clock
+                        .now()
+                        .as_millis()
+                        .saturating_sub(i64::try_from(KEEP_FINAL.as_millis()).unwrap_or(i64::MAX)),
+                );
+                if let Err(error) = this
+                    .store
+                    .write(WriteCmd::PruneScheduledSends { before })
+                    .await
+                {
+                    tracing::warn!(%error, "could not prune old scheduled sends");
+                }
+            }
+        });
+    }
+
+    async fn run(self: Arc<Self>) {
+        loop {
+            let permit = tokio::select! {
+                biased;
+                () = self.shutdown.cancelled() => return,
+                permit = Arc::clone(&self.in_flight).acquire_owned() => match permit {
+                    Ok(permit) => permit,
+                    Err(_) => return,
+                },
+            };
+            match self.next_wake().await {
+                Some(at) if at <= self.clock.now() => {
+                    self.retry_deferred_usage_resumes().await;
+                    self.advance_usage_probes().await;
+                    if let Err(error) = self.fire_next(permit).await {
+                        tracing::warn!(%error, "scheduled send could not start; retrying");
+                        tokio::select! {
+                            () = self.shutdown.cancelled() => return,
+                            () = tokio::time::sleep(RETRY_AFTER_ERROR) => {}
+                        }
+                    }
+                }
+                next => {
+                    drop(permit);
+                    let sleep = async {
+                        match next {
+                            Some(at) => self.clock.sleep_until(at).await,
+                            None => std::future::pending().await,
+                        }
+                    };
+                    tokio::select! {
+                        () = self.shutdown.cancelled() => return,
+                        () = self.wake.notified() => {}
+                        () = sleep => {}
+                    }
+                }
+            }
+        }
+    }
+
+    async fn next_wake(&self) -> Option<Timestamp> {
+        let open = self.open.lock().await;
+        let due = open.due.first().map(|(at, _)| *at);
+        let timeout = open
+            .usage_groups
+            .values()
+            .filter_map(|group| match group.state {
+                UsageProbeState::Probing { since, .. } => Some(Timestamp(
+                    since.as_millis().saturating_add(USAGE_PROBE_TIMEOUT_MS),
+                )),
+                UsageProbeState::HandingOff { retry_at, .. }
+                | UsageProbeState::Releasing { retry_at, .. } => Some(retry_at),
+                UsageProbeState::Idle | UsageProbeState::Waiting { .. } => None,
+            })
+            .min();
+        let deferred = open
+            .deferred_usage_resumes
+            .values()
+            .map(|(_, retry_at)| *retry_at)
+            .min();
+        due.into_iter().chain(timeout).chain(deferred).min()
+    }
+
+    async fn advance_usage_probes(&self) {
+        let now = self.clock.now();
+        let mut open = self.open.lock().await;
+        let due: Vec<_> = open
+            .usage_groups
+            .iter()
+            .filter_map(|(endpoint, group)| match group.state {
+                UsageProbeState::Probing { since, .. }
+                    if now.as_millis().saturating_sub(since.as_millis())
+                        >= USAGE_PROBE_TIMEOUT_MS =>
+                {
+                    Some((*endpoint, group.state))
+                }
+                UsageProbeState::HandingOff { retry_at, .. }
+                | UsageProbeState::Releasing { retry_at, .. }
+                    if retry_at <= now =>
+                {
+                    Some((*endpoint, group.state))
+                }
+                _ => None,
+            })
+            .collect();
+        for (endpoint, state) in due {
+            match state {
+                UsageProbeState::Probing { schedule, .. } => {
+                    tracing::warn!(%endpoint, %schedule, "usage-limit probe timed out; handing off to the next retry");
+                    self.handoff_probe(&mut open, endpoint, schedule, now).await;
+                }
+                UsageProbeState::HandingOff { schedule, .. } => {
+                    self.advance_probe_handoff(&mut open, endpoint, schedule, now)
+                        .await;
+                }
+                UsageProbeState::Releasing { schedule, .. } => {
+                    if let Err(error) = self
+                        .advance_probe_release(&mut open, endpoint, schedule, now)
+                        .await
+                    {
+                        tracing::warn!(%error, %endpoint, %schedule, "could not persist released usage retries; retrying");
+                    }
+                }
+                UsageProbeState::Idle | UsageProbeState::Waiting { .. } => {}
+            }
+        }
+    }
+
+    /// Takes the earliest due record to `sending` and sends it on a task of
+    /// its own, which holds `permit` until the outcome is recorded.
+    async fn fire_next(
+        self: &Arc<Self>,
+        permit: tokio::sync::OwnedSemaphorePermit,
+    ) -> ServiceResult<()> {
+        #[cfg(feature = "test-support")]
+        self.fire_attempts.fetch_add(1, Ordering::Relaxed);
+        let mut open = self.open.lock().await;
+        let now = self.clock.now();
+        let Some(&(at, id)) = open.due.first() else {
+            return Ok(());
+        };
+        if at > now {
+            return Ok(());
+        }
+        let Some(current) = open.by_id.get(&id) else {
+            open.due.remove(&(at, id));
+            return Ok(());
+        };
+        let (steer, session) = (current.options.steer, current.session);
+        // Its session is getting another send, resuming, or (unless this
+        // steers) running a turn: wait here, in line, without a slot.
+        let waits = open.sending.contains(&session)
+            || match self.sessions.activity(session) {
+                Activity::Settling => true,
+                Activity::Busy => !steer,
+                Activity::Free => false,
+            };
+        if waits && open.defer(at, id, now) {
+            return Ok(());
+        }
+        let Some(mut send) = open.by_id.get(&id).cloned() else {
+            return Ok(());
+        };
+        if let Some(endpoint) = open.usage_endpoints.get(&id).copied()
+            && open.released_usage.contains(&id)
+            && open.release_pending.contains_key(&endpoint)
+        {
+            let next_release = open
+                .release_pending
+                .get(&endpoint)
+                .into_iter()
+                .flat_map(|ids| ids.iter().copied())
+                .filter_map(|release_id| {
+                    open.by_id.get(&release_id).and_then(|send| {
+                        (send.state == ScheduledState::Pending).then_some((
+                            release_id,
+                            open.release_order
+                                .get(&release_id)
+                                .copied()
+                                .unwrap_or(send.due_at),
+                            send.due_at,
+                        ))
+                    })
+                })
+                .min_by_key(|(release_id, order, _)| (*order, *release_id))
+                .map(|(release_id, _, due)| (release_id, due));
+            if let Some((next_id, next_due)) = next_release
+                && next_id != id
+            {
+                let predecessor_wake = open
+                    .deferred
+                    .get(&next_id)
+                    .map_or(next_due, |(until, _)| *until);
+                let minimum_wake =
+                    Timestamp(now.as_millis().saturating_add(USAGE_RELEASE_SPACING_MS));
+                let blocked_until = open
+                    .release_after
+                    .get(&endpoint)
+                    .copied()
+                    .map_or(minimum_wake, |after| after.max(minimum_wake))
+                    .max(predecessor_wake);
+                self.set_usage_due(&mut open, id, blocked_until, now)
+                    .await?;
+                return Ok(());
+            }
+            let allowed_at = open.release_after.get(&endpoint).copied().unwrap_or(now);
+            if now < allowed_at {
+                self.set_usage_due(&mut open, id, allowed_at, now).await?;
+                return Ok(());
+            }
+            open.release_after.insert(
+                endpoint,
+                Timestamp(now.as_millis().saturating_add(USAGE_RELEASE_SPACING_MS)),
+            );
+        }
+
+        send.state = ScheduledState::Sending;
+        let turn = TurnId::new();
+        send.turn = Some(turn);
+        let member_probe = open.usage_endpoints.get(&id).copied().filter(|endpoint| {
+            !open.released_usage.contains(&id)
+                && open.usage_groups.get(endpoint).is_some_and(|group| {
+                    group.candidate == Some(id)
+                        && match group.state {
+                            UsageProbeState::Idle => true,
+                            UsageProbeState::Waiting { until } => until <= now,
+                            UsageProbeState::Probing { .. }
+                            | UsageProbeState::HandingOff { .. }
+                            | UsageProbeState::Releasing { .. } => false,
+                        }
+                })
+        });
+        let probe_endpoint = member_probe.or_else(|| {
+            open.usage_groups.iter().find_map(|(endpoint, group)| {
+                (group.waiting_probe == Some(id)
+                    && matches!(group.state, UsageProbeState::Waiting { until } if until <= now))
+                .then_some(*endpoint)
+            })
+        });
+        let previous_probe_state = probe_endpoint.and_then(|endpoint| {
+            open.usage_groups
+                .get(&endpoint)
+                .map(|group| (endpoint, group.state, group.candidate, group.waiting_probe))
+        });
+        if let Some(endpoint) = probe_endpoint
+            && let Some(group) = open.usage_groups.get_mut(&endpoint)
+        {
+            group.state = UsageProbeState::Probing {
+                schedule: id,
+                session,
+                turn,
+                since: now,
+            };
+            group.candidate = None;
+            group.waiting_probe = None;
+            // A due record in `Waiting` becomes eligible at its stored time;
+            // the transition to `Probing` reserves the endpoint before the
+            // session actor receives the send.
+        }
+        if let Err(error) = self.persist(&mut send, now).await {
+            let DeliveryOutcome::ReservationFailed =
+                classify_scheduled_send(DeliveryEvidence::ReservationWriteFailed)
+            else {
+                unreachable!("an undurable reservation cannot dispatch")
+            };
+            if let Some((endpoint, state, candidate, waiting_probe)) = previous_probe_state
+                && let Some(group) = open.usage_groups.get_mut(&endpoint)
+            {
+                group.state = state;
+                group.candidate = candidate;
+                group.waiting_probe = waiting_probe;
+            }
+            return Err(error);
+        }
+        if let Some(endpoint) = probe_endpoint {
+            open.usage_probe_turns.insert((session, turn), endpoint);
+            self.probe_turns.write().insert((session, turn));
+        }
+        open.due.remove(&(at, id));
+        open.deferred.remove(&id);
+        open.sending.insert(session);
+        // Noted before delivery: the turn can fail on the limit again before
+        // the outcome is recorded.
+        if let (ScheduledBy::UsageLimit { attempt, .. }, Some(turn)) = (&send.created_by, send.turn)
+        {
+            open.usage_turns.insert(session, (turn, *attempt));
+        }
+        // Replacing a deserialized record with this clone can shrink its
+        // creator tree's capacity, so keep the open-record weight in sync.
+        open.insert(send.clone());
+        if let Some(endpoint) = probe_endpoint
+            && let Err(error) = self
+                .reschedule_probe_holders(&mut open, endpoint, now)
+                .await
+        {
+            tracing::warn!(%error, %endpoint, "could not persist held usage retry times");
+        }
+        self.announce(&send);
+        drop(open);
+        let this = Arc::clone(self);
+        self.deliveries.spawn(async move {
+            #[cfg(feature = "test-support")]
+            this.delivery_gate.pause().await;
+            let outcome = this.deliver(&send).await;
+            drop(permit);
+            this.finish(send, outcome).await;
+        });
+        Ok(())
+    }
+
+    async fn deliver(self: &Arc<Self>, send: &ScheduledSend) -> ServiceResult<TurnId> {
+        let turn = send
+            .turn
+            .ok_or_else(|| ServiceError::internal("a sending record has no turn").not_sent())?;
+        // A client's send is its creator's: the person's is
+        // `Human`; an agent's is not attributed to one session (its record
+        // keeps its process tree), so it is the system's, which settles
+        // nothing and wakes no stopped session.
+        let provenance = match (&send.created_by, &send.creator) {
+            (ScheduledBy::Client { .. }, Some(ScheduledCreator::Person) | None) => {
+                Provenance::Human
+            }
+            (ScheduledBy::Client { .. }, Some(_))
+            | (ScheduledBy::UsageLimit { .. } | ScheduledBy::Unknown, _) => Provenance::System,
+        };
+        let mut ctx = RequestCtx::internal();
+        ctx.cancel = self.shutdown.child_token();
+        let creator_guard = match send.creator.as_ref() {
+            Some(ScheduledCreator::Session {
+                tree,
+                floor,
+                process,
+            }) => {
+                let tree: Arc<[SessionId]> = Arc::from(tree.as_slice());
+                let floor = *floor;
+                let process = (*process).map(process_identity);
+                let target = send.session;
+                let reach = Arc::clone(&self.reach);
+                let guard: crate::reach::SendGuard = Arc::new(move || {
+                    let tree = Arc::clone(&tree);
+                    let reach = Arc::clone(&reach);
+                    Box::pin(async move {
+                        let floor = reach.creator_floor(&tree, floor, process).await;
+                        // `check_reach` only reads the floor; retaining the tree in the
+                        // closure avoids copying it for every retry.
+                        let authority = crate::reach::CallerAuthority {
+                            floor: Some(floor),
+                            tree: Vec::new(),
+                            process,
+                            own: crate::reach::OwnSessions::default(),
+                        };
+                        reach.check_reach(&authority, target).await
+                    })
+                });
+                Some(guard)
+            }
+            Some(ScheduledCreator::Unknown) => {
+                return Err(ServiceError::new(
+                    ErrorCode::Unauthorized,
+                    format!(
+                        "fleet cannot verify who scheduled send {} targeting session {}; ask the person to send it again",
+                        send.id, send.session
+                    ),
+                ).not_sent());
+            }
+            Some(ScheduledCreator::Person) | None => None,
+        };
+        let usage_stop = match &send.created_by {
+            ScheduledBy::UsageLimit {
+                stop_at: Some(stop_at),
+                ..
+            } => Some(crate::sessions::UsageStopGuard {
+                schedule: send.id,
+                stop_at: *stop_at,
+            }),
+            ScheduledBy::Client { .. }
+            | ScheduledBy::UsageLimit { stop_at: None, .. }
+            | ScheduledBy::Unknown => None,
+        };
+        let is_usage_retry = matches!(send.created_by, ScheduledBy::UsageLimit { .. });
+        let legacy_created_at = (is_usage_retry && usage_stop.is_none()).then_some(send.created_at);
+        #[cfg(feature = "test-support")]
+        self.endpoint_admission_gate.pause().await;
+        if is_usage_retry {
+            let row = self
+                .sessions
+                .get(send.session)
+                .await
+                .map_err(ServiceError::not_sent)?;
+            self.sessions
+                .check_usage_retry(&row, is_automatic_usage_retry(send))
+                .await?;
+        }
+        let guard: Option<crate::reach::SendGuard> = if creator_guard.is_some() || is_usage_retry {
+            let service = Arc::clone(self);
+            let schedule = send.id;
+            let session = send.session;
+            Some(Arc::new(move || {
+                let service = Arc::clone(&service);
+                let creator_guard = creator_guard.clone();
+                Box::pin(async move {
+                    if let Some(guard) = creator_guard {
+                        guard().await?;
+                    }
+                    let newer_stop = if let Some(created_at) = legacy_created_at {
+                        service
+                            .sessions
+                            .get(session)
+                            .await?
+                            .interrupted
+                            .is_some_and(|stop| {
+                                stop.cause == InterruptionCause::UsageLimit && stop.at > created_at
+                            })
+                    } else {
+                        false
+                    };
+                    if newer_stop || service.superseded_usage.lock().contains(&schedule) {
+                        return Err(
+                            ServiceError::conflict(crate::sessions::USAGE_STOP_SUPERSEDED)
+                                .unsent(crate::error::UnsentCause::Superseded),
+                        );
+                    }
+                    Ok(())
+                })
+            }))
+        } else {
+            None
+        };
+        let person_creator = matches!(send.creator, Some(ScheduledCreator::Person));
+        self.sessions
+            .send_turn_scheduled_guarded(
+                &ctx,
+                send.session,
+                // The person's words only when the person is the recorded
+                // creator; an agent's, the system's or an unknown creator's
+                // (a legacy record) are fleet's.
+                send.input
+                    .clone()
+                    .from_origin(if person_creator {
+                        fleet_core::handoff::InputOrigin::Person
+                    } else {
+                        fleet_core::handoff::InputOrigin::Fleet
+                    })
+                    .with_source(fleet_core::source::SentSource::of(
+                        // Only the facts recorded when it was scheduled.
+                        fleet_core::source::MessageSource::Scheduled {
+                            by_person: send.by_person,
+                            client: send.client,
+                        },
+                    )),
+                &send.options,
+                provenance,
+                turn,
+                (guard, usage_stop),
+            )
+            .await
+    }
+
+    fn apply_delivery_outcome(
+        send: &mut ScheduledSend,
+        row: DeliveryOutcome,
+        result: ServiceResult<TurnId>,
+    ) {
+        match (row, result) {
+            (DeliveryOutcome::Delivered, Ok(turn)) => {
+                send.state = ScheduledState::Sent;
+                // A steer reports the running turn it joined.
+                send.turn = Some(turn);
+            }
+            (DeliveryOutcome::Superseded, Err(error)) => {
+                send.state = ScheduledState::Cancelled;
+                send.error = Some(ScheduledError {
+                    code: "superseded".into(),
+                    message: error.message,
+                });
+            }
+            (DeliveryOutcome::AutomaticResumeDisabled, Err(error)) => {
+                send.state = ScheduledState::Cancelled;
+                send.error = Some(ScheduledError {
+                    code: "automatic_resume_disabled".into(),
+                    message: error.message,
+                });
+            }
+            (DeliveryOutcome::Shutdown, Err(_)) => {
+                send.state = ScheduledState::Pending;
+                send.turn = None;
+            }
+            (
+                DeliveryOutcome::Rejected
+                | DeliveryOutcome::ClosingMailbox
+                | DeliveryOutcome::Removed,
+                Err(error),
+            ) => {
+                send.state = ScheduledState::Failed;
+                send.error = Some(ScheduledError {
+                    code: code_name(error.code),
+                    message: error.message,
+                });
+            }
+            (DeliveryOutcome::Unknown, Err(error)) => {
+                send.state = ScheduledState::OutcomeUnknown;
+                send.error = Some(ScheduledError {
+                    code: "outcome_unknown".into(),
+                    message: error.message,
+                });
+            }
+            _ => unreachable!("non-terminal scheduled delivery outcome: {row:?}"),
+        }
+    }
+
+    /// Records the outcome, retrying only the write and not delivery.
+    async fn finish(&self, mut send: ScheduledSend, outcome: ServiceResult<TurnId>) {
+        let row = classify_scheduled_send(match &outcome {
+            Ok(_) => DeliveryEvidence::Accepted,
+            Err(error) => DeliveryEvidence::Error(error),
+        });
+        Self::apply_delivery_outcome(&mut send, row, outcome);
+        let mut attempt = 0_u32;
+        let mut pending_receipt_saved = false;
+        loop {
+            attempt = attempt.saturating_add(1);
+            let mut open = self.open.lock().await;
+            let now = self.clock.now();
+            let siblings = if matches!(
+                send.state,
+                ScheduledState::Sent | ScheduledState::OutcomeUnknown
+            ) && let ScheduledBy::UsageLimit { stop_at, .. } = send.created_by
+            {
+                self.supersede_usage_sends(&mut open, send.session, stop_at, Some(send.id), now)
+                    .await
+            } else {
+                Ok(())
+            };
+            let (saved, receipt_row) = if let Err(error) = siblings {
+                let receipt = (send.state == ScheduledState::Sent)
+                    .then(|| classify_scheduled_send(DeliveryEvidence::ReceiptPending));
+                (Err(error), receipt)
+            } else {
+                let result = self.persist_write(&mut send, now).await;
+                let receipt = (send.state == ScheduledState::Sent && result.is_err()).then(|| {
+                    classify_scheduled_send(
+                        if matches!(result, Err(fleet_store::StoreError::GuardRefused)) {
+                            DeliveryEvidence::ReceiptRetired
+                        } else {
+                            DeliveryEvidence::ReceiptPending
+                        },
+                    )
+                });
+                (result.map_err(ServiceError::from), receipt)
+            };
+            match saved {
+                Ok(()) => {
+                    open.remove(send.id);
+                    if send.state == ScheduledState::Pending {
+                        tracing::info!(id = %send.id, session = %send.session, "scheduled send put back: the daemon is stopping");
+                        open.insert(send.clone());
+                    } else {
+                        open.capacity_freed(send.session, now);
+                        if send.state == ScheduledState::Sent
+                            && open.released_usage.contains(&send.id)
+                        {
+                            open.forget_usage(send.id);
+                        }
+                        if send.state != ScheduledState::Sent {
+                            let endpoint = send.turn.and_then(|turn| {
+                                open.usage_probe_turns.get(&(send.session, turn)).copied()
+                            });
+                            if let Some(endpoint) = endpoint {
+                                self.handoff_probe(&mut open, endpoint, send.id, now).await;
+                            } else {
+                                open.forget_usage(send.id);
+                            }
+                        }
+                        if send.state != ScheduledState::Pending {
+                            self.superseded_usage.lock().remove(&send.id);
+                        }
+                        tracing::info!(id = %send.id, session = %send.session, state = send.state.as_str(), "scheduled send fired");
+                    }
+                    self.announce(&send);
+                    drop(open);
+                    self.wake.notify_one();
+                    return;
+                }
+                Err(error) => {
+                    if receipt_row.is_some() && !pending_receipt_saved {
+                        let mut pending = send.clone();
+                        pending.state = ScheduledState::Sending;
+                        pending.error = Some(ScheduledError {
+                            code: ACCEPTED_TURN_PENDING.into(),
+                            message: "the harness accepted the send, but the turn receipt is not recorded; do not resend it".into(),
+                        });
+                        if self.persist(&mut pending, now).await.is_ok() {
+                            send.revision = pending.revision;
+                            self.announce(&pending);
+                            pending_receipt_saved = true;
+                        }
+                    }
+                    drop(open);
+                    tracing::warn!(%error, id = %send.id, attempt, "could not record a scheduled send's outcome");
+                }
+            }
+            // The session (and with it the record) may be gone: then every
+            // try fails the same way and the record is dropped below. Any
+            // other read failure is the same fault as the write's: keep trying.
+            if self
+                .sessions
+                .get(send.session)
+                .await
+                .is_err_and(|e| e.code == ErrorCode::NotFound)
+            {
+                break;
+            }
+            if receipt_row == Some(DeliveryOutcome::ReceiptRetired) || attempt >= FINISH_ATTEMPTS {
+                break;
+            }
+            tokio::select! {
+                () = self.shutdown.cancelled() => return,
+                () = tokio::time::sleep(RETRY_AFTER_ERROR) => {}
+            }
+        }
+        self.open.lock().await.remove(send.id);
+        self.superseded_usage.lock().remove(&send.id);
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn finish_test_delivery(&self, send: ScheduledSend, error: ServiceError) {
+        self.finish(send, Err(error)).await;
+    }
+
+    /// Creates a pending record for `session` and supersedes the usage stop
+    /// observed before waiting for the scheduler lock. The session row can
+    /// identify the stop even before its first caller-owned retry is queued.
+    pub async fn schedule(
+        &self,
+        ctx: &RequestCtx,
+        session: SessionId,
+        input: TurnInput,
+        options: SendOptions,
+        due_at: Timestamp,
+    ) -> ServiceResult<ScheduledSend> {
+        options.validate().map_err(ServiceError::invalid)?;
+        let now = self.clock.now();
+        check_due(due_at, now)?;
+        check_input(&input)?;
+        self.check_attachments(&input).await?;
+        let authority = self.reach.authority(&ctx.caller).await;
+        self.reach.check_reach(&authority, session).await?;
+        let row = self.sessions.get(session).await?;
+        if row.hidden {
+            return Err(ServiceError::conflict(format!(
+                "session {session} is a closed tab; reopen it first"
+            )));
+        }
+        let (by_person, client) = person_of(ctx);
+        let mut send = ScheduledSend {
+            id: ScheduledSendId::new(),
+            session,
+            project: row.project_id,
+            input,
+            options,
+            due_at,
+            created_by: ScheduledBy::Client {
+                client: client_name(&ctx.client.name),
+            },
+            state: ScheduledState::Pending,
+            turn: None,
+            error: None,
+            created_at: now,
+            updated_at: now,
+            revision: 0,
+            by_person,
+            client,
+            creator: Some(creator_for(&authority)),
+        };
+        let before = self.usage_mark(session);
+        let mark_stop = before.0.and_then(Mark::stop_at);
+        let row_stop = row
+            .interrupted
+            .as_ref()
+            .filter(|stop| stop.cause == InterruptionCause::UsageLimit)
+            .map(|stop| stop.at);
+        let stop_at = mark_stop.max(row_stop);
+        let mut open = self.open.lock().await;
+        open.room_for(session, true, weight(&send))?;
+        self.persist(&mut send, now).await?;
+        open.insert(send.clone());
+        self.announce(&send);
+        self.supersede_usage_resume_locked(&mut open, session, before, stop_at)
+            .await;
+        drop(open);
+        self.wake.notify_one();
+        Ok(send)
+    }
+
+    /// Schedules a "continue" for a session whose turn failed on a usage
+    /// limit: one per session (a pending one is moved to the new due time),
+    /// sent `System` and only to an idle or parked session. Does not block
+    /// (it is called on the session's actor); the record is written on a
+    /// task of its own, and a failure is logged.
+    pub fn mark_usage_limit(&self, hit: UsageLimitHit) {
+        self.usage_marks.lock().insert(
+            hit.session,
+            Mark::Hit {
+                turn: hit.turn,
+                stop_at: hit.stop_at,
+            },
+        );
+    }
+
+    fn is_current_usage_hit(&self, session: SessionId, turn: TurnId) -> bool {
+        matches!(self.usage_mark(session).0, Some(Mark::Hit { turn: current, .. }) if current == turn)
+    }
+
+    fn remember_usage_stop(&self, session: SessionId, stop_at: Option<Timestamp>) {
+        let mut marks = self.usage_marks.lock();
+        let mark = marks.entry(session).or_insert(Mark::Loaded(stop_at));
+        if mark.stop_at() < stop_at {
+            *mark = Mark::Loaded(stop_at);
+        }
+    }
+
+    /// Starts asynchronously saving a retry after its usage-limit stop is
+    /// durable. The actor marks the hit synchronously before publishing Idle.
+    pub fn usage_limited(self: &Arc<Self>, hit: UsageLimitHit) {
+        let this = Arc::clone(self);
+        tokio::spawn(async move {
+            if let Err(error) = this.schedule_usage_resume(hit).await {
+                tracing::warn!(%error, session = %hit.session, "could not schedule a usage-limit resume");
+            }
+        });
+    }
+
+    /// Queues a caller-created send per usage-limit stop without changing
+    /// the automatic retry. The item order paces new sends by ten seconds.
+    pub async fn expedite_usage_resumes(
+        &self,
+        items: &[(SessionId, Timestamp)],
+        creator: ScheduledCreator,
+    ) -> Vec<ServiceResult<ScheduledSendId>> {
+        let now = self.clock.now();
+        let mut results = Vec::with_capacity(items.len());
+        for (index, &(session, stop_at)) in items.iter().enumerate() {
+            let offset = i64::try_from(index)
+                .unwrap_or(i64::MAX)
+                .saturating_mul(10_000);
+            let due_at = Timestamp(now.as_millis().saturating_add(offset));
+            results.push(
+                self.expedite_usage_resume_for_stop(session, stop_at, due_at, now, creator.clone())
+                    .await,
+            );
+        }
+        results
+    }
+
+    async fn expedite_usage_resume_for_stop(
+        &self,
+        session: SessionId,
+        stop_at: Timestamp,
+        due_at: Timestamp,
+        now: Timestamp,
+        creator: ScheduledCreator,
+    ) -> ServiceResult<ScheduledSendId> {
+        let mut open = self.open.lock().await;
+        let row = self.sessions.get(session).await?;
+        if row.hidden {
+            return Err(ServiceError::conflict(format!(
+                "session {session} is a closed tab; reopen it first"
+            )));
+        }
+        let interruption = row.interrupted.as_deref().ok_or_else(|| {
+            ServiceError::conflict(format!(
+                "session {session} no longer has usage-limit stop {stop_at:?}"
+            ))
+        })?;
+        if interruption.at != stop_at {
+            return Err(ServiceError::conflict(format!(
+                "session {session} hit a newer limit"
+            )));
+        }
+        if interruption.cause != InterruptionCause::UsageLimit {
+            return Err(ServiceError::conflict(format!(
+                "session {session} no longer has usage-limit stop {stop_at:?}"
+            )));
+        }
+        let limit = interruption.limit.as_ref();
+        let input = TurnInput::text(USAGE_RESUME_TEXT);
+        if let Some(pending) = open.by_id.values().find(|send| {
+            send.session == session
+                && send.state == ScheduledState::Pending
+                && send.creator.as_ref() == Some(&creator)
+                && send.input == input
+                && send.due_at <= due_at
+                && matches!(
+                    &send.created_by,
+                    ScheduledBy::UsageLimit {
+                        stop_at: Some(at),
+                        ..
+                    } if *at == stop_at
+                )
+        }) {
+            return Ok(pending.id);
+        }
+        let mut send = ScheduledSend {
+            id: ScheduledSendId::new(),
+            session,
+            project: row.project_id,
+            input,
+            options: SendOptions {
+                if_state: Some(vec![SessionStateKind::Idle, SessionStateKind::Parked]),
+                steer: false,
+            },
+            due_at,
+            created_by: ScheduledBy::UsageLimit {
+                attempt: 1,
+                resets_at: limit.and_then(|limit| limit.resets_at),
+                limit_kind: limit.map_or(UsageLimitKind::Unknown, |limit| limit.kind),
+                stop_at: Some(stop_at),
+            },
+            state: ScheduledState::Pending,
+            turn: None,
+            error: None,
+            created_at: now,
+            updated_at: now,
+            revision: 0,
+            // Fleet's "continue", never the person's own words, whoever
+            // pressed resume.
+            by_person: false,
+            client: None,
+            creator: Some(creator),
+        };
+        open.room_for(session, true, weight(&send))?;
+        self.persist(&mut send, now).await?;
+        #[cfg(feature = "test-support")]
+        self.expedite_persisted_gate.pause().await;
+        open.insert(send.clone());
+        self.remember_usage_stop(session, Some(stop_at));
+        self.announce(&send);
+        drop(open);
+        self.wake.notify_one();
+        Ok(send.id)
+    }
+
+    /// Resolves an endpoint probe from the exact turn outcome. Send acceptance
+    /// only records `Sent`; it does not release the group's held retries.
+    pub fn usage_turn_ended(
+        self: &Arc<Self>,
+        session: SessionId,
+        turn: TurnId,
+        completed: bool,
+        actual_endpoint: Option<EndpointId>,
+    ) {
+        if !self.probe_turns.write().remove(&(session, turn)) {
+            return;
+        }
+        let this = Arc::clone(self);
+        tokio::spawn(async move {
+            #[cfg(feature = "test-support")]
+            this.usage_outcome_gate.pause().await;
+            if let Err(error) = this
+                .resolve_usage_turn(session, turn, completed, actual_endpoint)
+                .await
+            {
+                tracing::warn!(%error, %session, %turn, "could not resolve usage-limit probe");
+            }
+        });
+    }
+
+    async fn resolve_usage_turn(
+        &self,
+        session: SessionId,
+        turn: TurnId,
+        completed: bool,
+        actual_endpoint: Option<EndpointId>,
+    ) -> ServiceResult<()> {
+        if !completed && self.is_current_usage_hit(session, turn) {
+            // `usage_limited` schedules this turn's next retry and moves the
+            // group to Waiting. It may still be writing that record.
+            return Ok(());
+        }
+        let now = self.clock.now();
+        let mut open = self.open.lock().await;
+        if !completed && self.is_current_usage_hit(session, turn) {
+            return Ok(());
+        }
+        let probe = open
+            .usage_probe_turns
+            .get(&(session, turn))
+            .copied()
+            .and_then(|endpoint| {
+                let group = open.usage_groups.get(&endpoint)?;
+                match group.state {
+                    UsageProbeState::Probing {
+                        schedule,
+                        session: active_session,
+                        turn: active_turn,
+                        ..
+                    } if active_session == session && active_turn == turn => {
+                        Some((endpoint, schedule))
+                    }
+                    UsageProbeState::Idle
+                    | UsageProbeState::Probing { .. }
+                    | UsageProbeState::HandingOff { .. }
+                    | UsageProbeState::Releasing { .. }
+                    | UsageProbeState::Waiting { .. } => None,
+                }
+            });
+        if let Some((endpoint, schedule)) = probe {
+            if completed && actual_endpoint == Some(endpoint) {
+                self.release_probe(&mut open, endpoint, schedule, now)
+                    .await?;
+            } else {
+                if completed {
+                    tracing::debug!(
+                        %session,
+                        %endpoint,
+                        ?actual_endpoint,
+                        "usage-limit probe completed through a different endpoint; handing off"
+                    );
+                }
+                self.handoff_probe(&mut open, endpoint, schedule, now).await;
+            }
+        }
+        if open
+            .usage_turns
+            .get(&session)
+            .is_some_and(|(active, _)| *active == turn)
+            && (completed || !self.is_current_usage_hit(session, turn))
+        {
+            open.usage_turns.remove(&session);
+        }
+        drop(open);
+        self.wake.notify_one();
+        Ok(())
+    }
+
+    async fn schedule_usage_resume(&self, hit: UsageLimitHit) -> ServiceResult<()> {
+        let row = self.sessions.get(hit.session).await?;
+        if row.hidden {
+            let mut marks = self.usage_marks.lock();
+            if matches!(marks.get(&hit.session), Some(Mark::Hit { turn, .. }) if *turn == hit.turn)
+            {
+                marks.remove(&hit.session);
+            }
+            return Ok(());
+        }
+        let attempt = {
+            let open = self.open.lock().await;
+            if !self.is_current_usage_hit(hit.session, hit.turn) {
+                return Ok(());
+            }
+            match open.usage_turns.get(&hit.session) {
+                Some(&(turn, attempt)) if turn == hit.turn => attempt.saturating_add(1),
+                _ => 1,
+            }
+        };
+        self.save_usage_resume(
+            hit.session,
+            row.project_id,
+            attempt,
+            hit.resets_at,
+            hit.limit_kind,
+            Some(hit.stop_at),
+            hit.endpoint,
+            hit.short_retry_after,
+            Some(hit.turn),
+            None,
+        )
+        .await
+    }
+
+    /// Snapshots `session`'s usage-limit mark so superseding the observed
+    /// stop does not clear a newer hit.
+    #[must_use]
+    pub fn usage_mark(&self, session: SessionId) -> UsageMark {
+        UsageMark(self.usage_marks.lock().get(&session).copied())
+    }
+
+    /// Test-only pause before the next scheduled delivery reaches session
+    /// admission.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn delivery_gate(&self) -> &DeliveryGate {
+        &self.delivery_gate
+    }
+
+    /// Test-only pause after a scheduled send is claimed and before its turn
+    /// reaches session admission.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn endpoint_admission_gate(&self) -> &DeliveryGate {
+        &self.endpoint_admission_gate
+    }
+
+    /// Whether an open usage retry belongs to an endpoint probe group.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub async fn is_usage_retry_grouped(&self, id: ScheduledSendId) -> bool {
+        self.open.lock().await.usage_endpoints.contains_key(&id)
+    }
+
+    /// Whether the exact usage retry is deferred for scheduled-send capacity.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub async fn is_usage_resume_deferred(&self, session: SessionId, stop_at: Timestamp) -> bool {
+        self.open
+            .lock()
+            .await
+            .deferred_usage_resumes
+            .get(&session)
+            .is_some_and(|(current_stop, _)| *current_stop == stop_at)
+    }
+
+    /// Test-only pause after an expedited write and before it updates the
+    /// in-memory usage mark.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn expedite_persisted_gate(&self) -> &DeliveryGate {
+        &self.expedite_persisted_gate
+    }
+
+    /// Test-only pause before resolving the next usage probe outcome.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn usage_outcome_gate(&self) -> &UsageOutcomeGate {
+        &self.usage_outcome_gate
+    }
+
+    /// Test-only count of calls that tried to dispatch a due record.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn timer_iterations(&self) -> usize {
+        self.fire_attempts.load(Ordering::Relaxed)
+    }
+
+    /// Cancels sends for the observed usage stop under the scheduler lock.
+    /// Clears the mark only if it still matches the caller's snapshot.
+    pub async fn supersede_usage_resume(&self, session: SessionId, before: UsageMark) {
+        if before.0.is_none() {
+            return;
+        }
+        let mut open = self.open.lock().await;
+        self.supersede_usage_resume_locked(
+            &mut open,
+            session,
+            before,
+            before.0.and_then(Mark::stop_at),
+        )
+        .await;
+        drop(open);
+        self.wake.notify_one();
+    }
+
+    async fn supersede_usage_resume_locked(
+        &self,
+        open: &mut Open,
+        session: SessionId,
+        before: UsageMark,
+        stop_at: Option<Timestamp>,
+    ) {
+        if before.0.is_none() && stop_at.is_none() {
+            return;
+        }
+        let deferred_stop = {
+            let mut marks = self.usage_marks.lock();
+            if before.0.is_some() && marks.get(&session).copied() == before.0 {
+                marks.remove(&session);
+                open.usage_turns.remove(&session);
+            }
+            stop_at.filter(|stop_at| {
+                let matches = open
+                    .deferred_usage_resumes
+                    .get(&session)
+                    .is_some_and(|(deferred, _)| deferred == stop_at);
+                if matches {
+                    open.deferred_usage_resumes.remove(&session);
+                }
+                matches
+            })
+        };
+        let now = self.clock.now();
+        if let Err(error) = self
+            .supersede_usage_sends(open, session, stop_at, None, now)
+            .await
+        {
+            tracing::warn!(%error, %session, ?stop_at, "could not cancel all superseded usage-limit resumes");
+        }
+        if let Some(stop_at) = deferred_stop
+            && let Err(error) = self
+                .record_superseded_deferred_usage_resume(session, stop_at)
+                .await
+        {
+            tracing::warn!(%error, %session, ?stop_at, "could not record a superseded deferred usage retry");
+        }
+    }
+
+    async fn supersede_usage_sends(
+        &self,
+        open: &mut Open,
+        session: SessionId,
+        stop_at: Option<Timestamp>,
+        except: Option<ScheduledSendId>,
+        now: Timestamp,
+    ) -> ServiceResult<()> {
+        let ids: Vec<_> = open
+            .by_id
+            .values()
+            .filter(|send| {
+                send.session == session
+                    && Some(send.id) != except
+                    && matches!(send.created_by, ScheduledBy::UsageLimit { stop_at: at, .. }
+                    if at.is_none() || at == stop_at)
+            })
+            .map(|send| send.id)
+            .collect();
+        let mut first_error = None;
+        for id in ids {
+            let Some(send) = open.by_id.get(&id) else {
+                continue;
+            };
+            if send.state == ScheduledState::Sending {
+                self.superseded_usage.lock().insert(id);
+            } else if let Err(error) = self.cancel_superseded_usage(open, send.clone(), now).await {
+                self.superseded_usage.lock().insert(id);
+                first_error.get_or_insert(error);
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+
+    async fn cancel_superseded_usage(
+        &self,
+        open: &mut Open,
+        send: ScheduledSend,
+        now: Timestamp,
+    ) -> ServiceResult<()> {
+        let error = ServiceError::conflict(crate::sessions::USAGE_STOP_SUPERSEDED)
+            .unsent(crate::error::UnsentCause::Superseded);
+        self.cancel_usage_retry(open, send, now, error).await
+    }
+
+    async fn cancel_usage_retry(
+        &self,
+        open: &mut Open,
+        mut send: ScheduledSend,
+        now: Timestamp,
+        error: ServiceError,
+    ) -> ServiceResult<()> {
+        let row = classify_scheduled_send(DeliveryEvidence::Error(&error));
+        Self::apply_delivery_outcome(&mut send, row, Err(error));
+        self.persist(&mut send, now).await?;
+        open.remove(send.id);
+        open.capacity_freed(send.session, now);
+        self.superseded_usage.lock().remove(&send.id);
+        if let Err(error) = self.detach_usage_retry(open, send.id, now).await {
+            tracing::warn!(%error, id = %send.id, "could not advance the usage probe after cancellation");
+        }
+        self.announce(&send);
+        Ok(())
+    }
+
+    async fn record_superseded_deferred_usage_resume(
+        &self,
+        session: SessionId,
+        stop_at: Timestamp,
+    ) -> ServiceResult<()> {
+        let now = self.clock.now();
+        let mut send = ScheduledSend {
+            id: ScheduledSendId::new(),
+            session,
+            project: None,
+            input: TurnInput::text(USAGE_RESUME_TEXT),
+            options: SendOptions {
+                if_state: Some(vec![SessionStateKind::Idle, SessionStateKind::Parked]),
+                steer: false,
+            },
+            due_at: now,
+            created_by: ScheduledBy::UsageLimit {
+                attempt: 1,
+                resets_at: None,
+                limit_kind: UsageLimitKind::Unknown,
+                stop_at: Some(stop_at),
+            },
+            state: ScheduledState::Cancelled,
+            turn: None,
+            error: Some(ScheduledError {
+                code: "superseded".into(),
+                message: "a message was sent to the session first".into(),
+            }),
+            created_at: now,
+            updated_at: now,
+            revision: 0,
+            by_person: false,
+            client: None,
+            creator: None,
+        };
+        self.persist(&mut send, now).await?;
+        self.announce(&send);
+        Ok(())
+    }
+
+    /// Moves a pending record and/or replaces its text.
+    pub async fn update(
+        &self,
+        id: ScheduledSendId,
+        change: ScheduledUpdate,
+    ) -> ServiceResult<ScheduledSend> {
+        self.update_inner(id, change, None).await
+    }
+
+    async fn update_inner(
+        &self,
+        id: ScheduledSendId,
+        change: ScheduledUpdate,
+        authority: Option<crate::reach::CallerAuthority>,
+    ) -> ServiceResult<ScheduledSend> {
+        let now = self.clock.now();
+        if change.due_at.is_none() && change.text.is_none() {
+            return Err(ServiceError::invalid("give a new due time or text"));
+        }
+        if let Some(due_at) = change.due_at {
+            check_due(due_at, now)?;
+        }
+        let mut open = self.open.lock().await;
+        let mut send = self.pending(&open, id).await?;
+        if let Some(authority) = &authority {
+            authorize_creator(authority, &send, "change")?;
+            // The new text is delivered with the creator's authority, so an
+            // editor that shares the creator's tree must still reach the
+            // target itself: a narrowed process cannot rewrite what a wider
+            // one will send.
+            self.reach.check_reach(authority, send.session).await?;
+        }
+        if let Some(expected) = change.expected_revision
+            && expected != send.revision
+        {
+            return Err(ServiceError::conflict(format!(
+                "scheduled send {id} is at revision {}, not {expected}",
+                send.revision
+            )));
+        }
+        if let Some(due_at) = change.due_at {
+            send.due_at = due_at;
+        }
+        if let Some(text) = change.text {
+            let before = weight(&send);
+            send.set_text(text);
+            check_input(&send.input)?;
+            open.room_for(send.session, false, weight(&send).saturating_sub(before))?;
+        }
+        if let (Some(editor_floor), Some(ScheduledCreator::Session { floor, .. })) = (
+            authority.as_ref().and_then(|authority| authority.floor),
+            send.creator.as_mut(),
+        ) && editor_floor.within(*floor)
+        {
+            *floor = editor_floor;
+        }
+        self.persist(&mut send, now).await?;
+        open.remove(id);
+        open.insert(send.clone());
+        self.announce(&send);
+        if let Err(error) = self.rebalance_usage_retry(&mut open, id, now).await {
+            tracing::warn!(%error, %id, "could not rebalance the usage probe after update");
+        }
+        let send = open.by_id.get(&id).cloned().unwrap_or(send);
+        drop(open);
+        self.wake.notify_one();
+        Ok(send)
+    }
+
+    /// [`Self::update`] for a client request: a non-person caller may change
+    /// only a send it created (session-credentials phase 04).
+    pub async fn update_by(
+        &self,
+        ctx: &RequestCtx,
+        id: ScheduledSendId,
+        change: ScheduledUpdate,
+    ) -> ServiceResult<ScheduledSend> {
+        let authority = self.reach.authority(&ctx.caller).await;
+        self.update_inner(id, change, Some(authority)).await
+    }
+
+    /// [`Self::cancel`] for a client request: a non-person caller may cancel
+    /// only a send it created (session-credentials phase 04).
+    pub async fn cancel_by(
+        &self,
+        ctx: &RequestCtx,
+        id: ScheduledSendId,
+    ) -> ServiceResult<ScheduledSend> {
+        let authority = self.reach.authority(&ctx.caller).await;
+        self.cancel_inner(id, Some(authority)).await
+    }
+
+    /// Cancels a pending record.
+    pub async fn cancel(&self, id: ScheduledSendId) -> ServiceResult<ScheduledSend> {
+        self.cancel_inner(id, None).await
+    }
+
+    async fn cancel_inner(
+        &self,
+        id: ScheduledSendId,
+        authority: Option<crate::reach::CallerAuthority>,
+    ) -> ServiceResult<ScheduledSend> {
+        let now = self.clock.now();
+        let mut open = self.open.lock().await;
+        let mut send = self.pending(&open, id).await?;
+        if let Some(authority) = &authority {
+            authorize_creator(authority, &send, "cancel")?;
+        }
+        send.state = ScheduledState::Cancelled;
+        send.error = Some(ScheduledError {
+            code: "cancelled".into(),
+            message: "cancelled before it was sent".into(),
+        });
+        self.persist(&mut send, now).await?;
+        open.remove(id);
+        open.capacity_freed(send.session, now);
+        self.superseded_usage.lock().remove(&id);
+        if let Err(error) = self.detach_usage_retry(&mut open, id, now).await {
+            tracing::warn!(%error, id = %send.id, "could not advance the usage probe after cancellation");
+        }
+        self.announce(&send);
+        drop(open);
+        self.wake.notify_one();
+        Ok(send)
+    }
+
+    /// Every attached file exists, and none is one of fleet's own uploads:
+    /// those are swept after a day or when their session stops, so they
+    /// cannot wait for a due time. Paths are compared resolved (`..`,
+    /// symlinks), not as written.
+    async fn check_attachments(&self, input: &TurnInput) -> ServiceResult<()> {
+        if input.attachments.is_empty() {
+            return Ok(());
+        }
+        let root = tokio::fs::canonicalize(&self.attachments)
+            .await
+            .unwrap_or_else(|_| self.attachments.clone());
+        for attachment in &input.attachments {
+            let path = tokio::fs::canonicalize(&attachment.path)
+                .await
+                .map_err(|e| {
+                    ServiceError::invalid(format!(
+                        "cannot attach {}: {e}",
+                        attachment.path.display()
+                    ))
+                })?;
+            if path.starts_with(&root) {
+                return Err(ServiceError::invalid(
+                    "a pasted or uploaded file cannot be scheduled (fleet removes uploads after \
+                     a day); attach a file from disk instead",
+                ));
+            }
+            if tokio::fs::metadata(&path).await.is_ok_and(|m| m.is_dir()) {
+                return Err(ServiceError::invalid(format!(
+                    "{} is a folder; attach files",
+                    attachment.path.display()
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Waits (bounded) for deliveries and receipt writes to finish,
+    /// so shutdown flushes the store after them: a send cut off before it
+    /// reached its session is then `pending`, not left `sending` (which the
+    /// next start could report `outcome_unknown`). Call after shutdown began.
+    pub(crate) async fn drain(&self) {
+        let all = u32::try_from(MAX_IN_FLIGHT).unwrap_or(u32::MAX);
+        let drained = async {
+            let _permits = self.in_flight.acquire_many(all).await;
+            self.deliveries.close();
+            self.deliveries.wait().await;
+        };
+        if tokio::time::timeout(DRAIN_WAIT, drained).await.is_err() {
+            tracing::warn!(
+                "scheduled sends were still being delivered or finalized when the daemon stopped"
+            );
+        }
+    }
+
+    /// Whether any send is pending or being sent (the daemon must not exit
+    /// idle while one waits). A transition in progress counts as one.
+    #[must_use]
+    pub fn has_open(&self) -> bool {
+        self.open
+            .try_lock()
+            .map_or(true, |open| !open.by_id.is_empty())
+    }
+
+    /// One record.
+    pub async fn get(&self, id: ScheduledSendId) -> ServiceResult<ScheduledSend> {
+        self.store
+            .read(move |conn| scheduled::get(conn, id))
+            .await?
+            .ok_or_else(|| ServiceError::not_found(format!("scheduled send {id}")))
+    }
+
+    /// The records matching the filter, soonest due first.
+    pub async fn list(
+        &self,
+        session: Option<SessionId>,
+        states: Vec<ScheduledState>,
+        page: PageRequest,
+    ) -> ServiceResult<Page<ScheduledSend>> {
+        let filter = ScheduledFilter { session, states };
+        let page = crate::paging::to_store(&page);
+        let paged = self
+            .store
+            .read(move |conn| scheduled::list(conn, &filter, &page, MAX_PAGE_BYTES))
+            .await?;
+        Ok(crate::paging::to_wire(paged, |send| send))
+    }
+
+    /// The pending record `id` (cloned), or why it cannot change.
+    async fn pending(&self, open: &Open, id: ScheduledSendId) -> ServiceResult<ScheduledSend> {
+        if let Some(send) = open.by_id.get(&id) {
+            if send.state == ScheduledState::Pending {
+                return Ok(send.clone());
+            }
+            return Err(not_pending(id, send.state));
+        }
+        let stored = self.get(id).await?;
+        Err(not_pending(id, stored.state))
+    }
+
+    /// Writes `send` as its next revision.
+    async fn persist(&self, send: &mut ScheduledSend, now: Timestamp) -> ServiceResult<()> {
+        Ok(self.persist_write(send, now).await?)
+    }
+
+    async fn persist_write(
+        &self,
+        send: &mut ScheduledSend,
+        now: Timestamp,
+    ) -> fleet_store::Result<()> {
+        send.revision += 1;
+        send.updated_at = now;
+        let scheduled = WriteCmd::PutScheduledSend(Box::new(send.clone()));
+        let command = if let (ScheduledState::Sent, Some(turn)) = (send.state, send.turn) {
+            WriteCmd::Batch(vec![
+                WriteCmd::RecordAcceptedTurn(send.session, turn),
+                scheduled,
+            ])
+        } else {
+            scheduled
+        };
+        if let Err(error) = self.store.write(command).await {
+            send.revision -= 1;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn announce(&self, send: &ScheduledSend) {
+        self.bus
+            .publish(EventBody::ScheduledSendUpserted(Box::new(send.clone())));
+    }
+}
+
+/// When a usage-limit retry is sent. Known resets get one minute plus a
+/// stable session stagger. Unknown resets use a capped five-minute ladder.
+fn usage_resume_due(
+    now: Timestamp,
+    session: SessionId,
+    resets_at: Option<i64>,
+    kind: UsageLimitKind,
+    attempt: u32,
+    short_retry_after: bool,
+) -> Timestamp {
+    let now_ms = now.as_millis();
+    let floor = now_ms.saturating_add(USAGE_RESUME_MARGIN_MS);
+    let staggered_at = match resets_at {
+        Some(reset) if kind == UsageLimitKind::Rate && short_retry_after => reset
+            .saturating_mul(1000)
+            .saturating_add(usage_stagger_ms(session, 30_000)),
+        Some(reset) => reset
+            .saturating_mul(1000)
+            .saturating_add(USAGE_RESUME_MARGIN_MS)
+            .saturating_add(usage_stagger_ms(session, 120_000)),
+        None => {
+            let doublings = attempt.saturating_sub(1).min(4);
+            let wait = USAGE_RESUME_BACKOFF_MS
+                .saturating_mul(1_i64 << doublings)
+                .min(USAGE_RESUME_MAX_BACKOFF_MS);
+            now_ms
+                .saturating_add(wait)
+                .saturating_add(usage_stagger_ms(session, 30_000))
+        }
+    };
+    Timestamp(
+        staggered_at
+            .max(floor)
+            .min(now_ms.saturating_add(MAX_AHEAD_MS)),
+    )
+}
+
+fn usage_stagger_ms(session: SessionId, span_ms: i64) -> i64 {
+    let hash = session.as_bytes().iter().fold(0_u64, |hash, byte| {
+        hash.wrapping_mul(31).wrapping_add(u64::from(*byte))
+    });
+    i64::try_from(hash % u64::try_from(span_ms).unwrap_or(1)).unwrap_or(0)
+}
+
+fn probe_write_retry_at(now: Timestamp) -> Timestamp {
+    Timestamp(
+        now.as_millis()
+            .saturating_add(i64::try_from(RETRY_AFTER_ERROR.as_millis()).unwrap_or(i64::MAX)),
+    )
+}
+
+fn promote_probe_candidate(open: &mut Open, endpoint: EndpointId) -> Option<ScheduledSendId> {
+    let candidate = open
+        .usage_groups
+        .get(&endpoint)?
+        .held
+        .iter()
+        .filter_map(|id| {
+            open.by_id
+                .get(id)
+                .filter(|send| send.state == ScheduledState::Pending)
+                .map(|send| (*id, send.due_at))
+        })
+        .min_by_key(|(id, due)| (*due, *id))
+        .map(|(id, _)| id)?;
+    if let Some(group) = open.usage_groups.get_mut(&endpoint) {
+        group.held.remove(&candidate);
+        group.candidate = Some(candidate);
+    }
+    let Some(send) = open.by_id.get(&candidate) else {
+        return Some(candidate);
+    };
+    if send.state == ScheduledState::Pending
+        && let Some(group) = open.usage_groups.get(&endpoint)
+        && matches!(
+            group.state,
+            UsageProbeState::Idle | UsageProbeState::Waiting { .. }
+        )
+    {
+        open.due.insert((send.due_at, candidate));
+    }
+    Some(candidate)
+}
+
+fn not_pending(id: ScheduledSendId, state: ScheduledState) -> ServiceError {
+    ServiceError::conflict(format!(
+        "scheduled send {id} is {}, not pending",
+        state.as_str()
+    ))
+}
+
+fn process_identity(process: CreatorProcess) -> ProcessIdentity {
+    ProcessIdentity {
+        pid: process.pid,
+        start_time: process.start_time,
+    }
+}
+
+fn authorize_creator(
+    authority: &crate::reach::CallerAuthority,
+    send: &ScheduledSend,
+    action: &str,
+) -> ServiceResult<()> {
+    if authority.floor.is_none() {
+        return Ok(());
+    }
+
+    let owns = match send.creator.as_ref() {
+        Some(ScheduledCreator::Session { tree, process, .. }) => {
+            let shares_process = match (authority.process, *process) {
+                (Some(caller), Some(creator)) => caller == process_identity(creator),
+                _ => false,
+            };
+            // A change (new text or due time) is delivered under the
+            // creator's authority, so only the creator's own harness process
+            // may make it. Cancelling grants nothing: the creator's tree may.
+            if action == "cancel" {
+                shares_process || tree.iter().any(|session| authority.tree.contains(session))
+            } else {
+                shares_process
+            }
+        }
+        Some(ScheduledCreator::Person | ScheduledCreator::Unknown) | None => false,
+    };
+    if owns {
+        Ok(())
+    } else {
+        Err(ServiceError::new(
+            ErrorCode::Unauthorized,
+            format!(
+                "you may only {action} scheduled send {} targeting session {} from {}; ask the person to {action} it",
+                send.id,
+                send.session,
+                if action == "cancel" {
+                    "the agent process or session tree that created it"
+                } else {
+                    "the agent process that created it"
+                }
+            ),
+        ))
+    }
+}
+
+fn check_due(due_at: Timestamp, now: Timestamp) -> ServiceResult<()> {
+    if due_at <= now {
+        return Err(ServiceError::invalid("due_at must be in the future"));
+    }
+    if due_at.as_millis().saturating_sub(now.as_millis()) > MAX_AHEAD_MS {
+        return Err(ServiceError::invalid(
+            "due_at must be at most 366 days ahead",
+        ));
+    }
+    Ok(())
+}
+
+/// Most content blocks a scheduled send keeps, so the record (and every
+/// answer and event that carries it) stays within a frame.
+const MAX_BLOCKS: usize = 64;
+
+/// Longest attachment path a scheduled send keeps (longer than any path
+/// macOS or Linux opens).
+const MAX_PATH_BYTES: usize = 4096;
+
+/// A scheduled send is text and attachment paths only: nothing else is kept
+/// for days in the store and the event journal, and the bus counts exactly
+/// these toward its byte bounds.
+fn check_input(input: &TurnInput) -> ServiceResult<()> {
+    if input.content.len() > MAX_BLOCKS {
+        return Err(ServiceError::invalid(format!(
+            "a scheduled send has at most {MAX_BLOCKS} text blocks"
+        )));
+    }
+    let mut text = 0;
+    for block in &input.content {
+        match block {
+            fleet_core::event::ContentBlock::Text { text: t } => text += t.len(),
+            _ => {
+                return Err(ServiceError::invalid(
+                    "a scheduled send carries text and attachments only",
+                ));
+            }
+        }
+    }
+    if let Some(a) = input.attachments.iter().find(|a| !a.path.is_absolute()) {
+        return Err(ServiceError::invalid(format!(
+            "attachment path {} is not absolute",
+            a.path.display()
+        )));
+    }
+    if input.attachments.iter().any(|a| {
+        a.path.as_os_str().len() > MAX_PATH_BYTES
+            || a.name
+                .as_ref()
+                .is_some_and(|n| n.len() > fleet_core::attachment::MAX_NAME_BYTES)
+    }) {
+        return Err(ServiceError::invalid(
+            "an attachment path or name is too long",
+        ));
+    }
+    if text == 0 && input.attachments.is_empty() {
+        return Err(ServiceError::invalid(
+            "a scheduled send needs text or an attachment",
+        ));
+    }
+    if text > MAX_PROMPT_BYTES as usize {
+        return Err(ServiceError::invalid(format!(
+            "the text is longer than {MAX_PROMPT_BYTES} bytes"
+        )));
+    }
+    if input.attachments.len() > MAX_PER_MESSAGE {
+        return Err(ServiceError::invalid(format!(
+            "at most {MAX_PER_MESSAGE} files can be attached to one message"
+        )));
+    }
+    Ok(())
+}
+
+/// Most of a client's handshake name a record keeps.
+const MAX_CLIENT_NAME: usize = 64;
+
+/// The client's name, cut to [`MAX_CLIENT_NAME`] bytes at a char boundary
+/// (it is kept in every record and event of the send).
+fn client_name(name: &str) -> CompactString {
+    let mut end = name.len().min(MAX_CLIENT_NAME);
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    name[..end].into()
+}
+
+/// The wire name of an error code (`state_mismatch`).
+fn code_name(code: ErrorCode) -> CompactString {
+    serde_json::to_value(code)
+        .ok()
+        .and_then(|v| v.as_str().map(CompactString::from))
+        .unwrap_or_else(|| "internal".into())
+}

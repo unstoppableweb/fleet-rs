@@ -1,0 +1,31 @@
+[package]
+name = "fleet-core"
+description = "Domain types: IDs, models, normalized session events, capabilities, endpoint profiles."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+data-encoding.workspace = true
+rand.workspace = true
+thiserror.workspace = true
+compact_str.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+tempfile = { package = "fleet-test-tempdir", path = "../../tests/support" }
+proptest.workspace = true
+rmp-serde.workspace = true
+
+[lints]
+workspace = true

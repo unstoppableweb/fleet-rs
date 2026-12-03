@@ -1,0 +1,4 @@
+name: ud-internal-mcps
+version: 1.0.0
+description: Demo MCP server bundle with stdio servers for test environments
+category: development

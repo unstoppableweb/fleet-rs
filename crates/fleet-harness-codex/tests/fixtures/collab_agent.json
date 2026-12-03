@@ -1,0 +1,117 @@
+{
+ "description": "Native sub-agent orchestration markers.",
+ "frames": [
+  {
+   "method": "turn/started",
+   "params": {
+    "threadId": "th-0001",
+    "turn": {
+     "id": "turn-0001",
+     "items": [],
+     "itemsView": "notLoaded",
+     "status": "inProgress",
+     "error": null,
+     "startedAt": 1,
+     "completedAt": null,
+     "durationMs": null
+    }
+   }
+  },
+  {
+   "method": "item/started",
+   "params": {
+    "threadId": "th-0001",
+    "turnId": "turn-0001",
+    "item": {
+     "type": "collabAgentToolCall",
+     "id": "ca-1",
+     "tool": "spawnAgent",
+     "status": "inProgress",
+     "senderThreadId": "th-0001",
+     "receiverThreadIds": [],
+     "prompt": "Read package.json and report.\nSecond line.",
+     "model": "",
+     "reasoningEffort": "medium",
+     "agentsStates": {}
+    },
+    "startedAtMs": 1
+   }
+  },
+  {
+   "method": "item/started",
+   "params": {
+    "threadId": "th-0001",
+    "turnId": "turn-0001",
+    "item": {
+     "type": "subAgentActivity",
+     "id": "sa-1",
+     "agentPath": "/root/a",
+     "agentThreadId": "th-child",
+     "kind": "started"
+    },
+    "startedAtMs": 1
+   }
+  },
+  {
+   "method": "item/completed",
+   "params": {
+    "threadId": "th-0001",
+    "turnId": "turn-0001",
+    "item": {
+     "type": "collabAgentToolCall",
+     "id": "ca-1",
+     "tool": "spawnAgent",
+     "status": "completed",
+     "senderThreadId": "th-0001",
+     "receiverThreadIds": [
+      "th-child"
+     ],
+     "prompt": "Read package.json and report.",
+     "agentsStates": {}
+    },
+    "completedAtMs": 2
+   }
+  },
+  {
+   "method": "item/completed",
+   "params": {
+    "threadId": "th-0001",
+    "turnId": "turn-0001",
+    "item": {
+     "type": "imageView",
+     "id": "iv-1",
+     "path": "/work/shot.png"
+    },
+    "completedAtMs": 2
+   }
+  },
+  {
+   "method": "item/completed",
+   "params": {
+    "threadId": "th-0001",
+    "turnId": "turn-0001",
+    "item": {
+     "type": "contextCompaction",
+     "id": "cc-1"
+    },
+    "completedAtMs": 2
+   }
+  },
+  {
+   "method": "turn/completed",
+   "params": {
+    "threadId": "th-0001",
+    "turn": {
+     "id": "turn-0001",
+     "items": [],
+     "itemsView": "notLoaded",
+     "status": "completed",
+     "error": null,
+     "startedAt": 1,
+     "completedAt": null,
+     "durationMs": null
+    }
+   }
+  }
+ ]
+}

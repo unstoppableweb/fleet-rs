@@ -1,0 +1,71 @@
+//! Command implementations.
+
+mod bench;
+mod build_slots;
+mod canopy;
+mod daemon;
+mod endpoint;
+mod group;
+mod harnesses;
+mod import;
+mod interrupted;
+mod limits;
+mod mcp;
+mod mcp_server;
+mod pin;
+mod plugin;
+mod project;
+mod proxy;
+mod remote;
+mod scheduled;
+mod session;
+mod settings;
+mod sign_in;
+mod tabs;
+mod watch;
+mod worktree;
+
+use std::process::ExitCode;
+
+use anyhow::Result;
+
+use crate::cli::{Cli, Command};
+use crate::ctx::Ctx;
+
+pub(crate) async fn run(cli: Cli) -> Result<ExitCode> {
+    let ctx = Ctx::new(&cli);
+    match cli.command {
+        Command::Status => daemon::status(&ctx, true).await,
+        Command::Daemon { command } => daemon::run(&ctx, command).await,
+        Command::Project { command } => project::run(&ctx, command).await,
+        Command::Worktree { command } => worktree::run(&ctx, command).await,
+        Command::Group { command } => group::run(&ctx, command).await,
+        Command::Session { command } => session::run(&ctx, command).await,
+        Command::Tabs {
+            worktree,
+            closed,
+            command,
+        } => tabs::run(&ctx, worktree, closed, command).await,
+        Command::Pin { targets, command } => match command {
+            Some(crate::cli::PinCommand::List) => pin::list(&ctx).await,
+            None => pin::pin(&ctx, &targets).await,
+        },
+        Command::Unpin { targets } => pin::unpin(&ctx, &targets).await,
+        Command::Endpoint { command } => endpoint::run(&ctx, command).await,
+        Command::Proxy { command } => proxy::run(&ctx, command).await,
+        Command::McpServer { command } => mcp_server::run(&ctx, command).await,
+        Command::Canopy { command } => canopy::run(&ctx, command).await,
+        Command::Remote { command } => {
+            remote::run(&ctx, command.unwrap_or(crate::cli::RemoteCommand::Status)).await
+        }
+        Command::Plugins => plugin::run(&ctx, crate::cli::PluginCommand::List).await,
+        Command::Plugin { command } => plugin::run(&ctx, command).await,
+        Command::Import { command } => import::run(&ctx, command).await,
+        Command::Scheduled { command } => scheduled::run(&ctx, command).await,
+        Command::Watch(args) => watch::run(&ctx, args).await,
+        Command::Harnesses { command } => harnesses::run(&ctx, command).await,
+        Command::Mcp(args) => mcp::run(&ctx, args).await,
+        Command::Bench(args) => bench::run(&ctx, args).await,
+        Command::BuildSlots => build_slots::run(&ctx),
+    }
+}

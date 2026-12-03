@@ -1,0 +1,116 @@
+{
+ "description": "Todo list updates and a proposed plan item (T3 fixtures todo_list, proposed_plan).",
+ "frames": [
+  {
+   "method": "turn/started",
+   "params": {
+    "threadId": "th-0001",
+    "turn": {
+     "id": "turn-0001",
+     "items": [],
+     "itemsView": "notLoaded",
+     "status": "inProgress",
+     "error": null,
+     "startedAt": 1,
+     "completedAt": null,
+     "durationMs": null
+    }
+   }
+  },
+  {
+   "method": "turn/plan/updated",
+   "params": {
+    "threadId": "th-0001",
+    "turnId": "turn-0001",
+    "explanation": null,
+    "plan": [
+     {
+      "step": "Inspect package.json",
+      "status": "inProgress"
+     },
+     {
+      "step": "Inspect tsconfig.json",
+      "status": "pending"
+     },
+     {
+      "step": "Report",
+      "status": "pending"
+     }
+    ]
+   }
+  },
+  {
+   "method": "turn/plan/updated",
+   "params": {
+    "threadId": "th-0001",
+    "turnId": "turn-0001",
+    "explanation": null,
+    "plan": [
+     {
+      "step": "Inspect package.json",
+      "status": "completed"
+     },
+     {
+      "step": "Inspect tsconfig.json",
+      "status": "inProgress"
+     },
+     {
+      "step": "Report",
+      "status": "pending"
+     }
+    ]
+   }
+  },
+  {
+   "method": "item/started",
+   "params": {
+    "threadId": "th-0001",
+    "turnId": "turn-0001",
+    "item": {
+     "type": "plan",
+     "id": "plan-1",
+     "text": ""
+    },
+    "startedAtMs": 1
+   }
+  },
+  {
+   "method": "item/plan/delta",
+   "params": {
+    "threadId": "th-0001",
+    "turnId": "turn-0001",
+    "itemId": "plan-1",
+    "delta": "1. **Find the"
+   }
+  },
+  {
+   "method": "item/completed",
+   "params": {
+    "threadId": "th-0001",
+    "turnId": "turn-0001",
+    "item": {
+     "type": "plan",
+     "id": "plan-1",
+     "text": "1. **Find the boundary.** Trace it.\n\n2. **Define a format.** Keep it small.\n"
+    },
+    "completedAtMs": 2
+   }
+  },
+  {
+   "method": "turn/completed",
+   "params": {
+    "threadId": "th-0001",
+    "turn": {
+     "id": "turn-0001",
+     "items": [],
+     "itemsView": "notLoaded",
+     "status": "completed",
+     "error": null,
+     "startedAt": 1,
+     "completedAt": null,
+     "durationMs": null
+    }
+   }
+  }
+ ]
+}

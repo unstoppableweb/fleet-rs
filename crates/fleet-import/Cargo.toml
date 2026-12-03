@@ -1,0 +1,23 @@
+[package]
+name = "fleet-import"
+description = "Readers for other tools' data (Canopy first): projects, skills, plugins and MCP servers as import items."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+fleet-core.workspace = true
+fleet-plugins.workspace = true
+data-encoding.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile = { package = "fleet-test-tempdir", path = "../../tests/support" }
+
+[lints]
+workspace = true

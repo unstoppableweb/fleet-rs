@@ -1,0 +1,663 @@
+//! Client-facing server: listener, handshake/auth, connections, subscriptions.
+//!
+//! The server owns the daemon's presence on disk (`$FLEET_HOME/run`):
+//!
+//! | file | mode | content |
+//! |---|---|---|
+//! | `fleetd.sock` | 0600 | the listening Unix socket |
+//! | `token` | 0600 | 64 hex chars, fresh per daemon run |
+//! | `daemon.json` | 0600 | [`Discovery`] descriptor |
+//! | `fleetd.lock` | 0600 | advisory single-instance lock |
+//! | `starting.json` | 0600 | PID and starting state, removed when ready |
+//!
+//! and the run directory itself is forced to 0700. **Authentication key:** a
+//! client proves it can read the token file by answering the challenge with
+//! `HMAC-SHA256(key, nonce)` where `key` is the token file's text, trimmed of
+//! whitespace, used as raw bytes (the 64 ASCII hex characters; it is *not*
+//! hex-decoded first). Peers must also run as the daemon's uid.
+//!
+//! # Lifecycle
+//!
+//! [`Server::bind`] takes the single-instance lock, refuses to start when a
+//! live daemon answers on the socket ([`ServerError::AlreadyRunning`]),
+//! replaces a stale socket, and publishes the token and discovery file.
+//! [`Server::run`] accepts until a `Shutdown` request, [`Server::stop_token`]
+//! or the kernel's own shutdown token fires. It then stops accepting and
+//! awaits the pre-shutdown hook. Connections send `Goodbye{Shutdown}`.
+//! The server shuts the kernel down and waits for in-flight requests within
+//! a time limit. It removes the socket and discovery file.
+//! The files are also removed if the `run` future is dropped.
+//!
+//! # Connection model
+//!
+//! The `conn` submodule documents tasks and backpressure, `sub` subscription
+//! forwarding, and `writer` the outbound path. In short: bounded everything — a
+//! bounded outbound queue per connection, bounded in-flight requests (per
+//! connection **and** daemon-wide), bounded subscriptions and subscription
+//! filters, write timeouts for peers that stop reading, and an idle timeout
+//! (the 60 s client lease).
+//!
+//! # Deadlines
+//!
+//! `RequestMeta::deadline_ms` bounds how long the *client* waits: when it
+//! elapses the client gets `Timeout`, but the request is not cancelled
+//! mid-flight, so **a `Timeout` means "may have been applied"**. Mutations
+//! that must not be repeated carry an idempotency key. Waiting that is only on
+//! the client's behalf (session admission) uses a smaller budget than the
+//! deadline and is abandoned when the connection goes away.
+//!
+//! # Idle exit
+//!
+//! With `idle_exit_after` configured, `run` returns (after the normal
+//! graceful shutdown) once there have been no connections, no in-flight
+//! requests and no live or starting sessions for that long.
+
+#[cfg(unix)]
+mod conn;
+#[cfg(unix)]
+mod files;
+#[cfg(unix)]
+mod handshake;
+#[cfg(unix)]
+mod idle;
+#[cfg(unix)]
+mod peer;
+#[cfg(unix)]
+mod sub;
+#[cfg(unix)]
+mod writer;
+
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use compact_str::CompactString;
+use fleet_core::Timestamp;
+use fleet_protocol::ProtocolRange;
+use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
+
+use crate::kernel::Kernel;
+
+#[cfg(unix)]
+use {crate::server::files::FilesGuard, tokio::net::UnixListener};
+
+/// Tunables for the server. [`Default`] is what `fleetd` uses.
+#[derive(Debug, Clone)]
+pub struct ServerOptions {
+    /// Max concurrent connections; further connects are closed immediately.
+    pub max_connections: usize,
+    /// Max in-flight service requests per connection (excess requests get
+    /// `ResourceExhausted`).
+    pub max_in_flight: usize,
+    /// Max in-flight service requests across all connections. Requests
+    /// outlive their connection (a disconnect does not abort a mutation) and
+    /// a request whose deadline passed keeps running, so the per-connection
+    /// limit alone does not bound the daemon.
+    pub max_requests: usize,
+    /// Max live subscriptions per connection.
+    pub max_subscriptions: usize,
+    /// Max live subscriptions per connection for the MCP bridges
+    /// ([`ClientKind::McpStdio`](fleet_protocol::ClientKind::McpStdio) /
+    /// [`McpHttp`](fleet_protocol::ClientKind::McpHttp)): one bridge connection
+    /// serves many agents' waiting tools, each holding a subscription. Never
+    /// lower than `max_subscriptions`.
+    pub max_subscriptions_mcp: usize,
+    /// Capacity of each connection's outbound queue (messages).
+    pub outbound_queue: usize,
+    /// Deadline for `Hello` -> `Welcome`.
+    pub handshake_timeout: Duration,
+    /// A connection that sends no frame for this long is dropped with
+    /// `LeaseExpired` (clients renew every 15 s; TTL 60 s).
+    pub idle_timeout: Duration,
+    /// A socket write that makes no progress for this long disconnects the
+    /// peer.
+    pub write_timeout: Duration,
+    /// Minimum spacing between delta batches on one subscription (~60 Hz).
+    pub delta_interval: Duration,
+    /// How long shutdown waits for each drain stage: the pre-shutdown hook,
+    /// connections and in-flight requests.
+    pub shutdown_grace: Duration,
+}
+
+impl Default for ServerOptions {
+    fn default() -> Self {
+        Self {
+            max_connections: 256,
+            max_in_flight: 64,
+            max_requests: 1024,
+            max_subscriptions: 64,
+            max_subscriptions_mcp: 256,
+            outbound_queue: 256,
+            handshake_timeout: Duration::from_secs(5),
+            idle_timeout: Duration::from_secs(60),
+            write_timeout: Duration::from_secs(15),
+            delta_interval: Duration::from_millis(16),
+            shutdown_grace: Duration::from_secs(5),
+        }
+    }
+}
+
+/// Errors from binding or running the server.
+#[derive(Debug, thiserror::Error)]
+pub enum ServerError {
+    /// Another daemon already serves this data root.
+    #[error("another fleetd is already running (socket {})", socket.display())]
+    AlreadyRunning {
+        /// The live socket.
+        socket: PathBuf,
+    },
+    /// A filesystem or socket operation failed.
+    #[error("{context} {}: {source}", path.display())]
+    Io {
+        /// What was being done.
+        context: &'static str,
+        /// The path involved.
+        path: PathBuf,
+        /// Underlying error.
+        #[source]
+        source: std::io::Error,
+    },
+    /// This platform has no transport yet.
+    #[error("the fleetd server is only implemented for Unix platforms")]
+    Unsupported,
+}
+
+impl ServerError {
+    pub(crate) fn io(context: &'static str, path: &Path, source: std::io::Error) -> Self {
+        Self::Io {
+            context,
+            path: path.to_owned(),
+            source,
+        }
+    }
+}
+
+/// Result alias for the server.
+pub type Result<T, E = ServerError> = std::result::Result<T, E>;
+
+/// Contents of the discovery file (`run/daemon.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Discovery {
+    /// Daemon process id.
+    pub pid: u32,
+    /// When the daemon started.
+    pub started_at: Timestamp,
+    /// Daemon build version.
+    pub version: CompactString,
+    /// Protocol versions the daemon speaks.
+    pub protocol: ProtocolRange,
+    /// Socket to connect to.
+    pub socket: PathBuf,
+    /// The HTTP MCP endpoint, when `[daemon.mcp_http]` is enabled. Additive:
+    /// absent from older daemons. The bearer token is in `run/mcp.token`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_http: Option<fleet_protocol::McpHttpInfo>,
+}
+
+/// A fresh 256-bit secret as 64 lowercase hex characters (auth tokens).
+#[cfg(unix)]
+#[must_use]
+pub fn new_token() -> String {
+    files::new_token()
+}
+
+/// Writes `bytes` to `path` atomically with mode 0600 (a secret such as
+/// `run/mcp.token`).
+///
+/// # Errors
+///
+/// The file could not be written.
+#[cfg(unix)]
+pub fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    files::write_atomic(path, bytes, 0o600)
+}
+
+/// Daemon-wide connection gauges and counters.
+#[derive(Debug, Default)]
+pub(crate) struct Metrics {
+    /// Open connections (including ones still handshaking).
+    pub(crate) connections: AtomicU64,
+    /// Live subscriptions.
+    pub(crate) subscriptions: AtomicU64,
+    /// Connections accepted since start.
+    pub(crate) accepted: AtomicU64,
+    /// Requests received since start.
+    pub(crate) requests: AtomicU64,
+}
+
+/// State shared by every connection task.
+pub(crate) struct Shared {
+    pub(crate) kernel: Arc<Kernel>,
+    pub(crate) opts: ServerOptions,
+    /// HMAC key: the token text as raw bytes. Never logged.
+    pub(crate) token: Box<[u8]>,
+    /// Cancelled to begin graceful shutdown.
+    pub(crate) stop: CancellationToken,
+    /// Connection and subscription-forwarder tasks.
+    pub(crate) conns: TaskTracker,
+    /// Service request tasks (outlive their connection on purpose).
+    pub(crate) requests: TaskTracker,
+    /// Daemon-wide in-flight request slots (`ServerOptions::max_requests`).
+    pub(crate) request_slots: Arc<tokio::sync::Semaphore>,
+    pub(crate) compaction_observers: Arc<tokio::sync::Semaphore>,
+    pub(crate) metrics: Arc<Metrics>,
+    pub(crate) next_conn: AtomicU64,
+    /// The Unix session the daemon is in, for the caller check (fixed for
+    /// the process's life).
+    #[cfg(unix)]
+    pub(crate) sessions: peer::Sessions,
+}
+
+impl fmt::Debug for Shared {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Shared")
+            .field("opts", &self.opts)
+            .field("metrics", &self.metrics)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Keeps the connection gauge accurate for the lifetime of a connection.
+#[derive(Debug)]
+pub(crate) struct ConnGuard(Arc<Metrics>);
+
+impl ConnGuard {
+    fn new(metrics: &Arc<Metrics>) -> Self {
+        metrics.connections.fetch_add(1, Ordering::Relaxed);
+        metrics.accepted.fetch_add(1, Ordering::Relaxed);
+        Self(Arc::clone(metrics))
+    }
+}
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.0.connections.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Proof that this process is the only `fleetd` for a data root: the
+/// exclusive advisory lock on `run/fleetd.lock`, taken after checking that no
+/// live daemon answers on the socket. Released on drop (or process exit).
+///
+/// [`Server::bind`] takes it implicitly. A binary that must do destructive
+/// startup work first (sweeping the previous run's orphaned children) takes it
+/// explicitly with [`InstanceLock::acquire`] so a second `fleetd` cannot sweep
+/// a running daemon's children, then hands it to [`Server::bind_locked`].
+#[derive(Debug)]
+pub struct InstanceLock {
+    #[cfg(unix)]
+    _file: std::fs::File,
+    #[cfg(unix)]
+    starting: Option<PathBuf>,
+}
+
+#[cfg(not(unix))]
+impl InstanceLock {
+    /// Not implemented on this platform.
+    pub async fn acquire(_paths: &crate::config::Paths) -> Result<Self> {
+        Err(ServerError::Unsupported)
+    }
+}
+
+#[cfg(unix)]
+impl InstanceLock {
+    /// Creates the run directory (mode 0700), takes the lock, and verifies
+    /// that nothing live is listening on the socket.
+    ///
+    /// # Errors
+    ///
+    /// [`ServerError::AlreadyRunning`] when another daemon holds the lock or
+    /// answers on the socket.
+    pub async fn acquire(paths: &crate::config::Paths) -> Result<Self> {
+        files::ensure_run_dir(&paths.run_dir)?;
+        let file = files::acquire_lock(&paths.run_dir, &paths.socket).await?;
+        if paths.socket.exists() && files::socket_is_live(&paths.socket).await {
+            // E.g. an older daemon that predates the lock file.
+            return Err(ServerError::AlreadyRunning {
+                socket: paths.socket.clone(),
+            });
+        }
+        let starting = paths.run_dir.join("starting.json");
+        let status = format!("{{\"pid\":{},\"state\":\"starting\"}}", std::process::id());
+        let starting = match files::write_atomic(&starting, status.as_bytes(), 0o600) {
+            Ok(()) => Some(starting),
+            Err(error) => {
+                tracing::warn!(%error, "could not publish advisory startup status");
+                None
+            }
+        };
+        Ok(Self {
+            _file: file,
+            starting,
+        })
+    }
+}
+
+#[cfg(unix)]
+impl InstanceLock {
+    fn startup_complete(&self) {
+        let Some(starting) = &self.starting else {
+            return;
+        };
+        if let Err(error) = std::fs::remove_file(starting)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(%error, "could not remove startup status");
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for InstanceLock {
+    fn drop(&mut self) {
+        // Still holding the instance lock: a successor cannot publish its
+        // marker until this one has been removed.
+        self.startup_complete();
+    }
+}
+
+/// The bound, not-yet-running server.
+#[derive(Debug)]
+pub struct Server {
+    #[cfg(unix)]
+    inner: UnixServer,
+    #[cfg(not(unix))]
+    _unsupported: (),
+}
+
+#[cfg(unix)]
+#[derive(Debug)]
+struct UnixServer {
+    shared: Arc<Shared>,
+    listener: UnixListener,
+    /// Removes the socket/discovery files and releases the lock on drop.
+    files: FilesGuard,
+}
+
+#[cfg(not(unix))]
+impl Server {
+    /// Not implemented on this platform.
+    pub async fn bind(_kernel: Arc<Kernel>, _opts: ServerOptions) -> Result<Self> {
+        Err(ServerError::Unsupported)
+    }
+
+    /// Not implemented on this platform.
+    pub fn bind_locked(
+        _kernel: Arc<Kernel>,
+        _opts: ServerOptions,
+        _lock: InstanceLock,
+    ) -> Result<Self> {
+        Err(ServerError::Unsupported)
+    }
+
+    /// Not implemented on this platform.
+    pub async fn run(self) -> Result<()> {
+        Err(ServerError::Unsupported)
+    }
+}
+
+#[cfg(unix)]
+impl Server {
+    /// Takes the [`InstanceLock`] and binds; see [`Server::bind_locked`].
+    pub async fn bind(kernel: Arc<Kernel>, opts: ServerOptions) -> Result<Self> {
+        let lock = InstanceLock::acquire(&kernel.deps.paths).await?;
+        Self::bind_locked(kernel, opts, lock)
+    }
+
+    /// Replaces any stale socket and binds, publishing the token and
+    /// discovery file.
+    ///
+    /// Order matters: the lock (and liveness probe) come first, so a second
+    /// daemon can never clobber the token of a running one; the token is
+    /// written before the socket appears, so a client that sees the socket
+    /// can always read a valid token; the discovery file comes last.
+    pub fn bind_locked(
+        kernel: Arc<Kernel>,
+        opts: ServerOptions,
+        lock: InstanceLock,
+    ) -> Result<Self> {
+        let paths = Arc::clone(&kernel.deps.paths);
+        if paths.socket.exists() {
+            // We hold the lock and the probe found nobody listening.
+            tracing::info!(socket = %paths.socket.display(), "removing stale socket");
+            files::remove_socket_file(&paths.socket)?;
+        }
+
+        let token = files::new_token();
+        files::write_atomic(&paths.token, token.as_bytes(), 0o600)?;
+
+        let listener = UnixListener::bind(&paths.socket)
+            .map_err(|e| ServerError::io("bind socket", &paths.socket, e))?;
+        // From here on the guard removes the socket if anything below fails.
+        let files = FilesGuard {
+            socket: paths.socket.clone(),
+            discovery: paths.discovery.clone(),
+            mcp_token: paths.mcp_token.clone(),
+            lock,
+        };
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&paths.socket, std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| ServerError::io("chmod socket", &paths.socket, e))?;
+        }
+
+        let info = kernel.info();
+        let discovery = Discovery {
+            pid: info.pid,
+            started_at: info.started_at,
+            version: info.version.clone(),
+            protocol: ProtocolRange::CURRENT,
+            socket: paths.socket.clone(),
+            mcp_http: kernel.mcp_http().cloned(),
+        };
+        let json = serde_json::to_vec_pretty(&discovery).map_err(|e| {
+            ServerError::io(
+                "encode discovery",
+                &paths.discovery,
+                std::io::Error::other(e),
+            )
+        })?;
+        files::write_atomic(&paths.discovery, &json, 0o600)?;
+        files.lock.startup_complete();
+
+        tracing::info!(
+            socket = %paths.socket.display(),
+            pid = info.pid,
+            "fleetd listening"
+        );
+        let request_slots = Arc::new(tokio::sync::Semaphore::new(opts.max_requests.max(1)));
+        let sessions =
+            peer::sessions_at_start(&paths.run_dir, peer::daemon_session(std::process::id()))
+                .map_err(|source| ServerError::Io {
+                    context: "record the shared terminal session in",
+                    path: paths.run_dir.clone(),
+                    source,
+                })?;
+        // The restart sweep's survivors: never taken for the person.
+        if !sessions.shared_before.is_empty() {
+            tracing::warn!(
+                sids = ?sessions.shared_before,
+                "an earlier fleetd shared this terminal session; until it closes, \
+                 its processes are treated as unverified callers"
+            );
+        }
+        if !matches!(sessions.daemon, peer::DaemonSession::Leads(_)) {
+            tracing::warn!(
+                session = ?sessions.daemon,
+                "fleetd does not lead its own Unix session (started as a shell job?): \
+                 processes sharing its session that are not its descendants are treated \
+                 as unverified callers"
+            );
+        }
+        let compaction_observers = Arc::new(tokio::sync::Semaphore::new(opts.max_requests));
+        let shared = Arc::new(Shared {
+            kernel,
+            opts,
+            token: token.into_bytes().into_boxed_slice(),
+            stop: CancellationToken::new(),
+            conns: TaskTracker::new(),
+            requests: TaskTracker::new(),
+            request_slots,
+            compaction_observers,
+            metrics: Arc::new(Metrics::default()),
+            next_conn: AtomicU64::new(1),
+            sessions,
+        });
+        Ok(Self {
+            inner: UnixServer {
+                shared,
+                listener,
+                files,
+            },
+        })
+    }
+
+    /// The socket this server listens on.
+    #[must_use]
+    pub fn socket_path(&self) -> &Path {
+        &self.inner.files.socket
+    }
+
+    /// Cancel this token to begin graceful shutdown (what a signal handler
+    /// does). A client `Shutdown` request cancels the same token.
+    #[must_use]
+    pub fn stop_token(&self) -> CancellationToken {
+        self.inner.shared.stop.clone()
+    }
+
+    /// Accepts connections until shutdown, then tears everything down; see
+    /// the module docs for the sequence.
+    pub async fn run(self) -> Result<()> {
+        self.run_with_pre_shutdown(std::future::ready(())).await
+    }
+
+    /// Runs the server and awaits `pre_shutdown` before the kernel stops.
+    ///
+    /// The hook runs on a Shutdown request, a stop signal or idle exit.
+    /// Use it to drain services that need the kernel during shutdown.
+    /// It has at most [`ServerOptions::shutdown_grace`] to finish.
+    pub async fn run_with_pre_shutdown(
+        self,
+        pre_shutdown: impl std::future::Future<Output = ()> + Send,
+    ) -> Result<()> {
+        let UnixServer {
+            shared,
+            listener,
+            files,
+        } = self.inner;
+        // If this future is dropped, connections must still wind down.
+        let _stop_on_drop = shared.stop.clone().drop_guard();
+        shared.kernel.start_restart_recovery();
+        shared.kernel.start_scheduled_sends();
+        let kernel_down = shared.kernel.deps.shutdown.clone();
+        let mut idle = shared
+            .kernel
+            .deps
+            .config
+            .idle_exit_after
+            .map(idle::IdleWatch::new);
+        let mut idle_ticker = idle.as_ref().map(idle::IdleWatch::ticker);
+
+        loop {
+            tokio::select! {
+                biased;
+                () = shared.stop.cancelled() => break,
+                () = kernel_down.cancelled() => break,
+                () = idle::tick(&mut idle_ticker) => {
+                    let busy = shared.metrics.connections.load(Ordering::Relaxed) > 0
+                        || !shared.requests.is_empty()
+                        || shared.kernel.sessions.counters().live > 0
+                        || shared.kernel.scheduled.has_open();
+                    if let Some(watch) = idle.as_mut()
+                        && watch.observe(busy, tokio::time::Instant::now())
+                    {
+                        tracing::info!("idle; exiting");
+                        break;
+                    }
+                }
+                accepted = listener.accept() => match accepted {
+                    Ok((stream, _addr)) => accept(&shared, stream),
+                    Err(error) => {
+                        // EMFILE and friends: back off instead of spinning.
+                        tracing::error!(%error, "accept failed");
+                        tokio::select! {
+                            () = shared.stop.cancelled() => break,
+                            () = tokio::time::sleep(Duration::from_millis(100)) => {}
+                        }
+                    }
+                },
+            }
+        }
+
+        tracing::info!("shutting down");
+        // A stalled remote must not prevent kernel shutdown.
+        if tokio::time::timeout(shared.opts.shutdown_grace, pre_shutdown)
+            .await
+            .is_err()
+        {
+            tracing::warn!("pre-shutdown hook did not finish in time");
+        }
+        // Stop accepting and make the socket unreachable first.
+        drop(listener);
+        if let Err(error) = std::fs::remove_file(&files.socket) {
+            tracing::debug!(%error, "socket already gone");
+        }
+        // Connections send Goodbye{Shutdown} and close.
+        shared.stop.cancel();
+        shared.conns.close();
+        if !shared.kernel.is_shutting_down() {
+            shared.kernel.shutdown().await;
+        }
+        let grace = shared.opts.shutdown_grace;
+        if tokio::time::timeout(grace, shared.conns.wait())
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                ?grace,
+                open = shared.conns.len(),
+                "connections did not close in time"
+            );
+        }
+        shared.requests.close();
+        if tokio::time::timeout(grace, shared.requests.wait())
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                ?grace,
+                in_flight = shared.requests.len(),
+                "requests still running at exit"
+            );
+        }
+        tracing::info!(
+            accepted = shared.metrics.accepted.load(Ordering::Relaxed),
+            requests = shared.metrics.requests.load(Ordering::Relaxed),
+            "server stopped"
+        );
+        drop(files); // removes the socket and discovery file, releases the lock
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn accept(shared: &Arc<Shared>, stream: tokio::net::UnixStream) {
+    if shared.metrics.connections.load(Ordering::Relaxed)
+        >= u64::try_from(shared.opts.max_connections).unwrap_or(u64::MAX)
+    {
+        tracing::warn!(
+            limit = shared.opts.max_connections,
+            "connection limit reached; refusing"
+        );
+        return;
+    }
+    let id = shared.next_conn.fetch_add(1, Ordering::Relaxed);
+    let guard = ConnGuard::new(&shared.metrics);
+    shared
+        .conns
+        .spawn(conn::serve(Arc::clone(shared), stream, id, guard));
+}

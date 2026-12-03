@@ -1,0 +1,118 @@
+{
+  "source": {
+    "generator": "crates/fleet-relay/interop/gen-handshake-vectors.mts",
+    "canopyRepository": {
+      "name": "Canopy",
+      "url": "Canopy (not public)"
+    },
+    "canopyCommit": "9e15457fd7a43a940d6bac36fc0eece476ef9604",
+    "canopy": [
+      {
+        "path": "packages/protocol/src/remote-control/security.ts",
+        "lines": "6-30",
+        "note": "Canonical base64url checks."
+      },
+      {
+        "path": "packages/protocol/src/remote-control/__tests__/remote-control-contract.test.ts",
+        "lines": "87-98, 121-138"
+      },
+      {
+        "path": "packages/remote-session/src/bytes.ts",
+        "lines": "56-79",
+        "note": "Lenient Node-compatible decoder; trailing bits are ignored."
+      }
+    ]
+  },
+  "canonical": [
+    {
+      "byteLength": 16,
+      "value": "AAAAAAAAAAAAAAAAAAAAAA",
+      "expectedHex": "00000000000000000000000000000000",
+      "valid": true
+    },
+    {
+      "byteLength": 32,
+      "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "expectedHex": "0000000000000000000000000000000000000000000000000000000000000000",
+      "valid": true
+    },
+    {
+      "byteLength": 32,
+      "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB",
+      "expectedHex": null,
+      "valid": false
+    },
+    {
+      "byteLength": 32,
+      "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+      "expectedHex": null,
+      "valid": false
+    },
+    {
+      "byteLength": 32,
+      "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "expectedHex": null,
+      "valid": false
+    },
+    {
+      "byteLength": 16,
+      "value": "AAAAAAAAAAAAAAAAAAAAAB",
+      "expectedHex": null,
+      "valid": false
+    },
+    {
+      "byteLength": 32,
+      "value": "+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "expectedHex": null,
+      "valid": false
+    },
+    {
+      "byteLength": 32,
+      "value": "/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "expectedHex": null,
+      "valid": false
+    }
+  ],
+  "lenient": [
+    {
+      "value": "AAAAA",
+      "expectedHex": "000000"
+    },
+    {
+      "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB",
+      "expectedHex": "0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "value": "",
+      "expectedHex": ""
+    },
+    {
+      "value": "AA+A",
+      "expectedHex": null
+    },
+    {
+      "value": "AAAA+",
+      "expectedHex": null
+    },
+    {
+      "value": "AAAA/",
+      "expectedHex": null
+    },
+    {
+      "value": "AAAA=",
+      "expectedHex": null
+    },
+    {
+      "value": "AA AA",
+      "expectedHex": null
+    },
+    {
+      "value": "AéA",
+      "expectedHex": null
+    },
+    {
+      "value": "+",
+      "expectedHex": null
+    }
+  ]
+}

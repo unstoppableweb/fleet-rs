@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "type": "single-repo",
+  "repoPath": "@HOME@/code/alpha",
+  "repos": [],
+  "alwaysShow": true,
+  "someFutureField": {
+    "x": 1
+  },
+  "defaultPluginSelections": {
+    "collectionIds": [],
+    "skillRefs": [],
+    "mcpServerRefs": [],
+    "pluginRefs": [
+      {
+        "marketplaceId": "example-market",
+        "pluginName": "helper"
+      },
+      {
+        "marketplaceId": "example-market",
+        "pluginName": "escapes"
+      }
+    ]
+  }
+}

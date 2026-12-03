@@ -1,0 +1,11 @@
+---
+source: crates/fleet-protocol/tests/integration/wire.rs
+expression: "lines.join(\"\\n\")"
+---
+{"method":"get_account_proxy"}
+{"method":"set_account_proxy","params":{"url":"http://127.0.0.1:8317","key":"env:CPA_KEY"}}
+{"method":"set_account_proxy","params":{"url":"https://cpa.example.com"}}
+{"method":"test_account_proxy"}
+{"method":"remove_account_proxy"}
+{"type":"account_proxy","data":null}
+{"type":"account_proxy_result","data":{"check":{"ok":false,"failure":"unauthorized","status":401,"version":"6.1.0","models":[{"id":"claude-sonnet-4-5","owned_by":"anthropic"},{"id":"gpt-5"}],"checked_at":1700000000000,"elapsed_ms":42,"message":"the proxy rejected the client key"},"proxy":{"name":"cpa","url":"http://127.0.0.1:8317","key":"env:CPA_KEY","source":"store","routes":["claude"],"check":{"ok":false,"failure":"unauthorized","status":401,"version":"6.1.0","models":[{"id":"claude-sonnet-4-5","owned_by":"anthropic"},{"id":"gpt-5"}],"checked_at":1700000000000,"elapsed_ms":42,"message":"the proxy rejected the client key"}}}}

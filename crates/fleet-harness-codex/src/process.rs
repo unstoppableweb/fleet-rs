@@ -1,0 +1,871 @@
+//! Spawning real `codex app-server` processes through `fleet-proc`.
+
+use std::collections::BTreeSet;
+use std::ffi::OsString;
+use std::fmt;
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use fleet_core::model::PermissionMode;
+use fleet_harness::EnvInherit;
+use fleet_harness::endpoint::{GatewayEnvNames, RESERVED_CODEX_ENV_NAMES};
+use fleet_proc::{Child, EnvPolicy, SAFE_ENV_ALLOWLIST, ShutdownLadder, SpawnSpec, Supervisor};
+
+use crate::connection::{Connection, ConnectionConfig, ExitProbe};
+use crate::error::CodexError;
+
+/// Exact names the app-server process inherits on top of
+/// [`SAFE_ENV_ALLOWLIST`] under [`EnvScope::Minimal`].
+///
+/// * Proxy variables (both spellings): Codex reaches the model API through
+///   corporate proxies; without them the process cannot connect at all.
+/// * `SSL_CERT_FILE` / `SSL_CERT_DIR`: custom CA bundles for TLS-intercepting
+///   proxies (`CODEX_CA_CERTIFICATE` is covered by the `CODEX_` prefix).
+/// * `XDG_*` base directories: commands the agent runs (git, cargo, ...) find
+///   the user's tool configuration there.
+pub const CODEX_ENV_NAMES: &[&str] = &[
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "ALL_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+    "all_proxy",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_STATE_HOME",
+];
+
+/// Name prefixes inherited under [`EnvScope::Minimal`]: `OPENAI_*` (API key,
+/// base URL, organization: the key-based login path) and `CODEX_*`
+/// (`CODEX_HOME`, CA bundle, sandbox switches).
+pub const CODEX_ENV_PREFIXES: &[&str] = &["OPENAI_", "CODEX_"];
+
+/// How much of the daemon's environment an app-server process inherits.
+///
+/// Part of the process identity: pooled processes are shared, so sessions
+/// with different policies must not share one (a session that asked for
+/// `Minimal` must never run on a process that inherited everything).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub enum EnvScope {
+    /// [`SAFE_ENV_ALLOWLIST`] + [`CODEX_ENV_NAMES`] + [`CODEX_ENV_PREFIXES`].
+    #[default]
+    Minimal,
+    /// `Minimal` plus these exact names (sorted, deduplicated, non-empty).
+    MinimalPlus(Vec<String>),
+    /// The daemon's full environment.
+    All,
+}
+
+impl From<&EnvInherit> for EnvScope {
+    fn from(inherit: &EnvInherit) -> Self {
+        match inherit {
+            EnvInherit::Minimal => Self::Minimal,
+            EnvInherit::MinimalPlus(extra) => {
+                let mut extra = extra.clone();
+                extra.sort();
+                extra.dedup();
+                extra.retain(|n| !n.is_empty());
+                if extra.is_empty() {
+                    Self::Minimal
+                } else {
+                    Self::MinimalPlus(extra)
+                }
+            }
+            EnvInherit::All => Self::All,
+        }
+    }
+}
+
+impl EnvScope {
+    /// The base environment policy for a spawn (before explicit edits).
+    ///
+    /// Prefix matches are resolved against the daemon's environment now, so
+    /// the policy is a plain name allowlist.
+    pub(crate) fn base_policy(&self) -> EnvPolicy {
+        match self.allowed_names(std::env::vars_os().map(|(name, _)| name)) {
+            Some(names) => EnvPolicy::allowlist(names),
+            None => EnvPolicy::inherit(),
+        }
+    }
+
+    /// The variable names to copy from an environment holding `present`, or
+    /// `None` for "inherit everything".
+    fn allowed_names(&self, present: impl Iterator<Item = OsString>) -> Option<Vec<OsString>> {
+        let extra: &[String] = match self {
+            Self::All => return None,
+            Self::Minimal => &[],
+            Self::MinimalPlus(extra) => extra,
+        };
+        let mut allowed: Vec<OsString> = SAFE_ENV_ALLOWLIST
+            .iter()
+            .chain(CODEX_ENV_NAMES)
+            .map(OsString::from)
+            .chain(extra.iter().map(OsString::from))
+            .collect();
+        allowed.extend(present.filter(|name| {
+            let n = name.to_string_lossy();
+            CODEX_ENV_PREFIXES.iter().any(|p| n.starts_with(p))
+        }));
+        Some(allowed)
+    }
+}
+
+/// Immutable identity of an app-server process: processes are shared only
+/// between sessions with an equal profile.
+///
+/// The permission mode is part of the identity: the daemon holds a harness
+/// process to the lowest autonomy of every thread it has served (ARCHITECTURE
+/// section 4, "Reach"), so a `plan` thread sharing a process with
+/// `full_access` threads would lower them all. Each mode gets its own
+/// processes.
+///
+/// `config_overrides` are `-c key=value` pairs (values are TOML literals) and
+/// `env` entries set (`Some`) or remove (`None`) a variable. Both are
+/// canonicalized (sorted, last write wins) so equal intent compares equal.
+/// The [`EnvScope`] is part of the identity. `Debug` shows keys only: values
+/// may be credentials.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct SpawnProfile {
+    binary: OsString,
+    mode: PermissionMode,
+    config_overrides: Vec<(String, String)>,
+    env: Vec<(String, Option<String>)>,
+    session_assignments: BTreeSet<String>,
+    env_scope: EnvScope,
+}
+
+impl SpawnProfile {
+    /// Builds a canonical profile for threads opened in `mode`.
+    #[must_use]
+    pub fn new(
+        binary: impl Into<OsString>,
+        mode: PermissionMode,
+        config_overrides: impl IntoIterator<Item = (String, String)>,
+        env: impl IntoIterator<Item = (String, Option<String>)>,
+    ) -> Self {
+        Self {
+            binary: binary.into(),
+            mode,
+            config_overrides: canonicalize(config_overrides),
+            env: canonicalize(env),
+            session_assignments: BTreeSet::new(),
+            env_scope: EnvScope::default(),
+        }
+    }
+
+    /// Sets how much of the daemon's environment the process inherits.
+    #[must_use]
+    pub fn with_env_scope(mut self, scope: EnvScope) -> Self {
+        self.env_scope = scope;
+        self
+    }
+
+    /// The inherited-environment policy.
+    #[must_use]
+    pub fn env_scope(&self) -> &EnvScope {
+        &self.env_scope
+    }
+
+    /// The program to run.
+    #[must_use]
+    pub fn binary(&self) -> &OsString {
+        &self.binary
+    }
+
+    /// The permission mode every thread on these processes is opened in.
+    #[must_use]
+    pub fn mode(&self) -> PermissionMode {
+        self.mode
+    }
+
+    /// `-c` overrides, sorted by key.
+    #[must_use]
+    pub fn config_overrides(&self) -> &[(String, String)] {
+        &self.config_overrides
+    }
+
+    /// Environment edits, sorted by key.
+    #[must_use]
+    pub fn env(&self) -> &[(String, Option<String>)] {
+        &self.env
+    }
+
+    pub(crate) fn with_session_env(mut self, edits: Vec<(String, Option<String>)>) -> Self {
+        if !edits.is_empty() {
+            let edits = canonicalize(edits);
+            self.session_assignments.extend(
+                edits
+                    .iter()
+                    .filter_map(|(name, value)| value.as_ref().map(|_| name.clone())),
+            );
+            self.env = canonicalize(self.env.into_iter().chain(edits));
+        }
+        self
+    }
+
+    pub(crate) fn with_env_removals(mut self, names: &BTreeSet<String>) -> Self {
+        if !names.is_empty() {
+            self.env = canonicalize(
+                self.env.into_iter().chain(
+                    names
+                        .iter()
+                        .filter(|name| {
+                            !RESERVED_CODEX_ENV_NAMES.contains(&name.as_str())
+                                && !self.session_assignments.contains(*name)
+                        })
+                        .map(|name| (name.clone(), None)),
+                ),
+            );
+        }
+        self
+    }
+}
+
+/// Sorts by key keeping the last value written for each key.
+fn canonicalize<V>(pairs: impl IntoIterator<Item = (String, V)>) -> Vec<(String, V)> {
+    let mut map = std::collections::BTreeMap::new();
+    for (k, v) in pairs {
+        map.insert(k, v);
+    }
+    map.into_iter().collect()
+}
+
+impl fmt::Debug for SpawnProfile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SpawnProfile")
+            .field("binary", &self.binary)
+            .field("mode", &self.mode)
+            .field(
+                "config_override_keys",
+                &self
+                    .config_overrides
+                    .iter()
+                    .map(|(k, _)| k.as_str())
+                    .collect::<Vec<_>>(),
+            )
+            .field(
+                "env_keys",
+                &self.env.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
+            )
+            .field("env_scope", &self.env_scope)
+            .field("session_assignment_count", &self.session_assignments.len())
+            .finish()
+    }
+}
+
+/// A started app-server process the pool can share.
+#[derive(Debug)]
+pub struct Process {
+    /// The initialized connection.
+    pub connection: Connection,
+    /// How to stop the process.
+    pub control: Box<dyn ProcessControl>,
+}
+
+impl Process {
+    /// Closes the connection (sessions see an orderly shutdown, the child's
+    /// stdin reaches EOF) and stops the process.
+    pub async fn shutdown(&self) -> Result<(), CodexError> {
+        self.connection.close(crate::connection::SHUTDOWN_REASON);
+        self.control.shutdown().await
+    }
+}
+
+/// Stops a process.
+#[async_trait]
+pub trait ProcessControl: Send + Sync + fmt::Debug {
+    /// Stops the process (stdin EOF → SIGTERM → SIGKILL).
+    /// Returns success only after termination is confirmed.
+    async fn shutdown(&self) -> Result<(), CodexError>;
+}
+
+/// Starts app-server processes for the pool.
+#[async_trait]
+pub trait Connector: Send + Sync + 'static {
+    /// Starts a process for `profile` and completes the handshake.
+    async fn connect(&self, profile: &SpawnProfile) -> Result<Process, CodexError>;
+
+    /// Starts a process with the current removals. An OS connector applies
+    /// them at each synchronous start, not just before the handshake.
+    async fn connect_with_env_removals(
+        &self,
+        profile: &SpawnProfile,
+        removals: Option<&GatewayEnvNames>,
+    ) -> Result<Process, CodexError> {
+        if let Some(removals) = removals {
+            let profile = profile.clone().with_env_removals(&removals.read());
+            self.connect(&profile).await
+        } else {
+            self.connect(profile).await
+        }
+    }
+}
+
+/// The production [`Connector`]: `codex app-server` under a [`Supervisor`].
+#[derive(Debug, Clone)]
+pub struct SpawnConnector {
+    supervisor: Supervisor,
+    connection: ConnectionConfig,
+    ladder: ShutdownLadder,
+}
+
+impl SpawnConnector {
+    /// A connector spawning through `supervisor`.
+    #[must_use]
+    pub fn new(supervisor: Supervisor, connection: ConnectionConfig) -> Self {
+        Self {
+            supervisor,
+            connection,
+            ladder: ShutdownLadder::default()
+                .grace_stdin(Duration::from_secs(2))
+                .grace_term(Duration::from_secs(2)),
+        }
+    }
+}
+
+/// The supervisor label of every `codex app-server` fleet starts. A
+/// restarted daemon finds the ones its orphan sweep found still running by it (see
+/// [`crate::CodexConfig::swept_app_servers`]).
+pub const APP_SERVER_LABEL: &str = "codex app-server";
+
+#[async_trait]
+impl Connector for SpawnConnector {
+    async fn connect(&self, profile: &SpawnProfile) -> Result<Process, CodexError> {
+        self.connect_with_env_removals(profile, None).await
+    }
+
+    async fn connect_with_env_removals(
+        &self,
+        profile: &SpawnProfile,
+        removals: Option<&GatewayEnvNames>,
+    ) -> Result<Process, CodexError> {
+        let program = profile.binary().to_string_lossy().into_owned();
+        let mut spec = SpawnSpec::new(profile.binary())
+            .arg("app-server")
+            .label(APP_SERVER_LABEL)
+            .env(profile.env_scope().base_policy());
+        for (key, value) in profile.config_overrides() {
+            spec = spec.arg("-c").arg(format!("{key}={value}"));
+        }
+        for (key, value) in profile.env() {
+            spec = match value {
+                Some(value) => spec.set_env(key, value),
+                None => spec.remove_env(key),
+            };
+        }
+        let protected: Vec<_> = RESERVED_CODEX_ENV_NAMES
+            .iter()
+            .copied()
+            .chain(profile.session_assignments.iter().map(String::as_str))
+            .collect();
+        let mut child = self
+            .supervisor
+            .spawn_with_env_removals(spec, removals.map(Arc::as_ref), &protected)
+            .map_err(|e| CodexError::Launch {
+                program: program.clone(),
+                message: e.to_string(),
+            })?;
+        let (Some(stdin), Some(stdout)) = (child.take_stdin(), child.take_stdout()) else {
+            return Err(CodexError::Launch {
+                program,
+                message: "child has no stdio pipes".to_owned(),
+            });
+        };
+        let child = Arc::new(child);
+        let probe: Arc<dyn ExitProbe> = Arc::new(ChildProbe(Arc::clone(&child)));
+        let connection =
+            Connection::connect(stdout, stdin, self.connection.clone(), Some(probe)).await?;
+        Ok(Process {
+            connection,
+            control: Box::new(ChildControl {
+                child,
+                ladder: self.ladder,
+            }),
+        })
+    }
+}
+
+#[derive(Debug)]
+struct ChildProbe(Arc<Child>);
+
+#[async_trait]
+impl ExitProbe for ChildProbe {
+    fn pid(&self) -> Option<u32> {
+        Some(self.0.pid())
+    }
+
+    async fn describe(&self) -> String {
+        let status = tokio::time::timeout(Duration::from_secs(1), self.0.wait()).await;
+        let status = match status {
+            Ok(Ok(status)) => format!("exit {status}"),
+            Ok(Err(err)) => format!("exit unknown ({err})"),
+            Err(_) => "still running".to_owned(),
+        };
+        let tail = self.0.stderr_tail();
+        let tail = tail.trim();
+        if tail.is_empty() {
+            return status;
+        }
+        // Keep the last ~1 KiB, on a char boundary.
+        let mut cut = tail.len().saturating_sub(1024);
+        while !tail.is_char_boundary(cut) {
+            cut += 1;
+        }
+        format!("{status}; stderr: …{}", &tail[cut..])
+    }
+}
+
+#[derive(Debug)]
+struct ChildControl {
+    child: Arc<Child>,
+    ladder: ShutdownLadder,
+}
+
+#[async_trait]
+impl ProcessControl for ChildControl {
+    async fn shutdown(&self) -> Result<(), CodexError> {
+        // The connection's writer task owns the child's stdin and drops it
+        // when the connection closes (the caller closes it first), which is
+        // the polite "please exit" for a stdio server. `Child::shutdown` only
+        // waits for that EOF when it still holds the pipe, so wait here.
+        let result = match tokio::time::timeout(self.ladder.grace_stdin, self.child.wait()).await {
+            Ok(result) => result.map(|_| ()),
+            Err(_) => self.child.shutdown(self.ladder).await.map(|_| ()),
+        };
+        result.map_err(|err| CodexError::Shutdown(err.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn profiles_are_canonical() {
+        let a = SpawnProfile::new(
+            "codex",
+            PermissionMode::Ask,
+            [
+                ("b".to_owned(), "1".to_owned()),
+                ("a".to_owned(), "2".to_owned()),
+            ],
+            [
+                ("Z".to_owned(), Some("z".to_owned())),
+                ("Y".to_owned(), None),
+            ],
+        );
+        let b = SpawnProfile::new(
+            "codex",
+            PermissionMode::Ask,
+            [
+                ("a".to_owned(), "2".to_owned()),
+                ("b".to_owned(), "0".to_owned()),
+                ("b".to_owned(), "1".to_owned()),
+            ],
+            [
+                ("Y".to_owned(), None),
+                ("Z".to_owned(), Some("z".to_owned())),
+            ],
+        );
+        assert_eq!(a, b);
+        let c = SpawnProfile::new("codex2", PermissionMode::Ask, [], []);
+        assert_ne!(a, c);
+    }
+
+    /// The daemon holds a process to the lowest mode it served,
+    /// so threads opened in different modes must never share one.
+    #[test]
+    fn the_permission_mode_is_part_of_the_profile_identity() {
+        let profile = |mode| {
+            SpawnProfile::new(
+                "codex",
+                mode,
+                [("model".to_owned(), "\"gpt\"".to_owned())],
+                [],
+            )
+        };
+        let plan = profile(PermissionMode::Plan);
+        let full = profile(PermissionMode::FullAccess);
+        assert_ne!(plan, full);
+        assert_eq!(full, profile(PermissionMode::FullAccess));
+        assert_eq!(full.mode(), PermissionMode::FullAccess);
+        let set: std::collections::HashSet<_> = [plan, full].into_iter().collect();
+        assert_eq!(set.len(), 2);
+    }
+
+    #[test]
+    fn debug_never_shows_values() {
+        let p = SpawnProfile::new(
+            "codex",
+            PermissionMode::Ask,
+            [(
+                "model_providers.x.http_headers.Authorization".to_owned(),
+                "\"Bearer hunter2\"".to_owned(),
+            )],
+            [("KEY".to_owned(), Some("hunter3".to_owned()))],
+        );
+        let dbg = format!("{p:?}");
+        assert!(!dbg.contains("hunter"));
+        assert!(dbg.contains("http_headers.Authorization") && dbg.contains("KEY"));
+    }
+
+    #[test]
+    fn minimal_scope_allows_safe_codex_proxy_and_prefixed_names_only() {
+        let present = [
+            "PATH",
+            "HOME",
+            "OPENAI_API_KEY",
+            "CODEX_HOME",
+            "HTTPS_proxy",
+            "https_proxy",
+            "SSL_CERT_FILE",
+            "AWS_SECRET_ACCESS_KEY",
+            "ANTHROPIC_API_KEY",
+            "GITHUB_TOKEN",
+            "FLEET_ADMIN_TOKEN",
+            "SSH_AUTH_SOCK",
+            "MY_OPENAI_THING",
+        ]
+        .map(OsString::from);
+        let allowed = |scope: &EnvScope| -> Vec<String> {
+            let mut names: Vec<String> = scope
+                .allowed_names(present.iter().cloned())
+                .expect("a name list")
+                .into_iter()
+                .map(|n| n.to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names.dedup();
+            names
+        };
+        let minimal = allowed(&EnvScope::Minimal);
+        for name in [
+            "PATH",
+            "HOME",
+            "OPENAI_API_KEY",
+            "CODEX_HOME",
+            "https_proxy",
+            "SSL_CERT_FILE",
+        ] {
+            assert!(
+                minimal.iter().any(|n| n == name),
+                "{name} must be inherited"
+            );
+        }
+        // Other providers' keys, fleet's own secrets and ambient credentials
+        // stay out; so does a name that merely contains a prefix.
+        for name in [
+            "AWS_SECRET_ACCESS_KEY",
+            "ANTHROPIC_API_KEY",
+            "GITHUB_TOKEN",
+            "FLEET_ADMIN_TOKEN",
+            "SSH_AUTH_SOCK",
+            "MY_OPENAI_THING",
+        ] {
+            // The allowlist is a name list: an unlisted name is never copied.
+            assert!(
+                !minimal.iter().any(|n| n == name),
+                "{name} must not be inherited"
+            );
+        }
+        // `MinimalPlus` adds exactly the named variables.
+        let plus = allowed(&EnvScope::MinimalPlus(vec!["SSH_AUTH_SOCK".into()]));
+        assert!(plus.iter().any(|n| n == "SSH_AUTH_SOCK"));
+        assert!(!plus.iter().any(|n| n == "GITHUB_TOKEN"));
+        // `All` is "no allowlist at all".
+        assert!(
+            EnvScope::All
+                .allowed_names(present.iter().cloned())
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn env_scope_is_part_of_the_profile_identity() {
+        let base = SpawnProfile::new("codex", PermissionMode::Ask, [], []);
+        assert_eq!(
+            base,
+            SpawnProfile::new("codex", PermissionMode::Ask, [], [])
+                .with_env_scope(EnvScope::Minimal)
+        );
+        assert_ne!(
+            base,
+            SpawnProfile::new("codex", PermissionMode::Ask, [], []).with_env_scope(EnvScope::All)
+        );
+        let mut h = std::collections::HashSet::new();
+        h.insert(base.clone());
+        assert!(!h.contains(&base.clone().with_env_scope(EnvScope::All)));
+    }
+
+    #[cfg(unix)]
+    mod spawn {
+        use std::os::unix::fs::PermissionsExt;
+        use std::path::Path;
+
+        use super::super::*;
+
+        /// Runs a freshly written script once, so its first exec is not inside a
+        /// timed call, retrying while another test's fork still holds it open for
+        /// writing (Linux ETXTBSY, errno 26). The script answers `__warm_up__` at once.
+        fn warm_up(path: &Path) {
+            for _ in 0..500 {
+                match std::process::Command::new(path).arg("__warm_up__").status() {
+                    Err(e) if e.raw_os_error() == Some(26) => {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    status => {
+                        assert!(status.is_ok(), "{}: {status:?}", path.display());
+                        return;
+                    }
+                }
+            }
+            panic!("{} stayed busy (ETXTBSY) for 5 s", path.display());
+        }
+
+        /// Writes an executable fake `codex` that performs the handshake
+        /// (the first request id is always 1) and then runs `tail`.
+        fn fake_codex(dir: &Path, tail: &str) -> std::path::PathBuf {
+            let path = dir.join("codex");
+            let script = format!(
+                "#!/bin/sh\n\
+                 [ \"$1\" = __warm_up__ ] && exit 0\n\
+                 echo \"$@\" > \"$FAKE_ARGS\"\n\
+                 echo \"fleet=$FLEET_FAKE_VAR\" >> \"$FAKE_ARGS\"\n\
+                 read line\n\
+                 printf '%s\\n' '{{\"id\":1,\"result\":{{\"userAgent\":\"fake/1\",\"codexHome\":\"/h\"}}}}'\n\
+                 read line\n\
+                 {tail}\n"
+            );
+            std::fs::write(&path, script).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            warm_up(&path);
+            path
+        }
+
+        fn profile(binary: &Path, dir: &Path) -> SpawnProfile {
+            SpawnProfile::new(
+                binary,
+                PermissionMode::Ask,
+                [("model".to_owned(), "\"gpt-x\"".to_owned())],
+                [
+                    (
+                        "FAKE_ARGS".to_owned(),
+                        Some(dir.join("args").display().to_string()),
+                    ),
+                    ("FLEET_FAKE_VAR".to_owned(), Some("hello".to_owned())),
+                ],
+            )
+        }
+
+        fn connector() -> SpawnConnector {
+            SpawnConnector::new(Supervisor::new(), ConnectionConfig::default())
+        }
+
+        #[tokio::test]
+        async fn runs_app_server_with_overrides_and_env_and_shuts_down_on_stdin_eof() {
+            let dir = tempfile::tempdir().unwrap();
+            let done = dir.path().join("done");
+            let binary = fake_codex(
+                dir.path(),
+                &format!("while read line; do :; done; touch '{}'", done.display()),
+            );
+            let process = connector()
+                .connect(&profile(&binary, dir.path()))
+                .await
+                .unwrap();
+            assert_eq!(
+                process.connection.server_info().unwrap().user_agent,
+                "fake/1"
+            );
+            let args = std::fs::read_to_string(dir.path().join("args")).unwrap();
+            assert_eq!(args, "app-server -c model=\"gpt-x\"\nfleet=hello\n");
+
+            // Closing the connection closes stdin; the child sees EOF and
+            // exits on its own (first rung of the ladder).
+            process.connection.close("test");
+            process.control.shutdown().await.unwrap();
+            assert!(done.exists(), "child did not observe stdin EOF");
+        }
+
+        #[tokio::test]
+        async fn child_exit_is_reported_with_status_and_stderr_tail() {
+            let dir = tempfile::tempdir().unwrap();
+            let binary = fake_codex(dir.path(), "echo 'fatal: sqlite is locked' >&2; exit 3");
+            let process = connector()
+                .connect(&profile(&binary, dir.path()))
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(10), process.connection.closed())
+                .await
+                .expect("connection never noticed the exit");
+            let reason = process.connection.closed_reason().unwrap();
+            assert!(reason.contains("exit"), "{reason}");
+            assert!(reason.contains("fatal: sqlite is locked"), "{reason}");
+            assert!(!process.connection.closed_by_shutdown());
+        }
+
+        /// Records only whether the named variables are present.
+        async fn child_env(
+            scope: EnvScope,
+            dir: &Path,
+            name: &str,
+            removals: Option<&GatewayEnvNames>,
+        ) -> String {
+            let out = dir.join("env-out");
+            let binary = fake_codex(
+                dir,
+                &format!(
+                    "printf '%s\\n' \"${{PATH+x}}:${{FLEET_FAKE_VAR+x}}:${{{name}+x}}\" > '{}'; while read line; do :; done",
+                    out.display()
+                ),
+            );
+            let profile = profile(&binary, dir).with_env_scope(scope);
+            let process = connector()
+                .connect_with_env_removals(&profile, removals)
+                .await
+                .unwrap();
+            process.connection.close("test");
+            process.control.shutdown().await.unwrap();
+            std::fs::read_to_string(&out).unwrap()
+        }
+
+        #[tokio::test]
+        async fn gateway_removals_cannot_remove_reserved_process_environment() {
+            use fleet_core::session_credential::{SESSION_CREDENTIAL_ENV, SESSION_HOME_ENV};
+            use fleet_harness::endpoint::CODEX_KEY_ENV;
+
+            let dir = tempfile::tempdir().unwrap();
+            let out = dir.path().join("env-out");
+            let binary = fake_codex(
+                dir.path(),
+                &format!(
+                    "printf '%s\\n' \"${{{SESSION_HOME_ENV}+x}}:${{{SESSION_CREDENTIAL_ENV}+x}}:${{{CODEX_KEY_ENV}+x}}\" > '{out}'; if [ \"${{PATH-}}\" = obvious-fake-value ] && [ \"${{HOME-}}\" = obvious-fake-value ]; then printf '%s\\n' 'path and home preserved' >> '{out}'; fi",
+                    out = out.display()
+                ),
+            );
+            let mut profile = profile(&binary, dir.path());
+            let names = [
+                SESSION_HOME_ENV,
+                SESSION_CREDENTIAL_ENV,
+                CODEX_KEY_ENV,
+                "PATH",
+                "HOME",
+            ];
+            profile.env = canonicalize(
+                profile
+                    .env
+                    .into_iter()
+                    .chain(names.map(|name| (name.to_owned(), Some("obvious-fake-value".into())))),
+            );
+            let removals = GatewayEnvNames::default();
+            removals.write().extend(names.map(str::to_owned));
+            let process = connector()
+                .connect_with_env_removals(&profile, Some(&removals))
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(10), process.connection.closed())
+                .await
+                .expect("the scripted child must exit on its own");
+            assert_eq!(
+                std::fs::read_to_string(out).unwrap(),
+                "x:x:x\npath and home preserved\n"
+            );
+        }
+
+        #[tokio::test]
+        async fn the_child_gets_a_minimal_environment_unless_told_otherwise() {
+            // Any variable of the test process that is on no allowlist.
+            let allowed = EnvScope::Minimal
+                .allowed_names(std::env::vars_os().map(|(k, _)| k))
+                .unwrap();
+            let Some(secret_like) = std::env::vars_os()
+                .map(|(k, _)| k.to_string_lossy().into_owned())
+                .find(|k| {
+                    k.chars().all(|c| c.is_ascii_uppercase() || c == '_')
+                        && !allowed.iter().any(|a| a.to_string_lossy() == *k)
+                })
+            else {
+                return; // a bare environment: nothing to leak
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let minimal = child_env(EnvScope::Minimal, dir.path(), &secret_like, None).await;
+            assert_eq!(minimal, "x:x:\n");
+
+            let dir = tempfile::tempdir().unwrap();
+            let plus = child_env(
+                EnvScope::MinimalPlus(vec![secret_like.clone()]),
+                dir.path(),
+                &secret_like,
+                None,
+            )
+            .await;
+            assert_eq!(plus, "x:x:x\n");
+
+            let dir = tempfile::tempdir().unwrap();
+            let all = child_env(EnvScope::All, dir.path(), &secret_like, None).await;
+            assert_eq!(all, "x:x:x\n");
+
+            let dir = tempfile::tempdir().unwrap();
+            let removals = GatewayEnvNames::default();
+            removals
+                .write()
+                .extend([secret_like.clone(), "FLEET_FAKE_VAR".into()]);
+            let scrubbed =
+                child_env(EnvScope::All, dir.path(), &secret_like, Some(&removals)).await;
+            assert_eq!(scrubbed, "x::\n");
+        }
+
+        #[tokio::test]
+        async fn missing_binary_is_a_launch_error() {
+            let err = connector()
+                .connect(&SpawnProfile::new(
+                    "/nonexistent/fleet-codex",
+                    PermissionMode::Ask,
+                    [],
+                    [],
+                ))
+                .await
+                .unwrap_err();
+            assert!(matches!(err, CodexError::Launch { .. }), "{err:?}");
+        }
+
+        #[tokio::test]
+        async fn a_child_that_never_answers_initialize_fails_the_handshake() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("codex");
+            std::fs::write(
+                &path,
+                "#!/bin/sh\n[ \"$1\" = __warm_up__ ] && exit 0\nsleep 30\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            warm_up(&path);
+            let connector = SpawnConnector::new(
+                Supervisor::new(),
+                ConnectionConfig {
+                    initialize_timeout: Duration::from_millis(200),
+                    ..ConnectionConfig::default()
+                },
+            );
+            let err = connector
+                .connect(&SpawnProfile::new(&path, PermissionMode::Ask, [], []))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    CodexError::Timeout {
+                        method: "initialize"
+                    }
+                ),
+                "{err:?}"
+            );
+        }
+    }
+}

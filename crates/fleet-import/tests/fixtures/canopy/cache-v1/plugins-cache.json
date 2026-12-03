@@ -1,0 +1,32 @@
+{
+  "version": 1,
+  "lastRefreshed": "x",
+  "marketplaces": [
+    {
+      "id": "old-market",
+      "name": "Old Market",
+      "description": "",
+      "sourceType": "github",
+      "sourceUrl": "https://example.test/org/old-market",
+      "installLocation": "/x",
+      "lastUpdated": "x",
+      "pluginCount": 1,
+      "plugins": [
+        {
+          "name": "legacy",
+          "description": "",
+          "version": "0.1",
+          "author": "a",
+          "category": "",
+          "homepage": "",
+          "sourcePath": "./legacy",
+          "marketplaceId": "old-market",
+          "details": null,
+          "externalSource": null,
+          "cachePath": null,
+          "cachedAt": null
+        }
+      ]
+    }
+  ]
+}

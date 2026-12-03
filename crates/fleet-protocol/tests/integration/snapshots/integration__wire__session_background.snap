@@ -1,0 +1,5 @@
+---
+source: crates/fleet-protocol/tests/integration/wire.rs
+expression: "json(&ServerMessage::Event(EventEnvelope\n{\n    sub: SubscriptionId(5), cursor: Cursor { epoch: Epoch(3), seq: 12, },\n    body: EventBody::SessionUpserted(busy),\n}))"
+---
+{"type":"event","data":{"sub":5,"cursor":{"epoch":3,"seq":12},"body":{"type":"session_upserted","data":{"id":"ses_0000000000000000000000030c","root":"ses_0000000000000000000000030c","depth":0,"project_id":"prj_00000000000000000000000104","worktree_id":"wt_00000000000000000000000208","cwd":"/fleet/worktrees/fern-a1b2","harness":{"kind":"claude"},"model":"sonnet","reasoning_effort":"high","speed":"normal","permission_mode":"ask","title":"fix the bug","state":{"state":"idle"},"native":{},"created_at":1700000000000,"last_active_at":1700000000000,"tab_order":3,"hidden":true,"pinned":true,"background":[{"id":"b1","kind":"shell","description":"npm run gate","started_at":1700000000000},{"id":"a1","kind":"agent","description":"Review the diff","started_at":1700000000000,"parent":"b1","agent_type":"reviewer"}]}}}}

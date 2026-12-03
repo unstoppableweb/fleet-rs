@@ -1,0 +1,107 @@
+{
+ "description": "A plan-mode turn that ends with a proposed plan as Codex's own `plan` item (constructed from the app-server schema: PlanThreadItem, PlanDeltaNotification; the stream parser in codex-cli 0.164.0 turns a <proposed_plan> block into this item).",
+ "frames": [
+  {
+   "method": "turn/started",
+   "params": {
+    "threadId": "th-0001",
+    "turn": {
+     "id": "turn-0001",
+     "items": [],
+     "itemsView": "notLoaded",
+     "status": "inProgress",
+     "error": null,
+     "startedAt": 1,
+     "completedAt": null,
+     "durationMs": null
+    }
+   }
+  },
+  {
+   "method": "item/completed",
+   "params": {
+    "threadId": "th-0001",
+    "turnId": "turn-0001",
+    "item": {
+     "type": "userMessage",
+     "id": "um-1",
+     "clientId": null,
+     "content": [
+      {
+       "type": "text",
+       "text": "Plan how to clamp the retry backoff",
+       "text_elements": []
+      }
+     ]
+    },
+    "completedAtMs": 1
+   }
+  },
+  {
+   "method": "item/completed",
+   "params": {
+    "threadId": "th-0001",
+    "turnId": "turn-0001",
+    "item": {
+     "type": "agentMessage",
+     "id": "am-1",
+     "text": "I read src/backoff.rs; the exponent is never clamped.",
+     "phase": null,
+     "memoryCitation": null
+    },
+    "completedAtMs": 2
+   }
+  },
+  {
+   "method": "item/started",
+   "params": {
+    "threadId": "th-0001",
+    "turnId": "turn-0001",
+    "item": {
+     "type": "plan",
+     "id": "plan-1",
+     "text": ""
+    },
+    "startedAtMs": 3
+   }
+  },
+  {
+   "method": "item/plan/delta",
+   "params": {
+    "threadId": "th-0001",
+    "turnId": "turn-0001",
+    "itemId": "plan-1",
+    "delta": "# Clamp retry backoff\n"
+   }
+  },
+  {
+   "method": "item/completed",
+   "params": {
+    "threadId": "th-0001",
+    "turnId": "turn-0001",
+    "item": {
+     "type": "plan",
+     "id": "plan-1",
+     "text": "# Clamp retry backoff\n\n## Key Decisions\n- Cap the delay at 30 s.\n\n## Phase 1: Clamp\n1. Clamp the exponent in `Backoff::next`.\n2. Add a test for attempt 40.\n"
+    },
+    "completedAtMs": 4
+   }
+  },
+  {
+   "method": "turn/completed",
+   "params": {
+    "threadId": "th-0001",
+    "turn": {
+     "id": "turn-0001",
+     "items": [],
+     "itemsView": "notLoaded",
+     "status": "completed",
+     "error": null,
+     "startedAt": 1,
+     "completedAt": 5,
+     "durationMs": 4
+    }
+   }
+  }
+ ]
+}

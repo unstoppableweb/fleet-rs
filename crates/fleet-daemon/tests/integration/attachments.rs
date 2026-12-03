@@ -1,0 +1,893 @@
+//! Attachments end to end through `Kernel::handle` with the fake harness:
+//! files are checked and copied into the session's folder, the transcript
+//! keeps their metadata, refusals leave nothing behind, uploads are staged
+//! and moved, and folders go with the session's stop (uploads) and its
+//! worktree (everything).
+
+#![expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "integration tests: a failed step should panic with its message"
+)]
+
+use crate::test_tempdir as tempfile;
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use fleet_core::attachment::{
+    AttachmentKind, AttachmentRequest, MAX_FILE_BYTES, MAX_PER_MESSAGE, MAX_STAGED_BYTES,
+    MAX_STAGED_PER_SESSION,
+};
+use fleet_core::event::{ContentBlock, Item, ItemBody, Role, TurnInput};
+use fleet_core::model::{HarnessKind, HarnessRef, ProjectSource, Session};
+use fleet_core::{SessionId, WorktreeId};
+use fleet_daemon::ctx::RequestCtx;
+use fleet_daemon::{DaemonConfig, DriverRegistry, Kernel, Paths, ServiceError};
+use fleet_harness::fake::{FakeConfig, FakeDriver};
+use fleet_proc::Supervisor;
+use fleet_protocol::StagedAttachment;
+use fleet_protocol::error::ErrorCode;
+use fleet_protocol::page::PageRequest;
+use fleet_protocol::request::{CreateSession, RequestBody, StopScope};
+use fleet_protocol::response::ResponseBody;
+use tempfile::TempDir;
+
+const WAIT: Duration = Duration::from_secs(20);
+const PNG: [u8; 12] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13];
+/// A turn of ~12 s (the fake splits the echo into 8 chunks).
+const BUSY: &str = "fake:chunks=8,interval_ms=1500";
+
+struct Rig {
+    kernel: Arc<Kernel>,
+    home: PathBuf,
+    /// The person's own files.
+    files: TempDir,
+    /// Turns accepted so far.
+    sent: std::cell::Cell<u64>,
+    _tmp: TempDir,
+}
+
+async fn rig() -> Rig {
+    rig_with_drivers(DriverRegistry::new().with(Arc::new(FakeDriver::new(FakeConfig::default()))))
+        .await
+}
+
+async fn rig_with_drivers(drivers: DriverRegistry) -> Rig {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let home = root.join("fleet");
+    let kernel = fleet_daemon::test_support::open(
+        Paths::new(&home),
+        DaemonConfig::default(),
+        drivers,
+        Supervisor::new(),
+    )
+    .await
+    .expect("kernel opens");
+    Rig {
+        kernel,
+        home,
+        files: TempDir::new().unwrap(),
+        sent: std::cell::Cell::new(0),
+        _tmp: tmp,
+    }
+}
+
+fn create_req(cwd: &Path, agent: Option<&str>) -> CreateSession {
+    CreateSession {
+        speed: None,
+        mcp_servers: None,
+        harness: HarnessRef {
+            kind: HarnessKind::Fake,
+            agent: agent.map(Into::into),
+        },
+        worktree: None,
+        cwd: Some(cwd.to_owned()),
+        model: None,
+        reasoning_effort: None,
+        permission_mode: None,
+        endpoint: None,
+        title: None,
+        no_endpoint: false,
+        plugins: None,
+        disabled_skills: Vec::new(),
+        initial_prompt: None,
+    }
+}
+
+impl Rig {
+    async fn create(&self, agent: Option<&str>) -> Session {
+        self.kernel
+            .sessions
+            .create(
+                &RequestCtx::internal(),
+                create_req(self.files.path(), agent),
+            )
+            .await
+            .expect("create")
+    }
+
+    fn file(&self, name: &str, bytes: &[u8]) -> PathBuf {
+        let path = self.files.path().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path.canonicalize().unwrap()
+    }
+
+    fn dir(&self, session: SessionId) -> PathBuf {
+        self.home.join("attachments").join(session.to_string())
+    }
+
+    /// The files in the session's folder (not `staged/`), sorted.
+    fn stored(&self, session: SessionId) -> Vec<String> {
+        let Ok(entries) = std::fs::read_dir(self.dir(session)) else {
+            return Vec::new();
+        };
+        let mut names: Vec<String> = entries
+            .flatten()
+            .filter(|e| e.path().is_file())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn staged(&self, session: SessionId) -> usize {
+        std::fs::read_dir(self.dir(session).join("staged")).map_or(0, Iterator::count)
+    }
+
+    async fn send(
+        &self,
+        session: SessionId,
+        text: &str,
+        files: impl IntoIterator<Item = AttachmentRequest>,
+    ) -> Result<ResponseBody, ServiceError> {
+        let sent = self
+            .kernel
+            .handle(
+                &RequestCtx::internal(),
+                RequestBody::SendTurn {
+                    if_busy: fleet_protocol::request::SendTurnIfBusy::Queue,
+                    options: fleet_protocol::request::SendOptions::default(),
+                    session,
+                    input: TurnInput::text(text).with_attachments(files),
+                    source_label: None,
+                },
+            )
+            .await;
+        if sent.is_ok() {
+            self.sent.set(self.sent.get() + 1);
+        }
+        sent
+    }
+
+    async fn stage(
+        &self,
+        session: SessionId,
+        name: &str,
+        data: Vec<u8>,
+    ) -> Result<StagedAttachment, ServiceError> {
+        match self
+            .kernel
+            .handle(
+                &RequestCtx::internal(),
+                RequestBody::StageAttachment {
+                    session,
+                    name: name.into(),
+                    data,
+                },
+            )
+            .await?
+        {
+            ResponseBody::AttachmentStaged(staged) => Ok(staged),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    /// Waits until every turn sent so far has ended.
+    async fn wait_idle(&self, session: SessionId) {
+        let start = Instant::now();
+        loop {
+            let stats = self.kernel.sessions.stats();
+            if stats.turns_ended >= self.sent.get() && stats.counters.running == 0 {
+                return;
+            }
+            let state = self.kernel.sessions.get(session).await.unwrap().state;
+            assert!(start.elapsed() < WAIT, "turn did not end: {state:?}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    async fn user_items(&self, session: SessionId) -> Vec<Vec<ContentBlock>> {
+        let page = self
+            .kernel
+            .sessions
+            .transcript(
+                session,
+                PageRequest {
+                    limit: 100,
+                    after: None,
+                },
+            )
+            .await
+            .unwrap();
+        page.items
+            .into_iter()
+            .filter_map(|item: Item| match item.body {
+                ItemBody::Message {
+                    role: Role::User,
+                    content,
+                } => Some(content),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+fn invalid(result: Result<ResponseBody, ServiceError>, says: &str) {
+    let error = result.expect_err("refused");
+    assert_eq!(error.code, ErrorCode::InvalidRequest, "{error:?}");
+    assert!(
+        error.message.contains(says),
+        "{:?} lacks {says:?}",
+        error.message
+    );
+}
+
+#[tokio::test]
+async fn initial_prompt_checks_references_and_copies_files_before_dispatch() {
+    let rig = rig().await;
+    let protected = rig.home.join("synthetic-protected");
+    std::fs::write(&protected, b"fixture").unwrap();
+    let mut request = create_req(rig.files.path(), None);
+    request.initial_prompt = Some(TurnInput::blocks(vec![ContentBlock::resource(format!(
+        "file://{}",
+        protected.display()
+    ))]));
+    let result = rig
+        .kernel
+        .sessions
+        .create(&RequestCtx::internal(), request.clone())
+        .await;
+    assert!(result.is_err_and(|error| error.code == ErrorCode::InvalidRequest));
+    assert_eq!(rig.kernel.sessions.stats().counters.total, 0);
+    assert_eq!(rig.kernel.sessions.stats().item_upserts, 0);
+
+    let ordinary = rig.file("ordinary.txt", b"synthetic attachment");
+    request.initial_prompt = Some(
+        TurnInput::text("synthetic first turn")
+            .with_attachments([AttachmentRequest::new(ordinary)]),
+    );
+    let session = rig
+        .kernel
+        .sessions
+        .create(&RequestCtx::internal(), request)
+        .await
+        .unwrap();
+    rig.sent.set(1);
+    rig.wait_idle(session.id).await;
+    assert_eq!(rig.stored(session.id), ["ordinary.txt"]);
+    assert!(
+        rig.user_items(session.id)
+            .await
+            .iter()
+            .flatten()
+            .any(|block| block.as_attachment().is_some())
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn process_files_do_not_become_attachments() {
+    let rig = rig().await;
+    let session = rig.create(None).await;
+    let result = rig
+        .send(
+            session.id,
+            "synthetic",
+            [AttachmentRequest::new("/proc/self/comm")],
+        )
+        .await;
+    invalid(result, "filesystem");
+    assert_eq!(rig.stored(session.id), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn initial_copies_follow_the_provider_dispatch_disposition() {
+    let rig = rig().await;
+    let source = rig.file("note", b"synthetic");
+    for (agent, keep) in [
+        ("fake:ambiguous_implement=2", true),
+        ("fake:busy_implement=1", false),
+    ] {
+        let mut request = create_req(rig.files.path(), Some(agent));
+        request.initial_prompt = Some(
+            TurnInput::text(fleet_core::plan::IMPLEMENT_PROMPT)
+                .with_attachments([AttachmentRequest::new(&source)]),
+        );
+        let session = rig
+            .kernel
+            .sessions
+            .create(&RequestCtx::internal(), request)
+            .await
+            .unwrap();
+        assert_eq!(rig.dir(session.id).join("note").is_file(), keep);
+    }
+}
+
+#[tokio::test]
+async fn attached_files_are_copied_and_the_transcript_keeps_their_metadata() {
+    let r = rig().await;
+    let s = r.create(None).await;
+    let shot = r.file("Screen Shot 1.png", &PNG);
+    let notes = r.file("notes.md", b"# todo\n");
+    r.send(
+        s.id,
+        "look at these",
+        [
+            AttachmentRequest::new(&shot),
+            AttachmentRequest::new(&notes),
+        ],
+    )
+    .await
+    .expect("sent");
+    r.wait_idle(s.id).await;
+
+    // Copies with Canopy's safe names, byte for byte; the originals stay.
+    assert_eq!(r.stored(s.id), ["notes.md", "screen-shot-1.png"]);
+    let dir = r.dir(s.id).canonicalize().unwrap();
+    assert_eq!(std::fs::read(dir.join("screen-shot-1.png")).unwrap(), PNG);
+    assert!(shot.exists() && notes.exists());
+
+    // The user item: the text, then each attached block with the daemon's
+    // metadata, pointing at the copy.
+    let users = r.user_items(s.id).await;
+    let content = users.last().expect("a user item");
+    assert_eq!(
+        content[0],
+        ContentBlock::Text {
+            text: "look at these".into()
+        }
+    );
+    let attached: Vec<_> = content
+        .iter()
+        .filter_map(ContentBlock::as_attachment)
+        .collect();
+    assert_eq!(attached.len(), 2);
+    let (path, image) = attached[0];
+    assert_eq!(Path::new(path), dir.join("screen-shot-1.png"));
+    assert_eq!(
+        (
+            image.name.as_str(),
+            image.kind,
+            image.mime.as_str(),
+            image.size
+        ),
+        ("Screen Shot 1.png", AttachmentKind::Image, "image/png", 12)
+    );
+    let (_, file) = attached[1];
+    assert_eq!(
+        (file.name.as_str(), file.kind, file.mime.as_str(), file.size),
+        ("notes.md", AttachmentKind::File, "text/markdown", 7)
+    );
+
+    // The same name again gets a suffix; a sent copy can be attached again
+    // without another copy.
+    r.send(
+        s.id,
+        "again",
+        [
+            AttachmentRequest::new(&notes),
+            AttachmentRequest::new(dir.join("notes.md")),
+        ],
+    )
+    .await
+    .expect("sent");
+    r.wait_idle(s.id).await;
+    assert_eq!(
+        r.stored(s.id),
+        ["notes-2.md", "notes.md", "screen-shot-1.png"]
+    );
+}
+
+#[tokio::test]
+async fn files_that_cannot_be_attached_are_refused_and_nothing_is_left() {
+    let r = rig().await;
+    let s = r.create(None).await;
+    let ok = r.file("ok.txt", b"fine");
+    let folder = r.files.path().join("folder");
+    std::fs::create_dir(&folder).unwrap();
+    let one = |path: PathBuf| [AttachmentRequest::new(&ok), AttachmentRequest::new(path)];
+
+    invalid(r.send(s.id, "x", one(folder.clone())).await, "is a folder");
+    invalid(
+        r.send(s.id, "x", one(PathBuf::from("relative.txt"))).await,
+        "must be absolute",
+    );
+    invalid(
+        r.send(s.id, "x", one(r.files.path().join("missing.txt")))
+            .await,
+        "cannot attach",
+    );
+    // fleet's own data: the database, another session's folder.
+    invalid(
+        r.send(s.id, "x", one(r.home.join("fleet.db"))).await,
+        "fleet's data folder",
+    );
+    // A link to a folder is a folder.
+    #[cfg(unix)]
+    {
+        let link = r.files.path().join("link-to-folder");
+        std::os::unix::fs::symlink(&folder, &link).unwrap();
+        invalid(r.send(s.id, "x", one(link)).await, "is a folder");
+    }
+    // Over the per-file limit (a sparse file).
+    let big = r.files.path().join("big.bin");
+    std::fs::File::create(&big)
+        .unwrap()
+        .set_len(MAX_FILE_BYTES + 1)
+        .unwrap();
+    invalid(r.send(s.id, "x", one(big)).await, "at most 32.0 MB");
+    // Too many.
+    let many = (0..=MAX_PER_MESSAGE).map(|_| AttachmentRequest::new(&ok));
+    invalid(r.send(s.id, "x", many).await, "at most 10");
+    // Metadata only the daemon sets.
+    let forged = RequestBody::SendTurn {
+        if_busy: fleet_protocol::request::SendTurnIfBusy::Queue,
+        options: fleet_protocol::request::SendOptions::default(),
+        session: s.id,
+        input: TurnInput::blocks(vec![ContentBlock::attached(
+            "/etc/hosts",
+            fleet_core::attachment::Attachment {
+                name: "hosts".into(),
+                kind: AttachmentKind::File,
+                mime: "text/plain".into(),
+                size: 1,
+            },
+        )]),
+        source_label: None,
+    };
+    invalid(
+        r.kernel.handle(&RequestCtx::internal(), forged).await,
+        "set by the daemon",
+    );
+
+    // Every refusal removed the copy of `ok.txt` it had made.
+    assert!(r.stored(s.id).is_empty(), "{:?}", r.stored(s.id));
+    assert_eq!(r.user_items(s.id).await.len(), 0);
+
+    // A link to a file attaches the file it points at.
+    #[cfg(unix)]
+    {
+        let link = r.files.path().join("link.txt");
+        std::os::unix::fs::symlink(&ok, &link).unwrap();
+        r.send(s.id, "x", [AttachmentRequest::new(link)])
+            .await
+            .expect("sent");
+        r.wait_idle(s.id).await;
+        assert_eq!(r.stored(s.id), ["ok.txt"]);
+    }
+}
+
+#[tokio::test]
+async fn uploads_are_staged_then_moved_when_sent() {
+    let r = rig().await;
+    let s = r.create(None).await;
+    let staged = r
+        .stage(s.id, "Screenshot 2026-11-04 at 10.00.00.png", PNG.to_vec())
+        .await
+        .expect("staged");
+    assert_eq!(staged.attachment.kind, AttachmentKind::Image);
+    assert_eq!(
+        staged.attachment.name,
+        "Screenshot 2026-11-04 at 10.00.00.png"
+    );
+    assert!(
+        staged
+            .path
+            .ends_with("staged/screenshot-2026-11-04-at-10-00-00.png")
+    );
+    assert_eq!(r.staged(s.id), 1);
+
+    r.send(
+        s.id,
+        "",
+        [AttachmentRequest::new(&staged.path).named(staged.attachment.name.as_str())],
+    )
+    .await
+    .expect("sent");
+    r.wait_idle(s.id).await;
+    assert_eq!(r.staged(s.id), 0);
+    assert_eq!(r.stored(s.id), ["screenshot-2026-11-04-at-10-00-00.png"]);
+    let users = r.user_items(s.id).await;
+    let (_, meta) = users[0]
+        .iter()
+        .find_map(ContentBlock::as_attachment)
+        .unwrap();
+    assert_eq!(meta.name, "Screenshot 2026-11-04 at 10.00.00.png");
+
+    // Limits: empty, too large, too many waiting.
+    let err = r.stage(s.id, "a.png", Vec::new()).await.unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidRequest);
+    let err = r
+        .stage(s.id, "a.png", vec![0; MAX_STAGED_BYTES + 1])
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidRequest);
+    for n in 0..MAX_STAGED_PER_SESSION {
+        r.stage(s.id, &format!("{n}.png"), PNG.to_vec())
+            .await
+            .expect("staged");
+    }
+    let err = r
+        .stage(s.id, "one-more.png", PNG.to_vec())
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::Conflict);
+    // An unknown session cannot stage.
+    let err = r
+        .stage(SessionId::new(), "a.png", PNG.to_vec())
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::NotFound);
+}
+
+#[tokio::test]
+async fn a_refused_turn_undoes_its_copies_and_keeps_its_uploads() {
+    let r = rig().await;
+    let s = r.create(Some(BUSY)).await;
+    r.send(s.id, "go", []).await.expect("first turn");
+    let staged = r.stage(s.id, "shot.png", PNG.to_vec()).await.unwrap();
+    let file = r.file("a.txt", b"a");
+    let refused = r
+        .send(
+            s.id,
+            "while busy",
+            [
+                AttachmentRequest::new(&file),
+                AttachmentRequest::new(&staged.path),
+            ],
+        )
+        .await
+        .expect_err("busy");
+    assert_eq!(refused.code, ErrorCode::Conflict);
+    assert!(r.stored(s.id).is_empty(), "{:?}", r.stored(s.id));
+    assert_eq!(r.staged(s.id), 1, "the upload is back in staged/");
+    assert!(staged.path.exists());
+}
+
+#[tokio::test]
+async fn stopping_discards_unsent_uploads_but_keeps_sent_files() {
+    let r = rig().await;
+    let s = r.create(None).await;
+    let file = r.file("keep.txt", b"keep");
+    r.send(s.id, "x", [AttachmentRequest::new(&file)])
+        .await
+        .unwrap();
+    r.wait_idle(s.id).await;
+    r.stage(s.id, "never-sent.png", PNG.to_vec()).await.unwrap();
+    r.kernel
+        .handle(
+            &RequestCtx::internal(),
+            RequestBody::StopSession {
+                id: s.id,
+                scope: StopScope::Session,
+            },
+        )
+        .await
+        .expect("stopped");
+    assert_eq!(r.staged(s.id), 0);
+    assert_eq!(r.stored(s.id), ["keep.txt"]);
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .args([
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+        ])
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .output()
+        .expect("run git");
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+async fn reference_project(rig: &Rig, ctx: &RequestCtx) -> fleet_core::model::Project {
+    let repo = rig.files.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    std::fs::write(repo.join("note"), b"synthetic").unwrap();
+    git(repo, &["add", "note"]);
+    git(repo, &["commit", "-q", "-m", "fixture"]);
+    rig.kernel
+        .projects
+        .add(ctx, None, ProjectSource::Local { path: repo.into() }, None)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_cwd_session_can_reference_its_attached_checkout_only() {
+    let rig = rig().await;
+    let repo = rig.files.path();
+    let ctx = RequestCtx::internal();
+    let project = reference_project(&rig, &ctx).await;
+    rig.kernel
+        .worktrees
+        .attach(&ctx, project.id, repo.into(), None)
+        .await
+        .unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let other_checkout = other.path().join("checkout");
+    git(
+        repo,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            other_checkout.to_str().unwrap(),
+        ],
+    );
+    rig.kernel
+        .worktrees
+        .attach(&ctx, project.id, other_checkout.clone(), None)
+        .await
+        .unwrap();
+    let child = repo.join("subdir");
+    std::fs::create_dir(&child).unwrap();
+    let reference = |checkout: &Path| {
+        TurnInput::blocks(vec![ContentBlock::resource(format!(
+            "file://{}/note",
+            checkout.display()
+        ))])
+    };
+    let mut req = create_req(&child, None);
+    req.initial_prompt = Some(reference(repo));
+    let session = rig
+        .kernel
+        .sessions
+        .create(&ctx, req)
+        .await
+        .expect("own attached checkout");
+    rig.wait_idle(session.id).await;
+    assert!(
+        rig.kernel
+            .sessions
+            .send_turn(&ctx, session.id, reference(&other_checkout))
+            .await
+            .is_err()
+    );
+
+    let inner = repo.join("inner");
+    git(
+        repo,
+        &["worktree", "add", "--detach", inner.to_str().unwrap()],
+    );
+    rig.kernel
+        .worktrees
+        .attach(&ctx, project.id, inner.clone(), None)
+        .await
+        .unwrap();
+    let mut req = create_req(&inner, None);
+    req.initial_prompt = Some(reference(&inner));
+    let nested = rig
+        .kernel
+        .sessions
+        .create(&ctx, req)
+        .await
+        .expect("nearest attached checkout owns the file");
+    rig.wait_idle(nested.id).await;
+    assert!(
+        rig.kernel
+            .sessions
+            .send_turn(&ctx, nested.id, reference(repo))
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn references_are_scoped_to_the_receiving_checkout() {
+    let r = rig().await;
+    let repo = r.files.path();
+    let ctx = RequestCtx::internal();
+    let project = reference_project(&r, &ctx).await;
+    let mut sessions = Vec::new();
+    for _ in 0..2 {
+        let entry = r
+            .kernel
+            .worktrees
+            .create(&ctx, project.id, None, None, None)
+            .await
+            .unwrap();
+        let mut req = create_req(repo, None);
+        req.cwd = None;
+        req.worktree = Some(entry.worktree.id);
+        sessions.push(r.kernel.sessions.create(&ctx, req).await.unwrap());
+    }
+    let block = ContentBlock::resource(format!("file://{}/note", sessions[0].cwd.display()));
+    let input = TurnInput::blocks(vec![block.clone()]);
+    assert!(
+        r.kernel
+            .sessions
+            .send_turn(&ctx, sessions[1].id, input.clone())
+            .await
+            .is_err()
+    );
+    r.kernel
+        .sessions
+        .send_turn(&ctx, sessions[0].id, input)
+        .await
+        .unwrap();
+    r.sent.set(1);
+    r.wait_idle(sessions[0].id).await;
+    assert!(
+        r.user_items(sessions[0].id)
+            .await
+            .iter()
+            .flatten()
+            .any(|item| item == &block)
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_relative_resource_must_not_reach_a_different_checkout_at_dispatch() {
+    for (kind, locator) in [
+        (HarnessKind::Codex, "file://Cargo.toml"),
+        (HarnessKind::Acp, "Cargo.toml"),
+    ] {
+        let (driver, dispatches) = super::handoff::reference_recorder(kind);
+        let rig = rig_with_drivers(DriverRegistry::new().with(driver)).await;
+        let repo = rig.files.path();
+        let ctx = RequestCtx::internal();
+        let project = reference_project(&rig, &ctx).await;
+        let receiver = rig
+            .kernel
+            .worktrees
+            .create(&ctx, project.id, None, None, None)
+            .await
+            .unwrap()
+            .worktree;
+        let other = rig
+            .kernel
+            .worktrees
+            .create(&ctx, project.id, None, None, None)
+            .await
+            .unwrap()
+            .worktree;
+        let mut req = create_req(repo, None);
+        req.harness = HarnessRef::new(kind);
+        req.cwd = None;
+        req.worktree = Some(receiver.id);
+        let session = rig.kernel.sessions.create(&ctx, req).await.unwrap();
+        let source = session.cwd.join("note").canonicalize().unwrap();
+        let relative = session.cwd.join("Cargo.toml");
+        let foreign = other.path.join("note").canonicalize().unwrap();
+        std::os::unix::fs::symlink(&foreign, &relative).unwrap();
+        assert_eq!(relative.canonicalize().unwrap(), foreign);
+        assert_ne!(source, foreign);
+        let input = |uri: String| TurnInput::blocks(vec![ContentBlock::resource(uri)]);
+        rig.kernel
+            .sessions
+            .send_turn(
+                &ctx,
+                session.id,
+                input(format!("file://{}", source.display())),
+            )
+            .await
+            .unwrap();
+        rig.sent.set(1);
+        rig.wait_idle(session.id).await;
+        assert_eq!(dispatches().len(), 1);
+        let result = rig
+            .kernel
+            .sessions
+            .send_turn(&ctx, session.id, input(locator.into()))
+            .await;
+        assert_eq!(
+            dispatches().len(),
+            1,
+            "{kind:?} received a locator for another checkout"
+        );
+        assert!(result.is_err_and(|error| error.code == ErrorCode::InvalidRequest));
+        std::os::unix::fs::symlink(&source, session.cwd.join("local-alias")).unwrap();
+        let locator = if kind == HarnessKind::Codex {
+            "file://./local-alias"
+        } else {
+            "./local-alias"
+        };
+        rig.kernel
+            .sessions
+            .send_turn(&ctx, session.id, input(locator.into()))
+            .await
+            .expect("relative reference to the receiving checkout");
+        let frames = dispatches();
+        assert_eq!(frames.len(), 2);
+        let [
+            ContentBlock::Resource {
+                uri,
+                attachment: None,
+            },
+        ] = frames[1].content.as_slice()
+        else {
+            panic!("expected a single checked local resource");
+        };
+        assert_eq!(
+            url::Url::parse(uri).unwrap().to_file_path().unwrap(),
+            source
+        );
+    }
+}
+
+#[tokio::test]
+async fn removing_the_worktree_removes_its_sessions_attachments() {
+    let r = rig().await;
+    let source = r.files.path().join("src");
+    std::fs::create_dir_all(&source).unwrap();
+    git(&source, &["init", "-q", "-b", "main"]);
+    std::fs::write(source.join("README"), "hello\n").unwrap();
+    git(&source, &["add", "."]);
+    git(&source, &["commit", "-q", "-m", "initial"]);
+    let ctx = RequestCtx::internal();
+    let project = r
+        .kernel
+        .projects
+        .add(&ctx, None, ProjectSource::Local { path: source }, None)
+        .await
+        .expect("add project");
+    let worktree: WorktreeId = r
+        .kernel
+        .worktrees
+        .create(&ctx, project.id, None, None, None)
+        .await
+        .expect("create worktree")
+        .worktree
+        .id;
+    let mut req = create_req(Path::new("/"), None);
+    req.cwd = None;
+    req.worktree = Some(worktree);
+    let in_tree = r.kernel.sessions.create(&ctx, req).await.unwrap();
+    // A session elsewhere keeps its folder.
+    let elsewhere = r.create(None).await;
+    let file = r.file("spec.txt", b"spec");
+    for s in [in_tree.id, elsewhere.id] {
+        r.send(s, "x", [AttachmentRequest::new(&file)])
+            .await
+            .unwrap();
+        r.wait_idle(s).await;
+        assert_eq!(r.stored(s), ["spec.txt"]);
+    }
+    r.kernel
+        .handle(
+            &ctx,
+            RequestBody::RemoveWorktree {
+                id: worktree,
+                force: true,
+            },
+        )
+        .await
+        .expect("removed");
+    let start = Instant::now();
+    while r.dir(in_tree.id).exists() {
+        assert!(start.elapsed() < WAIT, "the folder outlived its worktree");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(r.stored(elsewhere.id), ["spec.txt"]);
+}

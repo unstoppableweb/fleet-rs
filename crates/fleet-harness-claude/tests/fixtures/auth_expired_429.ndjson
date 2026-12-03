@@ -1,0 +1,1 @@
+{"type":"result","subtype":"success","is_error":true,"result":"Failed to authenticate. API Error: 401 OAuth token has expired. Please run /login","api_error_status":429,"duration_ms":40,"num_turns":1,"session_id":"00000000-0000-4000-8000-000000000002","uuid":"00000000-0000-4000-8000-000000000014"}

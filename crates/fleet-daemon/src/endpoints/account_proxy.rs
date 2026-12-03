@@ -1,0 +1,1004 @@
+//! The one account-proxy (`CLIProxyAPI`) connection: `get/set/test/remove_account_proxy`.
+//!
+//! A connection is a base URL plus an optional client-key [`SecretRef`]. It is
+//! either stored by the daemon (`kv` key [`KV_CONNECTION`], set through the
+//! API) or the `[[account_proxy]]` of `config.toml` (read-only; it wins, and a
+//! stored one is then ignored). Either way it yields the gateway profiles
+//! `<name>-claude`, `<name>-codex` and `<name>-chat` (see
+//! [`connection_profiles`]); a stored connection is named [`CONNECTION`].
+//!
+//! **The check** ([`EndpointService::check_proxy`]) is one direct
+//! `GET <url>/v1/models` per checked connection, classified into a [`ProxyFailure`].
+//! It runs only when a client asks (`set` and `test`): never on a timer, at
+//! startup or as a retry, because `CLIProxyAPI` bans an address for 30 minutes
+//! after five wrong keys. The last check and its models (none when it failed)
+//! are kept by URL for the stored connection ([`KV_CHECK`]). Config connections
+//! keep last successful models by name and URL. A restart reads both caches
+//! without a network call.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, Instant};
+
+use compact_str::CompactString;
+use fleet_core::Timestamp;
+use fleet_core::endpoint::{
+    EndpointApi, EndpointAuth, EndpointCompat, EndpointProfile, EndpointVia, SecretRef,
+};
+use fleet_core::model::HarnessKind;
+use fleet_gateway::{ProbeError, probe_get};
+use fleet_protocol::Catalog;
+use fleet_protocol::routing::{
+    AccountProxy, AccountProxyResult, EndpointSource, ProxyCheck, ProxyFailure, ProxyModel,
+};
+use fleet_store::{Store, WriteCmd, kv};
+use serde::{Deserialize, Serialize};
+
+use super::{
+    EndpointService, MAX_PROBE_BYTES, ProxyConnection, config_profile_id, endpoint_profiles,
+    gateway_credential_env, validate_profile,
+};
+use crate::error::{ServiceError, ServiceResult};
+use crate::secrets::SecretSource;
+
+/// The name of the stored connection (its profiles are `cpa-claude`, ...).
+pub const CONNECTION: &str = "cpa";
+
+/// `kv` key of the stored connection (JSON [`StoredRow`]).
+pub const KV_CONNECTION: &str = "account_proxy";
+
+/// `kv` key of the cached check (JSON [`CachedCheck`]). Versioned: a check
+/// saved before plain-http `localhost` was pinned to `127.0.0.1` (the old
+/// `account_proxy.check`) may list another listener's models, so it is never
+/// read.
+pub const KV_CHECK: &str = "account_proxy.check.v2";
+const KV_CONFIG_CHECKS: &str = "account_proxy.config_checks.v2";
+
+/// How long a check waits for the proxy when `RoutingConfig` says nothing.
+pub const DEFAULT_CHECK_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Most models kept from one model list.
+const MAX_PROXY_MODELS: usize = 1024;
+
+/// The stored connection as written to `kv`. Only the reference, never a key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct StoredRow {
+    url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    key_ref: Option<SecretRef>,
+}
+
+/// The last check of the connection at `url`, and the models of the last ok
+/// one (a failed re-check keeps them).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct CachedCheck {
+    url: String,
+    check: ProxyCheck,
+    #[serde(default)]
+    models: Vec<ProxyModel>,
+}
+
+impl CachedCheck {
+    fn refreshed(url: String, check: ProxyCheck, older: Option<&Self>) -> (Self, bool) {
+        let previous = older.filter(|cached| cached.url == url);
+        let models = if check.ok {
+            check.models.clone()
+        } else {
+            previous.map_or_else(Vec::new, |cached| cached.models.clone())
+        };
+        let changed = previous.is_none_or(|cached| {
+            cached.models != models
+                || cached.check.ok != check.ok
+                || cached.check.failure != check.failure
+        });
+        (Self { url, check, models }, changed)
+    }
+}
+
+/// One connection with the profiles it yields.
+#[derive(Debug, Clone)]
+pub(super) struct Connection {
+    pub(super) name: CompactString,
+    pub(super) url: String,
+    pub(super) key: Option<SecretRef>,
+    pub(super) source: EndpointSource,
+    pub(super) profiles: Vec<(EndpointProfile, ProxyConnection)>,
+}
+
+/// What the service keeps about the account proxy.
+#[derive(Debug, Default)]
+pub(super) struct ProxyState {
+    /// Config connections, with the one shown in the summary first.
+    config: Vec<Connection>,
+    /// A configured connection name, even if all config connections were skipped.
+    configured_name: Option<CompactString>,
+    /// The stored connection; never set while a connection is configured.
+    pub(super) stored: Option<Connection>,
+    cache: Option<CachedCheck>,
+    config_checks: BTreeMap<CompactString, CachedCheck>,
+}
+
+impl ProxyState {
+    pub(super) fn current(&self) -> Option<&Connection> {
+        self.config.first().or(self.stored.as_ref())
+    }
+
+    fn cached(&self, conn: &Connection) -> Option<&CachedCheck> {
+        match conn.source {
+            EndpointSource::Config => self.config_checks.get(&conn.name),
+            EndpointSource::Store => self.cache.as_ref(),
+        }
+        .filter(|cached| cached.url == conn.url)
+    }
+}
+
+/// Which derived profiles a connection provides.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Provides {
+    pub(super) claude: bool,
+    pub(super) codex: bool,
+    pub(super) chat: bool,
+    pub(super) gemini: bool,
+}
+
+/// The gateway profiles connection `name` at `url` yields: `<name>-claude`
+/// (Anthropic, `<url>`), `<name>-codex` (`OpenAI` Responses, `<url>/v1`) and
+/// `<name>-chat` (`OpenAI` chat completions, `<url>/v1`). An opt-in config
+/// connection also yields `<name>-gemini` (Gemini, `<url>`). Profile ids
+/// derive from their names.
+pub(super) fn connection_profiles(
+    name: &str,
+    url: &str,
+    key: Option<&SecretRef>,
+    keep_chat_on_one_account: bool,
+    provides: Provides,
+) -> Vec<(EndpointProfile, ProxyConnection)> {
+    let url = url.trim_end_matches('/');
+    [
+        (
+            provides.claude,
+            "claude",
+            EndpointApi::Anthropic,
+            url.to_owned(),
+        ),
+        (
+            provides.codex,
+            "codex",
+            EndpointApi::OpenAiResponses,
+            format!("{url}/v1"),
+        ),
+        (
+            provides.chat,
+            "chat",
+            EndpointApi::OpenAiChat,
+            format!("{url}/v1"),
+        ),
+        (
+            provides.gemini,
+            "gemini",
+            EndpointApi::Gemini,
+            url.to_owned(),
+        ),
+    ]
+    .into_iter()
+    .filter(|(enabled, ..)| *enabled)
+    .map(|(_, suffix, api, base_url)| {
+        let profile_name = CompactString::from(format!("{name}-{suffix}"));
+        let profile = EndpointProfile {
+            id: config_profile_id(&profile_name),
+            name: profile_name,
+            api,
+            base_url,
+            auth: key
+                .cloned()
+                .map_or(EndpointAuth::None, |secret| EndpointAuth::Bearer { secret }),
+            headers: BTreeMap::new(),
+            model_map: BTreeMap::new(),
+            compat: EndpointCompat::default(),
+            via: EndpointVia::Gateway,
+        };
+        let conn = ProxyConnection {
+            name: CompactString::from(name),
+            keep_chat_on_one_account,
+        };
+        (profile, conn)
+    })
+    .collect()
+}
+
+/// A stored connection at `url` (already normalized) with `key`.
+fn stored_connection(url: String, key: Option<SecretRef>) -> Connection {
+    let all = Provides {
+        claude: true,
+        codex: true,
+        chat: true,
+        gemini: false,
+    };
+    Connection {
+        profiles: connection_profiles(CONNECTION, &url, key.as_ref(), true, all),
+        name: CONNECTION.into(),
+        url,
+        key,
+        source: EndpointSource::Store,
+    }
+}
+
+/// Normalizes a proxy address the way Canopy does
+/// (`shared/account-proxy.ts:66-89`): trimmed, `https://` added when there is
+/// no scheme, only `http`/`https`, no userinfo, query or fragment, trailing
+/// `/` and a pasted `/v1`, `/v8/management` or `/v0/management` dropped. A
+/// path prefix (`/cpa`) is kept. Whether plain `http` is allowed is
+/// [`validate_profile`]'s call (loopback only, as for every gateway profile).
+///
+/// # Errors
+///
+/// Why the address is not usable; never quotes userinfo.
+pub fn normalize_url(raw: &str) -> Result<String, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err("enter the proxy's address, such as https://proxy.example.com".to_owned());
+    }
+    let with_scheme = if raw.contains("://") {
+        raw.to_owned()
+    } else {
+        format!("https://{raw}")
+    };
+    let (scheme, rest) = with_scheme.split_once("://").unwrap_or(("", ""));
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return Err("the address must start with http:// or https://".to_owned());
+    }
+    if rest.contains(|c: char| c.is_whitespace() || c.is_control()) {
+        return Err("the address must not contain spaces".to_owned());
+    }
+    if rest.contains(['?', '#']) {
+        return Err("the address must not contain a query or fragment".to_owned());
+    }
+    let (authority, path) = rest.split_once('/').map_or((rest, ""), |(a, p)| (a, p));
+    if authority.contains('@') {
+        return Err(
+            "the address must not contain credentials; give the client key as a reference"
+                .to_owned(),
+        );
+    }
+    if authority.is_empty() {
+        return Err("the address has no host".to_owned());
+    }
+    let mut path = path.trim_end_matches('/');
+    for suffix in ["v8/management", "v0/management", "v1"] {
+        if path == suffix {
+            path = "";
+            break;
+        }
+        if let Some(prefix) = path.strip_suffix(suffix).and_then(|p| p.strip_suffix('/')) {
+            path = prefix.trim_end_matches('/');
+            break;
+        }
+    }
+    // The gateway refuses `;`, `%`, `\\` and dot segments in a route's path,
+    // so a prefix that passed the probe could still fail every session.
+    let plain = |seg: &str| {
+        !seg.is_empty()
+            && seg != "."
+            && seg != ".."
+            && seg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~'))
+    };
+    if !path.is_empty() && !path.split('/').all(plain) {
+        return Err(
+            "the address path may only hold plain segments (letters, digits, - . _ ~)".to_owned(),
+        );
+    }
+    let scheme = scheme.to_ascii_lowercase();
+    Ok(if path.is_empty() {
+        format!("{scheme}://{authority}")
+    } else {
+        format!("{scheme}://{authority}/{path}")
+    })
+}
+
+/// `host[:port]` of a normalized URL.
+fn host_of(url: &str) -> &str {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    rest.split('/').next().unwrap_or(rest)
+}
+
+/// The models of an `OpenAI`-style list (`{"data": [{"id", "owned_by"}]}`),
+/// deduplicated, at most [`MAX_PROXY_MODELS`]; `None` for any other body.
+fn model_list(body: &[u8]) -> Option<Vec<ProxyModel>> {
+    #[derive(Deserialize)]
+    struct List {
+        data: Vec<serde_json::Value>,
+    }
+    let list: List = serde_json::from_slice(body).ok()?;
+    let mut out: Vec<ProxyModel> = Vec::new();
+    for entry in &list.data {
+        let Some(id) = entry.get("id").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        // Ids reach terminals and `--model` arguments: a proxy that sends
+        // control characters or an absurd length gets the entry dropped.
+        if id.is_empty() || !printable(id, 256) || out.iter().any(|m| m.id == id) {
+            continue;
+        }
+        out.push(ProxyModel {
+            id: id.into(),
+            owned_by: entry
+                .get("owned_by")
+                .and_then(serde_json::Value::as_str)
+                .filter(|o| !o.is_empty() && printable(o, 64))
+                .map(CompactString::from),
+        });
+        if out.len() == MAX_PROXY_MODELS {
+            break;
+        }
+    }
+    Some(out)
+}
+
+/// `text` is at most `max` bytes and holds no control character.
+fn printable(text: &str, max: usize) -> bool {
+    text.len() <= max && !text.chars().any(char::is_control)
+}
+
+/// The answer's `X-CPA-VERSION`, when it is a short printable token.
+fn version_of(header: Option<&fleet_gateway::HeaderValue>) -> Option<String> {
+    let value = header?.to_str().ok()?.trim();
+    (!value.is_empty() && value.len() <= 32 && value.chars().all(|c| c.is_ascii_graphic()))
+        .then(|| value.to_owned())
+}
+
+/// What a check found before timing is filled in.
+struct Outcome {
+    failure: Option<ProxyFailure>,
+    status: Option<u16>,
+    version: Option<String>,
+    models: Vec<ProxyModel>,
+    message: Option<String>,
+}
+
+impl Outcome {
+    fn failed(failure: ProxyFailure, message: impl Into<String>) -> Self {
+        Self {
+            failure: Some(failure),
+            status: None,
+            version: None,
+            models: Vec::new(),
+            message: Some(message.into()),
+        }
+    }
+}
+
+/// Classifies one answer to `GET <url>/v1/models`. Never quotes the body.
+fn classify(status: u16, version: Option<String>, body: &[u8], host: &str) -> Outcome {
+    let list = (200..300)
+        .contains(&status)
+        .then(|| model_list(body))
+        .flatten();
+    let (failure, message) = match status {
+        _ if list.is_some() => (None, None),
+        401 => (
+            Some(ProxyFailure::Unauthorized),
+            Some("the proxy refused the client key (401); fleet will not retry it".to_owned()),
+        ),
+        403 => {
+            let text = String::from_utf8_lossy(body).to_ascii_lowercase();
+            if text.contains("banned") || text.contains("too many failed") {
+                (
+                    Some(ProxyFailure::Blocked),
+                    Some("the proxy has blocked this address after too many wrong keys".to_owned()),
+                )
+            } else {
+                (
+                    Some(ProxyFailure::Unauthorized),
+                    Some(
+                        "the proxy refused the client key (403); fleet will not retry it"
+                            .to_owned(),
+                    ),
+                )
+            }
+        }
+        500..=599 => (
+            Some(ProxyFailure::ServerError),
+            Some(format!(
+                "{host} answered {status}; it is reachable but failing"
+            )),
+        ),
+        _ if version.is_none() => (
+            Some(ProxyFailure::NotProxy),
+            Some(format!(
+                "{host} answered {status} without a model list; it is not a CLIProxyAPI"
+            )),
+        ),
+        _ => (
+            Some(ProxyFailure::Other),
+            Some(format!("unexpected answer {status} from {host}")),
+        ),
+    };
+    Outcome {
+        failure,
+        status: Some(status),
+        version,
+        models: list.unwrap_or_default(),
+        message,
+    }
+}
+
+fn probe_failure(error: &ProbeError, host: &str, timeout: Duration) -> Outcome {
+    match error {
+        ProbeError::BadUrl(why) => Outcome::failed(ProxyFailure::BadUrl, why.clone()),
+        ProbeError::Dns => Outcome::failed(ProxyFailure::Dns, format!("{host} did not resolve")),
+        ProbeError::Refused => Outcome::failed(
+            ProxyFailure::Refused,
+            format!("nothing accepted a connection at {host}"),
+        ),
+        ProbeError::Tls(why) => Outcome::failed(
+            ProxyFailure::Tls,
+            format!("the TLS handshake with {host} failed: {why}"),
+        ),
+        ProbeError::Timeout => Outcome::failed(
+            ProxyFailure::Timeout,
+            format!(
+                "{host} did not answer within {} seconds",
+                timeout.as_secs_f32()
+            ),
+        ),
+        ProbeError::NotLoopback => Outcome::failed(
+            ProxyFailure::BadUrl,
+            "a key over plain http goes only to a loopback address; use https://".to_owned(),
+        ),
+        ProbeError::Other(why) => Outcome::failed(ProxyFailure::Other, why.clone()),
+    }
+}
+
+fn kv_put<T: Serialize>(key: &str, value: &T) -> ServiceResult<WriteCmd> {
+    Ok(WriteCmd::PutKv {
+        key: key.to_owned(),
+        value: serde_json::to_vec(value)
+            .map_err(|e| ServiceError::internal(format!("encode {key}: {e}")))?,
+    })
+}
+
+async fn kv_read<T: for<'de> Deserialize<'de>>(store: &Store, key: &'static str) -> Option<T> {
+    match store.read(move |conn| kv::get(conn, key)).await {
+        Ok(Some(bytes)) => {
+            if let Ok(value) = serde_json::from_slice(&bytes) {
+                Some(value)
+            } else {
+                tracing::warn!(key, "ignoring an unreadable account-proxy row");
+                None
+            }
+        }
+        Ok(None) => None,
+        Err(error) => {
+            tracing::warn!(%error, key, "could not read the account-proxy row");
+            None
+        }
+    }
+}
+
+/// Loads the stored connection and the cached check. A stored connection is
+/// ignored (and left in `kv`) while any connection is configured, or when its
+/// profile names are taken by `config.toml`. A valid row still contributes to the
+/// startup environment policy in either case.
+pub(super) async fn load(
+    store: &Store,
+    config: Vec<Connection>,
+    configured_name: Option<CompactString>,
+    config_names: &BTreeSet<&str>,
+    startup_env_names: &mut BTreeSet<String>,
+) -> ProxyState {
+    let stored = match kv_read::<StoredRow>(store, KV_CONNECTION).await {
+        Some(row) => match normalize_url(&row.url) {
+            Ok(url) => {
+                let conn = stored_connection(url, row.key_ref);
+                // The same check `set` makes: a row saved by an older daemon
+                // is never trusted as it is.
+                let invalid = conn
+                    .profiles
+                    .iter()
+                    .find_map(|(p, _)| validate_profile(p).err());
+                if let Some(error) = invalid {
+                    tracing::warn!(
+                        reason = %error.message,
+                        "the stored account proxy is ignored: its address fails the check `set` makes"
+                    );
+                    None
+                } else {
+                    startup_env_names.extend(
+                        conn.key
+                            .as_ref()
+                            .and_then(|key| key.0.strip_prefix("env:"))
+                            .map(str::to_owned),
+                    );
+                    if configured_name.is_some() {
+                        tracing::warn!(
+                            "a stored account proxy is ignored while config.toml defines [[account_proxy]]"
+                        );
+                        None
+                    } else if conn
+                        .profiles
+                        .iter()
+                        .any(|(p, _)| config_names.contains(p.name.as_str()))
+                    {
+                        tracing::warn!(
+                            "the stored account proxy is ignored: config.toml uses its profile names (cpa-*)"
+                        );
+                        None
+                    } else {
+                        Some(conn)
+                    }
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, "ignoring a stored account proxy with an unusable address");
+                None
+            }
+        },
+        None => None,
+    };
+    let cache = kv_read::<CachedCheck>(store, KV_CHECK).await;
+    let mut config_checks: BTreeMap<CompactString, CachedCheck> =
+        kv_read(store, KV_CONFIG_CHECKS).await.unwrap_or_default();
+    config_checks.retain(|name, check| {
+        config
+            .iter()
+            .any(|conn| conn.name == *name && conn.url == check.url)
+    });
+    ProxyState {
+        config,
+        configured_name,
+        stored,
+        cache,
+        config_checks,
+    }
+}
+
+impl EndpointService {
+    /// The connection in force with its cached check (`get_account_proxy`).
+    /// In memory; no I/O.
+    #[must_use]
+    pub fn account_proxy(&self) -> Option<AccountProxy> {
+        let state = self.proxy.lock();
+        let conn = state.current()?;
+        Some(self.proxy_view(conn, state.cached(conn)))
+    }
+
+    fn proxy_view(&self, conn: &Connection, cache: Option<&CachedCheck>) -> AccountProxy {
+        AccountProxy {
+            name: conn.name.clone(),
+            url: conn.url.clone(),
+            key: conn.key.clone(),
+            source: conn.source,
+            routes: self.proxy_routes(conn),
+            check: cache.map(|c| c.check.clone()),
+        }
+    }
+
+    /// The harnesses whose default profile belongs to `conn`.
+    fn proxy_routes(&self, conn: &Connection) -> Vec<HarnessKind> {
+        [HarnessKind::Claude, HarnessKind::Codex, HarnessKind::Acp]
+            .into_iter()
+            .filter(|kind| {
+                if *kind == HarnessKind::Acp {
+                    self.antigravity_default
+                        .is_some_and(|id| conn.profiles.iter().any(|(p, _)| p.id == id))
+                } else {
+                    self.default_name(*kind, Some(conn))
+                        .is_some_and(|name| conn.profiles.iter().any(|(p, _)| p.name == name))
+                }
+            })
+            .collect()
+    }
+
+    /// The models of the last ok check of the native harness's default
+    /// connection. ACP model catalogs come from the agent instead. No I/O.
+    #[must_use]
+    pub(crate) fn proxy_models(&self, kind: HarnessKind) -> Vec<ProxyModel> {
+        let state = self.proxy.lock();
+        let Some(name) = self.default_name(kind, state.stored.as_ref()) else {
+            return Vec::new();
+        };
+        state
+            .config
+            .iter()
+            .chain(state.stored.iter())
+            .find(|conn| {
+                conn.profiles
+                    .iter()
+                    .any(|(profile, _)| profile.name == name)
+            })
+            .and_then(|conn| state.cached(conn))
+            .map_or_else(Vec::new, |cache| cache.models.clone())
+    }
+
+    /// Checks the proxy at `url` and stores it only when the check is ok.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidRequest` when `config.toml` defines the connection or its
+    /// profile names are taken; a failed check is an `Ok` result.
+    pub async fn set_account_proxy(
+        &self,
+        url: &str,
+        key: Option<SecretRef>,
+    ) -> ServiceResult<AccountProxyResult> {
+        if let Some(name) = &self.proxy.lock().configured_name {
+            return Err(ServiceError::invalid(format!(
+                "the account proxy `{name}` is defined in config.toml; edit it there"
+            )));
+        }
+        let _writing = self.proxy_writing.lock().await;
+        let started = Instant::now();
+        let current = || self.account_proxy();
+        let url = match normalize_url(url) {
+            Ok(url) => url,
+            Err(why) => {
+                let check = finish(Outcome::failed(ProxyFailure::BadUrl, why), started);
+                return Ok(AccountProxyResult {
+                    check,
+                    proxy: current(),
+                });
+            }
+        };
+        let conn = stored_connection(url, key);
+        for (profile, _) in &conn.profiles {
+            if let Err(e) = validate_profile(profile) {
+                let check = finish(Outcome::failed(ProxyFailure::BadUrl, e.message), started);
+                return Ok(AccountProxyResult {
+                    check,
+                    proxy: current(),
+                });
+            }
+            self.refuse_taken_name(&profile.name).await?;
+        }
+        let check = self.check_proxy(&conn.url, conn.key.as_ref()).await;
+        if !check.ok {
+            return Ok(AccountProxyResult {
+                check,
+                proxy: current(),
+            });
+        }
+        let cache = CachedCheck {
+            url: conn.url.clone(),
+            models: check.models.clone(),
+            check: check.clone(),
+        };
+        let row = StoredRow {
+            url: conn.url.clone(),
+            key_ref: conn.key.clone(),
+        };
+        for (profile, _) in &conn.profiles {
+            self.record_gateway_env_name(gateway_credential_env(profile));
+        }
+        self.store.write(kv_put(KV_CONNECTION, &row)?).await?;
+        self.store.write(kv_put(KV_CHECK, &cache)?).await?;
+        let proxy = {
+            let mut state = self.proxy.lock();
+            state.stored = Some(conn);
+            state.cache = Some(cache);
+            state.current().map(|c| self.proxy_view(c, state.cached(c)))
+        };
+        tracing::info!(url = %row.url, models = check.models.len(), "account proxy saved");
+        self.catalogs.announce(Catalog::Endpoints);
+        self.catalogs.announce(Catalog::Harnesses);
+        Ok(AccountProxyResult { check, proxy })
+    }
+
+    /// `InvalidRequest` when a profile called `name` exists outside the
+    /// account proxy (`config.toml` or a stored profile).
+    async fn refuse_taken_name(&self, name: &str) -> ServiceResult<()> {
+        let in_config = self.config_shadows(name);
+        let owned = name.to_owned();
+        let stored = self
+            .store
+            .read(move |conn| endpoint_profiles::get_by_name(conn, &owned))
+            .await?;
+        if in_config || stored.is_some() {
+            return Err(ServiceError::invalid(format!(
+                "an endpoint profile named `{name}` already exists ({}); rename or remove it before connecting an account proxy",
+                if in_config { "config.toml" } else { "stored" }
+            )));
+        }
+        Ok(())
+    }
+
+    /// Re-checks the summary connection and refreshes the catalog of each
+    /// configured default connection.
+    ///
+    /// # Errors
+    ///
+    /// `NotFound` when there is no connection; a failed check is an `Ok`
+    /// result.
+    pub async fn test_account_proxy(&self) -> ServiceResult<AccountProxyResult> {
+        let _writing = self.proxy_writing.lock().await;
+        let config = {
+            let state = self.proxy.lock();
+            state
+                .config
+                .iter()
+                .enumerate()
+                .filter(|(index, conn)| *index == 0 || !self.proxy_routes(conn).is_empty())
+                .map(|(_, conn)| conn.clone())
+                .collect::<Vec<_>>()
+        };
+        if let Some(summary) = config.first() {
+            let results = futures::future::join_all(
+                config
+                    .iter()
+                    .map(|conn| async { self.check_proxy(&conn.url, conn.key.as_ref()).await }),
+            )
+            .await;
+            let mut caches = self.proxy.lock().config_checks.clone();
+            let mut changed = false;
+            for (conn, check) in config.iter().zip(results) {
+                let (cache, updated) =
+                    CachedCheck::refreshed(conn.url.clone(), check, caches.get(&conn.name));
+                caches.insert(conn.name.clone(), cache);
+                changed |= updated;
+            }
+            let cache = caches.get(&summary.name).ok_or_else(|| {
+                ServiceError::internal("account proxy check did not return the summary connection")
+            })?;
+            let result = AccountProxyResult {
+                check: cache.check.clone(),
+                proxy: Some(self.proxy_view(summary, Some(cache))),
+            };
+            self.store.write(kv_put(KV_CONFIG_CHECKS, &caches)?).await?;
+            self.proxy.lock().config_checks = caches;
+            self.announce_proxy_check(changed);
+            return Ok(result);
+        }
+        let (url, key) = {
+            let state = self.proxy.lock();
+            let conn = state
+                .current()
+                .ok_or_else(|| ServiceError::not_found("account proxy (set one first)"))?;
+            (conn.url.clone(), conn.key.clone())
+        };
+        let check = self.check_proxy(&url, key.as_ref()).await;
+        let previous = {
+            let state = self.proxy.lock();
+            state.cache.clone().filter(|c| c.url == url)
+        };
+        // A failed check drops the saved list: it may no longer be what the
+        // proxy at this URL serves.
+        let models = check.models.clone();
+        let changed = previous.as_ref().is_none_or(|p| {
+            p.models != models || p.check.ok != check.ok || p.check.failure != check.failure
+        });
+        let cache = CachedCheck {
+            url,
+            check: check.clone(),
+            models,
+        };
+        self.store.write(kv_put(KV_CHECK, &cache)?).await?;
+        let proxy = {
+            let mut state = self.proxy.lock();
+            state.cache = Some(cache);
+            state.current().map(|c| self.proxy_view(c, state.cached(c)))
+        };
+        self.announce_proxy_check(changed);
+        Ok(AccountProxyResult { check, proxy })
+    }
+
+    fn announce_proxy_check(&self, changed: bool) {
+        if changed {
+            self.catalogs.announce(Catalog::Endpoints);
+            self.catalogs.announce(Catalog::Harnesses);
+        }
+    }
+
+    /// Forgets the stored connection (and its cached check). Sessions that
+    /// recorded one of its profiles fail to resume until it is set again.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidRequest` when `config.toml` defines the connection.
+    pub async fn remove_account_proxy(&self) -> ServiceResult<()> {
+        if let Some(name) = &self.proxy.lock().configured_name {
+            return Err(ServiceError::invalid(format!(
+                "the account proxy `{name}` is defined in config.toml; edit it there"
+            )));
+        }
+        let _writing = self.proxy_writing.lock().await;
+        // Delete the rows even when nothing is in force: start-up skips a
+        // stored row whose names clash, and it must not come back later.
+        let had = self.proxy.lock().stored.is_some();
+        self.store
+            .write(WriteCmd::DeleteKv(KV_CONNECTION.to_owned()))
+            .await?;
+        self.store
+            .write(WriteCmd::DeleteKv(KV_CHECK.to_owned()))
+            .await?;
+        {
+            let mut state = self.proxy.lock();
+            state.stored = None;
+            state.cache = None;
+        }
+        if had {
+            tracing::info!("account proxy removed");
+            self.catalogs.announce(Catalog::Endpoints);
+            self.catalogs.announce(Catalog::Harnesses);
+        }
+        Ok(())
+    }
+
+    /// `GET <url>/v1/models` straight from the daemon (no route), with the
+    /// key `key` names as the bearer. Exactly one request, never retried.
+    async fn check_proxy(&self, url: &str, key: Option<&SecretRef>) -> ProxyCheck {
+        let started = Instant::now();
+        let host = host_of(url);
+        let bearer = match key {
+            None => None,
+            Some(reference) => {
+                let read = match SecretSource::parse(reference) {
+                    Ok(_) => self.secrets.resolve(reference).await,
+                    Err(e) => Err(e),
+                };
+                match read {
+                    Ok(secret) => Some(secret),
+                    Err(e) => {
+                        return finish(
+                            Outcome::failed(ProxyFailure::Credentials, e.to_string()),
+                            started,
+                        );
+                    }
+                }
+            }
+        };
+        let answered = probe_get(
+            &self.gateway_config,
+            &format!("{url}/v1/models"),
+            bearer.as_ref(),
+            self.proxy_timeout,
+            MAX_PROBE_BYTES,
+        )
+        .await;
+        let outcome = match answered {
+            Ok(answer) => classify(
+                answer.status,
+                version_of(answer.headers.get("x-cpa-version")),
+                &answer.body,
+                host,
+            ),
+            Err(e) => probe_failure(&e, host, self.proxy_timeout),
+        };
+        let check = finish(outcome, started);
+        tracing::info!(
+            host,
+            ok = check.ok,
+            failure = ?check.failure,
+            status = ?check.status,
+            models = check.models.len(),
+            "account proxy checked"
+        );
+        check
+    }
+}
+
+fn finish(outcome: Outcome, started: Instant) -> ProxyCheck {
+    ProxyCheck {
+        ok: outcome.failure.is_none(),
+        failure: outcome.failure,
+        status: outcome.status,
+        version: outcome.version,
+        models: outcome.models,
+        checked_at: Timestamp::now(),
+        elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        message: outcome.message,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn urls_are_normalized_like_canopy() {
+        let ok = |raw: &str| normalize_url(raw).unwrap();
+        assert_eq!(ok("proxy.example.com"), "https://proxy.example.com");
+        assert_eq!(
+            ok(" https://proxy.example.com/ "),
+            "https://proxy.example.com"
+        );
+        assert_eq!(ok("http://127.0.0.1:8317/v1"), "http://127.0.0.1:8317");
+        assert_eq!(ok("http://127.0.0.1:8317/v1/"), "http://127.0.0.1:8317");
+        assert_eq!(ok("https://h/v8/management"), "https://h");
+        assert_eq!(ok("https://h/v0/management/"), "https://h");
+        assert_eq!(ok("https://h/cpa"), "https://h/cpa");
+        assert_eq!(ok("https://h/cpa/v1"), "https://h/cpa");
+        assert_eq!(ok("HTTPS://h"), "https://h");
+        for bad in [
+            "",
+            "ftp://h",
+            "https://user:pw@h",
+            "https://h/?a=1",
+            "https://h/#x",
+            "https:///x",
+            "https://h/cpa;tenant=a",
+            "https://h/a/../b",
+            "https://h/%2e%2e",
+            "https://h/a\\b",
+            "https://h//x",
+        ] {
+            let err = normalize_url(bad).unwrap_err();
+            assert!(!err.contains("pw"), "{err}");
+        }
+    }
+
+    #[test]
+    fn model_lists_are_read_and_deduplicated() {
+        let body = br#"{"object":"list","data":[{"id":"a","owned_by":"anthropic"},{"id":"a"},{"id":"b"},{"x":1},7]}"#;
+        let models = model_list(body).unwrap();
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].owned_by.as_deref(), Some("anthropic"));
+        assert_eq!(models[1].owned_by, None);
+        assert!(model_list(b"<html>").is_none());
+        assert!(model_list(br#"{"models":[]}"#).is_none());
+        assert_eq!(model_list(br#"{"data":[]}"#), Some(Vec::new()));
+        let hostile =
+            br#"{"data":[{"id":"x\u001b]52;c;aGk=\u0007"},{"id":"ok","owned_by":"a\nb"}]}"#;
+        let models = model_list(hostile).unwrap();
+        assert_eq!(models.len(), 1, "the id with escapes is dropped");
+        assert_eq!(
+            (models[0].id.as_str(), models[0].owned_by.as_deref()),
+            ("ok", None)
+        );
+    }
+
+    #[test]
+    fn answers_are_classified() {
+        let kind = |status, version: Option<&str>, body: &str| {
+            classify(status, version.map(str::to_owned), body.as_bytes(), "h").failure
+        };
+        assert_eq!(kind(200, None, r#"{"data":[{"id":"m"}]}"#), None);
+        assert_eq!(
+            kind(401, Some("8"), r#"{"error":"Invalid API key"}"#),
+            Some(ProxyFailure::Unauthorized)
+        );
+        assert_eq!(
+            kind(
+                403,
+                None,
+                "IP banned due to too many failed attempts. Try again in 30m0s"
+            ),
+            Some(ProxyFailure::Blocked)
+        );
+        assert_eq!(
+            kind(403, None, "forbidden"),
+            Some(ProxyFailure::Unauthorized)
+        );
+        assert_eq!(kind(500, None, ""), Some(ProxyFailure::ServerError));
+        assert_eq!(kind(404, None, "not found"), Some(ProxyFailure::NotProxy));
+        assert_eq!(
+            kind(200, None, "<html>hi</html>"),
+            Some(ProxyFailure::NotProxy)
+        );
+        assert_eq!(kind(302, None, ""), Some(ProxyFailure::NotProxy));
+        assert_eq!(kind(404, Some("8.0.27"), ""), Some(ProxyFailure::Other));
+        // A message never quotes the body.
+        let out = classify(403, None, b"banned secret-body", "h");
+        assert!(!out.message.unwrap().contains("secret-body"));
+    }
+
+    #[test]
+    fn derived_profiles_have_stable_ids_and_the_right_bases() {
+        let all = Provides {
+            claude: true,
+            codex: true,
+            chat: true,
+            gemini: false,
+        };
+        let profiles = connection_profiles("cpa", "http://127.0.0.1:8317/", None, true, all);
+        let names: Vec<_> = profiles.iter().map(|(p, _)| p.name.as_str()).collect();
+        assert_eq!(names, ["cpa-claude", "cpa-codex", "cpa-chat"]);
+        assert_eq!(profiles[0].0.base_url, "http://127.0.0.1:8317");
+        assert_eq!(profiles[1].0.base_url, "http://127.0.0.1:8317/v1");
+        assert_eq!(profiles[2].0.api, EndpointApi::OpenAiChat);
+        assert!(super::super::is_provider_turn_path(
+            "/chat/completions",
+            profiles[2].0.api
+        ));
+        assert_eq!(profiles[0].0.id, config_profile_id("cpa-claude"));
+    }
+}

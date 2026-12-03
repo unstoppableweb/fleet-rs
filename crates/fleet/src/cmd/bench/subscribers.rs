@@ -1,0 +1,460 @@
+//! `fleet bench subscribers`: many subscribers, some of them misbehaving.
+//!
+//! Two phases over the same sessions and the same load:
+//!
+//! 1. **baseline**: K well-behaved subscribers;
+//! 2. **with trouble**: the same K, plus one subscriber whose socket the
+//!    client stops reading (the daemon's lane for it fills: lagged ->
+//!    `SnapshotRequired`) and one that reads slowly through the normal client
+//!    (the client's own queue overflows).
+//!
+//! The question is whether the K are affected: same events, no gaps, and
+//! latency within noise.
+
+use std::io;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll, Waker};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context as _, Result};
+use fleet_client::{Client, SubscriptionItem};
+use fleet_protocol::{SnapshotReason, SubscriptionFilter, Topics};
+use parking_lot::Mutex;
+use serde_json::json;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::UnixStream;
+use tokio_util::sync::CancellationToken;
+
+use super::BenchEnv;
+use super::daemon::{BENCH_SHUTDOWN_TIMEOUT, BenchDaemon, DaemonOpts, connect_options};
+use super::load::{self, Collected, TurnPlan, Waiters};
+use super::report::{Report, Section};
+use super::sample::Sampler;
+use super::stats::Summary;
+use crate::cli::SubscribersArgs;
+use crate::out::note;
+
+/// A socket whose reads can be switched off: while paused it never reads
+/// from the kernel, so the daemon sees a peer that stopped consuming.
+struct Pausable {
+    inner: UnixStream,
+    paused: Arc<AtomicBool>,
+    waker: Arc<Mutex<Option<Waker>>>,
+}
+
+impl AsyncRead for Pausable {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.paused.load(Ordering::Acquire) {
+            *self.waker.lock() = Some(cx.waker().clone());
+            // Re-check: a resume between the load and the store must not be lost.
+            if self.paused.load(Ordering::Acquire) {
+                return Poll::Pending;
+            }
+        }
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Pausable {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+struct Phase {
+    summary: Summary,
+    events: u64,
+    gaps: u64,
+    snapshots: u64,
+    turns_wall: Duration,
+    p99_spread_ms: f64,
+}
+
+pub(super) async fn run(args: SubscribersArgs, bx: &BenchEnv) -> Result<Report> {
+    let n = args.sessions;
+    let (mut daemon, _) = BenchDaemon::start(DaemonOpts {
+        max_live: u32::try_from(n)?.max(256),
+        dir: bx.dir.clone(),
+        fleetd: bx.fleetd.clone(),
+        ..DaemonOpts::default()
+    })
+    .await?;
+    let mut report = Report::new(
+        "subscribers",
+        json!({
+            "sessions": n, "subscribers": args.subscribers, "turns": args.turns,
+            "chunks": args.chunks, "interval_ms": args.interval_ms,
+        }),
+    );
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "standalone fleet bench creates a writable working directory"
+    )]
+    let work = tempfile::tempdir().context("session working directory")?;
+    let ctl = daemon.client("bench-ctl").await?;
+    let agent = load::agent(args.chunks, args.interval_ms, false);
+    let clients = Arc::new(load::pool(&daemon, 4, "bench-load").await?);
+    for i in 0..n {
+        clients[i % clients.len()]
+            .create_session(load::create_req(&agent, work.path()))
+            .await?;
+    }
+    let ids = load::list_ids(&ctl).await?;
+    let plan = TurnPlan {
+        turns: args.turns,
+        prompt: "x".repeat(294),
+        nominal: Duration::from_millis(args.interval_ms) * load::effective_chunks(294, args.chunks),
+        spread: Duration::from_millis(args.interval_ms),
+        concurrency: n,
+    };
+    // Settle: all sessions live.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    // ---- phase 1: baseline ---------------------------------------------------
+    note("phase 1: well-behaved subscribers only");
+    let sub_clients =
+        load::pool_with_queue(&daemon, args.subscribers, "bench-sub", Some(1 << 18)).await?;
+    let baseline = phase(&clients, &ids, &plan, &sub_clients, None).await?;
+
+    // ---- phase 2: with a stalled and a slow subscriber ------------------------
+    note("phase 2: plus a stalled-socket subscriber and a slow reader");
+    let before = daemon.status(&ctl).await?;
+    let sampler = Sampler::start(daemon.pid(), Duration::from_secs(1));
+    let trouble = {
+        let stalled = stalled_subscriber(&daemon).await?;
+        let slow = slow_subscriber(&daemon).await?;
+        let result = phase(&clients, &ids, &plan, &sub_clients, Some((&stalled, &slow))).await?;
+        let stalled_out = stalled.finish().await;
+        let slow_out = slow.finish().await;
+        (result, stalled_out, slow_out)
+    };
+    let window = sampler.stop().await;
+    let after = daemon.status(&ctl).await?;
+    let (with_trouble, stalled_out, slow_out) = trouble;
+
+    let mut sec = Section::new("well-behaved subscribers");
+    for (label, p) in [("baseline", &baseline), ("with trouble", &with_trouble)] {
+        sec.latency(&format!("{label}: event latency"), &p.summary)
+            .int(&format!("{label}: events (all)"), p.events, "")
+            .int(&format!("{label}: journal gaps"), p.gaps, "")
+            .int(
+                &format!("{label}: snapshot-required notices"),
+                p.snapshots,
+                "",
+            )
+            .num(
+                &format!("{label}: p99 spread across subscribers"),
+                p.p99_spread_ms,
+                "ms",
+            )
+            .num(&format!("{label}: turns wall"), ms(p.turns_wall), "ms");
+    }
+    report.sections.push(sec);
+
+    let unaffected = with_trouble.gaps == 0
+        && with_trouble.snapshots == 0
+        && with_trouble.summary.p99_ms
+            <= (baseline.summary.p99_ms * 2.0).max(baseline.summary.p99_ms + 10.0);
+    let mut sec = Section::new("the misbehaving subscribers");
+    sec.text(
+        "stalled socket: what it saw when it resumed",
+        describe(&stalled_out),
+    )
+    .text("slow reader: what it saw", describe(&slow_out))
+    .int(
+        "daemon: subscriber resets (lane overflows)",
+        after.counters.subscriber_resets - before.counters.subscriber_resets,
+        "",
+    )
+    .int("daemon: connections (end)", after.counters.connections, "")
+    .num(
+        "daemon cpu with trouble",
+        window.cpu_percent(),
+        "% of one core",
+    )
+    .num("daemon rss peak with trouble", window.rss_peak_mib(), "MiB")
+    .text("others unaffected", if unaffected { "yes" } else { "NO" });
+    report.sections.push(sec);
+    if !unaffected {
+        report.note("well-behaved subscribers were affected: see gaps / snapshot notices / p99");
+    }
+
+    drop(sub_clients);
+    drop(clients);
+    drop(ctl);
+    daemon.terminate(BENCH_SHUTDOWN_TIMEOUT).await?;
+    Ok(report)
+}
+
+#[allow(clippy::cast_precision_loss, reason = "durations far below 2^52 ms")]
+fn ms(d: Duration) -> f64 {
+    d.as_secs_f64() * 1000.0
+}
+
+fn describe(out: &Collected) -> String {
+    let notices: Vec<String> = out.snapshots.iter().map(|r| format!("{r:?}")).collect();
+    format!(
+        "{} events then {}{}",
+        out.events,
+        if notices.is_empty() {
+            "no snapshot notice".to_owned()
+        } else {
+            format!("SnapshotRequired({})", notices.join(","))
+        },
+        if out.ended {
+            ", subscription ended"
+        } else {
+            ""
+        }
+    )
+}
+
+/// One load phase: `subs` well-behaved subscribers collect while every
+/// session runs its turns; the optional misbehavers are stalled/slowed
+/// during it.
+async fn phase(
+    clients: &Arc<Vec<Client>>,
+    ids: &[fleet_core::SessionId],
+    plan: &TurnPlan,
+    subs: &[Client],
+    trouble: Option<(&Stalled, &Slow)>,
+) -> Result<Phase> {
+    let stop = CancellationToken::new();
+    let waiters = Arc::new(Waiters::default());
+    let mut handles = Vec::new();
+    for (i, client) in subs.iter().enumerate() {
+        let waiters = (i == 0).then(|| Arc::clone(&waiters));
+        handles.push(load::subscribe_and_collect(client, false, waiters, stop.clone()).await?);
+    }
+    if let Some((stalled, slow)) = trouble {
+        stalled.pause();
+        slow.start();
+    }
+    let started = Instant::now();
+    let results = load::run_turns(clients, ids, &waiters, plan).await?;
+    let turns_wall = started.elapsed();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    stop.cancel();
+    if let Some((stalled, _)) = trouble {
+        stalled.resume();
+    }
+    let _ = results;
+    let mut all = Collected::default();
+    let mut p99s = Vec::new();
+    for h in handles {
+        let c = h.await.context("subscriber task")?;
+        p99s.push(Summary::of_micros(&mut c.latency_micros.clone()).p99_ms);
+        all.latency_micros.extend(c.latency_micros);
+        all.events += c.events;
+        all.gaps += c.gaps;
+        all.snapshots.extend(c.snapshots);
+    }
+    let min = p99s.iter().copied().fold(f64::MAX, f64::min);
+    let max = p99s.iter().copied().fold(0.0, f64::max);
+    Ok(Phase {
+        summary: Summary::of_micros(&mut all.latency_micros),
+        events: all.events,
+        gaps: all.gaps,
+        snapshots: all.snapshots.len() as u64,
+        turns_wall,
+        p99_spread_ms: if p99s.is_empty() { 0.0 } else { max - min },
+    })
+}
+
+/// A subscriber whose socket reads can be paused.
+struct Stalled {
+    paused: Arc<AtomicBool>,
+    waker: Arc<Mutex<Option<Waker>>>,
+    task: tokio::sync::Mutex<Option<tokio::task::JoinHandle<Collected>>>,
+    _client: Client,
+}
+
+impl Stalled {
+    fn pause(&self) {
+        self.paused.store(true, Ordering::Release);
+    }
+
+    fn resume(&self) {
+        self.paused.store(false, Ordering::Release);
+        if let Some(w) = self.waker.lock().take() {
+            w.wake();
+        }
+    }
+
+    async fn finish(self) -> Collected {
+        self.resume();
+        // Give it time to drain what the daemon had queued, then stop.
+        let task = self.task.lock().await.take();
+        match task {
+            Some(task) => {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                match tokio::time::timeout(Duration::from_secs(20), task).await {
+                    Ok(Ok(c)) => c,
+                    _ => Collected::default(),
+                }
+            }
+            None => Collected::default(),
+        }
+    }
+}
+
+async fn stalled_subscriber(daemon: &BenchDaemon) -> Result<Stalled> {
+    let discovery = std::fs::read(&daemon.paths.discovery)?;
+    let discovery: serde_json::Value = serde_json::from_slice(&discovery)?;
+    let socket = discovery["socket"]
+        .as_str()
+        .context("socket in discovery")?;
+    let token = std::fs::read(&daemon.paths.token)?;
+    let stream = UnixStream::connect(socket).await?;
+    let paused = Arc::new(AtomicBool::new(false));
+    let waker = Arc::new(Mutex::new(None));
+    let io = Pausable {
+        inner: stream,
+        paused: Arc::clone(&paused),
+        waker: Arc::clone(&waker),
+    };
+    let client =
+        Client::handshake_over(io, token.trim_ascii(), &connect_options("bench-stalled")).await?;
+    let sub = client
+        .subscribe(
+            SubscriptionFilter {
+                topics: Topics {
+                    sessions: true,
+                    projects: false,
+                    worktrees: false,
+                    session_rows: false,
+                },
+                ..SubscriptionFilter::default()
+            },
+            None,
+        )
+        .await?;
+    // It collects whenever the socket is readable; the stop token only ends
+    // it if nothing arrives for good.
+    let stop = CancellationToken::new();
+    let task = tokio::spawn(collect_until_end(sub, stop));
+    Ok(Stalled {
+        paused,
+        waker,
+        task: tokio::sync::Mutex::new(Some(task)),
+        _client: client,
+    })
+}
+
+async fn collect_until_end(
+    mut sub: fleet_client::Subscription,
+    _stop: CancellationToken,
+) -> Collected {
+    let mut out = Collected::default();
+    while let Some(item) = sub.next().await {
+        match item {
+            SubscriptionItem::Event(_) => out.events += 1,
+            SubscriptionItem::Deltas(_) => out.delta_batches += 1,
+            SubscriptionItem::SnapshotRequired(r) => out.snapshots.push(r),
+        }
+    }
+    out.ended = true;
+    out
+}
+
+/// A subscriber that reads far slower than events arrive, through the
+/// regular client (so the client's own bounded queue is what overflows).
+struct Slow {
+    task: tokio::sync::Mutex<Option<tokio::task::JoinHandle<Collected>>>,
+    start_at: Arc<tokio::sync::Notify>,
+    stop: CancellationToken,
+    _client: Client,
+}
+
+impl Slow {
+    fn start(&self) {
+        self.start_at.notify_one();
+    }
+
+    async fn finish(self) -> Collected {
+        // It reads on until its queue's lag notice, or until the run is over.
+        self.stop.cancel();
+        let task = self.task.lock().await.take();
+        match task {
+            Some(task) => match tokio::time::timeout(Duration::from_secs(20), task).await {
+                Ok(Ok(c)) => c,
+                _ => Collected::default(),
+            },
+            None => Collected::default(),
+        }
+    }
+}
+
+/// Pause per event of the slow reader: 500 events/s against thousands.
+const SLOW_READER_PAUSE: Duration = Duration::from_millis(2);
+
+async fn slow_subscriber(daemon: &BenchDaemon) -> Result<Slow> {
+    let client = daemon.client("bench-slow").await?;
+    let sub = client
+        .subscribe(
+            SubscriptionFilter {
+                topics: Topics {
+                    sessions: true,
+                    projects: false,
+                    worktrees: false,
+                    session_rows: false,
+                },
+                ..SubscriptionFilter::default()
+            },
+            None,
+        )
+        .await?;
+    let start_at = Arc::new(tokio::sync::Notify::new());
+    let stop = CancellationToken::new();
+    let (go, halt) = (Arc::clone(&start_at), stop.clone());
+    let task = tokio::spawn(async move {
+        go.notified().await;
+        let mut sub = sub;
+        let mut out = Collected::default();
+        loop {
+            let item = tokio::select! {
+                () = halt.cancelled() => break,
+                item = sub.next() => item,
+            };
+            let Some(item) = item else {
+                out.ended = true;
+                break;
+            };
+            match item {
+                SubscriptionItem::Event(_) => out.events += 1,
+                SubscriptionItem::Deltas(_) => out.delta_batches += 1,
+                SubscriptionItem::SnapshotRequired(r) => {
+                    out.snapshots.push(r);
+                    if r == SnapshotReason::Lagged {
+                        out.ended = true;
+                        break;
+                    }
+                }
+            }
+            tokio::time::sleep(SLOW_READER_PAUSE).await;
+        }
+        out
+    });
+    Ok(Slow {
+        task: tokio::sync::Mutex::new(Some(task)),
+        start_at,
+        stop,
+        _client: client,
+    })
+}

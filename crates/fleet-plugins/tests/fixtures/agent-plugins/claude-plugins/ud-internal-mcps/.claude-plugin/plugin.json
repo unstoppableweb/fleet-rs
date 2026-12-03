@@ -1,0 +1,12 @@
+{
+  "name": "ud-internal-mcps",
+  "version": "1.0.0",
+  "description": "Demo MCP server bundle with stdio servers for test environments",
+  "author": {
+    "name": "Example Author"
+  },
+  "homepage": "https://example.com/plugins#readme",
+  "repository": "git+https://example.com/plugins.git",
+  "license": "MIT",
+  "keywords": []
+}

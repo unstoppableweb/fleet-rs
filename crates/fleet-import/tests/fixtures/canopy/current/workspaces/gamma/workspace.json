@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "type": "multi-repo",
+  "repos": [
+    {
+      "id": "__workspace_root__",
+      "name": "Gamma Platform",
+      "repoPath": "@HOME@/.canopy/repos/gamma-root"
+    },
+    {
+      "id": "svc-a",
+      "name": "Service A",
+      "repoPath": "@HOME@/code/svc-a"
+    },
+    {
+      "id": "svc-b",
+      "name": "Service B",
+      "repoPath": "@HOME@/code/svc-b-gone",
+      "source": "manifest",
+      "manifestUrl": "https://builder:not-a-real-token@example.test/org/svc-b.git"
+    }
+  ]
+}

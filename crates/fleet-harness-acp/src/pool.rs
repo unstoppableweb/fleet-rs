@@ -1,0 +1,1642 @@
+//! The agent process pool.
+//!
+//! Connections are keyed by everything that makes two sessions unable to
+//! share a process: agent id, version, command line, the permission mode the
+//! session opens in, and the *final* environment (inherited daemon variables,
+//! static agent env, endpoint routing and per-session edits; hashed because it
+//! can hold credentials).
+//!
+//! The mode is in the key because the daemon holds an agent process to the
+//! lowest autonomy of every session it has served (ARCHITECTURE section 4,
+//! "Reach"): a `plan` session sharing a process would lower every
+//! `full_access` neighbour. Each connection keeps that sticky *floor* too. A
+//! session lowered below the key's mode lowers it, and the connection then
+//! *drains*: it takes no new sessions (new ones and resumes go to a fresh
+//! process) and is shut down as soon as its last session leaves. A session
+//! may not be raised above its connection's floor in place ([`Slot::floor`]);
+//! it reopens on a process for its new mode.
+//!
+//! Each connection hosts up to `max_sessions_per_process` sessions; further
+//! sessions spill to a new process. A connection that has held no session for
+//! `idle_ttl` is shut down; the timer is event-driven (armed when the last
+//! session leaves), so an idle pool costs nothing.
+//!
+//! A connection is inserted into the pool as soon as its process is spawned,
+//! before `initialize` completes. Concurrent `open`s therefore pile onto the
+//! starting process rather than each spawning their own.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
+use std::time::Duration;
+
+use compact_str::CompactString;
+use fleet_core::model::PermissionMode;
+use fleet_harness::endpoint::GatewayEnvBinding;
+use fleet_harness::{EventSink, HarnessError, ModelChoiceFence};
+use fleet_proc::{ShutdownLadder, Supervisor};
+use parking_lot::Mutex;
+use sha2::{Digest as _, Sha256};
+use tokio::sync::Notify;
+use tokio::time::Instant;
+
+use crate::agents::AcpAgentConfig;
+use crate::connection::{ConnParams, Connection, OnDead};
+use crate::env::InheritedEnv;
+use crate::session::CONFIRM_BUDGET;
+
+const MAX_POOLED_CHILDREN_PER_KEY: usize = 16;
+const WAIT_FOR_REAP: &str = "ACP process reap is pending; retry after confirmed process exit";
+const POOL_FULL: &str = "ACP process pool is full; retry after a session releases its lease";
+
+/// Placement and admission identity. Reuse also requires the same removal generation.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(crate) struct PoolKey {
+    agent: CompactString,
+    mode: PermissionMode,
+    version: String,
+    command: PathBuf,
+    args: Vec<String>,
+    env_sig: [u8; 32],
+    /// The plugin folder the sessions send, for an agent that reads plugins
+    /// from a workspace folder (`agy`): its processes serve one folder only.
+    plugins: Option<[u8; 32]>,
+}
+
+impl PoolKey {
+    /// Builds the key for `agent` sessions opened in `mode`, launched with
+    /// the inherited daemon variables `inherited` and the environment edits
+    /// `env`.
+    pub(crate) fn new(
+        agent: &AcpAgentConfig,
+        mode: PermissionMode,
+        env: &[(String, Option<String>)],
+        inherited: &InheritedEnv,
+    ) -> Self {
+        // Later edits win; sorted so ordering never splits a pool.
+        let mut merged: BTreeMap<&str, Option<&str>> = BTreeMap::new();
+        for (k, v) in &agent.env {
+            merged.insert(k, Some(v));
+        }
+        for (k, v) in env {
+            merged.insert(k, v.as_deref());
+        }
+        let mut hasher = Sha256::new();
+        inherited.hash_into(&mut hasher);
+        for (k, v) in merged {
+            hasher.update(k.as_bytes());
+            hasher.update([0]);
+            match v {
+                Some(v) => {
+                    hasher.update([1]);
+                    hasher.update(v.as_bytes());
+                }
+                None => hasher.update([2]),
+            }
+            hasher.update([0]);
+        }
+        Self {
+            agent: agent.id.clone(),
+            mode,
+            version: agent.version.clone(),
+            command: agent.command.clone(),
+            args: agent.args.clone(),
+            env_sig: hasher.finalize().into(),
+            plugins: None,
+        }
+    }
+
+    /// Keys processes by the plugin folder the session will actually send
+    /// (its path, device and inode); no folder sent, no part.
+    #[must_use]
+    pub(crate) fn with_plugins(mut self, folder: Option<&(PathBuf, (u64, u64))>) -> Self {
+        if let Some((path, (dev, ino))) = folder {
+            let mut hasher = Sha256::new();
+            hasher.update(path.as_os_str().as_encoded_bytes());
+            hasher.update([0]);
+            hasher.update(dev.to_be_bytes());
+            hasher.update(ino.to_be_bytes());
+            self.plugins = Some(hasher.finalize().into());
+        }
+        self
+    }
+
+    /// The mode every session on these processes opens in.
+    pub(crate) fn mode(&self) -> PermissionMode {
+        self.mode
+    }
+}
+
+impl fmt::Debug for PoolKey {
+    /// Never prints the environment, only that it was hashed.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PoolKey")
+            .field("agent", &self.agent)
+            .field("mode", &self.mode)
+            .field("version", &self.version)
+            .field(
+                "env_sig",
+                &format_args!("{:02x}{:02x}..", self.env_sig[0], self.env_sig[1]),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+/// Pool tuning.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PoolConfig {
+    pub(crate) idle_ttl: Duration,
+    pub(crate) init_timeout: Duration,
+    pub(crate) stall_timeout: Duration,
+    pub(crate) ladder: ShutdownLadder,
+}
+
+pub(crate) struct PoolInner {
+    #[cfg(test)]
+    before_spawn: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    gateway_env: GatewayEnvBinding,
+    state: Mutex<PoolState>,
+    owners: Mutex<NativeOwners>,
+    next_id: AtomicU64,
+    closed: AtomicBool,
+    reaped: Notify,
+    supervisor: Supervisor,
+    config: PoolConfig,
+}
+
+#[derive(Default)]
+struct PoolState {
+    agents: HashMap<CompactString, HashMap<PoolKey, PlacementBucket>>,
+}
+
+#[derive(Default)]
+struct PlacementBucket {
+    conns: Vec<Arc<Connection>>,
+    retained_idle: HashSet<u64>,
+}
+
+impl PoolState {
+    fn bucket_mut(&mut self, key: &PoolKey) -> Option<&mut PlacementBucket> {
+        self.agents.get_mut(&key.agent)?.get_mut(key)
+    }
+
+    fn insert(&mut self, conn: Arc<Connection>) {
+        self.agents
+            .entry(conn.key.agent.clone())
+            .or_default()
+            .entry(conn.key.clone())
+            .or_default()
+            .conns
+            .push(conn);
+    }
+
+    fn connections(&self) -> impl Iterator<Item = &Arc<Connection>> {
+        self.agents
+            .values()
+            .flat_map(HashMap::values)
+            .flat_map(|bucket| &bucket.conns)
+    }
+}
+
+#[derive(Default)]
+struct NativeOwners {
+    by_adapter: HashMap<CompactString, HashMap<Arc<str>, NativeConversation>>,
+    by_connection: HashMap<u64, HashSet<Arc<str>>>,
+}
+
+#[derive(Default)]
+struct NativeConversation {
+    owner: Option<NativeOwner>,
+    prior: HashMap<u64, Weak<Connection>>,
+}
+
+struct NativeOwner {
+    connection: Weak<Connection>,
+    id: u64,
+    pending_reap: bool,
+}
+
+impl NativeOwners {
+    fn conversation(&self, agent: &CompactString, native: &str) -> Option<&NativeConversation> {
+        self.by_adapter.get(agent)?.get(native)
+    }
+
+    fn get(&self, agent: &CompactString, native: &str) -> Option<&NativeOwner> {
+        self.conversation(agent, native)?.owner.as_ref()
+    }
+
+    fn insert(&mut self, conn: &Arc<Connection>, native: &Arc<str>) {
+        let conversation = self
+            .by_adapter
+            .entry(conn.key.agent.clone())
+            .or_default()
+            .entry(Arc::clone(native))
+            .or_default();
+        conversation.owner = Some(NativeOwner {
+            connection: Arc::downgrade(conn),
+            id: conn.id,
+            pending_reap: false,
+        });
+        self.by_connection
+            .entry(conn.id)
+            .or_default()
+            .insert(Arc::clone(native));
+    }
+
+    fn release(&mut self, agent: &CompactString, native: &str, connection: u64, bound: bool) {
+        let Some(ids) = self.by_adapter.get_mut(agent) else {
+            return;
+        };
+        let Some(conversation) = ids.get_mut(native) else {
+            return;
+        };
+        let detached = conversation.owner.take_if(|owner| owner.id == connection);
+        if bound && let Some(owner) = detached {
+            conversation.prior.insert(connection, owner.connection);
+            return;
+        }
+        conversation.prior.remove(&connection);
+        if conversation.owner.is_none() && conversation.prior.is_empty() {
+            ids.remove(native);
+        }
+        if ids.is_empty() {
+            self.by_adapter.remove(agent);
+        }
+        if let Some(ids) = self.by_connection.get_mut(&connection) {
+            ids.remove(native);
+            if ids.is_empty() {
+                self.by_connection.remove(&connection);
+            }
+        }
+    }
+
+    fn reaped(&mut self, agent: &CompactString, connection: u64) {
+        for native in self.by_connection.remove(&connection).into_iter().flatten() {
+            self.release(agent, &native, connection, false);
+        }
+    }
+}
+
+pub(crate) struct NativeClaim {
+    pool: Weak<PoolInner>,
+    adapter: CompactString,
+    native: Arc<str>,
+    connection: u64,
+    restore_unconfirmed: AtomicBool,
+    bound: AtomicBool,
+}
+
+impl NativeClaim {
+    fn reserve(pool: &Arc<PoolInner>, conn: &Arc<Connection>, native: &str) -> Arc<Self> {
+        let native = Arc::<str>::from(native);
+        pool.owners.lock().insert(conn, &native);
+        Arc::new(Self {
+            pool: Arc::downgrade(pool),
+            adapter: conn.key.agent.clone(),
+            native,
+            connection: conn.id,
+            restore_unconfirmed: AtomicBool::new(false),
+            bound: AtomicBool::new(false),
+        })
+    }
+
+    pub(crate) fn mark_bound(&self) {
+        self.bound.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn begin_restore(&self) {
+        self.restore_unconfirmed.store(true, Ordering::Release);
+    }
+}
+
+impl Drop for NativeClaim {
+    fn drop(&mut self) {
+        let Some(pool) = self.pool.upgrade() else {
+            return;
+        };
+        let mut owners = pool.owners.lock();
+        if self.restore_unconfirmed.load(Ordering::Acquire) {
+            if let Some(owner) = owners
+                .by_adapter
+                .get_mut(&self.adapter)
+                .and_then(|ids| ids.get_mut(&self.native))
+                .and_then(|conversation| conversation.owner.as_mut())
+                .filter(|owner| owner.id == self.connection)
+            {
+                owner.pending_reap = true;
+                if let Some(conn) = owner.connection.upgrade() {
+                    conn.retire();
+                }
+            }
+        } else {
+            owners.release(
+                &self.adapter,
+                &self.native,
+                self.connection,
+                self.bound.load(Ordering::Acquire),
+            );
+        }
+    }
+}
+
+/// Shared handle to the pool.
+#[derive(Clone)]
+pub(crate) struct Pool {
+    inner: Arc<PoolInner>,
+}
+
+pub(crate) struct Placement<'a> {
+    pub(crate) agent: &'a Arc<AcpAgentConfig>,
+    pub(crate) mode: PermissionMode,
+    pub(crate) env: Vec<(String, Option<String>)>,
+    pub(crate) inherited: InheritedEnv,
+    pub(crate) plugins: Option<&'a (PathBuf, (u64, u64))>,
+    pub(crate) native: Option<&'a str>,
+    pub(crate) deadline: Instant,
+    pub(crate) model_choice: Option<&'a EventSink>,
+}
+
+impl fmt::Debug for Pool {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Pool")
+            .field("processes", &self.process_count())
+            .finish_non_exhaustive()
+    }
+}
+
+/// A reserved session slot on a connection; releasing it may arm idle
+/// shutdown.
+pub(crate) struct Slot {
+    conn: Arc<Connection>,
+    pool: Weak<PoolInner>,
+    native: Option<Arc<NativeClaim>>,
+}
+
+impl Slot {
+    #[cfg(test)]
+    pub(crate) fn in_memory(conn: Arc<Connection>) -> Self {
+        conn.reserve_unchecked();
+        Self {
+            conn,
+            pool: Weak::new(),
+            native: None,
+        }
+    }
+
+    fn placed(pool: &Arc<PoolInner>, conn: Arc<Connection>, native: Option<&str>) -> Self {
+        let native = native.map(|native| NativeClaim::reserve(pool, &conn, native));
+        Self {
+            conn,
+            pool: Arc::downgrade(pool),
+            native,
+        }
+    }
+
+    pub(crate) fn register_native<T>(
+        &self,
+        native: &str,
+        register: impl FnOnce(Option<Arc<NativeClaim>>) -> Result<T, HarnessError>,
+    ) -> Result<T, HarnessError> {
+        let pool = self.pool.upgrade();
+        let _placements = pool.as_ref().map(|pool| pool.state.lock());
+        let unavailable = self.native.is_none()
+            && pool
+                .as_ref()
+                .is_some_and(|pool| pool.blocks_registration(&self.conn.key.agent, native));
+        self.conn
+            .while_alive(|| {
+                let claim = if let Some(claim) = &self.native {
+                    if claim.native.as_ref() != native {
+                        return Err(HarnessError::Closed);
+                    }
+                    Some(Arc::clone(claim))
+                } else if let Some(pool) = &pool {
+                    if unavailable || self.conn.permission_claims.has_bound(native) {
+                        self.conn.exclude_fresh_placement();
+                        return Err(HarnessError::Busy);
+                    }
+                    Some(NativeClaim::reserve(pool, &self.conn, native))
+                } else {
+                    None
+                };
+                register(claim)
+            })
+            .ok_or(HarnessError::Closed)?
+    }
+
+    pub(crate) fn restore_claim(&self) -> Option<Arc<NativeClaim>> {
+        self.native.clone()
+    }
+
+    pub(crate) fn bind_target(&mut self, native: &str) -> Result<(), HarnessError> {
+        self.native = self.register_native(native, Ok)?;
+        Ok(())
+    }
+
+    pub(crate) fn confirm_restore(&self) {
+        if let Some(claim) = &self.native {
+            claim.restore_unconfirmed.store(false, Ordering::Release);
+        }
+    }
+
+    pub(crate) fn connection(&self) -> &Arc<Connection> {
+        &self.conn
+    }
+
+    pub(crate) fn retire_when_idle(&self) {
+        let pool = self.pool.upgrade();
+        let _placements = pool.as_ref().map(|pool| pool.state.lock());
+        self.conn.retire();
+    }
+
+    /// The lowest mode any session on this process has run in. A session
+    /// may run in this mode or below it here; a higher mode needs a process
+    /// for it (the session reopens).
+    pub(crate) fn floor(&self) -> PermissionMode {
+        self.conn.floor()
+    }
+
+    /// Records that this slot's session now runs in `mode`: lowers the
+    /// process floor, and drains the process once it is below the key's
+    /// mode. Taken under the pool lock, which `acquire` reserves under, so
+    /// no session can be placed on the process after this returns.
+    pub(crate) fn lower_floor(&self, mode: PermissionMode) {
+        let pool = self.pool.upgrade();
+        let _placements = pool.as_ref().map(|pool| pool.state.lock());
+        if self.conn.lower_floor(mode) {
+            tracing::debug!(
+                agent = %self.conn.agent.id,
+                conn = self.conn.id,
+                ?mode,
+                "ACP agent process draining: a session was lowered below its key's mode"
+            );
+        }
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let pool = self.pool.upgrade();
+        let epoch = {
+            let mut placements = pool.as_ref().map(|pool| pool.state.lock());
+            drop(self.native.take());
+            let epoch = self.conn.release();
+            if epoch.is_some()
+                && let Some(state) = &mut placements
+                && !self.conn.is_dead()
+                && !self.conn.is_draining()
+                && let Some(bucket) = state.bucket_mut(&self.conn.key)
+            {
+                if bucket.retained_idle.len() >= MAX_POOLED_CHILDREN_PER_KEY {
+                    self.conn.retire();
+                } else {
+                    bucket.retained_idle.insert(self.conn.id);
+                }
+            }
+            epoch
+        };
+        if let (Some(pool), Some(epoch)) = (pool, epoch) {
+            pool.arm_idle_timer(Arc::clone(&self.conn), epoch);
+        }
+    }
+}
+
+impl Pool {
+    pub(crate) fn has_live_native(&self, adapter: &CompactString, native: &str) -> bool {
+        self.inner
+            .owners
+            .lock()
+            .get(adapter, native)
+            .is_some_and(|owner| {
+                !owner.pending_reap
+                    && owner
+                        .connection
+                        .upgrade()
+                        .is_some_and(|conn| !conn.is_dead())
+            })
+    }
+
+    pub(crate) fn gateway_env(&self) -> &GatewayEnvBinding {
+        &self.inner.gateway_env
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_connection(conn: Arc<Connection>) -> Self {
+        let pool = Self::new(
+            Supervisor::new(),
+            PoolConfig {
+                idle_ttl: crate::DEFAULT_IDLE_TTL,
+                init_timeout: Duration::from_secs(1),
+                stall_timeout: Duration::from_secs(1),
+                ladder: ShutdownLadder::default(),
+            },
+        );
+        pool.add_test_connection(conn);
+        pool
+    }
+
+    #[cfg(test)]
+    pub(crate) fn add_test_connection(&self, conn: Arc<Connection>) {
+        self.inner.state.lock().insert(conn);
+    }
+
+    pub(crate) fn new(supervisor: Supervisor, config: PoolConfig) -> Self {
+        Self {
+            inner: Arc::new(PoolInner {
+                #[cfg(test)]
+                before_spawn: Mutex::default(),
+                gateway_env: GatewayEnvBinding::default(),
+                state: Mutex::default(),
+                owners: Mutex::default(),
+                next_id: AtomicU64::new(1),
+                closed: AtomicBool::new(false),
+                reaped: Notify::new(),
+                supervisor,
+                config,
+            }),
+        }
+    }
+
+    /// Reserves a slot for a session of `agent` opened in `mode` and
+    /// launched with `env` on top of `inherited`, spawning a process only
+    /// when no live, non-draining one for the key has room. `plugins` (the
+    /// plugin folder the session will send, for an agent that reads it from
+    /// a workspace folder) is part of the key.
+    pub(crate) async fn acquire(&self, placement: Placement<'_>) -> Result<Slot, HarnessError> {
+        let Placement {
+            agent,
+            mode,
+            env,
+            inherited,
+            plugins,
+            native,
+            deadline,
+            model_choice,
+        } = placement;
+        let inner = &self.inner;
+        let key = PoolKey::new(agent, mode, &env, &inherited).with_plugins(plugins);
+        let max = agent.effective_sessions_per_process();
+        let deadline = deadline.min(Instant::now() + inner.config.stall_timeout);
+        let settings_deadline = deadline.min(Instant::now() + CONFIRM_BUDGET);
+        loop {
+            let reaped = inner.reaped.notified();
+            tokio::pin!(reaped);
+            reaped.as_mut().enable();
+            let settings = {
+                let mut state = inner.state.lock();
+                let removals = inner.gateway_env.get().map(|names| names.read());
+                let removal_generation = removals.as_ref().map_or(0, |names| names.len());
+                if inner.closed.load(Ordering::Acquire) {
+                    return Err(HarnessError::Closed);
+                }
+                if inner.supervisor.orphan_registry().is_some_and(|registry| {
+                    registry.has_unproven_inherited_matching(|record| {
+                        match record.label.strip_prefix("acp:") {
+                            Some(adapter) => adapter.is_empty() || adapter == key.agent.as_str(),
+                            None => {
+                                record.label != "codex app-server"
+                                    && record
+                                        .label
+                                        .strip_prefix("claude:")
+                                        .is_none_or(str::is_empty)
+                            }
+                        }
+                    })
+                }) {
+                    return Err(HarnessError::Unavailable(
+                        "ACP startup proof is incomplete; wait for previous children to be confirmed gone, or check the daemon's registry diagnostic".into(),
+                    ));
+                }
+                if Instant::now() >= deadline {
+                    return Err(HarnessError::Unavailable(WAIT_FOR_REAP.into()));
+                }
+                let mut settings = None;
+                let mut disconnected_owner = false;
+                if let Some(native) = native {
+                    if let Some(owner) = inner.owners.lock().get(&key.agent, native) {
+                        if !owner.pending_reap
+                            && owner
+                                .connection
+                                .upgrade()
+                                .is_some_and(|conn| !conn.is_dead())
+                        {
+                            return Err(HarnessError::Busy);
+                        }
+                        disconnected_owner = true;
+                    }
+                    let mut pending_prompt = false;
+                    for conn in state
+                        .agents
+                        .get(&key.agent)
+                        .into_iter()
+                        .flat_map(HashMap::values)
+                        .flat_map(|bucket| &bucket.conns)
+                    {
+                        pending_prompt |= conn.prompts.pending(native);
+                        if settings.is_none() && conn.settings_fence.unsettled(native) {
+                            settings = Some((native, Arc::clone(&conn.settings_fence)));
+                        }
+                        disconnected_owner |=
+                            conn.is_dead() && conn.permission_claims.has_bound(native);
+                    }
+                    if pending_prompt {
+                        return Err(HarnessError::Unavailable(
+                            "ACP native work is unsettled; retry after its reply or confirmed process exit".into(),
+                        ));
+                    }
+                }
+                if settings.is_some() {
+                    settings
+                } else if disconnected_owner {
+                    None
+                } else {
+                    let bucket = state.bucket_mut(&key);
+                    let list = if let Some(bucket) = bucket {
+                        if let Some(conn) = bucket.conns.iter().find(|conn| {
+                            conn.removal_generation == removal_generation
+                                && conn.router.eligible(native.is_none())
+                                && conn.try_reserve(max, native)
+                        }) {
+                            bucket.retained_idle.remove(&conn.id);
+                            return Ok(Slot::placed(inner, Arc::clone(conn), native));
+                        }
+                        bucket.conns.as_slice()
+                    } else {
+                        &[]
+                    };
+                    let at_capacity = if max > 1 {
+                        list.len() >= MAX_POOLED_CHILDREN_PER_KEY
+                    } else {
+                        list.len() as u64
+                            >= fleet_core::limits::LimitKey::MaxLiveSessions.spec().max
+                            || list
+                                .iter()
+                                .filter(|conn| {
+                                    conn.is_empty() || conn.is_dead() || conn.is_draining()
+                                })
+                                .take(MAX_POOLED_CHILDREN_PER_KEY)
+                                .count()
+                                >= MAX_POOLED_CHILDREN_PER_KEY
+                    };
+                    if at_capacity {
+                        let reap_pending = list
+                            .iter()
+                            .any(|conn| conn.is_dead() || (conn.is_empty() && conn.is_draining()));
+                        if !reap_pending {
+                            let Some(idle) = list.iter().find(|conn| conn.is_empty()) else {
+                                return Err(HarnessError::Unavailable(POOL_FULL.into()));
+                            };
+                            idle.retire();
+                        }
+                        None
+                    } else {
+                        let weak = Arc::downgrade(inner);
+                        let on_dead: OnDead = Arc::new(move |key, id| {
+                            if let Some(pool) = weak.upgrade() {
+                                pool.remove(key, id);
+                            }
+                        });
+                        drop(removals);
+                        #[cfg(test)]
+                        if let Some(before_spawn) = inner.before_spawn.lock().take() {
+                            before_spawn();
+                        }
+                        let conn = Connection::spawn(
+                            ConnParams {
+                                id: inner.next_id.fetch_add(1, Ordering::Relaxed),
+                                key: key.clone(),
+                                agent: Arc::clone(agent),
+                                env,
+                                inherited,
+                                supervisor: inner.supervisor.clone(),
+                                ladder: inner.config.ladder,
+                                init_timeout: inner.config.init_timeout,
+                                stall_timeout: inner.config.stall_timeout,
+                                on_dead,
+                            },
+                            &inner.gateway_env,
+                        )?;
+                        conn.reserve_unchecked();
+                        state.insert(Arc::clone(&conn));
+                        return Ok(Slot::placed(inner, conn, native));
+                    }
+                }
+            };
+            if let Some((native, fence)) = settings {
+                if let Some(sink) = model_choice {
+                    let watched = Arc::clone(&fence);
+                    let native = native.to_owned();
+                    sink.watch_open_model_choice(ModelChoiceFence::new(move || {
+                        watched.unsettled(&native)
+                    }));
+                }
+                tokio::time::timeout_at(settings_deadline, fence.wait_for_proof(native))
+                    .await
+                    .map_err(|_| {
+                        HarnessError::Timeout("unanswered model or effort request before restore")
+                    })?;
+                continue;
+            }
+            tokio::time::timeout_at(deadline, reaped)
+                .await
+                .map_err(|_| HarnessError::Unavailable(WAIT_FOR_REAP.into()))?;
+        }
+    }
+
+    /// Live (not dead) agent processes in the pool.
+    pub(crate) fn process_count(&self) -> usize {
+        self.inner
+            .state
+            .lock()
+            .connections()
+            .filter(|c| !c.is_dead())
+            .count()
+    }
+
+    pub(crate) fn begin_shutdown(&self, cutoff: Instant) {
+        let state = self.inner.state.lock();
+        self.inner.closed.store(true, Ordering::Release);
+        for conn in state.connections() {
+            conn.set_shutdown_cutoff(cutoff);
+        }
+        self.inner.reaped.notify_waiters();
+    }
+
+    /// Closes admission and waits for the bounded shutdown attempts.
+    /// Unconfirmed processes remain charged to the pool.
+    pub(crate) async fn shutdown(&self) {
+        self.begin_shutdown(Instant::now());
+        let all: Vec<Arc<Connection>> = {
+            let state = self.inner.state.lock();
+            state.connections().cloned().collect()
+        };
+        futures::future::join_all(all.iter().map(|c| c.stop())).await;
+    }
+}
+
+impl PoolInner {
+    fn blocks_registration(&self, adapter: &CompactString, native: &str) -> bool {
+        let prior = {
+            let owners = self.owners.lock();
+            let Some(conversation) = owners.conversation(adapter, native) else {
+                return false;
+            };
+            if conversation.owner.is_some() {
+                return true;
+            }
+            conversation.prior.values().cloned().collect::<Vec<_>>()
+        };
+        prior.iter().any(|prior| {
+            prior.upgrade().is_none_or(|conn| {
+                conn.prompts.pending(native)
+                    || conn.settings_fence.unsettled(native)
+                    || conn.is_dead()
+            })
+        })
+    }
+
+    fn remove(&self, key: &PoolKey, id: u64) {
+        let mut state = self.state.lock();
+        self.owners.lock().reaped(&key.agent, id);
+        if let Some(placements) = state.agents.get_mut(&key.agent) {
+            if let Some(bucket) = placements.get_mut(key) {
+                bucket.retained_idle.remove(&id);
+                bucket.conns.retain(|conn| conn.id != id);
+                if bucket.conns.is_empty() {
+                    placements.remove(key);
+                }
+            }
+            if placements.is_empty() {
+                state.agents.remove(&key.agent);
+            }
+        }
+        self.reaped.notify_waiters();
+    }
+
+    fn arm_idle_timer(self: &Arc<Self>, conn: Arc<Connection>, epoch: u64) {
+        let deadline = Instant::now() + self.config.idle_ttl;
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let weak = Arc::downgrade(self);
+        runtime.spawn(async move {
+            let _ = tokio::time::timeout_at(deadline, conn.wait_retiring()).await;
+            if !conn.idle_since(epoch) || conn.is_dead() {
+                return;
+            }
+            let _ = tokio::time::timeout_at(deadline, async {
+                tokio::join!(
+                    conn.settings_fence.drain(),
+                    conn.permission_claims.drain_saturated_outbound(),
+                );
+            })
+            .await;
+            let Some(pool) = weak.upgrade() else {
+                return;
+            };
+            pool.reap_if_idle(&conn, epoch).await;
+        });
+    }
+
+    async fn reap_if_idle(&self, conn: &Arc<Connection>, epoch: u64) {
+        {
+            // Check and retire under the pool lock: `acquire` reserves under
+            // the same lock, so a session can never land on a connection
+            // that is being reaped.
+            let _placements = self.state.lock();
+            if !conn.idle_since(epoch) || conn.is_dead() {
+                return;
+            }
+            conn.retire();
+        }
+        tracing::debug!(agent = %conn.agent.id, conn = conn.id, "idle ACP agent process shutting down");
+        conn.stop().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn agent() -> AcpAgentConfig {
+        AcpAgentConfig::new("a", "/bin/a").version("1")
+    }
+
+    fn none() -> InheritedEnv {
+        InheritedEnv::Vars(Vec::new())
+    }
+
+    const TEST_STALL: Duration = Duration::from_secs(1);
+    const TEST_IDLE: Duration = Duration::from_secs(300);
+
+    fn test_pool(supervisor: Supervisor) -> Pool {
+        Pool::new(
+            supervisor,
+            PoolConfig {
+                idle_ttl: TEST_IDLE,
+                init_timeout: TEST_STALL,
+                stall_timeout: TEST_STALL,
+                ladder: ShutdownLadder::default(),
+            },
+        )
+    }
+
+    fn test_placement<'a>(
+        agent: &'a Arc<AcpAgentConfig>,
+        native: Option<&'a str>,
+    ) -> Placement<'a> {
+        Placement {
+            agent,
+            mode: PermissionMode::Ask,
+            env: Vec::new(),
+            inherited: none(),
+            plugins: None,
+            native,
+            deadline: Instant::now() + TEST_STALL,
+            model_choice: None,
+        }
+    }
+
+    fn test_connections(pool: &Pool, agent: &AcpAgentConfig, count: usize) -> Vec<Arc<Connection>> {
+        test_connections_in_mode(pool, agent, count, PermissionMode::Ask)
+    }
+
+    fn test_connections_in_mode(
+        pool: &Pool,
+        agent: &AcpAgentConfig,
+        count: usize,
+        mode: PermissionMode,
+    ) -> Vec<Arc<Connection>> {
+        let key = PoolKey::new(agent, mode, &[], &none());
+        let connections: Vec<_> = (0..count)
+            .map(|_| {
+                let mut conn = Connection::in_memory(TEST_STALL);
+                let inner = Arc::get_mut(&mut conn).unwrap();
+                inner.id = pool.inner.next_id.fetch_add(1, Ordering::Relaxed);
+                inner.key = key.clone();
+                conn.reserve_unchecked();
+                conn
+            })
+            .collect();
+        for conn in &connections {
+            pool.add_test_connection(Arc::clone(conn));
+        }
+        connections
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shared_open_waits_for_route_readiness_after_ingress_commit() {
+        let pool = test_pool(Supervisor::new());
+        let agent = Arc::new(
+            agent()
+                .max_sessions_per_process(2)
+                .with_test_request_window(1, 1024),
+        );
+        let connection = test_connections(&pool, &agent, 1).pop().unwrap();
+        let router = &connection.router;
+        let end = Instant::now() + TEST_STALL;
+        let opening = router.begin_new(end, None).await.unwrap();
+        let (inbox, _receiver) = tokio::sync::mpsc::channel(1);
+        let route = router
+            .register("opening", inbox, Arc::new(|| {}), Arc::new(|| {}))
+            .unwrap();
+        let ready = Arc::new(AtomicBool::new(false));
+        let observed = Arc::clone(&ready);
+        router.set_quiescent(
+            "opening",
+            route.token,
+            Arc::new(move || observed.load(Ordering::Acquire)),
+        );
+        let admission = opening.finish(end).await.unwrap();
+        *pool.inner.before_spawn.lock() = Some(Box::new(|| {
+            panic!("the compatible child still has room during open");
+        }));
+        let slot = pool.acquire(test_placement(&agent, None)).await.unwrap();
+        assert!(Arc::ptr_eq(slot.connection(), &connection));
+        let mut next = std::pin::pin!(router.begin_new(end, None));
+        assert!(futures::poll!(&mut next).is_pending());
+        ready.store(true, Ordering::Release);
+        drop(admission);
+        next.await.unwrap().finish(end).await.unwrap();
+        ready.store(false, Ordering::Release);
+        assert!(!router.eligible(true));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn policy_growth_before_spawn_keeps_the_new_child_reusable() {
+        let supervisor = Supervisor::new();
+        let pool = test_pool(supervisor.clone());
+        let names = fleet_harness::endpoint::GatewayEnvNames::default();
+        pool.gateway_env().bind(&names).unwrap();
+        *pool.inner.before_spawn.lock() = Some(Box::new(move || {
+            names
+                .write()
+                .insert("FLEET_TEST_SYNTHETIC_LATE_REMOVAL".into());
+        }));
+        let agent = Arc::new(
+            AcpAgentConfig::new("synthetic", "true")
+                .max_sessions_per_process(2)
+                .with_test_request_window(1, 1024),
+        );
+        let first = pool.acquire(test_placement(&agent, None)).await.unwrap();
+        let second = pool.acquire(test_placement(&agent, None)).await.unwrap();
+        let reused = first.connection().id == second.connection().id;
+        let generation = first.connection().removal_generation;
+        drop((first, second));
+        pool.shutdown().await;
+        assert_eq!(
+            (generation, reused, supervisor.spawned_total()),
+            (1, true, 1)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_new_removal_requires_a_new_process() {
+        let pool = test_pool(Supervisor::new());
+        let names = fleet_harness::endpoint::GatewayEnvNames::default();
+        pool.gateway_env().bind(&names).unwrap();
+        let agent = Arc::new(AcpAgentConfig::new("synthetic", "/missing/synthetic-acp"));
+        let old = test_connections(&pool, &agent, 1).pop().unwrap();
+        old.release().unwrap();
+        let slot = pool.acquire(test_placement(&agent, None)).await.unwrap();
+        assert_eq!(slot.connection().id, old.id);
+        drop(slot);
+        names.write().insert("FLEET_TEST_SYNTHETIC_PROXY".into());
+        assert!(matches!(
+            pool.acquire(test_placement(&agent, None)).await,
+            Err(HarnessError::Launch { .. })
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn policy_growth_keeps_old_process_permits_until_reap() {
+        let supervisor = Supervisor::new();
+        let pool = test_pool(supervisor.clone());
+        let names = fleet_harness::endpoint::GatewayEnvNames::default();
+        pool.gateway_env().bind(&names).unwrap();
+        let agent = Arc::new(
+            AcpAgentConfig::new("synthetic", "true")
+                .max_sessions_per_process(2)
+                .with_test_request_window(1, 1024),
+        );
+        let old = test_connections(&pool, &agent, MAX_POOLED_CHILDREN_PER_KEY);
+        names.write().insert("FLEET_TEST_SYNTHETIC_PROXY".into());
+        assert!(
+            matches!(pool.acquire(test_placement(&agent, None)).await, Err(HarnessError::Unavailable(reason)) if reason == POOL_FULL)
+        );
+        old[0].mark_dead();
+        assert!(
+            matches!(pool.acquire(test_placement(&agent, None)).await, Err(HarnessError::Unavailable(reason)) if reason == WAIT_FOR_REAP)
+        );
+        assert_eq!(supervisor.spawned_total(), 0);
+        pool.inner.remove(&old[0].key, old[0].id);
+        let slot = pool.acquire(test_placement(&agent, None)).await.unwrap();
+        assert_eq!(supervisor.spawned_total(), 1);
+        drop(slot);
+        pool.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn draining_placements_do_not_charge_other_keys() {
+        let supervisor = Supervisor::new();
+        let pool = test_pool(supervisor.clone());
+        let agent = Arc::new(AcpAgentConfig::new("synthetic", "true"));
+        let draining = test_connections(&pool, &agent, MAX_POOLED_CHILDREN_PER_KEY);
+        for conn in &draining {
+            conn.retire();
+        }
+        assert!(
+            matches!(pool.acquire(test_placement(&agent, None)).await, Err(HarnessError::Unavailable(reason)) if reason == POOL_FULL)
+        );
+        let slot = pool
+            .acquire(Placement {
+                mode: PermissionMode::Plan,
+                ..test_placement(&agent, None)
+            })
+            .await
+            .unwrap();
+        assert_eq!(supervisor.spawned_total(), 1);
+        drop(slot);
+        pool.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fresh_registration_refuses_an_id_with_a_prior_native_hold() {
+        use crate::guard::PromptKey;
+
+        const NATIVE: &str = "held-conversation";
+        let pool = test_pool(Supervisor::new());
+        let agent = Arc::new(agent());
+        let old = test_connections(&pool, &agent, 1).pop().unwrap();
+        let mut fresh_streams =
+            test_connections_in_mode(&pool, &agent, 2, PermissionMode::Plan).into_iter();
+        let original = Slot::placed(&pool.inner, Arc::clone(&old), None);
+        let fresh = Slot::placed(&pool.inner, fresh_streams.next().unwrap(), None);
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let route = register_test_route(&original, NATIVE, tx.clone()).unwrap();
+        let prompt = PromptKey {
+            route: route.token,
+            turn: 1,
+            sequence: 1,
+        };
+        old.prompts.sent(&NATIVE.into(), prompt);
+        old.router.unregister(NATIVE, route.token);
+        assert!(!old.permission_claims.attached(NATIVE));
+
+        assert!(matches!(
+            register_test_route(&fresh, NATIVE, tx.clone()),
+            Err(HarnessError::Busy)
+        ));
+        old.prompts.settled(NATIVE, prompt);
+        let replacement = Slot::placed(&pool.inner, fresh_streams.next().unwrap(), None);
+        assert!(register_test_route(&replacement, NATIVE, tx).is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn native_conversation_holds_survive_a_pool_key_change() {
+        use crate::guard::PromptKey;
+
+        const SESSION: &str = "synthetic-id";
+        let pool = test_pool(Supervisor::new());
+        let agent = Arc::new(agent());
+        let old = test_connections(&pool, &agent, 1).pop().unwrap();
+        let eligible = test_connections_in_mode(&pool, &agent, 1, PermissionMode::Plan)
+            .pop()
+            .unwrap();
+        eligible.release().unwrap();
+        let placement = || {
+            let mut placement = test_placement(&agent, Some(SESSION));
+            placement.mode = PermissionMode::Plan;
+            placement
+        };
+        let id: Arc<str> = SESSION.into();
+        old.permission_claims
+            .register_route(Arc::clone(&id), 1)
+            .unwrap();
+        old.permission_claims.release_route(SESSION, 1);
+        let prompt = PromptKey {
+            route: 1,
+            turn: 1,
+            sequence: 1,
+        };
+        old.prompts.sent(&id, prompt);
+        assert!(matches!(pool.acquire(placement()).await,
+            Err(HarnessError::Unavailable(reason)) if reason.contains("native work is unsettled")));
+        old.prompts.settled(SESSION, prompt);
+        old.settings_fence.enter(SESSION);
+        assert!(matches!(
+            pool.acquire(placement()).await,
+            Err(HarnessError::Timeout(
+                "unanswered model or effort request before restore"
+            ))
+        ));
+        old.settings_fence.leave(SESSION);
+        old.mark_dead();
+        old.permission_claims.lose_for_test();
+        assert!(matches!(pool.acquire(placement()).await,
+            Err(HarnessError::Unavailable(reason)) if reason == WAIT_FOR_REAP));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn disconnected_owner_blocks_same_id_until_reap_proof() {
+        const SESSION: &str = "synthetic-id";
+        let supervisor = Supervisor::new();
+        let pool = test_pool(supervisor.clone());
+        let agent = Arc::new(agent());
+        let connections = test_connections(&pool, &agent, 2);
+        let old = &connections[0];
+        let eligible = &connections[1];
+        old.permission_claims
+            .register_route(SESSION.into(), 1)
+            .unwrap();
+        old.permission_claims.release_route(SESSION, 1);
+        old.release().unwrap();
+        eligible.release().unwrap();
+        old.mark_dead();
+        old.permission_claims.lose_for_test();
+
+        let deadline = Instant::now() + TEST_STALL;
+        for _ in 0..2 {
+            let mut placement = test_placement(&agent, Some(SESSION));
+            placement.deadline = deadline;
+            assert!(matches!(
+                pool.acquire(placement).await,
+                Err(HarnessError::Unavailable(reason)) if reason == WAIT_FOR_REAP
+            ));
+            assert_eq!(Instant::now(), deadline);
+        }
+        assert_eq!(supervisor.spawned_total(), 0);
+        pool.inner.remove(&old.key, old.id);
+        let slot = pool
+            .acquire(test_placement(&agent, Some(SESSION)))
+            .await
+            .unwrap();
+        assert_eq!(slot.connection().id, eligible.id);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retired_stream_keeps_its_process_permit_until_reap() {
+        let supervisor = Supervisor::new();
+        let pool = test_pool(supervisor.clone());
+        let agent = Arc::new(
+            AcpAgentConfig::new("synthetic-agent", "true")
+                .max_sessions_per_process(2)
+                .with_test_request_window(1, 1024),
+        );
+        let connections = test_connections(&pool, &agent, MAX_POOLED_CHILDREN_PER_KEY);
+        for conn in &connections {
+            conn.reserve_unchecked();
+        }
+        assert!(matches!(
+            pool.acquire(test_placement(&agent, None)).await,
+            Err(HarnessError::Unavailable(_))
+        ));
+        assert!(
+            connections
+                .iter()
+                .all(|conn| !conn.is_dead() && !conn.is_draining())
+        );
+        let old = &connections[0];
+        old.permission_claims
+            .register_route("synthetic-id".into(), 1)
+            .unwrap();
+        old.permission_claims.release_route("synthetic-id", 1);
+        assert!(old.release().is_none());
+        old.release().unwrap();
+        let first = pool.acquire(test_placement(&agent, Some("synthetic-id")));
+        let second = pool.acquire(test_placement(&agent, Some("synthetic-id")));
+        tokio::pin!(first, second);
+        assert!(futures::poll!(&mut first).is_pending());
+        assert!(old.is_draining());
+        old.mark_dead();
+        assert!(futures::poll!(&mut second).is_pending());
+        assert_eq!(supervisor.spawned_total(), 0);
+        pool.inner.remove(&old.key, old.id);
+        let (first, second) = tokio::join!(first, second);
+        assert_ne!(first.is_ok(), second.is_ok());
+        assert_eq!(supervisor.spawned_total(), 1);
+        pool.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn restart_admission_requires_read_only_registry_proof() {
+        use fleet_proc::{OrphanRecord, OrphanRegistry, SupervisorConfig};
+
+        let agent = Arc::new(AcpAgentConfig::new(
+            "synthetic-agent",
+            "missing-synthetic-program",
+        ));
+        let registry_file = tempfile::NamedTempFile::new().unwrap();
+        let present = OrphanRecord::for_pid(
+            std::process::id(),
+            std::process::id(),
+            "acp:synthetic-agent",
+        );
+        let contents = serde_json::json!({"version":1,"children":[present]});
+        std::fs::write(registry_file.path(), serde_json::to_vec(&contents).unwrap()).unwrap();
+        let registry = OrphanRegistry::open(registry_file.path()).unwrap();
+        let supervisor = Supervisor::with_config(SupervisorConfig {
+            orphans: Some(registry.clone()),
+            ..SupervisorConfig::default()
+        });
+        let pool = test_pool(supervisor.clone());
+        assert!(
+            matches!(pool.acquire(test_placement(&agent, Some("synthetic-id"))).await,
+            Err(HarnessError::Unavailable(reason)) if reason.contains("startup proof"))
+        );
+        assert_eq!(supervisor.spawned_total(), 0);
+        assert!(!registry.recheck().may_be_alive());
+        assert!(matches!(
+            pool.acquire(test_placement(&agent, Some("synthetic-id")))
+                .await,
+            Err(HarnessError::Launch { .. })
+        ));
+
+        std::fs::write(registry_file.path(), "{}").unwrap();
+        let registry = OrphanRegistry::open(registry_file.path()).unwrap();
+        let pool = test_pool(Supervisor::with_config(SupervisorConfig {
+            orphans: Some(registry),
+            ..SupervisorConfig::default()
+        }));
+        assert!(matches!(pool.acquire(test_placement(&agent, None)).await,
+            Err(HarnessError::Unavailable(reason)) if reason.contains("startup proof")));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn r1_unrelated_inherited_children_do_not_block_acp_placement() {
+        use fleet_proc::{OrphanRecord, OrphanRegistry, SupervisorConfig};
+
+        let agent = Arc::new(agent());
+        for (label, blocked) in [
+            ("codex app-server", false),
+            ("acp:other", false),
+            ("unknown", true),
+        ] {
+            let registry_file = tempfile::NamedTempFile::new().unwrap();
+            let record = OrphanRecord::for_pid(std::process::id(), std::process::id(), label);
+            let contents = serde_json::json!({"version":1,"children":[record]});
+            std::fs::write(registry_file.path(), serde_json::to_vec(&contents).unwrap()).unwrap();
+            let registry = OrphanRegistry::open(registry_file.path()).unwrap();
+            assert!(registry.has_unproven_inherited());
+            let pool = test_pool(Supervisor::with_config(SupervisorConfig {
+                orphans: Some(registry),
+                ..SupervisorConfig::default()
+            }));
+            let eligible = test_connections(&pool, &agent, 1).pop().unwrap();
+            eligible.release().unwrap();
+            let result = pool
+                .acquire(test_placement(&agent, Some("synthetic-id")))
+                .await;
+            if blocked {
+                assert!(
+                    matches!(result, Err(HarnessError::Unavailable(reason)) if reason.contains("startup proof"))
+                );
+            } else {
+                assert_eq!(result.unwrap().connection().id, eligible.id, "{label}");
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn r1_refused_placements_leave_no_empty_keys() {
+        let pool = test_pool(Supervisor::new());
+        let agent = Arc::new(agent());
+        let conn = test_connections(&pool, &agent, 1).pop().unwrap();
+        conn.settings_fence.enter("synthetic-id");
+        for index in 0..6 {
+            let mut placement = test_placement(&agent, Some("synthetic-id"));
+            placement.env = vec![("SYNTHETIC_SPLIT".into(), Some(index.to_string()))];
+            assert!(matches!(
+                pool.acquire(placement).await,
+                Err(HarnessError::Timeout(_))
+            ));
+        }
+        assert_eq!(pool.inner.state.lock().agents[&agent.id].len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn r1_pending_reap_is_distinct_from_a_full_pool() {
+        let supervisor = Supervisor::new();
+        let pool = test_pool(supervisor);
+        let agent = Arc::new(
+            agent()
+                .max_sessions_per_process(2)
+                .with_test_request_window(1, 1024),
+        );
+        let connections = test_connections(&pool, &agent, MAX_POOLED_CHILDREN_PER_KEY);
+        for conn in &connections {
+            conn.reserve_unchecked();
+        }
+        let full = pool.acquire(test_placement(&agent, None)).await;
+        assert!(
+            matches!(full, Err(HarnessError::Unavailable(reason)) if reason.contains("pool is full"))
+        );
+        connections[0].mark_dead();
+        let pending = pool.acquire(test_placement(&agent, None)).await;
+        assert!(
+            matches!(pending, Err(HarnessError::Unavailable(reason)) if reason == WAIT_FOR_REAP)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn owned_id_uses_a_never_bound_stream_at_the_process_cap() {
+        let supervisor = Supervisor::new();
+        let pool = test_pool(supervisor.clone());
+        let agent = Arc::new(agent());
+        let connections = test_connections(&pool, &agent, MAX_POOLED_CHILDREN_PER_KEY);
+        let original = &connections[0];
+        let eligible = &connections[1];
+        let original_slot = Slot::placed(&pool.inner, Arc::clone(original), None);
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let registration = register_test_route(&original_slot, "synthetic-id", tx).unwrap();
+        eligible.release().unwrap();
+        assert!(matches!(
+            pool.acquire(test_placement(&agent, Some("synthetic-id")))
+                .await,
+            Err(HarnessError::Busy)
+        ));
+        original
+            .router
+            .unregister("synthetic-id", registration.token);
+        drop(original_slot);
+        let slot = pool
+            .acquire(test_placement(&agent, Some("synthetic-id")))
+            .await
+            .unwrap();
+        assert_eq!(slot.connection().id, eligible.id);
+        assert_eq!(supervisor.spawned_total(), 0);
+    }
+
+    fn register_test_route(
+        slot: &Slot,
+        native: &str,
+        tx: tokio::sync::mpsc::Sender<crate::router::Inbound>,
+    ) -> Result<crate::router::Registration, HarnessError> {
+        slot.register_native(native, |claim| {
+            slot.connection()
+                .router
+                .register_with_stall_token(
+                    native,
+                    tx,
+                    Arc::new(|_| {}),
+                    Arc::new(|| {}),
+                    claim,
+                    false,
+                )
+                .map_err(|_| HarnessError::Busy)
+        })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn r2_native_owners_are_indexed_until_detach_or_reap() {
+        let pool = test_pool(Supervisor::new());
+        let agent = Arc::new(agent());
+        let connections = test_connections(&pool, &agent, 2);
+        for conn in &connections {
+            conn.release().unwrap();
+        }
+        let native = "synthetic-indexed";
+        let slot = pool.acquire(test_placement(&agent, None)).await.unwrap();
+        let conn = slot.connection();
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let registration = register_test_route(&slot, native, tx).unwrap();
+        assert!(
+            pool.inner
+                .owners
+                .lock()
+                .get(&conn.key.agent, native)
+                .is_some()
+        );
+        assert!(matches!(
+            pool.acquire(test_placement(&agent, Some(native))).await,
+            Err(HarnessError::Busy)
+        ));
+        conn.router.unregister(native, registration.token);
+        assert!(
+            pool.inner
+                .owners
+                .lock()
+                .get(&conn.key.agent, native)
+                .is_none()
+        );
+
+        let next = pool
+            .acquire(test_placement(&agent, Some(native)))
+            .await
+            .unwrap();
+        let next_conn = next.connection();
+        assert_ne!(conn.id, next_conn.id);
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        register_test_route(&next, native, tx).unwrap();
+        next_conn.lose_in_memory(crate::connection::Lost::Shutdown);
+        assert!(
+            pool.inner
+                .owners
+                .lock()
+                .get(&conn.key.agent, native)
+                .is_some()
+        );
+        pool.inner.remove(&next_conn.key, next_conn.id);
+        assert!(
+            pool.inner
+                .owners
+                .lock()
+                .get(&conn.key.agent, native)
+                .is_none()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn r2_post_rpc_collision_excludes_only_fresh_placement() {
+        let pool = test_pool(Supervisor::new());
+        let agent = Arc::new(
+            agent()
+                .max_sessions_per_process(2)
+                .with_test_request_window(1, 1024),
+        );
+        let owner = test_connections_in_mode(&pool, &agent, 1, PermissionMode::Plan)
+            .pop()
+            .unwrap();
+        let connections = test_connections(&pool, &agent, 2);
+        let [first, second] = connections.as_slice() else {
+            panic!("two Ask streams")
+        };
+        let native = "synthetic-duplicate";
+        let existing = Slot::placed(&pool.inner, Arc::clone(first), None);
+        let (existing_tx, mut existing_rx) = tokio::sync::mpsc::channel(1);
+        register_test_route(&existing, "synthetic-existing", existing_tx).unwrap();
+        let mut placement = test_placement(&agent, None);
+        placement.mode = PermissionMode::Plan;
+        let slot = pool.acquire(placement).await.unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        register_test_route(&slot, native, tx).unwrap();
+
+        let issued = pool.acquire(test_placement(&agent, None)).await.unwrap();
+        assert!(Arc::ptr_eq(issued.connection(), first));
+        assert!(matches!(
+            issued.register_native(native, |_| panic!("duplicate must not attach")),
+            Err::<(), _>(HarnessError::Busy)
+        ));
+        drop(issued);
+        let fresh = pool.acquire(test_placement(&agent, None)).await.unwrap();
+        assert!(Arc::ptr_eq(fresh.connection(), second));
+        let restore = pool
+            .acquire(test_placement(&agent, Some("synthetic-other")))
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(restore.connection(), first));
+        assert!(owner.permission_claims.attached(native));
+        first
+            .router
+            .route_update("synthetic-existing", serde_json::json!({"ok":true}))
+            .await;
+        assert!(
+            matches!(existing_rx.recv().await, Some(crate::router::Inbound::Update(value)) if value["ok"] == true)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retire_keeps_a_guarded_setting_until_its_reply_or_the_idle_cutoff() {
+        let pool = test_pool(Supervisor::new());
+        let agent = Arc::new(agent());
+        for confirm in [true, false] {
+            let started = Instant::now();
+            let connections = test_connections(&pool, &agent, 1);
+            let conn = &connections[0];
+            let slot = Slot {
+                conn: Arc::clone(conn),
+                pool: Arc::downgrade(&pool.inner),
+                native: None,
+            };
+            conn.settings_fence.enter("synthetic-id");
+            slot.retire_when_idle();
+            assert!(!conn.try_reserve(2, None));
+            drop(slot);
+            tokio::task::yield_now().await;
+            tokio::time::advance(TEST_IDLE / 2).await;
+            assert!(!conn.is_dead());
+            assert!(matches!(
+                pool.acquire(test_placement(&agent, Some("synthetic-id")))
+                    .await,
+                Err(HarnessError::Timeout(
+                    "unanswered model or effort request before restore"
+                ))
+            ));
+            if confirm {
+                conn.settings_fence.leave("synthetic-id");
+            } else {
+                tokio::time::advance(TEST_IDLE / 2).await;
+            }
+            tokio::task::yield_now().await;
+            assert!(conn.is_dead());
+            assert!(!confirm || Instant::now() < started + TEST_IDLE);
+        }
+    }
+
+    /// Gate items 2 and 3: an agent that reads plugins from a workspace folder
+    /// gets one process per folder it sends; no folder keeps the plain key.
+    #[test]
+    fn plugin_selections_split_the_key() {
+        let base = PoolKey::new(&agent(), PermissionMode::Ask, &[], &none());
+        let a = (PathBuf::from("/sel/a"), (1, 10));
+        let a_again = (PathBuf::from("/sel/a"), (1, 10));
+        let rebuilt = (PathBuf::from("/sel/a"), (1, 11));
+        let b = (PathBuf::from("/sel/b"), (1, 12));
+        assert_eq!(base.clone().with_plugins(None), base);
+        assert_eq!(
+            base.clone().with_plugins(Some(&a)),
+            base.clone().with_plugins(Some(&a_again))
+        );
+        assert_ne!(
+            base.clone().with_plugins(Some(&a)),
+            base.clone().with_plugins(Some(&rebuilt))
+        );
+        assert_ne!(
+            base.clone().with_plugins(Some(&a)),
+            base.clone().with_plugins(Some(&b))
+        );
+        assert_ne!(base.clone().with_plugins(Some(&a)), base);
+    }
+
+    #[test]
+    fn key_ignores_env_order_but_not_values() {
+        let a = agent();
+        let k1 = PoolKey::new(
+            &a,
+            PermissionMode::Ask,
+            &[("A".into(), Some("1".into())), ("B".into(), None)],
+            &none(),
+        );
+        let k2 = PoolKey::new(
+            &a,
+            PermissionMode::Ask,
+            &[("B".into(), None), ("A".into(), Some("1".into()))],
+            &none(),
+        );
+        let k3 = PoolKey::new(
+            &a,
+            PermissionMode::Ask,
+            &[("A".into(), Some("2".into())), ("B".into(), None)],
+            &none(),
+        );
+        assert_eq!(k1, k2);
+        assert_ne!(k1, k3);
+    }
+
+    /// The daemon holds a process to the lowest mode it served,
+    /// so sessions opened in different modes must never share one.
+    #[test]
+    fn key_separates_permission_modes() {
+        let key = |mode| PoolKey::new(&agent(), mode, &[], &none());
+        assert_ne!(key(PermissionMode::Plan), key(PermissionMode::FullAccess));
+        assert_eq!(
+            key(PermissionMode::FullAccess),
+            key(PermissionMode::FullAccess)
+        );
+        assert_eq!(key(PermissionMode::Plan).mode(), PermissionMode::Plan);
+    }
+
+    #[test]
+    fn key_separates_versions_and_hides_secrets() {
+        let k1 = PoolKey::new(
+            &agent(),
+            PermissionMode::Ask,
+            &[("TOKEN".into(), Some("hunter2".into()))],
+            &none(),
+        );
+        let k2 = PoolKey::new(
+            &agent().version("2"),
+            PermissionMode::Ask,
+            &[("TOKEN".into(), Some("hunter2".into()))],
+            &none(),
+        );
+        assert_ne!(k1, k2);
+        assert!(!format!("{k1:?}").contains("hunter2"));
+    }
+
+    #[test]
+    fn key_includes_the_inherited_environment() {
+        let var = |v: &str| InheritedEnv::Vars(vec![("ANTHROPIC_API_KEY".into(), v.into())]);
+        let a = PoolKey::new(&agent(), PermissionMode::Ask, &[], &var("one"));
+        assert_eq!(
+            a,
+            PoolKey::new(&agent(), PermissionMode::Ask, &[], &var("one"))
+        );
+        assert_ne!(
+            a,
+            PoolKey::new(&agent(), PermissionMode::Ask, &[], &var("two"))
+        );
+        assert_ne!(a, PoolKey::new(&agent(), PermissionMode::Ask, &[], &none()));
+        assert_ne!(
+            PoolKey::new(&agent(), PermissionMode::Ask, &[], &none()),
+            PoolKey::new(
+                &agent(),
+                PermissionMode::Ask,
+                &[],
+                &InheritedEnv::All { digest: [0; 32] }
+            )
+        );
+    }
+}

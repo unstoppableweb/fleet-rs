@@ -1,0 +1,1235 @@
+//! [`AcpDriver`]: the [`HarnessDriver`] for Agent Client Protocol agents.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use agent_client_protocol::v1::schema::{CloseSessionRequest, SessionId as AcpSessionId};
+use async_trait::async_trait;
+use compact_str::CompactString;
+use fleet_core::acp_lifecycle::{BINDING_CONFLICT, Namespace, NativeKey, NativeStore};
+use fleet_core::capabilities::{ModelInfo, UsageReporting};
+use fleet_core::endpoint::EndpointApi;
+use fleet_core::model::HarnessKind;
+use fleet_core::{Capabilities, EndpointId, OperationId, Timestamp};
+use fleet_harness::acp::{AcpFailure, ForkDiscard};
+use fleet_harness::endpoint::{GatewayEnvNames, ResolvedAuth, ResolvedEndpoint};
+use fleet_harness::{
+    AgentInfo, EventSink, HarnessDriver, HarnessError, HarnessSession, ListChanged, SessionSpec,
+};
+use fleet_proc::{ShutdownLadder, Supervisor};
+use parking_lot::Mutex;
+
+use crate::agents::{AcpAgentConfig, EndpointEnvMapping};
+use crate::connection::AgentCaps;
+use crate::env::InheritedEnv;
+use crate::lifecycle::{
+    ADMISSION_TIMEOUT, BoundJournal, Lifecycle, STORE_TIMEOUT, Settlement, SettlementOutcome,
+};
+use crate::pool::{Placement, Pool, PoolConfig};
+use crate::session::{self, Advertised, Tuning};
+
+/// Default idle time before an empty agent process is shut down.
+pub const DEFAULT_IDLE_TTL: Duration = Duration::from_secs(300);
+
+/// Default time one session's full inbox may hold up the connection's
+/// dispatch loop before the session is dropped.
+pub const DEFAULT_STALL_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Driver configuration.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct AcpDriverConfig {
+    /// Configured agents, selected by `HarnessRef::agent`.
+    pub agents: Vec<AcpAgentConfig>,
+    /// Agent used when a session names none (`None` = the only configured
+    /// agent, if there is exactly one).
+    pub default_agent: Option<CompactString>,
+    /// Idle time before an agent process with no sessions is shut down.
+    pub idle_ttl: Duration,
+    /// Bound on process start + `initialize`.
+    pub init_timeout: Duration,
+    /// Bound on `session/new`, `session/load`, `session/resume`.
+    pub new_session_timeout: Duration,
+    /// Bound on the advertised `/compact` prompt.
+    pub compact_timeout: Duration,
+    /// How long a turn may linger after `session/cancel` before fleet ends
+    /// it as `Interrupted` on its own.
+    pub cancel_grace: Duration,
+    /// Bound on `session/close`.
+    pub close_timeout: Duration,
+    /// Surface `session/load` replay as transcript items. Off by default: the
+    /// daemon already holds the history and replay would duplicate it. When
+    /// on, the daemon must keep draining the session's event stream while
+    /// `open` is still running (the replay is emitted during it).
+    pub emit_replay: bool,
+    /// How long a session whose inbox stays full may hold up the shared
+    /// connection (and so every other session on that agent process) before
+    /// it is dropped: the session fails with a clear error and the agent is
+    /// told to cancel and close it.
+    pub stall_timeout: Duration,
+    /// Shutdown ladder for agent processes.
+    pub ladder: ShutdownLadder,
+    /// Process supervisor; `None` creates a private one.
+    pub supervisor: Option<Supervisor>,
+}
+
+impl Default for AcpDriverConfig {
+    fn default() -> Self {
+        Self {
+            agents: Vec::new(),
+            default_agent: None,
+            idle_ttl: DEFAULT_IDLE_TTL,
+            init_timeout: Duration::from_secs(60),
+            new_session_timeout: Duration::from_secs(120),
+            compact_timeout: Duration::from_secs(120),
+            cancel_grace: Duration::from_secs(30),
+            close_timeout: Duration::from_secs(5),
+            emit_replay: false,
+            stall_timeout: DEFAULT_STALL_TIMEOUT,
+            ladder: ShutdownLadder::default(),
+            supervisor: None,
+        }
+    }
+}
+
+impl AcpDriverConfig {
+    /// An empty configuration with default limits.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Adds an agent.
+    #[must_use]
+    pub fn agent(mut self, agent: AcpAgentConfig) -> Self {
+        self.agents.push(agent);
+        self
+    }
+
+    /// Sets the default agent id.
+    #[must_use]
+    pub fn default_agent(mut self, id: impl Into<CompactString>) -> Self {
+        self.default_agent = Some(id.into());
+        self
+    }
+
+    /// Sets the idle shutdown time.
+    #[must_use]
+    pub fn idle_ttl(mut self, ttl: Duration) -> Self {
+        self.idle_ttl = ttl;
+        self
+    }
+
+    /// Uses a shared process supervisor.
+    #[must_use]
+    pub fn supervisor(mut self, supervisor: Supervisor) -> Self {
+        self.supervisor = Some(supervisor);
+        self
+    }
+
+    /// Sets the cancel grace period.
+    #[must_use]
+    pub fn cancel_grace(mut self, grace: Duration) -> Self {
+        self.cancel_grace = grace;
+        self
+    }
+
+    /// Sets the process shutdown ladder.
+    #[must_use]
+    pub fn ladder(mut self, ladder: ShutdownLadder) -> Self {
+        self.ladder = ladder;
+        self
+    }
+
+    /// Sets the stall timeout.
+    #[must_use]
+    pub fn stall_timeout(mut self, timeout: Duration) -> Self {
+        self.stall_timeout = timeout;
+        self
+    }
+
+    /// Surfaces `session/load` replay as items on isolated streams, subject
+    /// to a separate bound on queued replay frames and bytes.
+    #[must_use]
+    pub fn emit_replay(mut self, emit: bool) -> Self {
+        self.emit_replay = emit;
+        self
+    }
+}
+
+/// Runs ACP agents in a process pool, with one active session per process.
+#[derive(Debug)]
+pub struct AcpDriver {
+    agents: HashMap<CompactString, Arc<AcpAgentConfig>>,
+    default_agent: Option<CompactString>,
+    pool: Pool,
+    tuning: Tuning,
+    lifecycle: Arc<Lifecycle>,
+    /// What each agent advertised the last time a process initialized.
+    learned: Mutex<HashMap<CompactString, AgentCaps>>,
+    /// The models and reasoning efforts each agent offered the last session
+    /// that opened (a session setting in ACP: nothing is known before one
+    /// has).
+    offers: Mutex<HashMap<(CompactString, Option<EndpointId>), Offers>>,
+    /// The daemon's "what `list_harnesses` answers changed" callback.
+    changed: Changed,
+}
+
+/// The registered [`ListChanged`] callback, if any.
+#[derive(Default)]
+struct Changed(Mutex<Option<ListChanged>>);
+
+impl std::fmt::Debug for Changed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.lock().is_some() {
+            "Changed(registered)"
+        } else {
+            "Changed(none)"
+        })
+    }
+}
+
+impl Changed {
+    /// Calls the callback (outside the lock).
+    fn notify(&self) {
+        let callback = self.0.lock().clone();
+        if let Some(callback) = callback {
+            callback();
+        }
+    }
+}
+
+/// What an agent's session said it can choose between.
+#[derive(Debug, Default, PartialEq)]
+struct Offers {
+    models: Vec<ModelInfo>,
+    effort: bool,
+}
+
+fn offer_key(
+    agent: &AcpAgentConfig,
+    endpoint: Option<EndpointId>,
+) -> (CompactString, Option<EndpointId>) {
+    let endpoint = endpoint.filter(|_| agent.env_from_endpoint == Some(EndpointEnvMapping::Gemini));
+    (agent.id.clone(), endpoint)
+}
+
+impl AcpDriver {
+    fn record_offers(
+        &self,
+        agent: &AcpAgentConfig,
+        endpoint: Option<EndpointId>,
+        advertised: Advertised,
+    ) -> bool {
+        let Advertised {
+            models,
+            effort,
+            defaults_known,
+        } = advertised;
+        if models.is_empty() && !effort {
+            return false;
+        }
+        let mut offers = self.offers.lock();
+        let current = offers.entry(offer_key(agent, endpoint)).or_default();
+        if !models.is_empty() && (defaults_known || current.models.is_empty()) {
+            let next = Offers { models, effort };
+            let changed = *current != next;
+            *current = next;
+            changed
+        } else {
+            let changed = effort && !current.effort;
+            current.effort |= effort;
+            changed
+        }
+    }
+
+    /// Creates a driver. Must be called within a Tokio runtime only when
+    /// sessions are opened; construction itself spawns nothing.
+    #[must_use]
+    pub fn new(config: AcpDriverConfig) -> Self {
+        let AcpDriverConfig {
+            agents,
+            default_agent,
+            idle_ttl,
+            init_timeout,
+            new_session_timeout,
+            compact_timeout,
+            cancel_grace,
+            close_timeout,
+            emit_replay,
+            stall_timeout,
+            ladder,
+            supervisor,
+        } = config;
+        let default_agent = default_agent.or_else(|| {
+            let mut eligible = agents.iter().filter(|agent| {
+                agent.antigravity_preset
+                    != Some(fleet_core::endpoint::AntigravityPreset::AutoRegistered)
+            });
+            let only = eligible.next()?;
+            eligible.next().is_none().then(|| only.id.clone())
+        });
+        let agents: HashMap<_, _> = agents
+            .into_iter()
+            .map(|agent| (agent.id.clone(), Arc::new(agent)))
+            .collect();
+        for agent in agents
+            .values()
+            .filter(|agent| agent.peer_request_window_configured)
+        {
+            tracing::warn!(agent = %agent.id, "peer_request_window is not supported; using one session per process");
+        }
+        Self {
+            agents,
+            default_agent,
+            pool: Pool::new(
+                supervisor.unwrap_or_default(),
+                PoolConfig {
+                    idle_ttl,
+                    init_timeout,
+                    stall_timeout,
+                    ladder,
+                },
+            ),
+            tuning: Tuning {
+                new_session_timeout,
+                compact_timeout,
+                cancel_grace,
+                close_timeout,
+                emit_replay,
+            },
+            learned: Mutex::new(HashMap::new()),
+            lifecycle: Arc::default(),
+            offers: Mutex::new(HashMap::new()),
+            changed: Changed::default(),
+        }
+    }
+
+    /// Live agent processes currently pooled.
+    #[must_use]
+    pub fn process_count(&self) -> usize {
+        self.pool.process_count()
+    }
+
+    /// What `agent` advertised when a process last initialized, if any has.
+    #[must_use]
+    pub fn advertised_caps(&self, agent: &str) -> Option<AgentCaps> {
+        self.learned.lock().get(agent).cloned()
+    }
+
+    fn configured_agent(&self, agent: Option<&str>) -> Result<&Arc<AcpAgentConfig>, HarnessError> {
+        let id = agent.or(self.default_agent.as_deref());
+        let Some(id) = id else {
+            return Err(HarnessError::Launch {
+                program: "acp".to_owned(),
+                message: "no ACP agent selected and no default agent configured".to_owned(),
+            });
+        };
+        self.agents.get(id).ok_or_else(|| HarnessError::Launch {
+            program: id.to_owned(),
+            message: "unknown ACP agent id".to_owned(),
+        })
+    }
+
+    fn resolve(&self, agent: Option<&str>) -> Result<&Arc<AcpAgentConfig>, HarnessError> {
+        let agent = self.configured_agent(agent)?;
+        if let Some(reason) = &agent.unavailable_reason {
+            return Err(HarnessError::Unavailable(reason.clone()));
+        }
+        Ok(agent)
+    }
+
+    async fn close_fork_child(
+        &self,
+        source: &fleet_core::model::Session,
+        native: &fleet_core::model::NativeRef,
+        endpoint: Option<&ResolvedEndpoint>,
+        edits: &[(String, Option<String>)],
+        env_inherit: &fleet_harness::EnvInherit,
+        discard: Option<ForkDiscard<'_>>,
+    ) -> Result<(), HarnessError> {
+        if source.endpoint.is_some() && endpoint.is_none() {
+            return Err(HarnessError::Unsupported(
+                "the fork child's endpoint is unavailable",
+            ));
+        }
+        let id = native
+            .id
+            .as_ref()
+            .ok_or(HarnessError::Unsupported("fork has no session id"))?;
+        let agent = self.resolve(source.harness.agent.as_deref())?;
+        let key = NativeKey {
+            namespace: Namespace {
+                agent: agent.id.to_string(),
+                store: NativeStore::for_route(&agent.id, endpoint.is_some()),
+            },
+            native_id: id.clone(),
+        };
+        if discard.is_some_and(|discard| &key != discard.target) {
+            return Err(HarnessError::Protocol(
+                "ACP fork discard route changed".into(),
+            ));
+        }
+        let _claim = self.lifecycle.created(key)?;
+        let agent = endpoint.and(agent.routed.as_ref()).unwrap_or(agent);
+        let slot = self
+            .pool
+            .acquire(Placement {
+                agent,
+                mode: source.reopen_mode(),
+                env: launch_env(agent, endpoint, edits)?,
+                inherited: InheritedEnv::resolve(env_inherit, &agent.env_inherit),
+                plugins: None,
+                native: Some(id),
+                deadline: tokio::time::Instant::now() + self.tuning.new_session_timeout,
+                model_choice: None,
+            })
+            .await?;
+        let up = slot.connection().wait_ready().await?;
+        if !up.caps.close {
+            return Err(HarnessError::Unsupported("agent cannot close a fork child"));
+        }
+        session::discard_fork_child(
+            &slot,
+            &up.cx,
+            AcpSessionId::new(id.clone()),
+            self.tuning.close_timeout,
+            discard,
+        )
+        .await
+    }
+}
+
+/// Capabilities of `config`: conservative static knowledge until the agent
+/// has said what it supports, then what it advertised in `initialize`.
+pub(crate) fn capabilities_for(
+    config: &AcpAgentConfig,
+    learned: Option<&AgentCaps>,
+) -> Capabilities {
+    Capabilities {
+        interrupt: true,
+        steer_mid_turn: config.steer_by_prompt,
+        compact: config.compact_by_command,
+        resume: learned.map_or(config.known.resume, AgentCaps::can_resume),
+        fork: learned.is_some_and(|c| c.fork),
+        mcp_stdio: true,
+        mcp_http: learned.map_or(config.known.mcp_http, |c| c.mcp_http),
+        plan_updates: true,
+        model_select: config.known.model_select,
+        plugins: config.claude_code_plugins || config.agents_dir_plugins.is_some(),
+        endpoint_routing: config.env_from_endpoint.is_some(),
+        // Every ACP agent takes `resource_link` blocks; images go inline
+        // only to an agent that advertised `promptCapabilities.image`.
+        attachments: true,
+        image_input: learned.is_some_and(|c| c.image),
+        system_prompt: learned.map_or(config.known.system_prompt, |c| {
+            c.system_prompt_meta.is_some()
+        }),
+        usage: UsageReporting::PerTurn,
+        permission_modes: config.permission_modes.clone(),
+        sessions_per_process: config.effective_sessions_per_process(),
+        ..Capabilities::default()
+    }
+}
+
+/// The environment edits that distinguish one agent process from another for
+/// this session: endpoint routing first, then the session's own env.
+pub(crate) fn launch_env(
+    agent: &AcpAgentConfig,
+    endpoint: Option<&ResolvedEndpoint>,
+    edits: &[(String, Option<String>)],
+) -> Result<Vec<(String, Option<String>)>, HarnessError> {
+    let mut env = Vec::new();
+    let gemini = agent.env_from_endpoint == Some(EndpointEnvMapping::Gemini);
+    if !gemini && let Some(endpoint) = endpoint {
+        // Starting an unrouted process for a session that asked for routing
+        // would silently use the wrong account.
+        let mapping = agent
+            .env_from_endpoint
+            .as_ref()
+            .ok_or(HarnessError::Unsupported(
+                "this ACP agent has no endpoint mapping",
+            ))?;
+        env.extend(mapping.env_edits(endpoint));
+    }
+    // A session `PATH` starts with fleet's build shim; an agent configured
+    // with its own `PATH` keeps it, behind the shim.
+    let agent_path = agent.env.iter().find(|(k, _)| k == "PATH").map(|(_, v)| v);
+    env.extend(edits.iter().map(|(key, value)| {
+        let value = match (key.as_str(), value, agent_path) {
+            ("PATH", Some(path), Some(agent_path)) => {
+                let shims = std::env::split_paths(path)
+                    .take_while(|dir| fleet_proc::build_slots::is_shim_dir(dir));
+                std::env::join_paths(shims.chain(std::env::split_paths(agent_path)))
+                    .ok()
+                    .and_then(|p| p.into_string().ok())
+                    .or_else(|| value.clone())
+            }
+            _ => value.clone(),
+        };
+        (key.clone(), value)
+    }));
+    if gemini && let Some(endpoint) = endpoint {
+        if endpoint.api != EndpointApi::Gemini || matches!(endpoint.auth, ResolvedAuth::None) {
+            return Err(HarnessError::Unsupported(
+                "Antigravity requires a Gemini endpoint",
+            ));
+        }
+        env.extend(EndpointEnvMapping::Gemini.env_edits(endpoint));
+    }
+    Ok(env)
+}
+
+#[async_trait]
+impl HarnessDriver for AcpDriver {
+    fn uses_acp_journal(&self) -> bool {
+        true
+    }
+
+    async fn retry_acp_close(
+        &self,
+        spec: SessionSpec,
+        key: NativeKey,
+        previous: OperationId,
+    ) -> Result<(), HarnessError> {
+        let deadline = tokio::time::Instant::now() + ADMISSION_TIMEOUT;
+        let claim = self.lifecycle.restore(key.clone(), deadline).await?;
+        claim.closing();
+        let configured = self.resolve(Some(&key.namespace.agent))?;
+        let routed = spec.endpoint.as_ref().and(configured.routed.as_ref());
+        if key.namespace.store != NativeStore::for_route(&configured.id, routed.is_some()) {
+            return Err(HarnessError::Unavailable(BINDING_CONFLICT.into()));
+        }
+        let agent = routed.unwrap_or(configured);
+        let journal = spec
+            .acp_journal
+            .as_ref()
+            .ok_or(HarnessError::Unsupported("ACP native close recovery"))?;
+        let env = launch_env(agent, spec.endpoint.as_ref(), &spec.env)?;
+        let inherited = InheritedEnv::resolve(&spec.env_inherit, &agent.env_inherit);
+        let slot = self
+            .pool
+            .acquire(Placement {
+                agent,
+                mode: spec.permission_mode,
+                env,
+                inherited,
+                plugins: None,
+                native: Some(&key.native_id),
+                deadline,
+                model_choice: None,
+            })
+            .await?;
+        let connection = slot.connection();
+        let _work = connection.router.begin_work()?;
+        let wire = connection
+            .publications
+            .as_deref()
+            .ok_or(HarnessError::Closed)?;
+        let native = slot.register_native(&key.native_id, Ok)?;
+        if let Some(on_process) = &spec.on_process {
+            on_process(connection.pid());
+        }
+        let up = tokio::time::timeout_at(
+            deadline.min(tokio::time::Instant::now() + Duration::from_secs(10)),
+            connection.wait_ready(),
+        )
+        .await
+        .map_err(|_| HarnessError::Timeout("prepare ACP native close retry"))??;
+        if !up.caps.close {
+            return Err(HarnessError::Unsupported("session/close"));
+        }
+        let attempt = OperationId::new();
+        let mut settlement = Settlement::new(Arc::clone(journal), key.clone(), attempt);
+        let reply_limit = self.tuning.close_timeout.min(Duration::from_secs(5));
+        let wall = Timestamp::now().0.saturating_add(
+            i64::try_from((STORE_TIMEOUT + reply_limit + STORE_TIMEOUT).as_millis())
+                .unwrap_or(i64::MAX),
+        );
+        let begin = tokio::time::timeout_at(
+            deadline.min(tokio::time::Instant::now() + STORE_TIMEOUT),
+            journal.begin_retry(&key, previous, attempt, Timestamp(wall)),
+        )
+        .await;
+        if let Ok(result) = begin {
+            result?;
+        } else {
+            let _ = settlement.commit(deadline).await;
+            return Err(HarnessError::Timeout("commit ACP native close retry"));
+        }
+        let reply_deadline =
+            connection.control_deadline(deadline.min(tokio::time::Instant::now() + reply_limit));
+        if tokio::time::Instant::now() >= reply_deadline {
+            let _ = settlement.commit(deadline).await;
+            return Err(HarnessError::Timeout("dispatch ACP native close retry"));
+        }
+        let close = up
+            .cx
+            .prepare_request(CloseSessionRequest::new(AcpSessionId::new(
+                key.native_id.as_str(),
+            )));
+        let Some(handoff) = wire.track_unrouted_close(close.raw_id(), native, reply_deadline)
+        else {
+            let _ = settlement.commit(deadline).await;
+            return Err(HarnessError::Closed);
+        };
+        settlement.track_dispatch(handoff.dispatch_proof());
+        settlement.outcome(SettlementOutcome::Close(
+            Err(AcpFailure {
+                reason: "ACP native close retry did not confirm an outcome".into(),
+                settled: false,
+            }),
+            deadline.into_std(),
+        ));
+        let result = tokio::time::timeout_at(reply_deadline, close.block_task()).await;
+        if settlement.is_unsent() {
+            settlement.commit(deadline).await?;
+            return Err(HarnessError::Unavailable(
+                "ACP native close retry was not sent; retry Stop".into(),
+            ));
+        }
+        let mut outcome = close_retry_outcome(
+            result.as_ref().ok(),
+            tokio::time::Instant::now() < reply_deadline,
+        );
+        if let Err(failure) = &mut outcome {
+            if !failure.settled && connection.is_dead() {
+                failure.settled = matches!(
+                    tokio::time::timeout_at(reply_deadline, connection.wait_history_process_exit())
+                        .await,
+                    Ok(true)
+                );
+            }
+            failure.reason.push_str(if failure.settled {
+                "; retry Stop to confirm the native close"
+            } else {
+                "; retry Stop after the adapter proves the earlier close has settled"
+            });
+        }
+        let failure = outcome.as_ref().err().map(|report| report.reason.clone());
+        let commit_before = deadline.min(tokio::time::Instant::now() + STORE_TIMEOUT);
+        settlement.outcome(SettlementOutcome::Close(outcome, commit_before.into_std()));
+        settlement.commit(commit_before).await?;
+        failure.map_or(Ok(()), |reason| Err(HarnessError::Unavailable(reason)))
+    }
+
+    fn set_gateway_env_names(&self, names: GatewayEnvNames) -> Result<(), HarnessError> {
+        self.pool.gateway_env().bind(&names)
+    }
+
+    async fn discard_fork(
+        &self,
+        source: &fleet_core::model::Session,
+        native: &fleet_core::model::NativeRef,
+        endpoint: Option<&ResolvedEndpoint>,
+        edits: &[(String, Option<String>)],
+        env_inherit: &fleet_harness::EnvInherit,
+    ) -> Result<(), HarnessError> {
+        self.close_fork_child(source, native, endpoint, edits, env_inherit, None)
+            .await
+    }
+
+    async fn discard_acp_fork(
+        &self,
+        source: &fleet_core::model::Session,
+        native: &fleet_core::model::NativeRef,
+        endpoint: Option<&ResolvedEndpoint>,
+        edits: &[(String, Option<String>)],
+        env_inherit: &fleet_harness::EnvInherit,
+        discard: ForkDiscard<'_>,
+    ) -> Result<(), HarnessError> {
+        self.close_fork_child(source, native, endpoint, edits, env_inherit, Some(discard))
+            .await
+    }
+
+    fn kind(&self) -> HarnessKind {
+        HarnessKind::Acp
+    }
+
+    fn capabilities(&self, agent: Option<&str>) -> Capabilities {
+        self.capabilities_for_route(agent, None)
+    }
+
+    fn capabilities_for_route(
+        &self,
+        agent: Option<&str>,
+        endpoint: Option<EndpointId>,
+    ) -> Capabilities {
+        let Ok(config) = self.configured_agent(agent) else {
+            return Capabilities {
+                sessions_per_process: 1,
+                ..Capabilities::default()
+            };
+        };
+        let learned = self.learned.lock().get(&config.id).cloned();
+        let mut caps = capabilities_for(config, learned.as_ref());
+        caps.reasoning_effort = self
+            .offers
+            .lock()
+            .get(&offer_key(config, endpoint))
+            .is_some_and(|offers| offers.effort);
+        caps
+    }
+
+    async fn models(&self, agent: Option<&str>) -> Vec<ModelInfo> {
+        self.models_for_route(agent, None).await
+    }
+
+    async fn models_for_route(
+        &self,
+        agent: Option<&str>,
+        endpoint: Option<EndpointId>,
+    ) -> Vec<ModelInfo> {
+        let Ok(config) = self.resolve(agent) else {
+            return Vec::new();
+        };
+        self.offers
+            .lock()
+            .get(&offer_key(config, endpoint))
+            .map(|offers| offers.models.clone())
+            .unwrap_or_default()
+    }
+
+    fn catalog_routes(&self, agent: &str) -> Option<Vec<EndpointId>> {
+        let config = self.agents.get(agent)?;
+        if config.env_from_endpoint != Some(EndpointEnvMapping::Gemini) {
+            return None;
+        }
+        let mut routes: Vec<_> = self
+            .offers
+            .lock()
+            .keys()
+            .filter(|(id, _)| id == agent)
+            .filter_map(|(_, endpoint)| *endpoint)
+            .collect();
+        routes.sort_unstable();
+        Some(routes)
+    }
+
+    /// `session/load` restores the conversation under the agent's saved
+    /// selectors, and an ACP selector always holds a value: a restart that
+    /// names nothing keeps whatever the agent restored, so a reset selects the
+    /// agent's own defaults explicitly.
+    fn resume_keeps_settings(&self, _agent: Option<&str>) -> bool {
+        true
+    }
+
+    fn confirms_settings(&self, agent: Option<&str>) -> bool {
+        self.resolve(agent).is_ok_and(|config| config.require_model)
+    }
+
+    fn on_list_changed(&self, changed: ListChanged) {
+        *self.changed.0.lock() = Some(changed);
+    }
+
+    fn agents(&self) -> Vec<AgentInfo> {
+        let mut agents: Vec<AgentInfo> = self
+            .agents
+            .values()
+            .map(|a| AgentInfo {
+                id: a.id.to_string(),
+                display_name: a.display_name.clone(),
+                unavailable_reason: a.unavailable_reason.clone(),
+                antigravity_preset: a.antigravity_preset,
+            })
+            .collect();
+        agents.sort_by(|a, b| a.id.cmp(&b.id));
+        agents
+    }
+
+    fn default_agent(&self) -> Option<String> {
+        self.default_agent.as_ref().map(ToString::to_string)
+    }
+
+    async fn open(
+        &self,
+        spec: SessionSpec,
+        sink: EventSink,
+    ) -> Result<Arc<dyn HarnessSession>, HarnessError> {
+        let configured = self.resolve(spec.harness.agent.as_deref())?;
+        let routed = spec.endpoint.as_ref().and(configured.routed.as_ref());
+        let agent = routed.unwrap_or(configured);
+        let namespace = Namespace {
+            agent: configured.id.to_string(),
+            store: NativeStore::for_route(&configured.id, routed.is_some()),
+        };
+        let gate_deadline = tokio::time::Instant::now() + ADMISSION_TIMEOUT;
+        let mut generation = None;
+        let mut fork = None;
+        let mut claim = None;
+        if let Some(native) = spec.resume.as_ref().filter(|native| native.id.is_some()) {
+            let conflict = || HarnessError::Unavailable(BINDING_CONFLICT.into());
+            let continuing = matches!(spec.resume_mode, fleet_harness::ResumeMode::Continue);
+            let mut source_journal = None;
+            let key = if let Some(journal) = &spec.acp_journal {
+                let owner = if continuing {
+                    spec.session
+                } else {
+                    journal.fork_source().ok_or_else(conflict)?
+                };
+                let saved = tokio::time::timeout_at(gate_deadline, journal.binding(owner))
+                    .await
+                    .map_err(|_| HarnessError::Timeout("read ACP native binding"))??
+                    .ok_or_else(conflict)?;
+                if native.id.as_deref() != Some(saved.key.native_id.as_str())
+                    || saved.key.namespace != namespace
+                {
+                    return Err(conflict());
+                }
+                if continuing {
+                    generation = Some(saved.generation);
+                } else {
+                    source_journal = Some(BoundJournal {
+                        journal: Arc::clone(journal),
+                        session: owner,
+                        key: saved.key.clone(),
+                        generation: Some(saved.generation),
+                    });
+                }
+                saved.key
+            } else {
+                NativeKey::for_ref(native, Some(namespace.clone()))
+                    .filter(|key| key.namespace == namespace)
+                    .ok_or_else(conflict)?
+            };
+            if continuing {
+                if self.pool.has_live_native(&configured.id, &key.native_id) {
+                    return Err(HarnessError::Busy);
+                }
+                claim = Some(self.lifecycle.restore(key, gate_deadline).await?);
+            } else {
+                fork = Some(session::ForkOpen {
+                    claim: Arc::new(self.lifecycle.fork(key, gate_deadline).await?),
+                    journal: source_journal,
+                });
+            }
+        }
+        let env = launch_env(agent, spec.endpoint.as_ref(), &spec.env)?;
+        let inherited = InheritedEnv::resolve(&spec.env_inherit, &agent.env_inherit);
+        // `agy` reads plugins per workspace folder set: the folder is
+        // prepared first, and one process serves sessions that send the same
+        // folder (or none), never a mix.
+        let prepared = session::prepare_plugins(&spec, agent).await;
+        let admitted = tokio::time::Instant::now();
+        let open_deadline = admitted + Duration::from_secs(120);
+        let placement_deadline = (admitted + self.tuning.new_session_timeout).min(open_deadline);
+        let native = claim.as_ref().map(|claim| claim.key().native_id.as_str());
+        let (slot, ingress, _restore_work) = loop {
+            if tokio::time::Instant::now() >= placement_deadline {
+                return Err(HarnessError::Timeout("ACP connection admission"));
+            }
+            let slot = self
+                .pool
+                .acquire(Placement {
+                    agent,
+                    mode: spec.permission_mode,
+                    env: env.clone(),
+                    inherited: inherited.clone(),
+                    plugins: session::sent_folder(&prepared),
+                    native,
+                    deadline: placement_deadline,
+                    model_choice: (agent.require_model
+                        && spec.model_hold.as_ref().is_some_and(|hold| hold.chosen))
+                    .then_some(&sink),
+                })
+                .await?;
+            let conn = slot.connection();
+            tokio::time::timeout_at(open_deadline, conn.wait_ready())
+                .await
+                .map_err(|_| HarnessError::Timeout("initialize ACP connection"))??;
+            if claim.is_some() {
+                let work = conn.router.work_until(open_deadline).await?;
+                break (slot, None, Some(work));
+            }
+            let connection = Arc::clone(conn);
+            match conn
+                .router
+                .begin_new(
+                    open_deadline,
+                    Some(Arc::new(move || connection.retire_provisional())),
+                )
+                .await
+            {
+                Ok(ingress) => break (slot, Some(ingress), None),
+                Err(HarnessError::Busy) => tokio::task::yield_now().await,
+                Err(error) => return Err(error),
+            }
+        };
+        let conn = Arc::clone(slot.connection());
+        if let Some(on_process) = &spec.on_process {
+            on_process(conn.pid());
+        }
+        let endpoint = spec.endpoint_id;
+        let result = tokio::time::timeout_at(
+            open_deadline,
+            session::open(
+                slot,
+                spec,
+                sink,
+                self.tuning,
+                prepared,
+                session::Ownership {
+                    lifecycle: Arc::clone(&self.lifecycle),
+                    namespace,
+                    claim,
+                    generation,
+                    fork,
+                    ingress,
+                    open_deadline,
+                },
+            ),
+        )
+        .await
+        .map_err(|_| HarnessError::Timeout("open ACP session"))?;
+        // What `list_harnesses` answers for this agent comes from these two
+        // maps: the daemon is told when either really changed.
+        let mut changed = false;
+        if let Some(caps) = conn.caps_now() {
+            let before = self.learned.lock().insert(agent.id.clone(), caps.clone());
+            changed |= before.as_ref() != Some(&caps);
+        }
+        if let Ok(session) = &result {
+            changed |= self.record_offers(agent, endpoint, session.advertised());
+        }
+        if changed {
+            self.changed.notify();
+        }
+        Ok(result?)
+    }
+
+    fn begin_shutdown(&self, cutoff: tokio::time::Instant) {
+        self.pool.begin_shutdown(cutoff);
+    }
+
+    async fn shutdown(&self) {
+        self.pool.shutdown().await;
+    }
+}
+
+fn close_retry_outcome<Reply>(
+    reply: Option<&Result<Reply, agent_client_protocol::Error>>,
+    on_time: bool,
+) -> Result<(), AcpFailure> {
+    match reply {
+        Some(Ok(_)) if on_time => Ok(()),
+        Some(Ok(_)) => Err(AcpFailure {
+            reason: "ACP native close retry reply arrived after its deadline".into(),
+            settled: true,
+        }),
+        Some(Err(_)) => Err(AcpFailure {
+            reason: "ACP native close retry was not confirmed".into(),
+            settled: false,
+        }),
+        None => Err(AcpFailure {
+            reason: "ACP native close retry timed out".into(),
+            settled: false,
+        }),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn close_retry_cancellation_does_not_settle() {
+    let cancelled = agent_client_protocol::Error::request_cancelled();
+    assert!(matches!(
+        close_retry_outcome::<()>(Some(&Err(cancelled)), true),
+        Err(AcpFailure { settled: false, .. })
+    ));
+    assert!(close_retry_outcome(Some(&Ok(())), true).is_ok());
+    assert!(matches!(
+        close_retry_outcome(Some(&Ok(())), false),
+        Err(AcpFailure { settled: true, .. })
+    ));
+}
+
+#[cfg(test)]
+mod close_retry_tests {
+    use super::*;
+    use fleet_core::{
+        SessionId,
+        acp_lifecycle::{Namespace, NativeBinding},
+        model::NativeRef,
+    };
+    use fleet_harness::acp::{AcpJournal, AcpWork};
+    use fleet_store::{
+        Store, StoreConfig, WriteCmd,
+        acp_lifecycle::{
+            self as state, OperationChange, OperationFailure, OperationKind, Reconciliation,
+        },
+    };
+    use serde_json::{Value, json};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    struct RetryJournal {
+        store: Store,
+        saturate_after_begin: Option<Arc<crate::connection::Connection>>,
+    }
+
+    impl RetryJournal {
+        async fn write(
+            &self,
+            key: &NativeKey,
+            change: OperationChange,
+        ) -> Result<(), HarnessError> {
+            self.store
+                .write(WriteCmd::ChangeAcpOperation {
+                    key: key.clone(),
+                    change,
+                })
+                .await
+                .map_err(|error| HarnessError::Unavailable(error.to_string()))?;
+            Ok(())
+        }
+    }
+
+    #[async_trait]
+    impl AcpJournal for RetryJournal {
+        async fn binding(
+            &self,
+            _session: SessionId,
+        ) -> Result<Option<NativeBinding>, HarnessError> {
+            unreachable!("rowless retry uses the saved key")
+        }
+
+        async fn publish_new(
+            &self,
+            _: OperationId,
+            _: &NativeKey,
+            _: NativeRef,
+        ) -> Result<NativeBinding, HarnessError> {
+            unreachable!("retry does not open")
+        }
+
+        async fn begin(
+            &self,
+            _: &NativeKey,
+            _: SessionId,
+            _: Option<[u8; 16]>,
+            _: OperationId,
+            _: AcpWork,
+        ) -> Result<(), HarnessError> {
+            unreachable!("retry has a predecessor")
+        }
+
+        async fn not_dispatched(
+            &self,
+            key: &NativeKey,
+            attempt: OperationId,
+        ) -> Result<(), HarnessError> {
+            self.write(
+                key,
+                OperationChange::Reconcile {
+                    attempt,
+                    proof: Reconciliation::NotDispatched,
+                },
+            )
+            .await
+        }
+
+        async fn finish_open(
+            &self,
+            _: &NativeKey,
+            _: OperationId,
+            _: Result<(), AcpFailure>,
+        ) -> Result<(), HarnessError> {
+            unreachable!("retry does not open")
+        }
+
+        async fn begin_retry(
+            &self,
+            key: &NativeKey,
+            previous: OperationId,
+            attempt: OperationId,
+            reply_deadline: Timestamp,
+        ) -> Result<(), HarnessError> {
+            self.write(
+                key,
+                OperationChange::RetryClose {
+                    previous,
+                    attempt,
+                    reply_deadline,
+                },
+            )
+            .await?;
+            if let Some(conn) = &self.saturate_after_begin {
+                conn.permission_claims.fill_outbound_for_test();
+            }
+            Ok(())
+        }
+
+        async fn finish_retry(
+            &self,
+            key: &NativeKey,
+            attempt: OperationId,
+            result: Result<(), AcpFailure>,
+            _: std::time::Instant,
+        ) -> Result<(), HarnessError> {
+            self.write(
+                key,
+                OperationChange::FinishOrphanClose {
+                    attempt,
+                    outcome: result.map_err(|failure| OperationFailure {
+                        reason: failure.reason,
+                        settled: failure.settled,
+                    }),
+                },
+            )
+            .await
+        }
+    }
+
+    #[tokio::test]
+    async fn retry_close_bridge_refusal_keeps_the_predecessor_and_allows_a_later_retry() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Store::open(home.path().join("fleet.db"), StoreConfig::default()).unwrap();
+        let (to_agent, agent_in) = tokio::io::duplex(4096);
+        let (from_agent, mut agent_out) = tokio::io::duplex(4096);
+        let budget = Duration::from_secs(5);
+        let mut fixture = crate::connection::Connection::in_memory(budget);
+        let connection = Arc::get_mut(&mut fixture).unwrap();
+        connection.key = crate::pool::PoolKey::new(
+            &connection.agent,
+            fleet_core::model::PermissionMode::Ask,
+            &[],
+            &InheritedEnv::resolve(&fleet_harness::EnvInherit::default(), &[]),
+        );
+        let (conn, serve) =
+            crate::connection::tests::serve_in_memory_on(fixture, budget, to_agent, from_agent);
+        let (to_retry, retry_in) = tokio::io::duplex(4096);
+        let (from_retry, mut retry_out) = tokio::io::duplex(4096);
+        let mut retry_fixture = crate::connection::Connection::in_memory(budget);
+        let retry_connection = Arc::get_mut(&mut retry_fixture).unwrap();
+        retry_connection.id = conn.id + 1;
+        retry_connection.key = conn.key.clone();
+        let (retry_conn, retry_serve) = crate::connection::tests::serve_in_memory_on(
+            retry_fixture,
+            budget,
+            to_retry,
+            from_retry,
+        );
+        let id = SessionId::new();
+        let previous = OperationId::new();
+        let key = NativeKey {
+            namespace: Namespace {
+                agent: conn.agent.id.to_string(),
+                store: NativeStore::Primary,
+            },
+            native_id: "synthetic-close-retry".into(),
+        };
+        let now = Timestamp::now();
+        let row = serde_json::from_value(json!({
+            "id": id, "root": id, "depth": 0, "cwd": home.path(),
+            "harness": {"kind": "acp", "agent": key.namespace.agent}, "permission_mode": "ask",
+            "state": {"state": "idle"}, "title": "synthetic", "native": {"id": key.native_id},
+            "created_at": now, "last_active_at": now,
+        }))
+        .unwrap();
+        store
+            .write(WriteCmd::Batch(vec![
+                WriteCmd::UpsertSession(row),
+                WriteCmd::ChangeAcpOperation {
+                    key: key.clone(),
+                    change: OperationChange::Begin {
+                        session: id,
+                        generation: None,
+                        attempt: previous,
+                        kind: OperationKind::Close,
+                        reply_deadline: Some(Timestamp(i64::MAX)),
+                    },
+                },
+                WriteCmd::DeleteSession(id),
+                WriteCmd::ChangeAcpOperation {
+                    key: key.clone(),
+                    change: OperationChange::FinishOrphanClose {
+                        attempt: previous,
+                        outcome: Err(OperationFailure {
+                            reason: "synthetic predecessor".into(),
+                            settled: true,
+                        }),
+                    },
+                },
+            ]))
+            .await
+            .unwrap();
+        let peer = async {
+            let mut lines = BufReader::new(agent_in).lines();
+            let init: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            let initialized = json!({"jsonrpc":"2.0","id":init["id"],"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"close":{}}}}});
+            agent_out
+                .write_all(format!("{initialized}\n").as_bytes())
+                .await
+                .unwrap();
+            conn.wait_ready().await.unwrap();
+            let mut driver = AcpDriver::new(AcpDriverConfig::new().agent((*conn.agent).clone()));
+            driver.pool = Pool::with_test_connection(Arc::clone(&conn));
+            let spec = |saturate_after_begin| {
+                let mut spec = SessionSpec::new(id, HarnessKind::Acp, home.path().to_owned());
+                spec.permission_mode = fleet_core::model::PermissionMode::Ask;
+                spec.acp_journal = Some(Arc::new(RetryJournal {
+                    store: store.clone(),
+                    saturate_after_begin,
+                }));
+                spec
+            };
+            let error = tokio::select! {
+                biased;
+                frame = lines.next_line() => panic!("refused close reached the peer: {frame:?}"),
+                result = driver.retry_acp_close(spec(Some(Arc::clone(&conn))), key.clone(), previous) => result.unwrap_err(),
+            };
+            let read_key = key.clone();
+            let saved = store
+                .read(move |db| state::operation(db, &read_key))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(saved.attempt, previous);
+            assert!(error.to_string().contains("was not sent"), "{error:?}");
+            assert!(matches!(
+                saved.state,
+                state::OperationState::Failed { settled: true, .. }
+            ));
+            agent_out.shutdown().await.unwrap();
+            driver.pool.add_test_connection(retry_conn);
+            let (result, ()) = tokio::join!(
+                driver.retry_acp_close(spec(None), key.clone(), previous),
+                async {
+                    let mut lines = BufReader::new(retry_in).lines();
+                    let init: Value =
+                        serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                    let initialized = json!({"jsonrpc":"2.0","id":init["id"],"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"close":{}}}}});
+                    retry_out
+                        .write_all(format!("{initialized}\n").as_bytes())
+                        .await
+                        .unwrap();
+                    let close: Value =
+                        serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                    assert_eq!(close["method"], "session/close");
+                    assert_eq!(close["params"]["sessionId"], key.native_id);
+                    let reply = json!({"jsonrpc":"2.0","id":close["id"],"result":{}});
+                    retry_out
+                        .write_all(format!("{reply}\n").as_bytes())
+                        .await
+                        .unwrap();
+                }
+            );
+            result.unwrap();
+            assert!(
+                store
+                    .read(move |db| state::operation(db, &key))
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            retry_out.shutdown().await.unwrap();
+        };
+        let (result, retried, ()) =
+            tokio::time::timeout(budget * 3, async { tokio::join!(serve, retry_serve, peer) })
+                .await
+                .unwrap();
+        result.unwrap();
+        retried.unwrap();
+        store.close().await.unwrap();
+    }
+}

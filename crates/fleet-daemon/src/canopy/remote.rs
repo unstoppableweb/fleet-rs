@@ -1,0 +1,1544 @@
+//! Origin-scoped Remote Control state. The short state lock is the admission
+//! fence; durable writes serialize separately and recheck that fence after I/O.
+
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{
+        Arc, OnceLock, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+use data_encoding::BASE64URL_NOPAD;
+use fleet_canopy::{CanopyError, Origin};
+use fleet_core::{
+    Timestamp,
+    remote::{
+        AdmitRefusal, LeaseEnd, MintFailure, PairingOutcome, PairingRequest, PinRecord,
+        RemoteControl, RemoteDevice, RemoteErrorReason, RemoteKind, RemotePairing,
+        RemotePairingLink, RemotePairingRequest, RemoteSession, RemoteState,
+    },
+};
+use fleet_harness::endpoint::Secret;
+use fleet_protocol::{Catalog, RequestBody, ResponseBody};
+use fleet_relay::{
+    DeviceId, Identity,
+    pairing::{self, PairingSecret},
+};
+use fleet_store::{Store, WriteCmd};
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use tokio::sync::{oneshot, watch};
+use tokio_util::task::TaskTracker;
+use zeroize::Zeroizing;
+
+use super::CanopyService;
+use crate::{
+    catalog_events::CatalogEvents,
+    ctx::RequestCtx,
+    error::{ServiceError, ServiceResult},
+    secrets::vault::Vault,
+};
+
+const PAIRING_TTL: Duration = Duration::from_secs(180);
+const MAX_PENDING: usize = 16;
+
+/// One live host generation. Secret bytes are zeroized and never formatted.
+#[derive(Clone)]
+pub struct RemoteRun {
+    /// The sealed identity, loaded for this run only.
+    pub pkcs8: Zeroizing<Vec<u8>>,
+    /// Stable for this origin and data root.
+    pub install_id: String,
+    /// Changes whenever a host run starts.
+    pub generation: u64,
+    /// Whether the configured Canopy origin is loopback.
+    pub allow_loopback: bool,
+}
+impl std::fmt::Debug for RemoteRun {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteRun")
+            .field("generation", &self.generation)
+            .finish_non_exhaustive()
+    }
+}
+
+/// One token for one relay connection attempt.
+pub struct MintedTokenParts {
+    /// Opaque bearer, zeroized on drop.
+    pub token: Zeroizing<String>,
+    /// Relay websocket URL.
+    pub relay_url: String,
+    /// Server expiry.
+    pub expires_at: Timestamp,
+}
+impl std::fmt::Debug for MintedTokenParts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MintedTokenParts").finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Settings {
+    enabled: bool,
+    name: String,
+}
+#[derive(Clone, Serialize, Deserialize)]
+struct PublicIdentity {
+    public_key: String,
+    device_id: String,
+    install_id: String,
+}
+struct PairingWindow {
+    secret: PairingSecret,
+    expires_at: Timestamp,
+    deadline: tokio::time::Instant,
+}
+struct Pending {
+    display: RemotePairingRequest,
+    request: PairingRequest,
+    generation: u64,
+    removal_epoch: u64,
+    deadline: tokio::time::Instant,
+    // Set while one approval saves the pin: its outcome, once it settles.
+    deciding: Option<watch::Receiver<Option<PairingOutcome>>>,
+    answer: oneshot::Sender<PairingOutcome>,
+}
+
+/// The sign-in a host run belongs to. Any change (a new sign-in attempt, a
+/// new committed account or a new key) stops the run and ends its sessions,
+/// as Canopy's ingest stream does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct RemoteAuth {
+    /// The Canopy service's sign-in generation; a sign-out suspends it.
+    pub(super) epoch: u64,
+    /// The committed account's id.
+    pub(super) account: String,
+    /// The server's id of the key fleet holds (`userApiKey.id`).
+    pub(super) key_id: String,
+}
+
+/// A device as one account knows it: (account id, device id).
+type DeviceKey = (String, String);
+
+/// The key of `device` in the current sign-in's account, if signed in.
+fn device_key(inner: &Inner, device: &str) -> Option<DeviceKey> {
+    inner
+        .auth
+        .as_ref()
+        .map(|auth| (auth.account.clone(), device.to_owned()))
+}
+
+/// The removal epoch of `device` in the current account.
+fn removal_epoch(inner: &Inner, device: &str) -> u64 {
+    device_key(inner, device)
+        .and_then(|key| inner.removal_epochs.get(&key).copied())
+        .unwrap_or(0)
+}
+
+/// Marks a device as committing while a pairing saves its pin.
+struct Committing<'a> {
+    inner: &'a Mutex<Inner>,
+    key: DeviceKey,
+}
+impl<'a> Committing<'a> {
+    fn start(inner: &'a Mutex<Inner>, key: DeviceKey) -> Self {
+        inner.lock().committing.insert(key.clone());
+        Self { inner, key }
+    }
+}
+impl Drop for Committing<'_> {
+    fn drop(&mut self) {
+        let mut inner = self.inner.lock();
+        inner.committing.remove(&self.key);
+        inner.remove_after_commit.remove(&self.key);
+    }
+}
+
+/// Set when a link pairing's caller drops its future.
+#[derive(Default)]
+struct Withdrawal(Arc<AtomicBool>);
+impl Drop for Withdrawal {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+/// Whether `pin` belongs to the account of the current sign-in. Pins of
+/// another account, and pins saved without an account, are not admissible:
+/// they are kept on disk but invisible.
+fn admissible(inner: &Inner, pin: &PinRecord) -> bool {
+    pin.account.as_deref().is_some_and(|account| {
+        inner
+            .auth
+            .as_ref()
+            .is_some_and(|auth| auth.account == account)
+    })
+}
+
+/// What an approval does after its first look at the request.
+enum Approval {
+    /// Another approval is saving the pin: report its outcome.
+    Wait(watch::Receiver<Option<PairingOutcome>>),
+    /// This approval saves the pin and reports through `settled`.
+    Commit {
+        pin: PinRecord,
+        generation: u64,
+        removal_epoch: u64,
+        settled: watch::Sender<Option<PairingOutcome>>,
+    },
+}
+
+/// A pin as `remote.devices` stores it. A staged pin was saved before its
+/// pairing's final check: `open` drops it, so a pairing that ended during the
+/// save never pins the device after a restart.
+#[derive(Serialize, Deserialize)]
+struct StoredPin {
+    #[serde(flatten)]
+    pin: PinRecord,
+    #[serde(default, skip_serializing_if = "is_false")]
+    staged: bool,
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's skip_serializing_if signature"
+)]
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+struct LiveSession {
+    display: RemoteSession,
+    end: watch::Sender<Option<LeaseEnd>>,
+}
+struct Inner {
+    settings: Settings,
+    identity: Option<(PublicIdentity, Zeroizing<Vec<u8>>)>,
+    pins: Vec<PinRecord>,
+    // Per (account, device): a pairing and a removal of one account never
+    // touch another account's pin of the same device.
+    removal_epochs: HashMap<DeviceKey, u64>,
+    // Devices removed in memory whose save failed: a retry saves again.
+    unsaved_removals: HashSet<DeviceKey>,
+    // Devices whose pin a pairing is saving now; a removal of one of them
+    // is not refused as unknown, and the commit sees it.
+    committing: HashSet<DeviceKey>,
+    // A removal arrived while the device's pin was being saved: the commit
+    // does not apply the pin, and the removal's save follows it.
+    remove_after_commit: HashSet<DeviceKey>,
+    pending: HashMap<String, Pending>,
+    pairing_window: Option<PairingWindow>,
+    sessions: HashMap<String, LiveSession>,
+    auth: Option<RemoteAuth>,
+    suspended_auth: Option<u64>,
+    disable_revision: u64,
+    generation: u64,
+    host_state: RemoteState,
+    storage_failed: bool,
+    stopped: bool,
+}
+
+/// Owns durable settings, identity and pins, and the atomic authorization fence.
+pub struct RemoteService {
+    origin: Origin,
+    store: Store,
+    vault: Arc<dyn Vault>,
+    catalogs: CatalogEvents,
+    canopy: OnceLock<Weak<CanopyService>>,
+    commit: tokio::sync::Mutex<()>,
+    tasks: TaskTracker,
+    inner: Mutex<Inner>,
+    run: watch::Sender<Option<RemoteRun>>,
+    name: watch::Sender<String>,
+}
+impl std::fmt::Debug for RemoteService {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteService")
+            .field("origin", &self.origin)
+            .finish_non_exhaustive()
+    }
+}
+
+impl RemoteService {
+    pub(super) async fn open(
+        store: Store,
+        vault: Arc<dyn Vault>,
+        origin: Origin,
+        hostname: &str,
+        catalogs: CatalogEvents,
+    ) -> ServiceResult<Arc<Self>> {
+        let settings = load(&store, format!("remote.settings/{}", origin.key()))
+            .await?
+            .unwrap_or(Settings {
+                enabled: false,
+                name: format!("{hostname} (fleet)"),
+            });
+        let pins: Vec<PinRecord> =
+            load::<Vec<StoredPin>>(&store, format!("remote.devices/{}", origin.key()))
+                .await?
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|stored| !stored.staged)
+                .map(|stored| stored.pin)
+                .collect();
+        let service = Arc::new(Self {
+            origin,
+            store,
+            vault,
+            catalogs,
+            canopy: OnceLock::new(),
+            commit: tokio::sync::Mutex::new(()),
+            tasks: TaskTracker::new(),
+            run: watch::channel(None).0,
+            name: watch::channel(settings.name.clone()).0,
+            inner: Mutex::new(Inner {
+                settings,
+                identity: None,
+                pins,
+                removal_epochs: HashMap::new(),
+                unsaved_removals: HashSet::new(),
+                committing: HashSet::new(),
+                remove_after_commit: HashSet::new(),
+                pending: HashMap::new(),
+                pairing_window: None,
+                sessions: HashMap::new(),
+                auth: None,
+                suspended_auth: None,
+                disable_revision: 0,
+                generation: 0,
+                host_state: RemoteState::Connecting,
+                storage_failed: false,
+                stopped: false,
+            }),
+        });
+        if service.inner.lock().settings.enabled {
+            service.load_identity().await;
+        }
+        Ok(service)
+    }
+
+    pub(super) fn bind(&self, canopy: Weak<CanopyService>) {
+        let _ = self.canopy.set(canopy);
+    }
+
+    async fn finish<T: Send + 'static>(
+        &self,
+        work: impl std::future::Future<Output = ServiceResult<T>> + Send + 'static,
+    ) -> ServiceResult<T> {
+        let task = {
+            let inner = self.inner.lock();
+            if inner.stopped {
+                return Err(ServiceError::unavailable("Remote Control is shutting down"));
+            }
+            self.tasks.spawn(work)
+        };
+        task.await
+            .map_err(|_| ServiceError::internal("Remote Control operation interrupted"))?
+    }
+
+    pub(super) async fn shutdown(&self) {
+        self.sync_auth(None, true);
+        {
+            let _inner = self.inner.lock();
+            self.tasks.close();
+        }
+        self.tasks.wait().await;
+    }
+
+    /// Changes settings; the durable operation survives cancellation of its caller.
+    pub async fn set_remote_control(
+        self: &Arc<Self>,
+        enabled: Option<bool>,
+        name: Option<String>,
+    ) -> ServiceResult<RemoteControl> {
+        let owner = Arc::clone(self);
+        let revision = self.inner.lock().disable_revision;
+        self.finish(async move {
+            owner
+                .set_remote_control_inner(enabled, name, revision)
+                .await
+        })
+        .await
+    }
+
+    /// Settles a pairing; once started its durable write survives caller cancellation.
+    pub async fn decide_remote_pairing(
+        self: &Arc<Self>,
+        request: &str,
+        approve: bool,
+    ) -> ServiceResult<RemoteControl> {
+        let owner = Arc::clone(self);
+        let request = request.to_owned();
+        self.finish(async move { owner.decide_remote_pairing_inner(&request, approve).await })
+            .await
+    }
+
+    /// The host runs exactly while this watch contains a generation.
+    pub fn run(&self) -> watch::Receiver<Option<RemoteRun>> {
+        self.run.subscribe()
+    }
+    /// Follows device renames without restarting the host.
+    pub fn name(&self) -> watch::Receiver<String> {
+        self.name.subscribe()
+    }
+
+    fn announce(&self) {
+        self.catalogs.announce(Catalog::RemoteControl);
+    }
+    fn live(inner: &Inner) -> bool {
+        inner.settings.enabled && inner.identity.is_some() && inner.auth.is_some() && !inner.stopped
+    }
+    fn end_sessions(inner: &mut Inner, reason: LeaseEnd) {
+        for (_, session) in inner.sessions.drain() {
+            session.end.send_replace(Some(reason));
+        }
+    }
+    // A request whose approval is saving is left in place: its commit
+    // answers it, so the host and the person always get the same outcome.
+    fn cancel_pending(inner: &mut Inner) {
+        let open: Vec<_> = inner
+            .pending
+            .iter()
+            .filter(|(_, request)| request.deciding.is_none())
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in open {
+            if let Some(request) = inner.pending.remove(&id) {
+                let _ = request.answer.send(PairingOutcome::Cancelled);
+            }
+        }
+    }
+    fn sync_run(&self, inner: &mut Inner) {
+        let current = self.run.borrow().as_ref().map(|run| run.generation);
+        if Self::live(inner) {
+            if current.is_none() {
+                inner.generation = inner.generation.wrapping_add(1);
+                inner.host_state = RemoteState::Connecting;
+                if let Some((identity, pkcs8)) = &inner.identity {
+                    self.run.send_replace(Some(RemoteRun {
+                        pkcs8: pkcs8.clone(),
+                        install_id: identity.install_id.clone(),
+                        generation: inner.generation,
+                        allow_loopback: self
+                            .origin
+                            .address_policy()
+                            .is_ok_and(|policy| policy != fleet_oauth::AddressPolicy::Public),
+                    }));
+                }
+            }
+        } else {
+            inner.pairing_window = None;
+            if current.is_some() {
+                self.run.send_replace(None);
+                Self::end_sessions(inner, LeaseEnd::Disabled);
+                Self::cancel_pending(inner);
+            }
+        }
+    }
+
+    pub(super) fn suspend_auth(&self, epoch: u64) {
+        self.inner.lock().suspended_auth = Some(epoch);
+        self.sync_auth(None, false);
+    }
+
+    pub(super) fn sync_auth(&self, auth: Option<RemoteAuth>, shutdown: bool) {
+        let mut inner = self.inner.lock();
+        let auth = auth.filter(|auth| inner.suspended_auth != Some(auth.epoch));
+        let changed = inner.auth != auth || (!inner.stopped && shutdown);
+        if inner.auth != auth {
+            inner.pairing_window = None;
+            self.run.send_replace(None);
+            Self::end_sessions(&mut inner, LeaseEnd::Disabled);
+            Self::cancel_pending(&mut inner);
+        }
+        inner.auth = auth;
+        inner.stopped |= shutdown;
+        self.sync_run(&mut inner);
+        // While Remote Control is off its public state stays `off` whatever
+        // the sign-in does, so there is nothing to announce.
+        if changed && inner.settings.enabled {
+            self.announce();
+        }
+    }
+
+    /// The periodic retries; the Canopy service calls this every 30 s. A
+    /// removal whose save failed is saved again from memory.
+    pub async fn maintain(&self) {
+        if !self.inner.lock().unsaved_removals.is_empty() {
+            let _commit = self.commit.lock().await;
+            let pins = self.inner.lock().pins.clone();
+            if self.save("devices", &pins).await.is_ok() {
+                self.inner.lock().unsaved_removals.clear();
+                self.announce();
+            }
+        }
+        let retry = {
+            let inner = self.inner.lock();
+            inner.settings.enabled && inner.identity.is_none() && !inner.stopped
+        };
+        if retry && self.vault.key_ready() {
+            let _commit = self.commit.lock().await;
+            self.load_identity().await;
+        }
+    }
+
+    async fn load_identity(&self) {
+        let result = self.read_or_create_identity().await;
+        let mut inner = self.inner.lock();
+        let before = inner.storage_failed;
+        let loaded = inner.identity.is_none() && result.is_ok();
+        if let Ok(identity) = result {
+            inner.identity = Some(identity);
+            inner.storage_failed = false;
+        } else {
+            inner.storage_failed = true;
+        }
+        self.sync_run(&mut inner);
+        if before != inner.storage_failed || loaded {
+            self.announce();
+        }
+    }
+
+    async fn read_or_create_identity(&self) -> Result<(PublicIdentity, Zeroizing<Vec<u8>>), ()> {
+        let row: Option<PublicIdentity> = load(
+            &self.store,
+            format!("remote.identity/{}", self.origin.key()),
+        )
+        .await
+        .map_err(|_| ())?;
+        let vault = Arc::clone(&self.vault);
+        let id = format!("canopy/{}/relay-identity", self.origin.key());
+        let expected = row.clone();
+        let (pkcs8, public_key, device_id, install_id) = tokio::task::spawn_blocking(move || {
+            let existing = vault.get(&id).map_err(|_| ())?;
+            // A missing/corrupt secret must never replace an existing identity.
+            let pkcs8 = match existing {
+                Some(record) => Zeroizing::new(
+                    BASE64URL_NOPAD
+                        .decode(record.expose().as_bytes())
+                        .map_err(|_| ())?,
+                ),
+                None if expected.is_some() => return Err(()),
+                None => {
+                    vault.writable(&id).map_err(|_| ())?;
+                    let bytes = Zeroizing::new(Identity::generate_pkcs8().map_err(|_| ())?);
+                    vault
+                        .put(&id, &Secret::new(BASE64URL_NOPAD.encode(&bytes)))
+                        .map_err(|_| ())?;
+                    bytes
+                }
+            };
+            let identity = Identity::from_pkcs8(&pkcs8).map_err(|_| ())?;
+            let public_key = identity.public_key().to_base64url();
+            let device_id = identity.device_id().as_str().to_owned();
+            if expected
+                .as_ref()
+                .is_some_and(|row| row.public_key != public_key || row.device_id != device_id)
+            {
+                return Err(());
+            }
+            let install_id = expected.map_or_else(opaque_id, |row| row.install_id);
+            Ok((pkcs8, public_key, device_id, install_id))
+        })
+        .await
+        .map_err(|_| ())??;
+        let identity = PublicIdentity {
+            public_key,
+            device_id,
+            install_id,
+        };
+        if row.is_none() {
+            self.save("identity", &identity).await.map_err(|_| ())?;
+        }
+        Ok((identity, pkcs8))
+    }
+
+    async fn save<T: Serialize + Sync>(&self, kind: &str, value: &T) -> ServiceResult<()> {
+        let value = serde_json::to_vec(value)
+            .map_err(|_| ServiceError::internal("Remote Control state could not be encoded"))?;
+        self.store
+            .write(WriteCmd::PutKv {
+                key: format!("remote.{kind}/{}", self.origin.key()),
+                value,
+            })
+            .await
+            .map_err(|_| ServiceError::internal("Remote Control state could not be saved"))?;
+        Ok(())
+    }
+
+    /// Reads public state from memory only.
+    pub fn get_remote_control(&self) -> RemoteControl {
+        let inner = self.inner.lock();
+        let state = if !inner.unsaved_removals.is_empty() {
+            // A removal is in effect in memory but not saved yet; maintain()
+            // retries it. Until then a restart could bring the device back.
+            RemoteState::Error {
+                reason: RemoteErrorReason::StorageUnavailable,
+                detail: Some("removal_not_saved".to_owned()),
+            }
+        } else if inner.settings.enabled && inner.storage_failed {
+            RemoteState::Error {
+                reason: RemoteErrorReason::StorageUnavailable,
+                detail: None,
+            }
+        } else if !inner.settings.enabled {
+            RemoteState::Off
+        } else if inner.auth.is_none() {
+            RemoteState::SignedOut
+        } else {
+            inner.host_state.clone()
+        };
+        let mut pending: Vec<_> = inner.pending.values().map(|p| p.display.clone()).collect();
+        pending.sort_by(|a, b| a.request.cmp(&b.request));
+        RemoteControl {
+            enabled: inner.settings.enabled && !inner.storage_failed,
+            name: inner.settings.name.clone(),
+            state,
+            devices: inner
+                .pins
+                .iter()
+                .filter(|p| admissible(&inner, p))
+                .map(|p| RemoteDevice {
+                    device: p.device_id.clone(),
+                    name: p.name.clone(),
+                    platform: p.platform.clone(),
+                    kind: p.kind,
+                    paired_at: p.paired_at,
+                })
+                .collect(),
+            sessions: inner.sessions.values().map(|s| s.display.clone()).collect(),
+            pairing: RemotePairing {
+                link_expires_at: inner
+                    .pairing_window
+                    .as_ref()
+                    .filter(|window| window.deadline > tokio::time::Instant::now())
+                    .map(|window| window.expires_at),
+                pending,
+            },
+        }
+    }
+
+    /// Opens a fresh ten-minute link while the host is live.
+    pub fn open_remote_pairing(&self) -> ServiceResult<RemotePairingLink> {
+        let mut inner = self.inner.lock();
+        if !Self::live(&inner) {
+            return Err(ServiceError::unavailable("Remote Control is not running"));
+        }
+        let identity = inner
+            .identity
+            .as_ref()
+            .ok_or_else(|| ServiceError::unavailable("Remote Control identity is unavailable"))?;
+        let device = DeviceId::parse(&identity.0.device_id)
+            .map_err(|_| ServiceError::internal("Remote Control identity is invalid"))?;
+        let secret = PairingSecret::generate()
+            .map_err(|_| ServiceError::unavailable("Could not create a pairing secret"))?;
+        let link = pairing::link(self.origin.as_str(), &device, &secret)
+            .map_err(|_| ServiceError::internal("Could not create a pairing link"))?;
+        let expires_at = Timestamp(Timestamp::now().0.saturating_add(600_000));
+        inner.pairing_window = Some(PairingWindow {
+            secret,
+            expires_at,
+            deadline: tokio::time::Instant::now() + pairing::WINDOW,
+        });
+        self.announce();
+        Ok(RemotePairingLink { link, expires_at })
+    }
+
+    /// Closes the link, if open.
+    pub fn close_remote_pairing(&self) {
+        if self.inner.lock().pairing_window.take().is_some() {
+            self.announce();
+        }
+    }
+
+    /// Changes settings. Disable wins in memory even when its durable save fails.
+    async fn set_remote_control_inner(
+        &self,
+        enabled: Option<bool>,
+        name: Option<String>,
+        revision: u64,
+    ) -> ServiceResult<RemoteControl> {
+        let name = name.map(|s| s.trim().to_owned());
+        if name
+            .as_ref()
+            // Canopy's relay counts UTF-16 code units (1 to 120), and drops a
+            // device update that breaks the rule.
+            .is_some_and(|s| !(1..=120).contains(&s.encode_utf16().count()))
+        {
+            return Err(ServiceError::invalid(
+                "Remote Control name must be 1 to 120 characters (UTF-16 code units)",
+            ));
+        }
+        if enabled == Some(false) {
+            let mut inner = self.inner.lock();
+            inner.disable_revision = inner.disable_revision.wrapping_add(1);
+            inner.settings.enabled = false;
+            inner.storage_failed = false;
+            Self::cancel_pending(&mut inner);
+            Self::end_sessions(&mut inner, LeaseEnd::Disabled);
+            self.sync_run(&mut inner);
+            self.announce();
+        }
+        let _commit = self.commit.lock().await;
+        let (mut settings, overtaken) = {
+            let inner = self.inner.lock();
+            (inner.settings.clone(), inner.disable_revision != revision)
+        };
+        if let Some(enabled) = enabled {
+            settings.enabled = enabled;
+        }
+        // A disable that started after this call must also win on disk.
+        if overtaken {
+            settings.enabled = false;
+        }
+        if let Some(name) = name {
+            settings.name = name;
+        }
+        self.save("settings", &settings).await?;
+        {
+            let mut inner = self.inner.lock();
+            // A disable that started during the save; it saves after this.
+            if inner.disable_revision != revision {
+                settings.enabled = false;
+            }
+            inner.settings = settings;
+            self.name.send_if_modified(|name| {
+                if *name == inner.settings.name {
+                    false
+                } else {
+                    name.clone_from(&inner.settings.name);
+                    true
+                }
+            });
+            self.sync_run(&mut inner);
+        }
+        if enabled == Some(true) && self.inner.lock().identity.is_none() {
+            self.load_identity().await;
+        }
+        self.announce();
+        Ok(self.get_remote_control())
+    }
+
+    /// A pin is unavailable as soon as removal starts.
+    pub fn pinned(&self, device_id: &str) -> Option<PinRecord> {
+        let inner = self.inner.lock();
+        inner
+            .pins
+            .iter()
+            .find(|pin| pin.device_id == device_id && admissible(&inner, pin))
+            .cloned()
+    }
+
+    /// Finds a pin by its public key. Removal hides it before the save starts.
+    pub fn pinned_by_key(&self, public_key: &str) -> Option<PinRecord> {
+        let inner = self.inner.lock();
+        inner
+            .pins
+            .iter()
+            .find(|pin| pin.public_key == public_key && admissible(&inner, pin))
+            .cloned()
+    }
+
+    /// Spends a browser proof once and saves its pin before approving it.
+    pub async fn pair_by_proof(
+        self: &Arc<Self>,
+        request: PairingRequest,
+        transcript: [u8; 32],
+        proof: String,
+    ) -> PairingOutcome {
+        self.pair_by_proof_in(None, request, transcript, proof)
+            .await
+    }
+
+    /// [`Self::pair_by_proof`] for a host of one run: a host of an older run
+    /// is declined.
+    pub async fn pair_by_proof_for_run(
+        self: &Arc<Self>,
+        run: u64,
+        request: PairingRequest,
+        transcript: [u8; 32],
+        proof: String,
+    ) -> PairingOutcome {
+        self.pair_by_proof_in(Some(run), request, transcript, proof)
+            .await
+    }
+
+    async fn pair_by_proof_in(
+        self: &Arc<Self>,
+        run: Option<u64>,
+        request: PairingRequest,
+        transcript: [u8; 32],
+        proof: String,
+    ) -> PairingOutcome {
+        let (generation, removal_epoch) = {
+            let inner = self.inner.lock();
+            if request.kind != RemoteKind::Browser
+                || !Self::live(&inner)
+                || run.is_some_and(|run| run != inner.generation)
+            {
+                return PairingOutcome::Declined;
+            }
+            (inner.generation, removal_epoch(&inner, &request.device_id))
+        };
+        let owner = Arc::clone(self);
+        // The tracked task finishes or repairs the save even if the caller
+        // leaves. A caller that leaves withdraws: the flag is set when this
+        // future drops, and the final check cancels the pairing.
+        let withdrawn = Withdrawal::default();
+        let flag = Arc::clone(&withdrawn.0);
+        self.finish(async move {
+            Ok(owner
+                .pair_by_proof_inner(request, transcript, proof, generation, removal_epoch, flag)
+                .await)
+        })
+        .await
+        .unwrap_or(PairingOutcome::Failed)
+    }
+
+    async fn pair_by_proof_inner(
+        &self,
+        request: PairingRequest,
+        transcript: [u8; 32],
+        proof: String,
+        generation: u64,
+        removal_epoch: u64,
+        withdrawn: Arc<AtomicBool>,
+    ) -> PairingOutcome {
+        let _commit = self.commit.lock().await;
+        let pin = {
+            let mut inner = self.inner.lock();
+            if !pairing_admissible(&inner, generation, &request.device_id, removal_epoch)
+                || !inner.pairing_window.as_ref().is_some_and(|window| {
+                    window.deadline > tokio::time::Instant::now()
+                        && pairing::verify_proof(&window.secret, &transcript, &proof)
+                })
+            {
+                return PairingOutcome::Declined;
+            }
+            // Spend before the first await. A failed save requires a new link.
+            let deadline = inner
+                .pairing_window
+                .take()
+                .map_or_else(tokio::time::Instant::now, |window| window.deadline);
+            (
+                PinRecord {
+                    device_id: request.device_id.clone(),
+                    public_key: request.public_key,
+                    name: request.name,
+                    platform: request.platform,
+                    kind: request.kind,
+                    paired_at: Timestamp::now(),
+                    account: inner.auth.as_ref().map(|auth| auth.account.clone()),
+                },
+                deadline,
+            )
+        };
+        let (pin, deadline) = pin;
+        let device = pin.device_id.clone();
+        let outcome = self
+            .commit_pin(pin, removal_epoch, |inner| {
+                pairing_admissible(inner, generation, &device, removal_epoch)
+                    && !withdrawn.load(Ordering::Acquire)
+                    // A link that expired before the final check pairs nothing.
+                    && deadline > tokio::time::Instant::now()
+            })
+            .await;
+        self.announce();
+        outcome
+    }
+
+    /// Saves an approved pin in two steps; the caller holds the commit lock.
+    ///
+    /// The first save stages the pin, which `open` drops. The final check
+    /// (`still_valid`) after that save is the order point. A pairing that
+    /// ended before it (a disable, a sign-out, a removal, an expiry or a
+    /// withdrawal) is cancelled, and its staged pin never pins the device. A
+    /// pairing that passes it wins: its final save is submitted and nothing
+    /// undoes it. A disable or a sign-out that starts during the final save
+    /// takes effect right after, like for any pin, so no session is admitted
+    /// while Remote Control is off or signed out. Only a removal of this
+    /// device can still end it: that removal waits for the commit lock and
+    /// then saves its own list, which removes the pin.
+    async fn commit_pin(
+        &self,
+        pin: PinRecord,
+        removal_epoch: u64,
+        still_valid: impl Fn(&Inner) -> bool,
+    ) -> PairingOutcome {
+        let key = (
+            pin.account.clone().unwrap_or_default(),
+            pin.device_id.clone(),
+        );
+        let _committing = Committing::start(&self.inner, key.clone());
+        let same =
+            |other: &PinRecord| other.device_id == pin.device_id && other.account == pin.account;
+        // The staged list keeps a re-paired device's committed pin, so a
+        // failed or interrupted re-pair leaves the old pairing in place.
+        let staged: Vec<StoredPin> = {
+            let inner = self.inner.lock();
+            inner
+                .pins
+                .iter()
+                .map(|other| StoredPin {
+                    pin: other.clone(),
+                    staged: false,
+                })
+                .chain(std::iter::once(StoredPin {
+                    pin: pin.clone(),
+                    staged: true,
+                }))
+                .collect()
+        };
+        if self.save("devices", &staged).await.is_err() {
+            return PairingOutcome::Failed;
+        }
+        let final_pins = {
+            let inner = self.inner.lock();
+            // A removal that arrived before the final check cancels: no
+            // final pin is written, and its staged pin is dropped.
+            (still_valid(&inner) && !inner.remove_after_commit.contains(&key)).then(|| {
+                let mut pins = inner.pins.clone();
+                pins.retain(|other| !same(other));
+                pins.push(pin.clone());
+                pins
+            })
+        };
+        let Some(final_pins) = final_pins else {
+            // The staged pin is dropped at the next start, also when this
+            // repair fails.
+            let pins = self.inner.lock().pins.clone();
+            let _ = self.save("devices", &pins).await;
+            return PairingOutcome::Cancelled;
+        };
+        if self.save("devices", &final_pins).await.is_err() {
+            // The staged pin stays on disk and is dropped at the next start.
+            return PairingOutcome::Failed;
+        }
+        let mut inner = self.inner.lock();
+        // The marker comes first: a removal during the final save also
+        // advanced the epoch, and the approval still won (decision A).
+        if !inner.remove_after_commit.contains(&key)
+            && inner.removal_epochs.get(&key).copied().unwrap_or(0) != removal_epoch
+        {
+            // A removal that started before this commit; its own save, after
+            // this one, removes the pin.
+            return PairingOutcome::Cancelled;
+        }
+        if inner.remove_after_commit.contains(&key) {
+            // A removal during the final save: the approval won (decision A),
+            // so both sides get Approved; the pin never enters memory, and the
+            // removal's save follows this one. No pairing is reported as
+            // cancelled while its pin is on disk.
+            return PairingOutcome::Approved;
+        }
+        // Apply only this pin: a removal of another device during the saves
+        // already changed memory, and its own save follows this one.
+        inner.pins.retain(|other| !same(other));
+        inner.pins.push(pin);
+        PairingOutcome::Approved
+    }
+
+    /// Registers a bounded, cancellable three-minute code request.
+    pub async fn request_pairing(self: &Arc<Self>, request: PairingRequest) -> PairingOutcome {
+        self.request_pairing_in(None, request).await
+    }
+
+    /// [`Self::request_pairing`] for a host of one run: a host of an older
+    /// run is refused.
+    pub async fn request_pairing_for_run(
+        self: &Arc<Self>,
+        run: u64,
+        request: PairingRequest,
+    ) -> PairingOutcome {
+        self.request_pairing_in(Some(run), request).await
+    }
+
+    async fn request_pairing_in(
+        self: &Arc<Self>,
+        run: Option<u64>,
+        request: PairingRequest,
+    ) -> PairingOutcome {
+        let id = opaque_id();
+        let (answer, result) = oneshot::channel();
+        let deadline = tokio::time::Instant::now() + PAIRING_TTL;
+        {
+            let mut inner = self.inner.lock();
+            if !Self::live(&inner)
+                || run.is_some_and(|run| run != inner.generation)
+                || inner.pending.len() >= MAX_PENDING
+            {
+                return PairingOutcome::Cancelled;
+            }
+            let generation = inner.generation;
+            let removal_epoch = removal_epoch(&inner, &request.device_id);
+            let display = RemotePairingRequest {
+                request: id.clone(),
+                controller_name: request.name.clone(),
+                kind: request.kind,
+                code: request.code.clone(),
+                expires_at: Timestamp(Timestamp::now().0.saturating_add(180_000)),
+            };
+            inner.pending.insert(
+                id.clone(),
+                Pending {
+                    display,
+                    request,
+                    generation,
+                    removal_epoch,
+                    deadline,
+                    deciding: None,
+                    answer,
+                },
+            );
+        }
+        let deciding = id.clone();
+        let _guard = PairingGuard {
+            service: Arc::clone(self),
+            id,
+        };
+        self.announce();
+        let mut result = result;
+        tokio::select! {
+            biased;
+            outcome = &mut result => outcome.unwrap_or(PairingOutcome::Cancelled),
+            () = tokio::time::sleep_until(deadline) => {
+                // Under the state lock: an outcome already sent wins; a
+                // request whose approval is saving waits for that save;
+                // otherwise the request expires here, so no approval can
+                // start after this.
+                let saving = {
+                    let mut inner = self.inner.lock();
+                    if let Ok(outcome) = result.try_recv() {
+                        return outcome;
+                    }
+                    let saving = inner
+                        .pending
+                        .get(&deciding)
+                        .is_some_and(|pending| pending.deciding.is_some());
+                    if !saving {
+                        inner.pending.remove(&deciding);
+                    }
+                    saving
+                };
+                if saving {
+                    result.await.unwrap_or(PairingOutcome::Cancelled)
+                } else {
+                    self.announce();
+                    PairingOutcome::Expired
+                }
+            }
+        }
+    }
+
+    /// Settles one request, saving an approved pin before answering the host.
+    async fn decide_remote_pairing_inner(
+        &self,
+        request: &str,
+        approve: bool,
+    ) -> ServiceResult<RemoteControl> {
+        let step = {
+            let mut inner = self.inner.lock();
+            let account = inner.auth.as_ref().map(|auth| auth.account.clone());
+            let Some(pending) = inner.pending.get_mut(request) else {
+                return Err(ServiceError::not_found("Remote pairing request"));
+            };
+            // A second approval waits for the first and reports its outcome,
+            // so it never says "not paired" for a device the first one pins.
+            if let Some(first) = &pending.deciding {
+                if !approve {
+                    return Err(ServiceError::conflict(
+                        "Remote pairing request is already being decided",
+                    ));
+                }
+                Approval::Wait(first.clone())
+            } else {
+                if pending.deadline <= tokio::time::Instant::now() {
+                    if let Some(pending) = inner.pending.remove(request) {
+                        let _ = pending.answer.send(PairingOutcome::Expired);
+                    }
+                    self.announce();
+                    return Err(ServiceError::not_found("Remote pairing request"));
+                }
+                if !approve {
+                    if let Some(pending) = inner.pending.remove(request) {
+                        let _ = pending.answer.send(PairingOutcome::Declined);
+                    }
+                    self.announce();
+                    drop(inner);
+                    return Ok(self.get_remote_control());
+                }
+                let (settled, first) = watch::channel(None);
+                pending.deciding = Some(first);
+                Approval::Commit {
+                    pin: PinRecord {
+                        device_id: pending.request.device_id.clone(),
+                        public_key: pending.request.public_key.clone(),
+                        name: pending.request.name.clone(),
+                        platform: pending.request.platform.clone(),
+                        kind: pending.request.kind,
+                        paired_at: Timestamp::now(),
+                        account,
+                    },
+                    generation: pending.generation,
+                    removal_epoch: pending.removal_epoch,
+                    settled,
+                }
+            }
+        };
+        let (pin, generation, removal_epoch, settled) = match step {
+            Approval::Wait(mut first) => {
+                let outcome = first
+                    .wait_for(Option::is_some)
+                    .await
+                    .ok()
+                    .and_then(|outcome| *outcome)
+                    .unwrap_or(PairingOutcome::Cancelled);
+                return self.approval_result(outcome);
+            }
+            Approval::Commit {
+                pin,
+                generation,
+                removal_epoch,
+                settled,
+            } => (pin, generation, removal_epoch, settled),
+        };
+        let _commit = self.commit.lock().await;
+        let valid = {
+            let mut inner = self.inner.lock();
+            let valid = pairing_valid(&inner, request, generation, &pin.device_id);
+            if !valid && let Some(pending) = inner.pending.remove(request) {
+                let outcome = if pending.deadline <= tokio::time::Instant::now() {
+                    PairingOutcome::Expired
+                } else {
+                    PairingOutcome::Cancelled
+                };
+                let _ = pending.answer.send(outcome);
+            }
+            valid
+        };
+        if !valid {
+            settled.send_replace(Some(PairingOutcome::Cancelled));
+            self.announce();
+            return Err(pairing_cancelled());
+        }
+        let device = pin.device_id.clone();
+        // An expiry before the final check cancels the pairing (decision A);
+        // the deadline branch waits for this outcome.
+        let outcome = self
+            .commit_pin(pin, removal_epoch, |inner| {
+                pairing_valid(inner, request, generation, &device)
+            })
+            .await;
+        if let Some(pending) = self.inner.lock().pending.remove(request) {
+            let _ = pending.answer.send(outcome);
+        }
+        settled.send_replace(Some(outcome));
+        self.announce();
+        self.approval_result(outcome)
+    }
+
+    /// What an approval answers the person for the outcome of its save.
+    fn approval_result(&self, outcome: PairingOutcome) -> ServiceResult<RemoteControl> {
+        match outcome {
+            PairingOutcome::Approved => Ok(self.get_remote_control()),
+            PairingOutcome::Failed => Err(ServiceError::internal(
+                "Remote Control state could not be saved",
+            )),
+            _ => Err(pairing_cancelled()),
+        }
+    }
+
+    /// Removes a pin immediately, then persists the remaining public pins.
+    pub async fn remove_remote_device(
+        self: &Arc<Self>,
+        device: &str,
+    ) -> ServiceResult<RemoteControl> {
+        let owner = Arc::clone(self);
+        let device = device.to_owned();
+        self.finish(async move {
+            owner.remove(&device, None).await?;
+            Ok(owner.get_remote_control())
+        })
+        .await
+    }
+
+    async fn remove(&self, device: &str, except: Option<&str>) -> ServiceResult<()> {
+        let key = {
+            let mut inner = self.inner.lock();
+            // Removal acts on the current account's pin only.
+            let Some(key) = device_key(&inner, device) else {
+                return Err(ServiceError::not_found("Remote device"));
+            };
+            if let Some(id) = except {
+                // `pair.revoke`: its session must still be live, under this
+                // lock, so an ended session cannot remove a pin.
+                if inner
+                    .sessions
+                    .get(id)
+                    .is_none_or(|session| session.display.device != device)
+                {
+                    return Err(ServiceError::conflict("Remote session already ended"));
+                }
+            } else if !inner
+                .pins
+                .iter()
+                .any(|pin| pin.device_id == device && admissible(&inner, pin))
+                && !inner.unsaved_removals.contains(&key)
+                && !inner.committing.contains(&key)
+            {
+                return Err(ServiceError::not_found("Remote device"));
+            }
+            if inner.committing.contains(&key) {
+                // The pin is being saved: the commit sees this marker, and
+                // this removal's save follows the commit.
+                inner.remove_after_commit.insert(key.clone());
+            }
+            // Always: a request for this device that is queued behind the
+            // commit keeps the old epoch and is cancelled by its final check.
+            let epoch = inner.removal_epochs.entry(key.clone()).or_default();
+            *epoch = epoch.wrapping_add(1);
+            let account = key.0.clone();
+            inner.pins.retain(|p| {
+                !(p.device_id == device && p.account.as_deref() == Some(account.as_str()))
+            });
+            inner.sessions.retain(|id, session| {
+                let end = session.display.device == device && Some(id.as_str()) != except;
+                if end {
+                    session.end.send_replace(Some(LeaseEnd::Revoked));
+                }
+                !end
+            });
+            let ids: Vec<_> = inner
+                .pending
+                .iter()
+                // A request that is saving is answered by its commit, which
+                // sees this removal.
+                .filter(|(_, p)| p.request.device_id == device && p.deciding.is_none())
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in ids {
+                if let Some(pending) = inner.pending.remove(&id) {
+                    let _ = pending.answer.send(PairingOutcome::Cancelled);
+                }
+            }
+            key
+        };
+        self.announce();
+        let _commit = self.commit.lock().await;
+        let pins = self.inner.lock().pins.clone();
+        let saved = self.save("devices", &pins).await;
+        let changed = {
+            let mut inner = self.inner.lock();
+            if saved.is_ok() {
+                inner.unsaved_removals.remove(&key)
+            } else {
+                inner.unsaved_removals.insert(key)
+            }
+        };
+        // The state shows `removal_not_saved` while a removal is unsaved.
+        if changed {
+            self.announce();
+        }
+        saved
+    }
+
+    /// Registers a lease atomically with the pin/key/kind and run checks.
+    pub fn admit(
+        self: &Arc<Self>,
+        device_id: &str,
+        public_key: &str,
+        kind: RemoteKind,
+    ) -> Result<SessionLease, AdmitRefusal> {
+        self.admit_in(None, device_id, public_key, kind)
+    }
+
+    /// [`Self::admit`] for a host of one run: a host of an older run is
+    /// refused, atomically with the registry.
+    pub fn admit_for_run(
+        self: &Arc<Self>,
+        run: u64,
+        device_id: &str,
+        public_key: &str,
+        kind: RemoteKind,
+    ) -> Result<SessionLease, AdmitRefusal> {
+        self.admit_in(Some(run), device_id, public_key, kind)
+    }
+
+    fn admit_in(
+        self: &Arc<Self>,
+        run: Option<u64>,
+        device_id: &str,
+        public_key: &str,
+        kind: RemoteKind,
+    ) -> Result<SessionLease, AdmitRefusal> {
+        let mut inner = self.inner.lock();
+        if !Self::live(&inner) || run.is_some_and(|run| run != inner.generation) {
+            return Err(AdmitRefusal::Disabled);
+        }
+        let pin = inner
+            .pins
+            .iter()
+            .find(|p| {
+                p.device_id == device_id
+                    && p.public_key == public_key
+                    && p.kind == kind
+                    && admissible(&inner, p)
+            })
+            .ok_or(AdmitRefusal::NotPaired)?;
+        let id = opaque_id();
+        let display = RemoteSession {
+            session: id.clone(),
+            device: device_id.to_owned(),
+            name: pin.name.clone(),
+            kind,
+            started_at: Timestamp::now(),
+        };
+        let (end, ended) = watch::channel(None);
+        inner
+            .sessions
+            .insert(id.clone(), LiveSession { display, end });
+        self.announce();
+        Ok(SessionLease {
+            id,
+            device: device_id.to_owned(),
+            service: Arc::clone(self),
+            ended,
+        })
+    }
+
+    /// Ends exactly one live session.
+    pub fn disconnect_remote_session(&self, session: &str) -> ServiceResult<RemoteControl> {
+        let ended = self
+            .inner
+            .lock()
+            .sessions
+            .remove(session)
+            .ok_or_else(|| ServiceError::not_found("Remote session"))?;
+        ended.end.send_replace(Some(LeaseEnd::Disconnected));
+        self.announce();
+        Ok(self.get_remote_control())
+    }
+
+    /// The requesting lease survives until its caller has sent the revoke reply.
+    pub async fn revoke(self: &Arc<Self>, lease: &SessionLease) -> ServiceResult<()> {
+        if !Arc::ptr_eq(self, &lease.service) {
+            return Err(ServiceError::invalid(
+                "Remote lease belongs to another service",
+            ));
+        }
+        let owner = Arc::clone(self);
+        let device = lease.device.clone();
+        let id = lease.id.clone();
+        self.finish(async move { owner.remove(&device, Some(&id)).await })
+            .await
+    }
+
+    /// Records a host state, without copying arbitrary text into public events.
+    pub fn report_state(&self, state: RemoteState) {
+        let state = match state {
+            RemoteState::Error { reason, detail } => RemoteState::Error {
+                reason,
+                detail: detail.filter(|code| {
+                    (1..=64).contains(&code.len())
+                        && code.bytes().all(|byte| {
+                            byte.is_ascii_lowercase()
+                                || byte.is_ascii_digit()
+                                || matches!(byte, b'_' | b'.' | b'-')
+                        })
+                }),
+            },
+            RemoteState::Connecting | RemoteState::Online => state,
+            _ => return,
+        };
+        let mut inner = self.inner.lock();
+        if Self::live(&inner) && inner.host_state != state {
+            inner.host_state = state;
+            self.announce();
+        }
+    }
+
+    /// Mints one token; rejected keys expire through Canopy's existing guarded path.
+    pub async fn mint_relay_token(&self) -> Result<MintedTokenParts, MintFailure> {
+        let owner = self
+            .canopy
+            .get()
+            .and_then(Weak::upgrade)
+            .ok_or(MintFailure::SignedOut)?;
+        let device = {
+            let inner = self.inner.lock();
+            if !Self::live(&inner) {
+                return Err(MintFailure::SignedOut);
+            }
+            inner
+                .identity
+                .as_ref()
+                .map(|(id, _)| id.device_id.clone())
+                .ok_or(MintFailure::Unavailable)?
+        };
+        let (epoch, key) = {
+            let inner = owner.inner.lock();
+            (
+                inner.generation,
+                inner.key.clone().ok_or(MintFailure::SignedOut)?,
+            )
+        };
+        match owner.client.mint_relay_token(&key, &device).await {
+            Ok(parts) => {
+                let token = Zeroizing::new(parts.token);
+                let expires_at = parts
+                    .expires_at
+                    .parse::<jiff::Timestamp>()
+                    .map_err(|_| MintFailure::Unavailable)?
+                    .as_millisecond();
+                Ok(MintedTokenParts {
+                    token,
+                    relay_url: parts.relay_url,
+                    expires_at: Timestamp(expires_at),
+                })
+            }
+            Err(CanopyError::Unauthorized) => {
+                owner.expire_rejected_key(epoch, &key).await;
+                Err(MintFailure::SignedOut)
+            }
+            Err(CanopyError::Http { status, code, .. }) if status < 500 => {
+                Err(MintFailure::Refused { code })
+            }
+            Err(_) => Err(MintFailure::Unavailable),
+        }
+    }
+}
+
+fn pairing_admissible(inner: &Inner, generation: u64, device: &str, removal_epoch: u64) -> bool {
+    RemoteService::live(inner)
+        && inner.generation == generation
+        && removal_epoch == self::removal_epoch(inner, device)
+}
+fn pairing_valid(inner: &Inner, id: &str, generation: u64, device: &str) -> bool {
+    inner.pending.get(id).is_some_and(|p| {
+        pairing_admissible(inner, generation, device, p.removal_epoch)
+            && p.deadline > tokio::time::Instant::now()
+            && !p.answer.is_closed()
+    })
+}
+
+/// The approval did not pair the device: the request expired, or a removal,
+/// a disable or the controller ended it first.
+fn pairing_cancelled() -> ServiceError {
+    ServiceError::conflict(
+        "Remote pairing request ended before it was approved; the device is not paired",
+    )
+}
+
+fn opaque_id() -> String {
+    uuid::Builder::from_random_bytes(rand::random())
+        .into_uuid()
+        .to_string()
+}
+async fn load<T: serde::de::DeserializeOwned + Send + 'static>(
+    store: &Store,
+    key: String,
+) -> ServiceResult<Option<T>> {
+    store
+        .read(move |conn| fleet_store::kv::get(conn, &key))
+        .await?
+        .map(|bytes| {
+            serde_json::from_slice(&bytes)
+                .map_err(|_| ServiceError::internal("Invalid Remote Control state"))
+        })
+        .transpose()
+}
+struct PairingGuard {
+    service: Arc<RemoteService>,
+    id: String,
+}
+impl Drop for PairingGuard {
+    fn drop(&mut self) {
+        if self.service.inner.lock().pending.remove(&self.id).is_some() {
+            self.service.announce();
+        }
+    }
+}
+
+/// One live session. Dropping it deregisters and announces the change.
+#[derive(Debug)]
+pub struct SessionLease {
+    id: String,
+    device: String,
+    service: Arc<RemoteService>,
+    ended: watch::Receiver<Option<LeaseEnd>>,
+}
+impl SessionLease {
+    /// Opaque public session id.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+    /// Why this session must close, or `None` while it may continue.
+    #[must_use]
+    pub fn end(&self) -> Option<LeaseEnd> {
+        (*self.ended.borrow()).or_else(|| {
+            // The registry dropped the session without a reason.
+            self.ended
+                .has_changed()
+                .is_err()
+                .then_some(LeaseEnd::Disabled)
+        })
+    }
+    /// Waits until this session must close. Can be called more than once.
+    pub async fn ended(&self) -> LeaseEnd {
+        let mut ended = self.ended.clone();
+        loop {
+            if let Some(reason) = *ended.borrow_and_update() {
+                return reason;
+            }
+            if ended.changed().await.is_err() {
+                return LeaseEnd::Disabled;
+            }
+        }
+    }
+}
+impl Drop for SessionLease {
+    fn drop(&mut self) {
+        if self
+            .service
+            .inner
+            .lock()
+            .sessions
+            .remove(&self.id)
+            .is_some()
+        {
+            self.service.announce();
+        }
+    }
+}
+
+pub(crate) async fn handle(
+    service: &Arc<RemoteService>,
+    _ctx: &RequestCtx,
+    body: RequestBody,
+) -> ServiceResult<ResponseBody> {
+    let result = match body {
+        RequestBody::OpenRemotePairing => {
+            return service
+                .open_remote_pairing()
+                .map(ResponseBody::RemotePairingLink);
+        }
+        RequestBody::CloseRemotePairing => {
+            service.close_remote_pairing();
+            return Ok(ResponseBody::Ok);
+        }
+        RequestBody::GetRemoteControl => service.get_remote_control(),
+        RequestBody::SetRemoteControl { enabled, name } => {
+            service.set_remote_control(enabled, name).await?
+        }
+        RequestBody::DecideRemotePairing { request, approve } => {
+            service.decide_remote_pairing(&request, approve).await?
+        }
+        RequestBody::RemoveRemoteDevice { device } => service.remove_remote_device(&device).await?,
+        RequestBody::DisconnectRemoteSession { session } => {
+            service.disconnect_remote_session(&session)?
+        }
+        _ => return Err(ServiceError::invalid("Expected a Remote Control method")),
+    };
+    Ok(ResponseBody::RemoteControl(result))
+}

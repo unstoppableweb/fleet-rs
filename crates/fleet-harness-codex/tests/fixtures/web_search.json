@@ -1,0 +1,80 @@
+{
+ "description": "Web search (T3 fixture web_search).",
+ "frames": [
+  {
+   "method": "turn/started",
+   "params": {
+    "threadId": "th-0001",
+    "turn": {
+     "id": "turn-0001",
+     "items": [],
+     "itemsView": "notLoaded",
+     "status": "inProgress",
+     "error": null,
+     "startedAt": 1,
+     "completedAt": null,
+     "durationMs": null
+    }
+   }
+  },
+  {
+   "method": "item/started",
+   "params": {
+    "threadId": "th-0001",
+    "turnId": "turn-0001",
+    "item": {
+     "type": "webSearch",
+     "id": "ws-1",
+     "query": "",
+     "action": null,
+     "results": null
+    },
+    "startedAtMs": 1
+   }
+  },
+  {
+   "method": "item/completed",
+   "params": {
+    "threadId": "th-0001",
+    "turnId": "turn-0001",
+    "item": {
+     "type": "webSearch",
+     "id": "ws-1",
+     "query": "example ticket prices",
+     "action": {
+      "type": "search",
+      "query": "example ticket prices",
+      "queries": null
+     },
+     "results": [
+      {
+       "type": "text_result",
+       "domain": "example.com",
+       "ref_id": "turn0search0",
+       "snippet": "s",
+       "title": "Prices",
+       "url": "https://example.com/prices"
+      }
+     ]
+    },
+    "completedAtMs": 2
+   }
+  },
+  {
+   "method": "turn/completed",
+   "params": {
+    "threadId": "th-0001",
+    "turn": {
+     "id": "turn-0001",
+     "items": [],
+     "itemsView": "notLoaded",
+     "status": "completed",
+     "error": null,
+     "startedAt": 1,
+     "completedAt": null,
+     "durationMs": null
+    }
+   }
+  }
+ ]
+}

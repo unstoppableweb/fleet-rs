@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "codeword-mcp": {
+      "command": "${CLAUDE_PLUGIN_ROOT}/bin/codeword-mcp.sh",
+      "args": [
+        "--serve"
+      ],
+      "env": {
+        "CODEWORD_TOKEN": "s3cr3t-token-do-not-leak"
+      }
+    }
+  }
+}

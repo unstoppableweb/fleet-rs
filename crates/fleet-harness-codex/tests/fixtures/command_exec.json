@@ -1,0 +1,279 @@
+{
+ "description": "Command execution: output deltas, success, non-zero exit, declined.",
+ "frames": [
+  {
+   "method": "turn/started",
+   "params": {
+    "threadId": "th-0001",
+    "turn": {
+     "id": "turn-0001",
+     "items": [],
+     "itemsView": "notLoaded",
+     "status": "inProgress",
+     "error": null,
+     "startedAt": 1,
+     "completedAt": null,
+     "durationMs": null
+    }
+   }
+  },
+  {
+   "method": "item/started",
+   "params": {
+    "threadId": "th-0001",
+    "turnId": "turn-0001",
+    "item": {
+     "type": "commandExecution",
+     "id": "exec-1",
+     "pluginId": null,
+     "scriptPath": null,
+     "command": "/bin/zsh -lc \"ls\"",
+     "cwd": "/work",
+     "processId": "44027",
+     "source": "agent",
+     "status": "inProgress",
+     "commandActions": [
+      {
+       "type": "unknown",
+       "command": "ls"
+      }
+     ],
+     "aggregatedOutput": null,
+     "exitCode": null,
+     "durationMs": null
+    },
+    "startedAtMs": 1
+   }
+  },
+  {
+   "method": "item/commandExecution/outputDelta",
+   "params": {
+    "threadId": "th-0001",
+    "turnId": "turn-0001",
+    "itemId": "exec-1",
+    "delta": "a.txt\n"
+   }
+  },
+  {
+   "method": "item/commandExecution/outputDelta",
+   "params": {
+    "threadId": "th-0001",
+    "turnId": "turn-0001",
+    "itemId": "exec-1",
+    "delta": "b.txt\n"
+   }
+  },
+  {
+   "method": "item/completed",
+   "params": {
+    "threadId": "th-0001",
+    "turnId": "turn-0001",
+    "item": {
+     "type": "commandExecution",
+     "id": "exec-1",
+     "pluginId": null,
+     "scriptPath": null,
+     "command": "/bin/zsh -lc \"ls\"",
+     "cwd": "/work",
+     "processId": "44027",
+     "source": "agent",
+     "status": "completed",
+     "commandActions": [
+      {
+       "type": "unknown",
+       "command": "ls"
+      }
+     ],
+     "aggregatedOutput": "a.txt\nb.txt\n",
+     "exitCode": 0,
+     "durationMs": 12
+    },
+    "completedAtMs": 2
+   }
+  },
+  {
+   "method": "item/started",
+   "params": {
+    "threadId": "th-0001",
+    "turnId": "turn-0001",
+    "item": {
+     "type": "commandExecution",
+     "id": "exec-2",
+     "pluginId": null,
+     "scriptPath": null,
+     "command": "/bin/zsh -lc \"ls\"",
+     "cwd": "/work",
+     "processId": "44027",
+     "source": "agent",
+     "status": "inProgress",
+     "commandActions": [
+      {
+       "type": "unknown",
+       "command": "ls"
+      }
+     ],
+     "aggregatedOutput": null,
+     "exitCode": null,
+     "durationMs": null
+    },
+    "startedAtMs": 1
+   }
+  },
+  {
+   "method": "item/completed",
+   "params": {
+    "threadId": "th-0001",
+    "turnId": "turn-0001",
+    "item": {
+     "type": "commandExecution",
+     "id": "exec-2",
+     "pluginId": null,
+     "scriptPath": null,
+     "command": "/bin/zsh -lc \"ls\"",
+     "cwd": "/work",
+     "processId": "44027",
+     "source": "agent",
+     "status": "completed",
+     "commandActions": [
+      {
+       "type": "unknown",
+       "command": "ls"
+      }
+     ],
+     "aggregatedOutput": "boom\n",
+     "exitCode": 2,
+     "durationMs": 12
+    },
+    "completedAtMs": 2
+   }
+  },
+  {
+   "method": "item/started",
+   "params": {
+    "threadId": "th-0001",
+    "turnId": "turn-0001",
+    "item": {
+     "type": "commandExecution",
+     "id": "exec-3",
+     "pluginId": null,
+     "scriptPath": null,
+     "command": "/bin/zsh -lc \"ls\"",
+     "cwd": "/work",
+     "processId": "44027",
+     "source": "agent",
+     "status": "inProgress",
+     "commandActions": [
+      {
+       "type": "unknown",
+       "command": "ls"
+      }
+     ],
+     "aggregatedOutput": null,
+     "exitCode": null,
+     "durationMs": null
+    },
+    "startedAtMs": 1
+   }
+  },
+  {
+   "method": "item/completed",
+   "params": {
+    "threadId": "th-0001",
+    "turnId": "turn-0001",
+    "item": {
+     "type": "commandExecution",
+     "id": "exec-3",
+     "pluginId": null,
+     "scriptPath": null,
+     "command": "/bin/zsh -lc \"ls\"",
+     "cwd": "/work",
+     "processId": "44027",
+     "source": "agent",
+     "status": "declined",
+     "commandActions": [
+      {
+       "type": "unknown",
+       "command": "ls"
+      }
+     ],
+     "aggregatedOutput": null,
+     "exitCode": null,
+     "durationMs": 12
+    },
+    "completedAtMs": 2
+   }
+  },
+  {
+   "method": "item/started",
+   "params": {
+    "threadId": "th-0001",
+    "turnId": "turn-0001",
+    "item": {
+     "type": "commandExecution",
+     "id": "exec-4",
+     "pluginId": null,
+     "scriptPath": null,
+     "command": "/bin/zsh -lc \"ls\"",
+     "cwd": "/work",
+     "processId": "44027",
+     "source": "agent",
+     "status": "inProgress",
+     "commandActions": [
+      {
+       "type": "unknown",
+       "command": "ls"
+      }
+     ],
+     "aggregatedOutput": null,
+     "exitCode": null,
+     "durationMs": null
+    },
+    "startedAtMs": 1
+   }
+  },
+  {
+   "method": "item/completed",
+   "params": {
+    "threadId": "th-0001",
+    "turnId": "turn-0001",
+    "item": {
+     "type": "commandExecution",
+     "id": "exec-4",
+     "pluginId": null,
+     "scriptPath": null,
+     "command": "/bin/zsh -lc \"ls\"",
+     "cwd": "/work",
+     "processId": "44027",
+     "source": "agent",
+     "status": "failed",
+     "commandActions": [
+      {
+       "type": "unknown",
+       "command": "ls"
+      }
+     ],
+     "aggregatedOutput": "killed\n",
+     "exitCode": null,
+     "durationMs": 12
+    },
+    "completedAtMs": 2
+   }
+  },
+  {
+   "method": "turn/completed",
+   "params": {
+    "threadId": "th-0001",
+    "turn": {
+     "id": "turn-0001",
+     "items": [],
+     "itemsView": "notLoaded",
+     "status": "completed",
+     "error": null,
+     "startedAt": 1,
+     "completedAt": null,
+     "durationMs": null
+    }
+   }
+  }
+ ]
+}

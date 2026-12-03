@@ -1,0 +1,265 @@
+//! Effective roots (6.3): every authoring layout ingests, projects to what a
+//! harness reads, honours switched-off members, strips MCP, and is collected
+//! by pins/GC like any other root.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "integration tests: a failed step should panic with its message"
+)]
+
+use crate::test_tempdir as tempfile;
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use fleet_plugins::{
+    FileMap, Layout, LinkFarm, McpTransport, Plugin, PluginRef, PluginStore, build_effective,
+    declared_mcp_servers, stub_root,
+};
+
+fn fixtures() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
+}
+
+fn codeword(layout: &str) -> PathBuf {
+    fixtures().join("codeword").join(layout)
+}
+
+fn store() -> (tempfile::TempDir, PluginStore) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = PluginStore::open(dir.path().join("plugins")).unwrap();
+    (dir, store)
+}
+
+fn ingest(store: &PluginStore, dir: &Path) -> PluginRef {
+    store.ingest_dir(dir).unwrap()
+}
+
+fn off(names: &[&str]) -> BTreeSet<String> {
+    names.iter().map(|s| (*s).to_owned()).collect()
+}
+
+fn paths(files: &FileMap) -> Vec<String> {
+    files.keys().map(|p| p.as_str().to_owned()).collect()
+}
+
+#[test]
+fn each_authoring_layout_ingests_with_its_inventory() {
+    let (_g, store) = store();
+    for (dir, layout) in [
+        ("claude", Layout::Claude),
+        ("codex", Layout::Codex),
+        ("source", Layout::Source),
+    ] {
+        let plugin = ingest(&store, &codeword(dir));
+        assert!(
+            plugin.layouts().contains(layout),
+            "{dir}: {}",
+            plugin.layouts()
+        );
+        let files = store.read_root(&plugin).unwrap();
+        let parsed = Plugin::parse(&files, layout).unwrap();
+        assert_eq!(parsed.manifest.name, "fleet-codeword", "{dir}");
+        let skills: Vec<_> = parsed.skills.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(
+            skills,
+            ["codeword-alpha", "codeword-beta", "codeword-gamma"],
+            "{dir}"
+        );
+        assert!(parsed.skills[0].description.contains("alpha"), "{dir}");
+        let servers = declared_mcp_servers(&files, layout).unwrap();
+        assert_eq!(
+            servers.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+            ["codeword-mcp"],
+            "{dir}"
+        );
+        assert_eq!(
+            parsed.commands.len(),
+            usize::from(layout != Layout::Codex),
+            "{dir}"
+        );
+    }
+}
+
+#[test]
+fn the_agent_plugins_source_layout_ingests_and_projects_to_both_harnesses() {
+    let (_g, store) = store();
+    let source = ingest(&store, &fixtures().join("agent-plugins/plugins/ud-perf"));
+    assert!(source.layouts().contains(Layout::Source));
+    for target in [Layout::Claude, Layout::Codex] {
+        let built = build_effective(&store, &source, target, &off(&[])).unwrap();
+        assert!(built.plugin.layouts().contains(target), "{target}");
+        let files = store.read_root(&built.plugin).unwrap();
+        assert!(files.contains_key(target.marker_path()), "{target}");
+        assert!(
+            files.keys().any(|p| p.as_str().ends_with("/SKILL.md")),
+            "{target}: {:?}",
+            paths(&files)
+        );
+    }
+}
+
+#[test]
+fn switched_off_skills_leave_every_target_layout() {
+    let (_g, store) = store();
+    for dir in ["claude", "codex", "source"] {
+        let source = ingest(&store, &codeword(dir));
+        for target in [Layout::Claude, Layout::Codex] {
+            let all = build_effective(&store, &source, target, &off(&[])).unwrap();
+            let some = build_effective(&store, &source, target, &off(&["codeword-beta"])).unwrap();
+            assert_ne!(all.plugin.id(), some.plugin.id(), "{dir} -> {target}");
+            assert_eq!(some.removed, ["codeword-beta"], "{dir} -> {target}");
+            let files = store.read_root(&some.plugin).unwrap();
+            assert!(
+                files.contains_key("skills/codeword-alpha/SKILL.md"),
+                "{dir} -> {target}: {:?}",
+                paths(&files)
+            );
+            assert!(
+                !files.keys().any(|p| p.as_str().contains("codeword-beta")),
+                "{dir} -> {target}: {:?}",
+                paths(&files)
+            );
+            // The same choice shares one root.
+            let again = build_effective(&store, &source, target, &off(&["codeword-beta"])).unwrap();
+            assert_eq!(some.plugin.id(), again.plugin.id());
+        }
+    }
+}
+
+#[test]
+fn a_command_can_be_switched_off_like_a_skill_and_loses_its_generated_codex_skill() {
+    let (_g, store) = store();
+    let source = ingest(&store, &codeword("claude"));
+    let with = build_effective(&store, &source, Layout::Codex, &off(&[])).unwrap();
+    let without = build_effective(&store, &source, Layout::Codex, &off(&["codeword-cmd"])).unwrap();
+    let generated = |p: &PluginRef| -> Vec<String> {
+        paths(&store.read_root(p).unwrap())
+            .into_iter()
+            .filter(|p| p.contains("codeword-cmd"))
+            .collect()
+    };
+    assert!(
+        !generated(&with.plugin).is_empty(),
+        "the command became a skill"
+    );
+    assert!(
+        generated(&without.plugin).is_empty(),
+        "{:?}",
+        generated(&without.plugin)
+    );
+}
+
+#[test]
+fn mcp_servers_leave_the_root_and_come_back_with_their_secrets_in_memory_only() {
+    let (_g, store) = store();
+    for dir in ["claude", "codex", "source"] {
+        let source = ingest(&store, &codeword(dir));
+        for target in [Layout::Claude, Layout::Codex] {
+            let built = build_effective(&store, &source, target, &off(&[])).unwrap();
+            let files = store.read_root(&built.plugin).unwrap();
+            assert!(!files.contains_key(".mcp.json"), "{dir} -> {target}");
+            for (path, bytes) in &files {
+                let text = String::from_utf8_lossy(bytes);
+                assert!(
+                    !text.contains("s3cr3t-token-do-not-leak"),
+                    "{dir} -> {target}: secret in {path}"
+                );
+                assert!(
+                    !text.contains("mcpServers") || path.extension().is_some_and(|e| e == "md"),
+                    "{dir} -> {target}: MCP declaration left in {path}"
+                );
+            }
+            assert_eq!(built.mcp_servers.len(), 1, "{dir} -> {target}");
+            let server = &built.mcp_servers[0];
+            let McpTransport::Stdio { command, env, .. } = &server.transport else {
+                panic!("stdio expected");
+            };
+            assert!(
+                command.contains("${CLAUDE_PLUGIN_ROOT}"),
+                "substituted by the daemon"
+            );
+            assert_eq!(env["CODEWORD_TOKEN"], "s3cr3t-token-do-not-leak");
+            // Debug never prints the secret.
+            assert!(!format!("{server:?}").contains("s3cr3t"));
+        }
+    }
+}
+
+#[test]
+fn cross_format_projection_produces_the_markers_each_harness_reads() {
+    let (_g, store) = store();
+    let claude = ingest(&store, &codeword("claude"));
+    let codex = ingest(&store, &codeword("codex"));
+    let source = ingest(&store, &codeword("source"));
+
+    let to_codex = build_effective(&store, &claude, Layout::Codex, &off(&[])).unwrap();
+    assert!(to_codex.plugin.layouts().contains(Layout::Codex));
+    let files = store.read_root(&to_codex.plugin).unwrap();
+    assert!(files.contains_key(".codex-plugin/plugin.json"));
+    assert!(files.contains_key("skills/codeword-alpha/SKILL.md"));
+
+    let to_claude = build_effective(&store, &codex, Layout::Claude, &off(&[])).unwrap();
+    assert!(to_claude.plugin.layouts().contains(Layout::Claude));
+    let files = store.read_root(&to_claude.plugin).unwrap();
+    assert!(files.contains_key(".claude-plugin/plugin.json"));
+    assert!(files.contains_key("skills/codeword-beta/SKILL.md"));
+
+    // A dual-layout plugin is read in the target's own layout (no projection).
+    let native = build_effective(&store, &claude, Layout::Claude, &off(&[])).unwrap();
+    assert!(native.plugin.layouts().contains(Layout::Claude));
+    assert!(build_effective(&store, &source, Layout::Source, &off(&[])).is_err());
+}
+
+#[test]
+fn effective_roots_are_pinned_and_collected_like_any_root() {
+    let (_g, store) = store();
+    let source = ingest(&store, &codeword("claude"));
+    let a = build_effective(&store, &source, Layout::Claude, &off(&["codeword-beta"])).unwrap();
+    let b = build_effective(&store, &source, Layout::Claude, &off(&["codeword-alpha"])).unwrap();
+    store.pin(&source, "catalog:fleet-codeword").unwrap();
+    store.pin(&a.plugin, "session:one").unwrap();
+
+    let report = store.gc(Duration::ZERO).unwrap();
+    assert!(
+        report.removed.contains(&b.plugin.id()),
+        "unpinned effective root is collected"
+    );
+    assert!(!report.removed.contains(&a.plugin.id()));
+    assert!(store.contains(&a.plugin) && store.contains(&source));
+    assert!(!store.contains(&b.plugin));
+
+    // Changing the selection: the old root loses its pin, a later pass takes it.
+    store.unpin(&a.plugin, "session:one").unwrap();
+    let report = store.gc(Duration::ZERO).unwrap();
+    assert!(report.removed.contains(&a.plugin.id()));
+    assert!(
+        store.contains(&source),
+        "the catalog pin keeps the stored root"
+    );
+}
+
+#[test]
+fn a_stub_replaces_a_switched_off_plugin_in_the_link_farm() {
+    let (_g, store) = store();
+    let source = ingest(&store, &codeword("claude"));
+    let live = build_effective(&store, &source, Layout::Claude, &off(&[])).unwrap();
+    let stub = stub_root(&store, Layout::Claude, "fleet-codeword").unwrap();
+
+    let farm = LinkFarm::create(store.base(), "session:t").unwrap();
+    let link = farm
+        .point("fleet-codeword", &store.root_path(&live.plugin))
+        .unwrap();
+    assert!(link.join("skills/codeword-alpha/SKILL.md").is_file());
+
+    farm.point("fleet-codeword", &store.root_path(&stub))
+        .unwrap();
+    assert!(!link.join("skills").exists(), "the stub has no skills");
+    assert!(link.join(".claude-plugin/plugin.json").is_file());
+    let stub_manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(link.join(".claude-plugin/plugin.json")).unwrap())
+            .unwrap();
+    assert_eq!(stub_manifest["name"], "fleet-codeword");
+}

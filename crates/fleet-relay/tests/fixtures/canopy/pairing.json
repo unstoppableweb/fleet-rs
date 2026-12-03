@@ -1,0 +1,164 @@
+{
+  "source": {
+    "generator": "crates/fleet-relay/interop/gen-handshake-vectors.mts",
+    "canopyRepository": {
+      "name": "Canopy",
+      "url": "Canopy (not public)"
+    },
+    "canopyCommit": "9e15457fd7a43a940d6bac36fc0eece476ef9604",
+    "canopy": [
+      {
+        "path": "apps/desktop-app/src/main/remote-control/__tests__/remote-session-handshake-interop.test.ts",
+        "lines": "318-331",
+        "note": "Fixed transcript-bound HMAC known answer."
+      },
+      {
+        "path": "packages/protocol/src/remote-control/security.ts",
+        "lines": "6-30, 43"
+      },
+      {
+        "path": "packages/protocol/src/remote-control/pairing-link.ts",
+        "lines": "9-47"
+      },
+      {
+        "path": "packages/protocol/src/remote-control/__tests__/remote-control-contract.test.ts",
+        "lines": "140-164"
+      }
+    ]
+  },
+  "proof": {
+    "label": "canopy-pair-proof-v1",
+    "secretHex": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafa0a1a2a3a4a5a6a7a8a9aaabacadaeaf",
+    "secretBase64url": "oKGio6SlpqeoqaqrrK2ur6ChoqOkpaanqKmqq6ytrq8",
+    "transcriptInputUtf8": "canopy transcript vector",
+    "transcriptSha256Hex": "0142a8bffcea72577c66fa30bf38225b57499498389ea7e5ae481d2c06851822",
+    "expected": "-Ttu8BAHKxQEEt5u8qgPAY_RZm6c_I2tQEb-YoJAxI0"
+  },
+  "fragment": {
+    "valid": "#device=AAAAAAAAAAAAAAAAAAAAAA&secret=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "deviceId": "AAAAAAAAAAAAAAAAAAAAAA",
+    "secret": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "invalid": [
+      {
+        "value": "",
+        "source": "remote-control-contract.test.ts:148-158"
+      },
+      {
+        "value": "#code=123456",
+        "source": "remote-control-contract.test.ts:148-158"
+      },
+      {
+        "value": "#device=AAAAAAAAAAAAAAAAAAAAAA",
+        "source": "remote-control-contract.test.ts:148-158"
+      },
+      {
+        "value": "#secret=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "source": "remote-control-contract.test.ts:148-158"
+      },
+      {
+        "value": "#device=AAAAAAAAAAAAAAAAAAAAAA&secret=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&secret=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "source": "remote-control-contract.test.ts:148-158"
+      },
+      {
+        "value": "#device=AAAAAAAAAAAAAAAAAAAAAA&secret=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        "source": "remote-control-contract.test.ts:148-158"
+      },
+      {
+        "value": "#device=AAAAAAAAAAAAAAAAAAAAAA&secret=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&code=1",
+        "source": "remote-control-contract.test.ts:148-158"
+      },
+      {
+        "value": "#device=AAAAAAAAAAAAAAAAAAAAAA&secret=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB",
+        "source": "remote-control-contract.test.ts:148-158"
+      },
+      {
+        "value": "#device=AAAAAAAAAAAAAAAAAAAAAB&secret=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "source": "generated"
+      }
+    ]
+  },
+  "links": {
+    "deviceId": "AAAAAAAAAAAAAAAAAAAAAA",
+    "secret": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "validOrigins": [
+      {
+        "origin": "https://example.com",
+        "expectedOrigin": "https://example.com",
+        "generated": false,
+        "expected": "https://example.com/portal/pair#device=AAAAAAAAAAAAAAAAAAAAAA&secret=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      },
+      {
+        "origin": "HTTPS://EXAMPLE.COM:443/",
+        "expectedOrigin": "https://example.com",
+        "generated": true,
+        "expected": "https://example.com/portal/pair#device=AAAAAAAAAAAAAAAAAAAAAA&secret=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      },
+      {
+        "origin": "https://example.com:",
+        "expectedOrigin": "https://example.com",
+        "generated": true,
+        "expected": "https://example.com/portal/pair#device=AAAAAAAAAAAAAAAAAAAAAA&secret=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      },
+      {
+        "origin": "http://LOCALHOST:80/",
+        "expectedOrigin": "http://localhost",
+        "generated": true,
+        "expected": "http://localhost/portal/pair#device=AAAAAAAAAAAAAAAAAAAAAA&secret=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      },
+      {
+        "origin": "http://127.0.0.1:8080",
+        "expectedOrigin": "http://127.0.0.1:8080",
+        "generated": true,
+        "expected": "http://127.0.0.1:8080/portal/pair#device=AAAAAAAAAAAAAAAAAAAAAA&secret=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      },
+      {
+        "origin": "http://[::1]:80",
+        "expectedOrigin": "http://[::1]",
+        "generated": true,
+        "expected": "http://[::1]/portal/pair#device=AAAAAAAAAAAAAAAAAAAAAA&secret=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      }
+    ],
+    "invalidOrigins": [
+      {
+        "origin": "https://user@example.com",
+        "source": "remote-control-contract.test.ts:160-162"
+      },
+      {
+        "origin": "http://example.com",
+        "source": "remote-control-contract.test.ts:163"
+      },
+      {
+        "origin": "https://example.com/path",
+        "source": "generated"
+      },
+      {
+        "origin": "https://example.com?x=1",
+        "source": "generated"
+      },
+      {
+        "origin": "https://example.com#fragment",
+        "source": "generated"
+      },
+      {
+        "origin": "https://example.com:65536",
+        "source": "generated"
+      },
+      {
+        "origin": "https://[::1",
+        "source": "generated"
+      },
+      {
+        "origin": "http://[::2]",
+        "source": "generated"
+      },
+      {
+        "origin": "http://127.0.0.2",
+        "source": "generated"
+      },
+      {
+        "origin": "ftp://example.com",
+        "source": "generated"
+      }
+    ]
+  }
+}

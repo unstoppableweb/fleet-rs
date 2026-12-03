@@ -1,0 +1,27 @@
+{
+  "version": 1,
+  "generation": 7,
+  "preferences": {
+    "theme": "dark",
+    "accountProxyEnabled": true,
+    "globalPluginSelections": {
+      "collectionIds": [],
+      "skillRefs": [],
+      "mcpServerRefs": [],
+      "pluginRefs": [
+        {
+          "marketplaceId": "example-market",
+          "pluginName": "remote-tool"
+        },
+        {
+          "marketplaceId": "codex-local",
+          "pluginName": "codex-only"
+        },
+        {
+          "marketplaceId": "gone-market",
+          "pluginName": "orphan"
+        }
+      ]
+    }
+  }
+}

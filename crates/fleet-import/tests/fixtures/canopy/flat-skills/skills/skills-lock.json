@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "skills": {
+    "old-skill": {
+      "source": "example/old-skills",
+      "sourceType": "github",
+      "sourceUrl": "https://example.test/example/old-skills",
+      "skillPath": "old-skill",
+      "skillFolderHash": "00",
+      "installedAt": "x",
+      "updatedAt": "x"
+    }
+  }
+}

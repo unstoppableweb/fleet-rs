@@ -1,0 +1,263 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use fleet_core::SessionId;
+use fleet_store::broker_delivery::{
+    EndEvidence, InputOwner, OwnerPhase, OwnerSnapshot, ReopenOwner, ReopenUpdate, WaitingTurn,
+    WakeReservation, Write, owner_snapshot,
+};
+use fleet_store::{Store, StoreError, WriteCmd};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use super::{Inner, ResumeAttempt};
+use crate::error::{ServiceError, ServiceResult};
+
+/// A committed reopen Begin. Cleanup can only clear this exact marker.
+#[derive(Debug)]
+pub struct WriterReopen {
+    store: Store,
+    shutdown: CancellationToken,
+    session: SessionId,
+    begun: OwnerSnapshot,
+    pending: bool,
+}
+
+impl WriterReopen {
+    pub(crate) fn finish_row(&self) -> WriteCmd {
+        reopen_command(self.session, self.begun, ReopenUpdate::FinishRow)
+    }
+
+    pub(crate) fn finished(&mut self) {
+        self.pending = false;
+    }
+
+    pub(crate) async fn abort(&mut self) {
+        if self.pending && abort_reopen(&self.store, self.session, self.begun).await {
+            self.finished();
+        }
+    }
+}
+
+impl Drop for WriterReopen {
+    fn drop(&mut self) {
+        if !self.pending {
+            return;
+        }
+        let store = self.store.clone();
+        let shutdown = self.shutdown.clone();
+        let (session, begun) = (self.session, self.begun);
+        tokio::spawn(async move {
+            let mut delay = Duration::from_millis(50);
+            loop {
+                tokio::select! {
+                    () = shutdown.cancelled() => return,
+                    finished = abort_reopen(&store, session, begun) => {
+                        if finished { return; }
+                    }
+                }
+                tokio::select! {
+                    () = shutdown.cancelled() => return,
+                    () = tokio::time::sleep(delay) => {}
+                }
+                delay = (delay * 2).min(Duration::from_secs(2));
+            }
+        });
+    }
+}
+
+async fn abort_reopen(store: &Store, session: SessionId, begun: OwnerSnapshot) -> bool {
+    matches!(
+        store
+            .write(reopen_command(session, begun, ReopenUpdate::Abort))
+            .await,
+        Ok(_) | Err(StoreError::Refused(_))
+    )
+}
+
+fn reopen_command(session: SessionId, expected: OwnerSnapshot, update: ReopenUpdate) -> WriteCmd {
+    WriteCmd::BrokerDelivery(Box::new(Write::ReopenOwner(Box::new(ReopenOwner {
+        operation: Uuid::now_v7(),
+        session,
+        expected,
+        update,
+    }))))
+}
+
+impl Inner {
+    pub(super) async fn begin_reopened_owner(
+        self: &Arc<Self>,
+        session: SessionId,
+        expected: OwnerSnapshot,
+    ) -> ServiceResult<WriterReopen> {
+        let revision = next_revision(expected.key)?;
+        let mirrored_revision = u64::try_from(revision).map_err(|_| stale())?;
+        let begun = OwnerSnapshot {
+            key: InputOwner {
+                revision,
+                ..expected.key
+            },
+            reopening: true,
+            ..expected
+        };
+        let inner = Arc::clone(self);
+        tokio::spawn(async move {
+            inner
+                .deps
+                .store
+                .write(reopen_command(session, expected, ReopenUpdate::Begin))
+                .await
+                .map_err(continuation_error)?;
+            if let Some(run) = inner.state.lock().runs.get_mut(&session) {
+                run.reopen_revision = mirrored_revision;
+                if let Some(end) = run.owned_wait.as_mut()
+                    && end.key == expected.key
+                {
+                    end.key = begun.key;
+                }
+            }
+            Ok(WriterReopen {
+                store: inner.deps.store.clone(),
+                shutdown: inner.deps.shutdown.clone(),
+                session,
+                begun,
+                pending: true,
+            })
+        })
+        .await
+        .map_err(|_| ServiceError::unavailable("the reopen writer task stopped"))?
+    }
+
+    pub(super) async fn install_reopened_owner(
+        &self,
+        session: SessionId,
+        mut fence: WriterReopen,
+    ) -> ServiceResult<Option<InputOwner>> {
+        if session != fence.session {
+            return Err(stale());
+        }
+        let begun = fence.begun;
+        let write = reopen_command(session, begun, ReopenUpdate::InstallLife);
+        if let Err(error) = self.deps.store.write(write).await {
+            fence.abort().await;
+            return Err(continuation_error(error));
+        }
+        fence.finished();
+        let key = InputOwner {
+            life: Some(begun.key.revision),
+            ..begun.key
+        };
+        if begun.phase == OwnerPhase::Waiting
+            && let Some(run) = self.state.lock().runs.get_mut(&session)
+            && let Some(end) = run.owned_wait.as_mut()
+            && end.key == begun.key
+        {
+            end.key = key;
+        }
+        Ok(Some(key))
+    }
+
+    pub(super) async fn claim_continuation(
+        &self,
+        attempt: ResumeAttempt,
+    ) -> ServiceResult<Option<WakeReservation>> {
+        let child = attempt.key.child;
+        let (proof, end) = {
+            let state = self.state.lock();
+            let run = state
+                .runs
+                .get(&child)
+                .filter(|run| attempt.can_send(run))
+                .ok_or_else(stale)?;
+            let grant = run.reservation.as_ref().ok_or_else(stale)?;
+            (grant.proof(), run.owned_wait)
+        };
+        let Some(end) = end else {
+            return Ok(None);
+        };
+        let EndEvidence::Waiting(wait) = end.evidence else {
+            return Err(stale());
+        };
+        let wake = WakeReservation {
+            operation: Uuid::now_v7(),
+            receiver: child,
+            predecessor: end.key,
+            waiting: WaitingTurn {
+                stamp: end.turn,
+                wait,
+            },
+            reservation: attempt.reservation,
+        };
+        self.write_continuation(Write::ClaimWake { wake, proof })
+            .await?;
+        Ok(Some(wake))
+    }
+
+    pub(super) async fn restore_continuation(&self, wake: &WakeReservation) -> ServiceResult<()> {
+        let session = wake.receiver;
+        let current = self
+            .deps
+            .store
+            .read(move |conn| owner_snapshot(conn, session))
+            .await?
+            .ok_or_else(stale)?;
+        let owner = InputOwner {
+            life: current.key.life,
+            revision: current.key.revision,
+            reservation: Some(wake.reservation),
+            ..wake.predecessor
+        };
+        if current.key != owner {
+            return Err(stale());
+        }
+        let revision = next_revision(owner)?;
+        self.write_continuation(Write::UndoWake {
+            operation: Uuid::now_v7(),
+            wake: *wake,
+            owner,
+        })
+        .await?;
+        let mut state = self.state.lock();
+        if let Some(run) = state.runs.get_mut(&session)
+            && run.matches_owner(owner)
+            && let Some(end) = run.owned_wait.as_mut()
+            && end.key == wake.predecessor
+        {
+            end.key = InputOwner {
+                reservation: wake.predecessor.reservation,
+                revision,
+                ..owner
+            };
+        }
+        Ok(())
+    }
+
+    async fn write_continuation(&self, command: Write) -> ServiceResult<()> {
+        self.deps
+            .store
+            .write(WriteCmd::BrokerDelivery(Box::new(command)))
+            .await
+            .map(|_| ())
+            .map_err(continuation_error)
+    }
+}
+
+fn continuation_error(error: StoreError) -> ServiceError {
+    match error {
+        StoreError::Refused(reason) => ServiceError::conflict(reason).not_sent(),
+        error @ (StoreError::Constraint(_)
+        | StoreError::CommitFailed(_)
+        | StoreError::DiskFull(_)) => ServiceError::from(error).not_sent(),
+        error => error.into(),
+    }
+}
+
+fn stale() -> ServiceError {
+    ServiceError::conflict("reservation_stale").not_sent()
+}
+
+fn next_revision(key: InputOwner) -> ServiceResult<i64> {
+    key.revision
+        .checked_add(1)
+        .ok_or_else(|| ServiceError::conflict("owner_epoch_exhausted").not_sent())
+}

@@ -1,0 +1,16 @@
+{
+  "name": "ud-canopy-data",
+  "version": "1.0.0",
+  "description": "Demo data skill that answers questions about a sample bookstore database, with routing, definitions and known traps.",
+  "author": {
+    "name": "Example Author"
+  },
+  "homepage": "https://example.com/plugins#readme",
+  "repository": "git+https://example.com/plugins.git",
+  "license": "MIT",
+  "keywords": [],
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "Ud Canopy Data"
+  }
+}

@@ -1,0 +1,25 @@
+[
+  {
+    "number": 17,
+    "state": "open",
+    "draft": true,
+    "merged_at": null,
+    "updated_at": "2026-10-30T12:34:56Z",
+    "head": {
+      "ref": "feature/preview",
+      "user": { "login": "Synthetic-Owner" },
+      "repo": { "owner": { "login": "Synthetic-Owner" } }
+    }
+  },
+  {
+    "number": 9,
+    "state": "closed",
+    "draft": false,
+    "merged_at": "2026-10-29T12:34:56Z",
+    "updated_at": "2026-10-29T12:34:56Z",
+    "head": {
+      "ref": "feature/old",
+      "user": { "login": "synthetic-owner" }
+    }
+  }
+]

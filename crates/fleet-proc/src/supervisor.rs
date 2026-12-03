@@ -1,0 +1,579 @@
+//! The [`Supervisor`]: spawns children into their own process groups and
+//! tracks them until reaped.
+
+use std::collections::{BTreeSet, HashMap};
+use std::io;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use parking_lot::{Mutex, RwLock};
+use tokio::io::AsyncReadExt;
+use tokio::process::{ChildStderr, Command};
+use tokio::sync::watch;
+use tokio::task::JoinSet;
+
+use crate::capture::{LineLogger, StderrBuf};
+use crate::child::{Child, ChildShared, ExitResult, ShutdownLadder, ShutdownStage};
+use crate::error::{ProcError, Result};
+use crate::orphan::{OrphanRecord, OrphanRegistry};
+use crate::reaper::{self, Leader, ReaperKind};
+use crate::spec::{Priority, SpawnSpec};
+use crate::sys;
+
+/// Pauses before each retry of a spawn whose executable is busy, about 30 ms
+/// in all.
+const BUSY_BACKOFF: [Duration; 4] = [
+    Duration::from_millis(2),
+    Duration::from_millis(4),
+    Duration::from_millis(8),
+    Duration::from_millis(16),
+];
+
+/// Runs `spawn`, again after a short pause while it fails with
+/// `ExecutableFileBusy` (`ETXTBSY`).
+///
+/// Exec refuses a file that any process holds open for writing. That window
+/// is brief: an executable being replaced in place (an agent CLI updating
+/// itself), or a script written just now while another thread forked and its
+/// child still holds the inherited descriptor until it execs. Anything else
+/// fails at once.
+fn retry_busy<T>(
+    mut spawn: impl FnMut() -> io::Result<T>,
+    mut backoff: impl FnMut(Duration),
+) -> io::Result<T> {
+    for pause in BUSY_BACKOFF {
+        match spawn() {
+            Err(error) if error.kind() == io::ErrorKind::ExecutableFileBusy => {
+                backoff(pause);
+            }
+            done => return done,
+        }
+    }
+    spawn()
+}
+
+fn start_with_retry<T, U>(
+    cmd: &mut Command,
+    removals: Option<&RwLock<BTreeSet<String>>>,
+    protected_env: &[&str],
+    mut start: impl FnMut(&mut Command) -> io::Result<T>,
+    mut register: impl FnMut(T) -> io::Result<U>,
+    backoff: impl FnMut(Duration),
+) -> io::Result<(U, usize)> {
+    retry_busy(
+        || {
+            let names = removals.map(RwLock::read);
+            if let Some(names) = &names {
+                for name in names
+                    .iter()
+                    .filter(|name| !protected_env.contains(&name.as_str()))
+                {
+                    cmd.env_remove(name);
+                }
+            }
+            let child = start(cmd)?;
+            let generation = names.as_ref().map_or(0, |names| names.len());
+            drop(names);
+            register(child).map(|registered| (registered, generation))
+        },
+        backoff,
+    )
+}
+
+/// Default per-child stderr ring capacity.
+///
+/// 16 KiB: the per-session memory budget is ~64 KiB in total, and a stderr
+/// tail only needs to carry the last few error lines. Override per
+/// supervisor via [`SupervisorConfig::stderr_tail_bytes`] or per child via
+/// [`SpawnSpec::stderr_tail_bytes`](crate::SpawnSpec::stderr_tail_bytes).
+pub const DEFAULT_STDERR_TAIL_BYTES: usize = 16 * 1024;
+/// After the leader exits, keep draining stderr this long for output still in
+/// flight (grandchildren may hold the pipe open forever).
+const POST_EXIT_DRAIN: Duration = Duration::from_millis(250);
+const READ_BUF: usize = 4096;
+
+/// Supervisor configuration.
+#[derive(Debug, Clone)]
+pub struct SupervisorConfig {
+    /// Default stderr ring capacity per child.
+    pub stderr_tail_bytes: usize,
+    /// Optional crash-safety registry; every live child is recorded in it.
+    pub orphans: Option<OrphanRegistry>,
+    /// How leaders are reaped (default: [`ReaperKind::from_env`]).
+    pub reaper: ReaperKind,
+}
+
+impl Default for SupervisorConfig {
+    fn default() -> Self {
+        Self {
+            stderr_tail_bytes: DEFAULT_STDERR_TAIL_BYTES,
+            orphans: None,
+            reaper: ReaperKind::from_env(),
+        }
+    }
+}
+
+/// Snapshot of one live child, for metrics and diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChildInfo {
+    /// Process id.
+    pub pid: u32,
+    /// Process-group id.
+    pub pgid: u32,
+    /// Log label.
+    pub label: String,
+    /// Time since spawn.
+    pub age: Duration,
+}
+
+/// How [`Supervisor::shutdown_all`] went.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ShutdownAllReport {
+    /// Children the ladder was run for.
+    pub total: usize,
+    /// Had already exited.
+    pub already_exited: usize,
+    /// Exited when stdin was closed.
+    pub stdin_closed: usize,
+    /// Exited after SIGTERM.
+    pub terminated: usize,
+    /// Needed SIGKILL.
+    pub killed: usize,
+    /// Ladder errors (e.g. reap timeout).
+    pub failed: usize,
+}
+
+#[derive(Debug)]
+struct Inner {
+    config: SupervisorConfig,
+    children: Mutex<HashMap<u64, Arc<ChildShared>>>,
+    spawned_total: AtomicU64,
+    closing: AtomicBool,
+}
+
+/// Spawns and tracks child processes. Cheap to clone; share one per daemon.
+///
+/// Must be used inside a Tokio runtime.
+#[derive(Debug, Clone)]
+pub struct Supervisor {
+    inner: Arc<Inner>,
+}
+
+impl Default for Supervisor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Supervisor {
+    /// A supervisor with default configuration and no orphan registry.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_config(SupervisorConfig::default())
+    }
+
+    /// A supervisor with explicit configuration.
+    #[must_use]
+    pub fn with_config(config: SupervisorConfig) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                config,
+                children: Mutex::new(HashMap::new()),
+                spawned_total: AtomicU64::new(0),
+                closing: AtomicBool::new(false),
+            }),
+        }
+    }
+
+    /// Children spawned and not yet reaped.
+    #[must_use]
+    pub fn live_count(&self) -> usize {
+        self.inner.children.lock().len()
+    }
+
+    /// Children ever spawned successfully.
+    #[must_use]
+    pub fn spawned_total(&self) -> u64 {
+        self.inner.spawned_total.load(Ordering::Relaxed)
+    }
+
+    /// Snapshot of live children (O(live); for metrics endpoints, not hot paths).
+    #[must_use]
+    pub fn children(&self) -> Vec<ChildInfo> {
+        self.inner
+            .children
+            .lock()
+            .values()
+            .map(|c| ChildInfo {
+                pid: c.pid,
+                pgid: c.pgid,
+                label: c.label.to_string(),
+                age: c.spawned.elapsed(),
+            })
+            .collect()
+    }
+
+    /// The configured orphan registry, if any.
+    #[must_use]
+    pub fn orphan_registry(&self) -> Option<&OrphanRegistry> {
+        self.inner.config.orphans.as_ref()
+    }
+
+    /// Spawn a child in its own process group.
+    ///
+    /// stderr is always piped and drained in the background; stdin/stdout are
+    /// piped or null per the spec. `kill_on_drop` is set as a last resort for
+    /// runtime teardown.
+    pub fn spawn(&self, spec: SpawnSpec) -> Result<Child> {
+        self.spawn_with_env_removals(spec, None, &[])
+    }
+
+    /// Like [`Self::spawn`], with the current shared removals applied last.
+    /// The set must be grow-only and does not apply to `protected_env` names.
+    /// It is locked through each OS start attempt, but not during registration,
+    /// cleanup waits, or retry backoff.
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "spec is a one-shot value; by-value keeps the call site natural"
+    )]
+    pub fn spawn_with_env_removals(
+        &self,
+        spec: SpawnSpec,
+        removals: Option<&RwLock<BTreeSet<String>>>,
+        protected_env: &[&str],
+    ) -> Result<Child> {
+        if self.inner.closing.load(Ordering::Acquire) {
+            return Err(ProcError::ShuttingDown);
+        }
+        let runtime = tokio::runtime::Handle::try_current().map_err(|e| ProcError::Io {
+            context: "Supervisor::spawn requires a tokio runtime",
+            source: io::Error::other(e),
+        })?;
+        // Fail closed: without our SIGCHLD handler an inherited SIG_IGN lets
+        // the kernel reap a child between a gate's check and its signal.
+        sys::claim_sigchld().map_err(|source| ProcError::Io {
+            context: "Supervisor::spawn refused: cannot install the SIGCHLD handler that stops \
+                      the kernel from reaping children by itself",
+            source,
+        })?;
+
+        let mut cmd = tokio::process::Command::new(&spec.program);
+        cmd.args(&spec.args)
+            .stdin(spec.stdin)
+            .stdout(spec.stdout)
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        if let Some(cwd) = &spec.cwd {
+            cmd.current_dir(cwd);
+        }
+        spec.env.apply(&mut cmd);
+        #[cfg(unix)]
+        cmd.process_group(0);
+        #[cfg(windows)]
+        cmd.creation_flags(0x0000_0200); // CREATE_NEW_PROCESS_GROUP
+
+        let (
+            reaper::Spawned {
+                pid,
+                gate,
+                leader,
+                stdin,
+                stdout,
+                stderr,
+            },
+            removal_generation,
+        ) = start_with_retry(
+            &mut cmd,
+            removals,
+            protected_env,
+            reaper::start,
+            |child| reaper::register(child, self.inner.config.reaper),
+            std::thread::sleep,
+        )
+        .map_err(|source| ProcError::Spawn {
+            program: spec.program.to_string_lossy().into_owned(),
+            source,
+        })?;
+        // We asked for a fresh group with the child as leader.
+        let pgid = pid;
+        let label: Arc<str> = Arc::from(spec.resolved_label());
+
+        if spec.priority == Priority::Background
+            && let Err(error) = sys::set_group_nice(pgid, sys::BACKGROUND_NICE)
+        {
+            tracing::debug!(%label, pid, %error, "could not lower child priority");
+        }
+
+        let id = self.inner.spawned_total.fetch_add(1, Ordering::Relaxed);
+        let buf = StderrBuf::new(
+            spec.stderr_tail_bytes
+                .unwrap_or(self.inner.config.stderr_tail_bytes),
+        );
+        let (tx, rx) = watch::channel(None);
+        let shared = Arc::new(ChildShared {
+            pid,
+            pgid,
+            label: Arc::clone(&label),
+            spawned: Instant::now(),
+            stdin: Mutex::new(stdin),
+            gate,
+            exit: rx,
+            stderr: Arc::clone(&buf),
+        });
+
+        // Register before the reaper can possibly finish, so removal can
+        // never precede insertion.
+        self.inner.children.lock().insert(id, Arc::clone(&shared));
+        if let Some(orphans) = &self.inner.config.orphans {
+            orphans.record(
+                OrphanRecord::for_pid(pid, pgid, label.to_string())
+                    .with_program(spec.program.to_string_lossy()),
+            );
+        }
+        tracing::debug!(%label, pid, "spawned child");
+
+        runtime.spawn(run_child(
+            leader,
+            stderr,
+            buf,
+            tx,
+            Deregister {
+                inner: Arc::clone(&self.inner),
+                id,
+                pid,
+            },
+            label,
+        ));
+        Ok(Child {
+            shared,
+            stdout,
+            removal_generation,
+        })
+    }
+
+    /// Emergency stop: SIGKILL the process group of every live child, right
+    /// now, synchronously (no ladder, no awaiting, no allocation beyond a
+    /// small list). For a daemon that must exit immediately (second signal)
+    /// without leaving agents running. After this call the supervisor refuses
+    /// new spawns. Returns how many groups were signalled. A child reaped
+    /// meanwhile is skipped by its gate.
+    pub fn kill_all_now(&self) -> usize {
+        self.inner.closing.store(true, Ordering::Release);
+        let victims: Vec<Arc<ChildShared>> = self.inner.children.lock().values().cloned().collect();
+        let mut signalled = 0;
+        for victim in victims {
+            match victim.kill_tree() {
+                Ok(()) => signalled += 1,
+                Err(error) => {
+                    tracing::warn!(pgid = victim.pgid, %error, "could not kill process group");
+                }
+            }
+        }
+        signalled
+    }
+
+    /// Stop every live child concurrently with the ladder, then flush the
+    /// orphan registry. After this call the supervisor refuses new spawns
+    /// ([`ProcError::ShuttingDown`]).
+    ///
+    /// Stdin pipes the caller took via [`Child::take_stdin`] cannot be closed
+    /// from here; those children are stopped by SIGTERM/SIGKILL.
+    pub async fn shutdown_all(&self, ladder: ShutdownLadder) -> ShutdownAllReport {
+        self.inner.closing.store(true, Ordering::Release);
+        let victims: Vec<Arc<ChildShared>> = self.inner.children.lock().values().cloned().collect();
+        let mut report = ShutdownAllReport {
+            total: victims.len(),
+            ..ShutdownAllReport::default()
+        };
+
+        let mut set = JoinSet::new();
+        for victim in victims {
+            set.spawn(async move { victim.shutdown(ladder).await });
+        }
+        while let Some(joined) = set.join_next().await {
+            match joined {
+                Ok(Ok(outcome)) => match outcome.stage {
+                    ShutdownStage::AlreadyExited => report.already_exited += 1,
+                    ShutdownStage::StdinClosed => report.stdin_closed += 1,
+                    ShutdownStage::Terminated => report.terminated += 1,
+                    ShutdownStage::Killed => report.killed += 1,
+                },
+                Ok(Err(error)) => {
+                    tracing::warn!(%error, "shutdown ladder failed");
+                    report.failed += 1;
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "shutdown task panicked");
+                    report.failed += 1;
+                }
+            }
+        }
+        if let Some(orphans) = &self.inner.config.orphans {
+            orphans.flush().await;
+        }
+        report
+    }
+}
+
+/// Removes a child from the registries when dropped (also if the reaper
+/// task is cancelled or panics).
+struct Deregister {
+    inner: Arc<Inner>,
+    id: u64,
+    pid: u32,
+}
+
+impl Drop for Deregister {
+    fn drop(&mut self) {
+        self.inner.children.lock().remove(&self.id);
+        if let Some(orphans) = &self.inner.config.orphans {
+            orphans.remove(self.pid);
+        }
+    }
+}
+
+/// One task per child: reaps the leader and drains stderr, so neither can
+/// block the other (a full stderr pipe would otherwise stall the child).
+async fn run_child(
+    mut leader: Leader,
+    mut stderr: Option<ChildStderr>,
+    buf: Arc<StderrBuf>,
+    tx: watch::Sender<Option<ExitResult>>,
+    deregister: Deregister,
+    label: Arc<str>,
+) {
+    let mut lines = LineLogger::new(label);
+    let mut chunk = vec![0u8; READ_BUF];
+    let mut exit: Option<ExitResult> = None;
+    let mut drain_deadline: Option<tokio::time::Instant> = None;
+
+    loop {
+        if exit.is_some() && stderr.is_none() {
+            break;
+        }
+        tokio::select! {
+            // The reap path closes the child's gate (and kills what the
+            // leader left in its group) before it reaps the leader.
+            res = leader.wait(), if exit.is_none() => {
+                exit = Some(res.map_err(|e| e.kind()));
+                drain_deadline = Some(tokio::time::Instant::now() + POST_EXIT_DRAIN);
+            }
+            read = async {
+                match stderr.as_mut() {
+                    Some(s) => s.read(&mut chunk).await,
+                    None => std::future::pending().await,
+                }
+            }, if stderr.is_some() => {
+                match read {
+                    Ok(0) | Err(_) => stderr = None,
+                    Ok(n) => {
+                        buf.push(&chunk[..n]);
+                        lines.feed(&chunk[..n]);
+                    }
+                }
+            }
+            () = async {
+                match drain_deadline {
+                    Some(d) => tokio::time::sleep_until(d).await,
+                    None => std::future::pending().await,
+                }
+            }, if drain_deadline.is_some() => break,
+        }
+    }
+    lines.finish();
+    // Deregister before publishing so that `wait()` returning implies the
+    // supervisor no longer counts the child as live.
+    drop(deregister);
+    let _ = tx.send(Some(exit.unwrap_or(Err(io::ErrorKind::Other))));
+}
+
+#[cfg(test)]
+mod busy_tests {
+    use super::*;
+
+    #[test]
+    fn app_server_policy_is_locked_only_for_start_and_refreshed_after_backoff() {
+        const NAME: &str = "OPENAI_FLEET_TEST_START_RETRY";
+        let removals = RwLock::new(BTreeSet::new());
+        let mut cmd = Command::new("fake-app-server");
+        cmd.env(NAME, "obvious-fake-value");
+        let mut attempts = Vec::new();
+        let ((), generation) = start_with_retry(
+            &mut cmd,
+            Some(&removals),
+            &[],
+            |cmd| {
+                let removed = cmd
+                    .as_std()
+                    .get_envs()
+                    .any(|(name, value)| name == NAME && value.is_none());
+                attempts.push((removed, removals.try_write().is_none()));
+                if attempts.len() == 1 {
+                    Err(io::ErrorKind::ExecutableFileBusy.into())
+                } else {
+                    Ok(())
+                }
+            },
+            |()| {
+                assert!(
+                    removals.try_write().is_some(),
+                    "policy lock must be released before pipe registration"
+                );
+                Ok(())
+            },
+            |_| assert!(removals.try_write().unwrap().insert(NAME.into())),
+        )
+        .unwrap();
+        assert_eq!(attempts, [(false, true), (true, true)]);
+        assert_eq!(generation, 1);
+    }
+
+    #[test]
+    fn a_busy_executable_is_tried_again_until_it_frees_up() {
+        let mut calls = 0;
+        let result = retry_busy(
+            || {
+                calls += 1;
+                if calls < 3 {
+                    Err(io::Error::from(io::ErrorKind::ExecutableFileBusy))
+                } else {
+                    Ok(calls)
+                }
+            },
+            |_| {},
+        );
+        assert_eq!(result.unwrap(), 3);
+    }
+
+    #[test]
+    fn a_busy_executable_gives_up_after_the_last_pause() {
+        let mut calls = 0;
+        let result: io::Result<()> = retry_busy(
+            || {
+                calls += 1;
+                Err(io::Error::from(io::ErrorKind::ExecutableFileBusy))
+            },
+            |_| {},
+        );
+        assert_eq!(
+            result.unwrap_err().kind(),
+            io::ErrorKind::ExecutableFileBusy
+        );
+        assert_eq!(calls, BUSY_BACKOFF.len() + 1);
+    }
+
+    #[test]
+    fn other_spawn_errors_are_not_retried() {
+        let mut calls = 0;
+        let result: io::Result<()> = retry_busy(
+            || {
+                calls += 1;
+                Err(io::Error::from(io::ErrorKind::NotFound))
+            },
+            |_| {},
+        );
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert_eq!(calls, 1);
+    }
+}

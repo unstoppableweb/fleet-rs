@@ -1,0 +1,74 @@
+{
+ "description": "An `ask`-mode session (approvalPolicy untrusted, read-only sandbox) running `pwd`: the tool row is announced, then the command approval for the same item. The shape of the report 'Awaiting approval, but nothing to answer in the GUI'.",
+ "frames": [
+  {
+   "method": "turn/started",
+   "params": {
+    "threadId": "th-0001",
+    "turn": {
+     "id": "turn-0001",
+     "items": [],
+     "itemsView": "notLoaded",
+     "status": "inProgress",
+     "error": null,
+     "startedAt": 1,
+     "completedAt": null,
+     "durationMs": null
+    }
+   }
+  },
+  {
+   "method": "item/started",
+   "params": {
+    "threadId": "th-0001",
+    "turnId": "turn-0001",
+    "item": {
+     "type": "commandExecution",
+     "id": "call_pwd1",
+     "pluginId": null,
+     "scriptPath": null,
+     "command": "/bin/zsh -lc pwd",
+     "cwd": "/work/tree",
+     "processId": null,
+     "source": "agent",
+     "status": "inProgress",
+     "commandActions": [
+      {
+       "type": "unknown",
+       "command": "pwd"
+      }
+     ],
+     "aggregatedOutput": null,
+     "exitCode": null,
+     "durationMs": null
+    },
+    "startedAtMs": 1
+   }
+  },
+  {
+   "id": 7,
+   "method": "item/commandExecution/requestApproval",
+   "params": {
+    "threadId": "th-0001",
+    "turnId": "turn-0001",
+    "kind": "command",
+    "itemId": "call_pwd1",
+    "startedAtMs": 1,
+    "environmentId": "local",
+    "command": "/bin/zsh -lc pwd",
+    "cwd": "/work/tree",
+    "commandActions": [
+     {
+      "type": "unknown",
+      "command": "pwd"
+     }
+    ],
+    "proposedExecpolicyAmendment": [
+     "/bin/zsh",
+     "-lc",
+     "pwd"
+    ]
+   }
+  }
+ ]
+}

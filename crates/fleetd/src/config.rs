@@ -1,0 +1,1534 @@
+//! `$FLEET_HOME/config.toml` and the driver set it selects.
+//!
+//! ```toml
+//! [daemon]                      # fleet_daemon::DaemonConfig
+//! git_budget = 8
+//! [daemon.limits]               # agent limits: defaults and bounds shown (see below)
+//! max_delegation_depth = 10     # how deep delegates nest, 0..=32 (0: no delegation)
+//! max_tree_concurrency = 64     # delegates running at once per root session tree, 1..=1024
+//! max_tree_delegations = 4096   # delegations one tree may create, 1..=1000000
+//! max_tree_queue = 512          # delegations one tree keeps waiting, 1..=65536
+//! max_prompt_bytes = 65536      # longest delegate prompt / agent message, 1 KiB..=1 MiB
+//! max_queued_bytes = 67108864   # prompts and messages held in queues, daemon-wide, 1 MiB..=1 GiB
+//! send_message_burst = 10       # fleet_send_message: a burst of this many per sender...
+//! send_message_interval = 3000  # ...then one per this many ms, 100..=600000
+//! max_queued_messages = 16      # agent messages held for one recipient, 1..=1024
+//! notice_quiet = 750            # ms; completion notices batched after the latest, 0..=60000
+//! notice_cap = 2500             # ms; ...but held at most this long, 0..=600000
+//! max_live_sessions = 256       # sessions with a live agent, 1..=8192; delegations wait queued for one
+//! max_starting = 16             # sessions starting at once, 1..=1024 (applies at start)
+//! idle_park_after = 900         # s; idle sessions are parked after this, 10..=604800
+//! [daemon.mcp_http]             # opt-in HTTP MCP endpoint (loopback + bearer)
+//! enabled = false               # default; the token is run/mcp.token (0600)
+//! addr = "127.0.0.1:0"          # default; the URL is in daemon.json / `fleet status`
+//!
+//! [[endpoints]]                 # generic endpoint profiles (see docs/ARCHITECTURE.md §8)
+//! name = "gateway"
+//! api = "anthropic"             # anthropic | open_ai_responses | open_ai_chat | gemini
+//! base_url = "https://llm.example.com"
+//! via = "gateway"               # default; or "direct"
+//! auth = { kind = "bearer", secret = "env:GATEWAY_KEY" }   # env:NAME | file:PATH | keychain:SERVICE/ACCOUNT
+//!
+//! [[account_proxy]]             # a CLIProxyAPI connection -> profiles `cpa-claude`, `cpa-codex`, `cpa-chat`
+//! name = "cpa"
+//! url = "http://127.0.0.1:8317"
+//! client_key = "env:CPA_CLIENT_KEY"   # omit for a proxy without client keys
+//! keep_chat_on_one_account = true     # default: X-Session-ID / X-Parent-Session-ID
+//!
+//! [gateway]                     # memory bounds (all optional)
+//! max_buffered_mib = 256        # request bodies held for replay; over budget = stream through
+//! max_request_mib = 8           # replay/rewrite limit; larger bodies stream once (rewrite routes: 413)
+//! # Unknown lengths reserve max_request_mib (4x for rewrites); size max_buffered_mib accordingly.
+//! request_body_timeout_secs = 60
+//! tracked_sessions = 8192       # account-proxy tracker (default 2 x max_live_sessions, >= 4096)
+//!
+//! [mcp]
+//! max_subscriptions = 256       # per MCP bridge connection (others: 64)
+//!
+//! [canopy]
+//! origin = "https://app.unstoppable.ai" # default; staging or loopback may be set here
+//! [agents.build]                # build environment of fleet-run agents (ARCHITECTURE section 7)
+//! enabled = true                # default; false: no shim or build environment edits
+//! jobs = 8                      # CARGO_BUILD_JOBS for agents (0: leave unset)
+//! incremental = false           # CARGO_INCREMENTAL=0 for agents (true: add no override)
+//! slots = 3                     # heavy cargo commands at once across all agents (0: no limit)
+//!
+//! [claude]
+//! enabled = true                # default
+//! account_proxy = "cpa"         # route Claude sessions through the connection (or: endpoint = "<profile>")
+//! quota_account_proxy = "cpa"   # read the account quota of Claude sessions routed through
+//!                               # this [[account_proxy]] (its management_key; default: off)
+//! binary = "claude"             # default; bare names resolve on PATH
+//! extra_args = ["--effort", "low"]
+//! setting_sources = ["project"] # user | project | local (default: none; see below)
+//!
+//! [acp]
+//! node = "node"                 # default
+//! prefix = "/opt/fleet-acp"     # npm prefix the adapters were installed into
+//!                               # (default: $FLEET_HOME/acp)
+//! agents = ["claude-acp", "codex-acp"]   # replaces the default ["antigravity"]
+//! default_agent = "claude-acp"
+//! [[acp.custom]]
+//! id = "my-agent"
+//! command = "/usr/local/bin/my-agent"
+//! args = ["--acp"]
+//! env = { MY_FLAG = "1" }
+//!
+//! # Native Antigravity terms: section 6 (https://antigravity.google/terms)
+//! # permits running unmodified agy through ACP. agy signs in directly; Fleet
+//! # never handles the credential. Violations may suspend Antigravity access,
+//! # with an appeal path and no impact on the broader Google account.
+//! # Fleet does not cap sessions or automatic turns per account. Your plan
+//! # quota limits use, and Fleet respects quota stops.
+//! #
+//! # Google account risk: A Google-issued Gemini API key does not reuse your sign-in.
+//! # If CLIProxyAPI reuses that sign-in for account_proxy or quota_account_proxy, it
+//! # holds and uses the credential outside Google's Antigravity client; fleet does
+//! # not read or keep it. With quota_account_proxy, the proxy uses that sign-in to
+//! # call Google's internal quota endpoint for the same Google account that native
+//! # agy uses. Google's Antigravity terms
+//! # (https://antigravity.google/terms, section 6) state:
+//! # “[…] using entitlements or credentials […] directly within third-party
+//! # software, tools, or services outside the official Antigravity runtime; […]”
+//! # Use this only with an account you accept losing. Leave both keys unset to
+//! # keep the native path off the proxy.
+//! # Setting [antigravity] account_proxy in config.toml opts you in for the whole
+//! # daemon. An Antigravity root session an agent creates uses that default.
+//! # --no-endpoint opts a session and all its Antigravity delegates out of the
+//! # default route. If you record an opt-out on an ancestor later, already-running
+//! # descendants keep their route until they end or you stop them.
+//! [antigravity]                 # the `antigravity` ACP preset (`agy acp`)
+//! enabled = true                # default; false disables only the built-in preset
+//! delegates = true              # default; opt out with false to control cost and quota
+//! auto_resume = true            # default; false skips automatic recovery and usage retries
+//! # account_proxy = "cpa"       # optional Gemini API-key mode; native by default
+//! binary = "agy"                # default; bare names resolve on PATH
+//! telemetry = false             # default: pass --disable-telemetry
+//! # quota_account_proxy = "cpa" # read the account quota through this
+//!                               # [[account_proxy]]'s management_key (default: off)
+//! # quota_account = "0a1b2c3d"  # with it: the auth_index of that proxy's
+//!                               # credential for the account agy signs in with
+//!
+//! [codex]
+//! enabled = true                # default
+//! account_proxy = "cpa"         # or: endpoint = "<profile>"
+//! quota_account_proxy = "cpa"   # as [claude] quota_account_proxy, for Codex
+//! binary = "codex"
+//! ```
+//!
+//! Unknown keys are rejected: a typo in a config that silently does nothing
+//! is worse than a daemon that refuses to start with a pointed message.
+//!
+//! The account proxy is simpler without this file: `fleet proxy set --url
+//! <url> [--key-ref <ref>]` (or the GUI) checks a proxy and stores one
+//! connection, `cpa`, in the daemon (URL and key *reference* only), which
+//! becomes the default route of new Claude and Codex sessions unless
+//! `[claude]`/`[codex]` name an `endpoint` or `account_proxy` here. An
+//! `[[account_proxy]]` here wins over it: the API then shows this one
+//! (read-only; `fleet proxy test` still refreshes its models) and ignores the
+//! stored one. fleetd never rewrites this file. Models are discovered only on
+//! `set` and `test`, never automatically (see docs/ARCHITECTURE.md §8).
+//!
+//! `[claude] setting_sources` is where Claude Code reads settings, memory
+//! (`CLAUDE.md`) and skills from (`--setting-sources`). It is only the
+//! fallback: the sources in force for a Claude launch are, first match wins,
+//!
+//! 1. the choice stored in the daemon (`kv` key `claude.setting_sources`),
+//!    made in the app's Settings > Harnesses or with `fleet harnesses set
+//!    claude --setting-sources`; fleetd never writes this file, and resetting the
+//!    choice there forgets it so this key applies again;
+//! 2. this key;
+//! 3. none (the default): a fleet-run Claude agent then ignores the
+//!    repository's `CLAUDE.md`, `.claude/skills` and `.claude/settings.json`.
+//!
+//! The daemon resolves them at every launch (new session, resume, restart,
+//! delegate), so a change applies to the processes started after it; an
+//! agent already running keeps its flags until it next starts (ARCHITECTURE
+//! section 7, "Claude Code adapter").
+//!
+//! The agent limits in `[daemon.limits]` (above) work the same way: each one
+//! in force is, first match wins, the value stored in the daemon (`kv` key
+//! `limits`, set in the app's Settings > Limits or with `fleet daemon limits
+//! set`; resetting forgets it), this file's key, the default. A stored value
+//! is checked against the bounds above and refused outside them; a value in
+//! this file outside them is brought to the nearest bound at start, with a
+//! warning saying what it became. Only single values are checked: no
+//! combination of limits is ever refused. Every limit applies
+//! at once except `max_starting`, which sizes the session admission when
+//! fleetd starts and so applies at the next start. Lowering a limit never
+//! stops work already admitted; raising the tree concurrency or the live
+//! sessions admits queued delegates at once (ARCHITECTURE section 9,
+//! "Limits"). A delegation blocked by either waits queued, never fails for
+//! it. A note, not a rule: a tree's running delegates hold live sessions
+//! that cannot be parked, so with `max_tree_concurrency` near
+//! `max_live_sessions` a few busy trees can use every live session and other
+//! trees' delegations wait until one frees (the defaults keep a quarter, 64
+//! of 256). fleetd allows it, and `fleet daemon limits` and Settings > Limits
+//! say so. The other `[daemon.limits]` keys
+//! (`item_flush_interval`, `blob_gc_interval`, `blob_gc_min_age`,
+//! `catalog_quiet`, `catalog_cap`, `handoff_context_bytes`) are internal
+//! tuning, read once at start.
+
+use std::collections::{BTreeMap, HashSet};
+use std::ffi::OsString;
+use std::io::{Read as _, Write as _};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context as _, bail};
+use fleet_core::endpoint::AntigravityPreset;
+use fleet_daemon::config::CanopyOrigin;
+use fleet_daemon::endpoints::{
+    AccountProxyConfig, EndpointConfig, EndpointDefaults, RoutingConfig,
+};
+use fleet_daemon::{DaemonConfig, DriverRegistry};
+use fleet_harness::{HarnessDriver as _, fake::FakeDriver};
+use fleet_harness_acp::{
+    ANTIGRAVITY_APP_DATA_DIR, ANTIGRAVITY_ID, AcpAgentConfig, AcpDriver, AcpDriverConfig,
+    CLAUDE_ACP_ID, CODEX_ACP_ID,
+};
+use fleet_harness_claude::{ClaudeConfig, ClaudeDriver, SettingSource, SettingSources};
+use fleet_harness_codex::{CodexConfig, CodexDriver};
+use fleet_proc::Supervisor;
+use rustix::fs::{self, Access, Mode, OFlags};
+use serde::{Deserialize, Deserializer};
+
+/// The whole file.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct FileConfig {
+    pub(crate) daemon: DaemonConfig,
+    pub(crate) claude: ClaudeSection,
+    pub(crate) acp: AcpSection,
+    pub(crate) antigravity: AntigravitySection,
+    pub(crate) codex: CodexSection,
+    pub(crate) endpoints: Vec<EndpointConfig>,
+    pub(crate) account_proxy: Vec<AccountProxyConfig>,
+    pub(crate) gateway: GatewaySection,
+    pub(crate) mcp: McpSection,
+    pub(crate) canopy: CanopySection,
+    pub(crate) agents: crate::build_guard::AgentsSection,
+}
+/// `[gateway]`: memory bounds of the loopback model-API gateway and the
+/// account-proxy tracker.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct GatewaySection {
+    /// MiB of request bodies the gateway may hold in memory at once so routes
+    /// can replay them (default 256). Requests that cannot reserve space
+    /// stream through without replay.
+    pub(crate) max_buffered_mib: Option<u64>,
+    /// Per-request replay/rewrite buffer limit in MiB (default 8). Larger
+    /// bodies stream once; required cache-control rewrites return 413.
+    /// Unknown lengths reserve this limit (4x for rewrites), so raise
+    /// `max_buffered_mib` accordingly to retain buffering.
+    pub(crate) max_request_mib: Option<u64>,
+    /// Seconds to wait for a request body being buffered (default 60).
+    pub(crate) request_body_timeout_secs: Option<u64>,
+    /// Sessions whose serving account the tracker remembers (default: twice
+    /// the `max_live_sessions` in force, at least 4096; a smaller value is
+    /// raised to twice it, with a warning).
+    pub(crate) tracked_sessions: Option<usize>,
+}
+
+/// `[mcp]`: the MCP bridges' share of the daemon's connection limits.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct McpSection {
+    /// Live subscriptions one MCP bridge connection may hold (default 256;
+    /// other clients get 64). Each waiting MCP tool holds one.
+    pub(crate) max_subscriptions: Option<usize>,
+}
+
+/// `[canopy]`: the validated Canopy web origin.
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct CanopySection {
+    #[serde(deserialize_with = "deserialize_canopy_origin")]
+    pub(crate) origin: CanopyOrigin,
+}
+
+impl Default for CanopySection {
+    fn default() -> Self {
+        Self {
+            origin: CanopyOrigin::production(),
+        }
+    }
+}
+
+fn deserialize_canopy_origin<'de, D>(deserializer: D) -> Result<CanopyOrigin, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw = String::deserialize(deserializer)?;
+    CanopyOrigin::parse(&raw).map_err(serde::de::Error::custom)
+}
+
+/// `[claude]`.
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct ClaudeSection {
+    pub(crate) enabled: bool,
+    pub(crate) binary: Option<PathBuf>,
+    pub(crate) extra_args: Vec<String>,
+    /// `None` when the key is absent, so the daemon can say the sources come
+    /// from its default rather than from this file.
+    pub(crate) setting_sources: Option<Vec<SettingSourceName>>,
+    /// Default `[[endpoints]]` profile for Claude sessions.
+    pub(crate) endpoint: Option<compact_str::CompactString>,
+    /// Default `[[account_proxy]]` connection for Claude sessions.
+    pub(crate) account_proxy: Option<compact_str::CompactString>,
+    /// The `[[account_proxy]]` whose management API reads the quota of the
+    /// accounts that serve Claude sessions (default: none, no quota reads).
+    pub(crate) quota_account_proxy: Option<compact_str::CompactString>,
+}
+
+impl Default for ClaudeSection {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            binary: None,
+            extra_args: Vec::new(),
+            setting_sources: None,
+            endpoint: None,
+            account_proxy: None,
+            quota_account_proxy: None,
+        }
+    }
+}
+
+/// A `--setting-sources` entry.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum SettingSourceName {
+    User,
+    Project,
+    Local,
+}
+
+impl From<SettingSourceName> for SettingSource {
+    fn from(name: SettingSourceName) -> Self {
+        match name {
+            SettingSourceName::User => Self::User,
+            SettingSourceName::Project => Self::Project,
+            SettingSourceName::Local => Self::Local,
+        }
+    }
+}
+
+/// `[acp]`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct AcpSection {
+    pub(crate) node: Option<PathBuf>,
+    pub(crate) prefix: Option<PathBuf>,
+    pub(crate) agents: Option<Vec<String>>,
+    pub(crate) default_agent: Option<String>,
+    pub(crate) custom: Vec<CustomAgent>,
+}
+
+/// `[antigravity]`: options of the `antigravity` ACP preset.
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct AntigravitySection {
+    pub(crate) enabled: bool,
+    pub(crate) delegates: bool,
+    /// Allow automatic startup continuations and usage-limit retries (default true).
+    pub(crate) auto_resume: bool,
+    /// The `agy` executable (default `agy` on `PATH`).
+    pub(crate) binary: Option<PathBuf>,
+    /// Let `agy` send its telemetry (default false: `--disable-telemetry`).
+    pub(crate) telemetry: bool,
+    /// Opt in to the named `[[account_proxy]]` in Gemini API-key mode.
+    pub(crate) account_proxy: Option<compact_str::CompactString>,
+    /// The `[[account_proxy]]` that uses its Google sign-in to call Google's
+    /// internal quota endpoint for the same account as native `agy` (default: none).
+    pub(crate) quota_account_proxy: Option<compact_str::CompactString>,
+    /// The `auth_index` of the proxy credential that is the Google account
+    /// `agy` signs in with (needed with `quota_account_proxy`).
+    pub(crate) quota_account: Option<compact_str::CompactString>,
+}
+
+impl Default for AntigravitySection {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            delegates: true,
+            auto_resume: true,
+            binary: None,
+            telemetry: false,
+            account_proxy: None,
+            quota_account_proxy: None,
+            quota_account: None,
+        }
+    }
+}
+
+/// `[[acp.custom]]`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CustomAgent {
+    pub(crate) id: String,
+    pub(crate) command: PathBuf,
+    #[serde(default)]
+    pub(crate) args: Vec<String>,
+    #[serde(default)]
+    pub(crate) env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub(crate) display_name: Option<String>,
+}
+
+/// `[codex]`.
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct CodexSection {
+    pub(crate) enabled: bool,
+    pub(crate) binary: Option<PathBuf>,
+    /// Default `[[endpoints]]` profile for Codex sessions.
+    pub(crate) endpoint: Option<compact_str::CompactString>,
+    /// Default `[[account_proxy]]` connection for Codex sessions.
+    pub(crate) account_proxy: Option<compact_str::CompactString>,
+    /// As [`ClaudeSection::quota_account_proxy`], for Codex sessions.
+    pub(crate) quota_account_proxy: Option<compact_str::CompactString>,
+}
+
+impl Default for CodexSection {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            binary: None,
+            endpoint: None,
+            account_proxy: None,
+            quota_account_proxy: None,
+        }
+    }
+}
+
+impl ClaudeSection {
+    /// `setting_sources` as a set; `None` when the key is absent.
+    pub(crate) fn setting_sources(&self) -> Option<SettingSources> {
+        self.setting_sources
+            .as_ref()
+            .map(|names| names.iter().copied().map(SettingSource::from).collect())
+    }
+}
+
+impl FileConfig {
+    /// The `[daemon]` table plus what the kernel takes from other tables
+    /// (`[claude] setting_sources`, the fallback for its stored choice).
+    pub(crate) fn daemon_config(&self) -> DaemonConfig {
+        DaemonConfig {
+            claude_setting_sources: self.claude.setting_sources(),
+            canopy_origin: self.canopy.origin.clone(),
+            antigravity_delegates: self.antigravity.delegates,
+            antigravity_auto_resume: self.antigravity.auto_resume,
+            ..self.daemon.clone()
+        }
+    }
+
+    /// The routing part of the file, for `Kernel::open_with`.
+    pub(crate) fn routing(&self) -> RoutingConfig {
+        RoutingConfig {
+            endpoints: self.endpoints.clone(),
+            account_proxies: self.account_proxy.clone(),
+            defaults: EndpointDefaults {
+                claude: self.claude.endpoint.clone(),
+                codex: self.codex.endpoint.clone(),
+            },
+            claude_account_proxy: self.claude.account_proxy.clone(),
+            codex_account_proxy: self.codex.account_proxy.clone(),
+            antigravity_account_proxy: self.antigravity.account_proxy.clone(),
+            antigravity_quota_proxy: self.antigravity.quota_account_proxy.clone(),
+            claude_quota_proxy: self.claude.quota_account_proxy.clone(),
+            codex_quota_proxy: self.codex.quota_account_proxy.clone(),
+            antigravity_quota_account: self.antigravity.quota_account.clone(),
+            // The kernel sizes it from the live-session cap in force
+            // (`endpoints::tracked_sessions_for`): an explicit value is kept
+            // when large enough, never shrunk.
+            tracked_sessions: self.gateway.tracked_sessions,
+            max_buffered_bytes: self
+                .gateway
+                .max_buffered_mib
+                .map(|mib| usize::try_from(mib.saturating_mul(1024 * 1024)).unwrap_or(usize::MAX)),
+            max_request_bytes: self
+                .gateway
+                .max_request_mib
+                .map(|mib| usize::try_from(mib.saturating_mul(1024 * 1024)).unwrap_or(usize::MAX)),
+            request_body_timeout: self
+                .gateway
+                .request_body_timeout_secs
+                .map(std::time::Duration::from_secs),
+            proxy_check_timeout: None,
+        }
+    }
+
+    /// Client-facing server limits: the defaults plus `[mcp]`.
+    pub(crate) fn server_options(&self) -> fleet_daemon::server::ServerOptions {
+        let mut options = fleet_daemon::server::ServerOptions::default();
+        if let Some(cap) = self.mcp.max_subscriptions {
+            options.max_subscriptions_mcp = cap;
+        }
+        options
+    }
+
+    /// Parses `text`; `origin` names it in errors.
+    pub(crate) fn parse(text: &str, origin: &Path) -> anyhow::Result<Self> {
+        toml::from_str(text).with_context(|| format!("invalid config {}", origin.display()))
+    }
+
+    /// Loads `path`; a missing file is the default configuration.
+    pub(crate) fn load(path: &Path) -> anyhow::Result<Self> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => Self::parse(&text, path),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
+        }
+    }
+}
+
+/// The registry plus a human-readable list of what was registered.
+pub(crate) struct Drivers {
+    pub(crate) registry: DriverRegistry,
+    pub(crate) names: Vec<String>,
+    pub(crate) antigravity_routing: bool,
+}
+
+/// Overrides the Codex `initialize` bound, in whole seconds. A test harness on a
+/// loaded host sets it; users keep the driver's default.
+const CODEX_INITIALIZE_TIMEOUT_ENV: &str = "FLEET_CODEX_INITIALIZE_TIMEOUT";
+
+/// The largest accepted override, in seconds: a day.
+const MAX_CODEX_INITIALIZE_TIMEOUT_SECS: u64 = 86_400;
+
+/// The Codex `initialize` bound for a raw `FLEET_CODEX_INITIALIZE_TIMEOUT`
+/// value: `default` unless it is a whole number of seconds from 1 to a day.
+fn codex_initialize_timeout(default: Duration, raw: Option<&str>) -> Duration {
+    match raw.map(|v| (v, v.parse::<u64>())) {
+        None => default,
+        Some((_, Ok(secs))) if (1..=MAX_CODEX_INITIALIZE_TIMEOUT_SECS).contains(&secs) => {
+            Duration::from_secs(secs)
+        }
+        Some((value, _)) => {
+            tracing::warn!(
+                value,
+                "ignoring FLEET_CODEX_INITIALIZE_TIMEOUT: want whole seconds from 1 to 86400"
+            );
+            default
+        }
+    }
+}
+
+/// The Codex driver's config, with what the restart sweep found of the
+/// earlier run's app-servers. The sweep did not wait for them to exit: no
+/// thread loads until they have. The identities are the
+/// processes that run now: when a launcher exited, the app-server it started
+/// still runs in its group.
+fn codex_config(
+    section: &CodexSection,
+    home: &Path,
+    swept: &fleet_proc::SweepReport,
+) -> CodexConfig {
+    let mut codex = CodexConfig::default();
+    if let Some(binary) = &section.binary {
+        codex.binary.clone_from(binary);
+    }
+    codex.connection.initialize_timeout = codex_initialize_timeout(
+        codex.connection.initialize_timeout,
+        std::env::var(CODEX_INITIALIZE_TIMEOUT_ENV).ok().as_deref(),
+    );
+    warn_if_unresolvable("codex", &codex.binary);
+    // Kept beside the child registry: a restart sweeps the old app-server,
+    // and this keeps its unconfirmed threads refused until it is gone.
+    codex.quarantine_log = Some(
+        fleet_daemon::Paths::new(home)
+            .run_dir
+            .join("codex-quarantine.json"),
+    );
+    codex.swept_app_servers = swept
+        .running
+        .iter()
+        .filter(|p| p.label == fleet_harness_codex::APP_SERVER_LABEL)
+        .map(|p| fleet_harness_codex::EarlierProcess {
+            pid: p.pid,
+            start_time: p.start_time,
+        })
+        .collect();
+    // A record not proven gone may be an app-server, and a damaged registry
+    // may have held one: Codex loads wait for them too.
+    codex.swept_unknown = swept
+        .incomplete
+        .iter()
+        .any(|unknown| unknown.record.label == fleet_harness_codex::APP_SERVER_LABEL)
+        || swept.registry_problem.is_some();
+    codex
+}
+
+/// Builds the driver set from `cfg`.
+///
+/// `FakeDriver` is always registered (harmless; benches and smoke tests use
+/// it; with the daemon's supervisor, so `fake:proc=1` sessions hold real
+/// supervised children). Real drivers are registered **even when their binary is not found**:
+/// the daemon is long-lived, the CLI may be installed or `PATH` fixed after
+/// it started, and drivers resolve the binary at spawn time, so a missing
+/// binary surfaces as a clear per-session spawn error (and a startup warning
+/// here) instead of making the whole daemon refuse to start. A driver is
+/// skipped only when the config disables it (or, for ACP, lists no agents).
+pub(crate) fn build_drivers(
+    cfg: &FileConfig,
+    home: &Path,
+    supervisor: &Supervisor,
+    swept: &fleet_proc::SweepReport,
+) -> anyhow::Result<Drivers> {
+    let mut registry = DriverRegistry::new().with(Arc::new(
+        FakeDriver::default().with_supervisor(supervisor.clone()),
+    ));
+    let mut names = vec!["fake".to_owned()];
+
+    if cfg.claude.enabled {
+        let mut claude = ClaudeConfig::default();
+        if let Some(binary) = &cfg.claude.binary {
+            claude.binary.clone_from(binary);
+        }
+        claude.extra_args = cfg.claude.extra_args.iter().map(OsString::from).collect();
+        // The driver's own default; the daemon names the sources in force on
+        // every launch (`SessionSpec::setting_sources`), which wins.
+        claude.setting_sources = cfg.claude.setting_sources().unwrap_or_default();
+        warn_if_unresolvable("claude", &claude.binary);
+        registry = registry.with(Arc::new(ClaudeDriver::new(claude, supervisor.clone())));
+        names.push("claude".to_owned());
+    }
+
+    if cfg.codex.enabled {
+        let codex = codex_config(&cfg.codex, home, swept);
+        registry = registry.with(Arc::new(CodexDriver::with_supervisor(
+            codex,
+            supervisor.clone(),
+        )));
+        names.push("codex".to_owned());
+    }
+
+    let mut antigravity_routing = false;
+    if let Some(acp) = build_acp(&cfg.acp, &cfg.antigravity, home, supervisor)? {
+        antigravity_routing = acp.capabilities(Some(ANTIGRAVITY_ID)).endpoint_routing;
+        let ids = acp
+            .agents()
+            .into_iter()
+            .map(|agent| agent.id)
+            .collect::<Vec<_>>();
+        names.push(format!("acp({})", ids.join(",")));
+        registry = registry.with(Arc::new(acp));
+    }
+    Ok(Drivers {
+        registry,
+        names,
+        antigravity_routing,
+    })
+}
+
+fn build_acp(
+    section: &AcpSection,
+    antigravity: &AntigravitySection,
+    home: &Path,
+    supervisor: &Supervisor,
+) -> anyhow::Result<Option<AcpDriver>> {
+    let default_presets = [ANTIGRAVITY_ID.to_owned()];
+    let presets = section.agents.as_deref().unwrap_or(&default_presets);
+    let node = section
+        .node
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("node"));
+    let prefix = section.prefix.clone().unwrap_or_else(|| home.join("acp"));
+    // A custom entry with a preset's id replaces that preset (as before), so
+    // the preset is not built at all (no agy home is made for it). Two custom
+    // entries with one id: the last wins (as before). Both are logged.
+    let mut custom_ids = HashSet::new();
+    for custom in &section.custom {
+        if !custom_ids.insert(custom.id.as_str()) {
+            tracing::warn!(
+                agent = %custom.id,
+                "[[acp.custom]] id is used more than once; the last entry wins"
+            );
+        }
+    }
+    let mut agents = Vec::new();
+    let mut uses_node = false;
+    for preset in presets {
+        if preset == ANTIGRAVITY_ID && !antigravity.enabled {
+            continue;
+        }
+        let known = [CLAUDE_ACP_ID, CODEX_ACP_ID, ANTIGRAVITY_ID].contains(&preset.as_str());
+        if known && custom_ids.contains(preset.as_str()) {
+            tracing::warn!(
+                agent = %preset,
+                "[[acp.custom]] replaces the preset of the same id; the preset's launch settings do not apply"
+            );
+            continue;
+        }
+        agents.push(match preset.as_str() {
+            CLAUDE_ACP_ID => {
+                uses_node = true;
+                AcpAgentConfig::claude_acp(&node, &prefix)
+            }
+            CODEX_ACP_ID => {
+                uses_node = true;
+                AcpAgentConfig::codex_acp(&node, &prefix)
+            }
+            ANTIGRAVITY_ID => build_antigravity(antigravity, home).with_antigravity_registration(
+                if section.agents.is_none() {
+                    AntigravityPreset::AutoRegistered
+                } else {
+                    AntigravityPreset::Explicit
+                },
+            ),
+            other => bail!(
+                "unknown ACP preset `{other}` in [acp].agents (known: {CLAUDE_ACP_ID}, {CODEX_ACP_ID}, \
+                 {ANTIGRAVITY_ID}; use [[acp.custom]] for others)"
+            ),
+        });
+    }
+    for custom in &section.custom {
+        let mut agent = AcpAgentConfig::new(custom.id.as_str(), &custom.command)
+            .args(custom.args.iter().map(String::as_str));
+        if let Some(name) = &custom.display_name {
+            agent = agent.display_name(name);
+        }
+        for (key, value) in &custom.env {
+            agent = agent.env(key, value);
+        }
+        agents.push(agent);
+    }
+    if agents.is_empty() {
+        return Ok(None);
+    }
+    let mut default_agent = section
+        .default_agent
+        .as_deref()
+        .filter(|&id| id != ANTIGRAVITY_ID || antigravity.enabled || custom_ids.contains(id));
+    if let Some(default) = default_agent {
+        let configured = agents.iter().find(|agent| agent.id == default);
+        if configured.is_some_and(|agent| {
+            agent.antigravity_preset == Some(AntigravityPreset::AutoRegistered)
+        }) {
+            tracing::warn!(
+                agent = default,
+                "Ignoring [acp].default_agent: list Antigravity in [acp].agents to make it the default"
+            );
+            default_agent = None;
+        } else if configured.is_none() {
+            if section.agents.is_none() && section.custom.is_empty() {
+                tracing::warn!(
+                    agent = default,
+                    "Ignoring [acp].default_agent: the ACP agent is not configured"
+                );
+                default_agent = None;
+            } else {
+                bail!("[acp].default_agent `{default}` is not among the configured ACP agents");
+            }
+        }
+    }
+    if uses_node {
+        warn_if_unresolvable("acp node", &node);
+    }
+
+    let mut config = AcpDriverConfig::default();
+    config.agents = agents;
+    config.default_agent = default_agent.map(Into::into);
+    config.supervisor = Some(supervisor.clone());
+    Ok(Some(AcpDriver::new(config)))
+}
+
+fn build_antigravity(section: &AntigravitySection, home: &Path) -> AcpAgentConfig {
+    let agy = section
+        .binary
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("agy"));
+    let gemini_dir = match agy_home(home, false) {
+        Ok(dir) => dir,
+        Err(error) => {
+            tracing::warn!(driver = ANTIGRAVITY_ID, error = %format!("{error:#}"), "Antigravity is unavailable: unsafe home");
+            let mut agent = AcpAgentConfig::antigravity(agy, home, "", None, section.telemetry);
+            agent.unavailable_reason = Some(
+                "Antigravity needs a real UTF-8 directory at $FLEET_HOME/acp/antigravity"
+                    .to_owned(),
+            );
+            return agent;
+        }
+    };
+    let available = resolves_with(&agy, |path| {
+        path.is_file() && fs::access(path, Access::EXEC_OK).is_ok()
+    });
+    let routed = agy_home(home, true)
+        .inspect_err(|error| {
+            tracing::warn!(error = %format!("{error:#}"), "Antigravity endpoint routing is off");
+        })
+        .ok();
+    let mut agent =
+        AcpAgentConfig::antigravity(agy, home, &gemini_dir, routed.as_deref(), section.telemetry);
+    if !available {
+        tracing::warn!(
+            driver = ANTIGRAVITY_ID,
+            binary = %agent.command.display(),
+            "Antigravity is unavailable: agy was not found or is not executable"
+        );
+        agent.unavailable_reason =
+            Some("agy executable not found; install agy and restart fleetd".to_owned());
+    }
+    agent
+}
+
+/// Fleet's own agy home, `$FLEET_HOME/acp/antigravity[-routed]`: conversations and
+/// settings stay out of the person's `~/.gemini` (the sign-in is shared).
+/// Each level, `agy`'s app-data subfolder included, is created without
+/// following a symlink, so nothing is made outside `$FLEET_HOME`; a symlink,
+/// a file, or a path that is not UTF-8 (it is passed as an argument string)
+/// is refused. Returns the `--gemini-dir` folder.
+fn agy_home(home: &Path, routed: bool) -> anyhow::Result<String> {
+    if home.to_str().is_none() {
+        bail!("the agy home is not UTF-8");
+    }
+    let profile = if routed {
+        "antigravity-routed"
+    } else {
+        ANTIGRAVITY_ID
+    };
+    let mut dir = fleet_harness_acp::checked_fleet_home(home).map_err(anyhow::Error::msg)?;
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    let mut parent =
+        fs::open(&dir, flags | OFlags::NOFOLLOW, Mode::empty()).context("opening FLEET_HOME")?;
+    for part in ["acp", profile, ANTIGRAVITY_APP_DATA_DIR] {
+        dir.push(part);
+        fleet_harness_acp::private_level(&dir).map_err(|e| anyhow::anyhow!("the agy home: {e}"))?;
+        parent = fs::openat(&parent, part, flags | OFlags::NOFOLLOW, Mode::empty()).with_context(
+            || format!("opening the agy home {} as a real directory", dir.display()),
+        )?;
+    }
+    dir.pop();
+    let path = dir
+        .into_os_string()
+        .into_string()
+        .map_err(|path| anyhow::anyhow!("the agy home {} is not UTF-8", path.to_string_lossy()))?;
+    if routed {
+        gemini_settings(&parent).context("preparing the routed Antigravity settings")?;
+    }
+    Ok(path)
+}
+
+fn gemini_settings(dir: &rustix::fd::OwnedFd) -> anyhow::Result<()> {
+    const MAX_SETTINGS_BYTES: usize = 64 * 1024;
+    let name = "settings.json";
+    let flags = OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+    match fs::openat(
+        dir,
+        name,
+        flags | OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL,
+        Mode::RUSR | Mode::WUSR,
+    ) {
+        Ok(file) => std::fs::File::from(file).write_all(br#"{"modelProvider":"gemini"}"#)?,
+        Err(rustix::io::Errno::EXIST) => {
+            let file = std::fs::File::from(fs::openat(
+                dir,
+                name,
+                flags | OFlags::RDONLY,
+                Mode::empty(),
+            )?);
+            if !file.metadata()?.is_file() {
+                bail!("the routed Antigravity settings must be a regular file");
+            }
+            let mut bytes = Vec::new();
+            file.take(MAX_SETTINGS_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)?;
+            if bytes.len() > MAX_SETTINGS_BYTES {
+                bail!("the routed Antigravity settings exceed 64 KiB");
+            }
+            let existing: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| {
+                anyhow::anyhow!("the routed Antigravity settings are not valid JSON")
+            })?;
+            if existing["modelProvider"].as_str() != Some("gemini") {
+                bail!("the routed Antigravity settings must set modelProvider to gemini");
+            }
+        }
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
+
+/// Whether `binary` names an existing file (paths) or is found on `PATH`
+/// (bare names).
+pub(crate) fn resolves(binary: &Path) -> bool {
+    resolves_with(binary, Path::is_file)
+}
+
+fn resolves_with(binary: &Path, accepts: impl Fn(&Path) -> bool) -> bool {
+    if binary.components().count() > 1 || binary.is_absolute() {
+        return accepts(binary);
+    }
+    std::env::var_os("PATH")
+        .is_some_and(|path| std::env::split_paths(&path).any(|dir| accepts(&dir.join(binary))))
+}
+
+fn warn_if_unresolvable(what: &str, binary: &Path) {
+    if !resolves(binary) {
+        warn_missing_binary(what, binary);
+    }
+}
+
+fn warn_missing_binary(what: &str, binary: &Path) {
+    tracing::warn!(
+        driver = what,
+        binary = %binary.display(),
+        "binary not found; sessions for this harness will fail to start until it is installed"
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::test_tempdir as tempfile;
+    use fleet_harness::HarnessDriver;
+
+    use super::*;
+
+    fn parse(text: &str) -> anyhow::Result<FileConfig> {
+        FileConfig::parse(text, Path::new("test.toml"))
+    }
+
+    #[test]
+    fn the_codex_initialize_bound_is_the_default_unless_overridden_with_whole_seconds() {
+        let default = Duration::from_secs(30);
+        assert_eq!(codex_initialize_timeout(default, None), default);
+        assert_eq!(
+            codex_initialize_timeout(default, Some("120")),
+            Duration::from_secs(120)
+        );
+        assert_eq!(codex_initialize_timeout(default, Some("0")), default);
+        assert_eq!(codex_initialize_timeout(default, Some("soon")), default);
+        assert_eq!(
+            codex_initialize_timeout(default, Some("18446744073709551615")),
+            default
+        );
+    }
+
+    #[test]
+    fn empty_file_is_the_default_configuration() {
+        let cfg = parse("").unwrap();
+        assert!(cfg.claude.enabled && cfg.codex.enabled);
+        assert!(cfg.acp.agents.is_none());
+        assert!(cfg.antigravity.enabled);
+        assert!(cfg.routing().antigravity_account_proxy.is_none());
+        assert!(cfg.routing().antigravity_quota_proxy.is_none());
+        assert!(!cfg.antigravity.telemetry);
+        assert_eq!(cfg.daemon, DaemonConfig::default());
+    }
+
+    #[test]
+    fn antigravity_launch_policies_are_independent_of_registration() {
+        let default = parse("").unwrap().daemon_config();
+        assert!(default.antigravity_delegates);
+        assert!(default.antigravity_auto_resume);
+
+        let configured = parse("[antigravity]\ndelegates = false\nauto_resume = false")
+            .unwrap()
+            .daemon_config();
+        assert!(!configured.antigravity_delegates);
+        assert!(!configured.antigravity_auto_resume);
+    }
+
+    #[test]
+    fn antigravity_agent_list_and_switch() {
+        let home = tempfile::tempdir().unwrap();
+        let supervisor = Supervisor::new();
+        for (text, expected, default) in [
+            ("[acp]", &[ANTIGRAVITY_ID][..], None),
+            ("[acp]\nagents = []", &[][..], None),
+            (
+                "[acp]\nagents = ['claude-acp']",
+                &[CLAUDE_ACP_ID][..],
+                Some(CLAUDE_ACP_ID),
+            ),
+            ("[antigravity]\nenabled = false", &[][..], None),
+            (
+                "[acp]\nagents = ['claude-acp', 'antigravity']\ndefault_agent = 'antigravity'\n\
+                 [antigravity]\nenabled = false",
+                &[CLAUDE_ACP_ID][..],
+                Some(CLAUDE_ACP_ID),
+            ),
+            (
+                "[acp]\nagents = ['antigravity']",
+                &[ANTIGRAVITY_ID][..],
+                Some(ANTIGRAVITY_ID),
+            ),
+            (
+                "[acp]\nagents = ['antigravity']\ndefault_agent = 'antigravity'",
+                &[ANTIGRAVITY_ID][..],
+                Some(ANTIGRAVITY_ID),
+            ),
+        ] {
+            let cfg = parse(text).unwrap();
+            let driver = build_acp(&cfg.acp, &cfg.antigravity, home.path(), &supervisor).unwrap();
+            assert_eq!(driver.is_some(), !expected.is_empty(), "{text}");
+            let agents = driver.as_ref().map_or_else(Vec::new, HarnessDriver::agents);
+            assert_eq!(
+                agents
+                    .iter()
+                    .map(|agent| agent.id.as_str())
+                    .collect::<Vec<_>>(),
+                expected,
+                "{text}"
+            );
+            assert_eq!(
+                driver
+                    .as_ref()
+                    .and_then(HarnessDriver::default_agent)
+                    .as_deref(),
+                default,
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_custom_antigravity_replaces_the_default_preset() {
+        let home = tempfile::tempdir().unwrap();
+        for switch in ["", "[antigravity]\nenabled = false"] {
+            let cfg = parse(&format!(
+                "[[acp.custom]]\nid = 'antigravity'\ncommand = 'custom-bridge'\n\
+                 display_name = 'Custom bridge'\n{switch}"
+            ))
+            .unwrap();
+            let driver = build_acp(&cfg.acp, &cfg.antigravity, home.path(), &Supervisor::new())
+                .unwrap()
+                .unwrap();
+            assert_eq!(driver.agents()[0].display_name, "Custom bridge");
+            assert_eq!(driver.default_agent().as_deref(), Some(ANTIGRAVITY_ID));
+            assert!(!home.path().join("acp/antigravity").exists());
+        }
+    }
+
+    #[test]
+    fn a_custom_only_configuration_keeps_its_implicit_acp_default() {
+        let home = tempfile::tempdir().unwrap();
+        let cfg = parse("[[acp.custom]]\nid = 'custom'\ncommand = 'custom-bridge'").unwrap();
+        let driver = build_acp(&cfg.acp, &cfg.antigravity, home.path(), &Supervisor::new())
+            .unwrap()
+            .unwrap();
+        assert!(
+            driver
+                .agents()
+                .iter()
+                .any(|agent| agent.id == ANTIGRAVITY_ID)
+        );
+        assert_eq!(driver.default_agent().as_deref(), Some("custom"));
+    }
+
+    #[test]
+    fn a_non_executable_antigravity_program_is_unavailable() {
+        let home = tempfile::tempdir().unwrap();
+        let binary = home.path().join("agy");
+        std::fs::write(&binary, "not executable").unwrap();
+        let mut cfg = parse("").unwrap();
+        cfg.antigravity.binary = Some(binary);
+        let driver = build_acp(&cfg.acp, &cfg.antigravity, home.path(), &Supervisor::new())
+            .unwrap()
+            .unwrap();
+        assert!(driver.agents()[0].unavailable_reason.is_some());
+    }
+
+    #[tokio::test]
+    async fn default_antigravity_home_must_be_a_real_utf8_directory() {
+        use fleet_core::model::HarnessKind;
+        use fleet_harness::{HarnessError, SessionSpec, sink::channel};
+        use std::os::unix::ffi::OsStringExt as _;
+
+        let cfg = parse("[antigravity]\nbinary = '/bin/false'").unwrap();
+        let supervisor = Supervisor::new();
+        let open = |home: &Path| build_acp(&cfg.acp, &cfg.antigravity, home, &supervisor);
+        let fresh = tempfile::tempdir().unwrap();
+        assert!(open(fresh.path()).unwrap().is_some());
+        assert!(
+            fresh
+                .path()
+                .join("acp/antigravity/antigravity-cli")
+                .is_dir()
+        );
+
+        let outside = tempfile::tempdir().unwrap();
+        for symlink in [false, true] {
+            let home = tempfile::tempdir().unwrap();
+            std::fs::create_dir(home.path().join("acp")).unwrap();
+            let invalid = home.path().join("acp/antigravity");
+            if symlink {
+                std::os::unix::fs::symlink(outside.path(), &invalid).unwrap();
+            } else {
+                std::fs::write(&invalid, "not a directory").unwrap();
+            }
+            let driver = open(home.path()).unwrap().unwrap();
+            assert!(driver.capabilities(Some(ANTIGRAVITY_ID)).resume);
+            assert!(
+                driver.agents()[0]
+                    .unavailable_reason
+                    .as_deref()
+                    .is_some_and(|reason| reason.contains("real UTF-8 directory"))
+            );
+            let mut spec = SessionSpec::new(
+                fleet_core::SessionId::new(),
+                HarnessKind::Acp,
+                home.path().into(),
+            );
+            spec.harness.agent = Some(ANTIGRAVITY_ID.into());
+            let (sink, _stream) = channel(1);
+            let result = driver.open(spec, sink).await;
+            assert!(
+                matches!(result, Err(HarnessError::Unavailable(reason)) if reason.contains("real UTF-8 directory"))
+            );
+            assert_eq!(supervisor.live_count(), 0);
+            assert!(!outside.path().join("antigravity-cli").exists());
+        }
+
+        let invalid = fresh.path().join(std::ffi::OsString::from_vec(vec![0xff]));
+        assert_eq!(
+            agy_home(&invalid, false).unwrap_err().to_string(),
+            "the agy home is not UTF-8"
+        );
+        let driver = open(&invalid).unwrap().unwrap();
+        assert!(
+            driver.agents()[0]
+                .unavailable_reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("real UTF-8 directory"))
+        );
+    }
+
+    #[test]
+    fn antigravity_launch_disables_telemetry_when_the_setting_is_omitted() {
+        let home = tempfile::tempdir().unwrap();
+        for config in [
+            "[acp]\nagents = [\"antigravity\"]",
+            "[acp]\nagents = [\"antigravity\"]\n[antigravity]",
+        ] {
+            let cfg = parse(config).unwrap();
+            let driver = build_acp(&cfg.acp, &cfg.antigravity, home.path(), &Supervisor::new())
+                .unwrap()
+                .expect("the Antigravity preset is enabled");
+            assert!(
+                format!("{driver:?}").contains(r#""--disable-telemetry""#),
+                "the launch must include --disable-telemetry for {config:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn antigravity_spawn_with_the_real_build_guard_excludes_forbidden_environment() {
+        use fleet_core::SessionId;
+        use fleet_core::model::HarnessKind;
+        use fleet_harness::SessionSpec;
+        use fleet_proc::EnvPolicy;
+
+        let home = tempfile::tempdir().unwrap();
+        let cfg = parse("[acp]\nagents = [\"antigravity\"]").unwrap();
+        let native_home = agy_home(home.path(), false).unwrap();
+        let preset = AcpAgentConfig::antigravity(
+            "unused-test-binary",
+            home.path(),
+            &native_home,
+            None,
+            cfg.antigravity.telemetry,
+        );
+        let mut spec = SessionSpec::new(SessionId::new(), HarnessKind::Acp, home.path().into());
+        spec.harness.agent = Some(ANTIGRAVITY_ID.into());
+        spec.env = crate::build_guard::prepare(home.path(), &cfg.agents.build).unwrap();
+        assert!(spec.env.iter().any(|(name, value)| {
+            name == "PATH"
+                && value
+                    .as_ref()
+                    .and_then(|path| std::env::split_paths(path).next())
+                    .is_some_and(|bin| bin == home.path().join("build-guard/bin"))
+        }));
+        let expected =
+            spec.env
+                .iter()
+                .fold(EnvPolicy::clean(), |policy, (name, value)| match value {
+                    Some(_)
+                        if name == "BROWSER"
+                            || ["SSH_", "AGY_", "GOOGLE_", "GEMINI_"]
+                                .iter()
+                                .any(|prefix| name.starts_with(prefix)) =>
+                    {
+                        policy
+                    }
+                    Some(value) => policy.set(name, value),
+                    None => policy.remove(name),
+                });
+        let actual = fleet_harness_acp::spawn_env_for_test(&preset, &spec).unwrap();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn antigravity_gemini_settings_are_only_in_the_routed_home() {
+        let cfg = parse(
+            r#"[acp]
+            agents = ["antigravity"]
+            [antigravity]
+            account_proxy = "cpa"
+        "#,
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.routing().antigravity_account_proxy.as_deref(),
+            Some("cpa")
+        );
+        let home = tempfile::tempdir().unwrap();
+        build_acp(&cfg.acp, &cfg.antigravity, home.path(), &Supervisor::new()).unwrap();
+        let settings = |profile| {
+            home.path()
+                .join("acp")
+                .join(profile)
+                .join(ANTIGRAVITY_APP_DATA_DIR)
+                .join("settings.json")
+        };
+        assert!(!settings(ANTIGRAVITY_ID).exists());
+        let routed = std::fs::read(settings("antigravity-routed")).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&routed).unwrap(),
+            serde_json::json!({"modelProvider": "gemini"})
+        );
+    }
+
+    #[test]
+    fn antigravity_routed_settings_refuse_a_symlink() {
+        let home = tempfile::tempdir().unwrap();
+        let settings_dir = home.path().join("acp/antigravity-routed/antigravity-cli");
+        std::fs::create_dir_all(&settings_dir).unwrap();
+        let external = home.path().join("outside-routed-home.json");
+        let contents = br#"{"modelProvider":"gemini","keep":true}"#;
+        std::fs::write(&external, contents).unwrap();
+        std::os::unix::fs::symlink(&external, settings_dir.join("settings.json")).unwrap();
+        assert!(agy_home(home.path(), true).is_err());
+        assert_eq!(std::fs::read(external).unwrap(), contents);
+    }
+
+    #[test]
+    fn full_file_maps_onto_sections() {
+        let cfg = parse(
+            r#"
+            [daemon]
+            git_budget = 3
+            [claude]
+            binary = "/opt/claude"
+            extra_args = ["--effort", "low"]
+            setting_sources = ["project", "local"]
+            [acp]
+            node = "/usr/bin/node"
+            agents = ["claude-acp"]
+            default_agent = "claude-acp"
+            [[acp.custom]]
+            id = "mine"
+            command = "/bin/mine"
+            args = ["--acp"]
+            env = { A = "1" }
+            [codex]
+            enabled = false
+            "#,
+        )
+        .unwrap();
+        assert_eq!(cfg.daemon.git_budget, 3);
+        assert_eq!(cfg.claude.binary.as_deref(), Some(Path::new("/opt/claude")));
+        assert_eq!(
+            cfg.claude.setting_sources(),
+            Some("project,local".parse().unwrap())
+        );
+        assert_eq!(
+            cfg.daemon_config().claude_setting_sources,
+            cfg.claude.setting_sources()
+        );
+        assert_eq!(cfg.acp.custom[0].env["A"], "1");
+        assert!(!cfg.codex.enabled);
+    }
+
+    #[test]
+    fn routing_sections_map_onto_the_kernel_config() {
+        let cfg = parse(
+            r#"
+            [[endpoints]]
+            name = "gw"
+            api = "anthropic"
+            base_url = "https://llm.example.com"
+            via = "direct"
+            auth = { kind = "bearer", secret = "env:GW_KEY" }
+            [[account_proxy]]
+            name = "cpa"
+            url = "http://127.0.0.1:8317"
+            client_key = "env:CPA_KEY"
+            [claude]
+            account_proxy = "cpa"
+            [codex]
+            endpoint = "gw"
+            "#,
+        )
+        .unwrap();
+        let routing = cfg.routing();
+        assert_eq!(routing.endpoints[0].name, "gw");
+        assert!(routing.account_proxies[0].keep_chat_on_one_account);
+        assert_eq!(routing.claude_account_proxy.as_deref(), Some("cpa"));
+        assert_eq!(routing.defaults.codex.as_deref(), Some("gw"));
+        assert!(routing.defaults.claude.is_none());
+    }
+
+    #[test]
+    fn gateway_request_limit_is_optional_and_maps_mib_to_bytes() {
+        assert_eq!(parse("").unwrap().routing().max_request_bytes, None);
+        let cfg = parse("[gateway]\nmax_request_mib = 24").unwrap();
+        assert_eq!(cfg.routing().max_request_bytes, Some(24 * 1024 * 1024));
+        let cfg = parse("[gateway]\nmax_request_mib = 0").unwrap();
+        assert_eq!(cfg.routing().max_request_bytes, Some(0));
+        let cfg = parse("[gateway]\nmax_request_mib = 18446744073709551615").unwrap();
+        assert_eq!(cfg.routing().max_request_bytes, Some(usize::MAX));
+    }
+
+    /// An `[[account_proxy]]` written before the connection was manageable
+    /// through the API still works, read-only, with the same profile ids.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_old_account_proxy_section_is_a_read_only_connection() {
+        use fleet_core::model::HarnessKind;
+        use fleet_daemon::ctx::RequestCtx;
+        use fleet_daemon::endpoints::config_profile_id;
+        use fleet_protocol::error::ErrorCode;
+        use fleet_protocol::request::RequestBody;
+        use fleet_protocol::response::ResponseBody;
+        use fleet_protocol::routing::EndpointSource;
+
+        let cfg = parse(
+            r#"
+            [[account_proxy]]
+            name = "cpa"
+            url = "http://127.0.0.1:8317"
+            client_key = "env:CPA_KEY"
+            [claude]
+            account_proxy = "cpa"
+            "#,
+        )
+        .unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let kernel = fleet_daemon::Kernel::open_with(
+            fleet_daemon::Paths::new(home.path()),
+            cfg.daemon_config(),
+            fleet_daemon::DriverRegistry::new(),
+            fleet_proc::Supervisor::new(),
+            cfg.routing(),
+        )
+        .await
+        .unwrap();
+        let call = async |body| kernel.handle(&RequestCtx::internal(), body).await;
+
+        let Ok(ResponseBody::AccountProxy(Some(proxy))) = call(RequestBody::GetAccountProxy).await
+        else {
+            panic!("expected the config connection")
+        };
+        assert_eq!(proxy.name, "cpa");
+        assert_eq!(proxy.url, "http://127.0.0.1:8317");
+        assert_eq!(
+            proxy.key.as_ref().map(|k| k.0.as_str()),
+            Some("env:CPA_KEY")
+        );
+        assert_eq!(proxy.source, EndpointSource::Config);
+        assert_eq!(proxy.routes, [HarnessKind::Claude]);
+        assert_eq!(proxy.check, None, "opening the daemon asks nobody");
+
+        let Ok(ResponseBody::Endpoints(list)) = call(RequestBody::ListEndpoints).await else {
+            panic!("expected Endpoints")
+        };
+        let id_of = |name: &str| {
+            list.iter()
+                .find(|e| e.profile.name == name)
+                .map(|e| e.profile.id)
+        };
+        for name in ["cpa-claude", "cpa-codex", "cpa-chat"] {
+            assert_eq!(id_of(name), Some(config_profile_id(name)), "{name}");
+        }
+        assert_eq!(list.len(), 3);
+        assert!(list.iter().all(|e| e.source == EndpointSource::Config));
+
+        // Refused before any check, so nothing here touches the network.
+        for body in [
+            RequestBody::SetAccountProxy {
+                url: "http://127.0.0.1:1".to_owned(),
+                key: None,
+            },
+            RequestBody::RemoveAccountProxy,
+        ] {
+            let err = call(body).await.unwrap_err();
+            assert_eq!(err.code, ErrorCode::InvalidRequest, "{}", err.message);
+            assert!(err.message.contains("config.toml"), "{}", err.message);
+        }
+        kernel.shutdown().await;
+    }
+
+    #[test]
+    fn setting_sources_tell_an_absent_key_from_an_empty_list() {
+        let absent = parse("[claude]\nenabled = true").unwrap();
+        assert_eq!(absent.claude.setting_sources(), None);
+        assert_eq!(absent.daemon_config().claude_setting_sources, None);
+        let empty = parse("[claude]\nsetting_sources = []").unwrap();
+        assert_eq!(empty.claude.setting_sources(), Some(SettingSources::NONE));
+        assert!(parse("[claude]\nsetting_sources = [\"team\"]").is_err());
+    }
+
+    #[test]
+    fn agent_limits_parse_in_their_units_and_out_of_bounds_ones_are_named() {
+        use fleet_core::limits::LimitKey;
+        let cfg = parse(
+            "[daemon.limits]\nmax_tree_concurrency = 16\nsend_message_interval = 500\nmax_prompt_bytes = 131072",
+        )
+        .unwrap();
+        let mut limits = cfg.daemon_config().limits;
+        assert_eq!(limits.configured(LimitKey::MaxTreeConcurrency), 16);
+        assert_eq!(limits.configured(LimitKey::SendMessageInterval), 500);
+        assert_eq!(limits.configured(LimitKey::MaxPromptBytes), 131_072);
+        assert_eq!(limits.clamp_to_bounds(), []);
+        assert_eq!(
+            parse("").unwrap().daemon_config().limits.clamp_to_bounds(),
+            []
+        );
+
+        // What fleetd does at start: values outside their bounds are brought
+        // to the nearest bound, each named in a warning.
+        let wild = parse(
+            "[daemon.limits]\nmax_tree_concurrency = 9999\nmax_delegation_depth = 99\n\
+             send_message_interval = 0\nnotice_quiet = 99999999999",
+        )
+        .unwrap();
+        let mut limits = wild.daemon_config().limits;
+        let named: Vec<String> = limits
+            .clamp_to_bounds()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(
+            named,
+            [
+                "max_delegation_depth 99 is above its bounds; using 32",
+                "max_tree_concurrency 9999 is above its bounds; using 1024",
+                "send_message_interval 0 ms is below its bounds; using 100 ms",
+                "notice_quiet 99999999999 ms is above its bounds; using 1 min",
+            ]
+        );
+        assert_eq!(limits.configured(LimitKey::SendMessageInterval), 100);
+    }
+
+    #[test]
+    fn unknown_keys_are_rejected() {
+        assert!(parse("[claude]\nbinry = \"x\"").is_err());
+        assert!(parse("[nope]\nx = 1").is_err());
+    }
+
+    #[tokio::test]
+    async fn drivers_follow_the_config() {
+        let sup = Supervisor::new();
+        let cfg = parse(
+            "[codex]\nenabled = false\n[acp]\nagents = [\"claude-acp\"]\ndefault_agent = \"claude-acp\"",
+        )
+        .unwrap();
+        let drivers = build_drivers(
+            &cfg,
+            Path::new("/tmp/fleet-home"),
+            &sup,
+            &fleet_proc::SweepReport::default(),
+        )
+        .unwrap();
+        // fake + claude + acp (codex is disabled).
+        assert_eq!(drivers.registry.iter().count(), 3, "{:?}", drivers.names);
+    }
+
+    /// The Codex driver gets the sweep's unknown flag for a damaged registry
+    /// and for an unknown app-server record, and only then, from the report
+    /// that startup hands to `build_drivers`. Fake reports.
+    #[test]
+    fn a_damaged_registry_or_an_unknown_app_server_keeps_codex_waiting() {
+        let section = parse("").unwrap().codex;
+        let home = Path::new("/tmp/fleet-home");
+        let unknown = |label: &str| fleet_proc::SweepReport {
+            incomplete: vec![fleet_proc::Incomplete {
+                record: fleet_proc::OrphanRecord {
+                    pid: 500,
+                    pgid: 500,
+                    start_time: None,
+                    label: label.into(),
+                    program: "codex".into(),
+                    spawned_at: 0,
+                },
+                why: "no recorded start time",
+            }],
+            ..fleet_proc::SweepReport::default()
+        };
+        let damaged = fleet_proc::SweepReport {
+            registry_problem: Some("it cannot be parsed".into()),
+            ..fleet_proc::SweepReport::default()
+        };
+        assert!(codex_config(&section, home, &damaged).swept_unknown);
+        let app_server = unknown(fleet_harness_codex::APP_SERVER_LABEL);
+        assert!(codex_config(&section, home, &app_server).swept_unknown);
+        assert!(!codex_config(&section, home, &unknown("claude")).swept_unknown);
+        let clear = fleet_proc::SweepReport::default();
+        assert!(!codex_config(&section, home, &clear).swept_unknown);
+    }
+
+    #[tokio::test]
+    async fn bad_acp_config_is_an_error() {
+        let sup = Supervisor::new();
+        let home = Path::new("/tmp/fleet-home");
+        let preset = parse("[acp]\nagents = [\"nope\"]").unwrap();
+        assert!(build_drivers(&preset, home, &sup, &fleet_proc::SweepReport::default()).is_err());
+        let default = parse("[acp]\nagents = [\"codex-acp\"]\ndefault_agent = \"x\"").unwrap();
+        assert!(build_drivers(&default, home, &sup, &fleet_proc::SweepReport::default()).is_err());
+    }
+
+    #[test]
+    fn bare_names_resolve_on_path_and_paths_must_exist() {
+        assert!(!resolves(Path::new("definitely-not-a-real-binary-xyz")));
+        assert!(!resolves(Path::new("/definitely/not/here")));
+        assert!(resolves(Path::new("/bin/sh")));
+    }
+
+    /// Gate item 5 (macOS): the agy home levels fleetd creates carry no ACL
+    /// entry inherited from `FLEET_HOME`, and are private.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn agy_home_levels_drop_inherited_acls() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let home = tempfile::tempdir().unwrap();
+        let ok = std::process::Command::new("/bin/chmod")
+            .args([
+                "+a",
+                "everyone allow list,search,file_inherit,directory_inherit",
+            ])
+            .arg(home.path())
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+        agy_home(home.path(), false).unwrap();
+        for level in ["acp", "acp/antigravity", "acp/antigravity/antigravity-cli"] {
+            let path = home.path().join(level);
+            let out = std::process::Command::new("/bin/ls")
+                .arg("-led")
+                .arg(&path)
+                .output()
+                .unwrap();
+            let lines = String::from_utf8_lossy(&out.stdout).lines().count();
+            assert_eq!(lines, 1, "{level} has no ACL entry");
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700, "{level}");
+        }
+    }
+
+    /// Gate re-check item 5: the home is checked before anything below it
+    /// is created: a group-writable home is refused and left untouched.
+    #[test]
+    fn agy_home_refuses_a_group_writable_home_before_creating() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let home = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o770)).unwrap();
+        let error = agy_home(home.path(), false).unwrap_err().to_string();
+        assert!(error.contains("writable by group or others"), "{error}");
+        assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 0);
+    }
+}

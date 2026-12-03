@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "type": "single-repo",
+  "repoPath": "@HOME@/.canopy/repos/beta-service",
+  "repos": [],
+  "owner": {
+    "type": "organization",
+    "organizationId": "org-1",
+    "projectId": "proj-1",
+    "instanceId": "inst-1",
+    "bindingGeneration": 1
+  }
+}

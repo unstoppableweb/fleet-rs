@@ -1,0 +1,5 @@
+---
+source: crates/fleet-protocol/tests/integration/wire.rs
+expression: "json(&ServerMessage::Challenge(Challenge\n{ nonce: fixed_nonce(), server_protocol: ProtocolRange::CURRENT }))"
+---
+{"type":"challenge","data":{"nonce":"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f","server_protocol":{"min":1,"max":1}}}

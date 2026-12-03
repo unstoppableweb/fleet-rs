@@ -1,0 +1,30 @@
+{
+  "jsonrpc": "2.0",
+  "method": "session/request_permission",
+  "params": {
+    "sessionId": "session-1",
+    "toolCall": {
+      "sessionUpdate": "tool_call",
+      "toolCallId": "tool-1",
+      "name": "run_command",
+      "args": {
+        "CommandLine": "printf ok",
+        "WaitMsBeforeAsync": 0,
+        "toolSummary": "Command summary"
+      },
+      "status": "pending",
+      "kind": "execute",
+      "title": "printf ok",
+      "rawInput": {
+        "CommandLine": "printf ok",
+        "WaitMsBeforeAsync": 0,
+        "toolSummary": "Command summary"
+      }
+    },
+    "options": [
+      { "optionId": "option-1", "name": "Allow once", "kind": "allow_once" },
+      { "optionId": "option-2", "name": "Deny once", "kind": "reject_once" }
+    ]
+  },
+  "id": "request-1"
+}

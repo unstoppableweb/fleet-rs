@@ -1,0 +1,2863 @@
+//! The kernel: owns every service and dispatches requests to them.
+//!
+//! Transport (sockets, handshake, subscriptions) lives in [`crate::server`];
+//! it calls [`Kernel::handle`] for every request that is not a
+//! connection-level method (ping, status, shutdown, subscribe/unsubscribe).
+
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
+
+use fleet_core::event::TurnInput;
+use fleet_core::model::{HarnessKind, HarnessRef, WorktreeState};
+use fleet_core::plugins::PluginSelection;
+use fleet_core::{SessionId, Timestamp, WorktreeId};
+use fleet_git::{GitRunner, RunnerConfig};
+#[cfg(not(feature = "test-support"))]
+use fleet_github::GhCli;
+use fleet_github::{Config as GithubConfig, Github};
+#[cfg(feature = "test-support")]
+use fleet_github::{StaticToken, TokenSource};
+use fleet_harness::HarnessDriver;
+use fleet_proc::Supervisor;
+use fleet_protocol::event::Epoch;
+use fleet_protocol::handshake::DaemonInfo;
+use fleet_protocol::request::RequestBody;
+use fleet_protocol::response::{
+    DaemonCounters, DaemonStatus, EarlierChild, HarnessAgentInfo, HarnessInfo, LeftoverReason,
+    McpHttpInfo, ResponseBody, RoutedCatalog, RoutedCatalogs, SessionDetail,
+};
+use fleet_store::broker_delivery::TransportProcess;
+use fleet_store::{Store, StoreConfig};
+use tokio_util::sync::CancellationToken;
+
+use crate::attachments::{Attachments, Resolved};
+use crate::broker::Broker;
+use crate::bus::{BusConfig, EventBus};
+use crate::catalog_events::CatalogEvents;
+use crate::config::{DaemonConfig, Paths};
+use crate::ctx::{Caller, RequestCtx};
+use crate::endpoints::{EndpointService, RoutingConfig};
+use crate::error::{ServiceError, ServiceResult};
+use crate::import::ImportService;
+use crate::limits::{LimitChanges, LimitsService};
+use crate::mcp_servers::McpServerService;
+use crate::on_restart::OnRestartService;
+use crate::plugins::{PluginService, SelectionChange};
+use crate::projects::ProjectService;
+use crate::reach::SendGuard;
+use crate::secrets::SecretStore;
+use crate::secrets::sealed::SealedVault;
+use crate::secrets::vault::FileVault;
+use crate::sessions::SessionManager;
+use crate::setting_sources::SettingSourcesService;
+use crate::watch_source::{FsWatchSource, WatchSource};
+use crate::worktrees::WorktreeService;
+
+/// Harness drivers by family. Built by the binary (which knows the concrete
+/// adapters) so the kernel stays adapter-agnostic and testable with the fake
+/// harness.
+#[derive(Clone, Default)]
+pub struct DriverRegistry {
+    drivers: HashMap<HarnessKind, Arc<dyn HarnessDriver>>,
+}
+
+impl DriverRegistry {
+    /// An empty registry.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers (or replaces) the driver for its family.
+    #[must_use]
+    pub fn with(mut self, driver: Arc<dyn HarnessDriver>) -> Self {
+        self.drivers.insert(driver.kind(), driver);
+        self
+    }
+
+    /// The driver for `kind`.
+    #[must_use]
+    pub fn get(&self, kind: HarnessKind) -> Option<&Arc<dyn HarnessDriver>> {
+        self.drivers.get(&kind)
+    }
+
+    /// Every registered driver.
+    pub fn iter(&self) -> impl Iterator<Item = &Arc<dyn HarnessDriver>> {
+        self.drivers.values()
+    }
+}
+
+impl fmt::Debug for DriverRegistry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.drivers.keys()).finish()
+    }
+}
+
+/// Shared dependencies handed to every service. Cheap to clone.
+#[derive(Debug, Clone)]
+pub struct Deps {
+    /// On-disk layout.
+    pub paths: Arc<Paths>,
+    /// Kernel configuration.
+    pub config: Arc<DaemonConfig>,
+    /// Persistence.
+    pub store: Store,
+    /// Event bus.
+    pub bus: EventBus,
+    /// Shared GitHub pull-request poller and its cached read model.
+    pub github: crate::github::Service,
+    /// Git execution.
+    pub git: GitRunner,
+    /// Child process supervision (shared with harness drivers).
+    pub supervisor: Supervisor,
+    /// Cancelled when the daemon shuts down.
+    pub shutdown: CancellationToken,
+    /// Endpoint profiles, secrets, and the loopback gateway's session routes.
+    pub endpoints: Arc<EndpointService>,
+    /// Managed MCP server configurations and fleet-owned credential slots.
+    pub mcp_servers: Arc<McpServerService>,
+    /// Canopy account and sealed sign-in credentials.
+    pub canopy: Arc<crate::canopy::CanopyService>,
+    /// The plugin catalog and the materialization of plugin selections.
+    pub plugins: Arc<PluginService>,
+    /// Where Claude Code sessions read settings from, resolved per launch.
+    pub setting_sources: Arc<SettingSourcesService>,
+    /// The agent limits in force (stored, else `config.toml`, else the
+    /// default). Read them here, never from `config.limits`.
+    pub limits: Arc<LimitsService>,
+    /// What the next daemon start does with interrupted sessions.
+    pub on_restart: Arc<OnRestartService>,
+    /// Whether a turn that fails on a usage limit gets a resume scheduled.
+    pub usage_resume: Arc<crate::usage_resume::UsageResumeService>,
+    pub(crate) clock: Arc<dyn crate::scheduled::Clock>,
+    /// Where catalog changes are announced (coalesced; see `catalog_events`).
+    pub catalogs: CatalogEvents,
+    /// Where the worktree service gets its filesystem watchers from: the OS
+    /// watcher, or in tests a channel (see [`crate::watch_source`]).
+    pub watch_source: Arc<dyn WatchSource>,
+    /// Session credentials and which harness process serves which session
+    /// (who is calling; ARCHITECTURE §4 "Callers").
+    pub credentials: Arc<crate::credentials::Credentials>,
+    /// Per-run secret for fleetd's in-process Remote Control host.
+    pub remote_secret: Arc<fleet_protocol::handshake::RemoteSecret>,
+}
+
+impl Deps {
+    async fn stop_before_sessions(&self) {
+        self.shutdown.cancel();
+        // Watchers still proving their stream (up to 30 s under load) would
+        // hold the runtime's shutdown: let them go.
+        self.watch_source.stop_probing();
+        if let Some(auth) = self.mcp_servers.auth() {
+            auth.shutdown().await;
+        }
+        self.canopy.shutdown().await;
+    }
+}
+
+async fn close_store(store: &Store) {
+    if let Err(e) = store.clone().close().await
+        && !matches!(e, fleet_store::StoreError::Closed)
+    {
+        tracing::warn!(error = %e, "store close on shutdown failed");
+    }
+}
+
+/// What [`Kernel::open_inner`] takes from the OS in a release and from a test
+/// in the daemon's own tests.
+struct Seams {
+    restart_children_gone: Option<HashSet<TransportProcess>>,
+    watch_source: Arc<dyn WatchSource>,
+    github: Option<Github>,
+    clock: Arc<dyn crate::scheduled::Clock>,
+    previous_children_gone: Option<bool>,
+    #[cfg(feature = "test-support")]
+    worktree_wait_observer: Option<Arc<tokio::sync::Notify>>,
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static LEGACY_BROKER_FIXTURE: ();
+}
+
+async fn recover_broker_delivery(
+    store: &Store,
+    restart_children_gone: Option<HashSet<TransportProcess>>,
+) -> ServiceResult<Option<uuid::Uuid>> {
+    use fleet_store::broker_delivery::cutover;
+
+    #[cfg(test)]
+    if LEGACY_BROKER_FIXTURE.try_with(|()| ()).is_ok()
+        && store.read(fleet_store::broker_delivery::activation).await?
+            == fleet_store::broker_delivery::Activation::Inactive
+    {
+        return Ok(None);
+    }
+
+    let import = cutover::activate_store(store).await?;
+    cutover::recover_launch_grants(store).await?;
+    cutover::recover_steers(store).await?;
+    let now = Timestamp::now();
+    let failed = if let Some(gone) = restart_children_gone {
+        cutover::recover_generations_after_restart(store, import, now, gone).await?
+    } else {
+        cutover::recover_generations(store, import, now).await?
+    };
+    cutover::recover_held_followups(store).await?;
+    for generation in failed {
+        tracing::error!(
+            ?generation,
+            "storage_error: delivery recovery did not commit"
+        );
+    }
+    Ok(Some(import))
+}
+
+/// The daemon kernel.
+#[derive(Debug)]
+pub struct Kernel {
+    /// Shared dependencies.
+    pub deps: Deps,
+    /// Projects.
+    pub projects: Arc<ProjectService>,
+    /// Worktrees.
+    pub worktrees: Arc<WorktreeService>,
+    /// Sessions.
+    pub sessions: Arc<SessionManager>,
+    /// The delegation broker and the fleet tool family.
+    pub broker: Arc<Broker>,
+    /// Import from other tools (Canopy).
+    pub imports: Arc<ImportService>,
+    /// Files attached to messages.
+    pub attachments: Attachments,
+    /// Messages sent to sessions at a due time.
+    pub scheduled: Arc<crate::scheduled::ScheduledSendService>,
+    /// What a caller may act on: its autonomy floor from its process tree
+    /// (session-credentials phase 04, ARCHITECTURE section 4 "Callers").
+    pub reach: Arc<crate::reach::Reach>,
+    drivers: DriverRegistry,
+    mcp_http: OnceLock<McpHttpInfo>,
+    /// What the restart sweep, and each read-only recheck after it, found
+    /// of an earlier fleetd run: see [`Leftovers`].
+    leftovers: parking_lot::RwLock<Leftovers>,
+    #[cfg(feature = "test-support")]
+    steer_test_gate: SteerTestGate,
+    restart_started: std::sync::atomic::AtomicBool,
+    started: Instant,
+    info: DaemonInfo,
+}
+
+/// A one-shot test gate for the direct steer authorization race.
+///
+/// It lets an integration test hold a caller after the kernel's first reach
+/// check, narrow its authority, and then release it to the actor's guard.
+#[cfg(feature = "test-support")]
+#[derive(Debug, Default)]
+struct SteerTestGate {
+    armed: std::sync::atomic::AtomicBool,
+    authorized: tokio::sync::Notify,
+    proceed: tokio::sync::Notify,
+}
+
+/// Clears a worktree's caller-owned draining mark on every exit path.
+struct ClearWorktreeDraining {
+    worktrees: Arc<WorktreeService>,
+    id: WorktreeId,
+}
+
+impl Drop for ClearWorktreeDraining {
+    fn drop(&mut self) {
+        let _ = self.worktrees.set_draining(self.id, false);
+    }
+}
+
+/// Removes, on a task of its own, the attachment folders of sessions that are
+/// gone (their row, or their worktree's) and uploads never sent for a day.
+fn sweep_attachments(attachments: &Attachments, store: &Store) {
+    let attachments = attachments.clone();
+    let store = store.clone();
+    tokio::spawn(async move {
+        let snapshot = attachments.sweep_snapshot().await;
+        let folders: Vec<_> = snapshot.iter().map(|(id, _)| *id).collect();
+        // Which of the sessions with a folder are gone, or their worktree
+        // is: one keyed lookup per folder. A folder made after this listing
+        // (a new session's) is not judged.
+        let gone = store
+            .read(move |conn| {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT 1 FROM sessions s WHERE s.id = ?1 \
+                     AND (s.worktree_id IS NULL \
+                          OR EXISTS (SELECT 1 FROM worktrees w WHERE w.id = s.worktree_id))",
+                )?;
+                let mut gone = HashSet::new();
+                for id in folders {
+                    if !stmt.exists([id.as_bytes().as_slice()])? {
+                        gone.insert(id);
+                    }
+                }
+                Ok(gone)
+            })
+            .await;
+        let gone = match gone {
+            Ok(gone) => gone,
+            Err(e) => {
+                tracing::warn!(error = %e, "attachment sweep skipped: sessions unreadable");
+                return;
+            }
+        };
+        let removed = attachments
+            .sweep(snapshot, move |id| !gone.contains(&id))
+            .await;
+        if removed > 0 {
+            tracing::info!(removed, "removed attachments of sessions that are gone");
+        }
+    });
+}
+
+fn default_github() -> Github {
+    #[cfg(feature = "test-support")]
+    {
+        Github::new(GithubConfig::default(), Arc::new(StaticToken(None)))
+    }
+    #[cfg(not(feature = "test-support"))]
+    {
+        Github::new(GithubConfig::default(), Arc::new(GhCli::new()))
+    }
+}
+
+/// Daemon tests never touch the real OS keychain.
+#[cfg(feature = "test-support")]
+fn test_vault_keys(config: DaemonConfig) -> DaemonConfig {
+    DaemonConfig {
+        vault_keys: crate::secrets::sealed::VaultKeys::Ephemeral,
+        ..config
+    }
+}
+
+/// What is known of an earlier fleetd run's processes (ARCHITECTURE §4,
+/// "Callers"). Nothing here is ever signalled.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Leftovers {
+    /// Some may still be alive: the server limits outside callers (no
+    /// person) while this holds.
+    may_be_alive: bool,
+    /// The `daemon_status.earlier_children` rows (bounded).
+    rows: Vec<EarlierChild>,
+    /// All of them, beyond the rows shown.
+    total: u64,
+    /// The registry could not be read or parsed (escaped, bounded).
+    registry_problem: Option<String>,
+}
+
+/// One consistent copy of `lock`, under one read guard.
+fn snapshot(lock: &parking_lot::RwLock<Leftovers>) -> Leftovers {
+    lock.read().clone()
+}
+
+/// The leftovers a sweep or recheck reports: survivors and records not
+/// proven gone, each with its reason, bounded for the status reply.
+fn leftovers_from(report: &fleet_proc::SweepReport) -> Leftovers {
+    let row = |rec: &fleet_proc::OrphanRecord, reason, why: Option<&str>| EarlierChild {
+        pid: rec.pid.to_string(),
+        program: rec.program.clone(),
+        label: rec.label.clone(),
+        start_time: rec.start_time,
+        spawned_at_ms: rec.spawned_at,
+        started_unix_secs: None,
+        reason,
+        why: why.map(str::to_owned),
+    };
+    // A survivor is listed by the processes that run now: the leader when
+    // it runs, else the live members of its group (a launcher that exited
+    // leaves its program running there), each with its own pid.
+    let spawned_at = |pgid: u32| {
+        report
+            .survivors
+            .iter()
+            .find(|rec| rec.pgid == pgid)
+            .map_or(0, |rec| rec.spawned_at)
+    };
+    let rows: Vec<EarlierChild> = report
+        .running
+        .iter()
+        .map(|p| EarlierChild {
+            pid: p.pid.to_string(),
+            program: p.program.clone(),
+            label: p.label.clone(),
+            start_time: Some(p.start_time),
+            spawned_at_ms: spawned_at(p.pgid),
+            started_unix_secs: fleet_proc::start_time_unix_secs(p.start_time),
+            reason: LeftoverReason::Survivor,
+            why: None,
+        })
+        .chain(
+            report
+                .incomplete
+                .iter()
+                .map(|i| row(&i.record, LeftoverReason::Unknown, Some(i.why))),
+        )
+        .collect();
+    Leftovers {
+        may_be_alive: report.may_be_alive(),
+        total: u64::try_from(rows.len()).unwrap_or(u64::MAX),
+        rows: bounded_earlier_children(rows),
+        registry_problem: report.registry_problem.as_deref().map(bounded_text),
+    }
+}
+
+/// The `daemon_status.earlier_children` rows: at most
+/// `EARLIER_CHILDREN_SHOWN`, each program and label escaped and cut to
+/// `EARLIER_CHILD_TEXT_BYTES`, so the rows stay far below the frame limit
+/// whatever the earlier run's registry file holds.
+fn bounded_earlier_children(children: Vec<EarlierChild>) -> Vec<EarlierChild> {
+    children
+        .into_iter()
+        .take(fleet_protocol::EARLIER_CHILDREN_SHOWN)
+        .map(|child| EarlierChild {
+            pid: bounded_text(&child.pid),
+            program: bounded_text(&child.program),
+            label: bounded_text(&child.label),
+            ..child
+        })
+        .collect()
+}
+
+/// `text` with control and other special characters escaped
+/// (`escape_debug`), cut at a character boundary to at most
+/// `EARLIER_CHILD_TEXT_BYTES`.
+fn bounded_text(text: &str) -> String {
+    let mut out = String::new();
+    for c in text.escape_debug() {
+        if out.len() + c.len_utf8() > fleet_protocol::EARLIER_CHILD_TEXT_BYTES {
+            break;
+        }
+        out.push(c);
+    }
+    out
+}
+
+impl Kernel {
+    /// Origin-scoped Remote Control state for fleetd's host adapter.
+    pub fn remote_control(&self) -> Arc<crate::canopy::remote::RemoteService> {
+        self.deps.canopy.remote_control()
+    }
+
+    /// Opens the store, builds services and starts their background work.
+    /// `supervisor` must be the same one the harness drivers spawn with.
+    pub async fn open(
+        paths: Paths,
+        config: DaemonConfig,
+        drivers: DriverRegistry,
+        supervisor: Supervisor,
+    ) -> ServiceResult<Arc<Self>> {
+        Self::open_with(paths, config, drivers, supervisor, RoutingConfig::default()).await
+    }
+
+    /// [`Kernel::open`] with the `[[endpoints]]` / `[[account_proxy]]` part of
+    /// `config.toml`.
+    ///
+    /// # Errors
+    ///
+    /// As `open`, plus `InvalidRequest` for an invalid routing configuration.
+    pub async fn open_with(
+        paths: Paths,
+        config: DaemonConfig,
+        drivers: DriverRegistry,
+        supervisor: Supervisor,
+        routing: RoutingConfig,
+    ) -> ServiceResult<Arc<Self>> {
+        Self::open_with_sweep(paths, config, drivers, supervisor, routing, None).await
+    }
+
+    /// Opens the kernel with exit proof from the read-only restart sweep.
+    pub async fn open_with_sweep(
+        paths: Paths,
+        config: DaemonConfig,
+        drivers: DriverRegistry,
+        supervisor: Supervisor,
+        routing: RoutingConfig,
+        sweep: Option<&fleet_proc::SweepReport>,
+    ) -> ServiceResult<Arc<Self>> {
+        Self::open_with_startup_evidence(paths, config, drivers, supervisor, routing, (sweep, None))
+            .await
+    }
+
+    /// Open under the daemon instance fence after its read-only orphan sweep.
+    ///
+    /// # Errors
+    /// As [`Kernel::open_with`].
+    pub async fn open_after_sweep(
+        paths: Paths,
+        config: DaemonConfig,
+        drivers: DriverRegistry,
+        supervisor: Supervisor,
+        routing: RoutingConfig,
+        sweep: &fleet_proc::SweepReport,
+        _instance: &crate::server::InstanceLock,
+    ) -> ServiceResult<Arc<Self>> {
+        let gone = sweep
+            .gone
+            .iter()
+            .map(|&(pid, start_time)| TransportProcess { pid, start_time });
+        Self::open_with_startup_evidence(
+            paths,
+            config,
+            drivers,
+            supervisor,
+            routing,
+            (Some(sweep), Some(gone.collect())),
+        )
+        .await
+    }
+
+    async fn open_with_startup_evidence(
+        paths: Paths,
+        config: DaemonConfig,
+        drivers: DriverRegistry,
+        supervisor: Supervisor,
+        routing: RoutingConfig,
+        (sweep, restart_children_gone): (
+            Option<&fleet_proc::SweepReport>,
+            Option<HashSet<TransportProcess>>,
+        ),
+    ) -> ServiceResult<Arc<Self>> {
+        Self::open_inner(
+            paths,
+            config,
+            drivers,
+            supervisor,
+            routing,
+            Seams {
+                restart_children_gone,
+                watch_source: Arc::new(FsWatchSource::default()),
+                github: None,
+                clock: Arc::new(crate::scheduled::SystemClock),
+                previous_children_gone: sweep.map(|report| !report.may_be_alive()),
+                #[cfg(feature = "test-support")]
+                worktree_wait_observer: None,
+            },
+        )
+        .await
+    }
+
+    /// [`Kernel::open`] with the filesystem watchers supplied by `source`
+    /// instead of the OS (see [`crate::test_support`]). Only for tests of the
+    /// daemon: not part of what a release exposes.
+    ///
+    /// # Errors
+    ///
+    /// As `open`.
+    #[cfg(feature = "test-support")]
+    pub async fn open_with_watch_source(
+        paths: Paths,
+        config: DaemonConfig,
+        drivers: DriverRegistry,
+        supervisor: Supervisor,
+        source: Arc<dyn WatchSource>,
+    ) -> ServiceResult<Arc<Self>> {
+        Self::open_inner(
+            paths,
+            test_vault_keys(config),
+            drivers,
+            supervisor,
+            RoutingConfig::default(),
+            Seams {
+                restart_children_gone: None,
+                watch_source: source,
+                github: None,
+                clock: Arc::new(crate::scheduled::SystemClock),
+                previous_children_gone: None,
+                worktree_wait_observer: None,
+            },
+        )
+        .await
+    }
+
+    /// Opens the kernel without starting the worktree service. The test starts
+    /// it explicitly after observing a restart request wait for the index.
+    ///
+    /// # Errors
+    ///
+    /// As [`Kernel::open`].
+    #[cfg(feature = "test-support")]
+    pub async fn open_with_deferred_worktrees(
+        paths: Paths,
+        config: DaemonConfig,
+        drivers: DriverRegistry,
+        supervisor: Supervisor,
+        wait_entered: Arc<tokio::sync::Notify>,
+    ) -> ServiceResult<Arc<Self>> {
+        Self::open_inner(
+            paths,
+            test_vault_keys(config),
+            drivers,
+            supervisor,
+            RoutingConfig::default(),
+            Seams {
+                restart_children_gone: None,
+                watch_source: crate::test_support::FakeWatchSource::new(),
+                github: None,
+                clock: Arc::new(crate::scheduled::SystemClock),
+                worktree_wait_observer: Some(wait_entered),
+                previous_children_gone: None,
+            },
+        )
+        .await
+    }
+
+    /// [`Kernel::open`] with a stub-friendly GitHub broker and watcher source.
+    /// Only available to daemon tests; a release exposes neither injection
+    /// point.
+    ///
+    /// # Errors
+    ///
+    /// As [`Kernel::open`].
+    #[cfg(feature = "test-support")]
+    pub async fn open_with_github(
+        paths: Paths,
+        config: DaemonConfig,
+        drivers: DriverRegistry,
+        supervisor: Supervisor,
+        github_config: fleet_github::Config,
+        token_source: Arc<dyn TokenSource>,
+    ) -> ServiceResult<Arc<Self>> {
+        Self::open_inner(
+            paths,
+            test_vault_keys(config),
+            drivers,
+            supervisor,
+            RoutingConfig::default(),
+            Seams {
+                restart_children_gone: None,
+                watch_source: crate::test_support::FakeWatchSource::new(),
+                github: Some(Github::new(github_config, token_source)),
+                clock: Arc::new(crate::scheduled::SystemClock),
+                previous_children_gone: None,
+                worktree_wait_observer: None,
+            },
+        )
+        .await
+    }
+
+    /// [`Kernel::open`] with the scheduled-send timer on `clock` (see
+    /// [`crate::test_support::ManualClock`]) and the test watcher source.
+    /// Only available to daemon tests.
+    ///
+    /// # Errors
+    ///
+    /// As [`Kernel::open`].
+    #[cfg(feature = "test-support")]
+    pub async fn open_with_clock(
+        paths: Paths,
+        config: DaemonConfig,
+        drivers: DriverRegistry,
+        supervisor: Supervisor,
+        clock: Arc<dyn crate::scheduled::Clock>,
+    ) -> ServiceResult<Arc<Self>> {
+        Self::open_with_routing_and_clock(
+            paths,
+            config,
+            drivers,
+            supervisor,
+            RoutingConfig::default(),
+            clock,
+        )
+        .await
+    }
+
+    /// Opens the daemon with an injected clock and gateway routes in tests.
+    #[cfg(feature = "test-support")]
+    pub async fn open_with_routing_and_clock(
+        paths: Paths,
+        config: DaemonConfig,
+        drivers: DriverRegistry,
+        supervisor: Supervisor,
+        routing: RoutingConfig,
+        clock: Arc<dyn crate::scheduled::Clock>,
+    ) -> ServiceResult<Arc<Self>> {
+        Self::open_inner(
+            paths,
+            test_vault_keys(config),
+            drivers,
+            supervisor,
+            routing,
+            Seams {
+                restart_children_gone: None,
+                watch_source: crate::test_support::FakeWatchSource::new(),
+                github: None,
+                clock,
+                previous_children_gone: None,
+                worktree_wait_observer: None,
+            },
+        )
+        .await
+    }
+
+    async fn open_inner(
+        paths: Paths,
+        config: DaemonConfig,
+        drivers: DriverRegistry,
+        supervisor: Supervisor,
+        mut routing: RoutingConfig,
+        seams: Seams,
+    ) -> ServiceResult<Arc<Self>> {
+        let Seams {
+            restart_children_gone,
+            watch_source,
+            github,
+            clock,
+            previous_children_gone,
+            #[cfg(feature = "test-support")]
+            worktree_wait_observer,
+        } = seams;
+        // The home and everything under it are private to the user: the
+        // database, logs, mirrors and checkouts must not be world-readable.
+        paths
+            .create_private_dirs()
+            .map_err(|e| ServiceError::internal(format!("create {}: {e}", paths.home.display())))?;
+        // Backup/migration can take minutes on a large database. Keep it off
+        // the async workers while fleetd's startup marker remains visible.
+        let db = paths.db.clone();
+        let (store, reservation_issuer) = tokio::task::spawn_blocking(move || {
+            Store::open_with_broker_reservations(db, &StoreConfig::default())
+        })
+        .await
+        .map_err(|error| ServiceError::internal(format!("store open task failed: {error}")))??;
+        let delivery = recover_broker_delivery(&store, restart_children_gone).await?;
+        let started_at = Timestamp::now();
+        let epoch = Epoch(u64::try_from(started_at.as_millis()).unwrap_or(0));
+        let bus = EventBus::new(epoch, BusConfig::default());
+        let mut runner = RunnerConfig {
+            max_concurrency: config.git_budget.max(1),
+            ..RunnerConfig::default()
+        };
+        if let Some(bin) = &config.git_bin {
+            runner.git_bin.clone_from(bin);
+        }
+        let git = GitRunner::new(runner);
+        // The services that own a catalog announce its changes on the bus
+        // (`catalog_changed`), whoever made them.
+        let tuning = config.limits.tuning();
+        let catalogs = CatalogEvents::new(bus.clone(), tuning.catalog_quiet, tuning.catalog_cap);
+        let limits = Arc::new(
+            LimitsService::open(store.clone(), config.limits.agent(), catalogs.clone()).await,
+        );
+        // The account-proxy tracker must hold every live session, sized from
+        // the cap in force (a stored one may differ from config.toml's).
+        let live = limits.current().max_live_sessions;
+        let tracked = crate::endpoints::tracked_sessions_for(routing.tracked_sessions, live);
+        if let Some(explicit) = routing.tracked_sessions
+            && explicit < tracked
+        {
+            tracing::warn!(
+                configured = explicit,
+                using = tracked,
+                max_live_sessions = live,
+                "[gateway] tracked_sessions is below twice the live-session cap; raised"
+            );
+        }
+        routing.tracked_sessions = Some(tracked);
+        let endpoints = Arc::new(
+            EndpointService::new(
+                store.clone(),
+                Arc::new(SecretStore::new().with_vault_dir(paths.secrets.clone())),
+                routing,
+                catalogs.clone(),
+            )
+            .await?
+            .with_clock(Arc::clone(&clock)),
+        );
+        let vault_dir = paths.secrets.clone();
+        let vault = tokio::task::spawn_blocking(move || FileVault::open(vault_dir))
+            .await
+            .map_err(|_| ServiceError::internal("MCP vault open interrupted"))?
+            .map_err(|_| ServiceError::internal("MCP vault is unavailable or not private"))?;
+        // OAuth records are sealed with a key from the OS keychain, read on
+        // first use (never at boot unless a stored sign-in exists).
+        // After the open: the account is derived from the created, canonical path.
+        let vault: Arc<dyn crate::secrets::vault::Vault> = Arc::new(SealedVault::new(
+            vault,
+            config.vault_keys.store_for(&paths.secrets),
+        ));
+        let plugins = Arc::new(
+            PluginService::new(
+                store.clone(),
+                &paths,
+                git.clone(),
+                config.plugins,
+                catalogs.clone(),
+                &config.build_id,
+            )
+            .await?,
+        );
+        let mcp_servers = Arc::new(McpServerService::new_with_selection(
+            store.clone(),
+            Arc::clone(&vault),
+            catalogs.clone(),
+            Arc::new(SecretStore::new().with_vault_dir(paths.secrets.clone())),
+            plugins.selection_lock(),
+        ));
+        let shutdown = CancellationToken::new();
+        let mcp_auth = crate::mcp_servers::auth::McpAuthService::new(
+            Arc::downgrade(&mcp_servers),
+            shutdown.clone(),
+        );
+        mcp_servers.attach_auth(Arc::clone(&mcp_auth));
+        let canopy = async {
+            mcp_auth.initialize().await?;
+            crate::canopy::CanopyService::open(
+                store.clone(),
+                vault,
+                config.canopy_origin.clone(),
+                &config.build_id,
+                catalogs.clone(),
+                shutdown.clone(),
+            )
+            .await
+        }
+        .await;
+        let canopy = match canopy {
+            Ok(canopy) => canopy,
+            Err(error) => {
+                shutdown.cancel();
+                mcp_auth.shutdown().await;
+                endpoints.shutdown();
+                close_store(&store).await;
+                return Err(error);
+            }
+        };
+        let setting_sources = Arc::new(
+            SettingSourcesService::open(
+                store.clone(),
+                config.claude_setting_sources,
+                catalogs.clone(),
+            )
+            .await,
+        );
+        let on_restart = Arc::new(OnRestartService::open(store.clone(), catalogs.clone()).await);
+        let usage_resume = Arc::new(
+            crate::usage_resume::UsageResumeService::open(store.clone(), catalogs.clone()).await,
+        );
+        let github = github.unwrap_or_else(default_github);
+        let github_service = crate::github::Service::new(
+            github,
+            git.clone(),
+            store.clone(),
+            bus.clone(),
+            shutdown.clone(),
+        );
+        let credentials = crate::credentials::Credentials::from_env(&paths.home);
+        let deps = Deps {
+            credentials,
+            remote_secret: Arc::new(fleet_protocol::handshake::RemoteSecret::generate()),
+            paths: Arc::new(paths),
+            config: Arc::new(config),
+            store,
+            bus,
+            github: github_service,
+            git,
+            supervisor,
+            shutdown,
+            endpoints,
+            mcp_servers,
+            canopy,
+            plugins,
+            setting_sources,
+            on_restart,
+            usage_resume,
+            clock: Arc::clone(&clock),
+            limits,
+            catalogs,
+            watch_source,
+        };
+        let saved_models = crate::model_catalog::load(&deps.store, &drivers).await;
+        let worktrees = WorktreeService::new(deps.clone());
+        #[cfg(feature = "test-support")]
+        let start_worktrees = worktree_wait_observer.is_none();
+        #[cfg(not(feature = "test-support"))]
+        let start_worktrees = true;
+        #[cfg(feature = "test-support")]
+        let worktrees = worktrees.with_ready_wait_observer(worktree_wait_observer);
+        let worktrees = Arc::new(worktrees);
+        let projects = Arc::new(ProjectService::new(deps.clone(), Arc::clone(&worktrees)));
+        let sessions = Arc::new(SessionManager::new(
+            deps.clone(),
+            drivers.clone(),
+            Arc::clone(&worktrees),
+        ));
+        deps.canopy
+            .attach_turn_signal_tap(sessions.turn_signal_tap());
+        deps.canopy.attach_ingest_tap(sessions.ingest_tap());
+        deps.mcp_servers
+            .register_sessions(Arc::downgrade(&sessions));
+        let reach = crate::reach::Reach::new(Arc::clone(&deps.credentials), Arc::clone(&sessions));
+        let broker = Broker::new(
+            deps.clone(),
+            Arc::clone(&sessions),
+            Arc::clone(&worktrees),
+            drivers.clone(),
+            Arc::clone(&reach),
+            reservation_issuer,
+            delivery,
+        );
+        let scheduled = async {
+            for driver in drivers.iter() {
+                driver
+                    .set_gateway_env_names(deps.endpoints.gateway_env_names())
+                    .map_err(|error| ServiceError::conflict(error.to_string()))?;
+            }
+            sessions.recover(previous_children_gone).await?;
+            broker.start().await?;
+            crate::scheduled::ScheduledSendService::open(
+                deps.store.clone(),
+                deps.bus.clone(),
+                clock,
+                Arc::clone(&sessions),
+                Arc::clone(&reach),
+                deps.paths.attachments.clone(),
+                deps.usage_resume.enabled(),
+                deps.shutdown.clone(),
+            )
+            .await
+        }
+        .await;
+        let scheduled = match scheduled {
+            Ok(scheduled) => scheduled,
+            Err(error) => {
+                deps.stop_before_sessions().await;
+                broker.abort_start().await;
+                deps.endpoints.shutdown();
+                close_store(&deps.store).await;
+                return Err(error);
+            }
+        };
+        crate::model_catalog::attach(&deps.store, &drivers, &deps.catalogs, saved_models);
+        sessions.attach_scheduled(&scheduled);
+        sessions.start_idle_parker();
+        projects.start();
+        if start_worktrees {
+            worktrees.start();
+        }
+        deps.github.start(Arc::clone(&worktrees));
+        deps.plugins.start_gc(deps.shutdown.clone());
+        crate::blobs::start_gc(
+            deps.store.clone(),
+            deps.paths.blobs.clone(),
+            tuning.blob_gc_interval,
+            tuning.blob_gc_min_age,
+            deps.shutdown.clone(),
+        );
+        let imports = Arc::new(ImportService::new(
+            deps.clone(),
+            Arc::clone(&projects),
+            Arc::clone(&worktrees),
+            Arc::clone(&sessions),
+        ));
+        let attachments = sessions.attachment_store().clone();
+        sweep_attachments(&attachments, &deps.store);
+        let build_id = deps.config.build_id.clone();
+        Ok(Arc::new(Self {
+            deps,
+            projects,
+            worktrees,
+            sessions,
+            broker,
+            imports,
+            attachments,
+            scheduled,
+            reach,
+            drivers,
+            mcp_http: OnceLock::new(),
+            leftovers: parking_lot::RwLock::new(Leftovers::default()),
+            #[cfg(feature = "test-support")]
+            steer_test_gate: SteerTestGate::default(),
+            restart_started: std::sync::atomic::AtomicBool::new(false),
+            started: Instant::now(),
+            info: DaemonInfo {
+                pid: std::process::id(),
+                version: env!("CARGO_PKG_VERSION").into(),
+                started_at,
+                build: Some(build_id.into()),
+            },
+        }))
+    }
+
+    /// Daemon identity.
+    #[must_use]
+    pub fn info(&self) -> &DaemonInfo {
+        &self.info
+    }
+
+    /// The per-run secret that `fleetd` hands only to its in-process Remote
+    /// Control host; never logged or sent.
+    #[must_use]
+    pub fn remote_secret(&self) -> Arc<fleet_protocol::handshake::RemoteSecret> {
+        Arc::clone(&self.deps.remote_secret)
+    }
+
+    /// Arms a one-shot pause after the next direct steer's initial reach check
+    /// in integration tests.
+    #[cfg(feature = "test-support")]
+    pub fn test_gate_next_steer(&self) {
+        self.steer_test_gate
+            .armed
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Waits until the gated steer has passed its initial reach check.
+    #[cfg(feature = "test-support")]
+    pub async fn test_wait_steer_authorized(&self) {
+        self.steer_test_gate.authorized.notified().await;
+    }
+
+    /// Lets the gated steer continue toward its session actor.
+    #[cfg(feature = "test-support")]
+    pub fn test_release_steer_authorized(&self) {
+        self.steer_test_gate.proceed.notify_one();
+    }
+
+    /// Records where the daemon serves its HTTP MCP endpoint, for
+    /// `daemon_status` and the discovery file. Call once, before the server
+    /// binds; later calls are ignored.
+    pub fn set_mcp_http(&self, info: McpHttpInfo) {
+        let _ = self.mcp_http.set(info);
+    }
+
+    /// Records what the restart sweep, or a read-only recheck after it,
+    /// found of an earlier fleetd run (none of it is ever signalled). Call
+    /// it with the sweep's report before the server binds, then with each
+    /// recheck's.
+    pub fn set_leftovers(&self, report: &fleet_proc::SweepReport) {
+        let next = leftovers_from(report);
+        let mut current = self.leftovers.write();
+        if current.may_be_alive && !next.may_be_alive {
+            tracing::info!(
+                "every process of the earlier fleetd run is proven gone: callers outside \
+                 fleetd's tree are placed as usual again"
+            );
+        }
+        *current = next;
+    }
+
+    /// Apply exact process cessation evidence discovered after startup.
+    ///
+    /// # Errors
+    /// Keep the proof pending if a read or ownership transition fails.
+    pub async fn reconcile_leftover_owners(
+        &self,
+        report: &fleet_proc::SweepReport,
+    ) -> ServiceResult<()> {
+        let gone = report
+            .gone
+            .iter()
+            .map(|&(pid, start_time)| TransportProcess { pid, start_time })
+            .collect();
+        self.broker.reconcile_process_recovery(gone).await?;
+        if !report.may_be_alive() {
+            self.sessions.reconcile_restart_dispatches().await?;
+        }
+        Ok(())
+    }
+
+    /// The leftovers as one consistent copy, taken under one read guard.
+    fn leftovers_snapshot(&self) -> Leftovers {
+        snapshot(&self.leftovers)
+    }
+
+    /// Whether processes of an earlier run may still be alive: while this
+    /// holds, no caller outside fleetd's own tree and session is the person.
+    #[must_use]
+    pub fn leftovers_may_be_alive(&self) -> bool {
+        self.leftovers.read().may_be_alive
+    }
+
+    /// Where the HTTP MCP endpoint is served, if it is.
+    #[must_use]
+    pub fn mcp_http(&self) -> Option<&McpHttpInfo> {
+        self.mcp_http.get()
+    }
+
+    /// The registered harness drivers with their agents and static
+    /// capabilities, in a fixed family order (real harnesses first).
+    pub async fn harnesses(&self) -> Vec<HarnessInfo> {
+        let mut out: Vec<HarnessInfo> =
+            futures::future::join_all(self.drivers.iter().map(|driver| async move {
+                let agents = futures::future::join_all(driver.agents().into_iter().map(
+                    |agent| async move {
+                        let routed_catalogs = if let Some(ids) = driver.catalog_routes(&agent.id) {
+                            let harness = fleet_core::model::HarnessRef {
+                                kind: driver.kind(),
+                                agent: Some(agent.id.as_str().into()),
+                            };
+                            let default_endpoint = self
+                                .deps
+                                .endpoints
+                                .default_for(&harness)
+                                .await
+                                .ok()
+                                .flatten();
+                            let mut routes = Vec::with_capacity(ids.len());
+                            for endpoint in ids {
+                                routes.push(RoutedCatalog {
+                                    endpoint,
+                                    models: driver
+                                        .models_for_route(Some(&agent.id), Some(endpoint))
+                                        .await,
+                                    reasoning_effort: driver
+                                        .capabilities_for_route(Some(&agent.id), Some(endpoint))
+                                        .reasoning_effort,
+                                });
+                            }
+                            Some(RoutedCatalogs {
+                                default_endpoint,
+                                routes,
+                            })
+                        } else {
+                            None
+                        };
+                        let mut capabilities = driver.capabilities(Some(&agent.id));
+                        capabilities.reasoning_effort |= agent.antigravity_preset.is_some();
+                        HarnessAgentInfo {
+                            capabilities,
+                            models: driver.models(Some(&agent.id)).await,
+                            effort_levels: effort_levels(driver.effort_levels(Some(&agent.id))),
+                            id: agent.id,
+                            display_name: agent.display_name,
+                            unavailable_reason: agent.unavailable_reason,
+                            antigravity_preset: agent.antigravity_preset,
+                            routed_catalogs,
+                        }
+                    },
+                ))
+                .await;
+                HarnessInfo {
+                    kind: driver.kind(),
+                    agents,
+                    default_agent: driver.default_agent(),
+                    capabilities: driver.capabilities(None),
+                    models: driver.models(None).await,
+                    effort_levels: effort_levels(driver.effort_levels(None)),
+                }
+            }))
+            .await;
+        // The account proxy's models (last ok check, in memory) join the
+        // lists of the harnesses it routes, after the driver's own.
+        for harness in &mut out {
+            for model in self.deps.endpoints.proxy_models(harness.kind) {
+                if harness.models.iter().any(|m| m.id == model.id.as_str()) {
+                    continue;
+                }
+                harness.models.push(
+                    fleet_core::capabilities::ModelInfo::new(model.id.as_str(), model.id.as_str())
+                        .describe(match &model.owned_by {
+                            Some(owner) => format!("via account proxy ({owner})"),
+                            None => "via account proxy".to_owned(),
+                        }),
+                );
+            }
+        }
+        out.sort_by_key(|h| match h.kind {
+            HarnessKind::Claude => 0,
+            HarnessKind::Codex => 1,
+            HarnessKind::Acp => 2,
+            HarnessKind::Fake => 3,
+        });
+        out
+    }
+
+    /// Event bus.
+    #[must_use]
+    pub fn bus(&self) -> &EventBus {
+        &self.deps.bus
+    }
+
+    /// Status snapshot. `connections`/`subscriptions` come from the server.
+    ///
+    /// # Errors
+    ///
+    /// The store could not be read (project count).
+    pub async fn status(
+        &self,
+        connections: u64,
+        subscriptions: u64,
+    ) -> ServiceResult<DaemonStatus> {
+        let projects = self
+            .deps
+            .store
+            .read(|conn| {
+                Ok(conn.query_row("SELECT COUNT(*) FROM projects", [], |row| {
+                    row.get::<_, i64>(0)
+                })?)
+            })
+            .await?;
+        let bus = self.deps.bus.stats();
+        let stats = self.sessions.stats();
+        let sessions = stats.counters;
+        let store = self.deps.store.stats();
+        let canopy = self.deps.canopy.signal_counters();
+        let ingest = self.deps.canopy.ingest_counters();
+        // One read guard: a second one, taken behind a waiting recheck
+        // writer, would deadlock on this fair lock.
+        let leftovers = self.leftovers_snapshot();
+        Ok(DaemonStatus {
+            daemon: self.info.clone(),
+            epoch: self.deps.bus.epoch(),
+            uptime_ms: u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            rss_bytes: None,
+            counters: DaemonCounters {
+                connections,
+                subscriptions,
+                projects: u64::try_from(projects).unwrap_or(0),
+                worktrees: self.worktrees.count(),
+                sessions: sessions.total,
+                sessions_live: sessions.live,
+                sessions_running: sessions.running,
+                child_processes: u64::try_from(self.deps.supervisor.live_count()).unwrap_or(0),
+                events_published: bus.published,
+                deltas_coalesced: bus.deltas_coalesced,
+                deltas_dropped: bus.deltas_dropped,
+                subscriber_resets: bus.lagged,
+                git_spawns: self.deps.git.stats().spawned_total,
+                children_spawned: self.deps.supervisor.spawned_total(),
+                sessions_peak_live: stats.peak_live,
+                evictions: stats.evictions,
+                idle_parks: stats.idle_parks,
+                resumes: stats.resumes,
+                turns_ended: stats.turns_ended,
+                item_upserts: stats.item_upserts,
+                item_writes: stats.item_writes,
+                item_flush_deferrals: stats.item_flush_deferrals,
+                store_ops: store.ops,
+                store_batches: store.batches,
+                store_failed_ops: store.failed_ops,
+                store_busy_us: store.busy_micros,
+                store_queue_depth: u64::try_from(store.queue_depth).unwrap_or(u64::MAX),
+                canopy_signals_sent: canopy.sent,
+                canopy_signals_dropped: canopy.dropped,
+                canopy_signals_failed: canopy.failed,
+                canopy_signals_rate_limited: canopy.rate_limited,
+                canopy_ingest_sent: ingest.sent,
+                canopy_ingest_dropped: ingest.dropped,
+                canopy_ingest_failed: ingest.failed,
+            },
+            mcp_http: self.mcp_http.get().cloned(),
+            github: Some(self.deps.github.status()),
+            caller: None,
+            shared_sessions: None,
+            earlier_children: leftovers.rows,
+            earlier_children_total: leftovers.total,
+            outside_callers_limited: leftovers.may_be_alive,
+            earlier_registry_problem: leftovers.registry_problem,
+        })
+    }
+
+    /// Dispatches a service request. Connection-level methods (ping, status,
+    /// shutdown, subscribe, unsubscribe) are handled by the server and are
+    /// rejected here.
+    pub async fn handle(&self, ctx: &RequestCtx, body: RequestBody) -> ServiceResult<ResponseBody> {
+        Box::pin(self.handle_with_create_id(ctx, body, None)).await
+    }
+
+    pub(crate) async fn handle_with_create_id(
+        &self,
+        ctx: &RequestCtx,
+        body: RequestBody,
+        create_id: Option<SessionId>,
+    ) -> ServiceResult<ResponseBody> {
+        use RequestBody as R;
+        use ResponseBody as S;
+        if self.deps.shutdown.is_cancelled() {
+            return Err(ServiceError::unavailable("daemon is shutting down"));
+        }
+        // The connection audits and gates every request before it gets here
+        // (`server::conn`); this second check covers any other way in.
+        let method = body.method();
+        crate::policy::enforce(
+            &ctx.caller,
+            ctx.conn,
+            &ctx.client,
+            method,
+            crate::policy::authority(&body),
+        )?;
+        let create_and_subscribe = matches!(&body, R::CreateSessionWithTurnAndSubscribe(_));
+        let create_with_turn = create_and_subscribe || matches!(&body, R::CreateSessionWithTurn(_));
+        match body {
+            body @ (R::GetRemoteControl
+            | R::SetRemoteControl { .. }
+            | R::OpenRemotePairing
+            | R::CloseRemotePairing
+            | R::DecideRemotePairing { .. }
+            | R::RemoveRemoteDevice { .. }
+            | R::DisconnectRemoteSession { .. }) => {
+                crate::canopy::remote::handle(&self.deps.canopy.remote_control(), ctx, body).await
+            }
+            R::ListProjects { page } => self.projects.list(page).await.map(S::Projects),
+            R::MoveProject {
+                project,
+                anchor,
+                place,
+            } => self
+                .projects
+                .move_project(project, anchor, place)
+                .await
+                .map(|()| S::Ok),
+            R::MoveWorktree {
+                worktree,
+                anchor,
+                place,
+            } => self
+                .worktrees
+                .move_worktree(worktree, anchor, place)
+                .await
+                .map(|()| S::Ok),
+            R::MoveSession {
+                session,
+                anchor,
+                place,
+            } => self
+                .sessions
+                .move_session(session, anchor, place)
+                .await
+                .map(|()| S::Ok),
+            R::AddProject {
+                name,
+                source,
+                default_branch,
+                background,
+                seed_from,
+            } => {
+                // Adding a project never scans the user's repository for
+                // existing worktrees; `DiscoverWorktrees` does, when asked.
+                self.projects
+                    .add_with(ctx, name, source, default_branch, background, seed_from)
+                    .await
+                    .map(S::Project)
+            }
+            R::RetryProject { id, default_branch } => self
+                .projects
+                .retry_with(id, default_branch)
+                .await
+                .map(S::Project),
+            R::UpdateProject {
+                id,
+                local_repo,
+                source,
+                reuse,
+                allow_unrelated_history,
+            } => self
+                .projects
+                .update_with_options(
+                    id,
+                    local_repo,
+                    source,
+                    reuse,
+                    allow_unrelated_history,
+                    &ctx.caller,
+                )
+                .await
+                .map(S::Project),
+            R::RemoveProject { id } => {
+                // Sessions bound to a worktree of the project are normally
+                // caught by "the project still has worktrees"; this also
+                // covers ones that are only queued or opening.
+                if self.sessions.live_in_project(id) {
+                    return Err(ServiceError::conflict(
+                        "sessions are live in this project; stop them first",
+                    ));
+                }
+                self.projects.remove(id).await?;
+                self.sessions.acp_binding_released();
+                sweep_attachments(&self.attachments, &self.deps.store);
+                Ok(S::Ok)
+            }
+            R::ListWorktrees {
+                project,
+                page,
+                pinned,
+            } => self
+                .worktrees
+                .list_filtered(project, page, pinned)
+                .await
+                .map(S::Worktrees),
+            R::CreateWorktree {
+                project,
+                slug,
+                base_ref,
+                branch,
+                group,
+            } => self
+                .worktrees
+                .create_grouped(ctx, project, slug, base_ref, branch, group)
+                .await
+                .map(S::Worktree),
+            R::RecycleWorktree {
+                id,
+                recyclable,
+                force,
+            } => self
+                .recycle_worktree(ctx, id, recyclable, force)
+                .await
+                .map(S::Worktree),
+            R::ReuseWorktree {
+                project,
+                worktree,
+                base_ref,
+                branch,
+                label,
+                create_if_none,
+                force,
+            } => {
+                if let Some(entry) = self.worktrees.replay_reuse(ctx).await? {
+                    Ok(S::Worktree(entry))
+                } else {
+                    let label = label
+                        .map(|l| {
+                            fleet_core::WorktreeLabel::parse(&l)
+                                .map_err(|e| ServiceError::invalid(e.to_string()))
+                        })
+                        .transpose()?
+                        .flatten();
+                    let req = crate::worktrees::ReuseRequest {
+                        project,
+                        worktree,
+                        base_ref,
+                        branch,
+                        label,
+                        create_if_none,
+                        force,
+                    };
+                    // Keep this cold future off the frame shared by every request.
+                    Box::pin(self.reuse_worktree(ctx, req))
+                        .await
+                        .map(S::Worktree)
+                }
+            }
+            R::WorktreeHints { project } => {
+                self.worktrees.hints(project).await.map(S::WorktreeHints)
+            }
+            R::RemoveWorktree { id, force } => {
+                self.remove_worktree(id, force).await?;
+                // Its sessions' attachments go with it.
+                sweep_attachments(&self.attachments, &self.deps.store);
+                Ok(S::Ok)
+            }
+            R::ListWorktreeGroups { project } => self
+                .worktrees
+                .list_worktree_groups(project)
+                .await
+                .map(S::WorktreeGroups),
+            R::SetWorktreeGroup {
+                worktree,
+                group,
+                position,
+            } => self
+                .worktrees
+                .set_worktree_group(worktree, group, position)
+                .await
+                .map(S::Worktree),
+            R::UpdateWorktreeGroup {
+                project,
+                group,
+                label,
+                color,
+                retain,
+            } => self
+                .worktrees
+                .update_worktree_group(project, group, label, color, retain)
+                .await
+                .map(S::WorktreeGroup),
+            R::RemoveWorktreeGroup {
+                project,
+                group,
+                ungroup,
+            } => self
+                .worktrees
+                .remove_worktree_group(project, group, ungroup)
+                .await
+                .map(|()| S::Ok),
+            R::MoveWorktreeGroup {
+                group,
+                anchor,
+                place,
+            } => self
+                .worktrees
+                .move_worktree_group(group, anchor, place)
+                .await
+                .map(|()| S::Ok),
+            R::UpdateWorktree { id, label, pinned } => self
+                .worktrees
+                .update_meta(id, label, pinned)
+                .await
+                .map(S::Worktree),
+            R::GetWorktreeBase { id } => self.worktrees.read_base(id).await.map(S::WorktreeBase),
+            R::SetWorktreeBase { id, base_branch } => self
+                .worktrees
+                .set_base(id, base_branch)
+                .await
+                .map(S::WorktreeBase),
+            R::RefreshWorktreeStatus { ids } => {
+                self.worktrees.refresh(ids.clone()).await?;
+                self.deps.github.refresh(&ids);
+                Ok(S::Ok)
+            }
+            R::DiscoverWorktrees { project } => self
+                .worktrees
+                .discover(project)
+                .await
+                .map(S::WorktreeCandidates),
+            R::AttachWorktree {
+                project,
+                path,
+                slug,
+            } => self
+                .worktrees
+                .attach(ctx, project, path, slug)
+                .await
+                .map(S::Worktree),
+            R::AttachWorktrees { project, paths } => self
+                .worktrees
+                .attach_many(ctx, project, paths)
+                .await
+                .map(S::WorktreesAttached),
+            R::DetachWorktree { id, force } => {
+                self.detach_worktree(id, force).await?;
+                sweep_attachments(&self.attachments, &self.deps.store);
+                Ok(S::Ok)
+            }
+            R::ListSessions { filter, page } => {
+                self.sessions.list(filter, page).await.map(S::Sessions)
+            }
+            R::GetSessionUsage { session, page } => self
+                .sessions
+                .usage(session, page)
+                .await
+                .map(S::SessionUsage),
+            R::GetSession { id } => self.sessions.get(id).await.map(S::Session),
+            R::GetSessionDetail { id } => self.sessions.detail(id).await.map(|detail| {
+                S::SessionDetail(Box::new(SessionDetail {
+                    session: detail.session,
+                    pending_approvals: detail.pending_approvals,
+                    capabilities: detail.capabilities,
+                    plugins: detail.plugins,
+                    stale_legacy_owner: detail.stale_legacy_owner,
+                    fork_commit_unconfirmed: detail.fork_commit_unconfirmed,
+                    dispatch_blocked: detail.dispatch_blocked,
+                    dispatch_unconfirmed: detail.dispatch_unconfirmed,
+                    dispatch_repair: detail.dispatch_repair,
+                    last_turn_user_item: detail.last_turn_user_item,
+                    running_turn_user_item: detail.running_turn_user_item,
+                }))
+            }),
+            R::ListHarnesses => Ok(S::Harnesses(self.harnesses().await)),
+            R::CreateSession(req)
+            | R::CreateSessionWithTurn(req)
+            | R::CreateSessionWithTurnAndSubscribe(req) => {
+                if create_and_subscribe != create_id.is_some() {
+                    return Err(ServiceError::invalid(
+                        "this create requires a connection subscription",
+                    ));
+                }
+                let auth = self.reach.authority(&ctx.caller).await;
+                let receipt = Box::pin(
+                    self.sessions
+                        .create_with_authority_for_method(ctx, req, &auth, create_id, method),
+                )
+                .await?;
+                Ok(if create_with_turn {
+                    S::SessionCreated(receipt)
+                } else {
+                    S::Session(receipt.session)
+                })
+            }
+            R::SendTurn {
+                session,
+                mut input,
+                options,
+                if_busy,
+                source_label,
+            } => {
+                if let Some(source) = ctx.sent_source(source_label.as_deref()) {
+                    input.meta.set_source(source);
+                }
+                let auth = self.reach.authority(&ctx.caller).await;
+                self.reach.check_reach(&auth, session).await?;
+                let guard = request_send_guard(&self.reach, &ctx.caller, session);
+                let before = self.scheduled.usage_mark(session);
+                let continuation = Box::pin(
+                    self.broker
+                        .send_waiting_continuation(ctx, session, &input, &options, if_busy),
+                )
+                .await?;
+                let response = match continuation {
+                    Some(crate::broker::PersonSendResponse::Started(turn)) => {
+                        S::TurnStarted { turn }
+                    }
+                    Some(crate::broker::PersonSendResponse::Queued {
+                        turn,
+                        queue_position,
+                    }) => S::TurnQueued {
+                        turn,
+                        queue_position,
+                    },
+                    None => S::TurnStarted {
+                        turn: Box::pin(
+                            self.sessions
+                                .send_turn_with_options(ctx, session, input, options, guard),
+                        )
+                        .await?,
+                    },
+                };
+                self.scheduled.supersede_usage_resume(session, before).await;
+                Ok(response)
+            }
+            R::Steer {
+                session,
+                mut input,
+                source_label,
+            } => {
+                if let Some(source) = ctx.sent_source(source_label.as_deref()) {
+                    input.meta.set_source(source);
+                }
+                let auth = self.reach.authority(&ctx.caller).await;
+                self.reach.check_reach(&auth, session).await?;
+                let guard = request_send_guard(&self.reach, &ctx.caller, session);
+                #[cfg(feature = "test-support")]
+                let test_gate = self
+                    .steer_test_gate
+                    .armed
+                    .swap(false, std::sync::atomic::Ordering::AcqRel);
+                #[cfg(feature = "test-support")]
+                if test_gate {
+                    self.steer_test_gate.authorized.notify_one();
+                    self.steer_test_gate.proceed.notified().await;
+                }
+                let (input, undo) = self.attach(session, input).await?.into_parts();
+                let before = self.scheduled.usage_mark(session);
+                let provenance = ctx.caller.provenance();
+                let steered = self
+                    .sessions
+                    .steer_explicit_guarded(session, input, provenance, guard)
+                    .await;
+                if steered.is_err() {
+                    self.attachments.undo(undo).await;
+                } else {
+                    self.scheduled.supersede_usage_resume(session, before).await;
+                }
+                steered.map(|()| S::Ok)
+            }
+            R::StageAttachment {
+                session,
+                name,
+                data,
+            } => {
+                self.attachable(session).await?;
+                self.attachments
+                    .stage(session, name, data)
+                    .await
+                    .map(S::AttachmentStaged)
+            }
+            R::Interrupt { session, scope } => self
+                .sessions
+                .interrupt_scoped(session, scope)
+                .await
+                .map(|()| S::Ok),
+            R::RespondApproval {
+                session,
+                request,
+                decision,
+            } => {
+                let auth = self.reach.authority(&ctx.caller).await;
+                self.reach.check_approval(&auth, session).await?;
+                self.sessions
+                    .respond_from(session, request, decision, &ctx.caller)
+                    .await
+                    .map(|()| S::Ok)
+            }
+            R::ParkSession { id } => self
+                .sessions
+                .close_from_request(
+                    ctx,
+                    id,
+                    fleet_protocol::StopScope::Session,
+                    fleet_harness::CloseMode::Park,
+                )
+                .await
+                .map(|()| S::Ok),
+            R::StopSession { id, scope } => {
+                Box::pin(self.broker.stop_session_request(ctx, id, scope)).await?;
+                // Uploads it never sent will not be sent now.
+                self.attachments.discard_staged(id).await;
+                Ok(S::Ok)
+            }
+            R::ResumeSession { id, scope } => {
+                let auth = self.reach.authority(&ctx.caller).await;
+                self.sessions
+                    .resume_with_authority(ctx, id, scope, &auth)
+                    .await
+                    .map(S::Resumed)
+            }
+            R::ForkSession { id } => {
+                let auth = self.reach.authority(&ctx.caller).await;
+                Box::pin(
+                    self.sessions
+                        .fork_with_authority(ctx, id, &self.reach, &auth),
+                )
+                .await
+                .map(S::Session)
+            }
+            R::ForkFreshHistory { id } => Box::pin(self.sessions.fresh_fork(ctx, id))
+                .await
+                .map(S::Session),
+            R::PreviewDispatchRepair { session } => {
+                self.sessions.preview_dispatch_repair(ctx, session).await
+            }
+            R::RepairDispatch {
+                challenge,
+                session,
+                turn,
+            } => Box::pin(
+                self.sessions
+                    .repair_dispatch(ctx, challenge, &session, &turn),
+            )
+            .await
+            .map(S::DispatchRepaired),
+            R::GetDispatchRepairOutcome {
+                session,
+                turn,
+                attempt,
+            } => self
+                .sessions
+                .dispatch_repair_outcome(ctx, session, turn, attempt)
+                .await
+                .map(S::DispatchRepairOutcome),
+            R::CompactSession {
+                id,
+                instructions,
+                confirm,
+                observe,
+            } => {
+                // An agent compacts only a session it may reach (its own
+                // included), checked now and again right before it starts.
+                let auth = self.reach.authority(&ctx.caller).await;
+                self.reach.check_reach(&auth, id).await?;
+                let request = crate::sessions::CompactRequest {
+                    instructions,
+                    confirm,
+                    provenance: ctx.caller.provenance(),
+                    guard: request_send_guard(&self.reach, &ctx.caller, id),
+                };
+                let own = ctx.caller.session() == Some(&id);
+                self.sessions
+                    .compact_request(id, request, observe, own, ctx)
+                    .await
+            }
+            R::RepairCompactionMarker { session, apply } => {
+                self.sessions
+                    .repair_compaction_marker(ctx, session, apply)
+                    .await
+            }
+            R::GetTranscript {
+                session,
+                page,
+                before,
+            } => self
+                .sessions
+                .transcript_paged(session, page, before)
+                .await
+                .map(S::Transcript),
+            R::UpdateSession {
+                id,
+                title,
+                hidden,
+                tab_order,
+                pinned,
+                focus,
+            } => {
+                // The same reach rule as `UpdateSessionSettings`, for every field.
+                let auth = self.reach.authority(&ctx.caller).await;
+                self.reach.check_reach(&auth, id).await?;
+                if focus == Some(true) {
+                    let row = self.sessions.get(id).await?;
+                    let caps = self
+                        .drivers
+                        .get(row.harness.kind)
+                        .map(|d| d.capabilities(row.harness.agent.as_deref()))
+                        .unwrap_or_default();
+                    let granted = self.sessions.fleet_tools(id);
+                    if let Some(reason) = self.broker.focus_unavailable(&row, &caps, granted) {
+                        return Err(crate::sessions::focus::unsupported(reason));
+                    }
+                }
+                self.sessions
+                    .update_with_pin(id, title, hidden, tab_order, pinned, focus)
+                    .await
+                    .map(S::Session)
+            }
+            R::UpdateSessionSettings {
+                id,
+                model,
+                reasoning_effort,
+                permission_mode,
+                speed,
+                handoff,
+            } => {
+                if let Some(change) = handoff {
+                    // Boxed: inline, its state would size every request's future.
+                    return Box::pin(self.handoff_request(
+                        ctx,
+                        id,
+                        change,
+                        (model, reasoning_effort),
+                        permission_mode.is_some() || speed.is_some(),
+                    ))
+                    .await;
+                }
+                let auth = self.reach.authority(&ctx.caller).await;
+                self.reach.check_reach(&auth, id).await?;
+                if let Some(mode) = permission_mode {
+                    crate::reach::Reach::check_mode(
+                        &auth,
+                        mode,
+                        &format!("change the mode of session {id}"),
+                    )?;
+                }
+                // Boxed: a settings edit is rare, and its row patch would size
+                // every request's future.
+                Box::pin(self.sessions.update_settings_from(
+                    &ctx.caller,
+                    id,
+                    model,
+                    reasoning_effort,
+                    permission_mode,
+                    speed,
+                ))
+                .await
+                .map(S::Session)
+            }
+            R::UpdateSessionEndpoint { id, endpoint } => {
+                let auth = self.reach.authority(&ctx.caller).await;
+                self.reach.check_reach(&auth, id).await?;
+                self.sessions
+                    .update_endpoint_from(&ctx.caller, id, endpoint)
+                    .await
+                    .map(S::Session)
+            }
+            R::RepairAcpBinding { id } => {
+                self.sessions.repair_acp_binding(id).await.map(S::Session)
+            }
+            R::AcpFences { after, retry } => {
+                if let Some(attempt) = retry {
+                    if after.is_some() {
+                        return Err(ServiceError::invalid(
+                            "select an ACP fence cursor or retry, not both",
+                        ));
+                    }
+                    self.sessions.retry_acp_fence(attempt).await.map(|()| S::Ok)
+                } else {
+                    self.sessions.acp_fences(after).await.map(S::AcpFences)
+                }
+            }
+            R::ReaffirmModelChoice { id, revision } => {
+                if !ctx.caller.is_person() {
+                    return Err(ServiceError::new(
+                        fleet_protocol::error::ErrorCode::Unauthorized,
+                        "only the person can reaffirm a model choice",
+                    ));
+                }
+                self.sessions
+                    .reaffirm_model_choice(id, revision)
+                    .await
+                    .map(S::Session)
+            }
+            R::ReorderTabs { worktree, sessions } => self
+                .sessions
+                .reorder_tabs(worktree, sessions)
+                .await
+                .map(|()| S::Ok),
+            R::ListDelegations { parent, page } => self
+                .broker
+                .list_rows(parent, page)
+                .await
+                .map(S::Delegations),
+            R::ListDelegationDelivery { parent, page } => self
+                .broker
+                .list_delivery(parent, page)
+                .await
+                .map(S::DelegationDelivery),
+            R::ListQueuedDelegations { page } => self
+                .broker
+                .list_queued(&page)
+                .map(|page| S::Delegations(page.map_items(fleet_protocol::DelegationRow::from))),
+            R::GetBlob {
+                blob,
+                offset,
+                limit,
+            } => {
+                let dir = self.deps.paths.blobs.clone();
+                tokio::task::spawn_blocking(move || {
+                    crate::blobs::read_chunk(&dir, &blob, offset, limit)
+                })
+                .await
+                .map_err(|e| ServiceError::internal(format!("blob read task failed: {e}")))?
+                .map(S::Blob)
+                .map_err(ServiceError::from)
+            }
+            R::ListMcpServerUsage { name } => self
+                .deps
+                .plugins
+                .mcp_usage(&name, |id| self.sessions.is_live(id))
+                .await
+                .map(S::McpServerUsage),
+            R::StartMcpSignIn { name } => self
+                .deps
+                .mcp_servers
+                .auth()
+                .ok_or_else(|| ServiceError::internal("MCP OAuth service unavailable"))?
+                .start(name)
+                .await
+                .map(S::McpSignInStarted),
+            R::WaitMcpSignIn { attempt } => {
+                let auth = self
+                    .deps
+                    .mcp_servers
+                    .auth()
+                    .ok_or_else(|| ServiceError::internal("MCP OAuth service unavailable"))?;
+                tokio::select! {
+                    biased;
+                    () = ctx.cancel.cancelled() => Err(ServiceError::new(
+                        fleet_protocol::error::ErrorCode::Unavailable, "MCP sign-in wait cancelled")),
+                    result = auth.wait(attempt) => result.map(S::McpSignInResult),
+                }
+            }
+            R::FinishMcpSignIn {
+                attempt,
+                callback_url,
+            } => self
+                .deps
+                .mcp_servers
+                .auth()
+                .ok_or_else(|| ServiceError::internal("MCP OAuth service unavailable"))?
+                .finish(attempt, callback_url)
+                .await
+                .map(S::McpSignInResult),
+            R::CancelMcpSignIn { attempt } => self
+                .deps
+                .mcp_servers
+                .auth()
+                .ok_or_else(|| ServiceError::internal("MCP OAuth service unavailable"))?
+                .cancel(attempt)
+                .await
+                .map(|()| S::Ok),
+            R::McpSignOut { name } => self
+                .deps
+                .mcp_servers
+                .auth()
+                .ok_or_else(|| ServiceError::internal("MCP OAuth service unavailable"))?
+                .sign_out(name)
+                .await
+                .map(S::McpSignOutResult),
+            R::GetCanopyAccount => Ok(S::CanopyAccount(self.deps.canopy.account().await)),
+            R::SetCanopyTelemetry { turn_signal } => self
+                .deps
+                .canopy
+                .set_telemetry(turn_signal)
+                .await
+                .map(S::CanopyAccount),
+            R::SetCanopyIngest { ingest } => self
+                .deps
+                .canopy
+                .set_ingest(ingest)
+                .await
+                .map(S::CanopyAccount),
+            R::RefreshCanopyAccount => self.deps.canopy.refresh().await.map(S::CanopyAccount),
+            R::OpenCanopyWeb { path } => {
+                self.deps.canopy.open_web(path).await.map(S::CanopyWebLink)
+            }
+            R::StartCanopySignIn => self.deps.canopy.start().await.map(S::CanopySignInStarted),
+            R::WaitCanopySignIn { attempt } => {
+                tokio::select! {
+                    biased;
+                    () = ctx.cancel.cancelled() => Err(ServiceError::unavailable("Canopy sign-in wait cancelled")),
+                    result = self.deps.canopy.wait(attempt) => result.map(S::CanopySignInResult),
+                }
+            }
+            R::FinishCanopySignIn {
+                attempt,
+                callback_url,
+            } => self
+                .deps
+                .canopy
+                .finish(attempt, callback_url)
+                .await
+                .map(S::CanopySignInResult),
+            R::CancelCanopySignIn { attempt } => {
+                self.deps.canopy.cancel(attempt).await.map(|()| S::Ok)
+            }
+            R::CanopySignOut(options) => self
+                .deps
+                .canopy
+                .sign_out(options.unwrap_or_default().force)
+                .await
+                .map(S::CanopySignedOut),
+            R::ListMcpServers => self.deps.mcp_servers.list().await.map(S::McpServers),
+            R::GetMcpServer { name } => self.deps.mcp_servers.get(&name).await.map(S::McpServer),
+            R::PutMcpServer {
+                config,
+                expected_revision,
+            } => self
+                .deps
+                .mcp_servers
+                .put(config, expected_revision)
+                .await
+                .map(S::McpServer),
+            R::RemoveMcpServer { name } => self.deps.mcp_servers.remove(name).await.map(|()| S::Ok),
+            R::SetMcpServerSecret {
+                name,
+                slot,
+                value,
+                expected_revision,
+            } => self
+                .deps
+                .mcp_servers
+                .set_secret(
+                    name,
+                    slot,
+                    fleet_harness::endpoint::Secret::new(value.expose()),
+                    expected_revision,
+                )
+                .await
+                .map(S::McpServer),
+            R::ClearMcpServerSecret {
+                name,
+                slot,
+                expected_revision,
+            } => self
+                .deps
+                .mcp_servers
+                .clear_secret(name, slot, expected_revision)
+                .await
+                .map(S::McpServer),
+            R::ListEndpoints => {
+                let mut profiles = self.deps.endpoints.list().await?;
+                if let Some(agent) = self
+                    .drivers
+                    .get(HarnessKind::Acp)
+                    .and_then(|driver| driver.default_agent())
+                    && let Some(profile) = profiles.iter_mut().find(|profile| {
+                        profile.default_for_agents.iter().any(|harness| {
+                            harness.kind == HarnessKind::Acp
+                                && harness.agent.as_deref() == Some(agent.as_str())
+                        })
+                    })
+                {
+                    profile
+                        .default_for_agents
+                        .push(HarnessRef::new(HarnessKind::Acp));
+                }
+                Ok(S::Endpoints(profiles))
+            }
+            R::PutEndpoint { profile } => self.deps.endpoints.put(profile).await.map(S::Endpoint),
+            R::RemoveEndpoint { id } => self.deps.endpoints.remove(id).await.map(|()| S::Ok),
+            R::TestEndpoint { id } => self.deps.endpoints.test(id).await.map(S::EndpointTest),
+            R::GetSessionRoute { id } => {
+                // Reject unknown sessions rather than answering "no route".
+                self.sessions.get(id).await?;
+                Ok(S::SessionRoute(self.deps.endpoints.route_stats(id)))
+            }
+            R::ListPlugins => self.deps.plugins.list().await.map(S::Plugins),
+            R::AddPlugin { source } => {
+                let (entry, change) = self.deps.plugins.add(source).await?;
+                self.sessions
+                    .plugins_catalog_changed(change.affected_sessions)
+                    .await;
+                Ok(S::Plugin(entry))
+            }
+            R::RemovePlugin { name } => {
+                let change = self.deps.plugins.remove(&name).await?;
+                self.sessions
+                    .plugins_catalog_changed(change.affected_sessions)
+                    .await;
+                Ok(S::Ok)
+            }
+            R::AddMarketplace { source, only } => {
+                let (entries, change) = self.deps.plugins.add_marketplace(source, &only).await?;
+                self.sessions
+                    .plugins_catalog_changed(change.affected_sessions)
+                    .await;
+                Ok(S::Plugins(entries))
+            }
+            R::PreviewMarketplace { source } => self
+                .deps
+                .plugins
+                .preview_marketplace(source)
+                .await
+                .map(S::MarketplacePreview),
+            R::UpdatePlugin { name } => {
+                let (update, change) = self.deps.plugins.update(&name).await?;
+                self.sessions
+                    .plugins_catalog_changed(change.affected_sessions)
+                    .await;
+                Ok(S::PluginUpdated(update))
+            }
+            R::ListPluginUsage => {
+                let sessions = &self.sessions;
+                self.deps
+                    .plugins
+                    .usage(|id| sessions.is_live(id))
+                    .await
+                    .map(S::PluginUsage)
+            }
+            R::GetSessionPlugins { session } => {
+                self.sessions.plugins(session).await.map(S::SessionPlugins)
+            }
+            R::GetSessionCommands { session } => self
+                .sessions
+                .commands(session)
+                .await
+                .map(S::SessionCommands),
+            R::SetSessionPlugins {
+                session,
+                enabled_plugins,
+                disabled_skills,
+                mcp_servers,
+            } => {
+                let auth = self.reach.authority(&ctx.caller).await;
+                self.reach.check_reach(&auth, session).await?;
+                self.sessions
+                    .change_plugins_from(
+                        session,
+                        SelectionChange::ReplaceKeepingMcp {
+                            selection: PluginSelection {
+                                enabled: enabled_plugins,
+                                disabled_skills,
+                                ..Default::default()
+                            },
+                            mcp_servers,
+                        },
+                        &ctx.caller,
+                    )
+                    .await
+                    .map(S::SessionPlugins)
+            }
+            R::UpdateSessionPlugins { session, patch } => {
+                let auth = self.reach.authority(&ctx.caller).await;
+                self.reach.check_reach(&auth, session).await?;
+                self.sessions
+                    .change_plugins_from(session, SelectionChange::Patch(patch), &ctx.caller)
+                    .await
+                    .map(S::SessionPlugins)
+            }
+            R::GetProjectPlugins { project } => {
+                self.projects.get(project).await?;
+                Ok(S::ProjectPlugins(
+                    self.deps
+                        .plugins
+                        .project_selection(project)
+                        .await?
+                        .selection,
+                ))
+            }
+            R::SetProjectPlugins {
+                project,
+                selection,
+                mcp_servers,
+            } => {
+                self.projects.get(project).await?;
+                self.deps
+                    .plugins
+                    .change_project_selection(
+                        project,
+                        SelectionChange::ReplaceKeepingMcp {
+                            selection,
+                            mcp_servers,
+                        },
+                    )
+                    .await
+                    .map(|record| S::ProjectPlugins(record.selection))
+            }
+            R::UpdateProjectPlugins { project, patch } => {
+                self.projects.get(project).await?;
+                self.deps
+                    .plugins
+                    .change_project_selection(project, SelectionChange::Patch(patch))
+                    .await
+                    .map(|record| S::ProjectPlugins(record.selection))
+            }
+            R::DetectImports {
+                source,
+                extra_roots,
+            } => self
+                .imports
+                .detect(source, extra_roots)
+                .await
+                .map(S::ImportInstalls),
+            R::ScanImport { source, root } => {
+                self.imports.scan(source, &root).await.map(S::ImportPlan)
+            }
+            R::ApplyImport {
+                source,
+                root,
+                items,
+                options,
+            } => {
+                // An import adds many plugins: announce each catalog it
+                // changed once, when it is done.
+                crate::catalog_events::batched(
+                    &self.deps.catalogs,
+                    // Avoid carrying the cold import future in every request's frame.
+                    Box::pin(self.imports.apply(ctx, source, &root, items, options)),
+                )
+                .await
+                .map(S::ImportReport)
+            }
+            R::GetClaudeSettingSources => {
+                Ok(S::ClaudeSettingSources(self.deps.setting_sources.info()))
+            }
+            R::SetClaudeSettingSources { sources } => self
+                .deps
+                .setting_sources
+                .set(sources)
+                .await
+                .map(S::ClaudeSettingSources),
+            R::GetOnRestart => Ok(S::OnRestart(self.deps.on_restart.info())),
+            R::GetUsageResume => Ok(S::UsageResume(self.deps.usage_resume.info())),
+            R::SetUsageResume { enabled } => self
+                .deps
+                .usage_resume
+                .set(enabled)
+                .await
+                .map(S::UsageResume),
+            R::ScheduleSend {
+                session,
+                input,
+                options,
+                due_at,
+            } => {
+                let send = self
+                    .scheduled
+                    .schedule(ctx, session, input, options, due_at)
+                    .await?;
+                Ok(S::ScheduledSend(Box::new(send)))
+            }
+            R::ListScheduledSends {
+                session,
+                states,
+                page,
+            } => self
+                .scheduled
+                .list(session, states, page)
+                .await
+                .map(S::ScheduledSends),
+            R::GetScheduledSend { id } => self
+                .scheduled
+                .get(id)
+                .await
+                .map(|send| S::ScheduledSend(Box::new(send))),
+            R::UpdateScheduledSend {
+                id,
+                due_at,
+                text,
+                expected_revision,
+            } => self
+                .scheduled
+                .update_by(
+                    ctx,
+                    id,
+                    crate::scheduled::ScheduledUpdate {
+                        due_at,
+                        text,
+                        expected_revision,
+                    },
+                )
+                .await
+                .map(|send| S::ScheduledSend(Box::new(send))),
+            R::CancelScheduledSend { id } => self
+                .scheduled
+                .cancel_by(ctx, id)
+                .await
+                .map(|send| S::ScheduledSend(Box::new(send))),
+            R::SetOnRestart { on_restart } => {
+                self.deps.on_restart.set(on_restart).await.map(S::OnRestart)
+            }
+            R::ResumeInterrupted {
+                sessions,
+                all,
+                continue_turns,
+                cause,
+            } => self
+                .sessions
+                .resume_interrupted_filtered(
+                    ctx,
+                    &self.broker,
+                    sessions,
+                    all,
+                    continue_turns,
+                    cause,
+                    &self.reach,
+                )
+                .await
+                .map(S::InterruptedOutcome),
+            R::DismissInterrupted {
+                sessions,
+                all,
+                cause,
+            } => self
+                .sessions
+                .dismiss_interrupted_filtered(ctx, sessions, all, cause, &self.reach)
+                .await
+                .map(S::InterruptedOutcome),
+            R::GetLimits => Ok(S::Limits(self.deps.limits.info())),
+            R::SetLimits { changes } => {
+                let changes = LimitChanges::parse(&changes)?;
+                let (info, changed) = self.deps.limits.set(changes, &ctx.caller).await?;
+                if changed {
+                    // A higher cap admits what waits at once: the live
+                    // sessions first, so delegates the trees admit next find
+                    // the room.
+                    self.sessions.limits_changed();
+                    self.broker.limits_changed();
+                }
+                Ok(S::Limits(info))
+            }
+            R::GetAccountProxy => Ok(S::AccountProxy(self.deps.endpoints.account_proxy())),
+            R::SetAccountProxy { url, key } => self
+                .deps
+                .endpoints
+                .set_account_proxy(&url, key)
+                .await
+                .map(S::AccountProxyResult),
+            R::TestAccountProxy => self
+                .deps
+                .endpoints
+                .test_account_proxy()
+                .await
+                .map(S::AccountProxyResult),
+            R::RemoveAccountProxy => self
+                .deps
+                .endpoints
+                .remove_account_proxy()
+                .await
+                .map(|()| S::Ok),
+            // These create a subscription, which only the connection can own.
+            R::Ping
+            | R::DaemonStatus
+            | R::Shutdown
+            | R::Subscribe { .. }
+            | R::Unsubscribe { .. }
+            | R::OpenSession { .. } => Err(ServiceError::invalid(
+                "connection-level method routed to the kernel",
+            )),
+        }
+    }
+
+    /// Resolves what `input` attaches for `session` (copies made; see
+    /// [`Attachments::resolve`]). Input without attachments costs nothing.
+    async fn attach(&self, session: SessionId, input: TurnInput) -> ServiceResult<Resolved> {
+        if !input.attachments.is_empty() {
+            self.attachable(session).await?;
+        }
+        if input
+            .content
+            .iter()
+            .any(crate::attachments::is_local_reference)
+        {
+            let row = self.sessions.get(session).await?;
+            self.attachments
+                .resolve_with_privacy(
+                    session,
+                    input,
+                    false,
+                    Some((
+                        self.worktrees.clone(),
+                        crate::attachments::ReferenceScope::new(&row, row.harness.kind),
+                    )),
+                )
+                .await
+        } else {
+            self.attachments.resolve(session, input).await
+        }
+    }
+
+    /// Fails unless `session` exists and its harness takes attachments.
+    async fn attachable(&self, session: SessionId) -> ServiceResult<()> {
+        let row = self.sessions.get(session).await?;
+        let takes = self
+            .drivers
+            .get(row.harness.kind)
+            .is_some_and(|d| d.capabilities(row.harness.agent.as_deref()).attachments);
+        if takes {
+            Ok(())
+        } else {
+            Err(ServiceError::unsupported(
+                "this session's agent cannot take attached files",
+            ))
+        }
+    }
+
+    /// Marks a worktree recyclable (or clears the mark). Forced: drain,
+    /// stop its sessions, then mark, like a forced removal.
+    async fn recycle_worktree(
+        &self,
+        ctx: &RequestCtx,
+        id: WorktreeId,
+        recyclable: bool,
+        force: bool,
+    ) -> ServiceResult<fleet_protocol::response::WorktreeEntry> {
+        // A keyed retry replays before anything is drained or stopped: by
+        // then the worktree may be back in use by another task.
+        let key = crate::worktrees::WorktreeService::recycle_key(ctx);
+        let _key = match &key {
+            Some(key) => Some(self.worktrees.lock_key(key).await),
+            None => None,
+        };
+        if let Some(key) = &key
+            && let Some(entry) = self.worktrees.replay_recycle(key).await?
+        {
+            return Ok(entry);
+        }
+        if recyclable && force {
+            let row = self.worktrees.get(id).await?;
+            if row.origin.is_attached() {
+                return Err(ServiceError::invalid(
+                    "attached worktrees cannot be recycled or reused",
+                ));
+            }
+            if !matches!(&row.state, WorktreeState::Ready) {
+                return Err(ServiceError::conflict("worktree is not ready"));
+            }
+            self.worktrees.begin_draining(id)?;
+            let _draining = ClearWorktreeDraining {
+                worktrees: Arc::clone(&self.worktrees),
+                id,
+            };
+            self.sessions.stop_in_worktree(id).await?;
+            return self
+                .worktrees
+                .recycle_keyed(key, id, recyclable, force)
+                .await;
+        }
+        self.worktrees
+            .recycle_keyed(key, id, recyclable, force)
+            .await
+    }
+
+    /// Takes over a recyclable worktree for a new task (see
+    /// `WorktreeService::reuse`).
+    async fn reuse_worktree(
+        &self,
+        ctx: &RequestCtx,
+        req: crate::worktrees::ReuseRequest,
+    ) -> ServiceResult<fleet_protocol::response::WorktreeEntry> {
+        if let Some(entry) = self.worktrees.replay_reuse(ctx).await? {
+            return Ok(entry);
+        }
+        let origin = crate::worktrees::creation_origin(ctx, fleet_core::model::CreationKind::Reuse);
+        if req.force
+            && let Some(id) = req.worktree
+        {
+            let row = self.worktrees.get(id).await?;
+            if row.origin.is_attached() {
+                return Err(ServiceError::invalid(
+                    "attached worktrees cannot be recycled or reused",
+                ));
+            }
+            if row.project_id != req.project {
+                return Err(ServiceError::invalid("worktree belongs to another project"));
+            }
+            let failed_reuse = matches!(&row.state, WorktreeState::Failed { .. })
+                && row
+                    .created_by
+                    .as_ref()
+                    .is_some_and(|created| created.kind == fleet_core::model::CreationKind::Reuse);
+            if !matches!(&row.state, WorktreeState::Ready) && !failed_reuse {
+                return Err(ServiceError::conflict("worktree is not ready"));
+            }
+            self.worktrees.begin_draining(id)?;
+            let _draining = ClearWorktreeDraining {
+                worktrees: Arc::clone(&self.worktrees),
+                id,
+            };
+            self.sessions.stop_in_worktree(id).await?;
+            let entry = self.worktrees.reuse(ctx, origin, req).await?;
+            self.sessions.acp_binding_released();
+            return Ok(entry);
+        }
+        let entry = self.worktrees.reuse(ctx, origin, req).await?;
+        self.sessions.acp_binding_released();
+        Ok(entry)
+    }
+
+    /// Removes a worktree, coordinating with the sessions that use it through
+    /// the worktree lease.
+    ///
+    /// - Not forced: `WorktreeService::remove` refuses while any session holds
+    ///   a lease (queued, opening or live), and checks for local changes.
+    /// - Forced: mark the worktree draining first (no new session can lease
+    ///   it), stop every session holding it — including ones still queued for
+    ///   admission or opening — wait until the leases are gone, then remove.
+    ///   If anything fails the draining mark is cleared, so the worktree is
+    ///   usable again.
+    async fn remove_worktree(&self, id: WorktreeId, force: bool) -> ServiceResult<()> {
+        // Checked before anything is drained or stopped: an attached
+        // worktree is the user's, so a forced removal must not even stop its
+        // sessions.
+        if self.worktrees.get(id).await?.origin.is_attached() {
+            return Err(ServiceError::invalid(
+                "this worktree is attached from your own repository and is never deleted by \
+                 fleet; detach it instead",
+            ));
+        }
+        if force {
+            self.worktrees.begin_draining(id)?;
+        }
+        let result = async {
+            if force {
+                self.sessions.stop_in_worktree(id).await?;
+            }
+            self.worktrees.remove(id, force).await
+        }
+        .await;
+        if let Err(error) = result {
+            if force {
+                // Best effort: the worktree may be gone (nothing to clear).
+                let _ = self.worktrees.set_draining(id, false);
+            }
+            return Err(error);
+        }
+        self.sessions.acp_binding_released();
+        if let Err(error) = self.sessions.clear_removed_worktree_usage(id).await {
+            tracing::warn!(worktree = %id, %error, "could not clear usage limits after worktree removal");
+        }
+        Ok(())
+    }
+
+    /// Stops tracking an attached worktree (the checkout is never touched).
+    ///
+    /// Not forced: refused while any session holds a lease. Forced: drain
+    /// first (no new leases), stop the sessions, wait for the leases, then
+    /// detach; the draining mark is cleared again if anything fails.
+    async fn detach_worktree(&self, id: WorktreeId, force: bool) -> ServiceResult<()> {
+        // Checked before anything is drained or stopped: detaching a worktree
+        // fleet owns is refused, and must not have stopped its sessions first.
+        if !self.worktrees.get(id).await?.origin.is_attached() {
+            return Err(ServiceError::invalid(
+                "this worktree is owned by fleet; use remove instead of detach",
+            ));
+        }
+        if !force {
+            self.worktrees.detach(id, false).await?;
+            self.sessions.acp_binding_released();
+            return Ok(());
+        }
+        self.worktrees.begin_draining(id)?;
+        let result = async {
+            self.sessions.stop_in_worktree(id).await?;
+            self.worktrees.detach(id, true).await
+        }
+        .await;
+        if result.is_err() {
+            let _ = self.worktrees.set_draining(id, false);
+        } else {
+            self.sessions.acp_binding_released();
+        }
+        result
+    }
+
+    /// Starts restart recovery once the server is bound and serving. It never
+    /// delays accepting connections and shutdown cancels admission waits.
+    pub fn start_restart_recovery(self: &Arc<Self>) {
+        use std::sync::atomic::Ordering;
+        if self.restart_started.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let policy = self.deps.on_restart.info();
+        tracing::info!(on_restart = ?policy.on_restart, stored = policy.stored, "restart recovery policy selected");
+        if policy.on_restart != fleet_core::model::OnRestart::AutoResume {
+            return;
+        }
+        let kernel = Arc::clone(self);
+        tokio::spawn(async move {
+            let started = std::time::Instant::now();
+            tracing::info!("restart recovery started; waiting for worktrees");
+            let mut ctx = RequestCtx::internal();
+            ctx.cancel = kernel.deps.shutdown.child_token();
+            if let Err(error) = kernel.worktrees.wait_ready().await {
+                tracing::warn!(%error, "restart recovery could not wait for worktrees");
+                return;
+            }
+            let result = kernel
+                .sessions
+                .resume_interrupted(&ctx, &kernel.broker, Vec::new(), true, true, true)
+                .await;
+            match result {
+                Ok(outcome) => tracing::info!(
+                    resumed = outcome.resumed.len(),
+                    continued = outcome.continued.len(),
+                    failed = outcome.failed.len(),
+                    elapsed_ms = started.elapsed().as_millis(),
+                    "restart recovery finished"
+                ),
+                Err(error) => tracing::warn!(%error, "restart recovery failed"),
+            }
+        });
+    }
+
+    /// Starts firing scheduled sends (later calls do nothing). Called once the
+    /// server serves, as restart recovery is: the session MCP listener exists
+    /// by then, so a session an overdue send opens gets its fleet tools.
+    pub fn start_scheduled_sends(&self) {
+        self.scheduled.start(Arc::clone(&self.worktrees));
+    }
+
+    /// Releases orphan-recheck notices after the worktree lease index is ready.
+    /// Call after publishing the per-session MCP route. Kernel open has already
+    /// bound the gateway environment removal set. Embedded hosts without HTTP
+    /// call this after kernel open. Repeated releases do nothing.
+    pub async fn release_startup_wakes(&self) {
+        if self.worktrees.wait_ready().await.is_ok() {
+            self.broker.release_startup_wakes();
+        }
+    }
+
+    /// Begins shutdown: rejects new requests, parks sessions, shuts drivers
+    /// down, and closes the store.
+    pub async fn shutdown(&self) {
+        self.deps.stop_before_sessions().await;
+        self.sessions.shutdown().await;
+        self.broker.shutdown().await;
+        // Sends cut off by shutdown record their outcome before the flush.
+        self.scheduled.drain().await;
+        self.deps.endpoints.shutdown();
+        close_store(&self.deps.store).await;
+    }
+
+    /// Whether shutdown has begun.
+    #[must_use]
+    pub fn is_shutting_down(&self) -> bool {
+        self.deps.shutdown.is_cancelled()
+    }
+}
+
+fn request_send_guard(
+    reach: &Arc<crate::reach::Reach>,
+    caller: &Caller,
+    target: SessionId,
+) -> Option<SendGuard> {
+    if caller.is_person() {
+        return None;
+    }
+    let reach = Arc::clone(reach);
+    let caller = caller.clone();
+    Some(Arc::new(move || {
+        let reach = Arc::clone(&reach);
+        let caller = caller.clone();
+        Box::pin(async move {
+            let auth = reach.authority(&caller).await;
+            reach.check_reach(&auth, target).await
+        })
+    }))
+}
+
+/// A driver's fixed effort levels as the wire carries them.
+fn effort_levels(levels: &[&str]) -> Vec<compact_str::CompactString> {
+    levels.iter().map(|l| (*l).into()).collect()
+}
+
+impl Kernel {
+    /// `update_session_settings` with `handoff` (`sessions::handoff`). A
+    /// handoff changes no permission mode, so it cannot raise authority; a
+    /// mode or speed edit is its own request.
+    async fn handoff_request(
+        &self,
+        ctx: &RequestCtx,
+        id: fleet_core::SessionId,
+        change: fleet_protocol::HandoffChange,
+        (model, reasoning_effort): (
+            fleet_core::Change<compact_str::CompactString>,
+            fleet_core::Change<compact_str::CompactString>,
+        ),
+        other_settings: bool,
+    ) -> ServiceResult<ResponseBody> {
+        let auth = self.reach.authority(&ctx.caller).await;
+        self.reach.check_reach(&auth, id).await?;
+        if other_settings {
+            return Err(ServiceError::invalid(
+                "`handoff` takes only `model` and `reasoning_effort` (for the new harness); change the mode or speed in another request",
+            ));
+        }
+        self.sessions
+            .queue_handoff_from(
+                &ctx.caller,
+                id,
+                change,
+                model,
+                reasoning_effort,
+                // Reach again where the row changes, after any wait.
+                request_send_guard(&self.reach, &ctx.caller, id),
+            )
+            .await
+            .map(ResponseBody::Session)
+    }
+}
+
+#[cfg(test)]
+mod earlier_children_tests {
+    use super::{
+        EarlierChild, LeftoverReason, Leftovers, bounded_earlier_children, bounded_text,
+        leftovers_from, snapshot,
+    };
+
+    #[test]
+    fn text_is_escaped_and_cut_at_a_character_boundary() {
+        assert_eq!(bounded_text("a\u{1b}[2Jb"), "a\\u{1b}[2Jb");
+        let long = "é".repeat(400);
+        let cut = bounded_text(&long);
+        assert!(cut.len() <= fleet_protocol::EARLIER_CHILD_TEXT_BYTES);
+        assert!(cut.chars().all(|c| c == 'é'));
+    }
+
+    #[test]
+    fn rows_are_capped_by_count_and_bytes() {
+        let child = EarlierChild {
+            pid: "4242".into(),
+            program: "p".repeat(10_000),
+            label: "l\n".repeat(10_000),
+            start_time: Some(1),
+            spawned_at_ms: 2,
+            started_unix_secs: None,
+            reason: LeftoverReason::Survivor,
+            why: None,
+        };
+        let rows = bounded_earlier_children(vec![child; 1_000]);
+        assert_eq!(rows.len(), fleet_protocol::EARLIER_CHILDREN_SHOWN);
+        let bytes: usize = rows
+            .iter()
+            .map(|r| r.pid.len() + r.program.len() + r.label.len())
+            .sum();
+        assert!(
+            bytes <= 3 * 256 * fleet_protocol::EARLIER_CHILDREN_SHOWN,
+            "{bytes}"
+        );
+        assert!(!rows[0].label.contains('\n'), "escaped");
+    }
+
+    fn record(pid: u32) -> fleet_proc::OrphanRecord {
+        fleet_proc::OrphanRecord {
+            pid,
+            pgid: pid,
+            start_time: Some(7),
+            label: "agent".into(),
+            program: "agy".into(),
+            spawned_at: 3,
+        }
+    }
+
+    /// The status rows and the limit come from the report alone: a fake
+    /// report, no process.
+    #[test]
+    fn leftovers_list_each_survivor_and_unknown_with_its_reason() {
+        // The launcher (500) exited; its program (501) runs in its group.
+        let report = fleet_proc::SweepReport {
+            survivors: vec![record(500)],
+            running: vec![fleet_proc::RunningProcess {
+                pid: 501,
+                start_time: 9,
+                pgid: 500,
+                sid: None,
+                label: "agent".into(),
+                program: "agy".into(),
+            }],
+            incomplete: vec![fleet_proc::Incomplete {
+                record: record(600),
+                why: "the leader's state cannot be read",
+            }],
+            ..fleet_proc::SweepReport::default()
+        };
+        let leftovers = leftovers_from(&report);
+        assert!(leftovers.may_be_alive);
+        assert_eq!(leftovers.total, 2);
+        let rows: Vec<_> = leftovers
+            .rows
+            .iter()
+            .map(|r| {
+                (
+                    r.pid.as_str(),
+                    r.program.as_str(),
+                    r.reason,
+                    r.why.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("501", "agy", LeftoverReason::Survivor, None),
+                (
+                    "600",
+                    "agy",
+                    LeftoverReason::Unknown,
+                    Some("the leader's state cannot be read")
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_damaged_registry_limits_callers_and_nothing_left_lifts_it() {
+        let damaged = fleet_proc::SweepReport {
+            registry_problem: Some("it cannot be parsed (\u{1b}[2J)".into()),
+            ..fleet_proc::SweepReport::default()
+        };
+        let leftovers = leftovers_from(&damaged);
+        assert!(leftovers.may_be_alive);
+        assert_eq!(leftovers.rows.len(), 0);
+        assert!(
+            !leftovers.registry_problem.unwrap().contains('\u{1b}'),
+            "escaped"
+        );
+        let gone = leftovers_from(&fleet_proc::SweepReport::default());
+        assert!(!gone.may_be_alive);
+        assert_eq!(gone.total, 0);
+    }
+
+    /// A status read while a recheck writes sees one consistent state,
+    /// never parts of two (one guard; a second guard behind a waiting
+    /// writer would also deadlock on this fair lock).
+    #[test]
+    fn a_status_snapshot_is_consistent_while_rechecks_write() {
+        let limited = leftovers_from(&fleet_proc::SweepReport {
+            survivors: vec![record(500)],
+            running: vec![fleet_proc::RunningProcess {
+                pid: 500,
+                start_time: 7,
+                pgid: 500,
+                sid: None,
+                label: "agent".into(),
+                program: "agy".into(),
+            }],
+            ..fleet_proc::SweepReport::default()
+        });
+        let clear = Leftovers::default();
+        let lock = std::sync::Arc::new(parking_lot::RwLock::new(limited.clone()));
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer = {
+            let (lock, stop, limited) = (lock.clone(), stop.clone(), limited.clone());
+            std::thread::spawn(move || {
+                let mut flip = false;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    *lock.write() = if flip { limited.clone() } else { clear.clone() };
+                    flip = !flip;
+                }
+            })
+        };
+        for _ in 0..20_000 {
+            let seen = snapshot(&lock);
+            assert_eq!(seen.may_be_alive, !seen.rows.is_empty(), "{seen:?}");
+            assert_eq!(seen.total, u64::try_from(seen.rows.len()).unwrap());
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        writer.join().expect("writer");
+    }
+}

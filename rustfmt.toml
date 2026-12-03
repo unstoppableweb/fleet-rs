@@ -1,0 +1,4 @@
+# Stable — honored by `cargo fmt` on a stable toolchain.
+edition = "2024"
+max_width = 100
+use_field_init_shorthand = true

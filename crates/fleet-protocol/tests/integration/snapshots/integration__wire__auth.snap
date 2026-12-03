@@ -1,0 +1,5 @@
+---
+source: crates/fleet-protocol/tests/integration/wire.rs
+expression: "json(&ClientMessage::Auth(Auth\n{ proof: Proof(auth_proof(b\"token\", fixed_nonce().as_bytes())) }))"
+---
+{"type":"auth","data":{"proof":"28766bc0e18d32ab238df3bef20885ca345f3217a2075268ff1ff1c57de05cf1"}}

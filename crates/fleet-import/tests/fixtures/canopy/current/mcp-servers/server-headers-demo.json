@@ -1,0 +1,44 @@
+{
+  "version": 1,
+  "server": {
+    "definition": {
+      "id": "headers-demo",
+      "name": "Headers Demo",
+      "description": "",
+      "type": "http",
+      "createdAt": "2026-01-01T00:00:00.000Z",
+      "updatedAt": "2026-01-01T00:00:00.000Z",
+      "url": "https://user:FAKE-SECRET-VALUE-0006@mcp.example.test/v2?key=FAKE-SECRET-VALUE-0007",
+      "headers": {
+        "Authorization": "Bearer FAKE-SECRET-VALUE-0008"
+      }
+    },
+    "configs": [
+      {
+        "id": "work",
+        "name": "Work",
+        "description": "",
+        "enabled": true,
+        "envVars": {},
+        "extraArgs": [],
+        "extraHeaders": {
+          "X-Team": "FAKE-SECRET-VALUE-0004"
+        },
+        "createdAt": "2026-01-01T00:00:00.000Z",
+        "updatedAt": "2026-01-01T00:00:00.000Z",
+        "authToken": "FAKE-SECRET-VALUE-0005"
+      },
+      {
+        "id": "off",
+        "name": "Disabled",
+        "description": "",
+        "enabled": false,
+        "envVars": {},
+        "extraArgs": [],
+        "extraHeaders": {},
+        "createdAt": "2026-01-01T00:00:00.000Z",
+        "updatedAt": "2026-01-01T00:00:00.000Z"
+      }
+    ]
+  }
+}

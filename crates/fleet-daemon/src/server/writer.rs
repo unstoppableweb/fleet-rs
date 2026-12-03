@@ -1,0 +1,731 @@
+//! The per-connection writer: drains the bounded outbound queue, encodes
+//! straight into one reusable buffer, and writes batches to the socket.
+//!
+//! Hot-path notes:
+//!
+//! - Durable events travel as `Arc<EventBody>` and are serialized from a
+//!   borrow ([`EventRef`]), so fan-out to N connections allocates the body
+//!   once (in the bus) and never clones it.
+//! - Messages are encoded back to back into a single [`BytesMut`] and sent
+//!   with one `write_all` per batch, so a burst costs one syscall.
+//! - Every socket write is bounded by a timeout: a peer that stops reading is
+//!   disconnected instead of pinning a queue and a task forever.
+
+use std::io;
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::BytesMut;
+use fleet_protocol::{
+    Codec, CodecError, Cursor, EventBody, FrameError, GoodbyeReason, MAX_FRAME_LEN, ProtoError,
+    Response, ServerMessage, SnapshotReason, SubscriptionId, encode_message_into,
+};
+use serde::Serialize;
+use tokio::io::AsyncWriteExt as _;
+use tokio::net::unix::OwnedWriteHalf;
+use tokio::sync::{mpsc, watch};
+
+/// Most messages encoded into the buffer before it is written out.
+const BATCH_MESSAGES: usize = 64;
+/// Buffer size at which a batch is written out regardless of message count.
+const BATCH_BYTES: usize = 256 * 1024;
+/// Initial buffer capacity.
+const INITIAL_BUF: usize = 16 * 1024;
+/// A buffer that grew past this (one huge message) is replaced after use.
+const MAX_RETAINED_BUF: usize = 1024 * 1024;
+
+/// A message queued for a connection's writer.
+#[derive(Debug)]
+pub(super) enum Outbound {
+    /// Anything that is not a durable event (responses, deltas, goodbye).
+    Message(Box<ServerMessage>),
+    /// A durable event, serialized from the shared body without cloning it.
+    Event {
+        sub: SubscriptionId,
+        cursor: Cursor,
+        body: Arc<EventBody>,
+    },
+}
+
+impl Outbound {
+    pub(super) fn response(response: Response) -> Self {
+        Self::Message(Box::new(ServerMessage::Response(response)))
+    }
+}
+
+/// Account labels never enter the shared journal or remote-control serializer.
+/// This projector exists only on the authenticated local socket writer.
+pub(super) struct AccountOutput {
+    pub(super) understands: bool,
+    pub(super) labels: Option<Arc<crate::endpoints::EndpointService>>,
+    /// The client lists `session.handoff`; otherwise a harness transition
+    /// goes out as a system message with the same words.
+    pub(super) handoff: bool,
+    /// The client lists `item.focused_response`; otherwise a focused response
+    /// goes out as an assistant message that starts with its label.
+    pub(super) focused: bool,
+}
+
+/// Remote-control ingress must pass `false`, regardless of claimed client kind.
+/// Keep the transport decision outside client-controlled Hello fields.
+pub(crate) fn account_labels_allowed(hello: &fleet_protocol::Hello, local_unix: bool) -> bool {
+    local_unix
+        && hello.client.kind == fleet_protocol::ClientKind::Gui
+        && hello.understands(fleet_protocol::handshake::feature::SESSION_ACCOUNTS)
+        && hello.understands(fleet_protocol::handshake::feature::SESSION_ACCOUNT_LABELS)
+}
+
+impl AccountOutput {
+    fn item(&self, item: &mut fleet_core::event::Item) {
+        if !self.handoff
+            && let Some(older) = item.downgraded_handoff()
+        {
+            *item = older;
+            return;
+        }
+        if !self.focused
+            && let Some(older) = item.downgraded_focused()
+        {
+            *item = older;
+            return;
+        }
+        let fleet_core::event::ItemBody::AccountTransition(change) = &mut item.body else {
+            return;
+        };
+        change.from_label = None;
+        change.to_label = None;
+        if !self.understands {
+            if let Some(older) = item.downgraded_account() {
+                *item = older;
+            }
+        } else if let Some(labels) = &self.labels {
+            labels.label_account(change);
+        }
+    }
+
+    fn project(&self, mut msg: Outbound) -> Outbound {
+        match &mut msg {
+            Outbound::Event { body, .. } => {
+                if matches!(body.as_ref(), EventBody::Session { event, .. }
+                    if matches!(event.kind, fleet_core::EventKind::ItemUpserted { ref item }
+                        if matches!(item.body, fleet_core::event::ItemBody::AccountTransition(_)
+                            | fleet_core::event::ItemBody::HarnessTransition(_)
+                            | fleet_core::event::ItemBody::FocusedResponse { .. })))
+                    && let EventBody::Session { event, .. } = Arc::make_mut(body)
+                    && let fleet_core::EventKind::ItemUpserted { item } = &mut event.kind
+                {
+                    self.item(item);
+                }
+            }
+            Outbound::Message(message) => {
+                if let ServerMessage::Response(response) = message.as_mut() {
+                    let items = match &mut response.result {
+                        Ok(fleet_protocol::ResponseBody::Transcript(page)) => Some(&mut page.items),
+                        Ok(fleet_protocol::ResponseBody::SessionOpened(snapshot)) => {
+                            Some(&mut snapshot.items)
+                        }
+                        _ => None,
+                    };
+                    if let Some(items) = items {
+                        for item in items {
+                            self.item(item);
+                        }
+                    }
+                }
+            }
+        }
+        msg
+    }
+}
+
+/// How the writer should end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CloseMode {
+    /// Flush everything already queued, send `Goodbye`, close.
+    Goodbye(GoodbyeReason),
+    /// Drop whatever is queued and stop (the peer is gone or misbehaving).
+    Abort,
+}
+
+/// Borrowed mirror of `ServerMessage::Event` with the identical wire shape.
+#[derive(Serialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+enum ServerMessageRef<'a> {
+    Event(EventRef<'a>),
+}
+
+/// Borrowed mirror of `EventEnvelope`.
+#[derive(Serialize)]
+struct EventRef<'a> {
+    sub: SubscriptionId,
+    cursor: Cursor,
+    body: &'a EventBody,
+}
+
+fn encode(buf: &mut BytesMut, codec: Codec, msg: &Outbound) -> Result<(), CodecError> {
+    match msg {
+        Outbound::Message(m) => encode_message_into(buf, codec, m.as_ref(), MAX_FRAME_LEN),
+        Outbound::Event { sub, cursor, body } => encode_message_into(
+            buf,
+            codec,
+            &ServerMessageRef::Event(EventRef {
+                sub: *sub,
+                cursor: *cursor,
+                body,
+            }),
+            MAX_FRAME_LEN,
+        ),
+    }
+}
+
+/// Encodes `msg`; a message that cannot be encoded (too large) is replaced by
+/// the closest thing the protocol allows instead of killing the connection.
+fn encode_or_substitute(buf: &mut BytesMut, codec: Codec, msg: &Outbound) {
+    let Err(error) = encode(buf, codec, msg) else {
+        return;
+    };
+    let too_large = matches!(error, CodecError::Frame(FrameError::TooLarge { .. }));
+    tracing::warn!(%error, too_large, "dropping unencodable outbound message");
+    let substitute = match msg {
+        Outbound::Message(m) => match m.as_ref() {
+            ServerMessage::Response(r) => Some(Outbound::response(Response::err(
+                r.id,
+                ProtoError::internal("response could not be encoded (too large)"),
+            ))),
+            // Deltas are lossy by contract; anything else is not data-bearing.
+            _ => None,
+        },
+        // The client's view is now missing an event: have it re-list.
+        Outbound::Event { sub, cursor, .. } => Some(Outbound::Event {
+            sub: *sub,
+            cursor: *cursor,
+            body: Arc::new(EventBody::SnapshotRequired {
+                reason: SnapshotReason::Lagged,
+            }),
+        }),
+    };
+    if let Some(substitute) = substitute
+        && let Err(error) = encode(buf, codec, &substitute)
+    {
+        tracing::error!(%error, "substitute message failed to encode");
+    }
+}
+
+async fn flush(sock: &mut OwnedWriteHalf, buf: &mut BytesMut, limit: Duration) -> io::Result<()> {
+    if buf.is_empty() {
+        return Ok(());
+    }
+    tokio::time::timeout(limit, sock.write_all(buf))
+        .await
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                "peer is not reading (write timeout)",
+            )
+        })??;
+    buf.clear();
+    if buf.capacity() > MAX_RETAINED_BUF {
+        *buf = BytesMut::with_capacity(INITIAL_BUF);
+    }
+    Ok(())
+}
+
+/// Writes one standalone message (used during the handshake, before the
+/// writer task exists).
+pub(super) async fn write_message(
+    sock: &mut OwnedWriteHalf,
+    codec: Codec,
+    msg: &ServerMessage,
+    limit: Duration,
+) -> io::Result<()> {
+    let mut buf = BytesMut::with_capacity(512);
+    encode_message_into(&mut buf, codec, msg, MAX_FRAME_LEN)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    flush(sock, &mut buf, limit).await
+}
+
+/// Runs until the queue is closed, `close` fires, or a write fails.
+///
+/// Returns `Err` only for transport failures (including the write timeout);
+/// the connection task treats any return as "writer finished".
+pub(super) async fn run_writer(
+    mut sock: OwnedWriteHalf,
+    mut rx: mpsc::Receiver<Outbound>,
+    mut close: watch::Receiver<Option<CloseMode>>,
+    codec: Codec,
+    write_timeout: Duration,
+    accounts: AccountOutput,
+) -> io::Result<()> {
+    let mut buf = BytesMut::with_capacity(INITIAL_BUF);
+    loop {
+        tokio::select! {
+            biased;
+            changed = close.changed() => {
+                let mode = match changed {
+                    Ok(()) => (*close.borrow()).unwrap_or(CloseMode::Abort),
+                    Err(_) => CloseMode::Abort,
+                };
+                let CloseMode::Goodbye(reason) = mode else {
+                    return Ok(());
+                };
+                // Refuse new messages, but deliver what is already queued
+                // (e.g. the `Ok` for a `Shutdown` request) before Goodbye.
+                rx.close();
+                while let Ok(msg) = rx.try_recv() {
+                    let msg = accounts.project(msg);
+                    encode_or_substitute(&mut buf, codec, &msg);
+                    if buf.len() >= BATCH_BYTES {
+                        flush(&mut sock, &mut buf, write_timeout).await?;
+                    }
+                }
+                encode_or_substitute(
+                    &mut buf,
+                    codec,
+                    &Outbound::Message(Box::new(ServerMessage::Goodbye { reason })),
+                );
+                flush(&mut sock, &mut buf, write_timeout).await?;
+                return sock.shutdown().await;
+            }
+            msg = rx.recv() => {
+                let Some(first) = msg else {
+                    return Ok(());
+                };
+                let first = accounts.project(first);
+                encode_or_substitute(&mut buf, codec, &first);
+                for _ in 1..BATCH_MESSAGES {
+                    if buf.len() >= BATCH_BYTES {
+                        break;
+                    }
+                    match rx.try_recv() {
+                        Ok(next) => {
+                            let next = accounts.project(next);
+                            encode_or_substitute(&mut buf, codec, &next);
+                        }
+                        Err(_) => break,
+                    }
+                }
+                flush(&mut sock, &mut buf, write_timeout).await?;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_tempdir as tempfile;
+    use fleet_core::ProjectId;
+    use fleet_protocol::{Epoch, EventEnvelope};
+
+    /// A client without `session.handoff` gets the transition as a system
+    /// message on every read path (events, transcript pages, open
+    /// snapshots); one that lists it gets the item.
+    #[test]
+    fn harness_transitions_reach_older_clients_as_system_messages() {
+        use fleet_core::EventKind;
+        use fleet_core::event::{Item, ItemBody};
+        use fleet_core::handoff::{HarnessTransition, TransitionOutcome};
+        use fleet_core::model::{HarnessKind, HarnessRef};
+        use fleet_core::{ItemId, SessionEvent, SessionId, Timestamp};
+        use fleet_protocol::{Page, ResponseBody, SessionOpened};
+        let id = SessionId::new();
+        let session: fleet_core::model::Session = serde_json::from_value(serde_json::json!({
+            "id": id.to_string(), "root": id.to_string(), "depth": 0, "cwd": "/w",
+            "harness": {"kind": "codex"}, "permission_mode": "ask", "title": "t",
+            "state": {"state": "parked"}, "created_at": 1, "last_active_at": 1
+        }))
+        .unwrap();
+        let item = Item {
+            created_at: None,
+            source: None,
+            id: ItemId::new(),
+            turn: None,
+            parent: None,
+            native_id: None,
+            order: Some(3),
+            body: ItemBody::HarnessTransition(Box::new(HarnessTransition {
+                at: Timestamp(12345),
+                from: HarnessRef::new(HarnessKind::Claude),
+                from_model: None,
+                to: HarnessRef::new(HarnessKind::Codex),
+                to_model: None,
+                context_bytes: 10,
+                items_sent: 1,
+                items_omitted: Some(0),
+                from_native: None,
+                resumed: false,
+                impacted: Vec::new(),
+                rebuilt: false,
+                outcome: TransitionOutcome::Applied,
+            })),
+        };
+        let mut failed = item.clone();
+        failed.id = ItemId::new();
+        if let ItemBody::HarnessTransition(t) = &mut failed.body {
+            t.outcome = TransitionOutcome::Failed {
+                code: fleet_core::handoff::HandoffFailure::SignIn,
+            };
+            // The bounded scan could not count what it left out.
+            t.items_omitted = None;
+        }
+        for (item, handoff) in [&item, &failed]
+            .into_iter()
+            .flat_map(|item| [(item, false), (item, true)])
+        {
+            // The whole item as the client must see it: unchanged, or the
+            // downgrade with the same id, order and words.
+            let expected = if handoff {
+                item.clone()
+            } else {
+                item.downgraded_handoff().unwrap()
+            };
+            let expected = serde_json::to_string(&expected).unwrap();
+            let output = AccountOutput {
+                understands: true,
+                labels: None,
+                handoff,
+                focused: true,
+            };
+            let page = output.project(Outbound::response(Response::ok(
+                1,
+                ResponseBody::Transcript(Page {
+                    items: vec![item.clone()],
+                    next: None,
+                }),
+            )));
+            let event = output.project(Outbound::Event {
+                sub: SubscriptionId(1),
+                cursor: Cursor {
+                    epoch: Epoch(1),
+                    seq: 3,
+                },
+                body: Arc::new(EventBody::Session {
+                    project: None,
+                    event: SessionEvent {
+                        session: SessionId::new(),
+                        seq: 3,
+                        at: Timestamp(12345),
+                        kind: EventKind::ItemUpserted { item: item.clone() },
+                    },
+                }),
+            });
+            let opened = output.project(Outbound::response(Response::ok(
+                2,
+                ResponseBody::SessionOpened(SessionOpened {
+                    session: session.clone(),
+                    items: vec![item.clone()],
+                    before: None,
+                    sub: SubscriptionId(1),
+                    cursor: Cursor {
+                        epoch: Epoch(1),
+                        seq: 3,
+                    },
+                    event_seq: 0,
+                    pending_approvals: Vec::new(),
+                    capabilities: None,
+                    commands: None,
+                }),
+            )));
+            for out in [page, event, opened] {
+                let mut bytes = BytesMut::new();
+                encode(&mut bytes, Codec::Json, &out).unwrap();
+                let text = String::from_utf8_lossy(&bytes);
+                assert_eq!(text.contains("harness_transition"), handoff, "{text}");
+                assert!(text.contains(&expected), "{text} lacks {expected}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn account_labels_are_local_gui_only_and_never_expose_credentials() {
+        use fleet_core::EventKind;
+        use fleet_core::event::{AccountTransition, Item, ItemBody};
+        use fleet_core::{ItemId, SessionEvent, SessionId, Timestamp};
+        use fleet_protocol::{Page, ResponseBody};
+        use std::os::unix::fs::PermissionsExt as _;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        const KEY: &str = "fake-management-secret";
+        const TOKEN: &str = "fake-inventory-token";
+        const EMAIL: &str = "developer@example.invalid";
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = Arc::clone(&requests);
+        let malformed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let invalid = Arc::clone(&malformed);
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.windows(4).any(|part| part == b"\r\n\r\n") {
+                    let mut chunk = [0; 1024];
+                    let read = socket.read(&mut chunk).await.unwrap();
+                    assert!(read > 0 && request.len() + read <= 4096);
+                    request.extend_from_slice(&chunk[..read]);
+                }
+                let request = String::from_utf8_lossy(&request);
+                assert!(request.starts_with("GET /v8/management/credentials "));
+                assert!(
+                    request
+                        .to_ascii_lowercase()
+                        .contains(&format!("authorization: bearer {KEY}"))
+                );
+                count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let body = if invalid.load(std::sync::atomic::Ordering::Relaxed) {
+                    "not-json".to_owned()
+                } else {
+                    format!(
+                        r#"{{"files":[{{"auth_index":"AABBCCDD","email":"\u202e{EMAIL}\u200b","access_token":"{TOKEN}","refresh_token":"{TOKEN}"}}]}}"#
+                    )
+                };
+                socket.write_all(format!("HTTP/1.1 200 OK\r\nX-CPA-VERSION: 8.0.27\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+            }
+        });
+        let home = tempfile::TempDir::new().unwrap();
+        let key = home.path().join("management.key");
+        std::fs::write(&key, KEY).unwrap();
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let kernel = crate::Kernel::open_with(
+            crate::Paths::new(home.path()),
+            crate::DaemonConfig::default(),
+            crate::DriverRegistry::new(),
+            fleet_proc::Supervisor::new(),
+            crate::endpoints::RoutingConfig {
+                account_proxies: vec![crate::endpoints::AccountProxyConfig {
+                    name: "cpa".into(),
+                    url,
+                    client_key: None,
+                    management_key: Some(fleet_core::endpoint::SecretRef(
+                        format!("file:{}", key.display()).into(),
+                    )),
+                    keep_chat_on_one_account: true,
+                    claude: true,
+                    codex: true,
+                }],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let item = Item {
+            id: ItemId::new(),
+            turn: None,
+            parent: None,
+            native_id: None,
+            order: Some(42),
+            body: ItemBody::AccountTransition(AccountTransition {
+                at: Timestamp(12345),
+                first_at: None,
+                count: 1,
+                connection: "cpa".into(),
+                from: "00112233".into(),
+                to: "aabbccdd".into(),
+                from_label: None,
+                to_label: None,
+            }),
+            created_at: None,
+            source: None,
+        };
+        let gui = AccountOutput {
+            understands: true,
+            labels: Some(Arc::clone(&kernel.deps.endpoints)),
+            handoff: true,
+            focused: true,
+        };
+        let mut labeled = item.clone();
+        gui.item(&mut labeled);
+        assert!(
+            matches!(&labeled.body, ItemBody::AccountTransition(c) if c.to_label.is_none()),
+            "cold reads return IDs without waiting for secret or network I/O"
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                gui.item(&mut labeled);
+                if matches!(&labeled.body, ItemBody::AccountTransition(c) if c.to_label.is_some()) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("background inventory refresh");
+        let mut hello = fleet_protocol::Hello {
+            protocol: fleet_protocol::ProtocolRange::CURRENT,
+            codec: Codec::Json,
+            client: fleet_protocol::ClientInfo {
+                kind: fleet_protocol::ClientKind::Gui,
+                name: "test".into(),
+                version: "test".into(),
+            },
+            features: vec![fleet_protocol::handshake::feature::SESSION_ACCOUNTS.into()],
+        };
+        assert!(
+            !account_labels_allowed(&hello, true),
+            "labels require explicit opt-in"
+        );
+        hello
+            .features
+            .push(fleet_protocol::handshake::feature::SESSION_ACCOUNT_LABELS.into());
+        assert!(account_labels_allowed(&hello, true));
+        assert!(
+            !account_labels_allowed(&hello, false),
+            "remote ingress cannot opt in by claiming Gui"
+        );
+        hello.client.kind = fleet_protocol::ClientKind::Cli;
+        assert!(!account_labels_allowed(&hello, true));
+        let ItemBody::AccountTransition(c) = &labeled.body else {
+            panic!()
+        };
+        assert_eq!(c.to_label.as_deref(), Some(EMAIL));
+        assert!(
+            !format!("{labeled:?}").contains(EMAIL),
+            "debug output redacts email"
+        );
+        for understands in [false, true] {
+            let public = AccountOutput {
+                understands,
+                labels: None,
+                handoff: true,
+                focused: true,
+            };
+            let response = public.project(Outbound::response(Response::ok(
+                1,
+                ResponseBody::Transcript(Page {
+                    items: vec![labeled.clone()],
+                    next: None,
+                }),
+            )));
+            let Outbound::Message(response) = response else {
+                panic!()
+            };
+            let wire = serde_json::to_string(&response).unwrap();
+            for private in [EMAIL, KEY, TOKEN] {
+                assert!(
+                    !wire.contains(private),
+                    "public output must omit private fields"
+                );
+            }
+            if !understands {
+                assert!(!wire.contains("account_transition"));
+            }
+        }
+        let original = Arc::new(EventBody::Session {
+            project: None,
+            event: SessionEvent {
+                session: SessionId::new(),
+                seq: 42,
+                at: Timestamp(12345),
+                kind: EventKind::ItemUpserted { item: item.clone() },
+            },
+        });
+        for understands in [false, true] {
+            let public = AccountOutput {
+                understands,
+                labels: None,
+                handoff: true,
+                focused: true,
+            };
+            let mut shared = (*original).clone();
+            if let EventBody::Session { event, .. } = &mut shared
+                && let EventKind::ItemUpserted { item } = &mut event.kind
+            {
+                *item = labeled.clone();
+            }
+            let event = public.project(Outbound::Event {
+                sub: SubscriptionId(1),
+                cursor: Cursor {
+                    epoch: Epoch(1),
+                    seq: 42,
+                },
+                body: Arc::new(shared),
+            });
+            let mut bytes = BytesMut::new();
+            encode(&mut bytes, Codec::Json, &event).unwrap();
+            let text = String::from_utf8_lossy(&bytes);
+            for private in [EMAIL, KEY, TOKEN] {
+                assert!(!text.contains(private));
+            }
+            assert_eq!(text.contains("account_transition"), understands);
+        }
+        let output = gui.project(Outbound::Event {
+            sub: SubscriptionId(1),
+            cursor: Cursor {
+                epoch: fleet_protocol::Epoch(1),
+                seq: 42,
+            },
+            body: Arc::clone(&original),
+        });
+        let Outbound::Event { body, .. } = output else {
+            panic!()
+        };
+        let wire = serde_json::to_string(&body).unwrap();
+        assert!(wire.contains(EMAIL));
+        for secret in [KEY, TOKEN] {
+            assert!(!wire.contains(secret));
+        }
+        assert!(
+            !serde_json::to_string(&original).unwrap().contains(EMAIL),
+            "shared journal remains ids only"
+        );
+        malformed.store(true, std::sync::atomic::Ordering::Relaxed);
+        kernel.deps.endpoints.expire_account_labels("cpa");
+        for _ in 0..20 {
+            gui.item(&mut labeled);
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while kernel.deps.endpoints.account_labels_refreshing("cpa") {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        gui.item(&mut labeled);
+        assert!(
+            matches!(&labeled.body, ItemBody::AccountTransition(c) if c.to_label.as_deref() == Some(EMAIL)),
+            "malformed refresh preserves last good labels"
+        );
+        assert_eq!(
+            requests.load(std::sync::atomic::Ordering::Relaxed),
+            2,
+            "one inventory request per expiry despite repeated history reads"
+        );
+        kernel.shutdown().await;
+        server.abort();
+    }
+
+    #[test]
+    fn borrowed_event_matches_owned_wire_shape() {
+        let body = EventBody::ProjectRemoved {
+            id: ProjectId::new(),
+        };
+        let cursor = Cursor {
+            epoch: Epoch(7),
+            seq: 42,
+        };
+        let sub = SubscriptionId(3);
+        let owned = ServerMessage::Event(EventEnvelope {
+            sub,
+            cursor,
+            body: body.clone(),
+        });
+        let queued = Outbound::Event {
+            sub,
+            cursor,
+            body: Arc::new(body),
+        };
+        for codec in [Codec::Json, Codec::MessagePack] {
+            let mut a = BytesMut::new();
+            encode_message_into(&mut a, codec, &owned, MAX_FRAME_LEN).unwrap();
+            let mut b = BytesMut::new();
+            encode(&mut b, codec, &queued).unwrap();
+            assert_eq!(a, b, "{codec:?}");
+        }
+    }
+
+    #[test]
+    fn outbound_stays_small() {
+        // Queue slots are sized by the largest variant; keep it pointer-ish.
+        assert!(size_of::<Outbound>() <= 64, "{}", size_of::<Outbound>());
+    }
+}

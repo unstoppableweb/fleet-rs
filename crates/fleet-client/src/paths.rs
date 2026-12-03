@@ -1,0 +1,197 @@
+//! The daemon's on-disk presence: where the socket, token and discovery file
+//! live under a data root.
+//!
+//! This mirrors the layout `fleet-daemon` publishes (`run/fleetd.sock`,
+//! `run/token`, `run/daemon.json`); it is duplicated here so that thin
+//! clients (CLI, GUI, MCP bridge) do not link the whole daemon. The
+//! integration tests connect to a real `fleetd`, which fails if the two ever
+//! drift apart.
+
+use std::io::{self, Read as _};
+use std::path::{Path, PathBuf};
+
+use compact_str::CompactString;
+use fleet_core::Timestamp;
+use fleet_protocol::ProtocolRange;
+use serde::{Deserialize, Serialize};
+
+use crate::error::{ClientError, Result};
+
+/// Environment variable overriding the data root.
+pub const FLEET_HOME_ENV: &str = "FLEET_HOME";
+
+/// Paths of the files a client needs, derived from the data root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Paths {
+    /// Data root (`$FLEET_HOME`, default `~/.fleet`).
+    pub home: PathBuf,
+    /// Runtime directory (mode 0700).
+    pub run_dir: PathBuf,
+    /// Unix socket the daemon listens on.
+    pub socket: PathBuf,
+    /// Discovery descriptor (`daemon.json`).
+    pub discovery: PathBuf,
+    /// Auth token file.
+    pub token: PathBuf,
+    /// Bearer token of the daemon's opt-in HTTP MCP endpoint (`mcp.token`).
+    pub mcp_token: PathBuf,
+    /// Advisory lock serializing daemon spawns.
+    pub spawn_lock: PathBuf,
+    /// Daemon log directory.
+    pub logs: PathBuf,
+}
+
+impl Paths {
+    /// Layout under `home`.
+    #[must_use]
+    pub fn new(home: impl Into<PathBuf>) -> Self {
+        let home = home.into();
+        let run_dir = home.join("run");
+        Self {
+            socket: run_dir.join("fleetd.sock"),
+            discovery: run_dir.join("daemon.json"),
+            token: run_dir.join("token"),
+            mcp_token: run_dir.join("mcp.token"),
+            spawn_lock: run_dir.join("spawn.lock"),
+            logs: home.join("logs"),
+            run_dir,
+            home,
+        }
+    }
+
+    /// Resolves the data root: `explicit`, else `$FLEET_HOME`, else
+    /// `~/.fleet`.
+    #[must_use]
+    pub fn resolve(explicit: Option<&Path>) -> Self {
+        if let Some(home) = explicit {
+            return Self::new(home);
+        }
+        if let Some(home) = std::env::var_os(FLEET_HOME_ENV).filter(|v| !v.is_empty()) {
+            return Self::new(PathBuf::from(home));
+        }
+        let base = std::env::home_dir().unwrap_or_else(|| PathBuf::from("."));
+        Self::new(base.join(".fleet"))
+    }
+
+    /// Whether a live process holds fleetd's advisory instance lock. Unlike
+    /// discovery, this also detects a daemon that has not bound its socket yet.
+    pub fn daemon_is_locked(&self) -> Result<bool> {
+        use rustix::fs::{FlockOperation, flock};
+        let path = self.run_dir.join("fleetd.lock");
+        let file = match std::fs::File::open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(ClientError::io("open daemon lock", error)),
+        };
+        match flock(&file, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => Ok(false), // released by dropping this descriptor
+            Err(rustix::io::Errno::WOULDBLOCK) => Ok(true),
+            Err(error) => Err(ClientError::io("probe daemon lock", error.into())),
+        }
+    }
+
+    /// Best-effort PID of a daemon in startup, including backup/migration.
+    /// Unreadable, invalid or stale advisory metadata is absent, never a
+    /// readiness error. The live PID and held lock are hints only; readiness
+    /// still requires an authenticated socket connection.
+    pub fn starting_pid(&self) -> Option<u32> {
+        const MAX_MARKER: u64 = 4096;
+        #[derive(Deserialize)]
+        struct Starting {
+            pid: u32,
+            state: String,
+        }
+        // Do not take a transient probe lock before a startup marker exists:
+        // that could race the daemon's first attempt to acquire its lock.
+        let path = self.run_dir.join("starting.json");
+        // Opening a FIFO for read can block before any timeout is polled.
+        // O_NONBLOCK avoids that even if the directory entry changes between
+        // inspection and open; fstat rejects every special file before reading.
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.custom_flags(
+                (rustix::fs::OFlags::NONBLOCK | rustix::fs::OFlags::NOFOLLOW)
+                    .bits()
+                    .cast_signed(),
+            );
+        }
+        if !std::fs::symlink_metadata(&path).ok()?.is_file() {
+            return None;
+        }
+        let file = options.open(&path).ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() || meta.len() > MAX_MARKER {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        file.take(MAX_MARKER + 1).read_to_end(&mut bytes).ok()?;
+        if bytes.len() > usize::try_from(MAX_MARKER).ok()? {
+            return None;
+        }
+        let status = serde_json::from_slice::<Starting>(&bytes)
+            .ok()
+            .filter(|s| s.state == "starting")?;
+        let pid = i32::try_from(status.pid)
+            .ok()
+            .and_then(rustix::process::Pid::from_raw)?;
+        if rustix::process::test_kill_process(pid) == Err(rustix::io::Errno::SRCH) {
+            return None;
+        }
+        self.daemon_is_locked().ok()?.then_some(status.pid)
+    }
+
+    /// Reads the discovery descriptor; `None` when the file does not exist.
+    pub(crate) fn read_discovery(&self) -> Result<Option<Discovery>> {
+        match std::fs::read(&self.discovery) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map(Some).map_err(|e| {
+                ClientError::Protocol(format!(
+                    "bad discovery file {}: {e}",
+                    self.discovery.display()
+                ))
+            }),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(ClientError::io(
+                format!("read {}", self.discovery.display()),
+                e,
+            )),
+        }
+    }
+
+    /// Reads the auth token (the file's text, trimmed, as raw bytes — the
+    /// HMAC key); `None` when the file does not exist.
+    pub(crate) fn read_token(&self) -> Result<Option<Vec<u8>>> {
+        match std::fs::read(&self.token) {
+            Ok(bytes) => Ok(Some(bytes.trim_ascii().to_vec())),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(ClientError::io(format!("read {}", self.token.display()), e)),
+        }
+    }
+}
+
+/// Contents of the discovery file (`run/daemon.json`), as `fleetd` writes it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Discovery {
+    /// Daemon process id.
+    pub pid: u32,
+    /// When the daemon started.
+    pub started_at: Timestamp,
+    /// Daemon build version.
+    pub version: CompactString,
+    /// Protocol versions the daemon speaks.
+    pub protocol: ProtocolRange,
+    /// Socket to connect to.
+    pub socket: PathBuf,
+    /// The daemon's HTTP MCP endpoint, when it serves one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_http: Option<fleet_protocol::McpHttpInfo>,
+}
+
+impl Discovery {
+    /// Reads the discovery file for `paths`, if a daemon published one.
+    pub fn read(paths: &Paths) -> Result<Option<Self>> {
+        paths.read_discovery()
+    }
+}

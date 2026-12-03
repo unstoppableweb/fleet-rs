@@ -1,0 +1,40 @@
+[package]
+name = "fleet-harness-codex"
+description = "Codex harness over codex app-server JSON-RPC."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[features]
+# Opt-in ignored-only targets; CI clippy checks them without running them.
+live = []
+
+[dependencies]
+fleet-core.workspace = true
+fleet-harness.workspace = true
+fleet-proc.workspace = true
+async-trait.workspace = true
+compact_str.workspace = true
+futures.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+async-trait.workspace = true
+tempfile = { package = "fleet-test-tempdir", path = "../../tests/support" }
+pretty_assertions.workspace = true
+
+[lints]
+workspace = true
+
+[[test]]
+name = "live"
+required-features = ["live"]

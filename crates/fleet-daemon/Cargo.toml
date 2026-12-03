@@ -1,0 +1,99 @@
+[package]
+name = "fleet-daemon"
+description = "The fleetd kernel: services, dispatch, event bus, sessions, delegation broker."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[features]
+# Opt-in ignored-only live/performance targets; CI clippy still checks them.
+live = []
+perf = []
+# Test seams (a channel in place of the OS file watcher): for the daemon's own
+# integration tests, never enabled in a release build.
+test-support = ["fleet-store/test-support"]
+
+[dependencies]
+fleet-core.workspace = true
+fleet-protocol.workspace = true
+fleet-store.workspace = true
+fleet-git.workspace = true
+fleet-github.workspace = true
+fleet-harness.workspace = true
+fleet-proc.workspace = true
+fleet-gateway.workspace = true
+fleet-oauth.workspace = true
+fleet-canopy.workspace = true
+fleet-relay.workspace = true
+http.workspace = true
+fleet-plugins.workspace = true
+fleet-import.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+futures.workspace = true
+async-trait.workspace = true
+parking_lot.workspace = true
+tracing.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+jiff.workspace = true
+toml.workspace = true
+compact_str.workspace = true
+bytes.workspace = true
+sha2.workspace = true
+data-encoding.workspace = true
+rand.workspace = true
+directories.workspace = true
+rustix.workspace = true
+url = "2"
+schemars.workspace = true
+uuid.workspace = true
+ring.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+secret-service.workspace = true
+
+[dev-dependencies]
+# The daemon's own integration tests use its test seams.
+fleet-daemon = { workspace = true, features = ["test-support"] }
+fleet-client.workspace = true
+# Only for tests/session_tools.rs: serves the broker's per-session tool route.
+fleet-mcp.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+http-body-util.workspace = true
+fleet-harness-acp = { workspace = true, features = ["test-support"] }
+# Only for the opt-in live cross-provider test (tests/live_delegation.rs).
+fleet-harness-claude.workspace = true
+fleet-harness-codex.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+tempfile = { package = "fleet-test-tempdir", path = "../../tests/support" }
+# Only for tests/account_proxy.rs: captures tracing output to prove no key is logged.
+tracing-subscriber.workspace = true
+rusqlite.workspace = true
+
+[lints]
+workspace = true
+
+[[test]]
+name = "import_cost"
+required-features = ["perf"]
+
+[[test]]
+name = "live_account_proxy"
+required-features = ["live"]
+
+[[test]]
+name = "live_delegation"
+required-features = ["live"]
+
+[[test]]
+name = "live_plugins"
+required-features = ["live"]

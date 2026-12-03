@@ -1,0 +1,19 @@
+[
+  {
+    "number": 42,
+    "html_url": "https://github.com/synthetic-owner/synthetic-repo/pull/42",
+    "title": "A synthetic pull request",
+    "state": "open",
+    "draft": false,
+    "merged_at": null,
+    "updated_at": "2026-11-01T08:09:10Z",
+    "body": "First line 🌱 and more detail",
+    "user": { "login": "synthetic-author" },
+    "base": { "ref": "main" },
+    "head": {
+      "ref": "feature/owned",
+      "user": { "login": "SYNTHETIC-OWNER" },
+      "repo": { "owner": { "login": "SYNTHETIC-OWNER" } }
+    }
+  }
+]

@@ -1,0 +1,664 @@
+//! Behavioural tests (Unix). They spawn real `sh`/`sleep` processes.
+
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    reason = "test helpers outside #[test] bodies"
+)]
+
+use std::time::{Duration, Instant};
+
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+
+use crate::{
+    EnvPolicy, ExitKind, OrphanRegistry, Priority, ProcError, ReaperKind, ShutdownLadder,
+    ShutdownStage, SpawnSpec, StdioMode, Supervisor, SupervisorConfig, sys,
+};
+
+fn sh(script: &str) -> SpawnSpec {
+    SpawnSpec::new("/bin/sh").arg("-c").arg(script)
+}
+
+fn quick_ladder() -> ShutdownLadder {
+    ShutdownLadder::default()
+        .grace_stdin(Duration::from_millis(300))
+        .grace_term(Duration::from_millis(400))
+        .grace_kill(Duration::from_secs(5))
+}
+
+/// Poll until `pred` holds, or panic after `limit`.
+async fn eventually(limit: Duration, what: &str, mut pred: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !pred() {
+        assert!(start.elapsed() < limit, "timed out waiting for: {what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Spawn a group with two `sleep` grandchildren; returns the child and their pids.
+async fn spawn_with_grandchildren(sup: &Supervisor) -> (crate::Child, Vec<u32>) {
+    let mut child = sup
+        .spawn(sh("sleep 30 & echo $!; sleep 30 & echo $!; wait"))
+        .expect("spawn");
+    let mut lines = BufReader::new(child.take_stdout().expect("stdout")).lines();
+    let mut pids = Vec::new();
+    for _ in 0..2 {
+        let line = tokio::time::timeout(Duration::from_secs(5), lines.next_line())
+            .await
+            .expect("timeout")
+            .expect("io")
+            .expect("line");
+        pids.push(line.trim().parse().expect("pid"));
+    }
+    (child, pids)
+}
+
+#[tokio::test]
+async fn stdout_stderr_and_exit() {
+    let sup = Supervisor::new();
+    let mut child = sup.spawn(sh("echo hi; echo err >&2")).unwrap();
+    let mut out = String::new();
+    child
+        .take_stdout()
+        .unwrap()
+        .read_to_string(&mut out)
+        .await
+        .unwrap();
+    assert_eq!(out, "hi\n");
+
+    let status = child.wait().await.unwrap();
+    assert!(status.success());
+    assert_eq!(child.try_exit_kind(), Some(ExitKind::Success));
+    assert!(child.stderr_tail().contains("err"));
+    assert_eq!(sup.live_count(), 0, "wait() returning implies deregistered");
+    assert_eq!(sup.spawned_total(), 1);
+    assert_eq!(child.pgid(), child.pid());
+}
+
+#[tokio::test]
+async fn exit_code_and_signal_are_classified() {
+    let sup = Supervisor::new();
+    let c = sup.spawn(sh("exit 7")).unwrap();
+    assert_eq!(ExitKind::from(c.wait().await.unwrap()), ExitKind::Code(7));
+    let c = sup.spawn(sh("kill -9 $$")).unwrap();
+    assert_eq!(ExitKind::from(c.wait().await.unwrap()), ExitKind::Signal(9));
+}
+
+#[tokio::test]
+async fn spawn_failure_names_the_program() {
+    let sup = Supervisor::new();
+    let err = sup
+        .spawn(SpawnSpec::new("/definitely/not/here"))
+        .unwrap_err();
+    assert!(
+        matches!(err, ProcError::Spawn { ref program, .. } if program == "/definitely/not/here")
+    );
+    assert_eq!(sup.live_count(), 0);
+    assert_eq!(sup.spawned_total(), 0);
+}
+
+#[tokio::test]
+async fn env_policy_and_cwd_are_applied() {
+    let sup = Supervisor::new();
+    let dir = tempfile::tempdir().unwrap();
+    let spec = sh("echo \"$FOO-${BAR-unset}-$(pwd -P)\"")
+        .env(EnvPolicy::clean().set("FOO", "x"))
+        .cwd(dir.path());
+    let mut child = sup.spawn(spec).unwrap();
+    let mut out = String::new();
+    child
+        .take_stdout()
+        .unwrap()
+        .read_to_string(&mut out)
+        .await
+        .unwrap();
+    child.wait().await.unwrap();
+    let want = std::fs::canonicalize(dir.path()).unwrap();
+    assert_eq!(out.trim(), format!("x-unset-{}", want.display()));
+}
+
+#[tokio::test]
+async fn background_priority_lowers_nice() {
+    let sup = Supervisor::new();
+    let child = sup
+        .spawn(
+            SpawnSpec::new("sleep")
+                .arg("5")
+                .priority(Priority::Background)
+                .stdin(StdioMode::Null)
+                .stdout(StdioMode::Null),
+        )
+        .unwrap();
+    let pid = rustix::process::Pid::from_raw(i32::try_from(child.pid()).unwrap());
+    let nice = rustix::process::getpriority_process(pid).unwrap();
+    assert_eq!(nice, sys::BACKGROUND_NICE);
+    child.shutdown(quick_ladder()).await.unwrap();
+}
+
+#[tokio::test]
+async fn ladder_exits_at_step_one_when_stdin_closes() {
+    let sup = Supervisor::new();
+    let child = sup.spawn(sh("cat >/dev/null")).unwrap();
+    let ladder = ShutdownLadder::default().grace_stdin(Duration::from_secs(5));
+    let start = Instant::now();
+    let out = child.shutdown(ladder).await.unwrap();
+    assert_eq!(out.stage, ShutdownStage::StdinClosed);
+    assert!(
+        start.elapsed() < Duration::from_secs(4),
+        "should not burn the grace"
+    );
+    assert!(out.kind().is_success());
+}
+
+#[tokio::test]
+async fn ladder_uses_sigterm_when_stdin_is_ignored() {
+    let sup = Supervisor::new();
+    let child = sup.spawn(SpawnSpec::new("sleep").arg("30")).unwrap();
+    let out = child.shutdown(quick_ladder()).await.unwrap();
+    assert_eq!(out.stage, ShutdownStage::Terminated);
+    assert_eq!(out.kind(), ExitKind::Signal(15));
+}
+
+#[tokio::test]
+async fn ladder_escalates_to_sigkill_when_term_is_ignored() {
+    let sup = Supervisor::new();
+    let child = sup.spawn(sh("trap '' TERM; sleep 30")).unwrap();
+    // Let the shell install its trap before we start escalating.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let start = Instant::now();
+    let out = child.shutdown(quick_ladder()).await.unwrap();
+    assert_eq!(out.stage, ShutdownStage::Killed);
+    assert_eq!(out.kind(), ExitKind::Signal(9));
+    assert!(start.elapsed() < Duration::from_secs(4));
+    assert_eq!(sup.live_count(), 0);
+}
+
+#[tokio::test]
+async fn shutdown_after_exit_reports_already_exited() {
+    let sup = Supervisor::new();
+    let child = sup.spawn(sh("exit 0")).unwrap();
+    child.wait().await.unwrap();
+    let out = child.shutdown(quick_ladder()).await.unwrap();
+    assert_eq!(out.stage, ShutdownStage::AlreadyExited);
+}
+
+#[tokio::test]
+async fn kill_tree_reaps_grandchildren() {
+    let sup = Supervisor::new();
+    let (child, pids) = spawn_with_grandchildren(&sup).await;
+    assert_eq!(pids.len(), 2);
+    assert!(sys::group_exists(child.pgid()));
+    assert_ne!(child.pgid(), std::process::id(), "own group, not ours");
+
+    child.kill_tree().unwrap();
+    child.wait().await.unwrap();
+    assert_eq!(child.try_exit_kind(), Some(ExitKind::Signal(9)));
+    let pgid = child.pgid();
+    eventually(Duration::from_secs(5), "process group to vanish", || {
+        !sys::group_exists(pgid)
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn shutdown_ladder_also_sweeps_grandchildren_of_a_clean_exit() {
+    let sup = Supervisor::new();
+    // Leader exits on stdin EOF but leaves a background sleeper behind.
+    let mut child = sup.spawn(sh("sleep 30 & cat >/dev/null")).unwrap();
+    child.take_stdout();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let pgid = child.pgid();
+    let out = child
+        .shutdown(ShutdownLadder::default().grace_stdin(Duration::from_secs(3)))
+        .await
+        .unwrap();
+    assert_eq!(out.stage, ShutdownStage::StdinClosed);
+    eventually(Duration::from_secs(5), "straggler to vanish", || {
+        !sys::group_exists(pgid)
+    })
+    .await;
+}
+
+/// Spawn `script` (which must print a grandchild pid first), return child + pid.
+async fn spawn_printing_grandchild(sup: &Supervisor, script: &str) -> (crate::Child, u32) {
+    let mut child = sup.spawn(sh(script)).expect("spawn");
+    let mut lines = BufReader::new(child.take_stdout().expect("stdout")).lines();
+    let line = tokio::time::timeout(Duration::from_secs(5), lines.next_line())
+        .await
+        .expect("timeout")
+        .expect("io")
+        .expect("line");
+    (child, line.trim().parse().expect("pid"))
+}
+
+#[tokio::test]
+async fn grandchildren_die_when_leader_exits_on_its_own() {
+    let sup = Supervisor::new();
+    let (child, _gc) = spawn_printing_grandchild(&sup, "sleep 30 & echo $!; exit 0").await;
+    let pgid = child.pgid();
+    child.wait().await.unwrap();
+    eventually(Duration::from_secs(5), "grandchild to be swept", || {
+        !sys::group_exists(pgid)
+    })
+    .await;
+    // Dropping afterwards is harmless.
+    drop(child);
+}
+
+#[tokio::test]
+async fn grandchildren_die_when_leader_crashes() {
+    let sup = Supervisor::new();
+    let (child, _gc) = spawn_printing_grandchild(&sup, "sleep 30 & echo $!; kill -9 $$").await;
+    let pgid = child.pgid();
+    assert_eq!(
+        ExitKind::from(child.wait().await.unwrap()),
+        ExitKind::Signal(9)
+    );
+    eventually(Duration::from_secs(5), "grandchild to be swept", || {
+        !sys::group_exists(pgid)
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn kill_tree_after_reap_is_ok() {
+    let sup = Supervisor::new();
+    let (child, _gc) = spawn_printing_grandchild(&sup, "sleep 30 & echo $!; exit 0").await;
+    child.wait().await.unwrap();
+    child.kill_tree().unwrap();
+}
+
+/// No signal after the reap: both reapers close the child's gate before they
+/// reap the leader, so `wait` returning means every later signal is refused.
+#[tokio::test]
+async fn the_gate_is_closed_once_the_leader_is_reaped() {
+    for reaper in [ReaperKind::Auto, ReaperKind::Tokio] {
+        let sup = Supervisor::with_config(SupervisorConfig {
+            reaper,
+            ..SupervisorConfig::default()
+        });
+        let child = sup.spawn(SpawnSpec::new("sleep").arg("30")).unwrap();
+        assert!(
+            child.shared.gate.is_open(),
+            "{reaper:?}: open while running"
+        );
+        child.shutdown(quick_ladder()).await.unwrap();
+        assert!(
+            !child.shared.gate.is_open(),
+            "{reaper:?}: closed after the reap"
+        );
+
+        let exits = sup.spawn(sh("exit 0")).unwrap();
+        exits.wait().await.unwrap();
+        assert!(
+            !exits.shared.gate.is_open(),
+            "{reaper:?}: closed after an exit"
+        );
+    }
+}
+
+#[tokio::test]
+async fn shutdown_skips_stdin_grace_when_caller_took_stdin() {
+    let sup = Supervisor::new();
+    let mut child = sup.spawn(SpawnSpec::new("sleep").arg("30")).unwrap();
+    let _stdin = child.take_stdin().expect("piped stdin");
+    let ladder = quick_ladder().grace_stdin(Duration::from_secs(10));
+    let start = Instant::now();
+    let out = child.shutdown(ladder).await.unwrap();
+    assert_eq!(out.stage, ShutdownStage::Terminated);
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "burned grace_stdin: {:?}",
+        start.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn shutdown_after_caller_closed_stdin_is_not_delayed() {
+    let sup = Supervisor::new();
+    let mut child = sup.spawn(sh("cat >/dev/null")).unwrap();
+    // Caller owns the pipe and closes it itself; the child exits on EOF.
+    drop(child.take_stdin());
+    child.wait().await.unwrap();
+    let start = Instant::now();
+    let out = child
+        .shutdown(quick_ladder().grace_stdin(Duration::from_secs(10)))
+        .await
+        .unwrap();
+    assert_eq!(out.stage, ShutdownStage::AlreadyExited);
+    assert!(start.elapsed() < Duration::from_secs(2));
+}
+
+#[tokio::test]
+async fn dropping_a_child_kills_its_group_and_deregisters() {
+    let sup = Supervisor::new();
+    let (child, _pids) = spawn_with_grandchildren(&sup).await;
+    let pgid = child.pgid();
+    assert_eq!(sup.live_count(), 1);
+    drop(child);
+    eventually(Duration::from_secs(5), "group to die after drop", || {
+        !sys::group_exists(pgid)
+    })
+    .await;
+    eventually(Duration::from_secs(5), "deregistration", || {
+        sup.live_count() == 0
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn stderr_ring_is_bounded_and_child_never_blocks() {
+    let sup = Supervisor::new();
+    // ~3 MB of stderr, far more than a pipe buffer; then a marker on stdout.
+    let mut child = sup
+        .spawn(sh("yes errline | head -c 3000000 >&2; echo done"))
+        .unwrap();
+    let mut out = String::new();
+    let mut stdout = child.take_stdout().unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        stdout.read_to_string(&mut out).await.unwrap();
+        child.wait().await.unwrap();
+    })
+    .await
+    .expect("child blocked on stderr");
+    assert_eq!(out, "done\n");
+
+    let tail = child.stderr_tail();
+    assert!(tail.len() <= crate::DEFAULT_STDERR_TAIL_BYTES);
+    assert!(tail.len() > crate::DEFAULT_STDERR_TAIL_BYTES / 2);
+    assert_eq!(crate::DEFAULT_STDERR_TAIL_BYTES, 16 * 1024);
+    assert!(
+        tail.starts_with("errline\n"),
+        "line-aware start: {:?}",
+        &tail[..20]
+    );
+    assert!(tail.ends_with("errline\n"));
+    assert!(child.stderr_dropped_bytes() > 1024 * 1024);
+}
+
+#[tokio::test]
+async fn per_spec_stderr_capacity() {
+    let sup = Supervisor::new();
+    let child = sup
+        .spawn(
+            sh("i=0; while [ $i -lt 200 ]; do echo line$i >&2; i=$((i+1)); done")
+                .stderr_tail_bytes(100),
+        )
+        .unwrap();
+    child.wait().await.unwrap();
+    let tail = child.stderr_tail();
+    assert!(tail.len() <= 100);
+    assert!(tail.contains("line199"));
+}
+
+#[tokio::test]
+async fn supervisor_records_children_in_orphan_registry() {
+    let dir = tempfile::tempdir().unwrap();
+    let reg = OrphanRegistry::in_run_dir(dir.path()).unwrap();
+    let sup = Supervisor::with_config(SupervisorConfig {
+        orphans: Some(reg.clone()),
+        ..SupervisorConfig::default()
+    });
+    let child = sup.spawn(SpawnSpec::new("sleep").arg("30")).unwrap();
+    reg.flush().await;
+
+    let on_disk = OrphanRegistry::open(reg.path()).unwrap().inherited();
+    assert_eq!(on_disk.len(), 1);
+    assert_eq!(on_disk[0].pid, child.pid());
+    assert_eq!(on_disk[0].pgid, child.pid());
+    assert_eq!(on_disk[0].label, "sleep");
+    assert!(
+        on_disk[0].start_time.is_some() || !cfg!(any(target_os = "linux", target_os = "macos"))
+    );
+
+    child.kill_tree().unwrap();
+    child.wait().await.unwrap();
+    reg.flush().await;
+    assert_eq!(
+        OrphanRegistry::open(reg.path()).unwrap().inherited().len(),
+        0
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scale_smoke_200_children() {
+    // Each child costs one stderr pipe fd in the parent; macOS defaults to a
+    // soft limit of 256, so lift it for the test.
+    let mut lim = rustix::process::getrlimit(rustix::process::Resource::Nofile);
+    lim.current = lim.maximum.map_or(Some(4096), |m| Some(m.min(4096)));
+    let _ = rustix::process::setrlimit(rustix::process::Resource::Nofile, lim);
+
+    let sup = Supervisor::new();
+    let mut set = tokio::task::JoinSet::new();
+    for _ in 0..200 {
+        let sup = sup.clone();
+        set.spawn(async move {
+            sup.spawn(
+                SpawnSpec::new("sleep")
+                    .arg("5")
+                    .stdin(StdioMode::Null)
+                    .stdout(StdioMode::Null),
+            )
+        });
+    }
+    let mut children = Vec::new();
+    while let Some(res) = set.join_next().await {
+        children.push(res.unwrap().unwrap());
+    }
+    assert_eq!(sup.live_count(), 200);
+    assert_eq!(sup.spawned_total(), 200);
+    assert_eq!(sup.children().len(), 200);
+
+    let start = Instant::now();
+    let report = sup.shutdown_all(quick_ladder()).await;
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "took {:?}",
+        start.elapsed()
+    );
+    assert_eq!(report.total, 200);
+    assert_eq!(report.failed, 0);
+    assert_eq!(sup.live_count(), 0);
+    assert!(children.iter().all(|c| c.try_status().is_some()));
+    assert!(matches!(
+        sup.spawn(SpawnSpec::new("true")),
+        Err(ProcError::ShuttingDown)
+    ));
+}
+
+#[tokio::test]
+async fn kill_all_now_kills_every_group_synchronously_and_refuses_new_spawns() {
+    let sup = Supervisor::new();
+    let (a, _) = spawn_with_grandchildren(&sup).await;
+    let (b, _) = spawn_with_grandchildren(&sup).await;
+    let (pgid_a, pgid_b) = (a.pgid(), b.pgid());
+    assert!(sys::group_exists(pgid_a) && sys::group_exists(pgid_b));
+
+    assert_eq!(sup.kill_all_now(), 2);
+    // The signal was sent before the call returned; the processes only need
+    // a moment to die and be reaped.
+    eventually(Duration::from_secs(5), "groups gone", || {
+        !sys::group_exists(pgid_a) && !sys::group_exists(pgid_b)
+    })
+    .await;
+    assert!(matches!(
+        sup.spawn(SpawnSpec::new("true")),
+        Err(ProcError::ShuttingDown)
+    ));
+    // Nothing left to kill.
+    eventually(Duration::from_secs(5), "children reaped", || {
+        sup.live_count() == 0
+    })
+    .await;
+    assert_eq!(sup.kill_all_now(), 0);
+}
+
+// ---- reapers (kqueue on macOS, tokio everywhere) ----------------------------------------
+
+fn with_reaper(kind: ReaperKind) -> Supervisor {
+    Supervisor::with_config(SupervisorConfig {
+        reaper: kind,
+        ..SupervisorConfig::default()
+    })
+}
+
+/// Both reapers must give the same answers; on macOS `Auto` is the kqueue
+/// reaper, elsewhere both are tokio's.
+const REAPERS: [ReaperKind; 2] = [ReaperKind::Tokio, ReaperKind::Auto];
+
+#[tokio::test]
+async fn a_child_that_exits_before_anyone_waits_is_reaped_with_its_status() {
+    for kind in REAPERS {
+        let sup = with_reaper(kind);
+        let ok = sup
+            .spawn(
+                SpawnSpec::new("true")
+                    .stdin(StdioMode::Null)
+                    .stdout(StdioMode::Null),
+            )
+            .unwrap();
+        let seven = sup
+            .spawn(sh("exit 7").stdin(StdioMode::Null).stdout(StdioMode::Null))
+            .unwrap();
+        // Long enough for both to be zombies before the first `wait`.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(ok.wait().await.unwrap().success(), "{kind:?}");
+        assert_eq!(ok.try_exit_kind(), Some(ExitKind::Success), "{kind:?}");
+        assert_eq!(seven.wait().await.unwrap().code(), Some(7), "{kind:?}");
+        eventually(Duration::from_secs(5), "deregistration", || {
+            sup.live_count() == 0
+        })
+        .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn short_children_are_reaped_correctly_among_many_long_lived_ones() {
+    for kind in REAPERS {
+        let sup = with_reaper(kind);
+        let long: Vec<_> = (0..60)
+            .map(|_| {
+                sup.spawn(SpawnSpec::new("sleep").arg("30").stdout(StdioMode::Null))
+                    .unwrap()
+            })
+            .collect();
+        let mut set = tokio::task::JoinSet::new();
+        for i in 0..120 {
+            let sup = sup.clone();
+            set.spawn(async move {
+                let child = sup
+                    .spawn(sh(&format!("exit {}", i % 5)).stdout(StdioMode::Null))
+                    .unwrap();
+                (i % 5, child.wait().await.unwrap().code())
+            });
+        }
+        while let Some(done) = set.join_next().await {
+            let (want, got) = done.unwrap();
+            assert_eq!(
+                got,
+                Some(want),
+                "{kind:?}: every exit is attributed to its own child"
+            );
+        }
+        // The long-lived ones were untouched by all that churn.
+        assert!(long.iter().all(|c| c.try_status().is_none()), "{kind:?}");
+        assert_eq!(sup.live_count(), 60, "{kind:?}");
+        let report = sup.shutdown_all(quick_ladder()).await;
+        assert_eq!((report.total, report.failed), (60, 0), "{kind:?}");
+    }
+}
+
+#[tokio::test]
+async fn dropping_the_supervisor_task_side_never_leaves_zombies_behind() {
+    // The reaper owns the std child: a waiter that is dropped (here: the
+    // `Child` handle, which kills the group) must not leave an unreaped
+    // process.
+    for kind in REAPERS {
+        let sup = with_reaper(kind);
+        let child = sup.spawn(SpawnSpec::new("sleep").arg("30")).unwrap();
+        let pid = child.pid();
+        drop(child);
+        eventually(
+            Duration::from_secs(5),
+            "the dropped child to be reaped",
+            || sup.live_count() == 0 && !sys::group_exists(pid),
+        )
+        .await;
+    }
+}
+
+/// Marks the inner run of `an_inherited_sigchld_ignore_does_not_hide_exits`.
+const IGNORED_SIGCHLD_RUN: &str = "FLEET_PROC_TEST_SIGCHLD_IGNORED";
+
+/// A daemon may inherit `SIGCHLD` = `SIG_IGN`; the kernel then reaps exited
+/// children by itself. Runs the inner test in a process that ignores
+/// `SIGCHLD`: Python sets `SIG_IGN` and `exec`s the test binary, and both
+/// kernels keep an ignored signal ignored across `exec` (a shell's
+/// `trap '' CHLD` may not: POSIX leaves it open for `SIGCHLD`).
+#[test]
+fn an_inherited_sigchld_ignore_does_not_hide_exits() {
+    let exe = std::env::current_exe().unwrap();
+    let out = std::process::Command::new("python3")
+        .args([
+            "-c",
+            "import os, signal, sys\nsignal.signal(signal.SIGCHLD, signal.SIG_IGN)\n\
+             os.execv(sys.argv[1], sys.argv[1:])\n",
+        ])
+        .arg(&exe)
+        .args([
+            "--exact",
+            "tests::sigchld_ignored_inner",
+            "--ignored",
+            "--test-threads=1",
+        ])
+        .env(IGNORED_SIGCHLD_RUN, "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && stdout.contains("1 passed"),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[tokio::test]
+#[ignore = "run by an_inherited_sigchld_ignore_does_not_hide_exits, in a process that ignores SIGCHLD"]
+async fn sigchld_ignored_inner() {
+    assert!(
+        std::env::var_os(IGNORED_SIGCHLD_RUN).is_some(),
+        "run only by its parent test"
+    );
+    // Nothing here claims SIGCHLD: the first `Supervisor::spawn` must do it
+    // itself, before its child exists. Without that claim the kernel reaps
+    // the child, its exit status is lost (`ECHILD`), and this test fails.
+    #[cfg(target_os = "linux")]
+    assert!(sigchld_ignored(), "precondition: SIGCHLD is ignored");
+    for reaper in [ReaperKind::Auto, ReaperKind::Tokio] {
+        let sup = Supervisor::with_config(SupervisorConfig {
+            reaper,
+            ..SupervisorConfig::default()
+        });
+        let child = sup.spawn(sh("exit 3")).unwrap();
+        #[cfg(target_os = "linux")]
+        assert!(!sigchld_ignored(), "the spawn replaced SIG_IGN");
+        let status = tokio::time::timeout(Duration::from_secs(10), child.wait())
+            .await
+            .expect("the exit is observed")
+            .expect("the exit status is ours to read");
+        assert_eq!(status.code(), Some(3), "{reaper:?}");
+        assert!(!child.shared.gate.is_open(), "{reaper:?}: gate closed");
+    }
+}
+
+/// Whether this process ignores `SIGCHLD` (bit 17 of `SigIgn`).
+#[cfg(target_os = "linux")]
+fn sigchld_ignored() -> bool {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let mask = status
+        .lines()
+        .find_map(|l| l.strip_prefix("SigIgn:"))
+        .map(|m| u64::from_str_radix(m.trim(), 16).unwrap())
+        .unwrap();
+    mask & (1 << (17 - 1)) != 0
+}

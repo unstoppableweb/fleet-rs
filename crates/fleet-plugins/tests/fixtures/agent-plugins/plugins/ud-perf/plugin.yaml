@@ -1,0 +1,4 @@
+name: ud-perf
+version: 1.0.1
+description: Demo audit tools that look for slow loops and leaked timers in a sample codebase
+category: development

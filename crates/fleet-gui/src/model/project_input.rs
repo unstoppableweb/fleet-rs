@@ -1,0 +1,197 @@
+//! What the add-project form's text field holds: a local repository path or a
+//! git URL. Pure Rust: no GPUI.
+
+use std::path::{Path, PathBuf};
+
+/// Why a typed folder cannot be used.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum FolderError {
+    /// Nothing was typed.
+    #[error("Enter a folder")]
+    Empty,
+    /// The path does not start at the root. The daemon works from its own
+    /// directory, so a relative one would mean something else to it.
+    #[error("{0} is not a full path; start it with / or ~/")]
+    Relative(String),
+}
+
+/// Expands a leading `~` to `home`. Without a home, or for `~user/..`, the
+/// text stays as typed.
+fn expand_home(text: &str, home: Option<&Path>) -> PathBuf {
+    match (text.strip_prefix("~/"), home) {
+        (Some(rest), Some(home)) => home.join(rest),
+        (None, Some(home)) if text == "~" => home.to_owned(),
+        _ => PathBuf::from(text),
+    }
+}
+
+/// A folder typed (or picked) into a field, as the absolute path to send: a
+/// leading `~` is the home directory, and anything not absolute after that is
+/// refused here, in words, before the daemon has to.
+///
+/// # Errors
+///
+/// [`FolderError::Empty`] for no text, [`FolderError::Relative`] for a path
+/// that does not start at the root.
+pub fn folder_root(text: &str, home: Option<&Path>) -> Result<PathBuf, FolderError> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err(FolderError::Empty);
+    }
+    let path = expand_home(text, home);
+    if path.is_absolute() {
+        Ok(path)
+    } else {
+        Err(FolderError::Relative(text.to_owned()))
+    }
+}
+
+/// Where a project's repository is, as typed (or picked) in the form.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProjectInput {
+    /// A repository on this machine (an absolute path; a leading `~/` is
+    /// expanded).
+    Local(PathBuf),
+    /// A repository to clone: `https://`, `ssh://`, `file://`, or the
+    /// `git@host:owner/repo` form.
+    Remote(String),
+}
+
+impl ProjectInput {
+    /// Reads the field. `home` is the user's home directory, for `~`.
+    ///
+    /// URL-shaped text is a remote; anything else is a path. A relative path
+    /// is still a path (the daemon refuses it with a message that says why),
+    /// but empty text is nothing.
+    #[must_use]
+    pub fn parse(text: &str, home: Option<&Path>) -> Option<Self> {
+        let text = text.trim();
+        if text.is_empty() {
+            return None;
+        }
+        if is_url(text) {
+            return Some(Self::Remote(text.to_owned()));
+        }
+        Some(Self::Local(expand_home(text, home)))
+    }
+
+    /// The line under the field: what fleet will do with this.
+    #[must_use]
+    pub const fn describe(&self) -> &'static str {
+        match self {
+            Self::Local(_) => {
+                "A local repository. Fleet mirrors it and never changes your checkout."
+            }
+            Self::Remote(_) => {
+                "Fleet clones this into its own mirror; your machine's checkouts are not touched."
+            }
+        }
+    }
+}
+
+/// `scheme://...` or the scp-like `user@host:path`.
+fn is_url(text: &str) -> bool {
+    if text.contains("://") {
+        return true;
+    }
+    // `git@github.com:owner/repo.git`: an `@` before a `:` and no path
+    // separator before either.
+    match (text.find('@'), text.find(':')) {
+        (Some(at), Some(colon)) => at < colon && !text[..at].contains('/'),
+        _ => false,
+    }
+}
+
+/// The placeholder of the field.
+pub const PLACEHOLDER: &str = "/path/to/repository or https://host/owner/repo.git";
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+
+    fn parse(text: &str) -> Option<ProjectInput> {
+        ProjectInput::parse(text, Some(Path::new("/Users/me")))
+    }
+
+    #[test]
+    fn urls_are_remotes_and_paths_are_local() {
+        for url in [
+            "https://github.com/owner/repo.git",
+            "ssh://git@host/owner/repo",
+            "file:///srv/repo.git",
+            "git@github.com:owner/repo.git",
+            "  https://example.com/x.git \n",
+        ] {
+            assert_eq!(
+                parse(url),
+                Some(ProjectInput::Remote(url.trim().to_owned())),
+                "{url}"
+            );
+        }
+        for path in ["/work/repo", "/work/with@sign/and:colon", "relative/dir"] {
+            assert_eq!(
+                parse(path),
+                Some(ProjectInput::Local(path.into())),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_leading_tilde_is_the_home_directory() {
+        assert_eq!(
+            parse("~/Development/fleet"),
+            Some(ProjectInput::Local("/Users/me/Development/fleet".into()))
+        );
+        assert_eq!(parse("~"), Some(ProjectInput::Local("/Users/me".into())));
+        // Without a home it stays as typed, and the daemon says why not.
+        assert_eq!(
+            ProjectInput::parse("~/x", None),
+            Some(ProjectInput::Local("~/x".into()))
+        );
+        // `~user/..` is not ours to expand.
+        assert_eq!(
+            parse("~other/x"),
+            Some(ProjectInput::Local("~other/x".into()))
+        );
+    }
+
+    #[test]
+    fn a_typed_folder_is_expanded_and_must_be_absolute() {
+        let home = Some(Path::new("/Users/me"));
+        assert_eq!(
+            folder_root("  ~/Library/Canopy ", home),
+            Ok(PathBuf::from("/Users/me/Library/Canopy"))
+        );
+        assert_eq!(folder_root("~", home), Ok(PathBuf::from("/Users/me")));
+        assert_eq!(folder_root("/data/canopy", home), Ok("/data/canopy".into()));
+        // Relative paths, and a tilde that cannot be expanded, are refused
+        // before anything is sent.
+        assert_eq!(
+            folder_root("canopy-data", home),
+            Err(FolderError::Relative("canopy-data".to_owned()))
+        );
+        assert_eq!(
+            folder_root("~/x", None),
+            Err(FolderError::Relative("~/x".to_owned()))
+        );
+        assert_eq!(
+            folder_root("~other/x", home),
+            Err(FolderError::Relative("~other/x".to_owned()))
+        );
+        assert_eq!(folder_root("  \n", home), Err(FolderError::Empty));
+        assert!(
+            FolderError::Relative("a".into())
+                .to_string()
+                .contains("start it with")
+        );
+    }
+
+    #[test]
+    fn nothing_typed_is_nothing() {
+        assert_eq!(parse(""), None);
+        assert_eq!(parse("   \n"), None);
+    }
+}

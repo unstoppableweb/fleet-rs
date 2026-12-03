@@ -1,0 +1,7 @@
+{
+  "name": "fleet-codeword",
+  "version": "1.0.0",
+  "description": "Fixture plugin whose skills answer with fixed codewords.",
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json"
+}

@@ -1,0 +1,75 @@
+{
+ "description": "Command approval request (T3 fixture tool_call_read_only_on_request) answered by Codex via serverRequest/resolved.",
+ "frames": [
+  {
+   "method": "turn/started",
+   "params": {
+    "threadId": "th-0001",
+    "turn": {
+     "id": "turn-0001",
+     "items": [],
+     "itemsView": "notLoaded",
+     "status": "inProgress",
+     "error": null,
+     "startedAt": 1,
+     "completedAt": null,
+     "durationMs": null
+    }
+   }
+  },
+  {
+   "method": "item/started",
+   "params": {
+    "threadId": "th-0001",
+    "turnId": "turn-0001",
+    "item": {
+     "type": "commandExecution",
+     "id": "exec-1",
+     "pluginId": null,
+     "scriptPath": null,
+     "command": "/bin/zsh -lc \"ls\"",
+     "cwd": "/work",
+     "processId": "44027",
+     "source": "agent",
+     "status": "inProgress",
+     "commandActions": [
+      {
+       "type": "unknown",
+       "command": "ls"
+      }
+     ],
+     "aggregatedOutput": null,
+     "exitCode": null,
+     "durationMs": null
+    },
+    "startedAtMs": 1
+   }
+  },
+  {
+   "id": 0,
+   "method": "item/commandExecution/requestApproval",
+   "params": {
+    "threadId": "th-0001",
+    "turnId": "turn-0001",
+    "kind": "command",
+    "itemId": "exec-1",
+    "startedAtMs": 1,
+    "environmentId": "local",
+    "reason": "May I list the directory?",
+    "command": "/bin/zsh -lc \"ls\"",
+    "cwd": "/work",
+    "commandActions": [
+     {
+      "type": "unknown",
+      "command": "ls"
+     }
+    ],
+    "proposedExecpolicyAmendment": [
+     "/bin/zsh",
+     "-lc",
+     "ls"
+    ]
+   }
+  }
+ ]
+}

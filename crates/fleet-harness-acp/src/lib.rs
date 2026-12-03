@@ -1,0 +1,69 @@
+//! Agent Client Protocol (ACP) harness.
+//!
+//! [`AcpDriver`] runs any ACP v1 agent (Claude and Codex adapters, registry
+//! agents, local commands) behind the harness SPI. Agent processes are pooled
+//! by `(agent, version, command, environment incl. endpoint routing)` and each
+//! hosts up to `max_sessions_per_process` sessions; empty processes are shut
+//! down after an idle TTL.
+//!
+//! Layering:
+//!
+//! * [`agents`]: [`AcpAgentConfig`], endpoint mappings, the `claude-acp` /
+//!   `codex-acp` presets (pre-provisioned installs, never `npx` at session
+//!   start) and the `antigravity` preset (`agy acp`, found on `PATH`).
+//! * [`registry`]: parsing of the ACP agent registry JSON (no network).
+//! * `connection` (private): spawns the agent through `fleet-proc`, runs the
+//!   SDK's client side on tokio over a bounded-line `Lines` transport,
+//!   negotiates `initialize` (v1, no `fs`, no `terminal`).
+//! * `router` (private): enqueue-only dispatch of agent traffic to sessions,
+//!   with bounded staging of updates that precede their `session/new` reply.
+//!   A session whose inbox stays full past the stall timeout is dropped (it
+//!   fails; the agent is told to cancel and close it) so one stuck consumer
+//!   cannot hold up the other sessions on the process.
+//! * `env` (private): the daemon environment a process inherits: the
+//!   `fleet-proc` safe allowlist plus the agent's declared extra names, never
+//!   everything unless the session asks for `EnvInherit::All`; part of the
+//!   pool key.
+//! * `session` (private) / [`AcpSession`]: one actor per session; normalizes
+//!   `session/update` into fleet events (`translate`).
+//! * `pool` (private): process pool and idle reaping.
+//!
+//! # Threading
+//!
+//! `agent-client-protocol` 5 is runtime-agnostic and every handle and future
+//! it hands out is `Send`; nothing here needs a `LocalSet` or a dedicated
+//! thread. The SDK runs a single dispatch loop per connection, so handlers
+//! only enqueue (see `router`); anything that awaits an agent response runs
+//! in a spawned task.
+
+pub mod agents;
+mod connection;
+mod driver;
+mod env;
+mod guard;
+mod lifecycle;
+mod limits;
+mod plugin_dir;
+mod pool;
+mod question_form;
+mod question_number;
+pub mod registry;
+mod router;
+mod session;
+mod translate;
+
+pub use agents::{
+    ANTIGRAVITY_APP_DATA_DIR, ANTIGRAVITY_ID, ANTIGRAVITY_MIN_VERSION, ANTIGRAVITY_SELECTIONS_DIR,
+    AcpAgentConfig, AcpProtocol, CLAUDE_ACP_ID, CLAUDE_ACP_INHERIT, CLAUDE_ACP_PACKAGE,
+    CLAUDE_ACP_VERSION, CODEX_ACP_ID, CODEX_ACP_INHERIT, CODEX_ACP_PACKAGE, CODEX_ACP_VERSION,
+    DEFAULT_MAX_SESSIONS_PER_PROCESS, EndpointEnvMapping, KnownAgentCaps, PluginFolders,
+};
+pub use connection::{AgentCaps, AuthMethodInfo};
+pub use driver::{AcpDriver, AcpDriverConfig, DEFAULT_IDLE_TTL, DEFAULT_STALL_TIMEOUT};
+#[cfg(feature = "test-support")]
+pub use env::spawn_env_for_test;
+pub use plugin_dir::{checked_fleet_home, private_level};
+pub use session::AcpSession;
+
+#[cfg(test)]
+use ::tempfile as test_tempdir;

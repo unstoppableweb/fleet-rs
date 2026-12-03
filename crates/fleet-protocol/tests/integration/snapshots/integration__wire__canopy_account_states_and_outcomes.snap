@@ -1,0 +1,24 @@
+---
+source: crates/fleet-protocol/tests/integration/wire.rs
+expression: "lines.join(\"\\n\")"
+---
+{"kind":"signed_out"}
+{"kind":"signed_out","reason":"storage_unavailable"}
+{"kind":"signing_in","attempt":"csi_00000000000000000000000a18","expires_at":1700000600000}
+{"kind":"signed_in","account":{"id":"acct_1","name":"Example User","email":"user@example.com","role":"developer"},"key_id":"key_1","key_name":"Fleet (example.test)","organizations":[{"id":"org_1","name":"Example Org"}],"personal_organization":"org_1","teams":[],"capabilities":["chat"],"telemetry":{"organizations":[]},"signed_in_at":1700000000000}
+{"kind":"signed_in","account":{"origin":"https://canopy.example","state":{"kind":"signed_in","account":{"id":"acct_1","name":"Example User","email":"user@example.com","role":"developer"},"key_id":"key_1","key_name":"Fleet (example.test)","organizations":[{"id":"org_1","name":"Example Org"}],"personal_organization":"org_1","teams":[],"capabilities":["chat"],"telemetry":{"organizations":[]},"signed_in_at":1700000000000}}}
+{"kind":"denied"}
+{"kind":"state_mismatch"}
+{"kind":"expired"}
+{"kind":"cancelled"}
+{"kind":"replaced"}
+{"kind":"exchange_failed","status":400}
+{"kind":"storage_unavailable"}
+{"kind":"storage_failed"}
+{"revoked":true}
+{"revoked":false,"error":"revoke_failed"}
+{"kind":"signed_in","account":{"origin":"https://canopy.example","state":{"kind":"signed_in","account":{"id":"acct_1","name":"Example User","email":"user@example.com","role":"developer"},"key_id":"key_1","key_name":"Fleet (example.test)","organizations":[{"id":"org_1","name":"Example Org"}],"personal_organization":"org_1","teams":[],"capabilities":["chat"],"telemetry":{"organizations":[]},"signed_in_at":1700000000000}},"cleanup":{"revoked":false,"error":"network","key_name":"Fleet (example.test)","unrevoked_key_ids":["key_0"]}}
+{"kind":"exchange_failed","cleanup":{"revoked":true,"key_name":"Fleet (example.test)"}}
+{"kind":"storage_unavailable","cleanup":{"revoked":false,"error":"network","key_name":"Fleet (example.test)","unrevoked_key_ids":["key_0"]}}
+{"kind":"storage_failed","cleanup":{"revoked":false,"error":"network","key_name":"Fleet (example.test)","unrevoked_key_ids":["key_0"]}}
+{"method":"canopy_sign_out","params":{"force":true}}

@@ -1,0 +1,127 @@
+{
+ "description": "File change with approval and patch update (T3 fixture tool_call_restricted_granular).",
+ "frames": [
+  {
+   "method": "turn/started",
+   "params": {
+    "threadId": "th-0001",
+    "turn": {
+     "id": "turn-0001",
+     "items": [],
+     "itemsView": "notLoaded",
+     "status": "inProgress",
+     "error": null,
+     "startedAt": 1,
+     "completedAt": null,
+     "durationMs": null
+    }
+   }
+  },
+  {
+   "method": "item/started",
+   "params": {
+    "threadId": "th-0001",
+    "turnId": "turn-0001",
+    "item": {
+     "type": "fileChange",
+     "id": "fc-1",
+     "changes": [
+      {
+       "path": "/work/.probe.txt",
+       "kind": {
+        "type": "add"
+       },
+       "diff": "hello\n"
+      }
+     ],
+     "status": "inProgress"
+    },
+    "startedAtMs": 1
+   }
+  },
+  {
+   "id": 0,
+   "method": "item/fileChange/requestApproval",
+   "params": {
+    "threadId": "th-0001",
+    "turnId": "turn-0001",
+    "itemId": "fc-1",
+    "startedAtMs": 1,
+    "reason": null,
+    "grantRoot": null
+   }
+  },
+  {
+   "method": "item/fileChange/patchUpdated",
+   "params": {
+    "threadId": "th-0001",
+    "turnId": "turn-0001",
+    "itemId": "fc-1",
+    "changes": [
+     {
+      "path": "/work/.probe.txt",
+      "kind": {
+       "type": "add"
+      },
+      "diff": "hello world\n"
+     },
+     {
+      "path": "/work/b.txt",
+      "kind": {
+       "type": "update",
+       "move_path": null
+      },
+      "diff": "@@"
+     }
+    ]
+   }
+  },
+  {
+   "method": "item/fileChange/outputDelta",
+   "params": {
+    "threadId": "th-0001",
+    "turnId": "turn-0001",
+    "itemId": "fc-1",
+    "delta": "applied"
+   }
+  },
+  {
+   "method": "item/completed",
+   "params": {
+    "threadId": "th-0001",
+    "turnId": "turn-0001",
+    "item": {
+     "type": "fileChange",
+     "id": "fc-1",
+     "changes": [
+      {
+       "path": "/work/.probe.txt",
+       "kind": {
+        "type": "add"
+       },
+       "diff": "hello\n"
+      }
+     ],
+     "status": "completed"
+    },
+    "completedAtMs": 2
+   }
+  },
+  {
+   "method": "turn/completed",
+   "params": {
+    "threadId": "th-0001",
+    "turn": {
+     "id": "turn-0001",
+     "items": [],
+     "itemsView": "notLoaded",
+     "status": "completed",
+     "error": null,
+     "startedAt": 1,
+     "completedAt": null,
+     "durationMs": null
+    }
+   }
+  }
+ ]
+}

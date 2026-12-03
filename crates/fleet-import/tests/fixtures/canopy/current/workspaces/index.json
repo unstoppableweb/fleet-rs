@@ -1,0 +1,77 @@
+{
+  "version": 1,
+  "workspaces": [
+    {
+      "id": "alpha",
+      "name": "Alpha App",
+      "type": "single-repo",
+      "color": "#808080",
+      "collapsed": false,
+      "order": 0
+    },
+    {
+      "id": "beta",
+      "name": "Beta Service",
+      "type": "single-repo",
+      "color": "#808080",
+      "collapsed": false,
+      "order": 0
+    },
+    {
+      "id": "gamma",
+      "name": "Gamma Platform",
+      "type": "multi-repo",
+      "color": "#808080",
+      "collapsed": false,
+      "order": 0
+    },
+    {
+      "id": "combo",
+      "name": "Alpha and Beta",
+      "type": "multi-repo",
+      "color": "#808080",
+      "collapsed": false,
+      "order": 0
+    },
+    {
+      "id": "notes",
+      "name": "Notes",
+      "type": "cowork",
+      "color": "#808080",
+      "collapsed": false,
+      "order": 0
+    },
+    {
+      "id": "vanished",
+      "name": "Vanished",
+      "type": "single-repo",
+      "color": "#808080",
+      "collapsed": false,
+      "order": 0
+    },
+    {
+      "id": "future",
+      "name": "From The Future",
+      "type": "single-repo",
+      "color": "#808080",
+      "collapsed": false,
+      "order": 0
+    },
+    {
+      "id": "../escape",
+      "name": "Escape",
+      "type": "single-repo",
+      "color": "#808080",
+      "collapsed": false,
+      "order": 0
+    },
+    {
+      "id": "odd",
+      "name": "Odd",
+      "type": "hologram",
+      "color": "#808080",
+      "collapsed": false,
+      "order": 0
+    }
+  ]
+}

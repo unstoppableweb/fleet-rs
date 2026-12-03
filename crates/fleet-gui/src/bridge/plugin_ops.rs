@@ -1,0 +1,157 @@
+//! The plugin manager page's work against the real daemon: catalog operations
+//! (add, preview, update, remove), enabling and the usage listing. Each runs as its own
+//! tokio task with a clone of the `Client`, so a clone that takes a minute
+//! never delays the subscription pump or the UI; the page only sees the
+//! answer ([`Update::PluginDone`]) when it lands.
+
+use std::sync::Arc;
+
+use fleet_client::{Client, ClientError};
+
+use super::reads::{List, Reads};
+use super::{Mailbox, Update};
+use crate::model::{PluginDone, PluginRequest};
+
+/// Runs one manager operation and reports it. The answer carries the new state
+/// of what it changed (the entries as stored, or the name removed), which the
+/// page applies with the outcome; the reads of the catalog and its usage that
+/// started before the change are declared stale first, so none can undo it.
+/// A daemon that announces catalog changes (`catalog_changed` in its
+/// manifest) then has the page re-read both, as it has every client; an
+/// older one does not, so they are refreshed here before the answer.
+pub(super) async fn run(
+    client: Client,
+    mailbox: Arc<Mailbox>,
+    reads: Arc<Reads>,
+    id: u64,
+    request: PluginRequest,
+) {
+    let mutates = request.mutates();
+    let result = execute(&client, &mailbox, &reads, request)
+        .await
+        .map_err(|e| message(&e, &mailbox));
+    if mutates && result.is_ok() {
+        if announces_catalogs(&client) {
+            reads.supersede(List::Plugins);
+            reads.supersede(List::Usage);
+        } else {
+            refresh(&client, &mailbox, &reads).await;
+        }
+    }
+    let enabled = matches!(&result, Ok(PluginDone::Enabled(_)));
+    mailbox.push(Update::PluginDone { id, result });
+    if enabled {
+        let number = reads.begin(List::Usage);
+        if let Some(usage) = usage(client.clone()).await {
+            reads.deliver(List::Usage, number, &mailbox, usage);
+        }
+    }
+}
+
+/// Whether the daemon announces catalog changes, so a client leaves the
+/// re-read after its own change to the event.
+pub(super) fn announces_catalogs(client: &Client) -> bool {
+    client.manifest().serves_event("catalog_changed")
+}
+
+async fn execute(
+    client: &Client,
+    mailbox: &Mailbox,
+    reads: &Reads,
+    request: PluginRequest,
+) -> Result<PluginDone, ClientError> {
+    Ok(match request {
+        PluginRequest::Enable(offer) => {
+            let patch = fleet_core::plugins::PluginPatch {
+                enable: offer.names.clone(),
+                ..fleet_core::plugins::PluginPatch::default()
+            };
+            super::session::update_plugins(client, mailbox, reads, offer.target, patch).await?;
+            PluginDone::Enabled(offer)
+        }
+        PluginRequest::Add { source } => PluginDone::Added(client.add_plugin(source).await?),
+        PluginRequest::Preview { source } => {
+            PluginDone::Previewed(client.preview_marketplace(source).await?)
+        }
+        PluginRequest::AddMarketplace { source, only } => {
+            PluginDone::MarketplaceAdded(client.add_marketplace_only(source, only).await?)
+        }
+        PluginRequest::Update { name } => PluginDone::Updated(client.update_plugin(name).await?),
+        PluginRequest::Remove { name } => {
+            client.remove_plugin(name.as_str()).await?;
+            PluginDone::Removed(name)
+        }
+    })
+}
+
+/// Lists the catalog and the usage again (best effort: the operation itself
+/// succeeded, and the page lists both again whenever it opens).
+async fn refresh(client: &Client, mailbox: &Mailbox, reads: &Reads) {
+    let number = reads.begin(List::Plugins);
+    match client.list_plugins().await {
+        Ok(catalog) => {
+            reads.deliver(
+                List::Plugins,
+                number,
+                mailbox,
+                Update::PluginCatalog(catalog),
+            );
+        }
+        Err(error) => tracing::debug!(%error, "listing plugins after a change failed"),
+    }
+    let number = reads.begin(List::Usage);
+    if let Some(usage) = usage(client.clone()).await {
+        reads.deliver(List::Usage, number, mailbox, usage);
+    }
+}
+
+/// Lists where each plugin is selected. A daemon that predates the listing
+/// leaves the page without a "used by" line; nothing is reported.
+pub(super) async fn usage(client: Client) -> Option<Update> {
+    match client.plugin_usage().await {
+        Ok(usage) => Some(Update::PluginUsage(usage)),
+        Err(ClientError::Unsupported { .. }) => None,
+        Err(error) => {
+            tracing::debug!(%error, "listing plugin usage failed");
+            None
+        }
+    }
+}
+
+/// The text the page shows for a failed request: the daemon's own reason,
+/// which already names the problem and what to do about it; for anything the
+/// daemon did not say, [`super::error::explain`].
+pub(super) fn message(error: &ClientError, mailbox: &Mailbox) -> String {
+    match error {
+        ClientError::Daemon(proto) => proto.message.clone(),
+        other => super::error::explain(other, mailbox),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use fleet_protocol::ProtoError;
+
+    use super::*;
+
+    #[test]
+    fn a_daemon_refusal_is_shown_as_its_own_words() {
+        let error = ClientError::Daemon(ProtoError::invalid_request(
+            "/x is not a plugin: expected `plugin.yaml`",
+        ));
+        assert_eq!(
+            message(&error, &Mailbox::new(8)),
+            "/x is not a plugin: expected `plugin.yaml`"
+        );
+    }
+
+    #[test]
+    fn an_old_daemon_is_told_apart_from_a_broken_one() {
+        let old = ClientError::Unsupported {
+            method: "preview_marketplace",
+        };
+        let text = message(&old, &Mailbox::new(8));
+        assert!(text.contains("older than this app"));
+        assert!(!text.contains("preview_marketplace"));
+    }
+}

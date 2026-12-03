@@ -1,0 +1,52 @@
+{
+  "version": 1,
+  "worktrees": [
+    {
+      "id": "hare",
+      "branchName": "hare-1",
+      "label": "Redesign onboarding",
+      "createdAt": "2026-01-01T00:00:00.000Z",
+      "setupPhase": "git-ready",
+      "creation": {
+        "operationId": "op1",
+        "state": "complete",
+        "phase": "git-ready",
+        "checkouts": [
+          {
+            "repositoryPath": "@HOME@/code/alpha",
+            "checkoutPath": "@HOME@/.canopy/workspaces/alpha/worktrees/hare"
+          }
+        ]
+      }
+    },
+    {
+      "id": "fox",
+      "branchName": "fox-2",
+      "createdAt": "2026-01-02T00:00:00.000Z",
+      "setupPhase": "git-pending",
+      "creation": {
+        "operationId": "op2",
+        "state": "pending",
+        "phase": "reserved",
+        "checkouts": []
+      }
+    },
+    {
+      "id": "owl",
+      "branchName": "owl-3",
+      "label": "  Ship\tit \u202e now ",
+      "createdAt": "2026-01-03T00:00:00.000Z",
+      "status": "done"
+    },
+    {
+      "id": "gone",
+      "branchName": "gone-4",
+      "label": 7,
+      "createdAt": "2026-01-04T00:00:00.000Z"
+    },
+    {
+      "id": "../bad",
+      "branchName": "bad"
+    }
+  ]
+}

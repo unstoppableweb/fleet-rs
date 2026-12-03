@@ -1,0 +1,844 @@
+//! Read-only primitives for the user's own repository: discovering its
+//! worktrees and validating that a path is one of them.
+//!
+//! Nothing here (or anywhere that uses it) mutates the user's repository:
+//! every call is a query run with `GIT_OPTIONAL_LOCKS=0`, and repository
+//! discovery is fenced with `GIT_CEILING_DIRECTORIES` so a directory that is
+//! not itself a checkout never resolves to an enclosing repository.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use compact_str::CompactString;
+
+use crate::error::GitError;
+use crate::parse::{WorktreeEntry, parse_worktree_list};
+use crate::runner::{GitCall, GitRunner, Priority};
+use crate::watch::MAIN_CHECKOUT;
+
+/// Where a checkout keeps its git state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Probe {
+    /// Canonical root of the work tree.
+    pub toplevel: PathBuf,
+    /// Canonical git dir of this checkout: the common dir itself for the main
+    /// checkout, `<common>/worktrees/<name>` for a linked worktree.
+    pub git_dir: PathBuf,
+    /// Canonical common dir shared by all worktrees of the repository.
+    pub common_dir: PathBuf,
+}
+
+impl Probe {
+    /// Name under which the user repository's watcher reports this checkout:
+    /// the admin directory name, or [`MAIN_CHECKOUT`] for the main checkout.
+    #[must_use]
+    pub fn admin_name(&self) -> CompactString {
+        if self.git_dir == self.common_dir {
+            return CompactString::from(MAIN_CHECKOUT);
+        }
+        self.git_dir.file_name().map_or_else(
+            || CompactString::from(MAIN_CHECKOUT),
+            |n| CompactString::from(n.to_string_lossy()),
+        )
+    }
+}
+
+/// The git dir of the checkout registered as `admin` in the repository whose
+/// common dir is `common`: the common dir itself for [`MAIN_CHECKOUT`],
+/// `<common>/worktrees/<admin>` for a linked worktree. No I/O.
+#[must_use]
+pub fn admin_dir(common: &Path, admin: &str) -> PathBuf {
+    if admin == MAIN_CHECKOUT {
+        common.to_owned()
+    } else {
+        common.join("worktrees").join(admin)
+    }
+}
+
+/// Parsed local branches from one repository's packed refs. The caller owns
+/// one cache per common dir; loose refs are always read afresh.
+#[derive(Debug, Default)]
+pub struct PackedRefsCache {
+    stamp: Option<PackedRefsStamp>,
+    refs: HashMap<CompactString, CompactString>,
+    #[cfg(test)]
+    parses: usize,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct PackedRefsStamp {
+    mtime_ns: u128,
+    size: u64,
+    #[cfg(unix)]
+    inode: u64,
+    #[cfg(unix)]
+    device: u64,
+}
+
+impl PackedRefsStamp {
+    fn read(metadata: &std::fs::Metadata) -> Option<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt as _;
+        metadata.is_file().then_some(Self {
+            mtime_ns: metadata
+                .modified()
+                .ok()?
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()?
+                .as_nanos(),
+            size: metadata.len(),
+            #[cfg(unix)]
+            inode: metadata.ino(),
+            #[cfg(unix)]
+            device: metadata.dev(),
+        })
+    }
+}
+
+/// Reads a local branch's oid without starting git. A loose ref is checked
+/// every time; packed refs are parsed once per (mtime, size, inode) change.
+/// `reference` must be a full `refs/heads/...` name. Blocking; call off the
+/// async workers, with a cache dedicated to this repository's common dir.
+/// A malformed loose ref returns `None` rather than a stale packed oid.
+#[must_use]
+pub fn read_local_ref_oid(
+    common: &Path,
+    reference: &str,
+    cache: &mut PackedRefsCache,
+) -> Option<CompactString> {
+    let branch = reference.strip_prefix("refs/heads/")?;
+    if branch.is_empty()
+        || !Path::new(reference)
+            .components()
+            .all(|component| matches!(component, std::path::Component::Normal(_)))
+    {
+        return None;
+    }
+    let loose = common.join(reference);
+    match std::fs::symlink_metadata(&loose) {
+        Ok(_) => return parse_ref_oid(read_small_file(&loose)?.trim_ascii()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return None,
+    }
+    let packed = common.join("packed-refs");
+    let metadata = match std::fs::metadata(&packed) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            cache.stamp = None;
+            cache.refs.clear();
+            return None;
+        }
+        Err(_) => return None,
+    };
+    let stamp = PackedRefsStamp::read(&metadata)?;
+    if cache.stamp.as_ref() != Some(&stamp) {
+        #[cfg(test)]
+        {
+            cache.parses += 1;
+        }
+        let refs = read_packed_local_refs(&packed, &stamp)?;
+        cache.refs = refs;
+        cache.stamp = Some(stamp);
+    }
+    cache.refs.get(reference).cloned()
+}
+
+fn read_packed_local_refs(
+    path: &Path,
+    stamp: &PackedRefsStamp,
+) -> Option<HashMap<CompactString, CompactString>> {
+    use std::io::{BufRead as _, Read as _};
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(i32::try_from(rustix::fs::OFlags::NONBLOCK.bits()).ok()?);
+    }
+    let packed = options.open(path).ok()?;
+    if PackedRefsStamp::read(&packed.metadata().ok()?).as_ref() != Some(stamp) {
+        return None;
+    }
+    let mut reader = std::io::BufReader::new(packed);
+    let mut refs = HashMap::new();
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let read = (&mut reader)
+            .take(MAX_GITFILE_BYTES + 1)
+            .read_until(b'\n', &mut line)
+            .ok()?;
+        if read == 0 {
+            break;
+        }
+        if u64::try_from(read).ok()? > MAX_GITFILE_BYTES {
+            return None;
+        }
+        let mut fields = line.trim_ascii().splitn(2, |&byte| byte == b' ');
+        if let (Some(oid), Some(reference)) = (fields.next(), fields.next())
+            && reference.starts_with(b"refs/heads/")
+            && let (Some(oid), Ok(reference)) = (parse_ref_oid(oid), std::str::from_utf8(reference))
+        {
+            refs.insert(CompactString::from(reference), oid);
+        }
+    }
+    (PackedRefsStamp::read(&reader.get_ref().metadata().ok()?).as_ref() == Some(stamp))
+        .then_some(refs)
+}
+
+fn parse_ref_oid(bytes: &[u8]) -> Option<CompactString> {
+    (matches!(bytes.len(), 40 | 64) && bytes.iter().all(u8::is_ascii_hexdigit))
+        .then(|| std::str::from_utf8(bytes).ok().map(CompactString::from))
+        .flatten()
+}
+
+/// What a checkout's `.git` entry says about where its git state lives.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CheckoutLink {
+    /// No `.git` entry: the checkout (or its `.git`) is gone.
+    Missing,
+    /// There is a `.git` entry but it does not lead to an existing git dir
+    /// (unreadable, malformed, or pointing at a directory that was removed).
+    Broken,
+    /// The canonical git dir the checkout uses: its own `.git` directory (a
+    /// main checkout), or the one a `.git` *file* names (a linked worktree,
+    /// or a main checkout with a separate git dir).
+    GitDir(PathBuf),
+}
+
+/// Most bytes of a `.git` *file* that are read. A real one is a single short
+/// line (`gitdir: <path>`); anything bigger is not one.
+const MAX_GITFILE_BYTES: u64 = 4096;
+
+/// Reads the `.git` entry of the checkout at `checkout` without running git:
+/// one `stat`, and for a linked worktree one small file read plus a
+/// canonicalisation. Blocking; call it off the async workers.
+///
+/// The checkout is the user's, so the entry is untrusted. Like git it accepts
+/// a directory or a regular file (also through a symlink) and nothing else:
+/// a FIFO, a device or a socket is [`CheckoutLink::Broken`] without being
+/// opened for reading, the file is read through a bound of
+/// [`MAX_GITFILE_BYTES`], and only its first line is looked at.
+///
+/// This is how the daemon revalidates a recorded `(common dir, admin name)`
+/// cheaply: [`admin_dir`] of the record must equal the returned git dir.
+#[must_use]
+pub fn resolve_link(checkout: &Path) -> CheckoutLink {
+    let dot_git = checkout.join(".git");
+    match std::fs::symlink_metadata(&dot_git) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return CheckoutLink::Missing,
+        Err(_) => return CheckoutLink::Broken,
+    }
+    // Follows a symlink; a dangling one is an entry that leads nowhere.
+    let Ok(meta) = std::fs::metadata(&dot_git) else {
+        return CheckoutLink::Broken;
+    };
+    let target = if meta.is_dir() {
+        dot_git
+    } else if meta.is_file() {
+        let Some(raw) = read_gitdir(&dot_git) else {
+            return CheckoutLink::Broken;
+        };
+        let raw = Path::new(&raw);
+        if raw.is_absolute() {
+            raw.to_owned()
+        } else {
+            // `worktree.useRelativePaths` writes the path relative to the
+            // checkout.
+            checkout.join(raw)
+        }
+    } else {
+        return CheckoutLink::Broken;
+    };
+    std::fs::canonicalize(target).map_or(CheckoutLink::Broken, CheckoutLink::GitDir)
+}
+
+/// The path named by the first line of the `.git` file at `path`
+/// (`gitdir: <path>`), or `None` when it is not a small regular file with
+/// such a line.
+fn read_gitdir(path: &Path) -> Option<String> {
+    let bytes = read_small_file(path)?;
+    // Git reads the first line only.
+    let line = bytes.split(|b| *b == b'\n').next()?;
+    let raw = std::str::from_utf8(line.strip_prefix(b"gitdir:")?)
+        .ok()?
+        .trim();
+    (!raw.is_empty()).then(|| raw.to_owned())
+}
+
+/// The contents of the regular file at `path` when it holds at most
+/// [`MAX_GITFILE_BYTES`]; `None` for anything else (missing, too big, not a
+/// regular file). For the small state files git keeps in a repository the
+/// user owns: a FIFO is never waited on and a huge file is never read.
+pub(crate) fn read_small_file(path: &Path) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // If the entry turned into a FIFO since it was checked, opening it
+        // must not wait for a writer.
+        options.custom_flags(i32::try_from(rustix::fs::OFlags::NONBLOCK.bits()).unwrap_or(0));
+    }
+    let file = options.open(path).ok()?;
+    // Judge what was actually opened, not what the path was a moment ago.
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX_GITFILE_BYTES {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_GITFILE_BYTES).read_to_end(&mut bytes).ok()?;
+    Some(bytes)
+}
+
+async fn canon(path: &str, what: &str) -> Result<PathBuf, GitError> {
+    tokio::fs::canonicalize(path)
+        .await
+        .map_err(|e| GitError::io(format!("canonicalize {what} {path}"), e))
+}
+
+/// Resolves the checkout rooted at `path` (which must be the root of a work
+/// tree, not a subdirectory or a bare repository).
+///
+/// # Errors
+///
+/// [`GitError::InvalidInput`] when `path` is not the root of a work tree;
+/// other variants when git cannot be run.
+pub async fn probe(runner: &GitRunner, path: &Path, priority: Priority) -> Result<Probe, GitError> {
+    let mut call = GitCall::new([
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-common-dir",
+        "--git-dir",
+        "--show-toplevel",
+    ])
+    .cwd(path)
+    .priority(priority)
+    .check(false);
+    if let Some(parent) = path.parent() {
+        call = call.env("GIT_CEILING_DIRECTORIES", parent);
+    }
+    let out = runner.run(call).await?;
+    let not_a_worktree = || {
+        GitError::InvalidInput(format!(
+            "{} is not the root of a git worktree",
+            path.display()
+        ))
+    };
+    if out.code != 0 {
+        return Err(not_a_worktree());
+    }
+    let text = out.stdout_lossy();
+    let mut lines = text.lines();
+    let (Some(common), Some(git_dir), Some(top), None) =
+        (lines.next(), lines.next(), lines.next(), lines.next())
+    else {
+        return Err(not_a_worktree());
+    };
+    let toplevel = canon(top, "work tree").await?;
+    let want = tokio::fs::canonicalize(path)
+        .await
+        .map_err(|e| GitError::io(format!("canonicalize {}", path.display()), e))?;
+    if toplevel != want {
+        return Err(not_a_worktree());
+    }
+    Ok(Probe {
+        toplevel,
+        git_dir: canon(git_dir, "git dir").await?,
+        common_dir: canon(common, "common dir").await?,
+    })
+}
+
+/// `git -C <repo> worktree list --porcelain -z`. The first entry is the main
+/// checkout (or the bare repository, flagged `bare`).
+///
+/// # Errors
+///
+/// Git could not be run in `repo` (not a repository, timeout, ...).
+pub async fn list(
+    runner: &GitRunner,
+    repo: &Path,
+    priority: Priority,
+) -> Result<Vec<WorktreeEntry>, GitError> {
+    let mut call = GitCall::new(["worktree", "list", "--porcelain", "-z"])
+        .cwd(repo)
+        .priority(priority);
+    if let Some(parent) = repo.parent() {
+        call = call.env("GIT_CEILING_DIRECTORIES", parent);
+    }
+    let out = runner.run(call).await?;
+    Ok(parse_worktree_list(&out.stdout)?)
+}
+
+/// The common dir of the repository `repo` belongs to (canonical), for a
+/// work tree or a bare repository.
+///
+/// # Errors
+///
+/// `repo` is not a git repository.
+pub async fn common_dir(
+    runner: &GitRunner,
+    repo: &Path,
+    priority: Priority,
+) -> Result<PathBuf, GitError> {
+    let mut call = GitCall::new(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        .cwd(repo)
+        .priority(priority);
+    if let Some(parent) = repo.parent() {
+        call = call.env("GIT_CEILING_DIRECTORIES", parent);
+    }
+    let out = runner.run(call).await?;
+    canon(out.stdout_trimmed().as_str(), "common dir").await
+}
+
+/// `remote.origin.url` of the repository at `path`, if configured.
+///
+/// # Errors
+///
+/// Git could not be run.
+pub async fn origin_url(
+    runner: &GitRunner,
+    path: &Path,
+    priority: Priority,
+) -> Result<Option<String>, GitError> {
+    let mut call = GitCall::new(["config", "--get", "remote.origin.url"])
+        .cwd(path)
+        .priority(priority)
+        .check(false);
+    if let Some(parent) = path.parent() {
+        call = call.env("GIT_CEILING_DIRECTORIES", parent);
+    }
+    let out = runner.run(call).await?;
+    let url = out.stdout_trimmed();
+    Ok((out.code == 0 && !url.is_empty()).then_some(url))
+}
+
+/// What a checkout's own config files say about `remote.origin.url`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OriginRead {
+    /// The (last) `remote.origin.url` of the repository config.
+    Url(String),
+    /// The config was read in full and has none.
+    NoOrigin,
+    /// Not decided without git: the config has includes, a value written in
+    /// a way this reader does not interpret (quotes, escapes, comments), or
+    /// the checkout does not resolve to a readable config.
+    NeedsGit,
+}
+
+/// Most bytes of a repository config that are read.
+const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
+
+/// `remote.origin.url` of the checkout at `checkout`, read from its config
+/// file instead of by running `git config --get` (35-60 ms a process; an
+/// import of hundreds of projects asks for each). Blocking: a few small
+/// reads, so call it off the async workers.
+///
+/// It answers only what it is sure of: anything it does not interpret
+/// ([`OriginRead::NeedsGit`]) is for [`origin_url`] to decide. The config is
+/// the common dir's (`commondir` of a linked worktree), as git's is.
+#[must_use]
+pub fn read_origin_url(checkout: &Path) -> OriginRead {
+    use std::io::Read as _;
+
+    let CheckoutLink::GitDir(git_dir) = resolve_link(checkout) else {
+        return OriginRead::NeedsGit;
+    };
+    let common = match std::fs::read_to_string(git_dir.join("commondir")) {
+        Ok(text) => {
+            let rel = text.lines().next().unwrap_or_default().trim();
+            if rel.is_empty() {
+                return OriginRead::NeedsGit;
+            }
+            match std::fs::canonicalize(git_dir.join(rel)) {
+                Ok(common) => common,
+                Err(_) => return OriginRead::NeedsGit,
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => git_dir,
+        Err(_) => return OriginRead::NeedsGit,
+    };
+    let Ok(file) = std::fs::File::open(common.join("config")) else {
+        return OriginRead::NeedsGit;
+    };
+    let mut bytes = Vec::new();
+    if file
+        .take(MAX_CONFIG_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+        || bytes.len() as u64 > MAX_CONFIG_BYTES
+    {
+        return OriginRead::NeedsGit;
+    }
+    std::str::from_utf8(&bytes).map_or(OriginRead::NeedsGit, origin_from_config)
+}
+
+/// The `remote.origin.url` of config `text`, for the plain shapes only.
+fn origin_from_config(text: &str) -> OriginRead {
+    let mut in_origin = false;
+    let mut url = None;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with(['#', ';']) {
+            continue;
+        }
+        if let Some(header) = line.strip_prefix('[') {
+            // A header with something after it, or an include, is not for us.
+            let Some(header) = header.strip_suffix(']') else {
+                return OriginRead::NeedsGit;
+            };
+            let header = header.trim();
+            let (section, subsection) = header
+                .split_once(char::is_whitespace)
+                .map_or((header, ""), |(s, sub)| (s, sub.trim()));
+            if section.to_ascii_lowercase().starts_with("include") || section.contains('.') {
+                return OriginRead::NeedsGit;
+            }
+            in_origin = section.eq_ignore_ascii_case("remote") && subsection == "\"origin\"";
+            continue;
+        }
+        if !in_origin {
+            continue;
+        }
+        let (key, value) = line.split_once('=').unwrap_or((line, ""));
+        if !key.trim().eq_ignore_ascii_case("url") {
+            continue;
+        }
+        let value = value.trim();
+        if value.is_empty() || value.contains(['"', '\\', '#', ';']) || !line.contains('=') {
+            return OriginRead::NeedsGit;
+        }
+        url = Some(value.to_owned());
+    }
+    url.map_or(OriginRead::NoOrigin, OriginRead::Url)
+}
+
+/// Reduces a git remote URL to `host/path` so `https://GitHub.com/o/r.git`,
+/// `git@github.com:o/r` and `ssh://git@github.com/o/r.git/` compare equal.
+/// Local paths and `file://` URLs reduce to the path. Credentials, scheme,
+/// port, a trailing `.git` and trailing slashes are dropped; host and path
+/// are lowercased.
+#[must_use]
+pub fn normalize_url(url: &str) -> String {
+    let url = url.trim();
+    let (host, path) = if let Some((_, rest)) = url.split_once("://") {
+        let rest = rest.rsplit_once('@').map_or(rest, |(_, r)| r);
+        let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+        let host = host.rsplit_once(':').map_or(host, |(h, _)| h);
+        (host, path)
+    } else if let Some((front, path)) = url.split_once(':')
+        && !url.starts_with('/')
+        && !front.contains('/')
+    {
+        // scp-like `[user@]host:path`
+        (front.rsplit_once('@').map_or(front, |(_, h)| h), path)
+    } else {
+        ("", url)
+    };
+    let path = path.trim_matches('/');
+    let path = path.strip_suffix(".git").unwrap_or(path).trim_matches('/');
+    let mut out = String::with_capacity(host.len() + path.len() + 1);
+    out.push_str(&host.to_ascii_lowercase());
+    if !host.is_empty() || url.starts_with('/') {
+        out.push('/');
+    }
+    out.push_str(&path.to_ascii_lowercase());
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_ref_reader_handles_loose_packed_and_invalid_refs() -> std::io::Result<()> {
+        use std::fmt::Write as _;
+
+        let temporary = tempfile::tempdir()?;
+        let common = temporary.path();
+        let mut cache = PackedRefsCache::default();
+        std::fs::create_dir_all(common.join("refs/heads"))?;
+        let packed_oid = "a".repeat(40);
+        let loose_oid = "b".repeat(40);
+        let mut packed = String::from("# pack-refs with: peeled fully-peeled sorted\n");
+        for i in 0..200 {
+            writeln!(packed, "{packed_oid} refs/heads/branch-{i}").unwrap();
+        }
+        writeln!(packed, "{packed_oid} refs/heads/main\n^{loose_oid}").unwrap();
+        std::fs::write(common.join("packed-refs"), packed)?;
+        assert_eq!(
+            read_local_ref_oid(common, "refs/heads/main", &mut cache).as_deref(),
+            Some(packed_oid.as_str())
+        );
+        std::fs::write(common.join("refs/heads/main"), format!("{loose_oid}\n"))?;
+        assert_eq!(
+            read_local_ref_oid(common, "refs/heads/main", &mut cache).as_deref(),
+            Some(loose_oid.as_str())
+        );
+        std::fs::write(common.join("refs/heads/main"), "not an oid\n")?;
+        assert_eq!(
+            read_local_ref_oid(common, "refs/heads/main", &mut cache),
+            None
+        );
+        assert_eq!(
+            read_local_ref_oid(common, "refs/heads/../../packed-refs", &mut cache),
+            None
+        );
+        assert_eq!(
+            read_local_ref_oid(common, "refs/remotes/origin/main", &mut cache),
+            None
+        );
+        assert_eq!(
+            read_local_ref_oid(common, "refs/heads/missing", &mut cache),
+            None
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn unchanged_packed_refs_are_parsed_once_and_replacements_invalidate_the_cache()
+    -> std::io::Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let common = temporary.path();
+        let packed = common.join("packed-refs");
+        let first = "a".repeat(40);
+        let second = "b".repeat(40);
+        let contents = format!("{first} refs/heads/main\n{first} refs/heads/other\n");
+        std::fs::write(&packed, &contents)?;
+        let mut cache = PackedRefsCache::default();
+        assert_eq!(
+            read_local_ref_oid(common, "refs/heads/main", &mut cache).as_deref(),
+            Some(first.as_str())
+        );
+        assert_eq!(
+            read_local_ref_oid(common, "refs/heads/main", &mut cache).as_deref(),
+            Some(first.as_str())
+        );
+        assert_eq!(
+            read_local_ref_oid(common, "refs/heads/other", &mut cache).as_deref(),
+            Some(first.as_str())
+        );
+        assert_eq!(
+            cache.parses, 1,
+            "all worktree/base lookups share one packed parse"
+        );
+
+        std::fs::create_dir_all(common.join("refs/heads"))?;
+        std::fs::write(common.join("refs/heads/main"), &second)?;
+        assert_eq!(
+            read_local_ref_oid(common, "refs/heads/main", &mut cache).as_deref(),
+            Some(second.as_str())
+        );
+        assert_eq!(cache.parses, 1, "loose refs bypass packed refs entirely");
+        std::fs::remove_file(common.join("refs/heads/main"))?;
+
+        // Atomic replacement with the SAME mtime and size must still be
+        // detected by inode, as with a repack that preserves timestamps.
+        let modified = std::fs::metadata(&packed)?.modified()?;
+        let replacement = common.join("replacement");
+        std::fs::write(&replacement, contents.replace(&first, &second))?;
+        std::fs::File::open(&replacement)?
+            .set_times(std::fs::FileTimes::new().set_modified(modified))?;
+        std::fs::rename(&replacement, &packed)?;
+        assert_eq!(
+            read_local_ref_oid(common, "refs/heads/main", &mut cache).as_deref(),
+            Some(second.as_str())
+        );
+        assert_eq!(cache.parses, 2);
+        assert_eq!(
+            read_local_ref_oid(common, "refs/heads/other", &mut cache).as_deref(),
+            Some(second.as_str())
+        );
+        assert_eq!(cache.parses, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn urls_normalize_across_forms() {
+        let want = "github.com/org/repo";
+        for u in [
+            "https://github.com/org/repo.git",
+            "https://GitHub.com/Org/Repo",
+            "https://user:token@github.com/org/repo.git/",
+            "git@github.com:org/repo.git",
+            "ssh://git@github.com:22/org/repo",
+            "ssh://git@github.com/org/repo.git",
+            "github.com:org/repo",
+        ] {
+            assert_eq!(normalize_url(u), want, "{u}");
+        }
+        assert_ne!(
+            normalize_url("https://github.com/org/other"),
+            normalize_url("https://github.com/org/repo")
+        );
+    }
+
+    #[test]
+    fn the_origin_is_read_from_plain_config_text() {
+        let url = |text: &str| origin_from_config(text);
+        let plain = "[core]\n\tbare = false\n[remote \"origin\"]\n\turl = https://h.test/o/r.git\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n[remote \"other\"]\n\turl = https://o.test/x\n";
+        assert_eq!(url(plain), OriginRead::Url("https://h.test/o/r.git".into()));
+        // The last value wins, as with `git config --get`.
+        let twice = "[remote \"origin\"]\nurl = a\nURL = b\n";
+        assert_eq!(url(twice), OriginRead::Url("b".into()));
+        // Only another remote has a url.
+        assert_eq!(url("[remote \"up\"]\nurl = u\n"), OriginRead::NoOrigin);
+        assert_eq!(url(""), OriginRead::NoOrigin);
+        // Anything not plain is for git to decide.
+        for hard in [
+            "[include]\npath = x\n",
+            "[includeIf \"gitdir:/a/\"]\npath = x\n[remote \"origin\"]\nurl = u\n",
+            "[remote.origin]\nurl = u\n",
+            "[remote \"origin\"] url = u\n",
+            "[remote \"origin\"]\nurl = \"a b\"\n",
+            "[remote \"origin\"]\nurl = a\\\nb\n",
+            "[remote \"origin\"]\nurl = a # comment\n",
+            "[remote \"origin\"]\nurl\n",
+            "[remote \"origin\"]\nurl =\n",
+        ] {
+            assert_eq!(origin_from_config(hard), OriginRead::NeedsGit, "{hard:?}");
+        }
+    }
+
+    #[test]
+    fn local_urls_reduce_to_paths() {
+        assert_eq!(normalize_url("/srv/git/repo.git"), "/srv/git/repo");
+        assert_eq!(normalize_url("file:///srv/git/repo.git"), "srv/git/repo");
+    }
+
+    #[test]
+    fn admin_dir_of_main_and_linked() {
+        let common = Path::new("/r/.git");
+        assert_eq!(admin_dir(common, MAIN_CHECKOUT), common);
+        assert_eq!(
+            admin_dir(common, "feat2"),
+            Path::new("/r/.git/worktrees/feat2")
+        );
+    }
+
+    #[test]
+    fn checkout_links_resolve_without_git() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let admin = root.join("repo/.git/worktrees/feat");
+        std::fs::create_dir_all(&admin).unwrap();
+        // A main checkout: `.git` is a directory.
+        assert_eq!(
+            resolve_link(&root.join("repo")),
+            CheckoutLink::GitDir(root.join("repo/.git"))
+        );
+        // A linked worktree: `.git` is a file naming the admin dir.
+        let linked = root.join("feat");
+        std::fs::create_dir_all(&linked).unwrap();
+        std::fs::write(
+            linked.join(".git"),
+            format!("gitdir: {}\n", admin.display()),
+        )
+        .unwrap();
+        assert_eq!(resolve_link(&linked), CheckoutLink::GitDir(admin.clone()));
+        // A relative gitdir (git's `worktree.useRelativePaths`).
+        std::fs::write(linked.join(".git"), "gitdir: ../repo/.git/worktrees/feat\n").unwrap();
+        assert_eq!(resolve_link(&linked), CheckoutLink::GitDir(admin));
+        // The admin dir pruned away, a malformed file, no checkout at all.
+        std::fs::write(linked.join(".git"), "gitdir: /nowhere/at/all\n").unwrap();
+        assert_eq!(resolve_link(&linked), CheckoutLink::Broken);
+        std::fs::write(linked.join(".git"), "garbage").unwrap();
+        assert_eq!(resolve_link(&linked), CheckoutLink::Broken);
+        assert_eq!(resolve_link(&root.join("gone")), CheckoutLink::Missing);
+    }
+
+    /// Runs `resolve_link` on its own thread: a hang is a test failure, not a
+    /// stuck test run.
+    fn resolve_within(checkout: &Path, limit: std::time::Duration) -> Option<CheckoutLink> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let checkout = checkout.to_owned();
+        std::thread::spawn(move || {
+            let _ = tx.send(resolve_link(&checkout));
+        });
+        rx.recv_timeout(limit).ok()
+    }
+
+    #[test]
+    fn the_git_entry_of_a_checkout_is_untrusted() {
+        let limit = std::time::Duration::from_secs(5);
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let admin = root.join("repo/.git/worktrees/feat");
+        std::fs::create_dir_all(&admin).unwrap();
+        let checkout = root.join("feat");
+        std::fs::create_dir_all(&checkout).unwrap();
+        let dot_git = checkout.join(".git");
+        let good = format!("gitdir: {}\n", admin.display());
+
+        // Git reads the first line only: a `gitdir:` further down is not one.
+        std::fs::write(&dot_git, format!("not a gitfile\n{good}")).unwrap();
+        assert_eq!(
+            resolve_within(&checkout, limit),
+            Some(CheckoutLink::Broken),
+            "only the first line counts"
+        );
+        // CRLF and padding around the path are fine.
+        std::fs::write(&dot_git, format!("gitdir:   {}  \r\n", admin.display())).unwrap();
+        assert_eq!(
+            resolve_within(&checkout, limit),
+            Some(CheckoutLink::GitDir(admin.clone()))
+        );
+
+        // A file too big to be a gitfile is refused, not read to the end.
+        let mut huge = good.clone().into_bytes();
+        huge.resize(1 << 20, b' ');
+        std::fs::write(&dot_git, &huge).unwrap();
+        assert_eq!(resolve_within(&checkout, limit), Some(CheckoutLink::Broken));
+        std::fs::remove_file(&dot_git).unwrap();
+
+        // A symlink to a file that never ends, and to a device, is refused.
+        std::os::unix::fs::symlink("/dev/zero", &dot_git).unwrap();
+        assert_eq!(resolve_within(&checkout, limit), Some(CheckoutLink::Broken));
+        std::fs::remove_file(&dot_git).unwrap();
+        // A symlink that leads nowhere is not "no checkout".
+        std::os::unix::fs::symlink(root.join("nowhere"), &dot_git).unwrap();
+        assert_eq!(resolve_within(&checkout, limit), Some(CheckoutLink::Broken));
+        std::fs::remove_file(&dot_git).unwrap();
+        // A symlink to a regular gitfile still works (git accepts it).
+        let real = root.join("real-gitfile");
+        std::fs::write(&real, &good).unwrap();
+        std::os::unix::fs::symlink(&real, &dot_git).unwrap();
+        assert_eq!(
+            resolve_within(&checkout, limit),
+            Some(CheckoutLink::GitDir(admin))
+        );
+        std::fs::remove_file(&dot_git).unwrap();
+
+        // A FIFO is never opened for reading: it would block until a writer
+        // shows up, and one bad checkout must not stall everything else.
+        let made = std::process::Command::new("mkfifo")
+            .arg(&dot_git)
+            .status()
+            .unwrap();
+        assert!(made.success(), "mkfifo failed");
+        assert_eq!(
+            resolve_within(&checkout, limit),
+            Some(CheckoutLink::Broken),
+            "a FIFO named .git must not block"
+        );
+    }
+
+    #[test]
+    fn admin_name_of_main_and_linked() {
+        let main = Probe {
+            toplevel: "/r".into(),
+            git_dir: "/r/.git".into(),
+            common_dir: "/r/.git".into(),
+        };
+        assert_eq!(main.admin_name(), MAIN_CHECKOUT);
+        let linked = Probe {
+            toplevel: "/w/feat".into(),
+            git_dir: "/r/.git/worktrees/feat2".into(),
+            common_dir: "/r/.git".into(),
+        };
+        assert_eq!(linked.admin_name(), "feat2");
+    }
+}

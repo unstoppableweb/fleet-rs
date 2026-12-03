@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "type": "multi-repo",
+  "temporary": true,
+  "temporarySourceWorkspaceIds": [
+    "alpha",
+    "beta"
+  ],
+  "repos": [
+    {
+      "id": "alpha",
+      "name": "alpha",
+      "repoPath": "@HOME@/code/alpha"
+    }
+  ]
+}

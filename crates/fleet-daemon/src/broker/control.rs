@@ -1,0 +1,1186 @@
+//! Controlling delegates and messaging peers: `fleet_delegate_message`,
+//! `fleet_delegate_stop`, `fleet_send_message`.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use compact_str::CompactString;
+use fleet_core::event::{Provenance, TurnInput};
+use fleet_core::model::{
+    Delegation, DelegationPhase, DelegationStatus, DelegationWait, PermissionMode, Session,
+    SessionState,
+};
+use fleet_core::{Change, SessionId};
+use fleet_protocol::error::ErrorCode;
+use fleet_protocol::request::StopScope;
+use fleet_store::WriteCmd;
+use fleet_store::broker_delivery::{GenerationId, GenerationState, Write, generation};
+use parking_lot::MutexGuard;
+use serde_json::{Value, json};
+
+use super::Inner;
+use super::args::{
+    IfBusy, MessageArgs, MessageOp, ScopeArg, SendArgs, StopArgs, parse_id, prompt_text, setting,
+};
+use super::error::ToolError;
+use super::notice::mail_input;
+use super::settle::Outcome;
+use super::spawn::launch_ctx;
+use super::state::{Caps, Job, Mail, ResumeJob, Run, State};
+use crate::error::{ServiceError, ServiceResult};
+
+/// The refusal of a message to a stopped delegate.
+const STOPPED_DELEGATE: &str =
+    "that delegate was stopped and cannot take messages; start a new one with fleet_delegate";
+
+/// The model and effort a delegate will run after a message changed them.
+struct Applied {
+    model: Option<CompactString>,
+    effort: Option<CompactString>,
+}
+
+/// How a follow-up reached the delegate.
+enum Delivery {
+    /// Merged into the task (or follow-up) that is already waiting for a
+    /// slot.
+    MergedIntoQueued { position: Option<usize> },
+    /// Waits for the current run to end, then becomes the next generation.
+    BehindRun,
+    /// A turn will start (now, or when a slot frees).
+    Start { position: Option<usize> },
+    /// Injected into the running turn.
+    Steer,
+}
+
+impl Inner {
+    // ---- fleet_delegate_message ------------------------------------------------
+
+    pub(super) async fn tool_message(
+        self: &Arc<Self>,
+        caller: SessionId,
+        args: MessageArgs,
+    ) -> Result<Value, ToolError> {
+        self.message(caller, args, None).await
+    }
+
+    async fn followup_snapshot(
+        &self,
+        child: SessionId,
+    ) -> Result<(MutexGuard<'_, State>, Option<Delegation>), ToolError> {
+        let mut snapshot = None;
+        for _ in 0..4 {
+            let epoch = {
+                let st = self.state.lock();
+                if self.delivery.get().is_none() || st.runs.contains_key(&child) {
+                    return Ok((st, None));
+                }
+                if let Some((epoch, record)) = snapshot.take()
+                    && epoch == st.settlement_epoch
+                {
+                    return Ok((st, Some(record)));
+                }
+                st.settlement_epoch
+            };
+            let record = tokio::time::timeout(Duration::from_secs(5), async {
+                self.persist.flush().await;
+                self.deps
+                    .store
+                    .read(move |conn| {
+                        let Some(record) = fleet_store::delegations::get(conn, child)? else {
+                            return Ok(None);
+                        };
+                        match generation(conn, GenerationId::from(&record))? {
+                            Some(row) if row.state == GenerationState::Settled => {
+                                Ok(Some(row.record))
+                            }
+                            Some(row) if row.state == GenerationState::Active => Ok(None),
+                            _ => Ok(Some(record)),
+                        }
+                    })
+                    .await
+            })
+            .await
+            .map_err(|_| {
+                ToolError::unavailable("reading the settled delegation reached its deadline")
+            })??
+            .ok_or_else(|| ToolError::conflict("the delegation has no confirmed settlement"))?;
+            snapshot = Some((epoch, record));
+        }
+        Err(ToolError::unavailable("the delegation changed during follow-up admission").retryable())
+    }
+
+    pub(super) async fn message(
+        self: &Arc<Self>,
+        caller: SessionId,
+        args: MessageArgs,
+        mut restart: Option<super::state::RestartContinuation>,
+    ) -> Result<Value, ToolError> {
+        let me = if restart.is_some() {
+            self.sessions.get(caller).await.map_err(ToolError::from)?
+        } else {
+            self.caller(caller).await?
+        };
+        // The harness processes the call came from, captured now: every later
+        // reach check (after the awaits below, and at delivery) uses these,
+        // so stopping the calling session cannot raise what it may do.
+        let processes = self.sessions.harness_identities(caller);
+        let limits = self.limits();
+        let caps = Caps::of(&limits);
+        let text = prompt_text(&args.message, "message", caps.prompt)?;
+        let child: SessionId = parse_id(&args.delegate, "delegate")?;
+        let rec = self.descendant(&me, child).await?;
+        let op = args.operation.unwrap_or_default();
+        let if_busy = args.if_busy.unwrap_or_default();
+
+        // A delegate that is waiting in the queue has no session yet.
+        let row = self
+            .sessions
+            .get_optional(child)
+            .await
+            .map_err(|_| ToolError::read_unavailable("the delegate's session state"))?;
+        #[cfg(test)]
+        self.gates.message.pause(child).await;
+        if let Some(row) = &row {
+            match &row.state {
+                SessionState::Stopped => {
+                    return Err(ToolError::conflict(STOPPED_DELEGATE));
+                }
+                SessionState::Failed { reason } => {
+                    return Err(ToolError::conflict(format!(
+                        "that delegate's session failed ({reason}); start a new one with fleet_delegate"
+                    )));
+                }
+                _ => {}
+            }
+        }
+        // Restart continuations are daemon automation, not a session caller's
+        // message. Only tool-originated messages are bounded by caller reach.
+        if restart.is_none() {
+            self.check_message_reach(caller, &processes, child)
+                .await
+                .map_err(ToolError::from)?;
+        }
+        // A new model or effort is checked and stored before the message is
+        // accepted, so the turn that message starts (now, or when a slot
+        // frees) runs with it. If the message is then refused (capacity), the
+        // settings stay changed: they are idempotent and a retry repeats them.
+        let settings = match (
+            setting(args.model.as_deref()),
+            setting(args.reasoning_effort.as_deref()),
+        ) {
+            (None, None) => None,
+            (model, effort) => {
+                // The reach check runs again right before the settings (or the
+                // queued plan) are written, after model discovery's awaits:
+                // a refusal changes nothing.
+                let guard = restart.is_none().then(|| {
+                    let inner = Arc::clone(self);
+                    let processes = processes.clone();
+                    let guard: crate::reach::SendGuard = Arc::new(move || {
+                        let inner = Arc::clone(&inner);
+                        let processes = processes.clone();
+                        Box::pin(async move {
+                            inner
+                                .check_message_reach(caller, &processes, child)
+                                .await
+                                .map(|_| ())
+                        })
+                    });
+                    guard
+                });
+                Some(
+                    self.retune(&rec, row.as_ref(), model, effort, guard)
+                        .await?,
+                )
+            }
+        };
+        // Again after the awaits above (`retune` can wait on model discovery):
+        // a caller narrowed meanwhile queues, launches and steers nothing. A
+        // model or effort change racing that narrowing may already be stored;
+        // it grants no autonomy.
+        let mut authority = if restart.is_none() {
+            let floor = self
+                .check_message_reach(caller, &processes, child)
+                .await
+                .map_err(ToolError::from)?;
+            Some(crate::reach::QueuedAuthority {
+                floor,
+                processes: processes.clone(),
+                senders: vec![caller],
+                followups: Vec::new(),
+            })
+        } else {
+            None
+        };
+        let can_steer = row.as_ref().is_some_and(|r| {
+            self.drivers
+                .get(r.harness.kind)
+                .is_some_and(|d| d.capabilities(r.harness.agent.as_deref()).steer_mid_turn)
+        });
+        self.ensure_tree(rec.root).await?;
+        let followup_id = if let Some(authority) = &mut authority
+            && self.delivery.get().is_some()
+        {
+            let id = uuid::Uuid::now_v7();
+            self.deps
+                .store
+                .write(WriteCmd::BrokerDelivery(Box::new(Write::HoldFollowup {
+                    id,
+                    sender: caller,
+                    target: child,
+                })))
+                .await?;
+            authority.followups.push(id);
+            Some(id)
+        } else {
+            None
+        };
+
+        let queued: Result<_, ToolError> = async {
+            let (mut st, current) = self.followup_snapshot(child).await?;
+            let rec = current.as_ref().unwrap_or(&rec);
+            if restart.is_some() && st.runs.contains_key(&child) {
+                return Err(ToolError::conflict(
+                    "delegate already has a run; interruption was already resumed",
+                ));
+            }
+            // Read again under the lock: the awaits above may have spanned a
+            // limits change (`Inner::limits`).
+            let limits = self.limits();
+            let caps = Caps::of(&limits);
+            let cap = limits.tree_concurrency_cap();
+            let busy = st
+                .trees
+                .get(&rec.root)
+                .is_some_and(|t| t.running >= cap || !t.queue.is_empty());
+            let snapshot = st.runs.get(&child).map(|r| {
+                (
+                    r.rec.generation,
+                    r.rec.status,
+                    r.rec.phase,
+                    r.settling,
+                    r.reservation.is_some(),
+                )
+            });
+            let mut pin = None;
+            let mut launched = Vec::new();
+            let (delivery, generation, status, phase) = if let Some((
+                generation,
+                status,
+                phase,
+                settling,
+                holds_slot,
+            )) = snapshot
+            {
+                let delivery = match phase {
+                    // Admitted by its tree and waiting for a live session:
+                    // its turn is about to start, so the message waits
+                    // behind it like behind any run.
+                    DelegationPhase::Queued if holds_slot => {
+                        if if_busy == IfBusy::Reject {
+                            return Err(ToolError::conflict(
+                                "that delegate is waiting for a live session to start its turn; retry later, or omit if_busy to queue the message behind that turn",
+                            ));
+                        }
+                        st.hold_followup(child, caller, &text, caps, authority.clone())?;
+                        Delivery::BehindRun
+                    }
+                    DelegationPhase::Queued => {
+                        if !st.join_queued(
+                            rec.root,
+                            child,
+                            caller,
+                            &text,
+                            caps,
+                            authority.clone(),
+                        )? {
+                            // Admitted between the check and now.
+                            return Err(ToolError::conflict(
+                                "that delegate just started; send the message again",
+                            )
+                            .retryable());
+                        }
+                        Delivery::MergedIntoQueued {
+                            position: st.queue_position(rec.root, child),
+                        }
+                    }
+                    DelegationPhase::Starting | DelegationPhase::Running => {
+                        if op == MessageOp::Steer && can_steer {
+                            Delivery::Steer
+                        } else if if_busy == IfBusy::Reject {
+                            return Err(ToolError::conflict(
+                                "that delegate is working; retry later, or omit if_busy to queue the message behind its current run",
+                            ));
+                        } else {
+                            st.hold_followup(child, caller, &text, caps, authority.clone())?;
+                            Delivery::BehindRun
+                        }
+                    }
+                    DelegationPhase::Idle if settling => {
+                        st.hold_followup(child, caller, &text, caps, authority.clone())?;
+                        Delivery::BehindRun
+                    }
+                    // Waiting for its own delegates: continue the run.
+                    DelegationPhase::Idle => {
+                        // A follow-up or notice turn is already in line: join
+                        // it (the delegate has one job at most, and a second
+                        // message must not be lost behind the first).
+                        if st.join_queued(
+                            rec.root,
+                            child,
+                            caller,
+                            &text,
+                            caps,
+                            authority.clone(),
+                        )? {
+                            Delivery::MergedIntoQueued {
+                                position: st.queue_position(rec.root, child),
+                            }
+                        } else {
+                            if busy && if_busy == IfBusy::Reject {
+                                return Err(capacity_error(cap));
+                            }
+                            check_queue_room(&st, rec.root, caps)?;
+                            if busy && !st.bytes_fit(text.len(), caps.budget) {
+                                return Err(State::budget_error());
+                            }
+                            st.push_job(
+                                rec.root,
+                                Job::Resume(Box::new(ResumeJob {
+                                    restart: restart.take(),
+                                    child,
+                                    from: caller,
+                                    text: text.clone(),
+                                    authority: authority.clone(),
+                                })),
+                                false,
+                            );
+                            launched = self.pump(&mut st, rec.root, cap);
+                            self.publish_waits(&mut st);
+                            Delivery::Start {
+                                position: st.queue_position(rec.root, child),
+                            }
+                        }
+                    }
+                };
+                (delivery, generation, status, phase)
+            } else {
+                // Its session ended after the row above was read (a person
+                // stopped it): the end was recorded under this lock, so it
+                // is refused here, or it comes after the run below exists
+                // and settles it.
+                if st.ended_recently(child) {
+                    return Err(ToolError::conflict(STOPPED_DELEGATE));
+                }
+                let held_by_turn = st.uncharged_turns.contains_key(&child);
+                if held_by_turn && if_busy == IfBusy::Reject {
+                    return Err(ToolError::conflict(
+                        "receiver_busy: wait for the person's exact turn to end",
+                    )
+                    .retryable());
+                }
+                // Settled: the message starts the next generation.
+                if busy && if_busy == IfBusy::Reject {
+                    return Err(capacity_error(cap));
+                }
+                check_queue_room(&st, rec.root, caps)?;
+                if (busy || held_by_turn) && !st.bytes_fit(text.len(), caps.budget) {
+                    return Err(State::budget_error());
+                }
+                let mut next = rec.clone();
+                next.generation += 1;
+                next.status = DelegationStatus::Queued;
+                next.phase = DelegationPhase::Queued;
+                next.reason = None;
+                next.waiting_on = None;
+                next.updated_at = fleet_core::Timestamp::now();
+                let (generation, status, phase) = (next.generation, next.status, next.phase);
+                st.runs.insert(child, Run::new(next));
+                st.bind_notice_generation(child, generation);
+                st.add_kid(rec.parent);
+                pin = Some(rec.parent);
+                st.push_job(
+                    rec.root,
+                    Job::Resume(Box::new(ResumeJob {
+                        restart: restart.take(),
+                        child,
+                        from: caller,
+                        text: text.clone(),
+                        authority: authority.clone(),
+                    })),
+                    false,
+                );
+                launched = self.pump(&mut st, rec.root, cap);
+                // Recorded once, waiting on its tree or not.
+                st.waits_changed.retain(|id| *id != child);
+                if let Some(run) = st.runs.get(&child) {
+                    self.persist.upsert(run.rec.clone());
+                }
+                self.publish_waits(&mut st);
+                (
+                    Delivery::Start {
+                        position: st.queue_position(rec.root, child),
+                    },
+                    generation,
+                    status,
+                    phase,
+                )
+            };
+            Ok((delivery, generation, status, phase, launched, pin))
+        }.await;
+        let (delivery, generation, status, phase, launched, pin) = match queued {
+            Ok(queued) => queued,
+            Err(error) => {
+                self.discard_held_followup(followup_id).await?;
+                return Err(error);
+            }
+        };
+        if let Some(parent) = pin {
+            self.repin(parent);
+        }
+        self.launch(launched);
+
+        let mut out = json!({
+            "ok": true,
+            "delegate": child,
+            "generation": generation,
+        });
+        if let Some(id) = followup_id.filter(|_| !matches!(delivery, Delivery::Steer)) {
+            out["followup_id"] = json!(id);
+        }
+        if let Some(applied) = settings {
+            if let Some(model) = applied.model {
+                out["model"] = json!(model);
+            }
+            if let Some(effort) = applied.effort {
+                out["reasoning_effort"] = json!(effort);
+            }
+        }
+        match delivery {
+            Delivery::Steer => {
+                self.discard_held_followup(followup_id).await?;
+                // The actor checks reach once more right before the harness
+                // takes the steer (see `check_message_reach`).
+                let guard = (restart.is_none()).then(|| {
+                    let inner = Arc::clone(self);
+                    let processes = processes.clone();
+                    let guard: crate::reach::SendGuard = Arc::new(move || {
+                        let inner = Arc::clone(&inner);
+                        let processes = processes.clone();
+                        Box::pin(async move {
+                            inner
+                                .check_message_reach(caller, &processes, child)
+                                .await
+                                .map(|_| ())
+                        })
+                    });
+                    guard
+                });
+                self.sessions
+                    .steer_guarded(
+                        child,
+                        TurnInput::text(text)
+                            .from_origin(fleet_core::handoff::InputOrigin::Requester)
+                            .with_source(fleet_core::source::SentSource::of(
+                                fleet_core::source::MessageSource::Parent { from: Some(caller) },
+                            )),
+                        Provenance::Agent { from: caller },
+                        guard,
+                    )
+                    .await
+                    .map_err(ToolError::from)?;
+                out["delivery"] = json!("steered");
+                out["status"] = json!(status.as_str());
+                out["phase"] = json!(phase.as_str());
+            }
+            Delivery::MergedIntoQueued { position } => {
+                out["delivery"] = json!("merged_into_queued_task");
+                out["status"] = json!("queued");
+                out["phase"] = json!("queued");
+                out["waiting_on"] = json!(DelegationWait::TreeConcurrency.limit());
+                if let Some(p) = position {
+                    out["queue_position"] = json!(p);
+                }
+            }
+            Delivery::BehindRun => {
+                out["delivery"] = json!("queued_behind_current_run");
+                out["note"] = json!(
+                    "it will start the next run (generation) when the current one ends, and you will get a completion notice for each"
+                );
+                out["status"] = json!(status.as_str());
+                out["phase"] = json!(phase.as_str());
+            }
+            Delivery::Start { position } => {
+                out["status"] = json!(if position.is_some() {
+                    "queued"
+                } else {
+                    "running"
+                });
+                out["phase"] = json!(if position.is_some() {
+                    "queued"
+                } else {
+                    "starting"
+                });
+                match position {
+                    Some(p) => {
+                        out["delivery"] = json!("queued_for_slot");
+                        out["waiting_on"] = json!(DelegationWait::TreeConcurrency.limit());
+                        out["queue_position"] = json!(p);
+                    }
+                    None => out["delivery"] = json!("started"),
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    async fn discard_held_followup(&self, id: Option<uuid::Uuid>) -> Result<(), ToolError> {
+        if let Some(id) = id {
+            self.deps
+                .store
+                .write(WriteCmd::BrokerDelivery(Box::new(
+                    Write::DiscardHeldFollowup(id),
+                )))
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Applies the `model` / `reasoning_effort` of a `fleet_delegate_message`
+    /// to the delegate (`None` = unchanged) and returns what it will run.
+    ///
+    /// A delegate with a session goes through `update_session_settings`: the
+    /// row changes now and the harness is told right before its next turn. One
+    /// still waiting for its first slot has no session, so its queued launch
+    /// plan is changed instead.
+    /// Whether `caller` may message its delegate `child`: the delegate may
+    /// run with no more autonomy than the caller has (`Reach::session_authority`,
+    /// ARCHITECTURE section 9). A delegate without a session yet is judged by
+    /// its planned mode; one with neither cannot be verified and is refused.
+    /// `Unauthorized`, which the tools report as `policy_blocked`.
+    async fn check_message_reach(
+        &self,
+        caller: SessionId,
+        processes: &crate::reach::HarnessProcesses,
+        child: SessionId,
+    ) -> ServiceResult<PermissionMode> {
+        let row = self.sessions.get_optional(child).await.map_err(|_| {
+            ServiceError::unavailable("could not read the delegate's permission mode")
+        })?;
+        let target_mode = row.as_ref().map(|row| row.permission_mode).or_else(|| {
+            self.state
+                .lock()
+                .runs
+                .get(&child)
+                .and_then(|run| run.planned_mode)
+        });
+        let Some(target_mode) = target_mode else {
+            return Err(ServiceError::new(
+                ErrorCode::Unauthorized,
+                format!(
+                    "cannot verify the permission mode of delegate {child} (it has no session and no launch plan), so you cannot message it; \
+                     check it with fleet_delegates, start a new delegate with fleet_delegate, or ask the person"
+                ),
+            ));
+        };
+        let theirs = self.sessions.autonomy(child, target_mode).ceiling;
+        let mine = self
+            .reach
+            .session_authority_from(caller, processes)
+            .await
+            .floor
+            .unwrap_or(PermissionMode::Plan);
+        if theirs.within(mine) {
+            Ok(mine)
+        } else {
+            Err(ServiceError::new(
+                ErrorCode::Unauthorized,
+                format!(
+                    "delegate {child} runs with more autonomy ({theirs:?}) than you ({mine:?}), so you cannot message it; \
+                     ask the person to reduce its permission mode, or to raise yours"
+                ),
+            ))
+        }
+    }
+
+    /// The guard of a peer message from `caller` to `to`: the recipient may
+    /// run with no more autonomy than the caller's processes (captured when
+    /// the call arrived) allow, checked again at delivery.
+    fn peer_guard(
+        self: &Arc<Self>,
+        caller: SessionId,
+        processes: crate::reach::HarnessProcesses,
+        to: SessionId,
+    ) -> crate::reach::SendGuard {
+        let inner = Arc::clone(self);
+        Arc::new(move || {
+            let inner = Arc::clone(&inner);
+            let processes = processes.clone();
+            Box::pin(async move {
+                let row = inner.sessions.get(to).await?;
+                let theirs = inner.sessions.autonomy(to, row.permission_mode).ceiling;
+                let mine = inner
+                    .reach
+                    .session_authority_from(caller, &processes)
+                    .await
+                    .floor
+                    .unwrap_or(PermissionMode::Plan);
+                if theirs.within(mine) {
+                    Ok(())
+                } else {
+                    Err(ServiceError::new(
+                        ErrorCode::Unauthorized,
+                        format!(
+                            "session {to} runs with more autonomy ({theirs:?}) than you ({mine:?}), so your message was not delivered; \
+                             report results to your parent by finishing your task (it is notified), not with a message"
+                        ),
+                    ))
+                }
+            })
+        })
+    }
+
+    /// Re-evaluated by the send path, last in the target's actor.
+    pub(super) fn queued_guard(
+        self: &Arc<Self>,
+        from: SessionId,
+        to: SessionId,
+        authority: crate::reach::QueuedAuthority,
+    ) -> crate::reach::SendGuard {
+        let inner = Arc::clone(self);
+        Arc::new(move || {
+            let inner = Arc::clone(&inner);
+            let authority = authority.clone();
+            Box::pin(async move {
+                let floor = inner.reach.queued_sender_floor(from, &authority).await;
+                let row = inner.sessions.get(to).await?;
+                let ceiling = inner.sessions.autonomy(to, row.permission_mode).ceiling;
+                if ceiling.within(floor) {
+                    return Ok(());
+                }
+                tracing::warn!(target: "fleet::audit", sender = %from, target_session = %to, ?floor, ?ceiling, "refused queued message outside sender reach");
+                Err(ServiceError::new(
+                    ErrorCode::Unauthorized,
+                    format!(
+                        "queued message to {to} exceeds sender authority ({floor:?} < {ceiling:?})"
+                    ),
+                ))
+            })
+        })
+    }
+
+    async fn retune(
+        &self,
+        rec: &Delegation,
+        row: Option<&Session>,
+        model: Option<CompactString>,
+        effort: Option<CompactString>,
+        guard: Option<crate::reach::SendGuard>,
+    ) -> Result<Applied, ToolError> {
+        let Some(row) = row else {
+            return self.retune_queued(rec, model, effort, guard).await;
+        };
+        // A new model must accept the effort the delegate keeps.
+        if let (Some(model), None, Some(kept)) = (&model, &effort, &row.reasoning_effort) {
+            self.sessions
+                .validate_reasoning_effort(&row.harness, row.endpoint, Some(model), kept)
+                .await
+                .map_err(|e| {
+                    ToolError::invalid(format!(
+                        "the delegate's current reasoning effort `{kept}` does not fit model `{model}` ({}); also pass a `reasoning_effort` it accepts",
+                        e.message
+                    ))
+                })?;
+        }
+        // A delegating agent never changes a delegate's autonomy.
+        let updated = match guard {
+            Some(guard) => {
+                self.sessions
+                    .update_settings_guarded(
+                        row.id,
+                        model.map_or(Change::Keep, Change::Set),
+                        effort.map_or(Change::Keep, Change::Set),
+                        guard,
+                    )
+                    .await?
+            }
+            None => {
+                self.sessions
+                    .update_settings(
+                        row.id,
+                        model.map_or(Change::Keep, Change::Set),
+                        effort.map_or(Change::Keep, Change::Set),
+                        None,
+                        None,
+                    )
+                    .await?
+            }
+        };
+        Ok(Applied {
+            model: updated.model,
+            effort: updated.reasoning_effort,
+        })
+    }
+
+    /// [`retune`](Self::retune) for a delegate whose spawn is still queued.
+    async fn retune_queued(
+        &self,
+        rec: &Delegation,
+        model: Option<CompactString>,
+        effort: Option<CompactString>,
+        guard: Option<crate::reach::SendGuard>,
+    ) -> Result<Applied, ToolError> {
+        let starting = || {
+            ToolError::conflict(
+                "that delegate is starting right now; its model and effort can be changed once it is running",
+            )
+            .retryable()
+        };
+        let (
+            harness,
+            endpoint,
+            no_endpoint,
+            route_choice,
+            mut planned_model,
+            mut planned_effort,
+            revision,
+        ) = {
+            let mut st = self.state.lock();
+            let plan = st.queued_plan(rec.root, rec.child).ok_or_else(starting)?;
+            (
+                plan.harness.clone(),
+                plan.endpoint,
+                plan.no_endpoint,
+                plan.route_choice,
+                plan.model.clone(),
+                plan.reasoning_effort.clone(),
+                plan.settings_revision,
+            )
+        };
+        if model.is_some()
+            && !self
+                .drivers
+                .get(harness.kind)
+                .is_some_and(|d| d.capabilities(harness.agent.as_deref()).model_select)
+        {
+            return Err(ToolError::new(
+                "capability_unavailable",
+                "that delegate's agent cannot choose a model",
+            ));
+        }
+        let switched_to_native = !no_endpoint
+            && crate::endpoints::is_antigravity(&harness)
+            && self
+                .sessions
+                .native_sign_in_in_lineage(&self.sessions.get(rec.parent).await?)
+                .await?;
+        if switched_to_native {
+            route_choice.drop_proxy_settings(&mut planned_model, &mut planned_effort);
+        }
+        let model_after = model.clone().or(planned_model);
+        let effort_after = effort.clone().or(planned_effort);
+        if let Some(kept) = &effort_after {
+            let native = no_endpoint || switched_to_native;
+            let endpoint = if native {
+                None
+            } else {
+                self.effort_endpoint(&harness, endpoint, false).await?
+            };
+            self.sessions
+                .validate_reasoning_effort(&harness, endpoint, model_after.as_deref(), kept)
+                .await
+                .map_err(ToolError::from)?;
+        }
+        // After the awaits above, until no floor was lowered while the check
+        // ran, and with none before the plan is written.
+        if let Some(guard) = &guard {
+            self.reach
+                .settled_check(|| guard())
+                .await
+                .map_err(ToolError::from)?;
+        }
+        let mut st = self.state.lock();
+        let plan = st.queued_plan(rec.root, rec.child).ok_or_else(starting)?;
+        if plan.settings_revision != revision {
+            return Err(ToolError::conflict(
+                "the delegate's queued settings changed during validation; retry the edit",
+            )
+            .retryable());
+        }
+        if model.is_some() {
+            plan.model = model;
+            plan.route_choice.proxy_model_inherited = false;
+        }
+        if effort.is_some() {
+            plan.reasoning_effort = effort;
+            plan.route_choice.proxy_effort_inherited = false;
+        }
+        plan.settings_revision += 1;
+        Ok(Applied {
+            model: model_after,
+            effort: effort_after,
+        })
+    }
+
+    // ---- fleet_delegate_stop ---------------------------------------------------
+
+    pub(super) async fn tool_stop(
+        self: &Arc<Self>,
+        caller: SessionId,
+        args: StopArgs,
+    ) -> Result<Value, ToolError> {
+        let me = self.caller(caller).await?;
+        let child: SessionId = parse_id(&args.delegate, "delegate")?;
+        let rec = self.descendant(&me, child).await?;
+        let scope = args.scope.unwrap_or_default();
+        let silent = rec.parent == me.id;
+
+        // Work still waiting in its tree's queue is simply cancelled. A spawn
+        // that left it and is being launched (waiting for a live session, or
+        // its session being created) is cancelled where it is, under the
+        // lock, while it is registered: the launch settles it
+        // `stopped_by_parent` (no session yet) or stops the session that came
+        // up, with this scope (`run_spawn`). Its session is not stopped from
+        // here: it may still be opening, which a plain stop refuses.
+        let (was_queued, starting) = {
+            let st = &mut *self.state.lock();
+            let queued = st
+                .runs
+                .get(&child)
+                .is_some_and(|r| r.rec.phase == DelegationPhase::Queued);
+            let taken = queued && st.take_queued(rec.root, child).is_some();
+            let waiting = st.runs.get(&child).is_some_and(|r| r.live_ticket.is_some());
+            let spawning = if taken {
+                None
+            } else {
+                st.trees
+                    .get_mut(&rec.root)
+                    .and_then(|t| t.spawning.get_mut(&child))
+            };
+            let starting = spawning.map(|s| {
+                // A wider scope is never narrowed by a later stop, and the
+                // first stop's reason stays.
+                s.tree |= scope == ScopeArg::Tree;
+                if s.stop.is_none() {
+                    s.stop = Some(("stopped_by_parent".into(), silent));
+                }
+                s.cancel_for_stop(child, &mut st.intents);
+                waiting
+            });
+            (taken, starting)
+        };
+        if was_queued {
+            self.settle_stopped_queue(
+                child,
+                Outcome::new(DelegationStatus::Stopped, Some("stopped_by_parent".into()))
+                    .silent(silent),
+            )
+            .await?;
+        }
+        if let Some(waiting) = starting {
+            return Ok(json!({
+                "ok": true,
+                "delegate": child,
+                "stopped": true,
+                "scope": match scope { ScopeArg::Session => "session", ScopeArg::Tree => "tree" },
+                "was_queued": waiting,
+            }));
+        }
+
+        // A delegate with a session: stop it (and, for the tree scope, what is below).
+        if let Some(row) = self
+            .sessions
+            .get_optional(child)
+            .await
+            .map_err(|_| ToolError::read_unavailable("the delegate's session state"))?
+        {
+            // One that already ended reports nothing more, so a reason
+            // recorded for it would never be used.
+            if !matches!(
+                row.state,
+                SessionState::Stopped | SessionState::Failed { .. }
+            ) {
+                self.state
+                    .lock()
+                    .note_intent(child, "stopped_by_parent", silent);
+            }
+            let stop_scope = match scope {
+                ScopeArg::Session => StopScope::Session,
+                ScopeArg::Tree => StopScope::Tree,
+            };
+            if let Err(e) = self.sessions.stop_scoped(child, stop_scope).await {
+                self.state.lock().intents.remove(&child);
+                return Err(e.into());
+            }
+        } else if !was_queued && !rec.status.is_terminal() {
+            // No session, not queued and not starting: it is between the two.
+            return Err(ToolError::conflict(
+                "that delegate is still starting; try again in a moment",
+            )
+            .retryable());
+        }
+        Ok(json!({
+            "ok": true,
+            "delegate": child,
+            "stopped": true,
+            "scope": match scope { ScopeArg::Session => "session", ScopeArg::Tree => "tree" },
+            "was_queued": was_queued,
+        }))
+    }
+
+    // ---- fleet_send_message ----------------------------------------------------
+
+    pub(super) async fn tool_send(
+        self: &Arc<Self>,
+        caller: SessionId,
+        args: SendArgs,
+    ) -> Result<Value, ToolError> {
+        let processes = self.sessions.harness_identities(caller);
+        let me = self.caller(caller).await?;
+        let to: SessionId = parse_id(&args.to, "to")?;
+        if to == me.id {
+            return Err(ToolError::invalid("you cannot send a message to yourself"));
+        }
+        let caps = Caps::of(&self.limits());
+        let text = prompt_text(&args.message, "message", caps.prompt)?;
+        let allowance = self
+            .state
+            .lock()
+            .take_send_token(me.id, Instant::now(), caps);
+        if let Err(wait) = allowance {
+            return Err(ToolError::new(
+                "capacity_exceeded",
+                format!(
+                    "you are sending messages too quickly (at most {} in a burst, then one every {}); retry in about {} s",
+                    caps.burst,
+                    fleet_core::limits::format_value(
+                        fleet_core::limits::LimitUnit::Millis,
+                        u64::try_from(caps.interval.as_millis()).unwrap_or(u64::MAX)
+                    ),
+                    wait.as_secs() + 1
+                ),
+            )
+            .retryable());
+        }
+        let target = self
+            .sessions
+            .get_optional(to)
+            .await
+            .map_err(|_| ToolError::read_unavailable("the recipient's session state"))?
+            .ok_or_else(|| ToolError::not_found(format!("no session {to}")))?;
+        let Some(project) = me.project_id else {
+            return Err(ToolError::new(
+                "policy_blocked",
+                "your session is not in a project, so it has no peers to message",
+            ));
+        };
+        if target.project_id != Some(project) {
+            return Err(ToolError::new(
+                "policy_blocked",
+                "that session is not in your project",
+            ));
+        }
+        if target.hidden {
+            return Err(ToolError::not_found(format!("no session {to}")));
+        }
+        match &target.state {
+            SessionState::Stopped => {
+                return Err(ToolError::conflict("that session was stopped"));
+            }
+            SessionState::Failed { reason } => {
+                return Err(ToolError::conflict(format!(
+                    "that session failed ({reason})"
+                )));
+            }
+            _ => {}
+        }
+        // A message makes the recipient act on its own authority, so it may
+        // not carry more autonomy than the sender has: a delegate narrowed to
+        // `ask` cannot steer its `full_access` parent (or anyone else). While
+        // a mode change is pending, the recipient counts at the most it may be
+        // running with and the sender at the least it is sure to have (a
+        // running Codex turn keeps its mode until it ends).
+        let theirs = self
+            .sessions
+            .autonomy(target.id, target.permission_mode)
+            .ceiling;
+        let mine = self
+            .reach
+            .session_authority_from(caller, &processes)
+            .await
+            .floor
+            .unwrap_or(PermissionMode::Plan);
+        if !theirs.within(mine) {
+            return Err(ToolError::new(
+                "policy_blocked",
+                format!(
+                    "that session runs with more autonomy ({theirs:?}) than you ({mine:?}), so you cannot message it; \
+                     report results to your parent by finishing your task (it is notified), not with a message"
+                ),
+            ));
+        }
+
+        let input = || mail_input(&me.id, &text);
+        // Checked again where the message is delivered (an idle turn's start,
+        // or a steer), with the processes captured above.
+        let authority = crate::reach::QueuedAuthority {
+            floor: mine,
+            processes: processes.clone(),
+            senders: vec![caller],
+            followups: Vec::new(),
+        };
+        let guard = self.peer_guard(caller, processes, to);
+        let delivery = match target.state {
+            // A parked session is never resumed for a message: it is held
+            // and leads the session's next turn.
+            SessionState::Parked => self.hold_for_parked(&target, me.id, &text, &authority)?,
+            SessionState::Idle => {
+                #[cfg(test)]
+                self.gates.peer_sending.pause(to).await;
+                match self
+                    .sessions
+                    .send_turn_as_guarded(
+                        &launch_ctx(self),
+                        to,
+                        input(),
+                        Provenance::Agent { from: me.id },
+                        Some(Arc::clone(&guard)),
+                    )
+                    .await
+                {
+                    Ok(_) => "started_turn",
+                    // It was parked in the meantime (a message never resumes
+                    // it): held for its next turn.
+                    Err(e) if e.code == ErrorCode::Conflict => {
+                        #[cfg(test)]
+                        self.gates.peer_conflict_read.pause(to).await;
+                        let current = self
+                            .sessions
+                            .get_optional(to)
+                            .await
+                            .map_err(|_| {
+                                ToolError::read_unavailable("the recipient's session state")
+                            })?
+                            .ok_or_else(|| ToolError::not_found(format!("no session {to}")))?;
+                        if current.state == SessionState::Parked {
+                            self.hold_for_parked(&target, me.id, &text, &authority)?
+                        } else {
+                            self.deliver_to_busy(&target, me.id, &text, input(), &guard, &authority)
+                                .await?
+                        }
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            _ => {
+                self.deliver_to_busy(&target, me.id, &text, input(), &guard, &authority)
+                    .await?
+            }
+        };
+        Ok(json!({
+            "ok": true,
+            "accepted": true,
+            "to": to,
+            "delivery": delivery,
+        }))
+    }
+
+    /// Holds a message for a parked recipient until its next turn starts.
+    fn hold_for_parked(
+        &self,
+        target: &fleet_core::model::Session,
+        from: SessionId,
+        text: &str,
+        authority: &crate::reach::QueuedAuthority,
+    ) -> Result<&'static str, ToolError> {
+        let mut st = self.state.lock();
+        st.push_mail(
+            target.id,
+            Mail {
+                from,
+                text: text.to_owned(),
+                authority: Some(authority.clone()),
+            },
+            Caps::of(&self.limits()),
+        )?;
+        self.interest_changed(&st, target.id);
+        Ok("held_until_next_turn")
+    }
+
+    /// A busy recipient: steer when its agent can be steered, else queue the
+    /// message behind its turn.
+    async fn deliver_to_busy(
+        self: &Arc<Self>,
+        target: &fleet_core::model::Session,
+        from: SessionId,
+        text: &str,
+        input: TurnInput,
+        guard: &crate::reach::SendGuard,
+        authority: &crate::reach::QueuedAuthority,
+    ) -> Result<&'static str, ToolError> {
+        let can_steer = self.drivers.get(target.harness.kind).is_some_and(|d| {
+            d.capabilities(target.harness.agent.as_deref())
+                .steer_mid_turn
+        });
+        if can_steer {
+            match self
+                .sessions
+                .steer_guarded(
+                    target.id,
+                    input,
+                    Provenance::Agent { from },
+                    Some(Arc::clone(guard)),
+                )
+                .await
+            {
+                Ok(()) => return Ok("steered"),
+                // Refused by reach at delivery: nothing is delivered or queued.
+                Err(e) if e.code == ErrorCode::Unauthorized => return Err(e.into()),
+                Err(_) => {}
+            }
+        }
+        {
+            let mut st = self.state.lock();
+            st.push_mail(
+                target.id,
+                Mail {
+                    from,
+                    text: text.to_owned(),
+                    authority: Some(authority.clone()),
+                },
+                Caps::of(&self.limits()),
+            )?;
+            self.interest_changed(&st, target.id);
+        }
+        // It may have gone idle while we queued.
+        self.after_idle(target.id);
+        Ok("queued")
+    }
+}
+
+fn capacity_error(cap: u32) -> ToolError {
+    ToolError::new(
+        "capacity_exceeded",
+        format!("all {cap} delegate slots of this tree are in use; retry later, or omit if_busy to queue"),
+    )
+    .retryable()
+}
+
+fn check_queue_room(
+    st: &super::state::State,
+    root: SessionId,
+    caps: Caps,
+) -> Result<(), ToolError> {
+    if st
+        .trees
+        .get(&root)
+        .is_some_and(|t| t.queue.len() >= caps.queue)
+    {
+        return Err(ToolError::new(
+            "capacity_exceeded",
+            format!("the tree's queue is full ({} waiting)", caps.queue),
+        )
+        .retryable());
+    }
+    Ok(())
+}

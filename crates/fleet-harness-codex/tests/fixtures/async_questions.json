@@ -1,0 +1,96 @@
+{
+ "description": "Built from the schema, not recorded (no prompt made codex-cli 0.164.0 produce one live). An agent message that asks questions while the turn goes on (delivery: async). Shape from the codex-cli 0.164.0 app-server schema (AgentMessageThreadItem, AsyncUserInputQuestion); the message text already holds the questions for clients without question controls. The started and completed frames both carry the questions, and the completed one is repeated: fleet must ask once.",
+ "frames": [
+  {
+   "method": "turn/started",
+   "params": {
+    "threadId": "th-0001",
+    "turn": {
+     "id": "turn-0001",
+     "items": [],
+     "itemsView": "notLoaded",
+     "status": "inProgress",
+     "error": null,
+     "startedAt": 1,
+     "completedAt": null,
+     "durationMs": null
+    }
+   }
+  },
+  {
+   "method": "item/started",
+   "params": {
+    "threadId": "th-0001",
+    "turnId": "turn-0001",
+    "item": {
+     "type": "agentMessage",
+     "id": "msg-0001",
+     "text": "",
+     "delivery": "async",
+     "questions": [
+      {"title": "Should the migration also backfill old rows?", "options": ["Yes", "No"]},
+      {"title": "Anything I should avoid touching?"}
+     ]
+    }
+   }
+  },
+  {
+   "method": "item/completed",
+   "params": {
+    "threadId": "th-0001",
+    "turnId": "turn-0001",
+    "item": {
+     "type": "agentMessage",
+     "id": "msg-0001",
+     "text": "I'll keep going with the schema change meanwhile.\n\nShould the migration also backfill old rows?\n- Yes\n- No\n\nAnything I should avoid touching?",
+     "delivery": "async",
+     "questions": [
+      {"title": "Should the migration also backfill old rows?", "options": ["Yes", "No"]},
+      {"title": "Anything I should avoid touching?"}
+     ]
+    }
+   }
+  },
+  {
+   "method": "item/completed",
+   "params": {
+    "threadId": "th-0001",
+    "turnId": "turn-0001",
+    "item": {
+     "type": "agentMessage",
+     "id": "msg-0001",
+     "text": "I'll keep going with the schema change meanwhile.\n\nShould the migration also backfill old rows?\n- Yes\n- No\n\nAnything I should avoid touching?",
+     "delivery": "async",
+     "questions": [
+      {"title": "Should the migration also backfill old rows?", "options": ["Yes", "No"]},
+      {"title": "Anything I should avoid touching?"}
+     ]
+    }
+   }
+  },
+  {
+   "method": "item/completed",
+   "params": {
+    "threadId": "th-0001",
+    "turnId": "turn-0001",
+    "item": {"type": "agentMessage", "id": "msg-0002", "text": "Schema updated."}
+   }
+  },
+  {
+   "method": "turn/completed",
+   "params": {
+    "threadId": "th-0001",
+    "turn": {
+     "id": "turn-0001",
+     "items": [],
+     "itemsView": "notLoaded",
+     "status": "completed",
+     "error": null,
+     "startedAt": 1,
+     "completedAt": 2,
+     "durationMs": 1
+    }
+   }
+  }
+ ]
+}

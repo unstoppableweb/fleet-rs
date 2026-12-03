@@ -1,0 +1,4 @@
+name: ud-canopy-data
+version: 1.0.0
+description: Demo data skill that answers questions about a sample bookstore database, with routing, definitions and known traps.
+category: development

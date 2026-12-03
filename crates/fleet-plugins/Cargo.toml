@@ -1,0 +1,34 @@
+[package]
+name = "fleet-plugins"
+description = "Plugin projection and content-addressed plugin roots."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[features]
+# Opt-in ignored-only targets; CI clippy checks them without running them.
+live = []
+
+[dependencies]
+bytes.workspace = true
+data-encoding.workspace = true
+regex.workspace = true
+rustix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+fleet-test-tempdir.workspace = true
+
+[lints]
+workspace = true
+
+[[test]]
+name = "live"
+required-features = ["live"]

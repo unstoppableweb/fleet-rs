@@ -1,0 +1,77 @@
+{
+  "token": "csk_test_0000000000000000000000000000000000000000000",
+  "userApiKey": {
+    "id": "key_1",
+    "name": "Fleet (Example Org)"
+  },
+  "account": {
+    "id": "acct_1",
+    "name": "Example User",
+    "email": "user@example.com",
+    "role": "DEVELOPER",
+    "image": "https://example.com/avatar.png"
+  },
+  "organizations": [
+    {
+      "id": "org_1",
+      "name": "Example Org",
+      "createdAt": "2026-11-10T12:00:00.000Z",
+      "updatedAt": "2026-11-10T12:00:00.000Z"
+    }
+  ],
+  "personalOrganizationId": "org_1",
+  "teams": [
+    {
+      "id": "team_1",
+      "name": "Example Team",
+      "organization": {
+        "id": "org_1",
+        "name": "Example Org",
+        "createdAt": "2026-11-10T12:00:00.000Z",
+        "updatedAt": "2026-11-10T12:00:00.000Z"
+      },
+      "createdAt": "2026-11-10T12:00:00.000Z",
+      "updatedAt": "2026-11-10T12:00:00.000Z"
+    }
+  ],
+  "capabilities": ["chat", "models"],
+  "enforcedSettings": [
+    {
+      "organizationId": "org_1",
+      "organizationName": "Example Org",
+      "policies": [
+        {
+          "kind": "usage-data",
+          "prohibited": {
+            "productAnalytics": false,
+            "errorReports": false,
+            "sessionReplay": false,
+            "activeUseSignal": true,
+            "featureFlagIdentity": false,
+            "futureFlag": true
+          }
+        },
+        {
+          "kind": "telemetry-sync",
+          "scopes": {
+            "transcripts": true,
+            "plans": false,
+            "metadata": true,
+            "summaries": false
+          },
+          "prohibitedScopes": {
+            "transcripts": false,
+            "plans": true,
+            "metadata": false
+          }
+        },
+        { "kind": "model-policy" },
+        { "kind": "future-policy-kind" },
+        { "kind": 7 }
+      ],
+      "modelGatewayEnforcementUnavailable": false
+    }
+  ],
+  "telemetryEnforcementUnavailable": true,
+  "additionalServerField": { "ignored": true }
+}

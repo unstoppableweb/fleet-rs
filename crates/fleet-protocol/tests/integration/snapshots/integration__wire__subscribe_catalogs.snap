@@ -1,0 +1,5 @@
+---
+source: crates/fleet-protocol/tests/integration/wire.rs
+expression: json(&subscribe)
+---
+{"type":"request","data":{"id":3,"body":{"method":"subscribe","params":{"filter":{"projects":["prj_00000000000000000000000104"],"sessions":[],"include_deltas":false,"include_commands":false,"include_catalogs":true,"topics":{"sessions":true,"projects":true,"worktrees":true}}}}}}

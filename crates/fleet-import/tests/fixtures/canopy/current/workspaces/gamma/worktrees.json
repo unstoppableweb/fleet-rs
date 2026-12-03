@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "worktrees": [
+    {
+      "id": "wt1",
+      "branchName": "wt1-1",
+      "label": "Gateway upgrade",
+      "setupPhase": "git-ready"
+    }
+  ]
+}

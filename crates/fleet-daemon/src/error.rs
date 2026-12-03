@@ -1,0 +1,226 @@
+//! Service-level errors, mapped onto wire [`ProtoError`]s at the dispatcher.
+
+use fleet_protocol::error::{ErrorCode, ProtoError};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UnsentCause {
+    ClosingMailbox,
+    ParkBeforeDispatch,
+    Removal,
+    Shutdown,
+    Superseded,
+    AutomaticResumeDisabled,
+    AntigravityLaunchDisabled,
+    StartupEffortRefused,
+}
+
+/// An error a service returns to a request.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{code:?}: {message}")]
+pub struct ServiceError {
+    /// Wire error class.
+    pub code: ErrorCode,
+    /// Human-readable message (no secrets).
+    pub message: String,
+    /// Suggested retry delay for transient failures.
+    pub retry_after_ms: Option<u64>,
+    /// Caller class with a retry reservation.
+    pub holder: Option<fleet_protocol::error::RetryHolder>,
+    /// State observed by a conditional send that did not match.
+    pub actual_state: Option<fleet_protocol::SessionStateKind>,
+    /// Unavailable option or capability on an unsupported error.
+    pub unsupported_feature: Option<String>,
+    /// Nothing was handed to a session or harness before this error, so a
+    /// retry cannot deliver twice (a scheduled send cut off by shutdown this
+    /// way stays pending). Never on the wire.
+    pub not_sent: bool,
+    pub(crate) unsent_cause: Option<UnsentCause>,
+    /// The harness's own open (`driver.open`) returned this error, as
+    /// opposed to the setup before it (sign-in, endpoint, admission): only
+    /// then did a resume of an earlier conversation fail. Never on the wire.
+    pub harness_open: bool,
+    pub(crate) acp_admission_deferred: bool,
+}
+
+impl ServiceError {
+    /// Builds an error with `code`.
+    #[must_use]
+    pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            retry_after_ms: None,
+            holder: None,
+            actual_state: None,
+            unsupported_feature: None,
+            not_sent: false,
+            unsent_cause: None,
+            harness_open: false,
+            acp_admission_deferred: false,
+        }
+    }
+
+    /// Marks that nothing was handed to a session or harness.
+    #[must_use]
+    pub const fn not_sent(mut self) -> Self {
+        self.not_sent = true;
+        self
+    }
+
+    pub(crate) const fn acp_admission_deferred(mut self) -> Self {
+        self.acp_admission_deferred = true;
+        self.not_sent()
+    }
+
+    pub(crate) const fn unsent(mut self, cause: UnsentCause) -> Self {
+        self.not_sent = true;
+        self.unsent_cause = Some(cause);
+        self
+    }
+
+    pub(crate) fn shutting_down() -> Self {
+        Self::unavailable("the daemon is shutting down").unsent(UnsentCause::Shutdown)
+    }
+
+    /// The entity does not exist.
+    #[must_use]
+    pub fn not_found(what: impl std::fmt::Display) -> Self {
+        Self::new(ErrorCode::NotFound, format!("{what} not found"))
+    }
+
+    /// The request is malformed or violates a precondition.
+    #[must_use]
+    pub fn invalid(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::InvalidRequest, message)
+    }
+
+    /// The request conflicts with current state.
+    #[must_use]
+    pub fn conflict(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::Conflict, message)
+    }
+
+    /// Not implemented / not supported by this daemon or harness.
+    #[must_use]
+    pub fn unsupported(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::Unsupported, message)
+    }
+
+    /// Identifies the unavailable option or capability on an unsupported error.
+    #[must_use]
+    pub fn with_unsupported_feature(mut self, feature: impl Into<String>) -> Self {
+        self.unsupported_feature = Some(feature.into());
+        self
+    }
+
+    /// A limit was hit; retry later.
+    #[must_use]
+    pub fn exhausted(message: impl Into<String>, retry_after_ms: u64) -> Self {
+        Self {
+            retry_after_ms: Some(retry_after_ms),
+            ..Self::new(ErrorCode::ResourceExhausted, message)
+        }
+    }
+
+    /// Temporarily unavailable (shutting down, dependency down).
+    #[must_use]
+    pub fn unavailable(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::Unavailable, message)
+    }
+
+    /// Unexpected internal failure.
+    #[must_use]
+    pub fn internal(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::Internal, message)
+    }
+}
+
+impl From<ServiceError> for ProtoError {
+    fn from(e: ServiceError) -> Self {
+        ProtoError {
+            code: e.code,
+            message: e.message,
+            retry_after_ms: e.retry_after_ms,
+            holder: e.holder,
+            actual_state: e.actual_state,
+            unsupported_feature: e.unsupported_feature,
+        }
+    }
+}
+
+impl From<fleet_store::StoreError> for ServiceError {
+    fn from(e: fleet_store::StoreError) -> Self {
+        match e {
+            fleet_store::StoreError::NotFound(_) => Self::new(ErrorCode::NotFound, e.to_string()),
+            fleet_store::StoreError::Full => Self::exhausted(e.to_string(), 50),
+            // The disk, not the daemon, is out of room: transient for the
+            // caller (it works again once space is freed), never `Internal`.
+            fleet_store::StoreError::DiskFull(_) => Self::exhausted(
+                format!("{e}; free disk space under the data root and retry"),
+                5_000,
+            ),
+            fleet_store::StoreError::Closed => Self::unavailable(e.to_string()),
+            fleet_store::StoreError::Constraint(_) => Self::conflict(e.to_string()),
+            other => Self::internal(other.to_string()),
+        }
+    }
+}
+
+impl From<fleet_git::GitError> for ServiceError {
+    fn from(e: fleet_git::GitError) -> Self {
+        Self::internal(format!("git: {e}"))
+    }
+}
+
+impl From<fleet_harness::HarnessError> for ServiceError {
+    fn from(e: fleet_harness::HarnessError) -> Self {
+        use fleet_harness::HarnessError as H;
+        match e {
+            H::Unsupported(what) => Self::unsupported(what),
+            H::InvalidSetting(reason) => Self::invalid(fleet_core::private_paths::hide(&reason)),
+            H::StartupEffortRefused(error) => {
+                Self::from(*error).unsent(UnsentCause::StartupEffortRefused)
+            }
+            H::RestoreRefused(source) => Self::from(*source).not_sent(),
+            H::Busy => Self::conflict("session busy"),
+            H::UnknownRequest(id) => Self::not_found(id),
+            H::Closed => Self::unavailable("session closed"),
+            H::Auth(m) => Self::new(ErrorCode::Unauthorized, fleet_core::private_paths::hide(&m)),
+            H::Timeout(what) => Self::new(ErrorCode::Timeout, what),
+            H::Unavailable(why) => Self::unavailable(why),
+            H::LaunchCancelled => Self::conflict(e.to_string()).not_sent(),
+            H::NotDispatched(error) => Self::from(*error).not_sent(),
+            // Refused like a reach check: an autonomy floor was
+            // lowered between the input's last check and its dispatch.
+            H::AuthorityChanged => Self::new(
+                ErrorCode::Unauthorized,
+                "Refused: an autonomy floor was lowered after this input's last authority \
+                 check, so it was not sent. Check whether it is still allowed, and send it again \
+                 if it is.",
+            ),
+            // Harness texts reach events and replies: no private path.
+            other => Self::internal(fleet_core::private_paths::hide(&other.to_string())),
+        }
+    }
+}
+
+/// Result alias for services.
+pub type ServiceResult<T> = Result<T, ServiceError>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Gate re-check item 6: harness texts carry no private absolute path.
+    #[test]
+    fn harness_errors_hide_private_paths() {
+        let Some(home) = std::env::var("HOME").ok().filter(|h| h.len() > 1) else {
+            return;
+        };
+        let text = format!("reading {home}/repo/x failed");
+        let e = ServiceError::from(fleet_harness::HarnessError::Protocol(text.clone()));
+        assert!(!e.message.contains(&home), "{}", e.message);
+        let e = ServiceError::from(fleet_harness::HarnessError::Auth(text));
+        assert!(!e.message.contains(&home), "{}", e.message);
+    }
+}

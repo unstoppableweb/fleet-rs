@@ -1,0 +1,5 @@
+---
+source: crates/fleet-protocol/tests/integration/wire.rs
+expression: "json(&ServerMessage::Deltas(delta_batch()))"
+---
+{"type":"deltas","data":{"sub":5,"after":{"epoch":3,"seq":77},"items":[{"session":"ses_0000000000000000000000030c","project":"prj_00000000000000000000000104","item":"item_0000000000000000000000050k","delta":{"type":"text","text":"he"}},{"session":"ses_0000000000000000000000030c","item":"item_0000000000000000000000050k","delta":{"type":"tool_output","text":"ls"}}]}}

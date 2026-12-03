@@ -1,0 +1,119 @@
+//! Pieces shared by the projections.
+
+use serde::Serialize;
+
+use crate::path::RelPath;
+use crate::source::Author;
+use crate::yaml::{self, EmitStyle, Yaml};
+
+/// Build artifacts that never reach a generated tree (agent-plugins'
+/// `ALWAYS_EXCLUDED_NAMES`, matched on any path component).
+pub(crate) fn is_excluded(path: &RelPath) -> bool {
+    path.has_component("__pycache__") || path.has_component(".DS_Store")
+}
+
+pub(crate) fn is_markdown(path: &RelPath) -> bool {
+    path.extension().as_deref() == Some(".md")
+}
+
+/// Text extensions Canopy rewrites `${CLAUDE_PLUGIN_ROOT}` in.
+pub(crate) fn is_canopy_text(path: &RelPath) -> bool {
+    matches!(
+        path.extension().as_deref(),
+        Some(
+            ".cjs"
+                | ".css"
+                | ".html"
+                | ".js"
+                | ".json"
+                | ".jsx"
+                | ".mjs"
+                | ".md"
+                | ".py"
+                | ".sh"
+                | ".ts"
+                | ".tsx"
+                | ".txt"
+                | ".yaml"
+                | ".yml"
+        )
+    )
+}
+
+/// The `.codex-plugin/plugin.json` document, in the reference key order.
+#[derive(Debug, Serialize)]
+pub(crate) struct CodexManifest {
+    pub(crate) name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) author: Option<Author>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) homepage: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) repository: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) license: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) keywords: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) skills: Option<&'static str>,
+    #[serde(rename = "mcpServers", skip_serializing_if = "Option::is_none")]
+    pub(crate) mcp_servers: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) apps: Option<&'static str>,
+    pub(crate) interface: CodexInterface,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct CodexInterface {
+    #[serde(rename = "displayName")]
+    pub(crate) display_name: String,
+    #[serde(rename = "shortDescription", skip_serializing_if = "Option::is_none")]
+    pub(crate) short_description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) category: Option<String>,
+    #[serde(rename = "developerName", skip_serializing_if = "Option::is_none")]
+    pub(crate) developer_name: Option<String>,
+}
+
+/// `JSON.stringify(value, null, 2)` (no trailing newline).
+pub(crate) fn json_pretty<T: Serialize>(value: &T) -> Result<String, serde_json::Error> {
+    serde_json::to_string_pretty(value)
+}
+
+/// Contents of a skill's `agents/openai.yaml`, or `None` when the defaults
+/// (implicit invocation, no display metadata) apply.
+pub(crate) fn policy_yaml(
+    allow_implicit: bool,
+    display_name: Option<&str>,
+    short_description: Option<&str>,
+    style: EmitStyle,
+) -> Option<String> {
+    let has_interface = display_name.is_some_and(|d| !d.is_empty())
+        || short_description.is_some_and(|d| !d.is_empty());
+    if allow_implicit && !has_interface {
+        return None;
+    }
+    let mut entries: Vec<(String, Yaml)> = Vec::new();
+    if has_interface {
+        let mut interface = Vec::new();
+        if let Some(d) = display_name {
+            interface.push(("display_name".to_owned(), Yaml::Str(d.to_owned())));
+        }
+        if let Some(d) = short_description {
+            interface.push(("short_description".to_owned(), Yaml::Str(d.to_owned())));
+        }
+        entries.push(("interface".to_owned(), Yaml::Map(interface)));
+    }
+    entries.push((
+        "policy".to_owned(),
+        Yaml::Map(vec![(
+            "allow_implicit_invocation".to_owned(),
+            Yaml::Bool(allow_implicit),
+        )]),
+    ));
+    Some(yaml::emit(&Yaml::Map(entries), style))
+}

@@ -1,0 +1,41 @@
+[package]
+name = "fleet-git"
+description = "Budgeted git execution, bare mirrors, worktree lifecycle and status tracking."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[features]
+# Opt-in ignored-only targets; CI clippy checks them without running them.
+perf = []
+
+[dependencies]
+compact_str.workspace = true
+fleet-core.workspace = true
+notify.workspace = true
+parking_lot.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
+
+[dev-dependencies]
+anyhow.workspace = true
+tempfile = { package = "fleet-test-tempdir", path = "../../tests/support" }
+# Virtual time for the watcher's flush-rule unit tests.
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true
+
+[[test]]
+name = "mirror_cost"
+required-features = ["perf"]
+
+[[test]]
+name = "scale"
+required-features = ["perf"]

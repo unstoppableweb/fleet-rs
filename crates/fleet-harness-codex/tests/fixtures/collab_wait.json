@@ -1,0 +1,119 @@
+{
+ "description": "Built from the schema, not recorded (live tests are opt-in). A turn blocked in Codex's own sub-agent wait (collabAgentToolCall tool wait), steered meanwhile: Codex echoes the steer as a userMessage once the agent reads it, after the wait returns. Shape from the codex-cli 0.164.0 app-server schema (CollabAgentToolCallThreadItem, UserMessageThreadItem).",
+ "frames": [
+  {
+   "method": "turn/started",
+   "params": {
+    "threadId": "th-0001",
+    "turn": {
+     "id": "turn-0001",
+     "items": [],
+     "itemsView": "notLoaded",
+     "status": "inProgress",
+     "error": null,
+     "startedAt": 1,
+     "completedAt": null,
+     "durationMs": null
+    }
+   }
+  },
+  {
+   "method": "item/started",
+   "params": {
+    "threadId": "th-0001",
+    "turnId": "turn-0001",
+    "item": {
+     "type": "collabAgentToolCall",
+     "id": "ca-w",
+     "tool": "wait",
+     "status": "inProgress",
+     "senderThreadId": "th-0001",
+     "receiverThreadIds": [
+      "th-child"
+     ],
+     "prompt": null,
+     "model": "",
+     "reasoningEffort": "medium",
+     "agentsStates": {}
+    },
+    "startedAtMs": 2
+   }
+  },
+  {
+   "method": "item/completed",
+   "params": {
+    "threadId": "th-0001",
+    "turnId": "turn-0001",
+    "item": {
+     "type": "collabAgentToolCall",
+     "id": "ca-w",
+     "tool": "wait",
+     "status": "completed",
+     "senderThreadId": "th-0001",
+     "receiverThreadIds": [
+      "th-child"
+     ],
+     "prompt": null,
+     "model": "",
+     "reasoningEffort": "medium",
+     "agentsStates": {}
+    },
+    "completedAtMs": 2
+   }
+  },
+  {
+   "method": "item/started",
+   "params": {
+    "threadId": "th-0001",
+    "turnId": "turn-0001",
+    "item": {
+     "type": "userMessage",
+     "id": "um-1",
+     "content": [
+      {
+       "type": "text",
+       "text": "[delegate update]\ndelegate quick finished: completed",
+       "text_elements": []
+      }
+     ]
+    },
+    "startedAtMs": 2
+   }
+  },
+  {
+   "method": "item/completed",
+   "params": {
+    "threadId": "th-0001",
+    "turnId": "turn-0001",
+    "item": {
+     "type": "userMessage",
+     "id": "um-1",
+     "content": [
+      {
+       "type": "text",
+       "text": "[delegate update]\ndelegate quick finished: completed",
+       "text_elements": []
+      }
+     ]
+    },
+    "completedAtMs": 2
+   }
+  },
+  {
+   "method": "turn/completed",
+   "params": {
+    "threadId": "th-0001",
+    "turn": {
+     "id": "turn-0001",
+     "items": [],
+     "itemsView": "notLoaded",
+     "status": "completed",
+     "error": null,
+     "startedAt": 1,
+     "completedAt": null,
+     "durationMs": null
+    }
+   }
+  }
+ ]
+}

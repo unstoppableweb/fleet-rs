@@ -1,0 +1,824 @@
+//! `GitRunner`: the single gate every git invocation in fleet passes through.
+//!
+//! * a global concurrency budget with priority classes,
+//! * a per-repository lock for mutating operations,
+//! * a fixed, non-interactive environment,
+//! * per-call timeouts that kill the whole process group,
+//! * counters ([`GitStats`]).
+
+use std::collections::HashMap;
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use parking_lot::Mutex;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::process::{Child, Command};
+
+use crate::error::{GitError, render_argv, stderr_excerpt};
+use crate::sem::{Permit, PrioritySemaphore};
+
+pub use crate::sem::Priority;
+
+/// Environment variables that would redirect git away from the repository
+/// we name; stripped from every spawn.
+const SCRUBBED_ENV: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_PREFIX",
+    "GIT_NAMESPACE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+];
+
+/// Static configuration of a [`GitRunner`].
+#[derive(Debug, Clone)]
+pub struct RunnerConfig {
+    /// Git executable.
+    pub git_bin: PathBuf,
+    /// Maximum concurrently running git processes (global).
+    pub max_concurrency: usize,
+    /// Timeout applied when a call sets none.
+    pub default_timeout: Duration,
+    /// Timeout for size-bound calls (checkout, clone, fetch, mirror seeding).
+    pub long_timeout: Duration,
+    /// Cap on captured stdout; exceeding it fails the call.
+    pub max_stdout: usize,
+    /// Allow git's filesystem monitor (`core.fsmonitor`). Off by default so
+    /// a thousand status calls never spawn a thousand fsmonitor daemons.
+    pub fsmonitor: bool,
+    /// Pass `-c core.hooksPath=/dev/null`: fleet-driven git operations never
+    /// run repository hooks.
+    pub disable_hooks: bool,
+    /// Ignore the system and global git configuration (`GIT_CONFIG_NOSYSTEM`,
+    /// `GIT_CONFIG_GLOBAL=/dev/null`). Off by default because credential
+    /// helpers, `url.<x>.insteadOf` and proxy/CA settings live there and
+    /// fetches need them; tests and hermetic deployments turn it on.
+    pub isolate_config: bool,
+    /// Extra environment for every spawn (applied last).
+    pub extra_env: Vec<(OsString, OsString)>,
+}
+
+impl Default for RunnerConfig {
+    fn default() -> Self {
+        let cpus = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
+        Self {
+            git_bin: PathBuf::from("git"),
+            max_concurrency: cpus.min(8),
+            default_timeout: Duration::from_secs(60),
+            long_timeout: Duration::from_secs(3600),
+            max_stdout: 128 * 1024 * 1024,
+            fsmonitor: false,
+            disable_hooks: true,
+            isolate_config: false,
+            extra_env: Vec::new(),
+        }
+    }
+}
+
+/// One git invocation. Build with [`GitCall::new`] and the chained setters.
+#[derive(Debug, Clone)]
+pub struct GitCall {
+    args: Vec<OsString>,
+    git_dir: Option<PathBuf>,
+    cwd: Option<PathBuf>,
+    priority: Priority,
+    timeout: Option<Duration>,
+    stdout_limit: Option<usize>,
+    stdout_overflow: StdoutOverflow,
+    check: bool,
+    stdin: Option<Vec<u8>>,
+    env: Vec<(OsString, OsString)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StdoutOverflow {
+    Error,
+    NulRecords,
+}
+
+impl GitCall {
+    /// A call with the given arguments (the part after `git`).
+    pub fn new<I, S>(args: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<OsString>,
+    {
+        Self {
+            args: args.into_iter().map(Into::into).collect(),
+            git_dir: None,
+            cwd: None,
+            priority: Priority::Background,
+            timeout: None,
+            stdout_limit: None,
+            stdout_overflow: StdoutOverflow::Error,
+            check: true,
+            stdin: None,
+            env: Vec::new(),
+        }
+    }
+
+    /// Sets an environment variable for this call only (applied after the
+    /// runner's fixed environment, before [`RunnerConfig::extra_env`]).
+    #[must_use]
+    pub fn env(mut self, key: impl Into<OsString>, value: impl Into<OsString>) -> Self {
+        self.env.push((key.into(), value.into()));
+        self
+    }
+
+    /// Appends one argument.
+    #[must_use]
+    pub fn arg(mut self, arg: impl Into<OsString>) -> Self {
+        self.args.push(arg.into());
+        self
+    }
+
+    /// Feeds these bytes to git's stdin (e.g. `update-ref --stdin`).
+    #[must_use]
+    pub fn stdin(mut self, input: Vec<u8>) -> Self {
+        self.stdin = Some(input);
+        self
+    }
+
+    /// Runs with `--git-dir=<dir>` (a bare mirror).
+    #[must_use]
+    pub fn git_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.git_dir = Some(dir.into());
+        self
+    }
+
+    /// Runs with this working directory.
+    #[must_use]
+    pub fn cwd(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.cwd = Some(dir.into());
+        self
+    }
+
+    /// Scheduling class (default [`Priority::Background`]).
+    #[must_use]
+    pub const fn priority(mut self, priority: Priority) -> Self {
+        self.priority = priority;
+        self
+    }
+
+    /// Overrides the runner's default timeout.
+    #[must_use]
+    pub const fn timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = Some(timeout);
+        self
+    }
+
+    /// Sets a smaller stdout limit for this call. Exceeding it returns
+    /// [`GitError::OutputTooLarge`], as for the runner's configured limit.
+    /// The effective limit is never larger than [`RunnerConfig::max_stdout`].
+    #[must_use]
+    pub const fn stdout_limit(mut self, limit: usize) -> Self {
+        self.stdout_limit = Some(limit);
+        self.stdout_overflow = StdoutOverflow::Error;
+        self
+    }
+
+    /// Bounds stdout to complete NUL-terminated records. If git writes beyond
+    /// `limit`, the runner kills the process group and returns the complete
+    /// records captured so far with [`GitOutput::stdout_capped`] set. The
+    /// effective limit is never larger than [`RunnerConfig::max_stdout`].
+    /// This is intended for listings where a bounded prefix is useful and safe
+    /// to parse. Dropping the call still uses the runner's process-group guard.
+    #[must_use]
+    pub const fn stdout_nul_records(mut self, limit: usize) -> Self {
+        self.stdout_limit = Some(limit);
+        self.stdout_overflow = StdoutOverflow::NulRecords;
+        self
+    }
+
+    /// When `false`, a non-zero exit is returned as `Ok` with its code
+    /// instead of [`GitError::Failed`].
+    #[must_use]
+    pub const fn check(mut self, check: bool) -> Self {
+        self.check = check;
+        self
+    }
+}
+
+/// What a finished git process produced.
+#[derive(Debug, Clone)]
+pub struct GitOutput {
+    /// Exit code (0 for success or a capped NUL-record listing; non-zero codes
+    /// are returned when the call used `check(false)`).
+    pub code: i32,
+    /// Captured stdout.
+    pub stdout: Vec<u8>,
+    /// Captured stderr (bounded at 1 MiB).
+    pub stderr: Vec<u8>,
+    /// True when a NUL-record-limited call was terminated after reaching its
+    /// stdout limit. The returned stdout ends at the last complete record.
+    pub stdout_capped: bool,
+}
+
+impl GitOutput {
+    /// Stdout as text, lossily decoded.
+    #[must_use]
+    pub fn stdout_lossy(&self) -> std::borrow::Cow<'_, str> {
+        String::from_utf8_lossy(&self.stdout)
+    }
+
+    /// Stdout as trimmed text, lossily decoded.
+    #[must_use]
+    pub fn stdout_trimmed(&self) -> String {
+        self.stdout_lossy().trim().to_owned()
+    }
+}
+
+/// Queue-wait statistics for one priority class.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WaitStats {
+    /// Calls that waited for a permit.
+    pub count: u64,
+    /// Sum of all waits.
+    pub total: Duration,
+    /// Longest single wait.
+    pub max: Duration,
+}
+
+impl WaitStats {
+    /// Mean wait, or zero when nothing waited.
+    #[must_use]
+    pub fn mean(&self) -> Duration {
+        u32::try_from(self.count).map_or(Duration::ZERO, |n| {
+            self.total.checked_div(n).unwrap_or_default()
+        })
+    }
+}
+
+/// Snapshot of runner counters.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GitStats {
+    /// Git processes spawned (successfully started).
+    pub spawned_total: u64,
+    /// Git processes running right now.
+    pub in_flight: u64,
+    /// High-water mark of `in_flight`.
+    pub peak_in_flight: u64,
+    /// Calls that returned an error (any cause).
+    pub failed_total: u64,
+    /// Calls killed by their timeout.
+    pub timed_out_total: u64,
+    /// Calls queued for a permit right now, per class.
+    pub queued: [usize; 3],
+    /// Permit wait statistics per class, indexed by [`Priority::index`].
+    pub waits: [WaitStats; 3],
+}
+
+impl GitStats {
+    /// Wait statistics for one class.
+    #[must_use]
+    pub const fn wait(&self, p: Priority) -> WaitStats {
+        self.waits[p.index()]
+    }
+}
+
+#[derive(Debug, Default)]
+struct Counters {
+    spawned: AtomicU64,
+    in_flight: AtomicU64,
+    peak: AtomicU64,
+    failed: AtomicU64,
+    timed_out: AtomicU64,
+    wait_count: [AtomicU64; 3],
+    wait_nanos: [AtomicU64; 3],
+    wait_max_nanos: [AtomicU64; 3],
+}
+
+#[derive(Debug)]
+struct Inner {
+    cfg: RunnerConfig,
+    sem: Arc<PrioritySemaphore>,
+    repo_locks: Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>,
+    counters: Counters,
+}
+
+/// Budgeted, prioritised, per-repo-serialised git executor. Cheap to clone.
+#[derive(Debug, Clone)]
+pub struct GitRunner {
+    inner: Arc<Inner>,
+}
+
+impl Default for GitRunner {
+    fn default() -> Self {
+        Self::new(RunnerConfig::default())
+    }
+}
+
+/// Exclusive right to mutate one repository; see [`GitRunner::lock_repo`].
+#[derive(Debug)]
+pub struct RepoGuard {
+    runner: GitRunner,
+    _guard: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl RepoGuard {
+    pub(crate) fn long_timeout(&self) -> Duration {
+        self.runner.config().long_timeout
+    }
+
+    /// Cancellation kills and reaps git before returning, so rollback can run
+    /// under the same repository lock without racing a live checkout.
+    pub(crate) async fn run_until(
+        &self,
+        call: GitCall,
+        cancelled: impl Future<Output = ()>,
+    ) -> Result<GitOutput, GitError> {
+        self.runner.exec_until(call, true, cancelled).await
+    }
+
+    /// Runs a mutating call while holding the repository lock.
+    pub async fn run(&self, call: GitCall) -> Result<GitOutput, GitError> {
+        self.runner.exec(call, true).await
+    }
+}
+
+/// Decrements `in_flight` when the spawn finishes, however it finishes.
+struct InFlight<'a>(&'a Counters);
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        self.0.in_flight.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+impl GitRunner {
+    /// Creates a runner.
+    #[must_use]
+    pub fn new(cfg: RunnerConfig) -> Self {
+        let sem = PrioritySemaphore::new(cfg.max_concurrency);
+        Self {
+            inner: Arc::new(Inner {
+                cfg,
+                sem,
+                repo_locks: Mutex::new(HashMap::new()),
+                counters: Counters::default(),
+            }),
+        }
+    }
+
+    /// The runner's configuration.
+    #[must_use]
+    pub fn config(&self) -> &RunnerConfig {
+        &self.inner.cfg
+    }
+
+    /// Runs a read-only call (`GIT_OPTIONAL_LOCKS=0`, no repo lock).
+    pub async fn run(&self, call: GitCall) -> Result<GitOutput, GitError> {
+        self.exec(call, false).await
+    }
+
+    /// Runs a mutating call, serialised with every other mutating call on
+    /// the same `repo` (the mirror path as the caller spells it; callers
+    /// must use one spelling per mirror).
+    pub async fn run_mut(&self, repo: &Path, call: GitCall) -> Result<GitOutput, GitError> {
+        let guard = self.lock_repo(repo).await;
+        guard.run(call).await
+    }
+
+    /// Runs a mutating call that relies on git's own file locking (ref
+    /// locks, `index.lock`) instead of the per-repository lock, and so never
+    /// queues behind, nor blocks, [`GitRunner::run_mut`] / [`GitRunner::lock_repo`]
+    /// callers. For long network-bound operations such as `fetch`, which would
+    /// otherwise stall every interactive `worktree add` for minutes.
+    pub async fn run_self_locking(&self, call: GitCall) -> Result<GitOutput, GitError> {
+        self.exec(call, true).await
+    }
+
+    /// Takes the mutating lock for `repo` so several steps can run as one
+    /// critical section. The lock is taken *before* a global permit, so a
+    /// call queued behind a busy repo never occupies budget.
+    pub async fn lock_repo(&self, repo: &Path) -> RepoGuard {
+        let lock = {
+            let mut locks = self.inner.repo_locks.lock();
+            if let Some(l) = locks.get(repo) {
+                Arc::clone(l)
+            } else {
+                let l = Arc::new(tokio::sync::Mutex::new(()));
+                locks.insert(repo.to_owned(), Arc::clone(&l));
+                l
+            }
+        };
+        RepoGuard {
+            runner: self.clone(),
+            _guard: lock.lock_owned().await,
+        }
+    }
+
+    /// Snapshot of the counters.
+    #[must_use]
+    pub fn stats(&self) -> GitStats {
+        let c = &self.inner.counters;
+        let mut waits = [WaitStats::default(); 3];
+        for (i, w) in waits.iter_mut().enumerate() {
+            *w = WaitStats {
+                count: c.wait_count[i].load(Ordering::Relaxed),
+                total: Duration::from_nanos(c.wait_nanos[i].load(Ordering::Relaxed)),
+                max: Duration::from_nanos(c.wait_max_nanos[i].load(Ordering::Relaxed)),
+            };
+        }
+        GitStats {
+            spawned_total: c.spawned.load(Ordering::Relaxed),
+            in_flight: c.in_flight.load(Ordering::Relaxed),
+            peak_in_flight: c.peak.load(Ordering::Relaxed),
+            failed_total: c.failed.load(Ordering::Relaxed),
+            timed_out_total: c.timed_out.load(Ordering::Relaxed),
+            queued: self.inner.sem.queued(),
+            waits,
+        }
+    }
+
+    async fn exec(&self, call: GitCall, mutating: bool) -> Result<GitOutput, GitError> {
+        self.exec_until(call, mutating, std::future::pending())
+            .await
+    }
+
+    async fn exec_until(
+        &self,
+        call: GitCall,
+        mutating: bool,
+        cancelled: impl Future<Output = ()>,
+    ) -> Result<GitOutput, GitError> {
+        // Process execution is cold; keep its buffers/select state out of
+        // every caller's future (notably daemon initialization).
+        let result = Box::pin(self.exec_inner(&call, mutating, cancelled)).await;
+        if result.is_err() {
+            self.inner.counters.failed.fetch_add(1, Ordering::Relaxed);
+        }
+        result
+    }
+
+    async fn acquire(&self, priority: Priority) -> Permit {
+        let started = Instant::now();
+        let permit = self.inner.sem.acquire(priority).await;
+        let waited = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        let c = &self.inner.counters;
+        let i = priority.index();
+        c.wait_count[i].fetch_add(1, Ordering::Relaxed);
+        c.wait_nanos[i].fetch_add(waited, Ordering::Relaxed);
+        c.wait_max_nanos[i].fetch_max(waited, Ordering::Relaxed);
+        permit
+    }
+
+    fn command(&self, call: &GitCall, mutating: bool) -> Command {
+        let cfg = &self.inner.cfg;
+        let mut cmd = Command::new(&cfg.git_bin);
+        if !cfg.fsmonitor {
+            cmd.arg("-c").arg("core.fsmonitor=false");
+        }
+        if cfg.disable_hooks {
+            cmd.arg("-c").arg("core.hooksPath=/dev/null");
+        }
+        if let Some(dir) = &call.git_dir {
+            let mut arg = OsString::from("--git-dir=");
+            arg.push(dir);
+            cmd.arg(arg);
+        }
+        cmd.args(&call.args);
+        if let Some(cwd) = &call.cwd {
+            cmd.current_dir(cwd);
+        }
+        for var in SCRUBBED_ENV {
+            cmd.env_remove(var);
+        }
+        cmd.env("GIT_TERMINAL_PROMPT", "0")
+            .env("GCM_INTERACTIVE", "never")
+            .env("GIT_PAGER", "cat")
+            .env("GIT_EDITOR", "true")
+            .env("LC_ALL", "C");
+        if !mutating {
+            cmd.env("GIT_OPTIONAL_LOCKS", "0");
+        }
+        if cfg.isolate_config {
+            cmd.env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null");
+        }
+        for (k, v) in &call.env {
+            cmd.env(k, v);
+        }
+        for (k, v) in &cfg.extra_env {
+            cmd.env(k, v);
+        }
+        cmd.stdin(if call.stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+        #[cfg(unix)]
+        cmd.process_group(0);
+        cmd
+    }
+
+    fn argv(call: &GitCall) -> String {
+        let mut parts: Vec<&OsStr> = Vec::with_capacity(call.args.len() + 1);
+        let dir_arg;
+        if let Some(d) = &call.git_dir {
+            dir_arg = {
+                let mut s = OsString::from("--git-dir=");
+                s.push(d);
+                s
+            };
+            parts.push(&dir_arg);
+        }
+        parts.extend(call.args.iter().map(OsString::as_os_str));
+        render_argv(parts)
+    }
+
+    async fn exec_inner(
+        &self,
+        call: &GitCall,
+        mutating: bool,
+        cancelled: impl Future<Output = ()>,
+    ) -> Result<GitOutput, GitError> {
+        let cfg = &self.inner.cfg;
+        let c = &self.inner.counters;
+        let timeout = call.timeout.unwrap_or(cfg.default_timeout);
+
+        tokio::pin!(cancelled);
+        let cancellation_error =
+            || GitError::io("git call cancelled", std::io::ErrorKind::Interrupted.into());
+        let _permit = tokio::select! {
+            biased;
+            () = &mut cancelled => return Err(cancellation_error()),
+            permit = self.acquire(call.priority) => permit,
+        };
+
+        let mut child = self
+            .command(call, mutating)
+            .spawn()
+            .map_err(|source| GitError::Spawn {
+                argv: Self::argv(call),
+                source,
+            })?;
+        c.spawned.fetch_add(1, Ordering::Relaxed);
+        let now = c.in_flight.fetch_add(1, Ordering::Relaxed) + 1;
+        c.peak.fetch_max(now, Ordering::Relaxed);
+        let _in_flight = InFlight(c);
+        let pid = child.id();
+        // Declared after `child`, so it drops first: a caller that gives up
+        // (a cancelled clone, a dropped request) takes the whole process
+        // group down, not just git.
+        let mut group = GroupGuard::new(pid);
+
+        let stdout_limit = call
+            .stdout_limit
+            .unwrap_or(cfg.max_stdout)
+            .min(cfg.max_stdout);
+        let driven = tokio::select! {
+            biased;
+            () = &mut cancelled => {
+                let _ = kill_tree(&mut child, pid).await;
+                group.disarm();
+                return Err(cancellation_error());
+            }
+            driven = tokio::time::timeout(
+            timeout,
+            drive(
+                &mut child,
+                pid,
+                stdout_limit,
+                call.stdout_overflow,
+                call.stdin.as_deref(),
+            ),
+        ) => driven,
+        };
+        // Past this point the outcome is handled explicitly below.
+        group.disarm();
+        let driven = match driven {
+            Ok(r) => r,
+            Err(_elapsed) => {
+                let _ = kill_tree(&mut child, pid).await;
+                c.timed_out.fetch_add(1, Ordering::Relaxed);
+                let argv = Self::argv(call);
+                tracing::warn!(?timeout, "git call timed out; killed");
+                tracing::debug!(%argv, "git timeout details");
+                return Err(GitError::Timeout { argv, timeout });
+            }
+        };
+        let driven = match driven {
+            Ok(d) => d,
+            Err(source) => {
+                let _ = kill_tree(&mut child, pid).await;
+                return Err(GitError::Pipe {
+                    argv: Self::argv(call),
+                    source,
+                });
+            }
+        };
+        if driven.stdout_overflow && call.stdout_overflow == StdoutOverflow::Error {
+            return Err(GitError::OutputTooLarge {
+                argv: Self::argv(call),
+                limit: stdout_limit,
+            });
+        }
+        let code = driven.status.code();
+        if driven.status.success() || driven.stdout_capped || (!call.check && code.is_some()) {
+            return Ok(GitOutput {
+                code: if driven.stdout_capped {
+                    0
+                } else {
+                    code.unwrap_or(0)
+                },
+                stdout: driven.stdout,
+                stderr: driven.stderr,
+                stdout_capped: driven.stdout_capped,
+            });
+        }
+        Err(GitError::Failed {
+            argv: Self::argv(call),
+            code,
+            stderr: stderr_excerpt(&driven.stderr),
+        })
+    }
+}
+
+/// Kills git's process group when dropped while still armed.
+///
+/// `kill_on_drop` reaches only git's own pid, so the helpers it started
+/// (`git-remote-https`, `index-pack`, ssh, hooks) would outlive a cancelled
+/// call. Armed from spawn until the call has run to a result; dropped armed
+/// means the future was dropped mid-call. The leader has not been reaped
+/// then, so its pid (the group id) cannot have been reused.
+struct GroupGuard {
+    #[cfg(unix)]
+    pgid: Option<rustix::process::Pid>,
+}
+
+impl GroupGuard {
+    fn new(pid: Option<u32>) -> Self {
+        #[cfg(unix)]
+        {
+            Self {
+                pgid: pid
+                    .and_then(|p| i32::try_from(p).ok())
+                    .and_then(rustix::process::Pid::from_raw),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = pid;
+            Self {}
+        }
+    }
+
+    fn disarm(&mut self) {
+        #[cfg(unix)]
+        {
+            self.pgid = None;
+        }
+    }
+}
+
+impl Drop for GroupGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(pgid) = self.pgid {
+            let _ = rustix::process::kill_process_group(pgid, rustix::process::Signal::KILL);
+        }
+    }
+}
+
+struct Driven {
+    status: std::process::ExitStatus,
+    stdout: Vec<u8>,
+    stdout_overflow: bool,
+    stdout_capped: bool,
+    stderr: Vec<u8>,
+}
+
+const STDERR_CAP: usize = 1024 * 1024;
+
+/// Keeps at most `cap` bytes, reading to EOF unless a bounded-record call
+/// signals that the process group must stop.
+async fn read_capped<R: AsyncRead + Unpin>(
+    mut r: R,
+    cap: usize,
+    kill_on_overflow: Option<tokio::sync::oneshot::Sender<()>>,
+) -> std::io::Result<(Vec<u8>, bool, bool)> {
+    let mut buf = Vec::with_capacity(cap.min(8 * 1024));
+    let mut chunk = vec![0u8; 16 * 1024]; // heap: keeps the future small
+    let mut overflow = false;
+    let mut kill_on_overflow = kill_on_overflow;
+    loop {
+        let n = r.read(&mut chunk).await?;
+        if n == 0 {
+            return Ok((buf, overflow, false));
+        }
+        let room = cap.saturating_sub(buf.len());
+        if n > room {
+            overflow = true;
+        }
+        buf.extend_from_slice(&chunk[..n.min(room)]);
+        if overflow && kill_on_overflow.is_some() {
+            if let Some(end) = buf.iter().rposition(|&byte| byte == 0).map(|i| i + 1) {
+                buf.truncate(end);
+            } else {
+                buf.clear();
+            }
+            if let Some(kill) = kill_on_overflow.take() {
+                let _ = kill.send(());
+            }
+            return Ok((buf, true, true));
+        }
+    }
+}
+
+/// Collects stdout, stderr and the exit status concurrently.
+async fn drive(
+    child: &mut Child,
+    pid: Option<u32>,
+    max_stdout: usize,
+    stdout_overflow: StdoutOverflow,
+    input: Option<&[u8]>,
+) -> std::io::Result<Driven> {
+    let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
+        return Err(std::io::Error::other("git pipes were not captured"));
+    };
+    let mut stdin = child.stdin.take();
+    let (kill_tx, kill_rx) = tokio::sync::oneshot::channel();
+    let kill_rx = (stdout_overflow == StdoutOverflow::NulRecords).then_some(kill_rx);
+    let feed = async {
+        if let (Some(mut pipe), Some(bytes)) = (stdin.take(), input) {
+            // A git that exits early closes the pipe; its status tells the story.
+            let _ = pipe.write_all(bytes).await;
+        }
+    };
+    let wait = async {
+        if let Some(mut kill_rx) = kill_rx {
+            tokio::select! {
+                status = child.wait() => {
+                    let status = status?;
+                    match kill_rx.await {
+                        Ok(()) => kill_tree(child, pid).await.map(|_| status),
+                        Err(_) => Ok(status),
+                    }
+                },
+                kill = &mut kill_rx => {
+                    if kill.is_ok() {
+                        kill_tree(child, pid).await
+                    } else {
+                        child.wait().await
+                    }
+                },
+            }
+        } else {
+            child.wait().await
+        }
+    };
+    let (out, err, status, ()) = tokio::join!(
+        read_capped(
+            stdout,
+            max_stdout,
+            (stdout_overflow == StdoutOverflow::NulRecords).then_some(kill_tx),
+        ),
+        read_capped(stderr, STDERR_CAP, None),
+        wait,
+        feed
+    );
+    let (stdout, stdout_overflow, stdout_capped) = out?;
+    let (stderr, _, _) = err?;
+    Ok(Driven {
+        status: status?,
+        stdout,
+        stdout_overflow,
+        stdout_capped,
+        stderr,
+    })
+}
+
+/// Kills git and everything in its process group, then reaps it.
+async fn kill_tree(
+    child: &mut Child,
+    pid: Option<u32>,
+) -> std::io::Result<std::process::ExitStatus> {
+    kill_process_group(pid);
+    let _ = child.start_kill();
+    child.wait().await
+}
+
+fn kill_process_group(pid: Option<u32>) {
+    #[cfg(unix)]
+    if let Some(pgid) = pid
+        .and_then(|p| i32::try_from(p).ok())
+        .and_then(rustix::process::Pid::from_raw)
+    {
+        // The child leads its own group (`process_group(0)`), so this takes
+        // out ssh / remote helpers / hooks it started too. Failure means the
+        // group is already gone.
+        let _ = rustix::process::kill_process_group(pgid, rustix::process::Signal::KILL);
+    }
+    #[cfg(not(unix))]
+    let _ = pid;
+}

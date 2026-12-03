@@ -1,0 +1,3006 @@
+//! Dynamic per-session plugins (6.3), end to end through `Kernel` with a
+//! recording wrapper around the fake harness: what the harness is opened
+//! with, what it is switched to, and what it can see on disk at the moment
+//! each turn starts.
+
+#![expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "integration tests: a failed step should panic with its message"
+)]
+
+use crate::test_tempdir as tempfile;
+
+use crate::wait;
+
+use wait::turn_ended;
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use fleet_core::event::{EventKind, TurnInput};
+use fleet_core::model::{HarnessKind, HarnessRef, ProjectSource, Session, SessionState};
+use fleet_core::plugins::{
+    CatalogEffect, MAX_USAGE_SESSIONS, MarketplacePreview, PluginEntry, PluginPatch,
+    PluginSelection, PluginSource, SelectionRecord, SessionPluginsInfo, SkillRef,
+};
+use fleet_core::{Capabilities, ProjectId, RequestId, SessionId, TurnId};
+use fleet_daemon::bus::{Delivery, Subscription};
+use fleet_daemon::config::Limits;
+use fleet_daemon::ctx::RequestCtx;
+use fleet_daemon::plugins::SelectionChange;
+use fleet_daemon::{DaemonConfig, DriverRegistry, Kernel, Paths, ServiceError};
+use fleet_harness::fake::FakeDriver;
+use fleet_harness::{
+    CloseMode, EventSink, HarnessDriver, HarnessError, HarnessSession, McpServerSpec, McpTransport,
+    PluginSet, SessionSpec,
+};
+use fleet_proc::Supervisor;
+use fleet_protocol::error::ErrorCode;
+use fleet_protocol::event::{EventBody, SubscriptionFilter};
+use fleet_protocol::request::CreateSession;
+use parking_lot::Mutex;
+use tempfile::TempDir;
+
+const WAIT: Duration = Duration::from_secs(20);
+const CODEWORD: &str = "fleet-codeword";
+const SLOW: &str = "fake:chunks=40,interval_ms=25";
+
+fn fixtures() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../fleet-plugins/tests/fixtures")
+}
+
+fn codeword_dir(layout: &str) -> PathBuf {
+    fixtures().join("codeword").join(layout)
+}
+
+// ---- the recording harness ---------------------------------------------------
+
+/// What a session's plugin roots look like on disk: `plugin:skill` for every
+/// skill directory and command file visible through the roots right now.
+fn view_of(roots: &[PathBuf]) -> Vec<String> {
+    let mut out = Vec::new();
+    for root in roots {
+        let manifest = [".claude-plugin/plugin.json", ".codex-plugin/plugin.json"]
+            .iter()
+            .find_map(|m| std::fs::read(root.join(m)).ok());
+        let name = manifest
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+            .and_then(|v| v["name"].as_str().map(str::to_owned))
+            .unwrap_or_else(|| "?".to_owned());
+        for (dir, files) in [("skills", false), ("commands", true)] {
+            if let Ok(entries) = std::fs::read_dir(root.join(dir)) {
+                for entry in entries.flatten() {
+                    let n = entry.file_name().to_string_lossy().into_owned();
+                    let n = if files {
+                        n.trim_end_matches(".md").to_owned()
+                    } else {
+                        n
+                    };
+                    out.push(format!("{name}:{n}"));
+                }
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+#[derive(Debug, Clone)]
+struct OpenRec {
+    roots: Vec<PathBuf>,
+    fingerprint: Option<String>,
+    mcp: Vec<McpServerSpec>,
+    resumed: bool,
+    view: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+struct ApplyRec {
+    set: PluginSet,
+}
+
+#[derive(Debug, Clone)]
+struct TurnRec {
+    view: Vec<String>,
+}
+
+#[derive(Debug, Default)]
+struct LogInner {
+    opens: Vec<OpenRec>,
+    applies: Vec<ApplyRec>,
+    turns: Vec<TurnRec>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct Log(Arc<Mutex<LogInner>>);
+
+impl Log {
+    fn opens(&self) -> Vec<OpenRec> {
+        self.0.lock().opens.clone()
+    }
+    fn applies(&self) -> Vec<ApplyRec> {
+        self.0.lock().applies.clone()
+    }
+    fn turns(&self) -> Vec<TurnRec> {
+        self.0.lock().turns.clone()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Switch {
+    /// `apply_plugins` succeeds in place.
+    InPlace,
+    /// `apply_plugins` is unsupported: the daemon must restart + resume.
+    Restart,
+}
+
+struct RecDriver {
+    inner: FakeDriver,
+    log: Log,
+    kind: HarnessKind,
+    switch: Switch,
+    plugins: bool,
+}
+
+#[async_trait]
+impl HarnessDriver for RecDriver {
+    fn kind(&self) -> HarnessKind {
+        self.kind
+    }
+
+    fn capabilities(&self, agent: Option<&str>) -> Capabilities {
+        Capabilities {
+            plugins: self.plugins,
+            ..self.inner.capabilities(agent)
+        }
+    }
+
+    async fn open(
+        &self,
+        spec: SessionSpec,
+        sink: EventSink,
+    ) -> Result<Arc<dyn HarnessSession>, HarnessError> {
+        self.log.0.lock().opens.push(OpenRec {
+            roots: spec.plugin_roots.clone(),
+            fingerprint: spec.plugin_fingerprint.clone(),
+            mcp: spec.mcp_servers.clone(),
+            resumed: spec.resume.is_some(),
+            view: view_of(&spec.plugin_roots),
+        });
+        let roots = Mutex::new(spec.plugin_roots.clone());
+        let inner = self.inner.open(spec, sink).await?;
+        Ok(Arc::new(RecSession {
+            inner,
+            roots,
+            log: self.log.clone(),
+            switch: self.switch,
+        }))
+    }
+}
+
+#[derive(Debug)]
+struct RecSession {
+    inner: Arc<dyn HarnessSession>,
+    roots: Mutex<Vec<PathBuf>>,
+    log: Log,
+    switch: Switch,
+}
+
+#[async_trait]
+impl HarnessSession for RecSession {
+    fn native_ref(&self) -> fleet_core::model::NativeRef {
+        self.inner.native_ref()
+    }
+
+    async fn start_turn(&self, turn: TurnId, input: TurnInput) -> Result<(), HarnessError> {
+        let view = view_of(&self.roots.lock());
+        self.log.0.lock().turns.push(TurnRec { view });
+        self.inner.start_turn(turn, input).await
+    }
+
+    async fn interrupt(&self) -> Result<(), HarnessError> {
+        self.inner.interrupt().await
+    }
+
+    async fn respond(
+        &self,
+        request: RequestId,
+        decision: fleet_core::event::Decision,
+    ) -> Result<(), HarnessError> {
+        self.inner.respond(request, decision).await
+    }
+
+    async fn apply_plugins(&self, set: PluginSet) -> Result<(), HarnessError> {
+        if self.switch == Switch::Restart {
+            return Err(HarnessError::Unsupported("apply_plugins"));
+        }
+        self.log
+            .0
+            .lock()
+            .applies
+            .push(ApplyRec { set: set.clone() });
+        *self.roots.lock() = set.roots;
+        Ok(())
+    }
+
+    async fn close(&self, mode: CloseMode) -> Result<fleet_core::model::NativeRef, HarnessError> {
+        self.inner.close(mode).await
+    }
+}
+
+// ---- rig --------------------------------------------------------------------
+
+fn git(dir: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .args([
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .expect("run git");
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+struct Rig {
+    kernel: Arc<Kernel>,
+    log: Log,
+    home: PathBuf,
+    cwd: PathBuf,
+    config: DaemonConfig,
+    _tmp: TempDir,
+}
+
+struct Options {
+    kind: HarnessKind,
+    switch: Switch,
+    plugins: bool,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            kind: HarnessKind::Fake,
+            switch: Switch::InPlace,
+            plugins: true,
+        }
+    }
+}
+
+fn registry(log: &Log, o: &Options) -> DriverRegistry {
+    DriverRegistry::new().with(Arc::new(RecDriver {
+        inner: FakeDriver::default(),
+        log: log.clone(),
+        kind: o.kind,
+        switch: o.switch,
+        plugins: o.plugins,
+    }))
+}
+
+async fn rig_with(o: Options) -> Rig {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let cwd = root.join("work");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let home = root.join("fleet");
+    let config = DaemonConfig {
+        limits: Limits {
+            idle_park_after: Duration::from_hours(1),
+            ..Limits::default()
+        }
+        .into(),
+        fetch_interval: Duration::from_hours(24),
+        ..DaemonConfig::default()
+    };
+    let log = Log::default();
+    let kernel = fleet_daemon::test_support::open(
+        Paths::new(&home),
+        config.clone(),
+        registry(&log, &o),
+        Supervisor::new(),
+    )
+    .await
+    .expect("kernel opens");
+    Rig {
+        kernel,
+        log,
+        home,
+        cwd,
+        config,
+        _tmp: tmp,
+    }
+}
+
+async fn rig() -> Rig {
+    rig_with(Options::default()).await
+}
+
+impl Rig {
+    fn req(&self, agent: &str, plugins: Option<Vec<&str>>, off: &[&str]) -> CreateSession {
+        CreateSession {
+            speed: None,
+            harness: HarnessRef {
+                kind: HarnessKind::Fake,
+                agent: Some(agent.into()),
+            },
+            worktree: None,
+            cwd: Some(self.cwd.clone()),
+            model: None,
+            permission_mode: None,
+            endpoint: None,
+            title: None,
+            no_endpoint: false,
+            reasoning_effort: None,
+            plugins: plugins.map(|p| p.into_iter().map(Into::into).collect()),
+            mcp_servers: None,
+            disabled_skills: off
+                .iter()
+                .map(|s| s.parse().expect("plugin:skill"))
+                .collect(),
+            initial_prompt: None,
+        }
+    }
+
+    async fn add(&self, layout: &str) -> PluginEntry {
+        self.kernel
+            .deps
+            .plugins
+            .add(PluginSource::Path {
+                path: codeword_dir(layout),
+                root: None,
+            })
+            .await
+            .expect("add plugin")
+            .0
+    }
+
+    async fn create(&self, plugins: Option<Vec<&str>>, off: &[&str]) -> Session {
+        self.kernel
+            .sessions
+            .create(&RequestCtx::internal(), self.req("fake", plugins, off))
+            .await
+            .expect("create")
+    }
+
+    async fn create_slow(&self, plugins: Option<Vec<&str>>, off: &[&str]) -> Session {
+        self.kernel
+            .sessions
+            .create(&RequestCtx::internal(), self.req(SLOW, plugins, off))
+            .await
+            .expect("create")
+    }
+
+    async fn send(&self, id: SessionId) -> Result<TurnId, ServiceError> {
+        self.kernel
+            .sessions
+            .send_turn(&RequestCtx::internal(), id, TurnInput::text("hi"))
+            .await
+    }
+
+    async fn info(&self, id: SessionId) -> SessionPluginsInfo {
+        self.kernel
+            .sessions
+            .plugins(id)
+            .await
+            .expect("plugins info")
+    }
+
+    async fn patch(&self, id: SessionId, patch: PluginPatch) -> SessionPluginsInfo {
+        self.kernel
+            .sessions
+            .change_plugins(id, SelectionChange::Patch(patch))
+            .await
+            .expect("change plugins")
+    }
+
+    async fn state(&self, id: SessionId) -> SessionState {
+        self.kernel.sessions.get(id).await.unwrap().state
+    }
+
+    async fn wait_idle(&self, id: SessionId) {
+        let start = Instant::now();
+        loop {
+            if self.state(id).await == SessionState::Idle {
+                return;
+            }
+            assert!(start.elapsed() < WAIT, "timed out waiting for idle");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    async fn wait_running(&self, id: SessionId) {
+        let start = Instant::now();
+        while !matches!(self.state(id).await, SessionState::Running { .. }) {
+            assert!(
+                start.elapsed() < WAIT,
+                "timed out waiting for a running turn"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// Sends a turn and waits for the session to be idle again.
+    async fn turn(&self, id: SessionId) {
+        let turn = self.send(id).await.expect("send");
+        turn_ended(&self.kernel, id, turn).await;
+        self.wait_idle(id).await;
+    }
+
+    fn subscribe(&self) -> Subscription {
+        self.kernel
+            .bus()
+            .subscribe(SubscriptionFilter::default(), None)
+            .expect("subscribe")
+    }
+}
+
+async fn next_body(sub: &mut Subscription) -> EventBody {
+    loop {
+        let delivery = tokio::time::timeout(WAIT, sub.next())
+            .await
+            .expect("timed out waiting for an event")
+            .expect("bus closed");
+        match delivery {
+            Delivery::Event(e) => return (*e.body).clone(),
+            Delivery::Deltas { .. } => {}
+            Delivery::Lagged => panic!("subscription lagged"),
+        }
+    }
+}
+
+async fn until(sub: &mut Subscription, mut pred: impl FnMut(&EventBody) -> bool) -> Vec<EventBody> {
+    let mut out = Vec::new();
+    loop {
+        let body = next_body(sub).await;
+        let done = pred(&body);
+        out.push(body);
+        if done {
+            return out;
+        }
+    }
+}
+
+fn notice_code(body: &EventBody) -> Option<&str> {
+    match body {
+        EventBody::Session { event, .. } => match &event.kind {
+            EventKind::Notice { notice } => Some(notice.code.as_str()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn names(view: &[String]) -> Vec<&str> {
+    view.iter().map(String::as_str).collect()
+}
+
+fn sel(enabled: &[&str], off: &[&str]) -> PluginSelection {
+    let mut s = PluginSelection {
+        enabled: enabled.iter().map(|p| (*p).into()).collect(),
+        disabled_skills: off.iter().map(|s| s.parse().unwrap()).collect(),
+        ..Default::default()
+    };
+    s.normalize();
+    s
+}
+
+const ALL: [&str; 4] = [
+    "fleet-codeword:codeword-alpha",
+    "fleet-codeword:codeword-beta",
+    "fleet-codeword:codeword-cmd",
+    "fleet-codeword:codeword-gamma",
+];
+
+// ---- catalog ------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_layout_ingests_into_the_catalog_with_its_inventory() {
+    let rig = rig().await;
+    for (layout, has_command) in [("claude", true), ("codex", false), ("source", true)] {
+        let entry = rig.add(layout).await;
+        assert_eq!(entry.name, CODEWORD, "{layout}");
+        assert_eq!(entry.version.as_deref(), Some("1.0.0"));
+        let skills: Vec<_> = entry
+            .inventory
+            .skills
+            .iter()
+            .map(|m| m.name.as_str())
+            .collect();
+        assert_eq!(
+            skills,
+            ["codeword-alpha", "codeword-beta", "codeword-gamma"],
+            "{layout}"
+        );
+        assert_eq!(
+            entry.inventory.commands.len(),
+            usize::from(has_command),
+            "{layout}"
+        );
+        assert_eq!(entry.inventory.mcp_servers.len(), 1, "{layout}");
+        assert_eq!(entry.inventory.mcp_servers[0].transport, "stdio");
+        // The catalog never exposes MCP commands, env or headers.
+        let json = serde_json::to_string(&entry).unwrap();
+        assert!(!json.contains("s3cr3t"), "{layout}");
+    }
+    // Same name: one entry, replaced.
+    let list = rig.kernel.deps.plugins.list().await.unwrap();
+    assert_eq!(list.len(), 2);
+    assert_eq!(list[0].layouts.len(), 1, "the last add (source) wins");
+
+    let ud = rig
+        .kernel
+        .deps
+        .plugins
+        .add(PluginSource::Path {
+            path: fixtures().join("agent-plugins/claude-plugins/ud-perf"),
+            root: None,
+        })
+        .await
+        .unwrap()
+        .0;
+    assert_eq!(ud.name, "ud-perf");
+    assert!(
+        ud.inventory
+            .skills
+            .iter()
+            .any(|s| s.name == "react-memory-patterns")
+    );
+    assert_eq!(rig.kernel.deps.plugins.list().await.unwrap().len(), 3);
+    rig.kernel.deps.plugins.remove("ud-perf").await.unwrap();
+    assert_eq!(rig.kernel.deps.plugins.list().await.unwrap().len(), 2);
+    assert!(rig.kernel.deps.plugins.get("ud-perf").await.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_agy_selection_is_materialized_only_for_antigravity() {
+    let rig = rig_with(Options {
+        kind: HarnessKind::Acp,
+        ..Options::default()
+    })
+    .await;
+    rig.add("claude").await;
+    let marketplace = rig.home.join("marketplace");
+    let native = marketplace.join("plugins/native");
+    std::fs::create_dir_all(native.join(".antigravity-plugin")).unwrap();
+    std::fs::create_dir_all(native.join("skills/upper")).unwrap();
+    std::fs::create_dir_all(native.join("skills/lower")).unwrap();
+    std::fs::write(
+        native.join(".antigravity-plugin/plugin.json"),
+        r#"{"name":"native","skills":["skills/upper","skills/lower"],"mcpServers":{"native":{"command":"synthetic-missing-command"}}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        native.join("skills/upper/SKILL.md"),
+        "---\nname: upper\n---\n",
+    )
+    .unwrap();
+    std::fs::write(
+        native.join("skills/lower/skill.md"),
+        "---\nname: lower\n---\n",
+    )
+    .unwrap();
+    let preview = rig
+        .kernel
+        .deps
+        .plugins
+        .preview_marketplace(path_source(&marketplace))
+        .await
+        .unwrap();
+    assert_eq!(effects(&preview), [("native", CatalogEffect::New)]);
+    let json = serde_json::to_value(&preview.plugins[0]).unwrap();
+    assert_eq!(json["layouts"], serde_json::json!([]));
+    assert_eq!(json["agy_layout"], true);
+    let (entry, _) = rig
+        .kernel
+        .deps
+        .plugins
+        .add(path_source(&native))
+        .await
+        .unwrap();
+    let json = serde_json::to_value(&entry).unwrap();
+    assert_eq!(json["layouts"], serde_json::json!([]));
+    assert_eq!(json["agy_layout"], true);
+    assert_eq!(rig.kernel.deps.plugins.get("native").await.unwrap(), entry);
+    assert_eq!(entry.inventory.skills[0].name, "lower");
+    assert_eq!(json["inventory"]["mcp_servers"], serde_json::json!([]));
+
+    let create = |agent| {
+        let mut req = rig.req(agent, Some(vec![CODEWORD, "native"]), &[]);
+        req.harness.kind = HarnessKind::Acp;
+        req
+    };
+    let session = rig
+        .kernel
+        .sessions
+        .create(&RequestCtx::internal(), create("antigravity"))
+        .await
+        .unwrap();
+    rig.kernel
+        .sessions
+        .create(&RequestCtx::internal(), create("claude-acp"))
+        .await
+        .unwrap();
+    let opens = rig.log.opens();
+    assert_eq!(opens[0].roots.len(), 2);
+    assert!(
+        opens[0]
+            .roots
+            .iter()
+            .any(|root| root.join("skills/lower/skill.md").is_file())
+    );
+    assert!(
+        opens[0]
+            .mcp
+            .iter()
+            .all(|server| server.name != "plugin-native--native")
+    );
+    assert_eq!(opens[1].roots.len(), 1);
+    assert_eq!(names(&opens[1].view), ALL);
+
+    rig.patch(
+        session.id,
+        PluginPatch {
+            disable_skills: vec![SkillRef::new("native", "lower")],
+            ..PluginPatch::default()
+        },
+    )
+    .await;
+    rig.turn(session.id).await;
+    let applies = rig.log.applies();
+    let roots = &applies[0].set.roots;
+    assert_eq!(roots.len(), 2);
+    let native = roots
+        .iter()
+        .find(|root| root.join(".antigravity-plugin/plugin.json").is_file())
+        .unwrap();
+    assert!(native.join("skills/upper/SKILL.md").is_file());
+    assert!(!native.join("skills/lower").exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn invalid_native_candidate_does_not_hide_a_top_level_plugin() {
+    let rig = rig().await;
+    let marketplace = rig.home.join("marketplace");
+    let broken = marketplace.join("plugins/broken");
+    let native = marketplace.join("plugins/native");
+    let top = marketplace.join("top/.claude-plugin");
+    std::fs::create_dir_all(&broken).unwrap();
+    std::fs::create_dir_all(&native).unwrap();
+    std::fs::create_dir_all(&top).unwrap();
+    std::fs::write(broken.join("plugin.json"), "{}").unwrap();
+    std::fs::write(native.join("plugin.json"), r#"{"name":"native"}"#).unwrap();
+    std::fs::write(top.join("plugin.json"), r#"{"name":"top"}"#).unwrap();
+    let preview = rig
+        .kernel
+        .deps
+        .plugins
+        .preview_marketplace(path_source(&marketplace))
+        .await
+        .unwrap();
+    assert_eq!(
+        effects(&preview),
+        [("top", CatalogEffect::New), ("native", CatalogEffect::New)]
+    );
+    assert_eq!(preview.skipped[0].path, "plugins/broken");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn marketplace_name_collisions_leave_the_recorded_entry_unchanged() {
+    let rig = rig().await;
+    let plugins = &rig.kernel.deps.plugins;
+    for (market, other) in [
+        ("mixed-native", "plugins/other/plugin.json"),
+        (
+            "mixed-legacy",
+            "codex-plugins/other/.codex-plugin/plugin.json",
+        ),
+    ] {
+        let marketplace = rig.home.join(market);
+        let chosen = marketplace.join("claude-plugins/chosen");
+        let chosen_manifest = chosen.join(".claude-plugin/plugin.json");
+        let other_manifest = marketplace.join(other);
+        for (manifest, description) in [(&chosen_manifest, "chosen"), (&other_manifest, "other")] {
+            std::fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+            std::fs::write(
+                manifest,
+                serde_json::json!({"name": market, "description": description}).to_string(),
+            )
+            .unwrap();
+        }
+        let (recorded, _) = plugins.add(path_source(&chosen)).await.unwrap();
+        for only in [vec![], vec![market.into()]] {
+            let result = plugins
+                .add_marketplace(path_source(&marketplace), &only)
+                .await;
+            assert_eq!(plugins.get(market).await.unwrap(), recorded);
+            let error = result.expect_err("the add must report the collision");
+            assert!(error.message.contains("more than one"), "{error:?}");
+            assert!(error.message.contains(market), "{error:?}");
+        }
+        let preview = plugins
+            .preview_marketplace(path_source(&marketplace))
+            .await
+            .unwrap();
+        assert_eq!(effects(&preview), []);
+        assert_eq!(preview.skipped.len(), 2);
+        assert!(
+            preview
+                .skipped
+                .iter()
+                .all(|item| item.reason.contains("more than one"))
+        );
+
+        plugins.remove(market).await.unwrap();
+        let unrecorded = plugins
+            .preview_marketplace(path_source(&marketplace))
+            .await
+            .unwrap();
+        assert_eq!(unrecorded.plugins.len(), 0);
+        assert_eq!(unrecorded.skipped.len(), 2);
+        assert!(
+            plugins
+                .add_marketplace(path_source(&marketplace), &[])
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            plugins.get(market).await.unwrap_err().code,
+            ErrorCode::NotFound
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn marketplace_discovery_includes_top_level_native_plugins() {
+    let rig = rig().await;
+    let plugins = &rig.kernel.deps.plugins;
+    for (market, other, manifest) in [
+        (
+            "source",
+            "plugins/source/plugin.yaml",
+            "name: source\nversion: 1.0.0\n",
+        ),
+        (
+            "explicit",
+            "entries/explicit/.claude-plugin/plugin.json",
+            r#"{"name":"explicit"}"#,
+        ),
+        (
+            "claude",
+            "claude-plugins/claude/.claude-plugin/plugin.json",
+            r#"{"name":"claude"}"#,
+        ),
+        (
+            "codex",
+            "codex-plugins/codex/.codex-plugin/plugin.json",
+            r#"{"name":"codex"}"#,
+        ),
+    ] {
+        let marketplace = rig.home.join(market);
+        let other = marketplace.join(other);
+        let native = marketplace.join("native/plugin.json");
+        for (path, content) in [(&other, manifest), (&native, r#"{"name":"native"}"#)] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        }
+        if market == "explicit" {
+            let listing = marketplace.join(".claude-plugin/marketplace.json");
+            std::fs::create_dir_all(listing.parent().unwrap()).unwrap();
+            std::fs::write(
+                listing,
+                r#"{"plugins":[{"source":"./entries/explicit"},{"source":"./native"}]}"#,
+            )
+            .unwrap();
+        }
+        let preview = plugins
+            .preview_marketplace(path_source(&marketplace))
+            .await
+            .unwrap();
+        assert_eq!(
+            effects(&preview),
+            [(market, CatalogEffect::New), ("native", CatalogEffect::New)]
+        );
+        let (entries, _) = plugins
+            .add_marketplace(path_source(&marketplace), &["native".into()])
+            .await
+            .unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].agy_layout);
+        plugins.remove("native").await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn explicit_marketplace_discovery_is_limited_to_listed_sources() {
+    let rig = rig().await;
+    let plugins = &rig.kernel.deps.plugins;
+    let marketplace = rig.home.join("marketplace");
+    let saved = rig.home.join("saved");
+    for (path, content) in [
+        (
+            saved.join(".claude-plugin/plugin.json"),
+            r#"{"name":"saved"}"#,
+        ),
+        (
+            marketplace.join(".claude-plugin/marketplace.json"),
+            r#"{"plugins":[{"source":"./listed"}]}"#,
+        ),
+        (
+            marketplace.join("listed/plugin.json"),
+            r#"{"name":"listed"}"#,
+        ),
+        (
+            marketplace.join("plugins/other/plugin.json"),
+            r#"{"name":"saved"}"#,
+        ),
+        (marketplace.join("top/plugin.json"), r#"{"name":"top"}"#),
+        (
+            marketplace.join("plugins/source/plugin.yaml"),
+            "name: source\nversion: 1.0.0\n",
+        ),
+    ] {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+    let (recorded, _) = plugins.add(path_source(&saved)).await.unwrap();
+    rig.create(Some(vec!["saved"]), &[]).await;
+    let source = path_source(&marketplace);
+    let preview = plugins.preview_marketplace(source.clone()).await.unwrap();
+    assert_eq!(
+        effects(&preview),
+        [
+            ("source", CatalogEffect::New),
+            ("listed", CatalogEffect::New)
+        ]
+    );
+    assert!(
+        plugins
+            .add_marketplace(source.clone(), &["saved".into()])
+            .await
+            .is_err()
+    );
+    let (added, _) = plugins.add_marketplace(source, &[]).await.unwrap();
+    assert_eq!(
+        added
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect::<Vec<_>>(),
+        ["source", "listed"]
+    );
+    assert_eq!(plugins.get("saved").await.unwrap(), recorded);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn readding_a_generated_marketplace_preserves_source_roots() {
+    let rig = rig().await;
+    let plugins = &rig.kernel.deps.plugins;
+    let marketplace = rig.home.join("marketplace");
+    copy_tree(&fixtures().join("agent-plugins"), &marketplace);
+    let source = path_source(&marketplace);
+    let (original, _) = plugins.add_marketplace(source.clone(), &[]).await.unwrap();
+    assert_eq!(original.len(), 3);
+    let list = marketplace.join(".claude-plugin/marketplace.json");
+    std::fs::create_dir_all(list.parent().unwrap()).unwrap();
+    std::fs::write(
+        list,
+        r#"{"plugins":[{"source":"./claude-plugins/ud-perf"}]}"#,
+    )
+    .unwrap();
+    let preview = plugins.preview_marketplace(source.clone()).await.unwrap();
+    assert_eq!(preview.plugins.len(), original.len());
+    assert!(
+        preview
+            .plugins
+            .iter()
+            .all(|plugin| plugin.effect == CatalogEffect::Unchanged)
+    );
+    let (updated, _) = plugins.add_marketplace(source, &[]).await.unwrap();
+    let identities = |entries: Vec<PluginEntry>| {
+        entries
+            .into_iter()
+            .map(|entry| (entry.name, entry.root, entry.source))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(identities(updated), identities(original));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn readding_a_hybrid_marketplace_preserves_source_roots() {
+    let rig = rig().await;
+    let plugins = &rig.kernel.deps.plugins;
+    let marketplace = rig.home.join("hybrid-marketplace");
+    let source = path_source(&marketplace);
+    for (relative, content) in [
+        (
+            "plugins/authored/plugin.yaml",
+            "name: kit\nversion: 1.0.0\n",
+        ),
+        ("plugins/authored/plugin.json", r#"{"name":"kit"}"#),
+        (
+            "claude-plugins/generated/.claude-plugin/plugin.json",
+            r#"{"name":"kit"}"#,
+        ),
+        (
+            ".claude-plugin/marketplace.json",
+            r#"{"plugins":[{"source":"./claude-plugins/generated"}]}"#,
+        ),
+    ] {
+        let path = marketplace.join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+    let (original, _) = plugins.add_marketplace(source.clone(), &[]).await.unwrap();
+    std::fs::write(
+        marketplace.join("claude-plugins/generated/plugin.json"),
+        r#"{"name":"kit"}"#,
+    )
+    .unwrap();
+    let preview = plugins.preview_marketplace(source.clone()).await.unwrap();
+    assert_eq!(effects(&preview), [("kit", CatalogEffect::Unchanged)]);
+    let (reimported, _) = plugins
+        .add_marketplace(source, &["kit".into()])
+        .await
+        .unwrap();
+    assert_eq!(reimported.len(), 1);
+    assert_eq!(reimported[0].root, original[0].root);
+    assert_eq!(reimported[0].source, original[0].source);
+    let generated = fleet_plugins::read_dir(
+        &marketplace.join("claude-plugins/generated"),
+        &fleet_plugins::ReadDirOptions::default(),
+    )
+    .unwrap();
+    assert!(
+        !plugins
+            .store()
+            .contains(&fleet_plugins::PluginRef::for_files(&generated))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_single_plugin_marketplace_imports_the_root_not_its_manifest_folder() {
+    let rig = rig().await;
+    let plugins = &rig.kernel.deps.plugins;
+    for (marker, name) in [
+        (".claude-plugin/plugin.json", "single-claude"),
+        (".codex-plugin/plugin.json", "single-codex"),
+        (".antigravity-plugin/plugin.json", "single-native"),
+    ] {
+        let root = rig.home.join(name);
+        let manifest = root.join(marker);
+        let skills = root.join("skills/kit");
+        std::fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&skills).unwrap();
+        std::fs::write(&manifest, serde_json::json!({"name": name}).to_string()).unwrap();
+        std::fs::write(skills.join("SKILL.md"), "A skill.").unwrap();
+        let source = path_source(&root);
+        let (original, _) = plugins.add(source.clone()).await.unwrap();
+        assert_eq!(original.inventory.skills.len(), 1);
+        let result = plugins.add_marketplace(source, &[]).await;
+        assert_eq!(
+            plugins.get(name).await.unwrap().root,
+            original.root,
+            "{marker}"
+        );
+        let (entries, _) = result.unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].source, original.source);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn catalog_rejects_case_variants_of_the_reserved_name() {
+    let rig = rig().await;
+    let plugins = &rig.kernel.deps.plugins;
+    rig.kernel
+        .deps
+        .store
+        .write(fleet_store::WriteCmd::DeletePlugin("fleet-tools".into()))
+        .await
+        .unwrap();
+    assert_eq!(
+        plugins.get("fleet-tools").await.unwrap_err().code,
+        ErrorCode::NotFound
+    );
+
+    for (layout, marker) in [
+        ("native", "plugin.json"),
+        ("claude", ".claude-plugin/plugin.json"),
+    ] {
+        let root = rig.home.join(layout);
+        let manifest = root.join(marker);
+        std::fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+        std::fs::write(manifest, r#"{"name":"Fleet-tools"}"#).unwrap();
+        let error = plugins.add(path_source(&root)).await.unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidRequest);
+        assert!(error.message.contains("is reserved"), "{error}");
+    }
+    assert_eq!(
+        plugins.get("Fleet-tools").await.unwrap_err().code,
+        ErrorCode::NotFound
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn catalog_rejects_case_variants_of_recorded_names() {
+    let rig = rig().await;
+    let plugins = &rig.kernel.deps.plugins;
+    let marketplace = rig.home.join("marketplace");
+    let mut paths = Vec::new();
+    for (subdir, marker, name) in [
+        ("original", "plugin.json", "Kit"),
+        ("variant", "plugin.json", "kit"),
+        ("unrelated", "plugin.json", "unrelated"),
+    ] {
+        let root = marketplace.join(subdir);
+        let manifest = root.join(marker);
+        std::fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+        std::fs::write(&manifest, serde_json::json!({"name": name}).to_string()).unwrap();
+        paths.push(path_source(&root));
+    }
+    let (original, _) = plugins.add(paths[0].clone()).await.unwrap();
+    assert_eq!(
+        plugins.add(paths[1].clone()).await.unwrap_err().code,
+        ErrorCode::InvalidRequest
+    );
+    assert!(
+        plugins
+            .add_marketplace(
+                path_source(&marketplace),
+                &["kit".into(), "unrelated".into()]
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(plugins.get("Kit").await.unwrap(), original);
+    assert_eq!(
+        plugins.get("unrelated").await.unwrap_err().code,
+        ErrorCode::NotFound
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn disabling_a_skipped_native_plugin_does_not_reopen_codex() {
+    let rig = rig_with(Options {
+        kind: HarnessKind::Codex,
+        switch: Switch::Restart,
+        ..Options::default()
+    })
+    .await;
+    let native = rig.home.join("native");
+    std::fs::create_dir_all(&native).unwrap();
+    std::fs::write(native.join("plugin.json"), r#"{"name":"native"}"#).unwrap();
+    rig.kernel
+        .deps
+        .plugins
+        .add(path_source(&native))
+        .await
+        .unwrap();
+    let mut req = rig.req("fake", Some(vec!["native"]), &[]);
+    req.harness.kind = HarnessKind::Codex;
+    let session = rig
+        .kernel
+        .sessions
+        .create(&RequestCtx::internal(), req)
+        .await
+        .unwrap();
+    assert_eq!(rig.log.opens()[0].roots, [] as [std::path::PathBuf; 0]);
+    rig.patch(
+        session.id,
+        PluginPatch {
+            disable: vec!["native".into()],
+            ..PluginPatch::default()
+        },
+    )
+    .await;
+    rig.turn(session.id).await;
+    let opens = rig.log.opens();
+    assert_eq!(
+        opens.len(),
+        1,
+        "the empty plugin set must not reopen the harness"
+    );
+    assert!(opens[0].fingerprint.is_none());
+    assert!(!rig.info(session.id).await.pending);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn adding_a_non_plugin_or_a_bad_path_is_refused_and_a_marketplace_lists_its_plugins() {
+    let rig = rig().await;
+    let err = rig
+        .kernel
+        .deps
+        .plugins
+        .add(PluginSource::Path {
+            path: rig.cwd.clone(),
+            root: None,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidRequest, "{err}");
+    let err = rig
+        .kernel
+        .deps
+        .plugins
+        .add(PluginSource::Path {
+            path: rig.cwd.join("missing"),
+            root: None,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidRequest, "{err}");
+
+    // A marketplace directory points the user at add-marketplace.
+    let err = rig
+        .kernel
+        .deps
+        .plugins
+        .add(PluginSource::Path {
+            path: fixtures().join("agent-plugins"),
+            root: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(err.message.contains("marketplace"), "{err}");
+    // The message is shown by every client, so it names no CLI command.
+    assert!(!err.message.contains("`fleet "), "{err}");
+
+    let (added, _) = rig
+        .kernel
+        .deps
+        .plugins
+        .add_marketplace(
+            PluginSource::Path {
+                path: fixtures().join("agent-plugins"),
+                root: None,
+            },
+            &[],
+        )
+        .await
+        .unwrap();
+    let names: Vec<&str> = added.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(names, ["ud-canopy-data", "ud-internal-mcps", "ud-perf"]);
+    let by_name = |n: &str| added.iter().find(|e| e.name == n).unwrap();
+    assert_ne!(by_name("ud-perf").inventory.skills.len(), 0);
+    assert_ne!(by_name("ud-canopy-data").inventory.skills.len(), 0);
+    assert_ne!(by_name("ud-internal-mcps").inventory.mcp_servers.len(), 0);
+}
+
+// ---- selection model ---------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_selection_made_at_create_is_persisted_reported_and_survives_a_restart() {
+    let rig = rig().await;
+    rig.add("claude").await;
+    let session = rig
+        .create(Some(vec![CODEWORD]), &["fleet-codeword:codeword-beta"])
+        .await;
+    let info = rig.info(session.id).await;
+    assert_eq!(
+        info.selection,
+        sel(&[CODEWORD], &["fleet-codeword:codeword-beta"])
+    );
+    assert_eq!(info.generation, 0);
+    assert!(!info.pending, "the harness opened with the selection");
+    assert!(info.supported);
+
+    let detail = rig.kernel.sessions.detail(session.id).await.unwrap();
+    assert_eq!(detail.plugins.unwrap().selection, info.selection);
+
+    // Opened with the effective root: beta is gone from it.
+    let open = rig.log.opens().pop().unwrap();
+    assert_eq!(
+        names(&open.view),
+        [
+            "fleet-codeword:codeword-alpha",
+            "fleet-codeword:codeword-cmd",
+            "fleet-codeword:codeword-gamma"
+        ]
+    );
+
+    // A new kernel on the same home still has it (and the catalog).
+    rig.kernel.shutdown().await;
+    let kernel = fleet_daemon::test_support::open(
+        Paths::new(&rig.home),
+        rig.config.clone(),
+        registry(&rig.log, &Options::default()),
+        Supervisor::new(),
+    )
+    .await
+    .unwrap();
+    let info = kernel.sessions.plugins(session.id).await.unwrap();
+    assert_eq!(
+        info.selection,
+        sel(&[CODEWORD], &["fleet-codeword:codeword-beta"])
+    );
+    assert_eq!(kernel.deps.plugins.list().await.unwrap().len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sessions_start_from_the_project_default_unless_overridden() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let source = root.join("src");
+    std::fs::create_dir_all(&source).unwrap();
+    git(&source, &["init", "-q", "-b", "main"]);
+    std::fs::write(source.join("README"), "hello\n").unwrap();
+    git(&source, &["add", "."]);
+    git(&source, &["commit", "-q", "-m", "initial"]);
+
+    let log = Log::default();
+    let kernel = fleet_daemon::test_support::open(
+        Paths::new(root.join("fleet")),
+        DaemonConfig {
+            fetch_interval: Duration::from_hours(24),
+            ..DaemonConfig::default()
+        },
+        registry(&log, &Options::default()),
+        Supervisor::new(),
+    )
+    .await
+    .unwrap();
+    let ctx = RequestCtx::internal();
+    let project = kernel
+        .projects
+        .add(&ctx, None, ProjectSource::Local { path: source }, None)
+        .await
+        .unwrap();
+    let worktree = kernel
+        .worktrees
+        .create(&ctx, project.id, None, None, None)
+        .await
+        .unwrap();
+    kernel
+        .deps
+        .plugins
+        .add(PluginSource::Path {
+            path: codeword_dir("claude"),
+            root: None,
+        })
+        .await
+        .unwrap();
+
+    // Unknown plugins are refused; known ones stored.
+    let err = kernel
+        .deps
+        .plugins
+        .change_project_selection(project.id, SelectionChange::Replace(sel(&["nope"], &[])))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidRequest, "{err}");
+    let record = kernel
+        .deps
+        .plugins
+        .change_project_selection(
+            project.id,
+            SelectionChange::Patch(PluginPatch {
+                enable: vec![CODEWORD.into()],
+                disable_skills: vec![SkillRef::new(CODEWORD, "codeword-alpha")],
+                ..PluginPatch::default()
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        record.selection,
+        sel(&[CODEWORD], &["fleet-codeword:codeword-alpha"])
+    );
+
+    let create = |plugins: Option<Vec<&str>>, off: Vec<SkillRef>| CreateSession {
+        speed: None,
+        harness: HarnessRef {
+            kind: HarnessKind::Fake,
+            agent: Some("fake".into()),
+        },
+        worktree: Some(worktree.worktree.id),
+        cwd: None,
+        model: None,
+        permission_mode: None,
+        endpoint: None,
+        title: None,
+        no_endpoint: false,
+        reasoning_effort: None,
+        plugins: plugins.map(|p| p.into_iter().map(Into::into).collect()),
+        mcp_servers: None,
+        disabled_skills: off,
+        initial_prompt: None,
+    };
+    // Inherits the default, skill choices included.
+    let inherit = kernel
+        .sessions
+        .create(&ctx, create(None, vec![]))
+        .await
+        .unwrap();
+    assert_eq!(
+        kernel.sessions.plugins(inherit.id).await.unwrap().selection,
+        sel(&[CODEWORD], &["fleet-codeword:codeword-alpha"])
+    );
+    // `disabled_skills` alone adds to the inherited choices.
+    let more = kernel
+        .sessions
+        .create(
+            &ctx,
+            create(None, vec![SkillRef::new(CODEWORD, "codeword-beta")]),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        kernel.sessions.plugins(more.id).await.unwrap().selection,
+        sel(
+            &[CODEWORD],
+            &[
+                "fleet-codeword:codeword-alpha",
+                "fleet-codeword:codeword-beta"
+            ]
+        )
+    );
+    // An explicit list replaces the default plugins and its skill choices.
+    let none = kernel
+        .sessions
+        .create(&ctx, create(Some(vec![]), vec![]))
+        .await
+        .unwrap();
+    assert_eq!(
+        kernel.sessions.plugins(none.id).await.unwrap().selection,
+        PluginSelection::none()
+    );
+    let own = kernel
+        .sessions
+        .create(&ctx, create(Some(vec![CODEWORD]), vec![]))
+        .await
+        .unwrap();
+    assert_eq!(
+        kernel.sessions.plugins(own.id).await.unwrap().selection,
+        sel(&[CODEWORD], &[])
+    );
+
+    // Existing sessions are not touched by a later default change.
+    kernel
+        .deps
+        .plugins
+        .change_project_selection(
+            project.id,
+            SelectionChange::Replace(PluginSelection::none()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        kernel.sessions.plugins(inherit.id).await.unwrap().selection,
+        sel(&[CODEWORD], &["fleet-codeword:codeword-alpha"])
+    );
+    assert_eq!(
+        kernel
+            .deps
+            .plugins
+            .project_selection(ProjectId::new())
+            .await
+            .unwrap()
+            .selection,
+        PluginSelection::none()
+    );
+    let opens = log.opens();
+    assert_eq!(
+        names(&opens[0].view),
+        [
+            "fleet-codeword:codeword-beta",
+            "fleet-codeword:codeword-cmd",
+            "fleet-codeword:codeword-gamma"
+        ]
+    );
+}
+
+// ---- settle at the boundary ----------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_toggle_while_idle_applies_right_before_the_next_turn() {
+    let rig = rig().await;
+    rig.add("claude").await;
+    let session = rig.create(Some(vec![CODEWORD]), &[]).await;
+    let mut sub = rig.subscribe();
+    assert_eq!(names(&rig.log.opens()[0].view), ALL);
+
+    // Switch a skill off while idle: stored and announced at once, applied later.
+    let info = rig
+        .patch(
+            session.id,
+            PluginPatch {
+                disable_skills: vec![SkillRef::new(CODEWORD, "codeword-beta")],
+                ..PluginPatch::default()
+            },
+        )
+        .await;
+    assert!(info.pending);
+    assert_eq!(info.generation, 1);
+    assert!(
+        rig.log.applies().is_empty(),
+        "nothing is applied between turns"
+    );
+    let announced = until(&mut sub, |b| matches!(b, EventBody::SessionPlugins(_))).await;
+    let EventBody::SessionPlugins(event) = announced.last().unwrap() else {
+        unreachable!()
+    };
+    assert!(event.pending && event.generation == 1);
+
+    rig.turn(session.id).await;
+    let applies = rig.log.applies();
+    assert_eq!(applies.len(), 1, "applied exactly once, at the boundary");
+    assert_eq!(
+        names(&view_of(&applies[0].set.roots)),
+        [
+            "fleet-codeword:codeword-alpha",
+            "fleet-codeword:codeword-cmd",
+            "fleet-codeword:codeword-gamma"
+        ]
+    );
+    // The turn started with the new view.
+    let turns = rig.log.turns();
+    assert_eq!(
+        names(&turns[0].view),
+        [
+            "fleet-codeword:codeword-alpha",
+            "fleet-codeword:codeword-cmd",
+            "fleet-codeword:codeword-gamma"
+        ]
+    );
+    assert!(!rig.info(session.id).await.pending);
+    // The stable path the harness knows is the same link, now re-pointed.
+    assert_eq!(applies[0].set.roots, rig.log.opens()[0].roots);
+
+    // Another turn changes nothing.
+    rig.turn(session.id).await;
+    assert_eq!(rig.log.applies().len(), 1);
+
+    // Switch the whole plugin off, then back on: the link is stubbed, then restored.
+    rig.patch(
+        session.id,
+        PluginPatch {
+            disable: vec![CODEWORD.into()],
+            ..PluginPatch::default()
+        },
+    )
+    .await;
+    rig.turn(session.id).await;
+    assert_eq!(rig.log.turns().last().unwrap().view, Vec::<String>::new());
+    rig.patch(
+        session.id,
+        PluginPatch {
+            enable: vec![CODEWORD.into()],
+            ..PluginPatch::default()
+        },
+    )
+    .await;
+    rig.turn(session.id).await;
+    assert_eq!(
+        names(&rig.log.turns().last().unwrap().view),
+        [
+            "fleet-codeword:codeword-alpha",
+            "fleet-codeword:codeword-cmd",
+            "fleet-codeword:codeword-gamma"
+        ],
+        "the skill choice survived switching the plugin off and on"
+    );
+    assert_eq!(rig.log.opens().len(), 1, "never restarted");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_toggle_while_a_turn_runs_applies_after_it_ends() {
+    let rig = rig().await;
+    rig.add("claude").await;
+    let session = rig.create_slow(Some(vec![CODEWORD]), &[]).await;
+    let link = rig.log.opens()[0].roots[0].clone();
+
+    rig.send(session.id).await.unwrap();
+    rig.wait_running(session.id).await;
+    let info = rig
+        .patch(
+            session.id,
+            PluginPatch {
+                disable_skills: vec![SkillRef::new(CODEWORD, "codeword-alpha")],
+                ..PluginPatch::default()
+            },
+        )
+        .await;
+    assert!(info.pending);
+    // Mid-turn: neither applied nor visible on disk.
+    assert!(rig.log.applies().is_empty());
+    assert!(
+        view_of(std::slice::from_ref(&link)).contains(&"fleet-codeword:codeword-alpha".to_owned()),
+        "the running turn keeps its skills"
+    );
+    // A second turn cannot start while one runs.
+    let err = rig.send(session.id).await.unwrap_err();
+    assert_eq!(err.code, ErrorCode::Conflict);
+    assert!(rig.log.applies().is_empty());
+
+    rig.wait_idle(session.id).await;
+    assert!(
+        rig.info(session.id).await.pending,
+        "ending a turn does not apply it by itself"
+    );
+    rig.turn(session.id).await;
+    assert_eq!(rig.log.applies().len(), 1);
+    assert!(!rig.info(session.id).await.pending);
+    let turns = rig.log.turns();
+    assert!(
+        turns[0]
+            .view
+            .contains(&"fleet-codeword:codeword-alpha".to_owned())
+    );
+    assert!(
+        !turns[1]
+            .view
+            .contains(&"fleet-codeword:codeword-alpha".to_owned())
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_harness_that_cannot_switch_in_place_is_restarted_and_resumed() {
+    let rig = rig_with(Options {
+        switch: Switch::Restart,
+        ..Options::default()
+    })
+    .await;
+    rig.add("claude").await;
+    let session = rig.create(Some(vec![CODEWORD]), &[]).await;
+    rig.turn(session.id).await;
+    assert_eq!(rig.log.opens().len(), 1);
+
+    rig.patch(
+        session.id,
+        PluginPatch {
+            disable_skills: vec![SkillRef::new(CODEWORD, "codeword-beta")],
+            ..PluginPatch::default()
+        },
+    )
+    .await;
+    assert!(rig.info(session.id).await.pending);
+    rig.turn(session.id).await;
+
+    let opens = rig.log.opens();
+    assert_eq!(opens.len(), 2, "park + resume");
+    assert!(
+        opens[1].resumed,
+        "resumed from the same native conversation"
+    );
+    assert_eq!(
+        names(&opens[1].view),
+        [
+            "fleet-codeword:codeword-alpha",
+            "fleet-codeword:codeword-cmd",
+            "fleet-codeword:codeword-gamma"
+        ]
+    );
+    assert_ne!(opens[0].fingerprint, opens[1].fingerprint);
+    assert!(rig.log.applies().is_empty());
+    let info = rig.info(session.id).await;
+    assert!(!info.pending, "{info:?}");
+    assert_eq!(rig.state(session.id).await, SessionState::Idle);
+    // The turn that triggered the restart ran on the new harness.
+    assert_eq!(
+        names(&rig.log.turns().last().unwrap().view),
+        [
+            "fleet-codeword:codeword-alpha",
+            "fleet-codeword:codeword-cmd",
+            "fleet-codeword:codeword-gamma"
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_parked_session_resumes_with_the_current_selection() {
+    let rig = rig().await;
+    rig.add("claude").await;
+    let session = rig.create(Some(vec![CODEWORD]), &[]).await;
+    rig.kernel.sessions.park(session.id).await.unwrap();
+    rig.patch(
+        session.id,
+        PluginPatch {
+            disable_skills: vec![SkillRef::new(CODEWORD, "codeword-cmd")],
+            ..PluginPatch::default()
+        },
+    )
+    .await;
+    rig.turn(session.id).await;
+    let opens = rig.log.opens();
+    assert_eq!(opens.len(), 2);
+    assert_eq!(
+        names(&opens[1].view),
+        [
+            "fleet-codeword:codeword-alpha",
+            "fleet-codeword:codeword-beta",
+            "fleet-codeword:codeword-gamma"
+        ]
+    );
+    assert!(!rig.info(session.id).await.pending);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn enabling_a_plugin_on_a_session_that_started_without_one_adds_its_link() {
+    let rig = rig().await;
+    rig.add("claude").await;
+    let session = rig.create(Some(vec![]), &[]).await;
+    assert_eq!(rig.log.opens()[0].roots, Vec::<PathBuf>::new());
+    rig.patch(
+        session.id,
+        PluginPatch {
+            enable: vec![CODEWORD.into()],
+            ..PluginPatch::default()
+        },
+    )
+    .await;
+    rig.turn(session.id).await;
+    let applies = rig.log.applies();
+    assert_eq!(applies.len(), 1);
+    assert_eq!(applies[0].set.roots.len(), 1);
+    assert_eq!(names(&rig.log.turns()[0].view), ALL);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_harness_without_plugin_support_keeps_the_selection_and_says_so() {
+    let rig = rig_with(Options {
+        plugins: false,
+        ..Options::default()
+    })
+    .await;
+    rig.add("claude").await;
+    let session = rig.create(Some(vec![CODEWORD]), &[]).await;
+    assert!(rig.log.opens()[0].roots.is_empty(), "nothing is injected");
+    let info = rig.info(session.id).await;
+    assert!(!info.supported);
+    assert_eq!(info.selection, sel(&[CODEWORD], &[]));
+
+    let mut sub = rig.subscribe();
+    rig.patch(
+        session.id,
+        PluginPatch {
+            disable_skills: vec![SkillRef::new(CODEWORD, "codeword-beta")],
+            ..PluginPatch::default()
+        },
+    )
+    .await;
+    rig.send(session.id).await.unwrap();
+    let events = until(&mut sub, |b| notice_code(b) == Some("plugins_unsupported")).await;
+    assert!(
+        events
+            .iter()
+            .any(|b| notice_code(b) == Some("plugins_unsupported"))
+    );
+    rig.wait_idle(session.id).await;
+    assert!(!rig.info(session.id).await.pending, "nothing left to apply");
+}
+
+// ---- projection per harness ---------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_claude_layout_plugin_enabled_on_a_codex_session_is_projected_to_codex_roots() {
+    let rig = rig_with(Options {
+        kind: HarnessKind::Codex,
+        ..Options::default()
+    })
+    .await;
+    rig.add("claude").await;
+    let mut req = rig.req(
+        "fake",
+        Some(vec![CODEWORD]),
+        &["fleet-codeword:codeword-beta"],
+    );
+    req.harness.kind = HarnessKind::Codex;
+    let session = rig
+        .kernel
+        .sessions
+        .create(&RequestCtx::internal(), req)
+        .await
+        .unwrap();
+    let open = rig.log.opens().pop().unwrap();
+    assert_eq!(open.roots.len(), 1);
+    let root = &open.roots[0];
+    // A content-addressed root (no link): the Codex adapter takes its name as the capability id.
+    assert!(
+        root.starts_with(rig.home.join("plugins/roots")),
+        "{}",
+        root.display()
+    );
+    assert!(root.join(".codex-plugin/plugin.json").is_file());
+    assert!(root.join("skills/codeword-alpha/SKILL.md").is_file());
+    assert!(!root.join("skills/codeword-beta").exists());
+    assert!(!root.join(".mcp.json").exists());
+    assert!(open.fingerprint.is_some());
+    let _ = session;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn plugin_mcp_servers_are_run_through_the_spec_with_the_root_substituted_and_no_secret_in_harness_visible_roots()
+ {
+    let rig = rig().await;
+    let entry = rig.add("claude").await;
+    let stored_root = rig.home.join("plugins/roots").join(&entry.root);
+    let session = rig.create(Some(vec![CODEWORD]), &[]).await;
+    let open = rig.log.opens().pop().unwrap();
+    assert_eq!(open.mcp.len(), 1);
+    let server = &open.mcp[0];
+    assert_eq!(server.name, "plugin-fleet-codeword--codeword-mcp");
+    let McpTransport::Stdio { command, args, env } = &server.transport else {
+        panic!("stdio expected");
+    };
+    // `${CLAUDE_PLUGIN_ROOT}` is the plugin as authored (the catalog's stored
+    // root), so it does not move when skills are switched on and off.
+    assert!(
+        command.starts_with(stored_root.to_str().unwrap()),
+        "{command}"
+    );
+    assert!(command.ends_with("/bin/codeword-mcp.sh"));
+    assert_eq!(args, &["--serve"]);
+    assert_eq!(
+        env,
+        &[(
+            "CODEWORD_TOKEN".to_owned(),
+            "s3cr3t-token-do-not-leak".to_owned()
+        )]
+    );
+    // The catalog keeps a verbatim copy of the source (inside the 0700 data
+    // root, read only by the daemon); every root a harness can see — and the
+    // link farm that points at them — is secret-free.
+    let stored = rig.home.join("plugins/roots").join(&entry.root);
+    let mut stack = vec![rig.home.join("plugins")];
+    let mut scanned = 0;
+    while let Some(dir) = stack.pop() {
+        for item in std::fs::read_dir(&dir).unwrap().flatten() {
+            let path = item.path();
+            let meta = std::fs::symlink_metadata(&path).unwrap();
+            if path == stored
+                || path.starts_with(rig.home.join("plugins/live")) && meta.is_symlink()
+            {
+                continue;
+            }
+            if meta.is_dir() {
+                stack.push(path);
+            } else if meta.is_file() {
+                scanned += 1;
+                let text = std::fs::read_to_string(&path).unwrap_or_default();
+                assert!(!text.contains("s3cr3t"), "secret in {}", path.display());
+            }
+        }
+    }
+    assert!(scanned > 0, "the effective root was scanned");
+    assert!(open.fingerprint.is_some());
+
+    // A skill toggle leaves the MCP set (and so the in-place switch) alone.
+    rig.patch(
+        session.id,
+        PluginPatch {
+            disable_skills: vec![SkillRef::new(CODEWORD, "codeword-beta")],
+            ..PluginPatch::default()
+        },
+    )
+    .await;
+    rig.turn(session.id).await;
+    let applies = rig.log.applies();
+    assert_eq!(applies.len(), 1, "switched in place");
+    assert_eq!(applies[0].set.mcp_servers, open.mcp);
+    assert_ne!(Some(applies[0].set.fingerprint.clone()), open.fingerprint);
+}
+
+// ---- pins and gc ----------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_pins_its_effective_roots_releases_them_on_change_and_stop_and_gc_collects() {
+    let rig = rig().await;
+    let entry = rig.add("claude").await;
+    let store = rig.kernel.deps.plugins.store().clone();
+    let source = fleet_plugins_ref(&entry);
+
+    let session = rig.create(Some(vec![CODEWORD]), &[]).await;
+    let first = effective_roots(&rig, &store, &source);
+    assert_eq!(first.len(), 1, "one effective root besides the stored one");
+    assert_eq!(store.pins(&first[0]).unwrap().len(), 1);
+    let owner = store.pins(&first[0]).unwrap().pop().unwrap();
+    assert!(
+        owner.starts_with(&format!("session:{}", session.id)),
+        "{owner}"
+    );
+
+    // A change pins the new root and releases the old one at the boundary.
+    rig.patch(
+        session.id,
+        PluginPatch {
+            disable_skills: vec![SkillRef::new(CODEWORD, "codeword-beta")],
+            ..PluginPatch::default()
+        },
+    )
+    .await;
+    rig.turn(session.id).await;
+    let all = effective_roots(&rig, &store, &source);
+    assert_eq!(all.len(), 2);
+    let pinned: Vec<_> = all
+        .iter()
+        .filter(|r| !store.pins(r).unwrap().is_empty())
+        .collect();
+    assert_eq!(pinned.len(), 1, "only the current root is pinned");
+    assert_eq!(store.pins(&first[0]).unwrap(), Vec::<String>::new());
+
+    // GC (any age) collects the unpinned effective root, never the catalog's.
+    let report = rig
+        .kernel
+        .deps
+        .plugins
+        .gc_older_than(Duration::ZERO)
+        .await
+        .unwrap();
+    assert!(report.removed.contains(&first[0].id()), "{report:?}");
+    assert!(store.contains(&source));
+    assert!(store.contains(pinned[0]));
+
+    // Stopping the session releases its pin; the link directory goes away too.
+    let live_dir = rig.home.join("plugins/live");
+    assert!(std::fs::read_dir(&live_dir).unwrap().count() >= 1);
+    rig.kernel.sessions.stop(session.id).await.unwrap();
+    let start = Instant::now();
+    while !store.pins(pinned[0]).unwrap().is_empty()
+        || std::fs::read_dir(&live_dir).unwrap().count() > 0
+    {
+        assert!(
+            start.elapsed() < WAIT,
+            "pin or link directory outlived the session"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let report = rig
+        .kernel
+        .deps
+        .plugins
+        .gc_older_than(Duration::ZERO)
+        .await
+        .unwrap();
+    assert!(report.removed.contains(&pinned[0].id()));
+    assert!(
+        store.contains(&source),
+        "the catalog pin keeps the stored root"
+    );
+}
+
+fn fleet_plugins_ref(entry: &PluginEntry) -> fleet_plugins::PluginRef {
+    let mut layouts = fleet_plugins::LayoutSet::EMPTY;
+    for l in &entry.layouts {
+        layouts = layouts.with(match l {
+            fleet_core::plugins::PluginLayoutKind::Claude => fleet_plugins::Layout::Claude,
+            fleet_core::plugins::PluginLayoutKind::Codex => fleet_plugins::Layout::Codex,
+            fleet_core::plugins::PluginLayoutKind::Source => fleet_plugins::Layout::Source,
+        });
+    }
+    if entry.agy_layout {
+        layouts = layouts.with(fleet_plugins::Layout::Agy);
+    }
+    fleet_plugins::PluginRef::from_parts(entry.root.parse().unwrap(), layouts)
+}
+
+/// Published roots other than the catalog's stored one.
+fn effective_roots(
+    rig: &Rig,
+    store: &fleet_plugins::PluginStore,
+    source: &fleet_plugins::PluginRef,
+) -> Vec<fleet_plugins::PluginRef> {
+    let _ = rig;
+    store
+        .list()
+        .unwrap()
+        .into_iter()
+        .filter(|id| *id != source.id())
+        .filter_map(|id| {
+            let files = fleet_plugins::read_dir(
+                &store.base().join("roots").join(id.to_hex()),
+                &fleet_plugins::ReadDirOptions::default(),
+            )
+            .unwrap();
+            (fleet_plugins::Plugin::detect(&files).unwrap().manifest.name == CODEWORD).then(|| {
+                fleet_plugins::PluginRef::from_parts(id, fleet_plugins::detect_layouts(&files))
+            })
+        })
+        .collect()
+}
+
+// ---- catalog changes ----------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn removing_a_plugin_scrubs_selections_and_replacing_it_marks_sessions_pending() {
+    let rig = rig().await;
+    rig.add("claude").await;
+    let session = rig
+        .create(Some(vec![CODEWORD]), &["fleet-codeword:codeword-beta"])
+        .await;
+    assert!(!rig.info(session.id).await.pending);
+
+    // Re-adding changed content: same selection, new root -> pending until the next turn.
+    let (_, change) = rig
+        .kernel
+        .deps
+        .plugins
+        .add(PluginSource::Path {
+            path: codeword_dir("source"),
+            root: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(change.affected_sessions, [session.id]);
+    rig.kernel
+        .sessions
+        .plugins_catalog_changed(change.affected_sessions)
+        .await;
+    assert!(rig.info(session.id).await.pending);
+    rig.turn(session.id).await;
+    assert!(!rig.info(session.id).await.pending);
+    assert_eq!(rig.log.applies().len(), 1);
+
+    // Removing it takes it out of the selection (and bumps the generation).
+    let change = rig.kernel.deps.plugins.remove(CODEWORD).await.unwrap();
+    assert_eq!(change.affected_sessions, [session.id]);
+    rig.kernel
+        .sessions
+        .plugins_catalog_changed(change.affected_sessions)
+        .await;
+    let info = rig.info(session.id).await;
+    assert_eq!(info.selection, PluginSelection::none());
+    assert!(info.pending);
+    rig.turn(session.id).await;
+    assert_eq!(rig.log.turns().last().unwrap().view, Vec::<String>::new());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn invalid_selections_are_refused_without_touching_the_session() {
+    let rig = rig().await;
+    rig.add("claude").await;
+    let session = rig.create(Some(vec![CODEWORD]), &[]).await;
+    for patch in [
+        PluginPatch {
+            enable: vec!["ghost".into()],
+            ..PluginPatch::default()
+        },
+        PluginPatch {
+            disable_skills: vec![SkillRef::new(CODEWORD, "no-such-skill")],
+            ..PluginPatch::default()
+        },
+        PluginPatch {
+            disable_skills: vec![SkillRef::new("ghost", "x")],
+            ..PluginPatch::default()
+        },
+    ] {
+        let err = rig
+            .kernel
+            .sessions
+            .change_plugins(session.id, SelectionChange::Patch(patch))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidRequest, "{err}");
+    }
+    let err = rig
+        .kernel
+        .sessions
+        .change_plugins(
+            SessionId::new(),
+            SelectionChange::Patch(PluginPatch::default()),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::NotFound);
+    let info = rig.info(session.id).await;
+    assert_eq!(info.generation, 0);
+    assert!(!info.pending);
+    // A no-op patch does not move the generation either.
+    let same = rig
+        .patch(
+            session.id,
+            PluginPatch {
+                enable: vec![CODEWORD.into()],
+                ..PluginPatch::default()
+            },
+        )
+        .await;
+    assert_eq!(same.generation, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_wire_requests_reach_the_same_state() {
+    use fleet_protocol::request::RequestBody as R;
+    use fleet_protocol::response::ResponseBody as S;
+    let rig = rig().await;
+    let ctx = RequestCtx::internal();
+    let S::Plugin(entry) = rig
+        .kernel
+        .handle(
+            &ctx,
+            R::AddPlugin {
+                source: PluginSource::Path {
+                    path: codeword_dir("codex"),
+                    root: None,
+                },
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("plugin expected");
+    };
+    assert_eq!(entry.name, CODEWORD);
+    let S::Plugins(list) = rig.kernel.handle(&ctx, R::ListPlugins).await.unwrap() else {
+        panic!("plugins expected");
+    };
+    assert_eq!(list.len(), 2);
+    let session = rig.create(Some(vec![]), &[]).await;
+    let S::SessionPlugins(info) = rig
+        .kernel
+        .handle(
+            &ctx,
+            R::SetSessionPlugins {
+                mcp_servers: None,
+                session: session.id,
+                enabled_plugins: vec![CODEWORD.into()],
+                disabled_skills: vec![SkillRef::new(CODEWORD, "codeword-alpha")],
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("session plugins expected");
+    };
+    assert!(info.pending);
+    let S::SessionDetail(detail) = rig
+        .kernel
+        .handle(&ctx, R::GetSessionDetail { id: session.id })
+        .await
+        .unwrap()
+    else {
+        panic!("detail expected");
+    };
+    assert_eq!(
+        detail.plugins.unwrap().selection,
+        sel(&[CODEWORD], &["fleet-codeword:codeword-alpha"])
+    );
+    let err = rig
+        .kernel
+        .handle(
+            &ctx,
+            R::GetProjectPlugins {
+                project: ProjectId::new(),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::NotFound);
+    assert!(matches!(
+        rig.kernel
+            .handle(
+                &ctx,
+                R::RemovePlugin {
+                    name: CODEWORD.into()
+                }
+            )
+            .await
+            .unwrap(),
+        S::Ok
+    ));
+}
+
+// ---- management: preview, filtered add, update, usage -------------------------
+
+fn copy_tree(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), &target).unwrap();
+        }
+    }
+}
+
+fn append(path: &Path, text: &str) {
+    let mut body = std::fs::read_to_string(path).unwrap();
+    body.push_str(text);
+    std::fs::write(path, body).unwrap();
+}
+
+fn commit_all(repo: &Path, message: &str) {
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-q", "-m", message]);
+}
+
+/// Turns `dir` into a repository with one commit on `main`.
+fn init_repo(dir: &Path) {
+    git(dir, &["init", "-q", "-b", "main"]);
+    commit_all(dir, "initial");
+}
+
+fn file_url(dir: &Path) -> String {
+    format!("file://{}", dir.display())
+}
+
+fn repo_source(dir: &Path, subdir: Option<&str>) -> PluginSource {
+    PluginSource::Git {
+        url: file_url(dir),
+        rev: None,
+        subdir: subdir.map(Into::into),
+    }
+}
+
+fn path_source(dir: &Path) -> PluginSource {
+    PluginSource::Path {
+        path: dir.to_path_buf(),
+        root: None,
+    }
+}
+
+/// `(name, effect)` of every previewed plugin.
+fn effects(preview: &MarketplacePreview) -> Vec<(&str, CatalogEffect)> {
+    preview
+        .plugins
+        .iter()
+        .map(|p| (p.name.as_str(), p.effect))
+        .collect()
+}
+
+/// Scratch clones left behind under the plugin store (there should be none
+/// once a request has finished).
+fn scratch_clones(rig: &Rig) -> Vec<String> {
+    let tmp = rig.kernel.deps.plugins.store().base().join("tmp");
+    std::fs::read_dir(tmp)
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| n.starts_with("clone-"))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+async fn external_catalog_names(rig: &Rig) -> Vec<String> {
+    rig.kernel
+        .deps
+        .plugins
+        .list()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|e| !e.builtin)
+        .map(|e| e.name.to_string())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_marketplace_preview_stores_nothing_and_reports_its_effect_on_the_catalog() {
+    let rig = rig().await;
+    let plugins = &rig.kernel.deps.plugins;
+    let market = fixtures().join("agent-plugins").canonicalize().unwrap();
+    let roots_before = plugins.store().list().unwrap();
+
+    let preview = plugins
+        .preview_marketplace(path_source(&market))
+        .await
+        .unwrap();
+    assert_eq!(
+        effects(&preview),
+        [
+            ("ud-canopy-data", CatalogEffect::New),
+            ("ud-internal-mcps", CatalogEffect::New),
+            ("ud-perf", CatalogEffect::New),
+        ]
+    );
+    assert!(preview.skipped.is_empty() && !preview.truncated);
+    let perf = &preview.plugins[2];
+    assert_eq!(perf.version.as_deref(), Some("1.0.1"));
+    assert_eq!(perf.inventory.skills.len(), 1);
+    assert_eq!(perf.inventory.commands.len(), 1);
+    assert_eq!(perf.inventory.agents.len(), 1);
+    // The source is what `add_marketplace` would record: the plugin's own
+    // directory, below the marketplace root (checked again on update).
+    assert_eq!(
+        perf.source,
+        PluginSource::Path {
+            path: market.join("plugins/ud-perf"),
+            root: Some(market.clone()),
+        }
+    );
+    // A preview is read-only: no catalog entry, no published root.
+    assert_eq!(plugins.list().await.unwrap().len(), 1);
+    assert_eq!(plugins.store().list().unwrap(), roots_before);
+
+    // After adding one plugin the preview calls it unchanged, and its
+    // inventory agrees with the entry.
+    let (entry, _) = plugins
+        .add(path_source(&market.join("plugins/ud-perf")))
+        .await
+        .unwrap();
+    let roots_after_add = plugins.store().list().unwrap();
+    let preview = plugins
+        .preview_marketplace(path_source(&market))
+        .await
+        .unwrap();
+    assert_eq!(
+        effects(&preview),
+        [
+            ("ud-canopy-data", CatalogEffect::New),
+            ("ud-internal-mcps", CatalogEffect::New),
+            ("ud-perf", CatalogEffect::Unchanged),
+        ]
+    );
+    assert_eq!(preview.plugins[2].inventory, entry.inventory);
+    assert_eq!(plugins.store().list().unwrap(), roots_after_add);
+
+    // A modified copy replaces; a directory that is not a plugin is skipped
+    // with the reason `add` would give.
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let copy = root.join("market");
+    copy_tree(&market, &copy);
+    append(
+        &copy.join("plugins/ud-perf/skills/react-memory-patterns/SKILL.md"),
+        "\nOne more rule.\n",
+    );
+    let broken = copy.join("plugins/broken");
+    std::fs::create_dir_all(&broken).unwrap();
+    std::fs::write(
+        broken.join("plugin.yaml"),
+        "name: \"not a valid name\"\nversion: 1.0.0\n",
+    )
+    .unwrap();
+    let preview = plugins
+        .preview_marketplace(path_source(&copy))
+        .await
+        .unwrap();
+    assert_eq!(
+        effects(&preview),
+        [
+            ("ud-canopy-data", CatalogEffect::New),
+            ("ud-internal-mcps", CatalogEffect::New),
+            ("ud-perf", CatalogEffect::Replaces),
+        ]
+    );
+    assert_eq!(preview.skipped.len(), 1, "{:?}", preview.skipped);
+    assert_eq!(preview.skipped[0].path, "plugins/broken");
+    assert!(
+        preview.skipped[0].reason.contains("not a valid name"),
+        "{}",
+        preview.skipped[0].reason
+    );
+    assert_eq!(
+        plugins.get("ud-perf").await.unwrap().root,
+        entry.root,
+        "the catalog entry is untouched"
+    );
+
+    // Nothing to preview is the error `add_marketplace` gives.
+    let empty = root.join("empty");
+    std::fs::create_dir_all(&empty).unwrap();
+    let err = plugins
+        .preview_marketplace(path_source(&empty))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidRequest);
+    assert!(err.message.contains("no plugins found"), "{err}");
+    let err = plugins
+        .preview_marketplace(path_source(&root.join("missing")))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidRequest, "{err}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_marketplace_adds_a_chosen_subset_or_nothing() {
+    let rig = rig().await;
+    let plugins = &rig.kernel.deps.plugins;
+    let market = fixtures().join("agent-plugins");
+    let roots_before = plugins.store().list().unwrap();
+
+    // One unknown name: nothing is added, nothing is published, and the
+    // message names what is missing and what the marketplace has.
+    let err = plugins
+        .add_marketplace(
+            path_source(&market),
+            &["ud-perf".into(), "ghost".into(), "phantom".into()],
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidRequest);
+    assert!(
+        err.message.contains("`ghost`") && err.message.contains("`phantom`"),
+        "{err}"
+    );
+    assert!(
+        !err.message.contains("`ud-perf`"),
+        "a found name is not reported missing: {err}"
+    );
+    assert!(err.message.contains("ud-internal-mcps"), "{err}");
+    assert_eq!(external_catalog_names(&rig).await.len(), 0);
+    assert_eq!(plugins.store().list().unwrap(), roots_before);
+
+    // A subset, in the marketplace's order, whatever order it was asked in.
+    let (added, _) = plugins
+        .add_marketplace(
+            path_source(&market),
+            &["ud-perf".into(), "ud-canopy-data".into(), "ud-perf".into()],
+        )
+        .await
+        .unwrap();
+    let names: Vec<&str> = added.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(names, ["ud-canopy-data", "ud-perf"]);
+    assert_eq!(
+        external_catalog_names(&rig).await,
+        ["ud-canopy-data", "ud-perf"]
+    );
+
+    // No filter still adds everything (the third one now).
+    let (added, _) = plugins
+        .add_marketplace(path_source(&market), &[])
+        .await
+        .unwrap();
+    assert_eq!(added.len(), 3);
+    assert_eq!(external_catalog_names(&rig).await.len(), 3);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn updating_rereads_the_recorded_source_and_marks_sessions_only_when_it_changed() {
+    let rig = rig().await;
+    let plugins = &rig.kernel.deps.plugins;
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let source_parent = root.join("actual");
+    let alias = root.join("alias");
+    copy_tree(&codeword_dir("claude"), &source_parent.join("plug"));
+    std::os::unix::fs::symlink(&source_parent, &alias).unwrap();
+    let dir = alias.join("plug");
+    let (entry, _) = plugins.add(path_source(&dir)).await.unwrap();
+    let session = rig.create(Some(vec![CODEWORD]), &[]).await;
+
+    // Nothing changed: same content, no session is touched.
+    let (update, change) = plugins.update(CODEWORD).await.unwrap();
+    assert!(!update.changed);
+    assert_eq!(update.plugin.root, entry.root);
+    assert_eq!(change.affected_sessions.len(), 0);
+    assert!(!rig.info(session.id).await.pending);
+
+    // The source changed: new content, the session that enabled it is marked.
+    append(&dir.join("skills/codeword-alpha/SKILL.md"), "\nMore.\n");
+    let (update, change) = plugins.update(CODEWORD).await.unwrap();
+    assert!(update.changed);
+    assert_ne!(update.plugin.root, entry.root);
+    assert_eq!(change.affected_sessions, [session.id]);
+    assert_eq!(
+        plugins.get(CODEWORD).await.unwrap().root,
+        update.plugin.root
+    );
+    rig.kernel
+        .sessions
+        .plugins_catalog_changed(change.affected_sessions)
+        .await;
+    assert!(rig.info(session.id).await.pending);
+
+    // The source now provides another plugin: refused, the entry is kept.
+    let manifest = dir.join(".claude-plugin/plugin.json");
+    let original = std::fs::read_to_string(&manifest).unwrap();
+    std::fs::write(&manifest, original.replace(CODEWORD, "renamed-plugin")).unwrap();
+    let err = plugins.update(CODEWORD).await.unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidRequest);
+    assert!(
+        err.message.contains("renamed-plugin") && err.message.contains(CODEWORD),
+        "{err}"
+    );
+    assert_eq!(external_catalog_names(&rig).await, [CODEWORD]);
+    assert_eq!(
+        plugins.get(CODEWORD).await.unwrap().root,
+        update.plugin.root
+    );
+
+    // The source is gone: the error says which plugin and what failed.
+    std::fs::remove_dir_all(&dir).unwrap();
+    let err = plugins.update(CODEWORD).await.unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidRequest);
+    assert!(
+        err.message
+            .starts_with(&format!("could not update plugin `{CODEWORD}`")),
+        "{err}"
+    );
+
+    // Unknown plugins are not found.
+    let err = plugins.update("ghost").await.unwrap_err();
+    assert_eq!(err.code, ErrorCode::NotFound, "{err}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn usage_counts_the_projects_and_sessions_that_enable_each_plugin() {
+    let rig = rig().await;
+    let plugins = &rig.kernel.deps.plugins;
+    rig.add("claude").await;
+    for name in ["ud-perf", "ud-canopy-data"] {
+        plugins
+            .add(path_source(
+                &fixtures().join("agent-plugins/plugins").join(name),
+            ))
+            .await
+            .unwrap();
+    }
+    let live = |id: SessionId| rig.kernel.sessions.is_live(id);
+    assert!(
+        plugins.usage(live).await.unwrap().is_empty(),
+        "nothing selects anything yet"
+    );
+
+    let on = rig.create(Some(vec![CODEWORD]), &[]).await;
+    let skills = rig
+        .create(Some(vec![CODEWORD]), &["fleet-codeword:codeword-beta"])
+        .await;
+    // Only a switched-off skill of a plugin that is not enabled: no usage.
+    rig.create(Some(vec![]), &["fleet-codeword:codeword-beta"])
+        .await;
+    let (p1, p2) = (ProjectId::new(), ProjectId::new());
+    for (project, enabled) in [(p1, vec![CODEWORD]), (p2, vec![CODEWORD, "ud-perf"])] {
+        plugins
+            .change_project_selection(
+                project,
+                SelectionChange::Replace(sel(&enabled, &["fleet-codeword:codeword-alpha"])),
+            )
+            .await
+            .unwrap();
+    }
+
+    let usage = plugins.usage(live).await.unwrap();
+    let listed: Vec<&str> = usage.iter().map(|u| u.plugin.as_str()).collect();
+    assert_eq!(
+        listed,
+        [CODEWORD, "ud-perf"],
+        "sorted by name; ud-canopy-data is selected nowhere"
+    );
+    let mut projects = vec![p1, p2];
+    projects.sort_unstable();
+    let mut sessions = vec![on.id, skills.id];
+    sessions.sort_unstable_by(|a, b| b.cmp(a));
+    assert_eq!(usage[0].projects, projects);
+    assert_eq!(usage[0].sessions, sessions, "newest first");
+    assert_eq!(usage[0].sessions_total, 2);
+    assert_eq!(usage[0].sessions_live, 2);
+    assert!(usage[0].is_used());
+    assert_eq!(usage[1].projects, [p2]);
+    assert_eq!(usage[1].sessions.len(), 0);
+    assert_eq!(usage[1].sessions_total, 0);
+
+    // A stopped session still counts, but no longer as live.
+    rig.kernel.sessions.stop(skills.id).await.unwrap();
+    let start = Instant::now();
+    while rig.kernel.sessions.is_live(skills.id) {
+        assert!(
+            start.elapsed() < WAIT,
+            "the session never left the live set"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let usage = plugins.usage(live).await.unwrap();
+    assert_eq!(usage[0].sessions_total, 2);
+    assert_eq!(usage[0].sessions_live, 1);
+
+    // Ids are bounded, the total is not.
+    let mut all = sessions.clone();
+    for _ in 0..(MAX_USAGE_SESSIONS + 6) {
+        let id = SessionId::new();
+        plugins
+            .put_session_selection(
+                id,
+                SelectionRecord {
+                    selection: sel(&[CODEWORD], &[]),
+                    generation: 0,
+                },
+            )
+            .await
+            .unwrap();
+        all.push(id);
+    }
+    all.sort_unstable_by(|a, b| b.cmp(a));
+    let usage = plugins.usage(live).await.unwrap();
+    assert_eq!(usage[0].sessions.len(), MAX_USAGE_SESSIONS);
+    assert_eq!(usage[0].sessions_total as usize, all.len());
+    assert_eq!(usage[0].sessions, all[..MAX_USAGE_SESSIONS]);
+    assert_eq!(usage[0].sessions_live, 1);
+
+    // Removing a plugin takes it out of every usage (ud-perf is still
+    // enabled by the second project).
+    plugins.remove(CODEWORD).await.unwrap();
+    let usage = plugins.usage(live).await.unwrap();
+    assert_eq!(
+        usage.iter().map(|u| u.plugin.as_str()).collect::<Vec<_>>(),
+        ["ud-perf"]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repository_sources_are_added_updated_and_leave_no_clone_behind() {
+    let rig = rig().await;
+    let plugins = &rig.kernel.deps.plugins;
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+
+    // A repository whose root is the plugin.
+    let repo = root.join("repo");
+    copy_tree(&codeword_dir("claude"), &repo);
+    init_repo(&repo);
+    let source = repo_source(&repo, None);
+    let (entry, _) = plugins.add(source.clone()).await.unwrap();
+    assert_eq!(entry.name, CODEWORD);
+    assert_eq!(entry.source, source, "the recorded source is the one given");
+    assert_eq!(entry.inventory.skills.len(), 3);
+
+    // Nothing new upstream.
+    let (update, change) = plugins.update(CODEWORD).await.unwrap();
+    assert!(!update.changed && change.affected_sessions.is_empty());
+
+    // A new commit upstream.
+    append(&repo.join("skills/codeword-beta/SKILL.md"), "\nMore.\n");
+    commit_all(&repo, "tweak beta");
+    let (update, _) = plugins.update(CODEWORD).await.unwrap();
+    assert!(update.changed);
+    assert_ne!(update.plugin.root, entry.root);
+
+    // The same repository pinned to a branch lands on the same content.
+    let pinned = PluginSource::Git {
+        url: file_url(&repo),
+        rev: Some("main".into()),
+        subdir: None,
+    };
+    let (again, _) = plugins.add(pinned.clone()).await.unwrap();
+    assert_eq!(again.root, update.plugin.root);
+    assert_eq!(again.source, pinned);
+
+    // A revision that does not exist, and a sub-directory that escapes the
+    // clone, are refused with a message that does not show the scratch path.
+    let err = plugins
+        .add(PluginSource::Git {
+            url: file_url(&repo),
+            rev: Some("no-such-branch".into()),
+            subdir: None,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidRequest);
+    assert!(err.message.starts_with("cloning file://"), "{err}");
+    assert!(err.message.contains("no-such-branch"), "{err}");
+    assert!(!err.message.contains("clone-"), "{err}");
+    let err = plugins
+        .add(repo_source(&repo, Some("../elsewhere")))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidRequest);
+    assert!(err.message.contains("relative path"), "{err}");
+
+    // A directory that is not a plugin is named by its place in the
+    // repository, not by the scratch clone.
+    let err = plugins
+        .add(repo_source(&repo, Some("skills")))
+        .await
+        .unwrap_err();
+    assert!(err.message.contains("`skills`"), "{err}");
+    assert!(!err.message.contains("clone-"), "{err}");
+
+    assert!(
+        scratch_clones(&rig).is_empty(),
+        "{:?}",
+        scratch_clones(&rig)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_marketplace_repository_is_previewed_added_and_updated_through_its_subdirectory() {
+    let rig = rig().await;
+    let plugins = &rig.kernel.deps.plugins;
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+
+    // The marketplace lives in `catalog/` of the repository.
+    let repo = root.join("market");
+    copy_tree(&fixtures().join("agent-plugins"), &repo.join("catalog"));
+    std::fs::write(repo.join("README.md"), "a repository with a catalog\n").unwrap();
+    init_repo(&repo);
+    let source = repo_source(&repo, Some("catalog"));
+    let roots_before = plugins.store().list().unwrap();
+
+    let preview = plugins.preview_marketplace(source.clone()).await.unwrap();
+    assert_eq!(
+        effects(&preview),
+        [
+            ("ud-canopy-data", CatalogEffect::New),
+            ("ud-internal-mcps", CatalogEffect::New),
+            ("ud-perf", CatalogEffect::New),
+        ]
+    );
+    // Each plugin is recorded under the marketplace's sub-directory joined
+    // with its own.
+    assert_eq!(
+        preview.plugins[2].source,
+        repo_source(&repo, Some("catalog/plugins/ud-perf"))
+    );
+    assert_eq!(plugins.store().list().unwrap(), roots_before);
+    assert_eq!(external_catalog_names(&rig).await.len(), 0);
+
+    let err = plugins
+        .add_marketplace(source.clone(), &["ghost".into()])
+        .await
+        .unwrap_err();
+    assert!(err.message.contains("`ghost`"), "{err}");
+    assert_eq!(external_catalog_names(&rig).await.len(), 0);
+
+    let (added, _) = plugins
+        .add_marketplace(source.clone(), &["ud-perf".into()])
+        .await
+        .unwrap();
+    assert_eq!(added.len(), 1);
+    assert_eq!(
+        added[0].source,
+        repo_source(&repo, Some("catalog/plugins/ud-perf"))
+    );
+
+    // The recorded source is enough to update it later.
+    let (update, _) = plugins.update("ud-perf").await.unwrap();
+    assert!(!update.changed);
+    append(
+        &repo.join("catalog/plugins/ud-perf/skills/react-memory-patterns/SKILL.md"),
+        "\nOne more rule.\n",
+    );
+    commit_all(&repo, "tweak ud-perf");
+    let (update, _) = plugins.update("ud-perf").await.unwrap();
+    assert!(update.changed);
+    let preview = plugins.preview_marketplace(source).await.unwrap();
+    assert_eq!(
+        effects(&preview)[2],
+        ("ud-perf", CatalogEffect::Unchanged),
+        "the preview sees the updated entry"
+    );
+
+    // A plugin on its own, from the same repository.
+    let (one, _) = plugins
+        .add(repo_source(&repo, Some("catalog/plugins/ud-canopy-data")))
+        .await
+        .unwrap();
+    assert_eq!(one.name, "ud-canopy-data");
+    assert!(
+        scratch_clones(&rig).is_empty(),
+        "{:?}",
+        scratch_clones(&rig)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn local_marketplace_catalog_update_rejects_a_redirected_source() {
+    let rig = rig().await;
+    let plugins = &rig.kernel.deps.plugins;
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let market = root.join("market");
+    let dir = market.join("plugins/codeword");
+    let skill = "skills/codeword-alpha/SKILL.md";
+    copy_tree(&codeword_dir("claude"), &dir);
+    std::fs::create_dir(market.join(".claude-plugin")).unwrap();
+    std::fs::write(
+        market.join(".claude-plugin/marketplace.json"),
+        r#"{"plugins":[{"source":"./plugins/codeword"}]}"#,
+    )
+    .unwrap();
+
+    let (added, _) = plugins
+        .add_marketplace(path_source(&market), &[CODEWORD.into()])
+        .await
+        .unwrap();
+    let [added] = added.as_slice() else {
+        panic!("one marketplace plugin expected");
+    };
+    assert_eq!(
+        added.source,
+        PluginSource::Path {
+            path: dir.clone(),
+            root: Some(market.clone()),
+        }
+    );
+
+    append(&dir.join(skill), "\nChanged in the marketplace.\n");
+    let (update, _) = plugins.update(CODEWORD).await.unwrap();
+    assert!(update.changed);
+    assert_ne!(update.plugin.root, added.root);
+    assert_eq!(plugins.get(CODEWORD).await.unwrap(), update.plugin);
+
+    let mut legacy = update.plugin;
+    legacy.source = path_source(&dir);
+    rig.kernel
+        .deps
+        .store
+        .write(fleet_store::WriteCmd::UpsertPlugin(legacy))
+        .await
+        .unwrap();
+    let (update, _) = plugins.update(CODEWORD).await.unwrap();
+    assert!(!update.changed);
+
+    let outside = root.join("outside");
+    copy_tree(&codeword_dir("claude"), &outside.join("codeword"));
+    append(&outside.join("codeword").join(skill), "\nFrom outside.\n");
+    std::fs::rename(market.join("plugins"), root.join("saved-plugins")).unwrap();
+    std::os::unix::fs::symlink(&outside, market.join("plugins")).unwrap();
+    let roots = plugins.store().list().unwrap();
+
+    for (marketplace_root, message) in [(Some(market), "symlink"), (None, "re-add this plugin")] {
+        let mut previous = update.plugin.clone();
+        previous.source = PluginSource::Path {
+            path: dir.clone(),
+            root: marketplace_root,
+        };
+        rig.kernel
+            .deps
+            .store
+            .write(fleet_store::WriteCmd::UpsertPlugin(previous.clone()))
+            .await
+            .unwrap();
+        let error = plugins.update(CODEWORD).await.unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidRequest);
+        assert!(error.message.contains(message), "{error}");
+        assert_eq!(plugins.get(CODEWORD).await.unwrap(), previous);
+        assert_eq!(plugins.store().list().unwrap(), roots);
+    }
+}
+
+async fn assert_marketplace_refresh_keeps_recorded_root(standalone: bool) {
+    let rig = rig().await;
+    let plugins = &rig.kernel.deps.plugins;
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let parent = root.join("original");
+    let market = parent.join("market");
+    let relative = if standalone { "" } else { "plugins/codeword" };
+    copy_tree(&codeword_dir("claude"), &market.join(relative));
+    if !standalone {
+        std::fs::create_dir(market.join(".claude-plugin")).unwrap();
+        std::fs::write(
+            market.join(".claude-plugin/marketplace.json"),
+            r#"{"plugins":[{"source":"./plugins/codeword"}]}"#,
+        )
+        .unwrap();
+    }
+    let (added, _) = plugins
+        .add_marketplace(path_source(&market), &[])
+        .await
+        .unwrap();
+    let [recorded] = added.as_slice() else {
+        panic!("one marketplace plugin expected");
+    };
+    assert_eq!(
+        recorded.source,
+        PluginSource::Path {
+            path: market.join(relative),
+            root: Some(market.clone())
+        }
+    );
+    let roots = plugins.store().list().unwrap();
+
+    let replacement = root.join("replacement");
+    let replacement_plugin = replacement.join("market").join(relative);
+    copy_tree(&codeword_dir("claude"), &replacement_plugin);
+    append(
+        &replacement_plugin.join("skills/codeword-alpha/SKILL.md"),
+        "\nUpdated fixture.\n",
+    );
+    std::fs::rename(&parent, root.join("saved")).unwrap();
+    std::os::unix::fs::symlink(&replacement, &parent).unwrap();
+
+    let error = plugins.update(CODEWORD).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidRequest);
+    assert!(error.message.contains("re-add this plugin"), "{error}");
+    assert_eq!(&plugins.get(CODEWORD).await.unwrap(), recorded);
+    assert_eq!(plugins.store().list().unwrap(), roots);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn marketplace_refresh_keeps_recorded_root() {
+    assert_marketplace_refresh_keeps_recorded_root(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn standalone_marketplace_refresh_keeps_recorded_root() {
+    assert_marketplace_refresh_keeps_recorded_root(true).await;
+}
+
+async fn assert_legacy_catalog_update_suggests_readd(link: &str, target: &str) {
+    let rig = rig().await;
+    let plugins = &rig.kernel.deps.plugins;
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let fixture = root.join("fixture");
+    copy_tree(&codeword_dir("claude"), &fixture);
+    let (mut entry, _) = plugins.add(path_source(&fixture)).await.unwrap();
+    entry.source = path_source(&root.join("plugins/codeword"));
+    rig.kernel
+        .deps
+        .store
+        .write(fleet_store::WriteCmd::UpsertPlugin(entry))
+        .await
+        .unwrap();
+
+    let link = root.join(link);
+    std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(root.join(target), link).unwrap();
+
+    let error = plugins.update(CODEWORD).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidRequest);
+    assert!(
+        error
+            .message
+            .ends_with("re-add this plugin from a verified source"),
+        "{error}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn legacy_catalog_update_suggests_readd_for_a_symlinked_directory() {
+    assert_legacy_catalog_update_suggests_readd("plugins/codeword", "fixture").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn legacy_catalog_update_suggests_readd_for_a_dangling_ancestor_redirect() {
+    assert_legacy_catalog_update_suggests_readd("plugins", "missing").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_management_requests_reach_the_same_state() {
+    use fleet_protocol::request::RequestBody as R;
+    use fleet_protocol::response::ResponseBody as S;
+    let rig = rig().await;
+    let ctx = RequestCtx::internal();
+    let market = fixtures().join("agent-plugins");
+
+    let S::MarketplacePreview(preview) = rig
+        .kernel
+        .handle(
+            &ctx,
+            R::PreviewMarketplace {
+                source: path_source(&market),
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("preview expected");
+    };
+    assert_eq!(preview.plugins.len(), 3);
+    let S::Plugins(listed) = rig.kernel.handle(&ctx, R::ListPlugins).await.unwrap() else {
+        panic!("plugins expected");
+    };
+    assert!(
+        listed.len() == 1 && listed[0].builtin,
+        "a preview adds nothing beyond the built-in"
+    );
+
+    let S::Plugins(added) = rig
+        .kernel
+        .handle(
+            &ctx,
+            R::AddMarketplace {
+                source: path_source(&market),
+                only: vec!["ud-perf".into()],
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("plugins expected");
+    };
+    assert_eq!(added.len(), 1);
+    assert_eq!(added[0].name, "ud-perf");
+
+    let session = rig.create(Some(vec!["ud-perf"]), &[]).await;
+    let S::PluginUsage(usage) = rig.kernel.handle(&ctx, R::ListPluginUsage).await.unwrap() else {
+        panic!("usage expected");
+    };
+    assert_eq!(usage.len(), 1);
+    assert_eq!(usage[0].plugin, "ud-perf");
+    assert_eq!(usage[0].sessions, [session.id]);
+    assert_eq!((usage[0].sessions_total, usage[0].sessions_live), (1, 1));
+
+    let S::PluginUpdated(update) = rig
+        .kernel
+        .handle(
+            &ctx,
+            R::UpdatePlugin {
+                name: "ud-perf".into(),
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("update expected");
+    };
+    assert!(!update.changed);
+    assert_eq!(update.plugin.name, "ud-perf");
+
+    let err = rig
+        .kernel
+        .handle(
+            &ctx,
+            R::UpdatePlugin {
+                name: "ghost".into(),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::NotFound);
+    let err = rig
+        .kernel
+        .handle(
+            &ctx,
+            R::AddMarketplace {
+                source: path_source(&market),
+                only: vec!["ghost".into()],
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidRequest);
+
+    // A client finds the new methods in the welcome manifest.
+    let manifest = fleet_protocol::Manifest::current();
+    for method in ["preview_marketplace", "update_plugin", "list_plugin_usage"] {
+        assert!(manifest.serves_method(method), "{method}");
+    }
+}
+
+// Built-in payload and opt-in behavior are a shipping contract, not a live harness test.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn builtin_fleet_skills_are_verbatim_and_off_by_default() {
+    let options = fleet_plugins::ReadDirOptions::default();
+    let rig = rig().await;
+    let entry = rig.kernel.deps.plugins.get("fleet-tools").await.unwrap();
+    let root = rig.home.join("plugins/roots").join(&entry.root);
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../skills");
+    for skill in ["fleet-cli", "fleet-mcp"] {
+        let authored = fleet_plugins::read_dir(&source.join(skill), &options).unwrap();
+        let shipped = fleet_plugins::read_dir(&root.join("skills").join(skill), &options).unwrap();
+        assert_eq!(
+            shipped, authored,
+            "{skill} must ship byte for byte, including references"
+        );
+    }
+    assert_eq!(entry.inventory.skills.len(), 2);
+    for layout in [fleet_plugins::Layout::Claude, fleet_plugins::Layout::Codex] {
+        let effective = fleet_plugins::build_effective(
+            rig.kernel.deps.plugins.store(),
+            &fleet_plugins_ref(&entry),
+            layout,
+            &std::collections::BTreeSet::new(),
+        )
+        .unwrap();
+        let effective_root = rig.kernel.deps.plugins.store().root_path(&effective.plugin);
+        for skill in ["fleet-cli", "fleet-mcp"] {
+            assert_eq!(
+                fleet_plugins::read_dir(&effective_root.join("skills").join(skill), &options)
+                    .unwrap(),
+                fleet_plugins::read_dir(&source.join(skill), &options).unwrap(),
+                "{layout}: {skill}"
+            );
+        }
+    }
+    let session = rig.create(None, &[]).await;
+    assert_eq!(
+        rig.info(session.id).await.selection.enabled,
+        Vec::<compact_str::CompactString>::new()
+    );
+    assert!(
+        rig.log.opens()[0].roots.is_empty(),
+        "built-ins require explicit selection"
+    );
+    rig.kernel.shutdown().await;
+}

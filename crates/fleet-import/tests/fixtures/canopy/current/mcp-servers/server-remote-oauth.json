@@ -1,0 +1,36 @@
+{
+  "version": 1,
+  "server": {
+    "definition": {
+      "id": "remote-oauth",
+      "name": "Remote Docs",
+      "description": "",
+      "type": "http",
+      "createdAt": "2026-01-01T00:00:00.000Z",
+      "updatedAt": "2026-01-01T00:00:00.000Z",
+      "url": "https://mcp.example.test/docs",
+      "oauth": {
+        "usePkce": true,
+        "clientId": "public-client",
+        "clientSecret": "FAKE-SECRET-VALUE-0003"
+      },
+      "curated": {
+        "key": "docs",
+        "docsUrl": "https://example.test/docs"
+      }
+    },
+    "configs": [
+      {
+        "id": "default",
+        "name": "default",
+        "description": "",
+        "enabled": true,
+        "envVars": {},
+        "extraArgs": [],
+        "extraHeaders": {},
+        "createdAt": "2026-01-01T00:00:00.000Z",
+        "updatedAt": "2026-01-01T00:00:00.000Z"
+      }
+    ]
+  }
+}

@@ -1,0 +1,270 @@
+//! Opt-in live test: a real Claude parent delegates to a real Codex child.
+//!
+//! Costs a few cents of tokens, so it is `#[ignore]`d and also gated on
+//! `FLEET_LIVE_TESTS=1`:
+//!
+//! ```text
+//! FLEET_LIVE_TESTS=1 cargo test -p fleet-daemon --features live --test live_delegation -- --ignored --nocapture
+//! ```
+//!
+//! Nothing here can edit files: Claude runs with its built-in tools disabled
+//! (`--tools ""`, so the only tools it has are the fleet ones), Codex with an
+//! approval policy of `never` and a read-only sandbox, both in a scratch
+//! directory. `FLEET_LIVE_CODEX_MODEL` overrides the Codex model (default:
+//! the cheapest one on the author's account; empty = codex's own default).
+
+#![expect(clippy::print_stderr, reason = "live test: report what happened")]
+
+use crate::test_tempdir as tempfile;
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use fleet_core::event::{ContentBlock, ItemBody, Provenance, Role, ToolKind, TurnInput};
+use fleet_core::model::{DelegationStatus, HarnessKind, HarnessRef, PermissionMode, SessionState};
+use fleet_daemon::bus::Delivery;
+use fleet_daemon::config::Limits;
+use fleet_daemon::ctx::RequestCtx;
+use fleet_daemon::{DaemonConfig, DriverRegistry, Paths};
+use fleet_harness_claude::{ClaudeConfig, ClaudeDriver};
+use fleet_harness_codex::{CodexConfig, CodexDriver, ModePolicies, ModePolicy};
+use fleet_proc::Supervisor;
+use fleet_protocol::event::{EventBody, SubscriptionFilter};
+use fleet_protocol::page::PageRequest;
+use fleet_protocol::request::CreateSession;
+use parking_lot::Mutex;
+
+const WAIT: Duration = Duration::from_secs(240);
+
+fn live() -> bool {
+    std::env::var("FLEET_LIVE_TESTS").as_deref() == Ok("1")
+}
+
+fn codex_model() -> Option<String> {
+    match std::env::var("FLEET_LIVE_CODEX_MODEL") {
+        Ok(m) if m.is_empty() => None,
+        Ok(m) => Some(m),
+        Err(_) => Some("gpt-6-luna".to_owned()),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "runs the real claude and codex CLIs; set FLEET_LIVE_TESTS=1"]
+async fn a_claude_parent_delegates_to_a_codex_child_and_hears_back() {
+    if !live() {
+        eprintln!("FLEET_LIVE_TESTS=1 not set; skipping");
+        return;
+    }
+    let supervisor = Supervisor::new();
+    let read_only = ModePolicy {
+        approval: fleet_harness_codex::protocol::ApprovalPolicy::Never,
+        sandbox: fleet_harness_codex::protocol::SandboxMode::ReadOnly,
+        network_access: false,
+    };
+    let claude = ClaudeDriver::new(
+        ClaudeConfig {
+            // No built-in tools at all, and no transcript left behind.
+            extra_args: vec![
+                "--tools".into(),
+                "".into(),
+                "--no-session-persistence".into(),
+            ],
+            ..ClaudeConfig::default()
+        },
+        supervisor.clone(),
+    );
+    let codex = CodexDriver::with_supervisor(
+        CodexConfig {
+            mode_policies: ModePolicies {
+                ask: read_only,
+                accept_edits: read_only,
+                plan: read_only,
+                full_access: read_only,
+            },
+            ..CodexConfig::default()
+        },
+        supervisor.clone(),
+    );
+    let home = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let kernel = fleet_daemon::test_support::open(
+        Paths::new(home.path().join("fleet")),
+        DaemonConfig {
+            limits: Limits {
+                idle_park_after: Duration::from_hours(1),
+                notice_quiet: Duration::from_millis(500),
+                ..Limits::default()
+            }
+            .into(),
+            ..DaemonConfig::default()
+        },
+        DriverRegistry::new()
+            .with(Arc::new(claude))
+            .with(Arc::new(codex)),
+        supervisor,
+    )
+    .await
+    .unwrap();
+
+    let mut sub = kernel
+        .bus()
+        .subscribe(SubscriptionFilter::default(), None)
+        .unwrap();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&events);
+    tokio::spawn(async move {
+        while let Some(d) = sub.next().await {
+            if let Delivery::Event(e) = d {
+                sink.lock().push((*e.body).clone());
+            }
+        }
+    });
+
+    // Full access so the fleet tool runs unattended; there is nothing else
+    // for it to touch (no built-in tools).
+    let model = codex_model().map_or_else(String::new, |m| format!(", \"model\": \"{m}\""));
+    let parent = kernel
+        .sessions
+        .create(
+            &RequestCtx::internal(),
+            CreateSession {
+                speed: None,
+                mcp_servers: None,
+                harness: HarnessRef::new(HarnessKind::Claude),
+                worktree: None,
+                cwd: Some(work.path().to_owned()),
+                model: Some("haiku".into()),
+                permission_mode: Some(PermissionMode::FullAccess),
+                endpoint: None,
+                title: Some("live parent".into()),
+                no_endpoint: false,
+                reasoning_effort: None,
+                plugins: None,
+                disabled_skills: Vec::new(),
+                initial_prompt: Some(TurnInput::text(format!(
+                    "Call the tool mcp__fleet__fleet_delegate exactly once with these arguments: \
+                     {{\"harness\": \"codex\", \"permission_mode\": \"plan\", \"description\": \"pong\"{model}, \
+                     \"prompt\": \"Reply with just the word PONG and nothing else. Do not use any tools.\"}}. \
+                     Then reply with one short sentence saying you started a delegate, and end your \
+                     turn. Do not call any other tool. When a message later tells you the delegate \
+                     finished, just acknowledge it in one short sentence."
+                ))),
+            },
+        )
+        .await
+        .unwrap();
+    eprintln!("parent session {}", parent.id);
+
+    // The delegation appears, runs on codex, completes, and the parent hears.
+    let start = Instant::now();
+    let done = loop {
+        let ds = kernel
+            .broker
+            .list(parent.id, PageRequest::default())
+            .await
+            .unwrap()
+            .items;
+        if let Some(d) = ds
+            .into_iter()
+            .find(|d| d.status.is_terminal() && d.notified)
+        {
+            break d;
+        }
+        assert!(
+            start.elapsed() < WAIT,
+            "no completed + notified delegation in time"
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    };
+    eprintln!(
+        "delegation {} {:?} in {:?}; excerpt {:?}",
+        done.child,
+        done.status,
+        start.elapsed(),
+        done.results.last().map(|r| r.excerpt.clone())
+    );
+    assert_eq!(done.status, DelegationStatus::Completed, "{done:#?}");
+    assert_eq!(done.depth, 1);
+    let child = kernel.sessions.get(done.child).await.unwrap();
+    assert_eq!(child.harness.kind, HarnessKind::Codex);
+    assert_eq!(child.parent, Some(parent.id));
+    let answer = &done.results.last().unwrap().excerpt;
+    assert!(
+        answer.to_uppercase().contains("PONG"),
+        "codex answered {answer:?}"
+    );
+
+    // The parent called the tool (as a fleet tool item) and got one notice.
+    let parent_items = kernel
+        .sessions
+        .transcript(
+            parent.id,
+            PageRequest {
+                limit: 200,
+                after: None,
+            },
+        )
+        .await
+        .unwrap();
+    let tool_calls: Vec<_> = parent_items
+        .items
+        .iter()
+        .filter_map(|i| match &i.body {
+            ItemBody::ToolCall(c) if c.kind == ToolKind::Fleet => Some(c),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        tool_calls.iter().any(|c| c.name.contains("fleet_delegate")),
+        "{tool_calls:#?}"
+    );
+    let notices: Vec<_> = events
+        .lock()
+        .iter()
+        .filter_map(|e| match e {
+            EventBody::Session { event, .. } if event.session == parent.id => match &event.kind {
+                fleet_core::event::EventKind::TurnStarted {
+                    provenance: Provenance::DelegateNotice { child },
+                    ..
+                } => Some(*child),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        notices,
+        [done.child],
+        "exactly one notice turn, naming the child"
+    );
+    let notice_text = parent_items
+        .items
+        .iter()
+        .find_map(|i| match &i.body {
+            ItemBody::Message {
+                role: Role::User,
+                content,
+            } => content.iter().find_map(|b| match b {
+                ContentBlock::Text { text } if text.contains("finished: completed") => {
+                    Some(text.clone())
+                }
+                _ => None,
+            }),
+            _ => None,
+        })
+        .expect("the notice is in the parent's transcript");
+    eprintln!("notice the parent received: {notice_text}");
+
+    // Let the parent's notice turn end, then clean up.
+    let end = Instant::now();
+    while !matches!(
+        kernel.sessions.get(parent.id).await.unwrap().state,
+        SessionState::Idle
+    ) && end.elapsed() < Duration::from_secs(120)
+    {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    kernel.shutdown().await;
+}
+
+use ::tempfile as test_tempdir;

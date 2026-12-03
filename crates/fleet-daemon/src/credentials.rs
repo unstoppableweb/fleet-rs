@@ -1,0 +1,1223 @@
+//! Session credentials and the harness-process map (ARCHITECTURE §4,
+//! "Callers").
+//!
+//! Each harness open is issued a [`SessionCredential`]: a random secret that
+//! lives only in this registry and in the agent's environment
+//! (`FLEET_SESSION_CREDENTIAL`). A client inside the session proves it in the
+//! handshake (`Auth.session`), which **attributes** the connection to that
+//! session. It is never authority: every same-uid process can read another's
+//! environment, so the daemon also maps each harness process's pid to the
+//! sessions it serves, and the peer's process tree decides what the caller may
+//! do (`server::peer`).
+//!
+//! Both halves are owned by guards the session's admission holds
+//! ([`CredentialGuard`], [`ProcessGuard`]): they are revoked when the harness
+//! is gone (open failed, parked, stopped, failed, daemon shutdown), at the
+//! same moment as the broker's tool-route bearer.
+//!
+//! A daemon started *inside* an agent session (an agent's test daemon in
+//! another `FLEET_HOME`) inherits its creator's credential. It keeps it as
+//! [`Credentials::inherited`]: a proof made with it is the agent that owns
+//! this daemon. That holds only when the inherited `FLEET_SESSION_HOME`
+//! names another data root; a daemon of the same home was restarted from an
+//! agent, and the inherited credential is then just an unknown proof.
+
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, Weak};
+
+use fleet_core::SessionId;
+use fleet_core::model::PermissionMode;
+use fleet_core::session_credential::{
+    SESSION_SECRET_LEN, SessionCredential, same_dir, session_homes_from_env,
+};
+use fleet_proc::{StartTime, process_start_time};
+use fleet_protocol::{Nonce, SessionProof};
+use parking_lot::Mutex;
+
+use crate::ctx::ProcessIdentity;
+
+/// The sessions one harness process serves: one for Claude, several for a
+/// Codex `app-server` or an ACP adapter process.
+pub type Served = Vec<SessionId>;
+
+/// What a session proof turned out to be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProofCheck {
+    /// A live credential of this daemon.
+    Valid(SessionId),
+    /// The credential this daemon inherited from the agent that started it
+    /// (another home only; see the module docs).
+    Inherited,
+    /// Unknown, revoked or wrong: never authenticates, and never makes the
+    /// caller the person.
+    Unknown,
+}
+
+/// The registry. One per daemon, shared through `Deps`.
+#[derive(Debug)]
+pub struct Credentials {
+    inner: Mutex<Inner>,
+    inherited: Option<SessionCredential>,
+    /// The `FLEET_SESSION_HOME` chain for this daemon's agents: its own root
+    /// (absolute), then the chain it inherited.
+    agent_homes: Vec<std::path::PathBuf>,
+    /// Asks the OS whether a process identity is still the same process
+    /// ([`os_liveness`]; a fake one in tests, to inject lookup failures).
+    probe: fn(ProcessIdentity) -> Liveness,
+    /// The authority generation, shared with `Inner`: see
+    /// [`AUTHORITY_STEP`]. A guarded input reads it before its last checks
+    /// and acts only on a settled snapshot ([`Credentials::authority_settled`]).
+    generation: Arc<AuthorityClock>,
+}
+
+#[derive(Debug, Default)]
+struct AuthorityClock {
+    counter: Arc<AtomicU64>,
+    fork_claim: Arc<Mutex<()>>,
+}
+
+impl AuthorityClock {
+    fn advance(&self, step: u64) {
+        let _claim = self.fork_claim.lock();
+        self.counter
+            .fetch_add(step, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// One step of the authority generation. The counter's high
+/// bits count every lowering of an autonomy floor: a lowered process sticky
+/// floor, a process observed gone (its authority falls to `plan`), a lowered
+/// live session mode (under the row lock, as it is made). Its low 16 bits
+/// count cold lowerings in progress: a session mode lowered in a store
+/// write is marked from before the write until after it, and a snapshot
+/// taken while one is in progress is never settled. So no guard can read a
+/// row from before a lowering and still match a snapshot after it.
+const AUTHORITY_STEP: u64 = 1 << 16;
+
+/// The low bits of the authority generation: cold lowerings in progress.
+const AUTHORITY_IN_PROGRESS: u64 = AUTHORITY_STEP - 1;
+
+/// How many times a guarded check runs again because an autonomy floor was
+/// lowered while it ran, before the input is refused.
+pub(crate) const AUTHORITY_RECHECKS: u32 = 3;
+
+/// The refusal of an input whose last checks never settled: floors kept
+/// being lowered while they ran.
+pub(crate) fn authority_unsettled() -> crate::error::ServiceError {
+    crate::error::ServiceError::new(
+        fleet_protocol::error::ErrorCode::Unauthorized,
+        "Refused: autonomy floors kept changing while this input's authority was checked, so it \
+         was not sent. Check whether it is still allowed, and send it again if it is.",
+    )
+}
+
+/// A cold lowering in progress (see [`AUTHORITY_STEP`]): marked when made,
+/// and finished (with one more step) when dropped, after the store write.
+#[derive(Debug)]
+pub(crate) struct ColdLowering(Arc<AuthorityClock>);
+
+impl Drop for ColdLowering {
+    fn drop(&mut self) {
+        // One step up and one lowering in progress less, in one change.
+        self.0.advance(AUTHORITY_STEP - 1);
+    }
+}
+
+/// What the OS says about a process identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Liveness {
+    /// The pid runs, with this start time: the same process.
+    Current,
+    /// Proven gone: no such pid, or the pid now names a later process.
+    Gone,
+    /// The lookup failed (the platform could not say). Nothing is concluded:
+    /// its history is kept, and it is authorized as `plan` meanwhile.
+    Unknown,
+}
+
+/// [`Liveness`] from the OS. A missing start time is `Gone` only when
+/// `kill(pid, 0)` proves the pid absent (`ESRCH`); any other failure to read
+/// it is `Unknown`, never taken for an exit.
+pub(crate) fn os_liveness(identity: ProcessIdentity) -> Liveness {
+    match process_start_time(identity.pid) {
+        Some(start_time) if start_time == identity.start_time => Liveness::Current,
+        Some(_) => Liveness::Gone,
+        None => {
+            let Some(pid) = i32::try_from(identity.pid)
+                .ok()
+                .and_then(rustix::process::Pid::from_raw)
+            else {
+                return Liveness::Unknown;
+            };
+            match rustix::process::test_kill_process(pid) {
+                Err(errno) if errno == rustix::io::Errno::SRCH => Liveness::Gone,
+                _ => Liveness::Unknown,
+            }
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct Inner {
+    /// Live credentials, by session. The generation tells a guard from an
+    /// older open apart from the current one.
+    issued: HashMap<SessionId, Issued>,
+    /// Harness process identity → the sessions it currently serves, each
+    /// with the generation of the binding, so a guard from an earlier open
+    /// cannot remove a later binding.
+    processes: HashMap<ProcessIdentity, Vec<(SessionId, u64)>>,
+    /// Lowest floor of every session each process identity has served. Unlike
+    /// `processes`, this survives session unbinding while the process lives.
+    process_floors: HashMap<ProcessIdentity, PermissionMode>,
+    /// Every distinct session each process identity has served. It shares the
+    /// floor's lifetime so approvals remain tied to the process across reopens.
+    served_ever: HashMap<ProcessIdentity, HashSet<SessionId>>,
+    next_generation: u64,
+    /// The authority generation (`Credentials::generation`), so a prune
+    /// made under this lock advances it.
+    authority: Arc<AuthorityClock>,
+}
+
+impl Inner {
+    /// Forgets a process proven gone. Its authority fell (to `plan`, for a
+    /// live guard that captured it), so the authority generation moves,
+    /// under this lock.
+    fn prune(&mut self, identity: ProcessIdentity) {
+        self.processes.remove(&identity);
+        let had_floor = self.process_floors.remove(&identity).is_some();
+        self.served_ever.remove(&identity);
+        if had_floor {
+            self.authority.advance(AUTHORITY_STEP);
+        }
+    }
+
+    /// Returns the sticky floor for a current process identity, pruning only
+    /// that identity once the OS proves it gone (the pid exited or names a
+    /// later process). When the lookup fails, the history is kept and the
+    /// identity is authorized as `plan`: an unknown answer never erases a
+    /// floor (fail closed).
+    fn checked_floor(
+        &mut self,
+        identity: ProcessIdentity,
+        probe: fn(ProcessIdentity) -> Liveness,
+    ) -> Option<PermissionMode> {
+        let floor = self.process_floors.get(&identity).copied()?;
+        match probe(identity) {
+            Liveness::Current => Some(floor),
+            Liveness::Unknown => Some(PermissionMode::Plan),
+            Liveness::Gone => {
+                self.prune(identity);
+                None
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Issued {
+    secret: [u8; SESSION_SECRET_LEN],
+    generation: u64,
+}
+
+impl Issued {
+    /// Zeroes the secret where it lies. Called on the map's own slot before
+    /// the entry leaves it: removing or replacing moves the value out and
+    /// leaves the old bytes in the table's memory.
+    fn wipe(&mut self) {
+        self.secret.fill(0);
+        std::hint::black_box(&mut self.secret);
+    }
+}
+
+impl Drop for Issued {
+    fn drop(&mut self) {
+        self.wipe();
+    }
+}
+
+impl Credentials {
+    /// A registry with no inherited credential.
+    #[must_use]
+    pub fn new() -> Arc<Self> {
+        let generation = Arc::<AuthorityClock>::default();
+        Arc::new(Self {
+            inner: Mutex::new(Inner {
+                authority: Arc::clone(&generation),
+                ..Inner::default()
+            }),
+            inherited: None,
+            agent_homes: Vec::new(),
+            probe: os_liveness,
+            generation,
+        })
+    }
+
+    /// A registry for the daemon of `home`, keeping the credential it
+    /// inherited from its environment when that credential was issued for
+    /// another data root (see the module docs).
+    #[must_use]
+    pub fn from_env(home: &Path) -> Arc<Self> {
+        Self::with_inherited(
+            SessionCredential::from_env(),
+            &session_homes_from_env(),
+            home,
+        )
+    }
+
+    /// A registry for the daemon of `home` that started with `inherited` in
+    /// its environment, under the daemons of `issuer_homes` (the inherited
+    /// `FLEET_SESSION_HOME` chain). The credential is kept only when that
+    /// chain is known and none of it is this daemon's own root.
+    #[must_use]
+    pub fn with_inherited(
+        inherited: Option<SessionCredential>,
+        issuer_homes: &[std::path::PathBuf],
+        home: &Path,
+    ) -> Arc<Self> {
+        let own_root_above = issuer_homes.iter().any(|issuer| same_dir(issuer, home));
+        let inherited = inherited.filter(|_| !issuer_homes.is_empty() && !own_root_above);
+        if inherited.is_some() {
+            tracing::info!("started inside an agent session of another fleet home");
+        }
+        let mut agent_homes =
+            vec![std::path::absolute(home).unwrap_or_else(|_| home.to_path_buf())];
+        for issuer in issuer_homes {
+            if !agent_homes.iter().any(|known| same_dir(known, issuer)) {
+                agent_homes.push(issuer.clone());
+            }
+        }
+        let generation = Arc::<AuthorityClock>::default();
+        Arc::new(Self {
+            inner: Mutex::new(Inner {
+                authority: Arc::clone(&generation),
+                ..Inner::default()
+            }),
+            inherited,
+            agent_homes,
+            probe: os_liveness,
+            generation,
+        })
+    }
+
+    /// A registry whose process lookups go to `probe` (fault injection).
+    #[cfg(test)]
+    pub(crate) fn with_probe(probe: fn(ProcessIdentity) -> Liveness) -> Arc<Self> {
+        let generation = Arc::<AuthorityClock>::default();
+        Arc::new(Self {
+            inner: Mutex::new(Inner {
+                authority: Arc::clone(&generation),
+                ..Inner::default()
+            }),
+            inherited: None,
+            agent_homes: Vec::new(),
+            probe,
+            generation,
+        })
+    }
+
+    /// The `FLEET_SESSION_HOME` chain this daemon gives its agents: its own
+    /// root, then every root above it (empty for a registry built with
+    /// [`Credentials::new`]).
+    #[must_use]
+    pub fn agent_homes(&self) -> &[std::path::PathBuf] {
+        &self.agent_homes
+    }
+
+    /// Issues a fresh credential for one open of `session`, replacing any
+    /// earlier one. Dropping the guard revokes it.
+    #[must_use]
+    pub fn issue(self: &Arc<Self>, session: SessionId) -> (SessionCredential, CredentialGuard) {
+        let credential = SessionCredential::generate(session);
+        let mut inner = self.inner.lock();
+        inner.next_generation += 1;
+        let generation = inner.next_generation;
+        if let Some(old) = inner.issued.get_mut(&session) {
+            old.wipe();
+        }
+        let replaced = inner.issued.insert(
+            session,
+            Issued {
+                secret: *credential.secret(),
+                generation,
+            },
+        );
+        drop(replaced);
+        drop(inner);
+        let guard = CredentialGuard {
+            registry: Arc::downgrade(self),
+            session,
+            generation,
+        };
+        (credential, guard)
+    }
+
+    /// Records that harness process `(pid, start_time)` serves `session` at
+    /// `floor`, until the guard is dropped. The process floor remains after
+    /// unbinding and can only move downward.
+    #[must_use]
+    pub fn bind_process(
+        self: &Arc<Self>,
+        pid: u32,
+        start_time: StartTime,
+        session: SessionId,
+        floor: PermissionMode,
+    ) -> ProcessGuard {
+        let identity = ProcessIdentity { pid, start_time };
+        let mut inner = self.inner.lock();
+        inner.next_generation += 1;
+        let generation = inner.next_generation;
+        inner
+            .processes
+            .entry(identity)
+            .or_default()
+            .push((session, generation));
+        let sticky_floor = inner.process_floors.entry(identity).or_insert(floor);
+        if floor.within(*sticky_floor) && floor != *sticky_floor {
+            *sticky_floor = floor;
+            // A lower session joined the process: its floor fell (see
+            // `lower_floor`).
+            self.floor_lowered();
+        }
+        inner
+            .served_ever
+            .entry(identity)
+            .or_default()
+            .insert(session);
+        drop(inner);
+        // A new harness process is where churn shows: reclaim the history of
+        // processes that exited since (see `sweep_exited`).
+        self.sweep_exited();
+        ProcessGuard {
+            registry: Arc::downgrade(self),
+            identity,
+            session,
+            generation,
+        }
+    }
+
+    /// The sessions harness process `pid` serves, if it is one.
+    #[must_use]
+    pub fn served_by(&self, pid: u32) -> Option<Served> {
+        let inner = self.inner.lock();
+        let identity = ProcessIdentity {
+            pid,
+            start_time: process_start_time(pid)?,
+        };
+        let bindings = inner.processes.get(&identity)?;
+        let mut served: Served = Vec::with_capacity(bindings.len());
+        for (session, _) in bindings {
+            if !served.contains(session) {
+                served.push(*session);
+            }
+        }
+        Some(served)
+    }
+
+    /// Atomically snapshots a process's active sessions and sticky floor.
+    /// Returns `None` when the identity has no history or the OS proves it is
+    /// gone. An unknown lookup keeps its history and returns a `plan` floor.
+    #[must_use]
+    pub fn process_authority(&self, identity: ProcessIdentity) -> Option<(Served, PermissionMode)> {
+        let mut inner = self.inner.lock();
+        let floor = inner.checked_floor(identity, self.probe)?;
+        let served = inner
+            .processes
+            .get(&identity)
+            .map(|bindings| {
+                let mut served = Served::with_capacity(bindings.len());
+                for (session, _) in bindings {
+                    if !served.contains(session) {
+                        served.push(*session);
+                    }
+                }
+                served
+            })
+            .unwrap_or_default();
+        Some((served, floor))
+    }
+
+    /// The sticky floor recorded for a process, without asking the OS
+    /// whether it is still current. For a session's own harness processes,
+    /// which its admission keeps bound, and for cheap filters whose
+    /// refusals come on top of a full check (the broker's backstop, under a
+    /// lock that must not wait on the OS: an unknown liveness is not seen
+    /// here, and the rider's queued guard holds it to `plan`); never for
+    /// authorizing a caller.
+    #[must_use]
+    pub fn recorded_floor(&self, identity: ProcessIdentity) -> Option<PermissionMode> {
+        self.inner.lock().process_floors.get(&identity).copied()
+    }
+
+    /// Returns the distinct sessions this process identity has served, while
+    /// its history remains valid. An unknown OS lookup retains and returns
+    /// the history; only a proven exit or pid reuse prunes it. (Approvals
+    /// ask `served_or_unknown` instead, which copies nothing.)
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn served_ever(&self, identity: ProcessIdentity) -> Served {
+        let mut inner = self.inner.lock();
+        if inner.checked_floor(identity, self.probe).is_none() {
+            return Vec::new();
+        }
+        inner
+            .served_ever
+            .get(&identity)
+            .map(|sessions| sessions.iter().copied().collect())
+            .unwrap_or_default()
+    }
+
+    /// Whether session `session` counts as one process `identity` has
+    /// served, for approvals: it has served it, or the process is not
+    /// confirmed current with a recorded history (fail closed: such a
+    /// process is treated as its own approver, which is refused). One OS
+    /// lookup, no history copied.
+    pub(crate) fn served_or_unknown(&self, identity: ProcessIdentity, session: SessionId) -> bool {
+        let mut inner = self.inner.lock();
+        // One lookup, and its answer kept: only a process confirmed current,
+        // with its history recorded, can say "not mine". An unknown answer
+        // (or a gone process, pruned here as `checked_floor` does) counts
+        // the session as its own, which refuses the approval.
+        match (self.probe)(identity) {
+            Liveness::Current => inner
+                .served_ever
+                .get(&identity)
+                .is_none_or(|sessions| sessions.contains(&session)),
+            Liveness::Unknown => true,
+            Liveness::Gone => {
+                inner.prune(identity);
+                true
+            }
+        }
+    }
+
+    /// Returns a process's sticky floor while its identity is current.
+    #[must_use]
+    pub fn sticky_floor(&self, identity: ProcessIdentity) -> Option<PermissionMode> {
+        self.inner.lock().checked_floor(identity, self.probe)
+    }
+
+    /// Snapshots liveness and the sticky floor together, without a second OS
+    /// probe that could mistake an exit between checks for unknown authority.
+    pub(crate) fn queued_process_floor(
+        &self,
+        identity: ProcessIdentity,
+    ) -> (Liveness, Option<PermissionMode>) {
+        let mut inner = self.inner.lock();
+        let liveness = (self.probe)(identity);
+        let floor = inner.process_floors.get(&identity).copied();
+        if liveness == Liveness::Gone {
+            inner.prune(identity);
+        }
+        (liveness, floor)
+    }
+
+    /// Lowers a process's sticky floor. A floor can never be raised again for
+    /// the same process identity. This synchronous map update avoids an OS
+    /// lookup on each session transition; stale identities are pruned by the
+    /// identity-validated query methods.
+    pub fn lower_floor(&self, identity: ProcessIdentity, floor: PermissionMode) {
+        let mut inner = self.inner.lock();
+        let Some(sticky_floor) = inner.process_floors.get_mut(&identity) else {
+            return;
+        };
+        if floor.within(*sticky_floor) && floor != *sticky_floor {
+            *sticky_floor = floor;
+            // Under the lock every floor reader takes: no reader sees the
+            // lower floor before the generation moved.
+            self.floor_lowered();
+        }
+    }
+
+    /// The authority generation now (see [`AUTHORITY_STEP`]): a snapshot to
+    /// check against with [`Credentials::authority_settled`].
+    #[must_use]
+    pub fn authority_generation(&self) -> u64 {
+        self.generation
+            .counter
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Whether no autonomy floor was lowered since snapshot `seen`, and none
+    /// was being lowered then: a verdict reached after `seen` is current.
+    #[must_use]
+    pub fn authority_settled(&self, seen: u64) -> bool {
+        seen & AUTHORITY_IN_PROGRESS == 0 && self.authority_generation() == seen
+    }
+
+    /// Runs `check` until its verdict is settled: no autonomy floor lowered
+    /// while it ran ([`AUTHORITY_RECHECKS`] reruns at most, then refused).
+    /// The caller acts on an `Ok` with no await in between; it holds the
+    /// settled snapshot, for a later check at dispatch
+    /// ([`Credentials::authority_epoch`]).
+    pub(crate) async fn settled_check<F, Fut>(&self, check: F) -> crate::error::ServiceResult<u64>
+    where
+        F: Fn() -> Fut,
+        Fut: std::future::Future<Output = crate::error::ServiceResult<()>>,
+    {
+        self.settled_check_within(check, &mut 0).await
+    }
+
+    /// [`Credentials::settled_check`], drawing its reruns from `rechecks`, a
+    /// budget the caller shares with its other reruns (a dispatch the
+    /// adapter refused for a moved epoch), so that all of them together run
+    /// at most [`AUTHORITY_RECHECKS`] times.
+    pub(crate) async fn settled_check_within<F, Fut>(
+        &self,
+        check: F,
+        rechecks: &mut u32,
+    ) -> crate::error::ServiceResult<u64>
+    where
+        F: Fn() -> Fut,
+        Fut: std::future::Future<Output = crate::error::ServiceResult<()>>,
+    {
+        loop {
+            let seen = self.authority_generation();
+            check().await?;
+            if self.authority_settled(seen) {
+                return Ok(seen);
+            }
+            if *rechecks >= AUTHORITY_RECHECKS {
+                return Err(authority_unsettled());
+            }
+            *rechecks += 1;
+        }
+    }
+
+    /// Marks a cold lowering (a session mode lowered in a store write) in
+    /// progress until the returned value is dropped, after the write (see
+    /// [`AUTHORITY_STEP`]). Refused, with nothing changed, while
+    /// [`AUTHORITY_IN_PROGRESS`] lowerings are already in progress: one more
+    /// would carry into the generation bits.
+    pub(crate) fn cold_lowering(&self) -> crate::error::ServiceResult<ColdLowering> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let _claim = self.generation.fork_claim.lock();
+        self.generation
+            .counter
+            .try_update(SeqCst, SeqCst, |value| {
+                (value & AUTHORITY_IN_PROGRESS != AUTHORITY_IN_PROGRESS)
+                    .then(|| value.wrapping_add(AUTHORITY_STEP + 1))
+            })
+            .map_err(|_| {
+                crate::error::ServiceError::unavailable(
+                    "too many autonomy changes are being stored at once; try again",
+                )
+            })?;
+        Ok(ColdLowering(Arc::clone(&self.generation)))
+    }
+
+    /// The authority epoch at settled snapshot `seen`, for the harness
+    /// adapter's check where it commits the input: it
+    /// is current while the generation still equals `seen`, so any lowering
+    /// since, finished or in progress, refuses the input.
+    #[must_use]
+    pub fn authority_epoch(&self, seen: u64) -> fleet_harness::AuthorityEpoch {
+        debug_assert_eq!(seen & AUTHORITY_IN_PROGRESS, 0, "a settled snapshot");
+        fleet_harness::AuthorityEpoch::at(Arc::clone(&self.generation.counter), seen)
+    }
+
+    pub(crate) fn fork_authority(&self, seen: u64) -> fleet_store::forks::ForkAuthority {
+        let epoch = self.authority_epoch(seen);
+        fleet_store::forks::ForkAuthority::new(Arc::clone(&self.generation.fork_claim), move || {
+            epoch.is_current()
+        })
+    }
+
+    /// Advances the authority generation: an autonomy floor was lowered.
+    pub(crate) fn floor_lowered(&self) {
+        self.generation.advance(AUTHORITY_STEP);
+    }
+
+    /// Checks a session proof over `nonce` in constant time per candidate.
+    #[must_use]
+    pub fn check(&self, proof: &SessionProof, nonce: &Nonce) -> ProofCheck {
+        if let Some(inherited) = &self.inherited
+            && inherited.session() == &proof.session
+            && proof.proof.verify(inherited.secret(), nonce)
+        {
+            return ProofCheck::Inherited;
+        }
+        let secret = self
+            .inner
+            .lock()
+            .issued
+            .get(&proof.session)
+            .map(|issued| issued.secret);
+        match secret {
+            Some(secret) if proof.proof.verify(&secret, nonce) => ProofCheck::Valid(proof.session),
+            _ => ProofCheck::Unknown,
+        }
+    }
+
+    fn revoke(&self, session: &SessionId, generation: u64) {
+        let mut inner = self.inner.lock();
+        if let Some(issued) = inner.issued.get_mut(session)
+            && issued.generation == generation
+        {
+            issued.wipe();
+            drop(inner.issued.remove(session));
+        }
+    }
+
+    fn unbind(&self, identity: ProcessIdentity, session: &SessionId, generation: u64) {
+        let mut inner = self.inner.lock();
+        let mut last = false;
+        if let Some(bindings) = inner.processes.get_mut(&identity) {
+            bindings.retain(|binding| *binding != (*session, generation));
+            if bindings.is_empty() {
+                inner.processes.remove(&identity);
+                last = true;
+            }
+        }
+        drop(inner);
+        if last {
+            self.sweep_exited();
+        }
+    }
+
+    /// Forgets the floor history of processes that serve no session and no
+    /// longer run (their pid is gone or names a later process), so history
+    /// does not pile up as harness processes come and go. A live process with
+    /// no sessions (an idle pooled one) keeps its floor. The OS is asked with
+    /// the lock released, and an entry is removed only if it is still unbound.
+    fn sweep_exited(&self) {
+        let candidates: Vec<ProcessIdentity> = {
+            let inner = self.inner.lock();
+            inner
+                .process_floors
+                .keys()
+                .filter(|identity| !inner.processes.contains_key(identity))
+                .copied()
+                .collect()
+        };
+        let exited: Vec<ProcessIdentity> = candidates
+            .into_iter()
+            // Only a proven exit or pid reuse: an unknown answer keeps it.
+            .filter(|&identity| (self.probe)(identity) == Liveness::Gone)
+            .collect();
+        if exited.is_empty() {
+            return;
+        }
+        let mut inner = self.inner.lock();
+        for identity in exited {
+            if !inner.processes.contains_key(&identity) {
+                inner.prune(identity);
+            }
+        }
+    }
+
+    /// How many process identities have floor history (tests and metrics).
+    #[must_use]
+    pub fn process_history_len(&self) -> usize {
+        self.inner.lock().process_floors.len()
+    }
+}
+
+/// Revokes a credential when dropped (held by the session's admission).
+#[derive(Debug)]
+pub struct CredentialGuard {
+    registry: Weak<Credentials>,
+    session: SessionId,
+    generation: u64,
+}
+
+impl Drop for CredentialGuard {
+    fn drop(&mut self) {
+        if let Some(registry) = self.registry.upgrade() {
+            registry.revoke(&self.session, self.generation);
+        }
+    }
+}
+
+/// Removes a session from its harness process's entry when dropped.
+#[derive(Debug)]
+pub struct ProcessGuard {
+    registry: Weak<Credentials>,
+    identity: ProcessIdentity,
+    session: SessionId,
+    generation: u64,
+}
+
+impl Drop for ProcessGuard {
+    fn drop(&mut self) {
+        if let Some(registry) = self.registry.upgrade() {
+            registry.unbind(self.identity, &self.session, self.generation);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! The credential registry is a security boundary: who a proof makes the
+    //! caller, and for how long.
+
+    use std::path::Path;
+    use std::process::Command;
+
+    use fleet_core::SessionId;
+    use fleet_core::model::PermissionMode;
+    use fleet_core::session_credential::SessionCredential;
+    use fleet_proc::process_start_time;
+    use fleet_protocol::{Nonce, Proof, SessionProof};
+
+    use super::{Credentials, Liveness, ProofCheck};
+    use crate::ctx::ProcessIdentity;
+
+    fn current_process() -> ProcessIdentity {
+        let pid = std::process::id();
+        ProcessIdentity {
+            pid,
+            start_time: process_start_time(pid).expect("the current process has a start time"),
+        }
+    }
+
+    fn proof(credential: &SessionCredential, nonce: &Nonce) -> SessionProof {
+        SessionProof {
+            session: *credential.session(),
+            proof: Proof::compute(credential.secret(), nonce),
+        }
+    }
+
+    #[test]
+    fn an_issued_credential_is_valid_until_its_guard_drops() {
+        let registry = Credentials::new();
+        let session = SessionId::new();
+        let nonce = Nonce::random();
+        let (credential, guard) = registry.issue(session);
+        assert_eq!(
+            registry.check(&proof(&credential, &nonce), &nonce),
+            ProofCheck::Valid(session)
+        );
+        // A reopen issues a new credential; the old open's guard must not
+        // revoke it.
+        let (again, newer) = registry.issue(session);
+        drop(guard);
+        assert_eq!(
+            registry.check(&proof(&again, &nonce), &nonce),
+            ProofCheck::Valid(session)
+        );
+        assert_eq!(
+            registry.check(&proof(&credential, &nonce), &nonce),
+            ProofCheck::Unknown
+        );
+        drop(newer);
+        assert_eq!(
+            registry.check(&proof(&again, &nonce), &nonce),
+            ProofCheck::Unknown
+        );
+    }
+
+    #[test]
+    fn a_reopen_on_the_same_process_keeps_its_binding() {
+        let registry = Credentials::new();
+        let identity = current_process();
+        let session = SessionId::new();
+        let first = registry.bind_process(
+            identity.pid,
+            identity.start_time,
+            session,
+            PermissionMode::Ask,
+        );
+        let second = registry.bind_process(
+            identity.pid,
+            identity.start_time,
+            session,
+            PermissionMode::Ask,
+        );
+        drop(first);
+        assert_eq!(registry.served_by(identity.pid), Some(vec![session]));
+        drop(second);
+        assert_eq!(registry.served_by(identity.pid), None);
+    }
+
+    #[test]
+    fn process_floor_keeps_the_lowest_bound_floor_after_all_sessions_leave() {
+        let registry = Credentials::new();
+        let identity = current_process();
+        let full_access = registry.bind_process(
+            identity.pid,
+            identity.start_time,
+            SessionId::new(),
+            PermissionMode::FullAccess,
+        );
+        let ask = registry.bind_process(
+            identity.pid,
+            identity.start_time,
+            SessionId::new(),
+            PermissionMode::Ask,
+        );
+        drop(full_access);
+        drop(ask);
+        assert_eq!(registry.sticky_floor(identity), Some(PermissionMode::Ask));
+        assert_eq!(
+            registry.process_authority(identity),
+            Some((Vec::new(), PermissionMode::Ask))
+        );
+
+        let rebound_session = SessionId::new();
+        let rebound = registry.bind_process(
+            identity.pid,
+            identity.start_time,
+            rebound_session,
+            PermissionMode::FullAccess,
+        );
+        assert_eq!(registry.sticky_floor(identity), Some(PermissionMode::Ask));
+        assert_eq!(
+            registry.process_authority(identity),
+            Some((vec![rebound_session], PermissionMode::Ask))
+        );
+        drop(rebound);
+    }
+
+    #[test]
+    fn served_history_survives_last_unbind_and_rebind() {
+        let registry = Credentials::new();
+        let identity = current_process();
+        let first = SessionId::new();
+        let binding = registry.bind_process(
+            identity.pid,
+            identity.start_time,
+            first,
+            PermissionMode::FullAccess,
+        );
+
+        assert_eq!(registry.served_ever(identity), vec![first]);
+        drop(binding);
+
+        assert_eq!(
+            registry.process_authority(identity),
+            Some((Vec::new(), PermissionMode::FullAccess))
+        );
+        assert_eq!(registry.served_ever(identity), vec![first]);
+
+        let second = SessionId::new();
+        let rebound = registry.bind_process(
+            identity.pid,
+            identity.start_time,
+            second,
+            PermissionMode::FullAccess,
+        );
+        let history = registry.served_ever(identity);
+        assert_eq!(history.len(), 2);
+        assert!(history.contains(&first));
+        assert!(history.contains(&second));
+        drop(rebound);
+    }
+
+    #[test]
+    fn process_floor_can_be_lowered_but_never_raised() {
+        let registry = Credentials::new();
+        let identity = current_process();
+        let _binding = registry.bind_process(
+            identity.pid,
+            identity.start_time,
+            SessionId::new(),
+            PermissionMode::FullAccess,
+        );
+        registry.lower_floor(identity, PermissionMode::Ask);
+        registry.lower_floor(identity, PermissionMode::FullAccess);
+        assert_eq!(registry.sticky_floor(identity), Some(PermissionMode::Ask));
+    }
+
+    #[test]
+    fn a_mismatched_start_time_is_unknown_without_pruning_the_valid_identity() {
+        let registry = Credentials::new();
+        let identity = current_process();
+        let session = SessionId::new();
+        let _binding = registry.bind_process(
+            identity.pid,
+            identity.start_time,
+            session,
+            PermissionMode::FullAccess,
+        );
+        let wrong = ProcessIdentity {
+            start_time: identity.start_time.wrapping_add(1),
+            ..identity
+        };
+        let stale = registry.bind_process(
+            wrong.pid,
+            wrong.start_time,
+            SessionId::new(),
+            PermissionMode::Plan,
+        );
+        assert_eq!(registry.served_by(identity.pid), Some(vec![session]));
+        assert_eq!(registry.process_authority(wrong), None);
+        assert_eq!(registry.sticky_floor(wrong), None);
+        assert_eq!(
+            registry.process_authority(identity),
+            Some((vec![session], PermissionMode::FullAccess))
+        );
+        drop(stale);
+    }
+
+    #[test]
+    fn querying_an_exited_process_prunes_its_history() {
+        let registry = Credentials::new();
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn child process");
+        let pid = child.id();
+        let identity = ProcessIdentity {
+            pid,
+            start_time: process_start_time(pid).expect("child start time"),
+        };
+        let binding = registry.bind_process(
+            identity.pid,
+            identity.start_time,
+            SessionId::new(),
+            PermissionMode::Ask,
+        );
+        drop(binding);
+
+        child.kill().expect("kill child process");
+        child.wait().expect("wait for child process");
+
+        assert_eq!(registry.process_authority(identity), None);
+        let inner = registry.inner.lock();
+        assert!(!inner.processes.contains_key(&identity));
+        assert!(!inner.process_floors.contains_key(&identity));
+    }
+
+    #[test]
+    fn exited_processes_history_is_reclaimed_without_being_queried() {
+        let registry = Credentials::new();
+        let spawn = || {
+            let child = Command::new("sleep")
+                .arg("30")
+                .spawn()
+                .expect("spawn child process");
+            let pid = child.id();
+            let identity = ProcessIdentity {
+                pid,
+                start_time: process_start_time(pid).expect("child start time"),
+            };
+            (child, identity)
+        };
+        let bind = |identity: ProcessIdentity| {
+            registry.bind_process(
+                identity.pid,
+                identity.start_time,
+                SessionId::new(),
+                PermissionMode::Ask,
+            )
+        };
+        // Exits while still bound: its last unbind reclaims it.
+        let (mut first, first_id) = spawn();
+        let binding = bind(first_id);
+        first.kill().expect("kill child");
+        first.wait().expect("wait child");
+        drop(binding);
+        // Unbound first, exits later: the next harness bind reclaims it.
+        let (mut second, second_id) = spawn();
+        drop(bind(second_id));
+        second.kill().expect("kill child");
+        second.wait().expect("wait child");
+        // An idle live process with no sessions keeps its floor.
+        let (mut idle, idle_id) = spawn();
+        drop(bind(idle_id));
+        assert_eq!(registry.process_history_len(), 1, "only the idle live one");
+        assert_eq!(registry.sticky_floor(idle_id), Some(PermissionMode::Ask));
+        idle.kill().expect("kill child");
+        idle.wait().expect("wait child");
+    }
+
+    /// What the fake probe answers, for the one test that drives it.
+    /// A snapshot settles only when no lowering happened since it was taken
+    /// and none was in progress then: a cold lowering is in progress from
+    /// its start until its end.
+    #[test]
+    fn a_cold_lowering_in_progress_settles_no_snapshot() {
+        let registry = Credentials::new();
+        let before = registry.authority_generation();
+        assert!(registry.authority_settled(before));
+        let lowering = registry.cold_lowering().unwrap();
+        let during = registry.authority_generation();
+        assert!(
+            !registry.authority_settled(before),
+            "started after `before`"
+        );
+        assert!(
+            !registry.authority_settled(during),
+            "in progress at `during`"
+        );
+        drop(lowering);
+        assert!(!registry.authority_settled(during), "ended after `during`");
+        let after = registry.authority_generation();
+        assert!(registry.authority_settled(after));
+        registry.floor_lowered();
+        assert!(!registry.authority_settled(after));
+    }
+
+    /// The in-progress count stops at its largest value: one more cold
+    /// lowering is refused, with nothing changed, rather than carry into
+    /// the generation; one that ends makes room again.
+    #[test]
+    fn cold_lowerings_in_progress_stop_at_the_count_limit() {
+        let registry = Credentials::new();
+        let mut held: Vec<super::ColdLowering> = (0..super::AUTHORITY_IN_PROGRESS)
+            .map(|_| registry.cold_lowering().expect("room for one more"))
+            .collect();
+        let full = registry.authority_generation();
+        assert_eq!(
+            full & super::AUTHORITY_IN_PROGRESS,
+            super::AUTHORITY_IN_PROGRESS
+        );
+        assert!(registry.cold_lowering().is_err(), "the count is full");
+        assert_eq!(
+            registry.authority_generation(),
+            full,
+            "a refusal changes nothing"
+        );
+        held.pop();
+        let room = registry.cold_lowering().expect("room again");
+        drop(room);
+        drop(held);
+        let after = registry.authority_generation();
+        assert_eq!(after & super::AUTHORITY_IN_PROGRESS, 0, "all ended");
+        assert!(registry.authority_settled(after));
+    }
+
+    static FAKE_LIVENESS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+    fn fake_probe(_: ProcessIdentity) -> Liveness {
+        match FAKE_LIVENESS.load(std::sync::atomic::Ordering::SeqCst) {
+            0 => Liveness::Current,
+            1 => Liveness::Unknown,
+            _ => Liveness::Gone,
+        }
+    }
+
+    #[test]
+    fn unknown_lookups_keep_floor_and_served_history_until_proven_exit() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let registry = Credentials::with_probe(fake_probe);
+        // A real child, so that no code ever sees a made-up pid; the probe
+        // decides its liveness.
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn child process");
+        let identity = ProcessIdentity {
+            pid: child.id(),
+            start_time: process_start_time(child.id()).expect("child start time"),
+        };
+        let first = SessionId::new();
+        FAKE_LIVENESS.store(0, SeqCst);
+        let binding = registry.bind_process(
+            identity.pid,
+            identity.start_time,
+            first,
+            PermissionMode::Ask,
+        );
+        assert_eq!(
+            registry.process_authority(identity),
+            Some((vec![first], PermissionMode::Ask))
+        );
+        assert_eq!(registry.served_ever(identity), vec![first]);
+
+        // The lookup fails: authorized as `plan` (what delivery folds in
+        // through `sticky_floor`), its tree kept, and nothing reclaimed, not
+        // by a query and not by the sweep its last unbind runs.
+        FAKE_LIVENESS.store(1, SeqCst);
+        assert_eq!(
+            registry.process_authority(identity),
+            Some((vec![first], PermissionMode::Plan))
+        );
+        assert_eq!(registry.sticky_floor(identity), Some(PermissionMode::Plan));
+        assert_eq!(registry.served_ever(identity), vec![first]);
+        // An unknown process cannot say "not mine" for approvals: every
+        // session counts as its own (fail closed).
+        assert!(registry.served_or_unknown(identity, SessionId::new()));
+        drop(binding);
+        assert_eq!(registry.process_history_len(), 1);
+        assert_eq!(registry.served_ever(identity), vec![first]);
+        // A rebind while it is unknown cannot raise the recorded floor.
+        let second = SessionId::new();
+        let rebound = registry.bind_process(
+            identity.pid,
+            identity.start_time,
+            second,
+            PermissionMode::FullAccess,
+        );
+        assert_eq!(registry.sticky_floor(identity), Some(PermissionMode::Plan));
+
+        // The lookup recovers: the floor is the one recorded, never raised.
+        FAKE_LIVENESS.store(0, SeqCst);
+        assert_eq!(
+            registry.process_authority(identity),
+            Some((vec![second], PermissionMode::Ask))
+        );
+        let history = registry.served_ever(identity);
+        assert_eq!(history.len(), 2);
+        assert!(history.contains(&first));
+        assert!(history.contains(&second));
+        // Approvals ask the history without copying it.
+        let stranger = SessionId::new();
+        assert!(registry.served_or_unknown(identity, first));
+        assert!(!registry.served_or_unknown(identity, stranger));
+
+        // Only a proven exit reclaims it, and that moves the authority
+        // generation: a live guard that captured it now reads `plan`.
+        let before = registry.authority_generation();
+        FAKE_LIVENESS.store(2, SeqCst);
+        // A process that cannot be confirmed any more counts every session as
+        // its own for approvals: fail closed (an own approval is refused).
+        assert!(registry.served_or_unknown(identity, stranger));
+        assert!(
+            !registry.authority_settled(before),
+            "the prune moved the generation"
+        );
+        assert_eq!(registry.process_authority(identity), None);
+        assert_eq!(registry.served_ever(identity), Vec::<SessionId>::new());
+        drop(rebound);
+        assert_eq!(registry.process_history_len(), 0);
+        assert!(!registry.inner.lock().served_ever.contains_key(&identity));
+        FAKE_LIVENESS.store(0, SeqCst);
+        child.kill().expect("kill child process");
+        child.wait().expect("wait for child process");
+    }
+
+    #[test]
+    fn an_inherited_credential_is_the_person_only_for_another_home() {
+        let nonce = Nonce::random();
+        let inherited = SessionCredential::generate(SessionId::new());
+        let mine = Path::new("/fleet/test/home").to_path_buf();
+        let other = Path::new("/fleet/test/other-home").to_path_buf();
+        let check = |registry: &Credentials| registry.check(&proof(&inherited, &nonce), &nonce);
+        // A test daemon an agent started for another root: its creator is its
+        // person, and its own agents learn the whole chain above them.
+        let registry = Credentials::with_inherited(
+            Some(inherited.clone()),
+            std::slice::from_ref(&other),
+            &mine,
+        );
+        assert_eq!(check(&registry), ProofCheck::Inherited);
+        assert_eq!(registry.agent_homes(), &[mine.clone(), other.clone()]);
+        // The same root, restarted from inside one of its own agents: not the
+        // person, just an unknown proof.
+        let registry = Credentials::with_inherited(
+            Some(inherited.clone()),
+            std::slice::from_ref(&mine),
+            &mine,
+        );
+        assert_eq!(check(&registry), ProofCheck::Unknown);
+        // The person's daemon started by an agent of a test daemon nested
+        // under it (the chain names the person's root further up): never the
+        // person either.
+        let chain = [other.clone(), mine.clone()];
+        let registry = Credentials::with_inherited(Some(inherited.clone()), &chain, &mine);
+        assert_eq!(check(&registry), ProofCheck::Unknown);
+        // No issuer chain recorded: never trusted.
+        let registry = Credentials::with_inherited(Some(inherited.clone()), &[], &mine);
+        assert_eq!(check(&registry), ProofCheck::Unknown);
+        // A credential this daemon neither issued nor inherited.
+        let stranger = SessionCredential::generate(SessionId::new());
+        let registry = Credentials::with_inherited(Some(inherited.clone()), &[other], &mine);
+        assert_eq!(
+            registry.check(&proof(&stranger, &nonce), &nonce),
+            ProofCheck::Unknown
+        );
+    }
+}

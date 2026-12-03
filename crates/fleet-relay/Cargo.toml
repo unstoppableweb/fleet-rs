@@ -1,0 +1,40 @@
+[package]
+name = "fleet-relay"
+description = "Canopy's direct remote-control protocol: relay client, handshake, secure channel, V8 codec, RPC."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[features]
+# The stub relay and the Rust test controller (`fleet_relay::testing`), for this
+# crate's tests and the later remote-control phases' tests. Never in a release build.
+testing = []
+
+[dependencies]
+tokio.workspace = true
+tokio-rustls.workspace = true
+rustls.workspace = true
+tokio-tungstenite.workspace = true
+futures.workspace = true
+ring.workspace = true
+flate2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+data-encoding.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+# Integration tests use the stub relay and the test controller.
+fleet-relay = { workspace = true, features = ["testing"] }
+tokio = { workspace = true, features = ["test-util"] }
+proptest.workspace = true
+rcgen.workspace = true
+# tests/token_log.rs captures every log record, `log` ones included.
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

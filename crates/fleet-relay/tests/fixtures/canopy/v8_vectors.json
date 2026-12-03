@@ -1,0 +1,297 @@
+{
+  "source": {
+    "repository": "Canopy (not public)",
+    "commit": "9e15457fd7a43a940d6bac36fc0eece476ef9604",
+    "path": "apps/desktop-app/src/main/remote-control/__tests__/remote-session-codec-interop.test.ts",
+    "citations": [
+      "apps/desktop-app/src/main/remote-control/__tests__/remote-session-codec-interop.test.ts:143-174 (13 NODE_VECTORS)",
+      "apps/desktop-app/src/main/remote-control/__tests__/remote-session-codec-interop.test.ts:186-238 (seven additional read-only vectors, including Electron v16)",
+      "apps/desktop-app/src/main/remote-control/__tests__/remote-session-codec-interop.test.ts:310-319 (__proto__ own-property vector)"
+    ]
+  },
+  "expected_encoding": "Successful expected values use a small tagged encoding of fleet_relay::codec::Value. Tags are undefined, null, bool, number, string, bytes, array, object, array_buffer, typed_array, date, regexp, map, set, bigint, and error. Object entries are [key, value] pairs in insertion order. Bytes and typed-array hex are in wire byte order; bigint magnitude_le_hex is little-endian. A read failure is encoded as {error: Cycle}. Lone UTF-16 surrogates are expected as the replacement character U+FFFD. Host-object Uint8Array, Uint8ClampedArray, and Buffer values are Bytes; native buffer-backed views are TypedArray and retain their offsets and backing lengths.",
+  "vectors": [
+    {
+      "name": "node-array-number-string-undefined",
+      "source_line": 144,
+      "hex": "ff0f410349022201615f240003",
+      "expected": {
+        "tag": "array",
+        "items": [
+          {"tag": "number", "value": 1},
+          {"tag": "string", "value": "a"},
+          {"tag": "undefined"}
+        ]
+      },
+      "writable": true
+    },
+    {
+      "name": "node-sparse-array-hole",
+      "source_line": 146,
+      "hex": "ff0f61034900490249044906400203",
+      "expected": {
+        "tag": "array",
+        "items": [
+          {"tag": "number", "value": 1},
+          {"tag": "undefined"},
+          {"tag": "number", "value": 3}
+        ]
+      },
+      "writable": false,
+      "note": "The V8 sparse array contains a hole, which reads as Undefined. The fleet writer emits a dense array and cannot reproduce this sparse representation."
+    },
+    {
+      "name": "node-self-reference-cycle",
+      "source_line": 154,
+      "hex": "ff0f6f2201784902220473656c665e007b02",
+      "expected": {"error": "Cycle"},
+      "writable": false,
+      "note": "The self property refers to the object still being decoded. The owned tree reader reports CodecError::Cycle."
+    },
+    {
+      "name": "node-map",
+      "source_line": 161,
+      "hex": "ff0f3b49022201613a02",
+      "expected": {
+        "tag": "map",
+        "entries": [
+          [
+            {"tag": "number", "value": 1},
+            {"tag": "string", "value": "a"}
+          ]
+        ]
+      },
+      "writable": false
+    },
+    {
+      "name": "node-set",
+      "source_line": 162,
+      "hex": "ff0f272201612c01",
+      "expected": {
+        "tag": "set",
+        "items": [
+          {"tag": "string", "value": "a"}
+        ]
+      },
+      "writable": false
+    },
+    {
+      "name": "node-date",
+      "source_line": 163,
+      "hex": "ff0f4400008056febc7842",
+      "expected": {"tag": "date", "milliseconds": 1700000000000},
+      "writable": false
+    },
+    {
+      "name": "node-array-buffer",
+      "source_line": 164,
+      "hex": "ff0f4203010203",
+      "expected": {
+        "tag": "array_buffer",
+        "hex": "010203",
+        "max_byte_length": null
+      },
+      "writable": false
+    },
+    {
+      "name": "node-uint8-host-object",
+      "source_line": 165,
+      "hex": "ff0f5c010107",
+      "expected": {"tag": "bytes", "hex": "07"},
+      "writable": true
+    },
+    {
+      "name": "node-padded-two-byte-string-array",
+      "source_line": 166,
+      "hex": "ff0f41022201610063022d4e240002",
+      "expected": {
+        "tag": "array",
+        "items": [
+          {"tag": "string", "value": "a"},
+          {"tag": "string", "value": "中"}
+        ]
+      },
+      "writable": true
+    },
+    {
+      "name": "node-emoji",
+      "source_line": 167,
+      "hex": "ff0f63043dd800de",
+      "expected": {"tag": "string", "value": "😀"},
+      "writable": true
+    },
+    {
+      "name": "node-lone-surrogate",
+      "source_line": 168,
+      "hex": "ff0f63023dd8",
+      "expected": {"tag": "string", "value": "�"},
+      "writable": false,
+      "note": "The reader replaces the lone UTF-16 surrogate with U+FFFD. Writing U+FFFD cannot reproduce the original lone-surrogate bytes."
+    },
+    {
+      "name": "node-bigints",
+      "source_line": 170,
+      "hex": "ff0f41025a1001000000000000005a2100000000000000000100000000000000240002",
+      "expected": {
+        "tag": "array",
+        "items": [
+          {"tag": "bigint", "negative": false, "magnitude_le_hex": "01"},
+          {"tag": "bigint", "negative": true, "magnitude_le_hex": "000000000000000001"}
+        ]
+      },
+      "writable": false
+    },
+    {
+      "name": "node-regexp",
+      "source_line": 173,
+      "hex": "ff0f522202616203",
+      "expected": {"tag": "regexp", "source": "ab", "flags": "gi"},
+      "writable": false
+    },
+    {
+      "name": "node-buffer-host-object-index-10",
+      "source_line": 188,
+      "hex": "ff0f5c0a020203",
+      "expected": {"tag": "bytes", "hex": "0203"},
+      "writable": false,
+      "note": "The reader maps Node Buffer to Bytes, but the writer emits host-object index 1 for Uint8Array, not Buffer index 10."
+    },
+    {
+      "name": "node-object-buffer-and-uint16-view",
+      "source_line": 194,
+      "hex": "ff0f6f2201785c0a0202032201795c0404010002007b02",
+      "expected": {
+        "tag": "object",
+        "entries": [
+          ["x", {"tag": "bytes", "hex": "0203"}],
+          [
+            "y",
+            {
+              "tag": "typed_array",
+              "kind": "uint16",
+              "hex": "01000200",
+              "byte_offset": 0,
+              "backing_byte_length": 4,
+              "max_byte_length": null,
+              "length_tracking": false
+            }
+          ]
+        ]
+      },
+      "writable": false
+    },
+    {
+      "name": "node-type-error",
+      "source_line": 201,
+      "hex": "ff0f72546d2204626f6f6d732201532e",
+      "expected": {
+        "tag": "error",
+        "name": "TypeError",
+        "message": "boom",
+        "stack": "S",
+        "cause": null
+      },
+      "writable": false
+    },
+    {
+      "name": "node-error-with-cause",
+      "source_line": 206,
+      "hex": "ff0f726d22016d7322015363490a2e",
+      "expected": {
+        "tag": "error",
+        "name": "Error",
+        "message": "m",
+        "stack": "S",
+        "cause": {"tag": "number", "value": 5}
+      },
+      "writable": false
+    },
+    {
+      "name": "electron-v16-shared-view-reference",
+      "source_line": 214,
+      "hex": "ff1041025c0101095e01240002",
+      "expected": {
+        "tag": "array",
+        "items": [
+          {"tag": "bytes", "hex": "09"},
+          {"tag": "bytes", "hex": "09"}
+        ]
+      },
+      "writable": false,
+      "note": "The reader expands the shared acyclic reference into two owned copies; the v15 writer cannot reproduce the v16 bytes or aliasing."
+    },
+    {
+      "name": "electron-v16-array-number-string-undefined",
+      "source_line": 218,
+      "hex": "ff10410349022201615f240003",
+      "expected": {
+        "tag": "array",
+        "items": [
+          {"tag": "number", "value": 1},
+          {"tag": "string", "value": "a"},
+          {"tag": "undefined"}
+        ]
+      },
+      "writable": false,
+      "note": "The value is in the writable tree subset, but its v16 header differs from the v15 writer output."
+    },
+    {
+      "name": "electron-v16-native-uint8-views",
+      "source_line": 222,
+      "hex": "ff1041024208010203040506070856420002005e015642020200240002",
+      "expected": {
+        "tag": "array",
+        "items": [
+          {
+            "tag": "typed_array",
+            "kind": "uint8",
+            "hex": "0102",
+            "byte_offset": 0,
+            "backing_byte_length": 8,
+            "max_byte_length": null,
+            "length_tracking": false
+          },
+          {
+            "tag": "typed_array",
+            "kind": "uint8",
+            "hex": "0304",
+            "byte_offset": 2,
+            "backing_byte_length": 8,
+            "max_byte_length": null,
+            "length_tracking": false
+          }
+        ]
+      },
+      "writable": false,
+      "note": "These native buffer-backed views are TypedArray values, not Bytes; the owned values preserve the view bytes and offset metadata but not shared-buffer identity."
+    },
+    {
+      "name": "canopy-own-proto-property",
+      "source_line": 313,
+      "hex": "ff0f6f22095f5f70726f746f5f5f49027b01",
+      "expected": {
+        "tag": "object",
+        "entries": [
+          ["__proto__", {"tag": "number", "value": 1}]
+        ]
+      },
+      "writable": true,
+      "note": "Canopy asserts this is an own property on an ordinary object, not a prototype mutation."
+    },
+    {
+      "name": "Derived (not a Canopy golden)",
+      "derived": true,
+      "source_note": "Derived from the remote-control wire specification section 6.1 keepalive event shape.",
+      "hex": "ff0f6f22046b696e6422056576656e7422046e616d65220d7270632e6b656570616c69766522077061796c6f6164307b03",
+      "expected": {
+        "tag": "object",
+        "entries": [
+          ["kind", {"tag": "string", "value": "event"}],
+          ["name", {"tag": "string", "value": "rpc.keepalive"}],
+          ["payload", {"tag": "null"}]
+        ]
+      },
+      "writable": true
+    }
+  ]
+}

@@ -1,0 +1,129 @@
+{
+  "source": {
+    "repository": "Canopy (not public)",
+    "commit": "9e15457fd7a43a940d6bac36fc0eece476ef9604",
+    "path": "apps/desktop-app/src/main/remote-control/__tests__/remote-session-codec-interop.test.ts",
+    "citations": [
+      "apps/desktop-app/src/main/remote-control/__tests__/remote-session-codec-interop.test.ts:274-305 (17 fixed error inputs)",
+      "apps/desktop-app/src/main/remote-control/__tests__/remote-session-codec-interop.test.ts:306-309 (generated depth bomb)"
+    ]
+  },
+  "expected_encoding": "The expected strings are Canopy error kinds. malformed maps to CodecError::Malformed, unsupported_version to CodecError::UnsupportedVersion, unsupported_tag to CodecError::UnsupportedTag, and too_deep to CodecError::DepthLimit. The depth input is described as repeated hex segments to keep the fixture readable; its prefix and repetitions exactly match the source expression.",
+  "errors": [
+    {
+      "name": "empty-input",
+      "source_line": 276,
+      "input": "",
+      "expected": "malformed"
+    },
+    {
+      "name": "missing-version-marker",
+      "source_line": 277,
+      "input": "0f5f",
+      "expected": "unsupported_version"
+    },
+    {
+      "name": "version-17",
+      "source_line": 278,
+      "input": "ff11",
+      "expected": "unsupported_version"
+    },
+    {
+      "name": "version-12",
+      "source_line": 279,
+      "input": "ff0c5f",
+      "expected": "unsupported_version"
+    },
+    {
+      "name": "truncated-string-length",
+      "source_line": 280,
+      "input": "ff0f22",
+      "expected": "malformed"
+    },
+    {
+      "name": "string-longer-than-input",
+      "source_line": 281,
+      "input": "ff0f2205616263",
+      "expected": "malformed"
+    },
+    {
+      "name": "reference-to-no-object",
+      "source_line": 282,
+      "input": "ff0f5e07",
+      "expected": "malformed"
+    },
+    {
+      "name": "dense-length-beyond-input",
+      "source_line": 283,
+      "input": "ff0f41ffffffff0f",
+      "expected": "malformed"
+    },
+    {
+      "name": "odd-two-byte-string-length",
+      "source_line": 284,
+      "input": "ff0f6301",
+      "expected": "malformed"
+    },
+    {
+      "name": "trailing-value",
+      "source_line": 285,
+      "input": "ff0f5f5f",
+      "expected": "malformed"
+    },
+    {
+      "name": "array-property-count-mismatch",
+      "source_line": 286,
+      "input": "ff0f6f7b01",
+      "expected": "malformed"
+    },
+    {
+      "name": "object-key-is-not-string",
+      "source_line": 287,
+      "input": "ff0f6f6f7b007b01",
+      "expected": "malformed"
+    },
+    {
+      "name": "hole-outside-array",
+      "source_line": 288,
+      "input": "ff0f2d",
+      "expected": "malformed"
+    },
+    {
+      "name": "shared-array-buffer-transfer",
+      "source_line": 289,
+      "input": "ff0f7501",
+      "expected": "unsupported_tag"
+    },
+    {
+      "name": "unknown-host-view-type",
+      "source_line": 290,
+      "input": "ff0f5c0e0100",
+      "expected": "unsupported_tag"
+    },
+    {
+      "name": "int16-view-with-odd-byte-length",
+      "source_line": 291,
+      "input": "ff0f5c030101",
+      "expected": "malformed"
+    },
+    {
+      "name": "overlong-varint",
+      "source_line": 292,
+      "input": "ff0f49ffffffffff7f",
+      "expected": "malformed"
+    },
+    {
+      "name": "depth-bomb",
+      "source_line": 306,
+      "input": {
+        "prefix": "ff0f",
+        "segments": [
+          {"hex": "4101", "repeat": 2000},
+          {"hex": "5f", "repeat": 1},
+          {"hex": "240001", "repeat": 2000}
+        ]
+      },
+      "expected": "too_deep"
+    }
+  ]
+}

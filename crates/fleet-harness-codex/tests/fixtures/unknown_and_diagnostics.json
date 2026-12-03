@@ -1,0 +1,142 @@
+{
+ "description": "Unknown method, unknown item type, errors, warnings, reroute, compaction.",
+ "frames": [
+  {
+   "method": "turn/started",
+   "params": {
+    "threadId": "th-0001",
+    "turn": {
+     "id": "turn-0001",
+     "items": [],
+     "itemsView": "notLoaded",
+     "status": "inProgress",
+     "error": null,
+     "startedAt": 1,
+     "completedAt": null,
+     "durationMs": null
+    }
+   }
+  },
+  {
+   "method": "brand/new/notification",
+   "params": {
+    "threadId": "th-0001",
+    "turnId": "turn-0001",
+    "foo": 1
+   }
+  },
+  {
+   "method": "item/started",
+   "params": {
+    "threadId": "th-0001",
+    "turnId": "turn-0001",
+    "item": {
+     "type": "holographicProjection",
+     "id": "hp-1"
+    },
+    "startedAtMs": 1
+   }
+  },
+  {
+   "method": "error",
+   "params": {
+    "threadId": "th-0001",
+    "turnId": "turn-0001",
+    "error": {
+     "message": "Reconnecting... 1/5",
+     "codexErrorInfo": {
+      "responseStreamDisconnected": {
+       "httpStatusCode": null
+      }
+     },
+     "additionalDetails": "high demand",
+     "misalignment": null
+    },
+    "willRetry": true
+   }
+  },
+  {
+   "method": "error",
+   "params": {
+    "threadId": "th-0001",
+    "turnId": "turn-0001",
+    "error": {
+     "message": "stream failed",
+     "codexErrorInfo": "serverOverloaded"
+    },
+    "willRetry": false
+   }
+  },
+  {
+   "method": "warning",
+   "params": {
+    "threadId": "th-0001",
+    "message": "Under-development features enabled"
+   }
+  },
+  {
+   "method": "guardianWarning",
+   "params": {
+    "threadId": "th-0001",
+    "message": "risky"
+   }
+  },
+  {
+   "method": "deprecationNotice",
+   "params": {
+    "threadId": "th-0001",
+    "summary": "old flag",
+    "details": "use new"
+   }
+  },
+  {
+   "method": "model/rerouted",
+   "params": {
+    "threadId": "th-0001",
+    "turnId": "turn-0001",
+    "fromModel": "gpt-a",
+    "toModel": "gpt-b",
+    "reason": "highRiskCyberActivity"
+   }
+  },
+  {
+   "method": "thread/compacted",
+   "params": {
+    "threadId": "th-0001",
+    "turnId": "turn-0001"
+   }
+  },
+  {
+   "method": "turn/diff/updated",
+   "params": {
+    "threadId": "th-0001",
+    "turnId": "turn-0001",
+    "diff": "x"
+   }
+  },
+  {
+   "method": "item/started",
+   "params": {
+    "threadId": "th-0001",
+    "turnId": "turn-0001",
+    "item": "not an object"
+   }
+  },
+  {
+   "method": "turn/completed",
+   "params": {
+    "threadId": "th-0001",
+    "turn": {
+     "id": "turn-0001",
+     "items": [],
+     "itemsView": "notLoaded",
+     "status": "completed",
+     "error": null,
+     "startedAt": 1,
+     "completedAt": null,
+     "durationMs": null
+    }
+   }
+  }
+ ]
+}

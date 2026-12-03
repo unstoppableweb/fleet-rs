@@ -1,0 +1,60 @@
+Vendored assets (fleet-gui). Licenses sit beside the files.
+
+fonts/
+  Inter 4.1 (SIL OFL 1.1, OFL-Inter.txt)
+    https://github.com/rsms/inter/releases/download/v4.1/Inter-4.1.zip
+    sha256 9883fdd4a49d4fb66bd8177ba6625ef9a64aa45899767dde3d36aa425756b11e
+    Inter-Regular.ttf (wght 400) and Inter-Medium.ttf (wght 450) are static
+    instances of the zip's InterVariable.ttf (opsz 14), cut by
+    make-instances.py (fontTools instancer). GPUI picks one face per weight and
+    never applies variable axes, so the 450 weight Canopy uses has to be a
+    static face. Family name "Inter"; no Reserved Font Name applies.
+  JetBrains Mono 2.304 (SIL OFL 1.1, OFL-JetBrainsMono.txt)
+    https://github.com/JetBrains/JetBrainsMono/releases/download/v2.304/JetBrainsMono-2.304.zip
+    sha256 6f6376c6ed2960ea8a963cd7387ec9d76e3f629125bc33d1fdcd7eb7012f7bbf
+    JetBrainsMono-Regular.ttf, unmodified, from fonts/ttf/.
+
+icons/
+  lucide/    Lucide, lucide-static 1.59.0 (ISC, LICENSE-lucide.txt)
+             https://registry.npmjs.org/lucide-static/-/lucide-static-1.59.0.tgz
+             pin.svg and pin-off.svg (the pinned section) were added from the
+             same tarball (npm integrity matches) with vendor.py's rules.
+  octicons/  Primer Octicons, @primer/octicons 19.40.0 (MIT, LICENSE-octicons.txt)
+             https://registry.npmjs.org/@primer/octicons/-/octicons-19.40.0.tgz
+             Additional PR-state glyphs (vendor.py selected-icon mode):
+             npm integrity:
+             sha512-IHzIw98WUf+APnzjryvS1MT9MDlqmHqn5JG1Mi/SlrGScXofERS3lS/hatVgReCoDYvHbeh2E5S/1MGWldmtoQ==
+             sha256 a6fe3613c263bbf04ca84ede2fe612d892cc5f32c28c89366b6510a5cfffb136 git-merge-queue.svg
+             sha256 056adda4002634154ebc0e14b3649b21a93c06e77331aa7d6148779fa2bacb9b git-pull-request-closed.svg
+  marks/     Vendor marks for harness icons (HarnessMark): claude.svg, openai.svg.
+             Byte-for-byte copies of Canopy's apps/mobile/assets/icons/canopy/
+             claudeai.svg and openai.svg (Canopy commit 8176be3, a sibling
+             project of the same owner). Already single-path, filled,
+             monochrome: tinted by alpha like the other icons, no
+             simplification needed.
+             sha256 d28803d018556ce485f2172336b7b3c4d9c20cec644cf23746ba8c906eaeb6b6 claude.svg
+             sha256 b56c3f536f5ad8fd1654e2b9afa8548bfd156a58e89063810dda0a16757519d5 openai.svg
+             The Claude mark is a trademark of Anthropic PBC, the OpenAI mark of
+             OpenAI; used only to say which harness runs a session. Not produced
+             by vendor.py.
+             antigravity.svg: byte-for-byte copy of Google's press kit "Icon -
+             One Color" (https://antigravity.google/press,
+             https://antigravity.google/assets/image/brand/antigravity-icon__one-color.svg,
+             also svg/antigravity-icon__one-color.svg in the kit's zip; fetched
+             2026-11-21). One filled path, viewBox 0 0 180 180 with Google's own
+             clear space; the #202124 fill is ignored (alpha tint).
+             sha256 5b5d0cfd07cb79ba5d299d80b754e7c91d782dc1199811688dec67a0a11ba240 antigravity.svg
+             Google Antigravity and its icon are trademarks of Google LLC; used
+             only to say which harness runs a session.
+  Both tarballs match the integrity hashes in Canopy's icon manifest. vendor.py
+  copies the glyphs listed in it (Octicons with the viewBox insets Canopy uses).
+  Every file must be named by `IconName` in src/ui/icon.rs; a test enforces it.
+
+app-icon/
+  The app icon: a pixel-art sailing ship supplied by the owner (source.png,
+  1254 px on black, 2026-11-05). make_icon.py (Pillow + numpy) cuts the ship
+  out of its black ground, sets it on a dark gradient tile in the macOS icon
+  template (1024 canvas, 824 px superellipse body, soft shadow) and writes
+  app-icon-1024.png (master), app-icon-512.png (embedded by src/app_icon.rs as
+  the Dock icon) and the AppIcon.iconset that `iconutil` turns into
+  AppIcon.icns (for an .app bundle; not embedded).
