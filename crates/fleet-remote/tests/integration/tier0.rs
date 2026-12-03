@@ -3,20 +3,22 @@
 use super::*;
 use fleet_client::{ConnectOptions, Connector, Discovery, Paths};
 use fleet_core::{
-    ProjectId, SessionId, Slug, TurnId, WorktreeId,
-    event::TurnOutcome,
+    ItemId, ProjectId, RequestId, SessionId, Slug, TurnId, WorktreeId,
+    event::{ApprovalRequest, ApprovalSubject, TurnOutcome},
     model::{
         HarnessKind, HarnessRef, LastTurn, NativeRef, PermissionMode, Project, ProjectSource,
         ProjectState, Session, SessionState, Worktree, WorktreeOrigin, WorktreeReuse,
         WorktreeState,
     },
+    question::{Question, QuestionInput, QuestionOption},
 };
 use fleet_protocol::{
     ClientKind, ClientMessage, Codec, Cursor, DaemonInfo, Epoch, EventBody, EventEnvelope,
     Manifest, Page, PageRequest, ProtocolRange, RequestBody, Response, ResponseBody, ServerCodec,
     ServerMessage, SnapshotReason, SubscriptionId, Welcome, WorktreeEntry, handshake::RemoteSecret,
+    response::SessionDetail,
 };
-use futures::{SinkExt as _, StreamExt as _};
+use futures::{SinkExt as _, StreamExt as _, stream::FuturesUnordered};
 use serde_json::json;
 use tokio::{
     net::{UnixListener, UnixStream},
@@ -32,6 +34,9 @@ pub(super) struct Data {
     trees: Vec<WorktreeEntry>,
     sessions: Vec<Session>,
     during_load: Option<EventBody>,
+    /// The user item that started a turn, once the turn is named.
+    items: HashMap<TurnId, ItemId>,
+    approvals: HashMap<SessionId, Vec<ApprovalRequest>>,
 }
 
 /// What a test changes in the fake daemon while it runs.
@@ -43,6 +48,42 @@ pub(super) struct Control {
     cut: tokio::sync::Notify,
     /// The connection ends right after it sends the next event.
     cut_after_event: AtomicBool,
+    /// While true, detail answers wait. Each answer holds the data of its
+    /// request's time.
+    hold_details: AtomicBool,
+    /// While true, every detail read fails.
+    fail_details: AtomicBool,
+    /// Detail reads per session: (all, in flight now).
+    reads: Mutex<HashMap<SessionId, (usize, usize)>>,
+    /// The most detail reads in flight at once, for one session and in all.
+    session_peak: AtomicUsize,
+    all_peak: AtomicUsize,
+}
+
+impl Control {
+    fn read_started(&self, id: SessionId) {
+        let mut reads = self.reads.lock().unwrap();
+        let entry = reads.entry(id).or_default();
+        entry.0 += 1;
+        entry.1 += 1;
+        self.session_peak.fetch_max(entry.1, Ordering::SeqCst);
+        let all = reads.values().map(|read| read.1).sum();
+        self.all_peak.fetch_max(all, Ordering::SeqCst);
+    }
+
+    fn read_ended(&self, id: SessionId) {
+        if let Some(entry) = self.reads.lock().unwrap().get_mut(&id) {
+            entry.1 -= 1;
+        }
+    }
+
+    fn reads_of(&self, id: SessionId) -> usize {
+        self.reads.lock().unwrap().get(&id).map_or(0, |read| read.0)
+    }
+
+    fn all_reads(&self) -> usize {
+        self.reads.lock().unwrap().values().map(|read| read.0).sum()
+    }
 }
 
 pub(super) struct Daemon {
@@ -158,6 +199,33 @@ impl Daemon {
     }
 }
 
+fn detail_of(data: &Data, id: SessionId) -> SessionDetail {
+    let session = data
+        .sessions
+        .iter()
+        .find(|session| session.id == id)
+        .cloned()
+        .expect("a detail read names a stored session");
+    let item = |turn: Option<TurnId>| turn.and_then(|turn| data.items.get(&turn).copied());
+    let running = match session.state {
+        SessionState::Running { turn } | SessionState::AwaitingApproval { turn } => Some(turn),
+        _ => None,
+    };
+    SessionDetail {
+        last_turn_user_item: item(session.last_turn.as_ref().map(|last| last.turn)),
+        running_turn_user_item: item(running),
+        pending_approvals: data.approvals.get(&id).cloned().unwrap_or_default(),
+        session,
+        capabilities: None,
+        plugins: None,
+        stale_legacy_owner: false,
+        fork_commit_unconfirmed: false,
+        dispatch_blocked: None,
+        dispatch_unconfirmed: None,
+        dispatch_repair: None,
+    }
+}
+
 struct Active(Arc<AtomicUsize>);
 impl Drop for Active {
     fn drop(&mut self) {
@@ -238,16 +306,23 @@ async fn serve_daemon(
         .set_max_frame_len(fleet_protocol::MAX_FRAME_LEN);
     let mut subscribed = false;
     let mut seq = 0;
+    // Detail answers wait apart, so reads overlap as on a real daemon.
+    let mut details = FuturesUnordered::new();
     loop {
         tokio::select! {
             () = control.cut.notified() => break,
+            Some((id, answer)) = details.next() => {
+                control.read_ended(id);
+                if io.send(answer).await.is_err() { break; }
+            },
             message = io.next() => {
                 let Some(Ok(Ok(message))) = message else { break; };
                 let ClientMessage::Request(request) = message else {
                     if matches!(message, ClientMessage::Goodbye) { break; }
                     continue;
                 };
-                calls.fetch_add(1, Ordering::SeqCst);
+                // Row reads; `control.reads` counts the detail reads.
+                if !matches!(request.body, RequestBody::GetSessionDetail { .. }) { calls.fetch_add(1, Ordering::SeqCst); }
                 let mut during_load = None;
                 let body = match request.body {
                     RequestBody::Subscribe { filter, .. } => {
@@ -268,6 +343,19 @@ async fn serve_daemon(
                     },
                     RequestBody::ListWorktrees { project, page, .. } => { assert!(subscribed && project.is_none()); assert_eq!(page.limit, 500); ResponseBody::Worktrees(page_of(&data.lock().unwrap().trees, &page)) },
                     RequestBody::ListSessions { filter, page } => { assert!(subscribed && filter.top_level && !filter.include_hidden); assert_eq!(page.limit, 500); ResponseBody::Sessions(page_of(&data.lock().unwrap().sessions, &page)) },
+                    RequestBody::GetSessionDetail { id } => {
+                        control.read_started(id);
+                        let answer = if control.fail_details.load(Ordering::SeqCst) {
+                            Response::err(request.id, fleet_protocol::error::ProtoError::new(fleet_protocol::error::ErrorCode::Unavailable, "the test fails this read"))
+                        } else {
+                            Response::ok(request.id, ResponseBody::SessionDetail(Box::new(detail_of(&data.lock().unwrap(), id))))
+                        };
+                        details.push(async move {
+                            while control.hold_details.load(Ordering::SeqCst) { tokio::time::sleep(Duration::from_millis(10)).await; }
+                            (id, ServerMessage::Response(answer))
+                        });
+                        continue;
+                    },
                     RequestBody::Unsubscribe { .. } => continue,
                     _ => panic!("mirror used a method outside its read set"),
                 };
@@ -413,9 +501,10 @@ const ENDED: Timestamp = Timestamp(1_700_000_060_000);
 
 /// The summaries golden's rows (`fixtures/tier0-summaries.json`): two
 /// projects with a worktree each; a running turn, a turn waiting for an
-/// approval with an open question, background work, a named model, an
-/// ended turn; a hidden row and a delegate child, which have no summary.
-/// The ended turn and the open question send nothing yet.
+/// approval with a question and a plan, background work, a named model, and
+/// ended turns with all four outcomes; one ended turn the daemon cannot name
+/// (no group, no `lastTurnEnd`); a hidden row and a delegate child, which
+/// have no summary.
 fn chats() -> Data {
     let mut data = fixture();
     let mut project = data.projects[0].clone();
@@ -430,6 +519,7 @@ fn chats() -> Data {
         data.trees[0].worktree.clone(),
         data.trees[1].worktree.clone(),
     ];
+    let ended = |n: u32, outcome: TurnOutcome| Some(LastTurn::new(id("turn", n), ENDED, &outcome));
     for n in 1..=9 {
         let mut row = session(&trees[usize::from(n > 3 && n < 8)]);
         row.id = id("ses", n);
@@ -437,21 +527,20 @@ fn chats() -> Data {
         row.title = format!("chat {n}").into();
         row.last_active_at = AT;
         match n {
-            1 => {
-                row.last_turn = Some(LastTurn::new(TurnId::new(), ENDED, &TurnOutcome::Completed));
-            }
+            1 => row.last_turn = ended(1, TurnOutcome::Completed),
             2 => {
                 row.model = Some("sonnet".into());
                 row.state = SessionState::Running {
-                    turn: TurnId::new(),
+                    turn: id("turn", 2),
                 };
             }
             3 => {
                 row.state = SessionState::AwaitingApproval {
-                    turn: TurnId::new(),
+                    turn: id("turn", 3),
                 };
                 row.open_questions = 1;
             }
+            4 => row.last_turn = ended(4, TurnOutcome::Interrupted),
             5 => {
                 row.background = vec![
                     serde_json::from_value(
@@ -459,19 +548,100 @@ fn chats() -> Data {
                     )
                     .unwrap(),
                 ];
+                row.last_turn = ended(
+                    5,
+                    TurnOutcome::Failed {
+                        message: "boom".into(),
+                        retryable: false,
+                    },
+                );
             }
-            4 | 6 | 7 => {}
+            6 => {
+                row.last_turn = ended(
+                    6,
+                    TurnOutcome::LimitReached {
+                        limit: "turns".into(),
+                    },
+                );
+            }
+            7 => row.last_turn = ended(7, TurnOutcome::Completed),
             8 => row.hidden = true,
             _ => row.parent = Some(id("ses", 1)),
         }
+        if n != 7 {
+            data.items.insert(id("turn", n), id("item", n));
+        }
         data.sessions.push(row);
     }
+    let question = |key: &str, prompt: &str, input| Question {
+        id: key.into(),
+        header: (if key == "q1" { "Auth" } else { "" }).into(),
+        prompt: prompt.into(),
+        input,
+        required: key == "q2",
+        secret: false,
+        placeholder: None,
+    };
+    data.approvals.insert(
+        id("ses", 3),
+        vec![
+            request(
+                1,
+                ApprovalSubject::Questions {
+                    delivery: fleet_core::question::QuestionDelivery::default(),
+                    questions: vec![
+                        question(
+                            "q1",
+                            "Which auth?",
+                            QuestionInput::Choice {
+                                options: vec![
+                                    QuestionOption::new("OAuth"),
+                                    QuestionOption::new("Token"),
+                                ],
+                                multi_select: true,
+                                other: true,
+                            },
+                        ),
+                        question("q2", "Why?", QuestionInput::Text { multiline: true }),
+                    ],
+                },
+            ),
+            request(
+                2,
+                ApprovalSubject::Plan {
+                    plan: "Do it".into(),
+                },
+            ),
+        ],
+    );
     data
+}
+
+/// An approval request of turn 3 (see [`chats`]).
+fn request(n: u32, subject: ApprovalSubject) -> ApprovalRequest {
+    ApprovalRequest {
+        id: id::<RequestId>("req", n),
+        turn: id("turn", 3),
+        item: None,
+        subject,
+        options: Vec::new(),
+    }
+}
+
+/// One free-form question, as an approval request.
+fn ask_question(n: u32, prompt: &str) -> ApprovalRequest {
+    request(
+        n,
+        ApprovalSubject::Question {
+            prompt: prompt.into(),
+        },
+    )
 }
 
 /// Canopy's chat summary contract for every scope a hosted MCP read sends
 /// (`includeChatSummaries` with no scope, a workspace, a worktree), from
-/// the mirror only: repeat reads call the daemon no more.
+/// the mirror only: repeat reads call the daemon no more, and read no
+/// session's detail.
 #[tokio::test]
 async fn chat_summary_goldens_cover_every_scope() {
     let (env, host, controller) = setup().await;
@@ -494,9 +664,23 @@ async fn chat_summary_goldens_cover_every_scope() {
         "prj_00000000000000000000000010",
         "wt_00000000000000000000000010",
     );
-    // The first read waits for the view, so the load's calls are done.
-    snapshot(&rpc, all.clone()).await;
-    let calls = daemon.calls.load(Ordering::SeqCst);
+    // The first read waits for the view; the detail reads land after it.
+    let settled = tokio::time::timeout(Duration::from_secs(10), async {
+        while snapshot(&rpc, all.clone()).await["chatSummaries"] != json!(golden) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    if settled.is_err() {
+        assert_eq!(
+            snapshot(&rpc, all.clone()).await["chatSummaries"],
+            json!(golden)
+        );
+    }
+    // The unnamed turn's retries go on in the background; no other read may.
+    let unnamed = id("ses", 7);
+    let reads = || daemon.control.all_reads() - daemon.control.reads_of(unnamed);
+    let (calls, before) = (daemon.calls.load(Ordering::SeqCst), reads());
     for _ in 0..3 {
         for (args, summaries) in [
             (all.clone(), json!(golden)),
@@ -540,11 +724,13 @@ async fn chat_summary_goldens_cover_every_scope() {
         calls,
         "a snapshot called the daemon"
     );
+    assert_eq!(reads(), before, "a snapshot read a session's detail");
+    assert!(daemon.control.reads_of(unnamed) <= 4);
     finish(host, controller).await;
 }
 
-/// A read woken by a stale push sees the change it announces: at turn start
-/// and at turn end.
+/// A read woken by a stale push sees the change it announces, detail
+/// included: at turn start, at turn end, and when a question opens.
 #[tokio::test]
 async fn a_read_woken_by_a_stale_push_sees_the_change() {
     let (env, host, controller) = setup().await;
@@ -560,18 +746,221 @@ async fn a_read_woken_by_a_stale_push_sees_the_change() {
         stale(&mut events).await;
         snapshot(&rpc, args.clone()).await["chatSummaries"][0].clone()
     };
-    let turn = TurnId::new();
+    let (turn, item) = (TurnId::new(), ItemId::new());
+    daemon.data.lock().unwrap().items.insert(turn, item);
     row.state = SessionState::Running { turn };
+    // While the read is held, the change's push waits for it.
+    daemon.control.hold_details.store(true, Ordering::SeqCst);
     daemon.upsert(&row).await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1000), woken())
+            .await
+            .is_err(),
+        "a stale push went out before its read"
+    );
+    daemon.control.hold_details.store(false, Ordering::SeqCst);
     let summary = woken().await;
     assert_eq!(summary["turnActive"], true);
     assert_eq!(summary["turnPhase"], "foreground");
+    assert_eq!(
+        summary["chatTurnGroups"][0]["userMessageId"],
+        item.to_string()
+    );
     row.state = SessionState::Idle;
     row.last_turn = Some(LastTurn::new(turn, ENDED, &TurnOutcome::Completed));
     daemon.upsert(&row).await;
     let summary = woken().await;
     assert_eq!(summary["turnActive"], false);
     assert_eq!(summary["turnPhase"], "idle");
+    assert_eq!(summary["lastTurnEnd"]["userMessageId"], item.to_string());
+    assert_eq!(summary["lastTurnEnd"]["outcome"], "completed");
+    daemon
+        .data
+        .lock()
+        .unwrap()
+        .approvals
+        .insert(row.id, vec![ask_question(1, "Ship it?")]);
+    row.open_questions = 1;
+    daemon.upsert(&row).await;
+    let summary = woken().await;
+    assert_eq!(
+        summary["pendingQuestions"][0]["questions"][0]["question"],
+        "Ship it?"
+    );
+    finish(host, controller).await;
+}
+
+/// Polls the summary of a one-chat worktree until `done` holds, and checks
+/// that no summary on the way serves `closed`.
+async fn poll(
+    rpc: &RpcHandle,
+    args: &serde_json::Value,
+    closed: &str,
+    done: impl Fn(&serde_json::Value) -> bool,
+) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let summary = snapshot(rpc, args.clone()).await["chatSummaries"][0].clone();
+            assert!(
+                !summary["pendingQuestions"].to_string().contains(closed),
+                "a closed prompt was served: {summary}"
+            );
+            if done(&summary) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the summary did not settle within ten seconds");
+}
+
+/// A closed prompt's text never comes from cache: not when a reload
+/// installs a new view while a read of the old prompt is in flight, and not
+/// when the read after a question change fails.
+#[tokio::test]
+async fn a_question_prompt_is_served_only_while_its_question_is_open() {
+    let (env, host, controller) = setup().await;
+    let (mut data, mut row) = one_chat();
+    let tree = data.trees[0].worktree.clone();
+    row.open_questions = 1;
+    data.sessions[0] = row.clone();
+    data.approvals
+        .insert(row.id, vec![ask_question(1, "Old prompt?")]);
+    let daemon = Daemon::start(&env, data);
+    pair(&env, &controller).await;
+    let (rpc, _events) = control(&env, &controller, 1022).await;
+    let args = json!({"includeChatSummaries": true, "worktreeLocalId": tree.id.to_string()});
+    let asks = |summary: &serde_json::Value, prompt: &str| {
+        summary["pendingQuestions"].to_string().contains(prompt)
+    };
+    poll(&rpc, &args, "New prompt?", |summary| {
+        asks(summary, "Old prompt?")
+    })
+    .await;
+    // A read of the old prompt is in flight when the question closes, a new
+    // one opens and a reload installs a new view.
+    daemon.control.hold_details.store(true, Ordering::SeqCst);
+    let held = daemon.control.reads_of(row.id) + 1;
+    row.title = "asked again".into();
+    daemon.upsert(&row).await;
+    wait(|| daemon.control.reads_of(row.id) == held).await;
+    {
+        let mut data = daemon.data.lock().unwrap();
+        data.approvals
+            .insert(row.id, vec![ask_question(2, "New prompt?")]);
+        // Stored only: the reloaded view shows it.
+        row.title = "reloaded".into();
+        data.sessions[0] = row.clone();
+    }
+    daemon
+        .emit(EventBody::SnapshotRequired {
+            reason: SnapshotReason::Lagged,
+        })
+        .await;
+    poll(&rpc, &args, "Old prompt?", |summary| {
+        summary["title"] == "reloaded"
+    })
+    .await;
+    daemon.control.hold_details.store(false, Ordering::SeqCst);
+    poll(&rpc, &args, "Old prompt?", |summary| {
+        asks(summary, "New prompt?")
+    })
+    .await;
+    // The read after the next question change fails: the closed prompt is
+    // not served from the cache.
+    daemon.control.fail_details.store(true, Ordering::SeqCst);
+    daemon
+        .data
+        .lock()
+        .unwrap()
+        .approvals
+        .insert(row.id, vec![ask_question(3, "Third prompt?")]);
+    row.title = "asked a third time".into();
+    daemon.upsert(&row).await;
+    poll(&rpc, &args, "New prompt?", |summary| {
+        summary["title"] == "asked a third time"
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    poll(&rpc, &args, "New prompt?", |_| true).await;
+    daemon.control.fail_details.store(false, Ordering::SeqCst);
+    daemon.upsert(&row).await;
+    poll(&rpc, &args, "New prompt?", |summary| {
+        asks(summary, "Third prompt?")
+    })
+    .await;
+    finish(host, controller).await;
+}
+
+/// No detail read per snapshot, and the read limits hold under a burst of
+/// 1,000 turn starts whose prompts the daemon names late: at most 32 reads
+/// in flight, 1 per session, and 4 per session in the turn's running phase.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn many_turn_starts_keep_the_read_limits() {
+    const SESSIONS: usize = 1000;
+    let (env, host, controller) = setup().await;
+    let mut data = fixture();
+    let mut rows: Vec<Session> = (0..SESSIONS)
+        .map(|_| session(&data.trees[0].worktree))
+        .collect();
+    data.sessions.clone_from(&rows);
+    let daemon = Daemon::start(&env, data);
+    pair(&env, &controller).await;
+    let (rpc, _events) = control(&env, &controller, 1022).await;
+    let all = json!({"includeChatSummaries": true});
+    snapshot(&rpc, all.clone()).await;
+    // Held reads fill every place before the first one answers.
+    daemon.control.hold_details.store(true, Ordering::SeqCst);
+    let mut turns = Vec::new();
+    for row in &mut rows {
+        let turn = TurnId::new();
+        row.state = SessionState::Running { turn };
+        turns.push(turn);
+        daemon.upsert(row).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    daemon
+        .data
+        .lock()
+        .unwrap()
+        .items
+        .extend(turns.iter().map(|turn| (*turn, ItemId::new())));
+    daemon.control.hold_details.store(false, Ordering::SeqCst);
+    let named = |shell: &serde_json::Value| {
+        shell["chatSummaries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|summary| summary.get("chatTurnGroups").is_some())
+            .count()
+    };
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while named(&snapshot(&rpc, all.clone()).await) < SESSIONS {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("every late-named turn was served within 30 s");
+    let reads = daemon.control.all_reads();
+    for _ in 0..10 {
+        snapshot(&rpc, all.clone()).await;
+    }
+    assert_eq!(
+        daemon.control.all_reads(),
+        reads,
+        "a snapshot read a detail"
+    );
+    assert!(daemon.control.session_peak.load(Ordering::SeqCst) <= 1);
+    let peak = daemon.control.all_peak.load(Ordering::SeqCst);
+    assert_eq!(
+        peak, 32,
+        "reads in flight at most, and the burst fills them"
+    );
+    for row in &rows {
+        let reads = daemon.control.reads_of(row.id);
+        assert!(reads <= 4, "{reads} reads of one turn's running phase");
+    }
     finish(host, controller).await;
 }
 
