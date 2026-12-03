@@ -28,8 +28,7 @@ use fleet_core::model::{HarnessKind, PermissionMode};
 use fleet_core::session_credential::SESSION_CREDENTIAL_ENV;
 use fleet_harness::agent_build::OLD_SLOT_PREFIX;
 use fleet_harness::endpoint::{
-    CODEX_KEY_ENV, CODEX_PROVIDER_ID, GatewayEnvNames, ResolvedEndpoint, affinity_headers,
-    codex_config,
+    CODEX_KEY_ENV, CODEX_PROVIDER_ID, GatewayEnvNames, affinity_headers, codex_config,
 };
 use fleet_harness::sink::{EventSink, HarnessEvent};
 use fleet_harness::spi::{OpenCheck, check_admission};
@@ -185,9 +184,10 @@ impl CodexConfig {
         &self,
         mode: PermissionMode,
         overrides: Vec<(String, String)>,
-        env: Vec<(String, Option<String>)>,
+        mut env: Vec<(String, Option<String>)>,
         scope: EnvScope,
     ) -> SpawnProfile {
+        clear_old_slots(&mut env, &self.extra_env);
         SpawnProfile::new(
             self.binary.as_os_str(),
             mode,
@@ -257,7 +257,7 @@ impl CodexDriver {
         }
         Self {
             discovery: Arc::new(ModelDiscovery {
-                profile: discovery_profile(&cfg, &[], &EnvInherit::default(), false),
+                profile: discovery_profile(&cfg, &[], &EnvInherit::default()),
                 check: None,
             }),
             cfg: Arc::new(cfg),
@@ -275,7 +275,7 @@ impl CodexDriver {
         check: OpenCheck,
     ) -> Self {
         self.discovery = Arc::new(ModelDiscovery {
-            profile: discovery_profile(&self.cfg, env, inherited, true),
+            profile: discovery_profile(&self.cfg, env, inherited),
             check: Some(check),
         });
         self
@@ -300,9 +300,7 @@ impl HarnessDriver for CodexDriver {
         &self,
         source: &fleet_core::model::Session,
         native: &fleet_core::model::NativeRef,
-        _endpoint: Option<&ResolvedEndpoint>,
-        launch_env: &[(String, Option<String>)],
-        env_inherit: &fleet_harness::EnvInherit,
+        launch: fleet_harness::spi::ForkLaunch<'_>,
     ) -> Result<(), HarnessError> {
         let thread_id = native
             .id
@@ -318,10 +316,13 @@ impl HarnessDriver for CodexDriver {
         let profile = self.cfg.app_server_profile(
             source.authorized_mode.unwrap_or(source.permission_mode),
             Vec::new(),
-            launch_env.to_vec(),
-            EnvScope::from(env_inherit),
+            launch.env.to_vec(),
+            EnvScope::from(launch.env_inherit),
         );
-        let lease = self.pool.acquire(&profile).await?;
+        let lease = self
+            .pool
+            .acquire_checked(&profile, None, launch.check_open.as_ref())
+            .await?;
         lease
             .connection()
             .discard_fork(thread_id, self.cfg.request_timeout)
@@ -1240,7 +1241,6 @@ pub(crate) fn plan_open(cfg: &CodexConfig, spec: &SessionSpec) -> Result<OpenPla
         .iter()
         .any(|(name, value)| name == "FERRIC_HOME" && value.is_some())
     {
-        clear_old_slots(&mut env, &cfg.extra_env);
         config.set("allow_login_shell", false);
         for (name, value) in &spec.env {
             if matches!(
@@ -1279,16 +1279,11 @@ fn discovery_profile(
     cfg: &CodexConfig,
     build_env: &[(String, Option<String>)],
     inherited: &EnvInherit,
-    guarded: bool,
 ) -> SpawnProfile {
-    let mut env = build_env.to_vec();
-    if guarded {
-        clear_old_slots(&mut env, &cfg.extra_env);
-    }
     cfg.app_server_profile(
         PermissionMode::default(),
         Vec::new(),
-        env,
+        build_env.to_vec(),
         EnvScope::from(inherited),
     )
 }

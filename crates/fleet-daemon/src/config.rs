@@ -577,11 +577,9 @@ impl ExecutableIdentity {
 
 impl AgentBuild {
     /// Format an actionable, one-line error without quoting command output.
-    pub fn refusal(home: &Path, reason: &str) -> String {
-        let home = home.to_string_lossy();
+    pub fn refusal(reason: &str) -> String {
         format!(
-            "Ferric is not usable at {}: {reason}. Run `ferric setup` and restart fleetd, or set `[agents.build] enabled = false` and restart fleetd to stop Fleet from adding ferric to the agent environment. Remove ferric from the inherited PATH to use plain cargo.",
-            home.escape_debug()
+            "Ferric is not usable: {reason}. Check `[agents.build] ferric_home` or `FERRIC_HOME`. Run `ferric setup` and restart fleetd, or set `[agents.build] enabled = false` and restart fleetd to stop Fleet from adding ferric to the agent environment. Remove ferric from the inherited PATH to use plain cargo."
         )
     }
 
@@ -590,9 +588,9 @@ impl AgentBuild {
 
         match self {
             Self::Disabled => Ok(()),
-            Self::Ferric(install) => install.verify().map_err(|error| {
-                HarnessError::Unavailable(Self::refusal(&install.home, &error.to_string()))
-            }),
+            Self::Ferric(install) => install
+                .verify()
+                .map_err(|error| HarnessError::Unavailable(Self::refusal(&error.to_string()))),
             Self::Unavailable(error) => Err(HarnessError::Unavailable(error.clone())),
         }
     }

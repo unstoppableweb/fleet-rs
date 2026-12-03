@@ -49,6 +49,33 @@ pub type ProcessHook = Arc<dyn Fn(u32) + Send + Sync>;
 /// The callback runs synchronously and must not call back into the driver.
 pub type OpenCheck = Arc<dyn Fn() -> Result<(), HarnessError> + Send + Sync>;
 
+/// Process settings for recovery of a native fork child.
+pub struct ForkLaunch<'a> {
+    /// The route of the child to discard.
+    pub endpoint: Option<&'a ResolvedEndpoint>,
+    /// Edits for a provider process.
+    pub env: &'a [(String, Option<String>)],
+    /// Environment inheritance for the provider process.
+    pub env_inherit: &'a EnvInherit,
+    /// Check this before starting a new provider process, not before reuse.
+    pub check_open: Option<OpenCheck>,
+}
+
+impl std::fmt::Debug for ForkLaunch<'_> {
+    /// Prints names and presence only: environment values may carry secrets.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ForkLaunch")
+            .field("endpoint", &self.endpoint.is_some())
+            .field(
+                "env",
+                &self.env.iter().map(|(name, _)| name).collect::<Vec<_>>(),
+            )
+            .field("env_inherit", &self.env_inherit)
+            .field("check_open", &self.check_open.is_some())
+            .finish()
+    }
+}
+
 /// Runs the configured prerequisite, if any, at the admission point.
 pub fn check_admission(check: Option<&OpenCheck>) -> Result<(), HarnessError> {
     match check {
@@ -708,9 +735,7 @@ pub trait HarnessDriver: Send + Sync + 'static {
         &self,
         _source: &fleet_core::model::Session,
         _native: &NativeRef,
-        _endpoint: Option<&ResolvedEndpoint>,
-        _launch_env: &[(String, Option<String>)],
-        _env_inherit: &EnvInherit,
+        _launch: ForkLaunch<'_>,
     ) -> Result<(), HarnessError> {
         Err(HarnessError::Unsupported("recovering a native fork child"))
     }
@@ -720,16 +745,12 @@ pub trait HarnessDriver: Send + Sync + 'static {
         &self,
         source: &fleet_core::model::Session,
         native: &NativeRef,
-        endpoint: Option<&ResolvedEndpoint>,
-        launch_env: &[(String, Option<String>)],
-        env_inherit: &EnvInherit,
+        launch: ForkLaunch<'_>,
         discard: crate::acp::ForkDiscard<'_>,
     ) -> Result<(), HarnessError> {
         use crate::acp::ForkDiscardProof;
         discard.begin().await?;
-        let result = self
-            .discard_fork(source, native, endpoint, launch_env, env_inherit)
-            .await;
+        let result = self.discard_fork(source, native, launch).await;
         match &result {
             Ok(()) => discard.remember(ForkDiscardProof::Confirmed),
             Err(HarnessError::Unsupported(_)) => discard.remember(ForkDiscardProof::Unsupported),

@@ -3979,6 +3979,7 @@ async fn restart_cleanup_closes_only_the_known_child_on_an_acp_endpoint() {
     };
     let agent = log_agent("mock", &log)
         .env("MOCK_FORK", "1")
+        .max_sessions_per_process(2)
         .endpoint_mapping(mapping);
     let (opening_driver, _supervisor) = driver(vec![agent.clone()]);
     let mut request = resuming("mock", "synthetic-source");
@@ -4007,20 +4008,30 @@ async fn restart_cleanup_closes_only_the_known_child_on_an_acp_endpoint() {
     let child = opened.close(CloseMode::Park).await.unwrap();
     opening_driver.shutdown().await;
 
-    let (restarted, _supervisor) = driver(vec![agent]);
-    tokio::time::timeout(
-        WAIT,
-        restarted.discard_fork(
-            &source,
-            &child,
-            Some(&route),
-            &[],
-            &fleet_harness::EnvInherit::default(),
-        ),
-    )
-    .await
-    .unwrap()
-    .unwrap();
+    let (restarted, supervisor) = driver(vec![agent]);
+    let check: fleet_harness::spi::OpenCheck =
+        Arc::new(|| Err(HarnessError::Unavailable("build check refused".into())));
+    let inherit = EnvInherit::default();
+    let launch = || fleet_harness::spi::ForkLaunch {
+        endpoint: Some(&route),
+        env: &[],
+        env_inherit: &inherit,
+        check_open: Some(Arc::clone(&check)),
+    };
+    let refused = restarted.discard_fork(&source, &child, launch()).await;
+    assert!(
+        matches!(refused, Err(HarnessError::Unavailable(reason)) if reason == "build check refused")
+    );
+    assert_eq!(supervisor.spawned_total(), 0);
+
+    let mut warm = spec("mock");
+    warm.endpoint = Some(route.clone());
+    let (_other, _stream) = open_spec(&restarted, warm).await.unwrap();
+    tokio::time::timeout(WAIT, restarted.discard_fork(&source, &child, launch()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(supervisor.spawned_total(), 1);
     assert_eq!(
         log_text(&log)
             .lines()

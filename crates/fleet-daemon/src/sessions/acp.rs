@@ -1017,7 +1017,8 @@ impl Env {
         let has_row = row.is_some();
         spec.endpoint_id = record.endpoint;
         spec.env = super::open::agent_launch_env(self);
-        spec.env_inherit = super::open::agent_env_inheritance();
+        spec.env_inherit = self.deps.config.agent_build.env_inherit();
+        spec.check_open = self.deps.config.agent_build.open_check();
         let model = row.as_ref().and_then(|row| row.model.clone());
         let journal = Journal::new(self, row);
         #[cfg(feature = "test-support")]

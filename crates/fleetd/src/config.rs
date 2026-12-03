@@ -48,7 +48,7 @@
 //! [canopy]
 //! origin = "https://app.unstoppable.ai" # default; staging or loopback may be set here
 //! [agents.build]                # build environment of fleet-run agents (ARCHITECTURE section 7)
-//! enabled = true                # default; false: no build environment edits
+//! enabled = false               # default; set true to use ferric for agent builds
 //! # ferric_home = "..."         # absolute path; defaults to FERRIC_HOME or $HOME/.ferric
 //! incremental = false           # CARGO_INCREMENTAL=0 for agents (true: add no override)
 //!
@@ -1148,7 +1148,7 @@ esac
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
         }
         let cfg = parse(&format!(
-            "[acp]\nagents = [\"antigravity\"]\n[agents.build]\nferric_home = {ferric_home:?}"
+            "[acp]\nagents = [\"antigravity\"]\n[agents.build]\nenabled = true\nferric_home = {ferric_home:?}"
         ))
         .unwrap();
         let native_home = agy_home(home.path(), false).unwrap();

@@ -85,33 +85,27 @@ pub(crate) fn spawn_spec(
             None => spec.remove_env(key),
         };
     }
-    if env
+    let edited_names = agent
+        .env
         .iter()
-        .any(|(name, value)| name == "FERRIC_HOME" && value.is_some())
-    {
-        let edited_names = agent
-            .env
-            .iter()
-            .map(|(name, _)| name.as_str())
-            .chain(env.iter().map(|(name, _)| name.as_str()));
-        // Each name once, and not again when the session's own edits already
-        // remove it: the same variable is in the process, in the agent config
-        // and in those edits.
-        let retired: std::collections::BTreeSet<std::ffi::OsString> = std::env::vars_os()
-            .map(|(name, _)| name)
-            .chain(edited_names.map(std::ffi::OsString::from))
-            .filter(|name| {
-                name.as_encoded_bytes()
-                    .starts_with(OLD_SLOT_PREFIX.as_bytes())
-            })
-            .filter(|name| {
-                !env.iter()
-                    .any(|(key, value)| value.is_none() && std::ffi::OsStr::new(key) == name)
-            })
-            .collect();
-        for name in retired {
-            spec = spec.remove_env(name);
-        }
+        .map(|(name, _)| name.as_str())
+        .chain(env.iter().map(|(name, _)| name.as_str()));
+    // Each name once, unless the session edits already remove it.
+    let retired: std::collections::BTreeSet<std::ffi::OsString> = std::env::vars_os()
+        .map(|(name, _)| name)
+        .chain(edited_names.map(std::ffi::OsString::from))
+        .filter(|name| {
+            name.as_encoded_bytes()
+                .starts_with(OLD_SLOT_PREFIX.as_bytes())
+        })
+        .filter(|name| {
+            !env.iter()
+                .rfind(|(key, _)| std::ffi::OsStr::new(key) == name)
+                .is_some_and(|(_, value)| value.is_none())
+        })
+        .collect();
+    for name in retired {
+        spec = spec.remove_env(name);
     }
     spec
 }

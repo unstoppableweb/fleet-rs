@@ -345,11 +345,10 @@ impl AcpDriver {
         &self,
         source: &fleet_core::model::Session,
         native: &fleet_core::model::NativeRef,
-        endpoint: Option<&ResolvedEndpoint>,
-        edits: &[(String, Option<String>)],
-        env_inherit: &fleet_harness::EnvInherit,
+        launch: &fleet_harness::spi::ForkLaunch<'_>,
         discard: Option<ForkDiscard<'_>>,
     ) -> Result<(), HarnessError> {
+        let endpoint = launch.endpoint;
         if source.endpoint.is_some() && endpoint.is_none() {
             return Err(HarnessError::Unsupported(
                 "the fork child's endpoint is unavailable",
@@ -376,16 +375,19 @@ impl AcpDriver {
         let agent = endpoint.and(agent.routed.as_ref()).unwrap_or(agent);
         let slot = self
             .pool
-            .acquire(Placement {
-                agent,
-                mode: source.reopen_mode(),
-                env: launch_env(agent, endpoint, edits)?,
-                inherited: InheritedEnv::resolve(env_inherit, &agent.env_inherit),
-                plugins: None,
-                native: Some(id),
-                deadline: tokio::time::Instant::now() + self.tuning.new_session_timeout,
-                model_choice: None,
-            })
+            .acquire_checked(
+                Placement {
+                    agent,
+                    mode: source.reopen_mode(),
+                    env: launch_env(agent, endpoint, launch.env)?,
+                    inherited: InheritedEnv::resolve(launch.env_inherit, &agent.env_inherit),
+                    plugins: None,
+                    native: Some(id),
+                    deadline: tokio::time::Instant::now() + self.tuning.new_session_timeout,
+                    model_choice: None,
+                },
+                launch.check_open.as_ref(),
+            )
             .await?;
         let up = slot.connection().wait_ready().await?;
         if !up.caps.close {
@@ -522,16 +524,19 @@ impl HarnessDriver for AcpDriver {
         let inherited = InheritedEnv::resolve(&spec.env_inherit, &agent.env_inherit);
         let slot = self
             .pool
-            .acquire(Placement {
-                agent,
-                mode: spec.permission_mode,
-                env,
-                inherited,
-                plugins: None,
-                native: Some(&key.native_id),
-                deadline,
-                model_choice: None,
-            })
+            .acquire_checked(
+                Placement {
+                    agent,
+                    mode: spec.permission_mode,
+                    env,
+                    inherited,
+                    plugins: None,
+                    native: Some(&key.native_id),
+                    deadline,
+                    model_choice: None,
+                },
+                spec.check_open.as_ref(),
+            )
             .await?;
         let connection = slot.connection();
         let _work = connection.router.begin_work()?;
@@ -634,24 +639,19 @@ impl HarnessDriver for AcpDriver {
         &self,
         source: &fleet_core::model::Session,
         native: &fleet_core::model::NativeRef,
-        endpoint: Option<&ResolvedEndpoint>,
-        edits: &[(String, Option<String>)],
-        env_inherit: &fleet_harness::EnvInherit,
+        launch: fleet_harness::spi::ForkLaunch<'_>,
     ) -> Result<(), HarnessError> {
-        self.close_fork_child(source, native, endpoint, edits, env_inherit, None)
-            .await
+        self.close_fork_child(source, native, &launch, None).await
     }
 
     async fn discard_acp_fork(
         &self,
         source: &fleet_core::model::Session,
         native: &fleet_core::model::NativeRef,
-        endpoint: Option<&ResolvedEndpoint>,
-        edits: &[(String, Option<String>)],
-        env_inherit: &fleet_harness::EnvInherit,
+        launch: fleet_harness::spi::ForkLaunch<'_>,
         discard: ForkDiscard<'_>,
     ) -> Result<(), HarnessError> {
-        self.close_fork_child(source, native, endpoint, edits, env_inherit, Some(discard))
+        self.close_fork_child(source, native, &launch, Some(discard))
             .await
     }
 

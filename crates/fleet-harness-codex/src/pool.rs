@@ -765,6 +765,7 @@ impl Pool {
     }
 
     /// Selects or starts a process using the current environment policy.
+    #[cfg(test)]
     pub(crate) async fn acquire(&self, profile: &SpawnProfile) -> Result<Lease, CodexError> {
         self.acquire_inner(profile, None, || Ok(())).await
     }

@@ -3693,8 +3693,7 @@ that harness is gone or at its usage limit and costs no model call.
     person or lead and stops nothing. fleet never signals a saved pid. No
     recheck re-reads the registry file: removing it only clears what the
     next start reads.
-  - Outside this model (an open follow-up): `holders::sweep` and the
-    build-slot signal-0 probe.
+  - Outside this model (an open follow-up): `holders::sweep`.
   - Kept from the caller checks: the parent walk and the daemon-session test
     that keep agents agents; the shared-session record of earlier terminal
     sessions, now dropped only on proof that its leader is gone; and the
@@ -5484,11 +5483,10 @@ for every session, so the pool key does not change. `HarnessSession::os_pid`
 reports the process that serves a session: the `claude` process, the Codex
 app-server, or the ACP adapter. The daemon maps that pid to its sessions while
 the session is open. Supervised children keep their own process group
-(`process_group(0)`) and normally use the fast `posix_spawn` path. If the parent
-ignores `SIGHUP`, `SIGINT`, or `SIGQUIT`, the spawn setup uses a pre-exec hook
-to restore their default dispositions in the child. It sends no signal.
-The children share fleetd's Unix session: the one it leads when a client
-started it with `--detach`, or the one it shares otherwise (§4, "Callers").
+(`process_group(0)`, the fast `posix_spawn` path; a per-spawn `setsid` would
+force `fork`). They all share fleetd's Unix session: the one it leads when a
+client started it with `--detach`, or the one it shares otherwise (§4,
+"Callers").
 
 ### Claude Code adapter (stream-json; see `docs/research/claude-stream-json-protocol.md`)
 `claude --output-format stream-json --input-format stream-json --verbose
@@ -6305,8 +6303,9 @@ Parallel agent Rust builds once starved macOS and logged the owner out.
 Ferric owns the machine-wide build limits. Fleet no longer creates cargo
 shims, takes slots, or tracks slot usage. Use `ferric slots` to see usage.
 
-- **Startup.** The daemon runs `<ferric_home>/bin/ferric env` without
-  `--kache`. It parses literal exports for `FERRIC_HOME`, `PATH`, and optional
+- **Startup.** When enabled, the daemon runs `ferric env` without `--kache`.
+  Each probe starts with an allowlist and can return at most 64 KiB on each
+  output stream. Fleet parses literal exports for `FERRIC_HOME`, `PATH`, and optional
   `CARGO_BUILD_JOBS`. It accepts comment lines and does not evaluate shell
   code. It rejects empty, relative, and old shim entries in the reported
   `PATH` and in a custom ACP `PATH`. These checks also resolve existing paths
@@ -6314,18 +6313,19 @@ shims, takes slots, or tracks slot usage. Use `ferric slots` to see usage.
 - **Session environment.** The daemon puts ferric's `bin` first and removes
   all `build-guard/bin` entries from `PATH`. A custom ACP `PATH` follows
   ferric's `bin` and precedes the remaining daemon paths. The daemon removes
-  `CARGO`, `FLEET_BUILD_SLOT*`, and ferric's per-build bookkeeping variables.
+  `CARGO` and ferric's per-build bookkeeping variables when enabled.
+  It removes `FLEET_BUILD_SLOT*` even when ferric is disabled.
   When the build guard is enabled, a gateway credential cannot use a build
   environment variable as its source.
   It lets harnesses inherit ferric's owner-level switches without changing
   their values. The daemon uses the same
   edits for all harness opens, including a resume after a graceful restart.
   Other processes, such as git and managed MCP servers, do not get these edits.
-- **Claude Bash.** Claude can restore a login-shell `PATH` before each command.
+- **Claude shells.** Claude can restore a login-shell `PATH` before each command.
   The daemon sets `CLAUDE_ENV_FILE` to `$FLEET_HOME/claude-env.sh`. It replaces
   that file atomically with mode `0400`. The file restores the prepared
   `PATH` and build variables. It removes stale variables and clears jobs if
-  ferric did not provide them.
+  ferric did not provide them. The file uses POSIX shell syntax.
 - **Other shells.** Fleet sets the Codex shell environment for the thread and
   disables login-shell execution when the build guard is enabled. Codex's
   shell policy can still set stale variables. Fleet does not replace the
@@ -6334,7 +6334,9 @@ shims, takes slots, or tracks slot usage. Use `ferric slots` to see usage.
 - **Refusal.** The daemon records the resolved path and file identity of
   both ferric and its cargo shim at startup. It checks these identities at
   harness open and turn admission. Codex uses the same environment and
-  check for model discovery. ACP checks the retry after authentication too.
+  check for model discovery. Recovery checks before starting a new provider,
+  but can clean up on a provider that is already running. ACP checks the retry
+  after authentication too.
   A tool can still change between the check and execution. Fleet does not
   pin executables or supervise tool execution inside an admitted turn.
   At startup the daemon runs `ferric doctor --json` and requires the `shim`
@@ -6345,13 +6347,24 @@ shims, takes slots, or tracks slot usage. Use `ferric slots` to see usage.
   `fleet status` shows a startup failure. Run `ferric setup` and restart if
   startup failed. Run `ferric setup` and restart fleetd after the tools
   change. The daemon does not retry an admission with plain cargo.
-- **Configuration.** `[agents.build] ferric_home` is an absolute UTF-8 path.
+- **Configuration.** Ferric is off by default. Set `[agents.build] enabled = true`
+  to turn it on. `[agents.build] ferric_home` is an absolute UTF-8 path.
   It defaults to the daemon's `FERRIC_HOME` or `$HOME/.ferric`.
-  Set `enabled = false` to opt out of all build environment edits. This does
-  not remove ferric from the daemon's inherited `PATH`. By default,
-  Fleet sets `CARGO_INCREMENTAL=0` to reduce build disk use. Set
+  `enabled = false` stops Fleet from adding ferric. This does not remove ferric
+  from the daemon's inherited `PATH`. When enabled, Fleet sets
+  `CARGO_INCREMENTAL=0` to reduce build disk use. Set
   `incremental = true` to omit that edit. This release accepts and ignores the
   old `jobs` and `slots` keys and logs a warning for each key it finds.
+- **Cutover.** Set `[agents.build] enabled = true` and start fleetd with
+  `FERRIC_PRUNE_SWEEP=0`. Confirm that `fleet status` shows no startup refusal.
+  In a new guarded session, verify `test "$FERRIC_PRUNE_SWEEP" = 0`. Check that
+  `[prune] incremental_delete = false` in the active ferric configuration.
+  Keep both settings in place for this step.
+- **Rollback.** Stop fleetd and its agents. Restore the matching previous
+  Fleet binaries and daemon configuration. The previous daemon rejects the
+  `ferric_home` key. Restore the previous session environment, including
+  `PATH`, before starting fleetd and reopening agents. Check that a new
+  session uses the previous build guard.
 
 The workspace dev and test profiles use `debug = "line-tables-only"` to reduce
 object-file disk use. Backtraces retain file and line numbers. These profiles

@@ -148,7 +148,8 @@ mounts a disk image with `hdiutil`) are `#[ignore]`d and gated the same way:
 
 Tooling: `cargo deny` — CI. `cargo hack`, `cargo udeps`, `miri` — not used.
 
-Agents run by Fleet build through ferric's `cargo` shim. Ferric sets
+When `[agents.build] enabled = true`, Fleet agents use the ferric `cargo` shim.
+Ferric is off by default. When enabled, ferric sets
 `CARGO_BUILD_JOBS` and admits builds to its machine-wide slots. A waiting
 build can print a line to stderr. Do not bypass the shim. Run build, check,
 clippy and test commands one after another,

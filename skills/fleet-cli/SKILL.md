@@ -1975,7 +1975,8 @@ Always stop the daemon you started.
   go through fleet commands.
 - Secrets are references (`env:NAME`, `file:PATH`, `keychain:SERVICE/ACCOUNT`); never paste
   a key into a command line, a config or a transcript.
-- Builds: ferric's cargo shim is first on the agent's `PATH`. Ferric sets
+- Builds: ferric is off by default. With `[agents.build] enabled = true`, the
+  ferric cargo shim is first on the agent's `PATH`. Ferric sets
   `CARGO_BUILD_JOBS`. Fleet sets `CARGO_INCREMENTAL=0` unless
   `[agents.build] incremental = true`. A compiling command can print a wait
   line while all machine-wide slots are in use. Use `ferric slots` to see who

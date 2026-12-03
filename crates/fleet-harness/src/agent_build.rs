@@ -5,6 +5,13 @@ use std::path::Path;
 /// Prefix of the retired Fleet build-slot variables.
 pub const OLD_SLOT_PREFIX: &str = "FLEET_BUILD_SLOT";
 
+/// Names set by the former Fleet build guard.
+pub const OLD_SLOT_VARS: &[&str] = &[
+    "FLEET_BUILD_SLOTS",
+    "FLEET_BUILD_SLOT_DIR",
+    "FLEET_BUILD_SLOT_HELD",
+];
+
 /// Per-build variables that must not leak from the parent or a shell profile.
 pub const STALE_VARS: &[&str] = &[
     "CARGO",

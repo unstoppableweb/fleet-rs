@@ -1,16 +1,20 @@
 //! The ferric build environment for fleet-run agents.
 
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
-use std::process::Output;
+use std::process::{Output, Stdio};
 use std::time::Duration;
 
 use anyhow::{Context as _, ensure};
 use fleet_daemon::config::{AgentBuild, FerricInstall};
-use fleet_harness::agent_build::{OLD_SLOT_PREFIX, STALE_VARS, valid_path_entry};
+use fleet_harness::agent_build::{
+    OLD_SLOT_PREFIX, OLD_SLOT_VARS, OWNER_VARS, STALE_VARS, valid_path_entry,
+};
 use serde::Deserialize;
+use tokio::io::{AsyncRead, AsyncReadExt as _};
 use tokio::process::Command;
 
 #[derive(Debug, Default, Deserialize)]
@@ -19,7 +23,7 @@ pub(crate) struct AgentsSection {
     pub(crate) build: BuildSection,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct BuildSection {
     enabled: bool,
@@ -27,18 +31,6 @@ pub(crate) struct BuildSection {
     incremental: bool,
     jobs: Option<u32>,
     slots: Option<u32>,
-}
-
-impl Default for BuildSection {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            ferric_home: None,
-            incremental: false,
-            jobs: None,
-            slots: None,
-        }
-    }
 }
 
 pub(crate) async fn prepare(
@@ -52,30 +44,41 @@ pub(crate) async fn prepare(
             );
         }
     }
-    if !cfg.enabled {
-        return (AgentBuild::Disabled, Vec::new());
-    }
-
-    let ferric_home = cfg
-        .ferric_home
-        .clone()
-        .or_else(|| std::env::var_os("FERRIC_HOME").map(PathBuf::from))
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".ferric")))
-        .unwrap_or_default();
-    match prepare_env(home, &ferric_home, cfg.incremental).await {
-        Ok(prepared) => prepared,
-        Err(error) => {
-            let error = AgentBuild::refusal(&ferric_home, &format!("{error:#}"));
-            tracing::error!(%error, "agent session opens are disabled");
-            (AgentBuild::Unavailable(error), Vec::new())
+    let retired_slots: BTreeSet<_> = OLD_SLOT_VARS
+        .iter()
+        .map(|&name| name.to_owned())
+        .chain(std::env::vars_os().filter_map(|(name, _)| {
+            let name = name.into_string().ok()?;
+            name.starts_with(OLD_SLOT_PREFIX).then_some(name)
+        }))
+        .collect();
+    let (build, mut env) = if cfg.enabled {
+        let ferric_home = cfg
+            .ferric_home
+            .clone()
+            .or_else(|| std::env::var_os("FERRIC_HOME").map(PathBuf::from))
+            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".ferric")))
+            .unwrap_or_default();
+        match prepare_env(home, &ferric_home, cfg.incremental, &retired_slots).await {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                let error = AgentBuild::refusal(&error.to_string());
+                tracing::error!(%error, "agent session opens are disabled");
+                (AgentBuild::Unavailable(error), Vec::new())
+            }
         }
-    }
+    } else {
+        (AgentBuild::Disabled, Vec::new())
+    };
+    env.extend(retired_slots.into_iter().map(|name| (name, None)));
+    (build, env)
 }
 
 async fn prepare_env(
     home: &Path,
     ferric_home: &Path,
     incremental: bool,
+    retired_slots: &BTreeSet<String>,
 ) -> anyhow::Result<(AgentBuild, Vec<(String, Option<String>)>)> {
     let expected_home = ferric_home
         .to_str()
@@ -118,7 +121,15 @@ async fn prepare_env(
     .into_string()
     .map_err(|_| anyhow::anyhow!("PATH is not UTF-8"))?;
     let file = home.join("claude-env.sh");
-    write_claude_env(home, &file, expected_home, &path, jobs, incremental)?;
+    write_claude_env(
+        home,
+        &file,
+        expected_home,
+        &path,
+        jobs,
+        incremental,
+        retired_slots,
+    )?;
     let mut env = vec![
         ("FERRIC_HOME".to_owned(), Some(reported_home)),
         ("PATH".to_owned(), Some(path)),
@@ -141,24 +152,57 @@ async fn prepare_env(
     for &name in STALE_VARS {
         env.push((name.to_owned(), None));
     }
-    env.extend(std::env::vars_os().filter_map(|(name, _)| {
-        let name = name.into_string().ok()?;
-        name.starts_with(OLD_SLOT_PREFIX).then_some((name, None))
-    }));
     Ok((AgentBuild::Ferric(install), env))
 }
 
 async fn invoke(home: &Path, path: &OsStr, args: &[&str]) -> anyhow::Result<Output> {
-    let output = Command::new(home.join("bin/ferric"))
-        .args(args)
-        .env("FERRIC_HOME", home)
-        .env("PATH", path)
-        .kill_on_drop(true)
-        .output();
+    let output = async {
+        let allowed = std::env::vars_os().filter(|(name, _)| {
+            name.to_str().is_some_and(|name| {
+                matches!(name, "HOME" | "TMPDIR" | "LANG")
+                    || name.starts_with("LC_")
+                    || OWNER_VARS.contains(&name)
+            })
+        });
+        let mut child = Command::new(home.join("bin/ferric"))
+            .args(args)
+            .env_clear()
+            .envs(allowed)
+            .env("FERRIC_HOME", home)
+            .env("PATH", path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .with_context(|| format!("cannot start ferric {}", args.join(" ")))?;
+        let stdout = child.stdout.take().context("cannot read probe stdout")?;
+        let stderr = child.stderr.take().context("cannot read probe stderr")?;
+        let (stdout, stderr, status) =
+            tokio::try_join!(read_probe(stdout), read_probe(stderr), async {
+                child.wait().await.context("cannot wait for probe")
+            },)
+            .map_err(|error| anyhow::anyhow!("ferric {}: {error}", args.join(" ")))?;
+        Ok(Output {
+            status,
+            stdout,
+            stderr,
+        })
+    };
     tokio::time::timeout(Duration::from_secs(10), output)
         .await
         .with_context(|| format!("ferric {} timed out", args.join(" ")))?
-        .with_context(|| format!("cannot run ferric {}", args.join(" ")))
+}
+
+async fn read_probe(stream: impl AsyncRead + Unpin) -> anyhow::Result<Vec<u8>> {
+    const LIMIT: usize = 64 * 1024;
+    let mut bytes = Vec::new();
+    stream
+        .take((LIMIT + 1) as u64)
+        .read_to_end(&mut bytes)
+        .await?;
+    ensure!(bytes.len() <= LIMIT, "probe output exceeds 64 KiB");
+    Ok(bytes)
 }
 
 #[derive(Deserialize)]
@@ -250,6 +294,7 @@ fn write_claude_env(
     path: &str,
     jobs: Option<u32>,
     incremental: bool,
+    retired_slots: &BTreeSet<String>,
 ) -> anyhow::Result<()> {
     let ferric_home = ferric_home.replace('\'', r"'\''");
     let path = path.replace('\'', r"'\''");
@@ -266,8 +311,15 @@ fn write_claude_env(
     if !incremental {
         writeln!(tmp, "export CARGO_INCREMENTAL='0'")?;
     }
-    writeln!(tmp, "unset {}", STALE_VARS.join(" "))?;
-    writeln!(tmp, "unset \"${{!{OLD_SLOT_PREFIX}@}}\"")?;
+    write!(tmp, "unset {}", STALE_VARS.join(" "))?;
+    for name in retired_slots {
+        if name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        {
+            write!(tmp, " {name}")?;
+        }
+    }
     tmp.as_file()
         .set_permissions(std::fs::Permissions::from_mode(0o400))?;
     tmp.persist(file).context("replace Claude env file")?;

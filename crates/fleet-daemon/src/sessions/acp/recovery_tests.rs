@@ -11,6 +11,29 @@ struct ForkCleanupDriver {
     closes: AtomicUsize,
     unknown: bool,
     unsupported: bool,
+    guarded: bool,
+}
+
+impl ForkCleanupDriver {
+    fn check_launch(
+        &self,
+        env: &[(String, Option<String>)],
+        inherit: &fleet_harness::EnvInherit,
+        check: Option<&fleet_harness::spi::OpenCheck>,
+    ) -> Result<(), HarnessError> {
+        if self.guarded {
+            assert!(
+                env.iter()
+                    .any(|(name, value)| name == "PATH" && value.is_some())
+            );
+            assert!(
+                matches!(inherit, fleet_harness::EnvInherit::MinimalPlus(names)
+                if names.iter().any(|name| name == "FERRIC_PRUNE_SWEEP"))
+            );
+            assert!(check.is_some());
+        }
+        fleet_harness::spi::check_admission(check)
+    }
 }
 
 #[async_trait::async_trait]
@@ -35,12 +58,11 @@ impl fleet_harness::HarnessDriver for ForkCleanupDriver {
         &self,
         _source: &Session,
         _native: &NativeRef,
-        _endpoint: Option<&fleet_harness::endpoint::ResolvedEndpoint>,
-        _launch_env: &[(String, Option<String>)],
-        _env_inherit: &fleet_harness::EnvInherit,
+        launch: fleet_harness::spi::ForkLaunch<'_>,
         discard: fleet_harness::acp::ForkDiscard<'_>,
     ) -> Result<(), HarnessError> {
         self.attempts.fetch_add(1, Ordering::Relaxed);
+        self.check_launch(launch.env, launch.env_inherit, launch.check_open.as_ref())?;
         if self.unsupported {
             return Err(HarnessError::Unsupported(
                 "synthetic missing close capability",
@@ -68,10 +90,11 @@ impl fleet_harness::HarnessDriver for ForkCleanupDriver {
 
     async fn retry_acp_close(
         &self,
-        _spec: SessionSpec,
+        spec: SessionSpec,
         _key: NativeKey,
         _previous: OperationId,
     ) -> Result<(), HarnessError> {
+        self.check_launch(&spec.env, &spec.env_inherit, spec.check_open.as_ref())?;
         Err(HarnessError::Unavailable(
             "synthetic init diagnostic: /synthetic/private/adapter".into(),
         ))
@@ -87,9 +110,25 @@ async fn recovery_rig(
     NativeKey,
 ) {
     let dir = crate::test_tempdir::tempdir().unwrap();
+    let mut config = crate::DaemonConfig::default();
+    if driver.guarded {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let ferric = dir.path().join("ferric");
+        let bin = ferric.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        for name in ["ferric", "cargo"] {
+            let file = bin.join(name);
+            std::fs::write(&file, []).unwrap();
+            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let install = crate::config::FerricInstall::inspect(&ferric).unwrap();
+        config.agent_build = crate::config::AgentBuild::Ferric(install);
+        config.agent_env = vec![("PATH".into(), Some(bin.to_str().unwrap().into()))];
+    }
     let kernel = crate::test_support::open(
         crate::Paths::new(dir.path().join("home")),
-        crate::DaemonConfig::default(),
+        config,
         crate::DriverRegistry::new()
             .with(Arc::new(FakeDriver::new(FakeConfig::default())))
             .with(driver),
@@ -200,6 +239,50 @@ async fn checked_fork(
     writes.extend(receipt);
     env.store().write(WriteCmd::Batch(writes)).await.unwrap();
     (child, attempt, pin)
+}
+
+#[tokio::test]
+async fn cold_close_and_checked_fork_use_guarded_launch_settings() {
+    let driver = Arc::new(ForkCleanupDriver {
+        guarded: true,
+        ..Default::default()
+    });
+    let (dir, kernel, row, key) = recovery_rig(Arc::clone(&driver)).await;
+    let env = &kernel.sessions.env;
+    let (child, _, pin) = checked_fork(env, row.id, &key, false).await;
+    drop(pin);
+    std::fs::remove_file(dir.path().join("ferric/bin/cargo")).unwrap();
+
+    let record = OperationRecord {
+        generation: uuid::Uuid::nil(),
+        endpoint: None,
+        operation: acp_lifecycle::Operation {
+            session: row.id,
+            attempt: OperationId::new(),
+            kind: OperationKind::Close,
+            state: OperationState::Failed {
+                reason: "synthetic failure".into(),
+                settled: true,
+            },
+            reply_deadline: None,
+        },
+    };
+    let error = env
+        .retry_cold_acp_close(row, key, record)
+        .await
+        .unwrap_err();
+    assert!(error.message.contains("ferric setup"));
+
+    let reservation = env
+        .store()
+        .read(move |conn| forks::reservation(conn, child))
+        .await
+        .unwrap()
+        .unwrap();
+    let error = env.discard_native_fork(&reservation).await.unwrap_err();
+    assert!(error.message.contains("ferric setup"));
+    assert_eq!(driver.closes.load(Ordering::Relaxed), 0);
+    kernel.shutdown().await;
 }
 
 #[tokio::test]

@@ -2028,10 +2028,6 @@ async fn persist_failed_open(
     Ok(())
 }
 
-pub(super) fn agent_env_inheritance() -> fleet_harness::EnvInherit {
-    fleet_harness::EnvInherit::default()
-}
-
 pub(super) fn agent_launch_env(env: &Env) -> Vec<(String, Option<String>)> {
     agent_env(
         &env.deps.config.agent_env,

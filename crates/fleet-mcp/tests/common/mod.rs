@@ -77,6 +77,16 @@ impl Env {
         McpOptions::stdio(self.paths.clone())
             .spawn(SpawnOptions::with_bin(fleetd_bin()).timeout(WAIT))
     }
+
+    pub(crate) fn append_config(&self, extra: &str) {
+        use std::io::Write as _;
+
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(self.paths.home.join("config.toml"))
+            .unwrap();
+        writeln!(file, "\n{extra}").unwrap();
+    }
 }
 
 pub(crate) fn git(dir: &Path, args: &[&str]) {

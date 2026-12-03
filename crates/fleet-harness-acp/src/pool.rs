@@ -565,6 +565,7 @@ impl Pool {
     /// when no live, non-draining one for the key has room. `plugins` (the
     /// plugin folder the session will send, for an agent that reads it from
     /// a workspace folder) is part of the key.
+    #[cfg(test)]
     pub(crate) async fn acquire(&self, placement: Placement<'_>) -> Result<Slot, HarnessError> {
         self.acquire_checked(placement, None).await
     }

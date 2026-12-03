@@ -104,6 +104,46 @@ async fn open_reads_gateway_policy_after_the_thread_wait() {
     assert!(matches!(outcome, Ok(Err(HarnessError::Launch { .. }))));
 }
 
+#[tokio::test(start_paused = true)]
+async fn fork_discard_checks_admission_before_starting_codex() {
+    let driver = CodexDriver::with_connector(
+        CodexConfig::default(),
+        Arc::new(crate::pool::tests::FakeConnector::default()),
+    );
+    let spec = spec();
+    let now = fleet_core::Timestamp::now();
+    let source = serde_json::from_value(json!({
+        "id": spec.session, "root": spec.session, "depth": 0, "cwd": spec.cwd,
+        "harness": spec.harness, "permission_mode": spec.permission_mode,
+        "title": "Synthetic source", "state": { "state": "parked" }, "native": {},
+        "created_at": now, "last_active_at": now,
+    }))
+    .unwrap();
+    let child = NativeRef {
+        id: Some("fork-child".into()),
+        ..NativeRef::default()
+    };
+    let result = driver
+        .discard_fork(
+            &source,
+            &child,
+            fleet_harness::spi::ForkLaunch {
+                endpoint: None,
+                env: &[],
+                env_inherit: &EnvInherit::default(),
+                check_open: Some(Arc::new(|| {
+                    Err(HarnessError::Unavailable("build check refused".into()))
+                })),
+            },
+        )
+        .await;
+    driver.shutdown().await;
+    assert!(
+        matches!(result, Err(HarnessError::Unavailable(reason)) if reason == "build check refused")
+    );
+    assert_eq!(driver.pool.stats().spawned_total, 0);
+}
+
 struct Host;
 
 #[async_trait]
@@ -218,12 +258,21 @@ fn extra_overrides_env_and_thread_config_land_in_the_right_place() {
     let cfg = CodexConfig {
         binary: "/opt/codex".into(),
         extra_config_overrides: vec![("analytics.enabled".to_owned(), "false".to_owned())],
-        extra_env: vec![("CODEX_HOME".to_owned(), Some("/fleet/codex".to_owned()))],
+        extra_env: vec![
+            ("CODEX_HOME".to_owned(), Some("/fleet/codex".to_owned())),
+            ("FLEET_BUILD_SLOT_CONFIG".to_owned(), Some("old".to_owned())),
+        ],
         extra_thread_config: vec![("project_doc_max_bytes".to_owned(), json!(131_072))],
         ..CodexConfig::default()
     };
     let mut s = spec();
-    s.env = vec![("HTTPS_PROXY".to_owned(), None)];
+    s.env = vec![
+        ("HTTPS_PROXY".to_owned(), None),
+        (
+            "FLEET_BUILD_SLOT_SESSION".to_owned(),
+            Some("old".to_owned()),
+        ),
+    ];
     let plan = plan_open(&cfg, &s).unwrap();
     let profile = plan.process.profile(&cfg, &s);
     assert_eq!(
@@ -234,6 +283,8 @@ fn extra_overrides_env_and_thread_config_land_in_the_right_place() {
         profile.env(),
         [
             ("CODEX_HOME".to_owned(), Some("/fleet/codex".to_owned())),
+            ("FLEET_BUILD_SLOT_CONFIG".to_owned(), None),
+            ("FLEET_BUILD_SLOT_SESSION".to_owned(), None),
             ("HTTPS_PROXY".to_owned(), None)
         ]
     );

@@ -3832,15 +3832,13 @@ impl HarnessDriver for ProbeDriver {
         &self,
         _source: &Session,
         native: &NativeRef,
-        endpoint: Option<&fleet_harness::endpoint::ResolvedEndpoint>,
-        _launch_env: &[(String, Option<String>)],
-        _env_inherit: &fleet_harness::EnvInherit,
+        launch: fleet_harness::spi::ForkLaunch<'_>,
     ) -> Result<(), HarnessError> {
         if self.probe.claude {
             return Err(HarnessError::Unsupported("recovering a native fork child"));
         }
         *self.probe.discarded_fork_route.lock().unwrap() =
-            endpoint.map(|route| route.name.to_string());
+            launch.endpoint.map(|route| route.name.to_string());
         self.probe
             .discarded_forks
             .lock()
