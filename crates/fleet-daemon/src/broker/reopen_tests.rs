@@ -9447,6 +9447,13 @@ async fn a_tab_parked_while_its_report_is_being_sent_is_not_resumed_for_it() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stop_that_lands_after_the_launch_checked_still_stops_the_tree() {
+    assert_late_tree_stop(false).await;
+    assert_late_tree_stop(true).await;
+}
+
+async fn assert_late_tree_stop(complete_before_stop: bool) {
+    use fleet_core::model::DelegationStatus::{Completed, Stopped};
+
     // The parent's `fleet_delegate_stop { scope: tree }` lands after the
     // launch found its spawn not cancelled and before the spawn leaves the
     // registry: `run_spawn` stops the session then, with the stop's reason
@@ -9456,13 +9463,13 @@ async fn a_stop_that_lands_after_the_launch_checked_still_stops_the_tree() {
     let (reached, release) = rig.inner().gates.launched.arm(root);
     let grand = format!(
         "!tool fleet_delegate {}",
-        json!({"prompt": "grandchild work", "agent": LONG})
+        json!({"prompt": "!wait", "agent": "fake:chunks=1,steer=1"})
     );
     let out = rig
         .tool(
             root,
             "fleet_delegate",
-            json!({"prompt": format!("{grand}\nthen wait"), "agent": LONG}),
+            json!({"prompt": format!("{grand}\n!wait"), "agent": LONG}),
         )
         .await;
     let child: SessionId = out["delegate"].as_str().unwrap().parse().unwrap();
@@ -9491,6 +9498,21 @@ async fn a_stop_that_lands_after_the_launch_checked_still_stops_the_tree() {
         )
         .await;
     assert_eq!(out["stopped"], true, "{out}");
+    let turn = wait_for("the grandchild starts a turn", || async {
+        match rig.kernel.sessions.get(grandchild).await.ok()?.state {
+            SessionState::Running { turn } => Some(turn),
+            _ => None,
+        }
+    })
+    .await;
+    if complete_before_stop {
+        rig.end_person_send_turn(grandchild, turn).await;
+        wait_for(
+            "the grandchild settles before the stop is applied",
+            || async { (record(&rig, child, grandchild).await.status == Completed).then_some(()) },
+        )
+        .await;
+    }
     let _ = release.send(());
 
     let d = wait_for("settled", || async {
@@ -9498,20 +9520,26 @@ async fn a_stop_that_lands_after_the_launch_checked_still_stops_the_tree() {
         d.status.is_terminal().then_some(d)
     })
     .await;
-    assert_eq!(d.status, fleet_core::model::DelegationStatus::Stopped);
+    assert_eq!(d.status, Stopped);
     assert_eq!(d.reason.as_deref(), Some("stopped_by_parent"), "{d:?}");
     let g = wait_for("the grandchild settled", || async {
         let g = record(&rig, child, grandchild).await;
         g.status.is_terminal().then_some(g)
     })
     .await;
-    assert_eq!(
-        g.status,
-        fleet_core::model::DelegationStatus::Stopped,
-        "{g:?}"
-    );
-    assert_eq!(g.reason.as_deref(), Some("ancestor_stopped"), "{g:?}");
+    let expected = if complete_before_stop {
+        (Completed, None)
+    } else {
+        (Stopped, Some("ancestor_stopped"))
+    };
+    assert_eq!((g.status, g.reason.as_deref()), expected, "{g:?}");
     rig.wait_state(child, &SessionState::Stopped).await;
+    rig.wait_state(grandchild, &SessionState::Stopped).await;
+    wait_for("the tree has no active delegates", || async {
+        let stats = rig.kernel.broker.tree_stats(root);
+        (stats.running == 0 && stats.active == 0 && stats.queued == 0).then_some(())
+    })
+    .await;
     rig.kernel.shutdown().await;
 }
 
