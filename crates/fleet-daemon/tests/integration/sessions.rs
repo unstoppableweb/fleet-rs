@@ -5353,6 +5353,8 @@ async fn fork_checkpoint_failure_does_not_refuse_cold_open() {
 
 #[tokio::test]
 async fn model_guard_store_order_reopen_consumes_a_parked_choice() {
+    use fleet_store::broker_delivery::{OwnerPhase, owner_snapshot};
+
     let probe = Arc::new(Probe {
         confirm_parked_choice: true,
         ..Probe::default()
@@ -5398,6 +5400,18 @@ async fn model_guard_store_order_reopen_consumes_a_parked_choice() {
          BEGIN SELECT RAISE(ABORT, 'synthetic write refusal'); END;",
         )
         .unwrap();
+    wait_for("the first reopen settles its turn owner", || async {
+        rig.kernel
+            .deps
+            .store
+            .read(move |conn| owner_snapshot(conn, id))
+            .await
+            .unwrap()
+            .filter(|owner| {
+                !owner.reopening && owner.phase == OwnerPhase::Idle && owner.turn.is_none()
+            })
+    })
+    .await;
     let outcome = rig
         .kernel
         .sessions
