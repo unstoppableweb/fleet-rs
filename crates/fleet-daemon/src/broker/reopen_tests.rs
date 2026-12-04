@@ -51,6 +51,219 @@ use crate::{DaemonConfig, DriverRegistry, Kernel, Paths};
 const LONG: &str = "fake:chunks=200,interval_ms=100";
 const WAIT: Duration = Duration::from_secs(30);
 
+pub(super) mod resumable_wait {
+    use super::*;
+    use fleet_protocol::{
+        RequestBody, ResponseBody,
+        request::{SendOptions, SendTurnIfBusy},
+    };
+
+    #[derive(Default)]
+    struct Probe {
+        skip: Option<SessionId>,
+        gate: crate::test_gate::Gate,
+        inner: Mutex<Option<Arc<Inner>>>,
+    }
+
+    tokio::task_local! { static PROBE: Arc<Probe>; }
+
+    pub(in crate::broker) async fn before_lookup(
+        inner: &Arc<Inner>,
+        session: SessionId,
+    ) -> crate::error::ServiceResult<()> {
+        if let Ok(probe) = PROBE.try_with(Arc::clone) {
+            *probe.inner.lock() = Some(Arc::clone(inner));
+            probe.gate.pause(session).await;
+            if probe.skip == Some(session) {
+                return Err(crate::ServiceError::unavailable("test receiver read"));
+            }
+        }
+        Ok(())
+    }
+
+    async fn person_input(rig: &Rig, session: SessionId) -> TurnId {
+        let mut ctx = RequestCtx::internal();
+        ctx.caller = crate::ctx::Caller::Person;
+        let result = rig
+            .kernel
+            .handle(
+                &ctx,
+                RequestBody::SendTurn {
+                    session,
+                    input: TurnInput::text("continue"),
+                    options: SendOptions {
+                        steer: true,
+                        ..Default::default()
+                    },
+                    if_busy: SendTurnIfBusy::Queue,
+                    source_label: None,
+                },
+            )
+            .await;
+        let Ok(ResponseBody::TurnStarted { turn }) = result else {
+            panic!("expected an accepted turn: {result:?}")
+        };
+        rig.turn_ended(session, turn).await;
+        let claims: u32 = rig.kernel.deps.store.read(move |conn| Ok(conn.query_row("SELECT count(*) FROM broker_delivery_owner_operations WHERE session_id=?1 AND kind='claim_wake' AND outcome='input_committed'", [session.as_bytes()], |row| row.get(0))?)).await.unwrap();
+        assert_eq!(claims, 1);
+        turn
+    }
+
+    #[tokio::test]
+    async fn stop_wins_in_either_restore_order() {
+        for stop_first in [false, true] {
+            let mut rig = Rig::new().await;
+            enable_cutover(&rig).await;
+            let root = rig.root().await;
+            let child = start_background(&rig, root).await;
+            if stop_first {
+                let probe = Arc::new(Probe::default());
+                let (reached, release) = probe.gate.arm(child);
+                let mut restart = Box::pin(PROBE.scope(Arc::clone(&probe), rig.restart()));
+                tokio::select! { reached = reached => reached.unwrap(), () = &mut restart => panic!("lookup did not start") }
+                let inner = probe.inner.lock().as_ref().unwrap().clone();
+                if inner.sessions.is_live(child) {
+                    inner.sessions.park(child).await.unwrap();
+                }
+                inner.sessions.stop(child).await.unwrap();
+                assert_eq!(
+                    inner.sessions.get(child).await.unwrap().state,
+                    SessionState::Stopped
+                );
+                release.send(()).unwrap();
+                restart.await;
+            } else {
+                rig.restart().await;
+                assert!(rig.inner().state.lock().runs.contains_key(&child));
+                rig.kernel.sessions.stop(child).await.unwrap();
+            }
+            wait_for("the stopped receiver has no run", || async {
+                (!rig.inner().state.lock().runs.contains_key(&child)).then_some(())
+            })
+            .await;
+            assert_eq!(rig.state(child).await, SessionState::Stopped);
+            rig.kernel.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn one_receiver_read_does_not_block_other_waits() {
+        let mut rig = Rig::new().await;
+        enable_cutover(&rig).await;
+        let root = rig.root().await;
+        let [next, first] = {
+            let mut ids = [
+                start_background(&rig, root).await,
+                start_background(&rig, root).await,
+            ];
+            ids.sort();
+            ids
+        };
+        PROBE
+            .scope(
+                Arc::new(Probe {
+                    skip: Some(first),
+                    ..Default::default()
+                }),
+                rig.restart(),
+            )
+            .await;
+        assert!(!rig.inner().state.lock().runs.contains_key(&first));
+        person_input(&rig, next).await;
+        rig.restart().await;
+        person_input(&rig, first).await;
+        rig.kernel.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn the_wait_deadline_ends_only_the_pass() {
+        let mut rig = Rig::new().await;
+        enable_cutover(&rig).await;
+        let root = rig.root().await;
+        let mut ids = [
+            start_background(&rig, root).await,
+            start_background(&rig, root).await,
+        ];
+        ids.sort();
+        let probe = Arc::new(Probe::default());
+        let (reached, release) = probe.gate.arm(ids[1]);
+        let mut restart = Box::pin(PROBE.scope(probe, rig.restart()));
+        tokio::select! { reached = reached => reached.unwrap(), () = &mut restart => panic!("lookup did not start") }
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(31)).await;
+        tokio::time::resume();
+        restart.await;
+        assert!(release.send(()).is_err());
+        for child in ids {
+            assert!(!rig.inner().state.lock().runs.contains_key(&child));
+        }
+        rig.restart().await;
+        person_input(&rig, ids[1]).await;
+        rig.kernel.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_wait_over_the_entry_limit_is_not_restored() {
+        let mut rig = Rig::new().await;
+        enable_cutover(&rig).await;
+        let root = rig.root().await;
+        let receiver = rig.delegate(root, "fake:chunks=1,steer=1", "!wait").await;
+        let healthy = start_background(&rig, receiver).await;
+        rig.end_person_send_wait(receiver).await;
+        rig.kernel.sessions.park(receiver).await.unwrap();
+        seed_test_reports(&rig, receiver, 1_025).await;
+
+        rig.restart().await;
+        assert!(!rig.inner().state.lock().runs.contains_key(&receiver));
+        assert_eq!(rig.queued(receiver), []);
+        let unread: u32 = rig.kernel.deps.store.read(move |conn| Ok(conn.query_row(
+            "SELECT count(*) FROM broker_delivery_generations WHERE parent_id=?1 AND report=1 AND accepted_by IS NULL",
+            [receiver.as_bytes()], |row| row.get(0),
+        )?)).await.unwrap();
+        assert_eq!(unread, 1_025);
+        person_input(&rig, healthy).await;
+        rig.kernel.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_restored_parent_accounts_for_its_active_children() {
+        let mut rig = Rig::new().await;
+        enable_cutover(&rig).await;
+        let root = rig.root().await;
+        let parent = rig.delegate(root, "fake:chunks=1,steer=1", "!wait").await;
+        let child = start_background(&rig, parent).await;
+        rig.end_person_send_wait(parent).await;
+        rig.kernel.sessions.park(parent).await.unwrap();
+        let reported = rig.root().await;
+        let report = commit_test_report(rig.inner(), parent, reported).await;
+        PROBE
+            .scope(
+                Arc::new(Probe {
+                    skip: Some(child),
+                    ..Default::default()
+                }),
+                rig.restart(),
+            )
+            .await;
+        assert!(!rig.inner().state.lock().runs.contains_key(&parent));
+        rig.restart().await;
+        rig.inner().restore_waits().await;
+        {
+            let state = rig.inner().state.lock();
+            assert!(state.runs.contains_key(&parent) && state.runs.contains_key(&child));
+            assert_eq!((state.kids_of(root), state.kids_of(parent)), (1, 1));
+        }
+        assert_eq!(rig.queued(parent), [reported]);
+        let store = &rig.kernel.deps.store;
+        assert!(accepted_test_report(store, report).await.is_none());
+        let turn = person_input(&rig, parent).await;
+        let receipt = accepted_test_report(store, report).await.unwrap();
+        assert_eq!(receipt.target.turn, turn);
+        assert_eq!(receipt.reports, [report]);
+        rig.kernel.shutdown().await;
+    }
+}
+
 #[tokio::test]
 async fn cutover_provider_start_is_fenced_until_its_exact_end() {
     use fleet_core::event::{EventKind, Provenance, TurnOutcome};
@@ -7983,13 +8196,23 @@ async fn seed_test_report_backlog(
     fleet_store::broker_delivery::GenerationId,
     fleet_store::broker_delivery::GenerationId,
 ) {
+    seed_test_reports(rig, parent, 501).await
+}
+
+async fn seed_test_reports(
+    rig: &Rig,
+    parent: SessionId,
+    last: u32,
+) -> (
+    fleet_store::broker_delivery::GenerationId,
+    fleet_store::broker_delivery::GenerationId,
+) {
     use fleet_store::{
         WriteCmd,
         broker_delivery::{GenerationId, Write},
     };
 
     let child = rig.root().await;
-    let last = 501;
     let writes = (1..=last).flat_map(|generation| {
         let mut settled = settled_delegate(parent, child);
         settled.generation = generation;

@@ -315,7 +315,7 @@ pub(crate) struct Run {
     pub(super) reopen_revision: u64,
     pub(super) turn: Option<TurnStamp>,
     pub(super) submitting: Option<TurnStamp>,
-    pub(super) wait_completion: Option<(TurnStamp, super::settle::Outcome)>,
+    pub(super) wait_completion: Option<(TurnStamp, Option<super::settle::Outcome>)>,
     pub(super) owned_wait: Option<crate::sessions::OwnedEnd>,
     pub(super) failed_reports: HashSet<(SessionId, u32)>,
     pub(super) unresolved_delivery: BTreeSet<(SessionId, u32)>,

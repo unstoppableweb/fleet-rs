@@ -121,6 +121,44 @@ fn insert_session(conn: &Connection, id: SessionId) {
     .unwrap();
 }
 
+#[test]
+fn active_ids_page_without_reading_the_payload() {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = fixture(&dir.path().join("store"), crate::migrate::STEPS.len(), &[]);
+    let parent = SessionId::new();
+    let mut ids: Vec<_> = (0..MAX_PAGE_LIMIT + 2)
+        .map(|_| GenerationId {
+            parent,
+            child: SessionId::new(),
+            generation: 1,
+        })
+        .collect();
+    ids.sort_by_key(|id| id.child);
+    for id in ids.iter().rev() {
+        let payload = if *id == ids[0] {
+            "{}".to_owned()
+        } else {
+            serde_json::to_string(&record(parent, id.child, 1, DelegationStatus::Running)).unwrap()
+        };
+        conn.execute("INSERT INTO broker_delivery_generations(parent_id,child_id,generation,state,data) VALUES (?1,?2,1,'active',?3)", params![parent.as_bytes(), id.child.as_bytes(), payload]).unwrap();
+    }
+    let excluded = ids.remove(1);
+    conn.execute("INSERT INTO broker_delivery_cutover_dispositions(child_id,parent_id,generation,disposition) VALUES (?1,?2,1,'storage_error')", params![excluded.child.as_bytes(), parent.as_bytes()]).unwrap();
+    assert!(generation(&conn, ids[0]).is_err());
+    assert_eq!(
+        generation(&conn, ids[1]).unwrap().unwrap().record.child,
+        ids[1].child
+    );
+    let first = active_generation_ids(&conn, None, u32::MAX).unwrap();
+    assert_eq!(first, ids[..MAX_PAGE_LIMIT as usize]);
+    let second = active_generation_ids(&conn, first.last().copied(), 2).unwrap();
+    assert_eq!(second, ids[MAX_PAGE_LIMIT as usize..]);
+    assert_eq!(
+        active_generation_ids(&conn, second.last().copied(), 2).unwrap(),
+        []
+    );
+}
+
 fn legacy(conn: &Connection, record: &Delegation) {
     conn.execute(
         crate::delegations::UPSERT_SQL,

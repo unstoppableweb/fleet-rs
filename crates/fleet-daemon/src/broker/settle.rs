@@ -46,6 +46,8 @@ pub(super) const DAEMON_RESTARTED: &str = "daemon_restarted";
 /// Rows read per store query while recovering; recovery pages through all.
 const RECOVERY_PAGE: u32 = 2_000;
 const UNREAD_PAGE: u32 = fleet_store::MAX_PAGE_LIMIT;
+// Restores a wait of at most this many entries.
+const WAIT_ENTRY_LIMIT: usize = 1_024;
 const REPORT_REOPEN_READ_BUDGET: Duration = Duration::from_secs(5);
 const REPORT_READ_RETRY_MIN: Duration = Duration::from_millis(100);
 const REPORT_READ_RETRY_MAX: Duration = Duration::from_secs(2);
@@ -521,7 +523,7 @@ impl Inner {
                 run.settling = false;
                 run.turn = Some(stamp);
                 run.submitting = None;
-                run.wait_completion = Some((stamp, outcome));
+                run.wait_completion = Some((stamp, Some(outcome)));
                 run.owned_wait = Some(OwnedEnd {
                     key: fleet_store::broker_delivery::InputOwner {
                         revision,
@@ -595,7 +597,9 @@ impl Inner {
         let Some(run) = st.runs.get_mut(&parent) else {
             return;
         };
-        if let Some((_, outcome)) = run.wait_completion.take() {
+        if let Some((_, Some(outcome))) =
+            run.wait_completion.take_if(|(_, result)| result.is_some())
+        {
             self.begin_durable_settlement(st, parent, outcome);
         }
     }
@@ -1766,6 +1770,223 @@ impl Inner {
                 }
             }
         }
+        Ok(())
+    }
+
+    pub(super) async fn restore_waits(self: &Arc<Self>) {
+        use fleet_store::broker_delivery::active_generation_ids;
+        use tokio::time::{Instant, timeout_at};
+
+        let deadline = Instant::now() + STARTUP_WAKE_BUDGET;
+        let store = &self.deps.store;
+        let mut cursor = None;
+        loop {
+            let read = store.read(move |conn| active_generation_ids(conn, cursor, 128));
+            let page = match timeout_at(deadline, read).await {
+                Ok(Ok(page)) => page,
+                Ok(Err(error)) if Instant::now() < deadline => {
+                    tracing::warn!(?cursor, %error, "retrying the wait scan");
+                    tokio::time::sleep_until(deadline.min(Instant::now() + REPORT_READ_RETRY_MIN))
+                        .await;
+                    continue;
+                }
+                _ => {
+                    tracing::warn!(?cursor, "wait scan ended");
+                    return;
+                }
+            };
+            let Some(last) = page.last().copied() else {
+                return;
+            };
+            cursor = Some(last);
+            for id in page.into_iter().rev() {
+                let limit = deadline.min(Instant::now() + REPORT_REOPEN_READ_BUDGET);
+                match timeout_at(limit, self.restore_wait(id, limit)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        tracing::warn!(session = %id.child, %error, "skipping a wait");
+                    }
+                    Err(_) => tracing::warn!(session = %id.child, "wait lookup timed out"),
+                }
+                if Instant::now() >= deadline {
+                    return;
+                }
+            }
+        }
+    }
+
+    async fn restore_wait(
+        self: &Arc<Self>,
+        id: GenerationId,
+        limit: tokio::time::Instant,
+    ) -> ServiceResult<()> {
+        use fleet_store::{
+            StoreError, acp_lifecycle,
+            broker_delivery::{
+                GenerationState, OwnerSnapshot, active_generation_ids, count_active_children,
+                cutover, generation,
+            },
+        };
+
+        #[cfg(test)]
+        super::reopen_tests::resumable_wait::before_lookup(self, id.child).await?;
+        let child = id.child;
+        let sessions = &self.sessions;
+        let writer = sessions.writer_life(child);
+        let _claim = if writer.is_some() {
+            None
+        } else {
+            Some(sessions.claim_cold_wait(child).await?)
+        };
+        let load = self.deps.store.read(move |conn| {
+            let db = conn.unchecked_transaction()?;
+            let Some(OwnerSnapshot {
+                phase: OwnerPhase::Waiting,
+                turn: Some(turn),
+                wait: Some(wait),
+                key,
+                slot_held: false,
+                reopening: false,
+                provider_fence: None,
+                dispatch_attempt: None,
+            }) = owner_snapshot(&db, child)?
+            else {
+                return Ok(None);
+            };
+            let (Some(gen_row), Some(row)) = (
+                generation(&db, id)?,
+                fleet_store::sessions::get(&db, child)?,
+            ) else {
+                return Ok(None);
+            };
+            let parent = owner_snapshot(&db, id.parent)?.map(|owner| owner.key.incarnation);
+            if key.parent != Some(id.parent)
+                || key.generation != Some(id.generation)
+                || parent.is_none()
+                || parent != key.parent_incarnation
+                || gen_row.state != GenerationState::Active
+                || GenerationId::from(&gen_row.record) != id
+                || cutover::disposition(&db, id)? == Some(cutover::Disposition::StorageError)
+                || row.hidden
+                || row.parent != Some(id.parent)
+                || row.root != gen_row.record.root
+                || !matches!(row.state, SessionState::Idle | SessionState::Parked)
+            {
+                return Ok(None);
+            }
+            if let Some(binding) = acp_lifecycle::binding(&db, id.child)?
+                && acp_lifecycle::operation(&db, &binding.key)?.is_some()
+            {
+                return Ok(None);
+            }
+            let proof = OwnedEnd {
+                key,
+                turn,
+                evidence: EndEvidence::Waiting(wait),
+            };
+            let mut children = Vec::new();
+            let mut reports = Vec::new();
+            let mut unread_count = 0;
+            for notices in [false, true] {
+                if !notices && count_active_children(&db, child)? == 0 {
+                    continue;
+                }
+                let mut cursor = Some(GenerationId {
+                    parent: child,
+                    child: SessionId::from_uuid(Uuid::nil()),
+                    generation: 0,
+                });
+                loop {
+                    if tokio::time::Instant::now() >= limit {
+                        return Err(StoreError::ReadTask("wait lookup timed out".into()));
+                    }
+                    let keys = if notices {
+                        let page = unread(&db, child, cursor, UNREAD_PAGE)?;
+                        unread_count += page.len();
+                        reports.extend(page.iter().filter_map(|row| {
+                            Some((GenerationId::from(&row.record), durable_entry(row)?))
+                        }));
+                        page.iter()
+                            .map(|row| GenerationId::from(&row.record))
+                            .collect()
+                    } else {
+                        active_generation_ids(&db, cursor, UNREAD_PAGE)?
+                    };
+                    if !notices {
+                        children.extend(keys.iter().take_while(|key| key.parent == child).copied());
+                    }
+                    if unread_count.max(children.len()) > WAIT_ENTRY_LIMIT {
+                        return Err(StoreError::Exhausted("wait entry limit exceeded".into()));
+                    }
+                    cursor = keys.last().copied().filter(|key| key.parent == child);
+                    if cursor.is_none() || keys.len() < UNREAD_PAGE as usize {
+                        break;
+                    }
+                }
+            }
+            Ok(Some((row, gen_row.record, proof, children, reports)))
+        });
+        let Some((row, mut record, proof, children, reports)) = load.await? else {
+            return Ok(());
+        };
+        if writer.is_none()
+            && !(row.state == SessionState::Parked && sessions.can_restore_wait(&row))
+        {
+            return Ok(());
+        }
+        self.ensure_tree(record.root)
+            .await
+            .map_err(|error| ServiceError::unavailable(error.message))?;
+        let mut state = self
+            .state
+            .try_lock_until(limit.into_std())
+            .filter(|_| tokio::time::Instant::now() < limit)
+            .ok_or_else(|| ServiceError::unavailable("wait lookup timed out"))?;
+        if state.runs.contains_key(&id.child)
+            || state.recovered_charges.contains_key(&id.child)
+            || state.ends.contains_key(&id.child)
+            || state.away.contains_key(&id.child)
+            || (writer.is_some()
+                && (writer != proof.key.life.map(|life| (proof.key.incarnation, life))
+                    || sessions.writer_life(child) != writer
+                    || sessions.activity(child) != crate::sessions::Activity::Free))
+            || children.iter().any(|id: &GenerationId| {
+                state
+                    .runs
+                    .get(&id.child)
+                    .map(|run| GenerationId::from(&run.rec))
+                    != Some(*id)
+            })
+        {
+            return Ok(());
+        }
+        record.phase = DelegationPhase::Idle;
+        record.status = DelegationStatus::Running;
+        record.waiting_on = None;
+        let mut run = super::state::Run::new(record.clone());
+        let stamp = TurnStamp {
+            life: run.turn_life,
+            generation: id.generation,
+            turn: proof.turn.turn,
+            reservation: proof.key.reservation,
+        };
+        run.turn = Some(stamp);
+        run.wait_completion = Some((stamp, None));
+        run.owned_wait = Some(proof);
+        state.runs.insert(id.child, run);
+        state.add_kid(id.parent);
+        state.settlement_epoch += 1;
+        state.hold_startup_wake(id.child);
+        for (key, mut entry) in reports {
+            entry.hold = Hold::No;
+            self.apply_late_receipt(&mut state, key, Some(entry));
+        }
+        self.deps
+            .bus
+            .publish(fleet_protocol::event::EventBody::DelegationUpserted(record));
+        drop(state);
+        self.repin(id.parent);
+        self.repin(id.child);
         Ok(())
     }
 

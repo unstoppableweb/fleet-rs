@@ -57,6 +57,7 @@ the scopes below.
    and starts the next run when the current one ends. After a daemon restart the notice
    says which delegates were interrupted (`status: stopped`, `reason: daemon_restarted`):
    their sessions are kept, so `fleet_delegate_message` continues them where they stopped.
+   After a daemon restart, Fleet can restore an active wait for a delegate that can resume, without accepting a report.
 5. `fleet_delegate_stop {delegate}` when you no longer need it.
 
 Real output, for orientation:

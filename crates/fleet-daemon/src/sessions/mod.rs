@@ -256,6 +256,16 @@ pub struct SessionManager {
 }
 
 impl SessionManager {
+    pub(crate) async fn claim_cold_wait(&self, id: SessionId) -> ServiceResult<impl Send + use<>> {
+        self.env.claim_cold(id, "retry the wait lookup").await
+    }
+
+    pub(crate) fn can_restore_wait(&self, session: &Session) -> bool {
+        let env = &self.env;
+        env.resume_blocker(session).is_none()
+            && env.check_recovery_harness(session, Some(false)).is_ok()
+    }
+
     pub(crate) fn attachment_store(&self) -> &crate::attachments::Attachments {
         &self.env.attachments
     }

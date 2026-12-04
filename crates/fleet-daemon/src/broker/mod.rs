@@ -880,6 +880,7 @@ impl Broker {
             if self.inner.delivery.get().is_some() {
                 self.inner.restore_recovery_charges().await?;
                 self.inner.seed_cutover_wakes().await?;
+                self.inner.restore_waits().await;
             } else {
                 self.inner.recover().await?;
             }

@@ -641,6 +641,37 @@ pub fn active(
     page(conn, parent, after, limit, false)
 }
 
+/// Lists active generation keys without reading their payloads.
+pub fn active_generation_ids(
+    conn: &Connection,
+    after: Option<GenerationId>,
+    limit: u32,
+) -> Result<Vec<GenerationId>> {
+    let mut query = conn.prepare_cached(
+        "SELECT parent_id, child_id, generation FROM broker_delivery_generations AS g
+         WHERE state = 'active' AND (parent_id, child_id, generation) > (?1, ?2, ?3)
+           AND NOT EXISTS (SELECT 1 FROM broker_delivery_cutover_dispositions AS failed
+               WHERE (failed.parent_id, failed.child_id, failed.generation) = (g.parent_id, g.child_id, g.generation)
+                 AND failed.disposition = 'storage_error')
+         ORDER BY parent_id, child_id, generation LIMIT ?4",
+    )?;
+    let keys = params![
+        after.map_or([0; 16], |id| *id.parent.as_bytes()),
+        after.map_or([0; 16], |id| *id.child.as_bytes()),
+        after.map_or(-1, |id| i64::from(id.generation)),
+        limit.min(MAX_PAGE_LIMIT)
+    ];
+    Ok(query
+        .query_map(keys, |row| {
+            Ok(GenerationId {
+                parent: SessionId::from_uuid(row.get(0)?),
+                child: SessionId::from_uuid(row.get(1)?),
+                generation: row.get(2)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
 /// Lists only unaccepted reports of a visible parent after activation.
 pub fn unread(
     conn: &Connection,
