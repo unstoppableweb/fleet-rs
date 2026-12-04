@@ -4,7 +4,8 @@
 //! Invalidations only mark the view dirty: one reload runs at a time, and a
 //! reload starts at most once per [`RELOAD_GAP`].
 //!
-//! Chat summaries come from the session rows alone.
+//! Chat summaries come from the session rows and the detail reader
+//! ([`crate::reader`]); this module runs the reader's actions.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -12,7 +13,7 @@ use std::{
     time::Duration,
 };
 
-use futures::FutureExt as _;
+use futures::{FutureExt as _, StreamExt as _, stream::FuturesUnordered};
 
 use fleet_client::{Client, Connector, Subscription, SubscriptionItem};
 use fleet_core::{
@@ -28,7 +29,7 @@ use fleet_relay::{
     rpc::{RemoteError, Transport},
 };
 use tokio::{
-    sync::{OnceCell, watch},
+    sync::{OnceCell, mpsc, watch},
     task::JoinHandle,
     time::Instant,
 };
@@ -38,6 +39,7 @@ use crate::{
     channels::{Filter, Scope},
     outbound::Prepared,
     projection::{self, Activity, Chat},
+    reader::{self, Action, Found, SessionDetailState},
 };
 
 const LOADING_EVENTS: usize = 1024;
@@ -52,10 +54,42 @@ const CACHED_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Clone)]
 pub(crate) struct Mirror {
-    state: Arc<Mutex<Option<View>>>,
+    state: Arc<Mutex<Served>>,
     changed: watch::Sender<u64>,
     refresh: watch::Sender<u64>,
     demand: watch::Sender<usize>,
+}
+
+/// The served view, and the one detail reader of the mirror: it outlives
+/// views, subscriptions and connections.
+#[derive(Default)]
+struct Served {
+    view: Option<View>,
+    reader: SessionDetailState,
+}
+
+/// Where a connection's reader task takes its reads, timers and epoch end.
+type Asks = mpsc::UnboundedSender<Action>;
+
+/// Steps the reader under the mirror's lock and runs the actions: a push
+/// clears the cached answers (the caller signals it once the lock is
+/// released); the others go to the connection's reader task. Returns
+/// whether to push.
+fn read_step(served: &mut Served, event: reader::Event, asks: &Asks) -> bool {
+    let mut push = false;
+    for action in reader::step(&mut served.reader, event, Instant::now()) {
+        if action == Action::Push {
+            if let Some(view) = served.view.as_mut() {
+                view.clear_answers();
+            }
+            push = true;
+        } else {
+            // The receiver lives as long as the connection; a closed one
+            // drops the action with it.
+            let _ = asks.send(action);
+        }
+    }
+    push
 }
 
 pub(crate) struct MirrorTask {
@@ -73,7 +107,7 @@ impl MirrorTask {
 impl Mirror {
     pub(crate) fn start<E: HostEnv>(env: Arc<E>) -> (Self, MirrorTask) {
         let mirror = Self {
-            state: Arc::new(Mutex::new(None)),
+            state: Arc::new(Mutex::new(Served::default())),
             changed: watch::channel(0).0,
             refresh: watch::channel(0).0,
             demand: watch::channel(0).0,
@@ -100,7 +134,7 @@ impl Mirror {
                 }
                 // No change signal: a stale push goes out only when a new
                 // view holds the change; a waiting read waits for that view.
-                *lock(&worker.state) = None;
+                lock(&worker.state).view = None;
                 if *stopped.borrow() {
                     break;
                 }
@@ -134,7 +168,7 @@ impl Mirror {
         transport: &impl Transport,
     ) -> bool {
         let served = lock(&self.state);
-        served.is_none() || (eligible && transport.send(push).is_ok())
+        served.view.is_none() || (eligible && transport.send(push).is_ok())
     }
 
     pub(crate) fn invalidate(&self) {
@@ -153,7 +187,7 @@ impl Mirror {
         let mut changed = self.changes();
         let wait = async {
             loop {
-                if let Some(view) = lock(&self.state).as_mut() {
+                if let Some(view) = lock(&self.state).view.as_mut() {
                     return Ok(view.cell(scope));
                 }
                 if changed.changed().await.is_err() {
@@ -165,15 +199,19 @@ impl Mirror {
             .await
             .unwrap_or_else(|_| Err(unavailable()))?;
         cell.get_or_try_init(|| async {
-            let value = lock(&self.state)
-                .as_ref()
-                .map(|view| view.shell(scope))
-                .ok_or_else(unavailable)?;
+            let value = {
+                let served = lock(&self.state);
+                served
+                    .view
+                    .as_ref()
+                    .map(|view| view.shell(scope, &served.reader))
+                    .ok_or_else(unavailable)?
+            };
             // Encoding a large shell is CPU work; keep it off the async workers.
             let prepared = tokio::task::spawn_blocking(move || Arc::new(Prepared::new(value)))
                 .await
                 .map_err(|_| unavailable())?;
-            if let Some(view) = lock(&self.state).as_mut() {
+            if let Some(view) = lock(&self.state).view.as_mut() {
                 view.keep(scope, &cell, prepared.retained());
             }
             Ok(prepared)
@@ -206,18 +244,29 @@ impl Mirror {
                     },
                     ..SubscriptionFilter::default()
                 };
-                while connection.0.is_connected() {
-                    let Ok(mut events) = connection.0.subscribe(filter.clone(), None).await else {
-                        break;
-                    };
-                    backoff = Duration::from_millis(100);
-                    self.follow(&connection.0, &mut events).await;
-                    drop(events);
-                    // The view stops following the daemon here: stop serving it.
-                    self.clear();
-                    // A live socket can refuse reads too. Do not spin through
-                    // subscribe/list failures when the daemon is unhealthy.
-                    tokio::time::sleep(Duration::from_millis(100)).await;
+                let (asks, asked) = mpsc::unbounded_channel();
+                read_step(&mut lock(&self.state), reader::Event::NewEpoch, &asks);
+                let following = async {
+                    while connection.0.is_connected() {
+                        let Ok(mut events) = connection.0.subscribe(filter.clone(), None).await
+                        else {
+                            break;
+                        };
+                        backoff = Duration::from_millis(100);
+                        self.follow(&connection.0, &mut events, &asks).await;
+                        drop(events);
+                        // The view stops following the daemon here: stop serving it.
+                        self.clear();
+                        // A live socket can refuse reads too. Do not spin through
+                        // subscribe/list failures when the daemon is unhealthy.
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                };
+                // The reads live with the connection, across subscriptions;
+                // the watchdog ends both.
+                tokio::select! {
+                    () = following => {},
+                    () = self.read_details(&connection.0, asked, &asks) => {},
                 }
             }
             self.clear();
@@ -229,10 +278,47 @@ impl Mirror {
     /// Stops serving the view. No change signal: a stale push goes out only
     /// when a new view holds the change.
     fn clear(&self) {
-        *lock(&self.state) = None;
+        lock(&self.state).view = None;
     }
 
-    async fn follow(&self, client: &Client, events: &mut Subscription) {
+    /// Runs one connection's detail reads and the reader's timers, in every
+    /// mode (following, reloading, between subscriptions). Returns when the
+    /// watchdog ends the connection epoch.
+    async fn read_details(
+        &self,
+        client: &Client,
+        mut asked: mpsc::UnboundedReceiver<Action>,
+        asks: &Asks,
+    ) {
+        let mut reads = FuturesUnordered::new();
+        loop {
+            let due = lock(&self.state).reader.next_timer();
+            let event = tokio::select! {
+                Some(action) = asked.recv() => match action {
+                    Action::Read(id, read) => {
+                        reads.push(async move { (id, read, client.get_session_detail(id).await) });
+                        continue;
+                    }
+                    Action::EndEpoch => return,
+                    Action::Timer | Action::Push => continue,
+                },
+                Some((id, read, result)) = reads.next() => {
+                    reader::Event::Done(id, read, result.ok().as_ref().map(Found::of))
+                },
+                () = async {
+                    match due {
+                        Some(due) => tokio::time::sleep_until(due).await,
+                        None => std::future::pending().await,
+                    }
+                } => reader::Event::Tick,
+            };
+            if read_step(&mut lock(&self.state), event, asks) {
+                self.signal();
+            }
+        }
+    }
+
+    async fn follow(&self, client: &Client, events: &mut Subscription, asks: &Asks) {
         let mut refresh = self.refresh.subscribe();
         let mut started: Option<Instant> = None;
         'reload: loop {
@@ -249,6 +335,14 @@ impl Mirror {
             }
             started = Some(Instant::now());
             refresh.borrow_and_update();
+            {
+                // The old view serves no question prompts while the reload runs.
+                let mut served = lock(&self.state);
+                read_step(&mut served, reader::Event::ReloadStart, asks);
+                if let Some(view) = served.view.as_mut() {
+                    view.clear_answers();
+                }
+            }
             let loading = load(client);
             tokio::pin!(loading);
             let mut buffered = Vec::new();
@@ -287,10 +381,29 @@ impl Mirror {
                     None => break,
                 }
             }
+            let rows = view.rows();
+            let mut found = Vec::new();
             for event in buffered {
-                view.apply(event);
+                view.apply(event, &mut found);
             }
-            *lock(&self.state) = Some(view);
+            {
+                let mut served = lock(&self.state);
+                if let Some(old) = served.view.take() {
+                    for (id, chat) in old.chats {
+                        if let Some(next) = view.chats.get_mut(&id) {
+                            next.keep_last_from(chat);
+                        }
+                    }
+                }
+                served.view = Some(view);
+                // The new view always signals: a read waiting for a view
+                // takes it. A row whose detail needs a read pushes again
+                // when its read ends.
+                read_step(&mut served, reader::Event::Install(rows), asks);
+                for event in found {
+                    read_step(&mut served, event, asks);
+                }
+            }
             self.signal();
             loop {
                 tokio::select! {
@@ -298,8 +411,16 @@ impl Mirror {
                     item = events.next() => match item {
                         Some(SubscriptionItem::Event(event)) => {
                             if matches!(event.body, EventBody::SnapshotRequired {..}) { continue 'reload; }
-                            let changed = lock(&self.state).as_mut().is_some_and(|view| view.apply(event.body));
-                            if changed { self.signal(); }
+                            // A session row's push is the reader's to send:
+                            // now, or when its read ends.
+                            let session = matches!(event.body, EventBody::SessionUpserted(_));
+                            let mut found = Vec::new();
+                            let mut served = lock(&self.state);
+                            let changed = served.view.as_mut().is_some_and(|view| view.apply(event.body, &mut found));
+                            let mut push = changed && !session;
+                            for event in found { push |= read_step(&mut served, event, asks); }
+                            drop(served);
+                            if push { self.signal(); }
                         },
                         Some(SubscriptionItem::SnapshotRequired(_)) => continue 'reload,
                         Some(_) => {},
@@ -440,8 +561,13 @@ impl View {
         }
     }
 
-    fn shell(&self, scope: &Scope) -> Value {
-        let summaries = self.summaries(scope);
+    fn clear_answers(&mut self) {
+        self.answers.clear();
+        self.cached_bytes = 0;
+    }
+
+    fn shell(&self, scope: &Scope, reader: &SessionDetailState) -> Value {
+        let summaries = self.summaries(scope, reader);
         if scope.unscoped() {
             return projection::shell(
                 self.projects.values().map(|(_, row)| row.clone()).collect(),
@@ -484,7 +610,7 @@ impl View {
 
     /// The scope's chat summaries: one per visible top-level session whose
     /// worktree row the scope holds.
-    fn summaries(&self, scope: &Scope) -> Vec<Value> {
+    fn summaries(&self, scope: &Scope, reader: &SessionDetailState) -> Vec<Value> {
         if !scope.summaries {
             return Vec::new();
         }
@@ -496,8 +622,17 @@ impl View {
                 (tree.row.is_some()
                     && scope.worktree.admits(&chat.worktree)
                     && scope.workspace.admits(&project))
-                .then(|| projection::summary(*id, project, chat))
+                .then(|| projection::summary(*id, project, chat, &reader.shown(id)))
             })
+            .collect()
+    }
+
+    /// The reader's rows: the visible sessions whose worktree row is here.
+    fn rows(&self) -> Vec<(SessionId, reader::Row)> {
+        self.chats
+            .iter()
+            .filter(|(_, chat)| self.worktrees.contains_key(&chat.worktree))
+            .map(|(id, chat)| (*id, chat.row()))
             .collect()
     }
 
@@ -563,7 +698,8 @@ impl View {
 
     fn session(&mut self, session: &Session) -> bool {
         let mut relevant = false;
-        if let Some(old) = self.chats.remove(&session.id) {
+        let old = self.chats.remove(&session.id);
+        if let Some(old) = &old {
             let (id, old) = (old.worktree, old.activity());
             let counts = self.activity.entry(id).or_default();
             counts.streaming = counts.streaming.saturating_sub(old.streaming);
@@ -578,7 +714,10 @@ impl View {
             && !session.hidden
             && let Some(id) = session.worktree_id
         {
-            let chat = Chat::of(session, id);
+            let mut chat = Chat::of(session, id);
+            if let Some(old) = old {
+                chat.keep_last_from(old);
+            }
             let new = chat.activity();
             let counts = self.activity.entry(id).or_default();
             counts.streaming += new.streaming;
@@ -590,15 +729,17 @@ impl View {
         relevant
     }
 
-    fn apply(&mut self, event: EventBody) -> bool {
+    /// Applies a change; `found` receives what the detail reader must know.
+    fn apply(&mut self, event: EventBody, found: &mut Vec<reader::Event>) -> bool {
         match event {
             EventBody::ProjectUpserted(project) => self.project(project),
             EventBody::ProjectRemoved { id } => {
                 self.projects.remove(&id);
                 if let Some(children) = self.children.remove(&id) {
-                    for id in children {
-                        self.worktrees.remove(&id);
+                    for id in &children {
+                        self.worktrees.remove(id);
                     }
+                    found.push(reader::Event::WorktreesGone(children.into_iter().collect()));
                 }
             }
             EventBody::WorktreeUpserted(worktree) => {
@@ -624,6 +765,13 @@ impl View {
                         diff_provenance: None,
                         pull_request: None,
                     });
+                    // Its sessions start their detail work.
+                    found.extend(
+                        self.chats
+                            .iter()
+                            .filter(|(_, chat)| chat.worktree == id)
+                            .map(|(id, chat)| reader::Event::Row(*id, chat.row())),
+                    );
                 }
             }
             EventBody::WorktreeStatus { id, status, .. } => {
@@ -646,16 +794,26 @@ impl View {
                 if let Some(children) = self.children.get_mut(&project) {
                     children.remove(&id);
                 }
+                found.push(reader::Event::WorktreesGone(vec![id]));
             }
             EventBody::SessionUpserted(session) => {
                 if !self.session(&session) {
                     return false;
                 }
+                found.push(
+                    match self
+                        .chats
+                        .get(&session.id)
+                        .filter(|chat| self.worktrees.contains_key(&chat.worktree))
+                    {
+                        Some(chat) => reader::Event::Row(session.id, chat.row()),
+                        None => reader::Event::Gone(session.id),
+                    },
+                );
             }
             _ => return false,
         }
-        self.answers.clear();
-        self.cached_bytes = 0;
+        self.clear_answers();
         true
     }
 }
@@ -679,9 +837,50 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_last_turn_end_stays_while_the_next_turn_runs() {
+        use fleet_core::{
+            ItemId, TurnId,
+            event::TurnOutcome,
+            model::{HarnessKind, HarnessRef, LastTurn, PermissionMode, SessionState},
+        };
+        use serde_json::json;
+
+        let (id, tree, project) = (SessionId::new(), WorktreeId::new(), ProjectId::new());
+        let (last, running, item) = (TurnId::new(), TurnId::new(), ItemId::new());
+        let mut row: Session = serde_json::from_value(json!({
+            "id": id, "root": id, "depth": 0, "worktree_id": tree, "cwd": "/",
+            "harness": HarnessRef::new(HarnessKind::Fake), "permission_mode": PermissionMode::Ask,
+            "title": "chat", "state": SessionState::Idle, "created_at": 0, "last_active_at": 0,
+            "last_turn": LastTurn::new(last, Timestamp(1234), &TurnOutcome::Completed),
+        }))
+        .unwrap();
+        let mut view = View::default();
+        view.session(&row);
+        row.state = SessionState::Running { turn: running };
+        row.last_turn = None;
+        view.session(&row);
+
+        let chat = &view.chats[&id];
+        assert_eq!(chat.row().last, None);
+        let shown = reader::Shown {
+            questions: &[],
+            last: Some((last, item)),
+            running: None,
+        };
+        let summary = projection::summary(id, project, chat, &shown).to_json();
+        assert_eq!(
+            summary["lastTurnEnd"],
+            json!({
+                "userMessageId": item.to_string(), "outcome": "completed", "endedAt": "1970-01-01T00:00:01.234Z",
+            }),
+            "the summary must keep the record for the last ended turn"
+        );
+    }
+
     /// Records whether the mirror's lock is held when a push is sent.
     struct Probe {
-        state: Arc<Mutex<Option<View>>>,
+        state: Arc<Mutex<Served>>,
         held: Mutex<Vec<bool>>,
     }
     impl Transport for Probe {
@@ -695,7 +894,10 @@ mod tests {
     #[test]
     fn a_stale_push_is_checked_and_sent_under_the_mirrors_lock() {
         let mirror = Mirror {
-            state: Arc::new(Mutex::new(Some(View::default()))),
+            state: Arc::new(Mutex::new(Served {
+                view: Some(View::default()),
+                ..Served::default()
+            })),
             changed: watch::channel(0).0,
             refresh: watch::channel(0).0,
             demand: watch::channel(0).0,
@@ -708,7 +910,7 @@ mod tests {
         // While the send runs, a clear cannot take the lock.
         assert_eq!(*lock(&probe.held), [true]);
         // With no view, nothing is sent and the mark is done.
-        *lock(&mirror.state) = None;
+        lock(&mirror.state).view = None;
         assert!(mirror.push_stale(&Value::Null, true, &probe));
         assert_eq!(lock(&probe.held).len(), 1);
     }

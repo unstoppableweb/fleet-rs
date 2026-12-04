@@ -15,6 +15,7 @@ mod host;
 mod mirror;
 mod outbound;
 mod projection;
+mod reader;
 
 pub use host::{HOST_PROTOCOL_VERSION, Host, HostHandle};
 #[cfg(feature = "perf")]

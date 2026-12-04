@@ -2,13 +2,17 @@
 //! chat transcripts.
 
 use fleet_core::{
-    ProjectId, SessionId, Timestamp, WorktreeId,
-    model::{Project, ProjectState, Session, SessionState, Worktree, WorktreeState},
+    ProjectId, SessionId, Timestamp, TurnId, WorktreeId,
+    event::{ApprovalRequest, ApprovalSubject, TurnOutcome},
+    model::{LastTurn, Project, ProjectState, Session, SessionState, Worktree, WorktreeState},
     pull_request::{ChecksState, PullRequest},
+    question::{Question, QuestionInput},
 };
 use fleet_protocol::WorktreeEntry;
 use fleet_relay::codec::Value;
 use serde_json::json;
+
+use crate::reader::{self, Shown};
 
 pub(crate) fn workspace(project: &Project) -> Value {
     json!({
@@ -149,6 +153,9 @@ pub(crate) struct Chat {
     pending_plan: bool,
     model: Option<String>,
     last_active_at: Timestamp,
+    last_turn: Option<LastTurn>,
+    kept: Option<LastTurn>,
+    open_questions: u32,
 }
 
 impl Chat {
@@ -161,34 +168,174 @@ impl Chat {
             pending_plan: session.pending_plan.is_some(),
             model: session.model.as_ref().map(ToString::to_string),
             last_active_at: session.last_active_at,
+            last_turn: session.last_turn.clone(),
+            kept: None,
+            open_questions: session.open_questions,
+        }
+    }
+
+    pub(crate) fn keep_last_from(&mut self, old: Self) {
+        if self.last_turn.is_none() && self.kept.is_none() && running(&self.state).is_some() {
+            self.kept = old.last_turn.or(old.kept);
         }
     }
 
     pub(crate) fn activity(&self) -> Activity {
         Activity::of(&self.state, self.pending_plan)
     }
+
+    /// The facts the detail reader acts on.
+    pub(crate) fn row(&self) -> reader::Row {
+        reader::Row {
+            worktree: self.worktree,
+            running: running(&self.state),
+            last: self.last_turn.as_ref().map(|last| last.turn),
+            questions: self.open_questions,
+        }
+    }
 }
 
-/// Canopy's `PortalChatSummaryEntity` for one visible top-level session,
-/// from its row alone. The row does not name the questions or a turn's user
-/// item, so `pendingQuestions` is always empty, and `lastTurnEnd` and
-/// `chatTurnGroups` are not sent: they come with the session detail reads of
-/// a later change. `availableModels` is always empty: the model catalog
-/// comes with a later change, and an empty list makes Canopy show its
-/// disabled "managed in ..." model chip.
-pub(crate) fn summary(id: SessionId, project: ProjectId, chat: &Chat) -> Value {
+/// The turn the state names as running.
+pub(crate) const fn running(state: &SessionState) -> Option<TurnId> {
+    match state {
+        SessionState::Running { turn } | SessionState::AwaitingApproval { turn } => Some(*turn),
+        _ => None,
+    }
+}
+
+/// Canopy's `PortalChatSummaryEntity` for one visible top-level session: the
+/// row's fields, and what the detail reader may show. `availableModels` is
+/// always empty: the model catalog comes with a later change, and an empty
+/// list makes Canopy show its disabled "managed in ..." model chip.
+pub(crate) fn summary(id: SessionId, project: ProjectId, chat: &Chat, shown: &Shown<'_>) -> Value {
     let active = chat.state.is_busy();
     let mut row = json!({
         "scope": "worktree", "workspaceLocalId": project.to_string(), "worktreeLocalId": chat.worktree.to_string(),
         "localId": id.to_string(), "chatId": id.to_string(), "title": chat.title,
         "turnActive": active, "turnPhase": if active { "foreground" } else if chat.background { "background" } else { "idle" },
-        "awaitingApproval": chat.activity().approval > 0, "pendingQuestions": [],
+        "awaitingApproval": chat.activity().approval > 0, "pendingQuestions": shown.questions,
         "availableModels": [], "lastMessageAt": iso(chat.last_active_at),
     });
     if let Some(model) = &chat.model {
         row["model"] = json!(model);
     }
+    if let Some((turn, item)) = shown.last
+        && let Some(last) = chat
+            .last_turn
+            .as_ref()
+            .or(chat.kept.as_ref())
+            .filter(|last| last.turn == turn)
+    {
+        row["lastTurnEnd"] = json!({"userMessageId": item.to_string(), "outcome": outcome(&last.outcome), "endedAt": iso(last.ended_at)});
+    }
+    // Oldest first: the last ended turn's group, then the running turn's.
+    let group = |item: fleet_core::ItemId, complete| json!({"userMessageId": item.to_string(), "intermediateMessageIds": [], "finalMessageIds": [], "complete": complete});
+    let groups: Vec<_> = [
+        shown.last.map(|(_, item)| group(item, true)),
+        shown.running.map(|item| group(item, false)),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if !groups.is_empty() {
+        row["chatTurnGroups"] = json!(groups);
+    }
     row.into()
+}
+
+const fn outcome(outcome: &TurnOutcome) -> &'static str {
+    match outcome {
+        TurnOutcome::Completed => "completed",
+        TurnOutcome::Interrupted => "cancelled",
+        TurnOutcome::Failed { .. } | TurnOutcome::LimitReached { .. } => "failed",
+    }
+}
+
+const QUESTIONS: usize = 8;
+const OPTIONS: usize = 8;
+const PROMPT_CHARS: usize = 2_000;
+const LABEL_CHARS: usize = 100;
+
+/// Counts question approvals and projects the questions that fit the session limit.
+pub(crate) fn question_states(approvals: &[ApprovalRequest]) -> (usize, Vec<serde_json::Value>) {
+    let mut left = QUESTIONS;
+    let mut count = 0;
+    let mut states = Vec::new();
+    for request in approvals {
+        let questions: Vec<_> = match &request.subject {
+            ApprovalSubject::Questions { questions, .. } => {
+                questions.iter().take(left).map(question).collect()
+            }
+            ApprovalSubject::Question { prompt } if left > 0 => {
+                let options: Vec<_> = request
+                    .options
+                    .iter()
+                    .take(OPTIONS)
+                    .map(|option| clip(&option.label, LABEL_CHARS))
+                    .collect();
+                vec![json!({"question": clip(prompt, PROMPT_CHARS), "options": options})]
+            }
+            ApprovalSubject::Question { .. } => Vec::new(),
+            ApprovalSubject::Tool { .. } | ApprovalSubject::Plan { .. } => continue,
+        };
+        count += 1;
+        left -= questions.len();
+        if !questions.is_empty() {
+            states.push(json!({"requestId": request.id.to_string(), "questions": questions, "answered": false}));
+        }
+    }
+    (count, states)
+}
+
+fn clip(text: &str, chars: usize) -> &str {
+    text.char_indices()
+        .nth(chars)
+        .map_or(text, |(end, _)| &text[..end])
+}
+
+fn question(question: &Question) -> serde_json::Value {
+    let options: Vec<&str> = question
+        .options()
+        .iter()
+        .take(OPTIONS)
+        .map(|option| clip(&option.label, LABEL_CHARS))
+        .collect();
+    let mut row = json!({"id": question.id.as_str(), "question": clip(&question.prompt, PROMPT_CHARS), "options": options});
+    if !question.header.is_empty() {
+        row["header"] = json!(clip(&question.header, LABEL_CHARS));
+    }
+    let control = match &question.input {
+        QuestionInput::Choice {
+            multi_select,
+            other,
+            ..
+        } => {
+            if *multi_select {
+                row["multiSelect"] = json!(true);
+            }
+            if *other {
+                row["allowOther"] = json!(true);
+            }
+            None
+        }
+        QuestionInput::Text { multiline: true } => Some("textarea"),
+        QuestionInput::Text { multiline: false } | QuestionInput::Unknown => Some("text"),
+        QuestionInput::Number => Some("number"),
+        QuestionInput::Date => Some("date"),
+    };
+    if let Some(control) = control {
+        row["control"] = json!(control);
+    }
+    if question.required {
+        row["required"] = json!(true);
+    }
+    if question.secret {
+        row["secret"] = json!(true);
+    }
+    if let Some(placeholder) = &question.placeholder {
+        row["placeholder"] = json!(placeholder);
+    }
+    row
 }
 
 pub(crate) fn iso(timestamp: Timestamp) -> String {
