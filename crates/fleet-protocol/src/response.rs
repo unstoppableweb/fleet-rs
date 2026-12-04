@@ -488,6 +488,9 @@ pub struct DaemonStatus {
     /// file by hand once no earlier fleetd process runs. Absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub earlier_registry_problem: Option<String>,
+    /// Why the agent build environment could not be prepared at startup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_build_error: Option<String>,
 }
 
 /// The recovery from an earlier fleetd run's leftovers: the same steps

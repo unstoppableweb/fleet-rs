@@ -54,6 +54,7 @@ pub use error::{Result, StoreError};
 pub use migrate::SCHEMA_VERSION;
 pub use ops::{HistoryMarkerOwner, HistoryProcess, HistoryWriteFailure, WriteCmd, WriteOutcome};
 pub use page::{Cursor, MAX_PAGE_LIMIT, Page, Paged};
+pub use rusqlite::Connection;
 pub use sessions::SessionFilter;
 pub use store::Store;
 pub use types::{

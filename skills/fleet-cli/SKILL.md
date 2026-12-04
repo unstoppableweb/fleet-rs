@@ -377,7 +377,7 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
 | Agent limits (depth, concurrency, ...) | `fleet daemon limits`; `fleet daemon limits set --max-tree-concurrency 32` |
 | Interrupted-session policy | `fleet daemon settings`; `fleet daemon settings set --on-restart manual` |
 | Stop resuming after usage limits | `fleet daemon settings set --auto-resume-usage-limit off` (`on`, `default`) |
-| Who holds the agent build slots | `fleet build-slots` (`--json`); see "Builds" under Pitfalls |
+| Who holds the agent build slots | `ferric slots` (`--json`), see "Builds" under Pitfalls |
 | Register a repo | `fleet project add ~/code/app` or a git URL; `--name`, `--branch` |
 | List projects / worktrees | `fleet project list`, `fleet wt list [--project P] [--group LABEL_OR_ID]` |
 | Worktree changes and PRs | `fleet wt list` (DIFF and PR columns), `fleet wt list --json`; see "Diff stats" and "Pull request status" |
@@ -1978,16 +1978,16 @@ Always stop the daemon you started.
   go through fleet commands.
 - Secrets are references (`env:NAME`, `file:PATH`, `keychain:SERVICE/ACCOUNT`); never paste
   a key into a command line, a config or a transcript.
-- Builds: as a fleet-run agent your `cargo` is fleet's shim (`$FLEET_HOME/build-guard/bin`,
-  first on your `PATH`), with `CARGO_BUILD_JOBS=8` and `CARGO_INCREMENTAL=0` by default.
-  `[agents.build] incremental = true` disables this override. The normal agent
-  environment inheritance policy still applies.
-  Compiling commands (`build`, `check`,
-  `clippy`, `test`, `run`, ...) take one of a few machine-wide build slots and may print
-  `fleet: waiting for a build slot (N in use)` on stderr first; that is not a hang, so keep
-  waiting, and don't work around it by calling another cargo or changing `PATH`. `fmt`,
-  `metadata` and `--version` never wait. `fleet build-slots` shows who holds the slots.
-  Your own terminal's cargo is never affected.
+- Builds: ferric is off by default. With `[agents.build] enabled = true`, the
+  ferric cargo shim is first on the agent's `PATH`. Ferric sets
+  `CARGO_BUILD_JOBS`. Fleet sets `CARGO_INCREMENTAL=0` unless
+  `[agents.build] incremental = true`. A compiling command can print a wait
+  line while all machine-wide slots are in use. Use `ferric slots` to see who
+  holds the slots. Do not bypass the shim with another cargo or a `PATH` edit.
+  Ferric exit codes include `70` (admission or internal error), `86` (shim loop
+  or nesting limit), `87` (refused target), and `88` (low disk space).
+  If fleetd cannot prepare ferric at startup, `fleet status` shows the error.
+  Fleet does not change cargo in your own terminal.
 
 Transcript history includes `session_created` and `session_state` entries with
 original millisecond timestamps. Consecutive state entries remain separate in

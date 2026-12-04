@@ -160,7 +160,7 @@ use fleet_core::event::{
 use fleet_core::model::{HarnessKind, NativeRef, PermissionMode};
 use fleet_core::question::{Question, QuestionDelivery};
 use fleet_core::{Capabilities, ItemId, RequestId, SessionId, TurnId};
-use fleet_proc::{ShutdownLadder, SpawnSpec, Supervisor};
+use fleet_proc::{EnvPolicy, ShutdownLadder, SpawnSpec, Supervisor};
 use parking_lot::Mutex;
 use tokio::sync::{mpsc, oneshot};
 
@@ -544,17 +544,32 @@ impl HarnessDriver for FakeDriver {
                 ..fresh()
             },
         };
-        let child = match (&self.supervisor, config.proc) {
-            (Some(supervisor), true) => Some(
-                supervisor
-                    .spawn(SpawnSpec::new("cat").label(format!("fake-{}", spec.session)))
-                    .map_err(|e| HarnessError::Launch {
-                        program: "cat".into(),
-                        message: e.to_string(),
-                    })?,
-            ),
-            _ => None,
-        };
+        let child =
+            match (&self.supervisor, config.proc) {
+                (Some(supervisor), true) => {
+                    let policy = spec.env.iter().fold(
+                        EnvPolicy::safe_defaults(),
+                        |policy, (name, value)| match value {
+                            Some(value) => policy.set(name, value),
+                            None => policy.remove(name),
+                        },
+                    );
+                    spec.ensure_can_open()?;
+                    Some(
+                        supervisor
+                            .spawn(
+                                SpawnSpec::new("cat")
+                                    .env(policy)
+                                    .label(format!("fake-{}", spec.session)),
+                            )
+                            .map_err(|e| HarnessError::Launch {
+                                program: "cat".into(),
+                                message: e.to_string(),
+                            })?,
+                    )
+                }
+                _ => None,
+            };
         if config.commands {
             let syntax = if config.dollar {
                 CommandSyntax::Dollar

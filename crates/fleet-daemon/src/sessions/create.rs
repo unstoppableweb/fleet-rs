@@ -740,8 +740,15 @@ impl Env {
                 .await?;
             }
             if let Some(speed) = speed {
-                super::settings::check_speed(driver, harness, model, endpoint.is_some(), speed)
-                    .await?;
+                super::settings::check_speed(
+                    driver,
+                    &self.deps.config.agent_build,
+                    harness,
+                    model,
+                    endpoint.is_some(),
+                    speed,
+                )
+                .await?;
             }
             Ok(endpoint)
         };

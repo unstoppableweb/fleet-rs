@@ -64,6 +64,12 @@ impl Env {
     fn new() -> Self {
         let dir = tempfile::Builder::new().prefix("fc").tempdir().unwrap();
         let paths = Paths::new(dir.path().join("home"));
+        std::fs::create_dir(&paths.home).unwrap();
+        std::fs::write(
+            paths.home.join("config.toml"),
+            "[agents.build]\nenabled = false\n",
+        )
+        .unwrap();
         let spawn = SpawnOptions::with_bin(fleetd_bin()).timeout(WAIT);
         Self {
             _daemon: HomeGuard::new(&paths.home),

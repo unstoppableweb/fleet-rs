@@ -49,10 +49,16 @@ fn without_session_env(cmd: &mut Command) -> &mut Command {
 
 impl Fleet {
     fn temp_home() -> tempfile::TempDir {
-        tempfile::Builder::new()
+        let home = tempfile::Builder::new()
             .prefix("fl")
             .tempdir_in("/tmp")
-            .unwrap()
+            .unwrap();
+        std::fs::write(
+            home.path().join("config.toml"),
+            "[agents.build]\nenabled = false\n",
+        )
+        .expect("disable ferric in the CLI test home");
+        home
     }
 
     pub(super) fn new() -> Self {

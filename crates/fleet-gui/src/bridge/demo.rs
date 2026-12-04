@@ -950,6 +950,7 @@ impl DemoWorld {
             earlier_children_total: 0,
             outside_callers_limited: false,
             earlier_registry_problem: None,
+            agent_build_error: None,
             rss_bytes: None,
             counters: DaemonCounters {
                 connections: 1,

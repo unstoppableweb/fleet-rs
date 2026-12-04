@@ -54,6 +54,7 @@ use fleet_core::model::{NativeRef, PermissionMode};
 use fleet_core::{RequestId, TurnId};
 use fleet_harness::attachments;
 use fleet_harness::sink::{EventSink, HarnessEvent, SinkClosed, TurnEnqueueFence};
+use fleet_harness::spi::{OpenCheck, check_admission};
 use fleet_harness::tools::{ToolCallCtx, ToolHost, ToolOutput};
 use fleet_harness::{AuthorityEpoch, CloseMode, HANDLE_CALL_BUDGET, HarnessError, HarnessSession};
 use futures::future::BoxFuture;
@@ -157,6 +158,7 @@ impl SessionConfig {
 
 /// Everything `open` hands to a new session.
 pub(crate) struct SessionParts {
+    pub build_check: Option<OpenCheck>,
     pub lease: Lease,
     pub inbox: ThreadInbox,
     pub sink: EventSink,
@@ -304,6 +306,7 @@ struct PendingSteer {
 
 /// A Codex thread driven as a fleet session.
 pub struct CodexSession {
+    build_check: Option<OpenCheck>,
     thread_id: String,
     os_pid: Option<u32>,
     /// The sticky floor of the pooled process the thread runs on.
@@ -333,6 +336,7 @@ impl CodexSession {
     /// Spawns the actor for an opened thread and returns its handle.
     pub(crate) fn spawn(parts: SessionParts) -> Arc<Self> {
         let SessionParts {
+            build_check,
             lease,
             inbox,
             sink,
@@ -361,6 +365,7 @@ impl CodexSession {
         let mut core = Engine::new(Arc::clone(&shared), fleet_tool_names, host.is_some());
         core.set_rate_limits(conn.rate_limits());
         let actor = Actor {
+            build_check: build_check.clone(),
             core,
             inbox,
             sink,
@@ -402,6 +407,7 @@ impl CodexSession {
         };
         tokio::spawn(actor.run());
         let session = Arc::new(Self {
+            build_check,
             thread_id,
             os_pid,
             process_floor,
@@ -654,6 +660,7 @@ impl HarnessSession for CodexSession {
                 )
                 .not_dispatched());
             }
+            check_admission(self.build_check.as_ref())?;
             AuthorityEpoch::check(epoch.as_ref())?;
             st.attach(&given);
             let mode_before = Some((st.plan_sent, st.proposal_outstanding));
@@ -770,6 +777,7 @@ impl HarnessSession for CodexSession {
             }
             let mut submitted = None;
             admit(Box::new(|| {
+                check_admission(self.build_check.as_ref())?;
                 submitted = Some(self.conn.submit_compaction(slot, thread, revision)?);
                 state.compact_enqueued = true;
                 Ok(())
@@ -1185,6 +1193,7 @@ impl InterruptState {
 }
 
 struct Actor {
+    build_check: Option<OpenCheck>,
     core: Engine,
     inbox: ThreadInbox,
     sink: EventSink,
@@ -1699,6 +1708,7 @@ impl Actor {
             } = steer;
             let conn = self.conn.clone();
             let shared = Arc::clone(&self.shared);
+            let build_check = self.build_check.clone();
             let timeout = self.cfg.rpc_timeout();
             let params = TurnSteerParams {
                 thread_id: self.thread_id.clone(),
@@ -1735,7 +1745,9 @@ impl Actor {
                         let _ = accepted.send(Err(ended_steer()));
                         return RpcDone::Steer(Ok(()));
                     }
-                    if let Err(changed) = AuthorityEpoch::check(epoch.as_ref()) {
+                    if let Err(changed) = check_admission(build_check.as_ref())
+                        .and_then(|()| AuthorityEpoch::check(epoch.as_ref()))
+                    {
                         let _ = accepted.send(Err(changed));
                         return RpcDone::Steer(Ok(()));
                     }

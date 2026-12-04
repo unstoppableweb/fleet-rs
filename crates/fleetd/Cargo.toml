@@ -29,6 +29,7 @@ compact_str.workspace = true
 rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 toml.workspace = true
@@ -43,7 +44,7 @@ fleet-harness-acp = { workspace = true, features = ["test-support"] }
 fleet-relay = { workspace = true, features = ["testing"] }
 futures.workspace = true
 rusqlite.workspace = true
-tempfile = { package = "fleet-test-tempdir", path = "../../tests/support" }
+fleet-test-tempdir = { path = "../../tests/support" }
 
 [lints]
 workspace = true

@@ -695,7 +695,20 @@ impl Kernel {
         .await
     }
 
-    async fn open_inner(
+    fn open_inner(
+        paths: Paths,
+        config: DaemonConfig,
+        drivers: DriverRegistry,
+        supervisor: Supervisor,
+        routing: RoutingConfig,
+        seams: Seams,
+    ) -> impl Future<Output = ServiceResult<Arc<Self>>> + Send {
+        Box::pin(Self::open_services(
+            paths, config, drivers, supervisor, routing, seams,
+        ))
+    }
+
+    async fn open_services(
         paths: Paths,
         config: DaemonConfig,
         drivers: DriverRegistry,
@@ -1250,6 +1263,10 @@ impl Kernel {
             earlier_children_total: leftovers.total,
             outside_callers_limited: leftovers.may_be_alive,
             earlier_registry_problem: leftovers.registry_problem,
+            agent_build_error: match &self.deps.config.agent_build {
+                crate::config::AgentBuild::Unavailable(error) => Some(error.clone()),
+                _ => None,
+            },
         })
     }
 

@@ -1627,6 +1627,10 @@ fn database_leaf_aliases_refuse_both_homes_before_migration_or_backup_changes() 
             .collect();
         for home in &homes {
             let alias = home.join("fleet.db");
+            assert!(matches!(
+                Store::open_read_only(&alias),
+                Err(StoreError::Io(error)) if error.kind() == std::io::ErrorKind::InvalidInput
+            ));
             let error = Store::open(&alias, StoreConfig::default()).unwrap_err();
             let StoreError::Io(error) = error else {
                 panic!("expected {kind} refusal for {}: {error}", alias.display());
@@ -1879,6 +1883,60 @@ async fn fresh_database_is_wal_at_current_version_and_reopens() {
 }
 
 #[test]
+fn read_only_open_does_not_create_a_missing_database() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(Store::open_read_only(db_path(&dir)).unwrap().is_none());
+    assert!(
+        Store::open_read_only(dir.path().join("missing/fleet.db"))
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn read_only_open_refuses_an_older_schema_without_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = db_path(&dir);
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch("PRAGMA user_version = 1;").unwrap();
+    }
+    let before = std::fs::read(&path).unwrap();
+    assert!(matches!(
+        Store::open_read_only(&path),
+        Err(StoreError::SchemaTooOld)
+    ));
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[tokio::test]
+async fn read_only_open_reads_current_data_without_changing_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = db_path(&dir);
+    let store = open(&dir);
+    store
+        .write(WriteCmd::PutKv {
+            key: "sample".into(),
+            value: vec![1, 2, 3],
+        })
+        .await
+        .unwrap();
+    store.close().await.unwrap();
+    let before = std::fs::read(&path).unwrap();
+    let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+    let conn = Store::open_read_only(&path).unwrap().unwrap();
+    assert_eq!(kv::get(&conn, "sample").unwrap(), Some(vec![1, 2, 3]));
+    drop(conn);
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().modified().unwrap(),
+        modified
+    );
+}
+
+#[test]
 fn newer_schema_is_refused_and_left_untouched() {
     let dir = tempfile::tempdir().unwrap();
     let path = db_path(&dir);
@@ -1887,6 +1945,13 @@ fn newer_schema_is_refused_and_left_untouched() {
         conn.execute_batch("CREATE TABLE future (x); PRAGMA user_version = 999;")
             .unwrap();
     }
+    let before = std::fs::read(&path).unwrap();
+    assert!(matches!(
+        Store::open_read_only(&path),
+        Err(StoreError::SchemaTooNew { found: 999, supported })
+            if supported == fleet_store::SCHEMA_VERSION
+    ));
+    assert_eq!(std::fs::read(&path).unwrap(), before);
     let err = Store::open(&path, StoreConfig::default()).unwrap_err();
     assert!(
         matches!(err, StoreError::SchemaTooNew { found: 999, supported }

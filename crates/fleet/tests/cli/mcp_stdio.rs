@@ -18,6 +18,8 @@ use tokio::process::Command;
 
 #[cfg(unix)]
 fn effort_test_agent(fleet: &Fleet) -> std::path::PathBuf {
+    use std::io::Write as _;
+
     use std::os::unix::fs::PermissionsExt as _;
 
     let agent = fleet.home.path().join("mock-agy");
@@ -69,9 +71,14 @@ done
     )
     .unwrap();
     std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o700)).unwrap();
-    std::fs::write(
-        fleet.home.path().join("config.toml"),
-        format!("[antigravity]\nbinary = {:?}\n", agent.to_str().unwrap()),
+    let mut config = std::fs::OpenOptions::new()
+        .append(true)
+        .open(fleet.home.path().join("config.toml"))
+        .unwrap();
+    writeln!(
+        config,
+        "\n[antigravity]\nbinary = {:?}",
+        agent.to_str().unwrap()
     )
     .unwrap();
     agent.with_extension("log")

@@ -210,6 +210,7 @@ enum CallError {
 
 type CallResult = Result<Box<RawValue>, CallError>;
 
+#[derive(Clone)]
 pub(crate) struct ForkOpen {
     pub(crate) source: String,
     pub(crate) sink: fleet_harness::EventSink,
@@ -667,7 +668,7 @@ impl Connection {
         P: Serialize + ?Sized,
         R: DeserializeOwned,
     {
-        let raw = self.call(method, params, None, timeout).await?;
+        let raw = self.call(method, params, None, timeout, None).await?;
         serde_json::from_str(raw.get())
             .map_err(|e| CodexError::Protocol(format!("`{method}` result: {e}")))
     }
@@ -681,7 +682,8 @@ impl Connection {
         params: &P,
         timeout: Duration,
     ) -> Result<(ThreadOpenResponse, ThreadInbox), CodexError> {
-        self.open_thread_with(method, params, timeout, None).await
+        self.open_thread_with(method, params, timeout, None, None)
+            .await
     }
 
     pub(crate) async fn open_fork_thread<P: Serialize + ?Sized>(
@@ -691,7 +693,7 @@ impl Connection {
         timeout: Duration,
         fork: ForkOpen,
     ) -> Result<(ThreadOpenResponse, ThreadInbox), CodexError> {
-        self.open_thread_with(method, params, timeout, Some(Box::new(fork)))
+        self.open_thread_with(method, params, timeout, Some(fork), None)
             .await
     }
 
@@ -716,18 +718,20 @@ impl Connection {
                 params,
                 Some((tx, Arc::clone(&inbox.history), None)),
                 timeout,
+                None,
             )
             .await?;
         serde_json::from_str(raw.get())
             .map_err(|e| CodexError::Protocol(format!("`{method}` result: {e}")))
     }
 
-    async fn open_thread_with<P: Serialize + ?Sized>(
+    pub(crate) async fn open_thread_with<P: Serialize + ?Sized>(
         &self,
         method: &'static str,
         params: &P,
         timeout: Duration,
-        fork: Option<Box<ForkOpen>>,
+        fork: Option<ForkOpen>,
+        slot: Option<WriterSlot>,
     ) -> Result<(ThreadOpenResponse, ThreadInbox), CodexError> {
         let (tx, rx) = mpsc::channel(self.inner.cfg.thread_inbox_capacity.max(1));
         let weak = tx.downgrade();
@@ -736,8 +740,9 @@ impl Connection {
             .call(
                 method,
                 params,
-                Some((tx, Arc::clone(&history), fork)),
+                Some((tx, Arc::clone(&history), fork.map(Box::new))),
                 timeout,
+                slot,
             )
             .await?;
         let response: ThreadOpenResponse = serde_json::from_str(raw.get())
@@ -758,6 +763,7 @@ impl Connection {
         params: &P,
         inbox: Option<OpenInbox>,
         timeout: Duration,
+        slot: Option<WriterSlot>,
     ) -> Result<Box<RawValue>, CodexError> {
         let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
         let line = to_line(&OutRequest {
@@ -800,11 +806,15 @@ impl Connection {
         };
 
         let wait = async {
-            self.inner.writer_tx.send(line).await.map_err(|_| {
-                self.inner
-                    .closed_error()
-                    .unwrap_or_else(|| CodexError::Closed(Arc::from("writer task ended")))
-            })?;
+            if let Some(WriterSlot(permit)) = slot {
+                permit.send(line);
+            } else {
+                self.inner.writer_tx.send(line).await.map_err(|_| {
+                    self.inner
+                        .closed_error()
+                        .unwrap_or_else(|| CodexError::Closed(Arc::from("writer task ended")))
+                })?;
+            }
             match reply_rx.await {
                 Ok(Ok(raw)) => Ok(raw),
                 Ok(Err(CallError::Rpc(error))) => Err(CodexError::Rpc { method, error }),
@@ -828,6 +838,15 @@ impl Connection {
     /// Room for one line on the writer queue, for a request that is checked
     /// and sent with no await in between ([`Connection::submit`]).
     pub(crate) async fn reserve(&self) -> Result<WriterSlot, CodexError> {
+        self.reserve_for("write", self.inner.cfg.request_timeout)
+            .await
+    }
+
+    pub(crate) async fn reserve_for(
+        &self,
+        method: &'static str,
+        timeout: Duration,
+    ) -> Result<WriterSlot, CodexError> {
         if let Some(err) = self.inner.closed_error() {
             return Err(err);
         }
@@ -836,13 +855,13 @@ impl Connection {
             WRITER_WAITS.set(WRITER_WAITS.get() + 1);
         }
         let reserve = self.inner.writer_tx.clone().reserve_owned();
-        match tokio::time::timeout(self.inner.cfg.request_timeout, reserve).await {
+        match tokio::time::timeout(timeout, reserve).await {
             Ok(Ok(permit)) => Ok(WriterSlot(permit)),
             Ok(Err(_)) => Err(self
                 .inner
                 .closed_error()
                 .unwrap_or_else(|| CodexError::Closed(Arc::from("writer task ended")))),
-            Err(_) => Err(CodexError::Timeout { method: "write" }),
+            Err(_) => Err(CodexError::Timeout { method }),
         }
     }
 

@@ -8361,7 +8361,7 @@ fn cli_steering_fixture(harness: &str, claude_fixture: &str) {
     std::fs::write(
         f.home.path().join("config.toml"),
         format!(
-            "[{harness}]\nbinary = {}\n[{other}]\nenabled = false\n",
+            "[agents.build]\nenabled = false\n[{harness}]\nbinary = {}\n[{other}]\nenabled = false\n",
             serde_json::to_string(&binary).unwrap()
         ),
     )
@@ -8557,7 +8557,7 @@ fn cli_codex_compaction_reports_an_operation_and_waits_for_observation() {
     std::fs::write(
         fleet.home.path().join("config.toml"),
         format!(
-            "[codex]\nbinary = {}\n[claude]\nenabled = false\n",
+            "[agents.build]\nenabled = false\n[codex]\nbinary = {}\n[claude]\nenabled = false\n",
             serde_json::to_string(&binary).unwrap(),
         ),
     )
@@ -8697,7 +8697,7 @@ fn steer_wait_shows_existing_approval(as_json: bool) {
     std::fs::write(
         f.home.path().join("config.toml"),
         format!(
-            "[codex]\nbinary = {}\n[claude]\nenabled = false\n",
+            "[agents.build]\nenabled = false\n[codex]\nbinary = {}\n[claude]\nenabled = false\n",
             serde_json::to_string(&binary).unwrap()
         ),
     )

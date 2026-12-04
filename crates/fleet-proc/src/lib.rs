@@ -51,7 +51,6 @@
     )
 )]
 
-pub mod build_slots;
 mod capture;
 mod child;
 mod error;

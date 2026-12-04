@@ -299,6 +299,9 @@ fn print_status(status: &DaemonStatus, home: &str) -> std::io::Result<()> {
     if let Some(github) = &status.github {
         out::line(&format!("{:<width$}  {}", "github", github_summary(github)))?;
     }
+    if let Some(error) = &status.agent_build_error {
+        out::line(&format!("{:<width$}  {error}", "agent builds"))?;
+    }
     Ok(())
 }
 
