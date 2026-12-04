@@ -316,8 +316,7 @@ impl std::fmt::Debug for PluginSet {
     }
 }
 
-/// Upper bound the daemon allows a [`HarnessSession`] method to take before it
-/// drops the future (see the trait contract).
+/// Time limit for prompt admission and other [`HarnessSession`] calls.
 pub const HANDLE_CALL_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// How a session is being closed.
@@ -379,7 +378,7 @@ pub enum HarnessError {
     /// The harness spoke something we could not understand, or broke protocol.
     #[error("protocol error: {0}")]
     Protocol(String),
-    /// The adapter refused the input before submitting it to the harness.
+    /// The adapter confirms that it did not enqueue the input.
     #[error(transparent)]
     NotDispatched(Box<Self>),
     /// The harness rejected authentication.
@@ -404,10 +403,10 @@ pub enum HarnessError {
     /// The request id is unknown or already resolved.
     #[error("unknown request {0}")]
     UnknownRequest(RequestId),
-    /// The session's process or connection is gone.
+    /// The session's process or connection is gone. Prompt delivery is unknown.
     #[error("session closed")]
     Closed,
-    /// Timed out waiting for the harness.
+    /// The wait for the harness timed out. Prompt delivery is unknown.
     #[error("timed out: {0}")]
     Timeout(&'static str),
     /// Something the request needs is busy for now (for example an earlier
@@ -776,11 +775,10 @@ pub trait HarnessDriver: Send + Sync + 'static {
 ///   [`HANDLE_CALL_BUDGET`]. Long protocol round trips happen in the
 ///   adapter's task, and their outcome is reported through the sink. The
 ///   checked methods ([`HarnessSession::start_turn_checked`],
-///   [`HarnessSession::steer_checked`]) return once the adapter decided to
-///   commit or refuse the input, so they may wait for that decision (a
-///   Codex steer waits for the Codex turn id), but never longer than
-///   [`HANDLE_CALL_BUDGET`]; past it they return a timeout and the input
-///   is never sent.
+///   [`HarnessSession::steer_checked`]) can wait for the admission decision.
+///   Decide prompt admission within five seconds. Report not sent only when the
+///   adapter confirms the request was not enqueued. Timeout and Closed mean
+///   delivery is unknown.
 /// - **Claimed approvals.** An adapter with its own approval deadline may
 ///   wait beyond the admission budget to report the outcome of a claimed
 ///   response. See [`HarnessSession::approval_has_own_deadline`].

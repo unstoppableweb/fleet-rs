@@ -382,6 +382,11 @@ enum Dispatch {
     },
 }
 
+enum AcpDelivery {
+    Waiting(Option<Box<(TurnOutcome, Option<Usage>)>>),
+    Unknown,
+}
+
 /// Inject input into the running turn.
 pub(super) struct SteerCmd {
     pub(super) input: TurnInput,
@@ -1363,6 +1368,7 @@ pub(super) struct Actor {
     state: SessionState,
     turn: Option<ActiveTurn>,
     pending_turn: Option<(TurnId, Provenance)>,
+    acp_delivery: Option<(TurnId, AcpDelivery)>,
     prior_last_turn: Option<LastTurn>,
     dispatch_hold: Option<(TurnId, super::source_use::SourceHold)>,
     history_checkpoint: Option<TurnId>,
@@ -1642,6 +1648,7 @@ impl Actor {
             state: SessionState::Starting,
             turn: None,
             pending_turn: None,
+            acp_delivery: None,
             prior_last_turn: None,
             installed_reservation: actor_owner
                 .filter(|owner| owner.reservation.is_some())
@@ -2181,7 +2188,16 @@ impl Actor {
     }
 
     fn is_busy(&self) -> bool {
-        self.turn.is_some() || self.pending_turn.is_some() || self.state.is_busy()
+        self.turn.is_some()
+            || self.pending_turn.is_some()
+            || self.acp_delivery.is_some()
+            || self.state.is_busy()
+    }
+
+    fn tracks_acp_delivery(&self, turn: TurnId) -> bool {
+        self.acp_delivery
+            .as_ref()
+            .is_some_and(|(id, _)| *id == turn)
     }
 
     // ---- commands ----------------------------------------------------------
@@ -3379,7 +3395,7 @@ impl Actor {
             )
             .await
             .map_err(CallError::from);
-        if started.is_err() {
+        if started.is_err() && !self.tracks_acp_delivery(compact.turn) {
             self.release_compact_hold(compact.turn);
         }
         started
@@ -3408,7 +3424,9 @@ impl Actor {
             return;
         };
         let turn = compact.turn;
-        if let Err(error) = self.run_compact(compact).await {
+        if let Err(error) = self.run_compact(compact).await
+            && !self.tracks_acp_delivery(turn)
+        {
             let error = error.into_service(self.id);
             self.skip_compact(turn, &error.message);
         }
@@ -3955,7 +3973,10 @@ impl Actor {
                     .as_ref()
                     .and_then(super::hooks::PendingTurnClaim::reservation)
             });
-        let delegated = self.live.row.lock().parent.is_some();
+        let (delegated, acp) = {
+            let row = self.live.row.lock();
+            (row.parent.is_some(), row.harness.kind == HarnessKind::Acp)
+        };
         let superseding = if delegated && reservation.is_none() && provenance == Provenance::Human {
             self.superseded_uncharged_turn()
         } else {
@@ -4369,6 +4390,9 @@ impl Actor {
             if let Some(claim) = &dispatch_claim {
                 claim.set_may_run(true);
             }
+            if acp {
+                self.acp_delivery = Some((turn, AcpDelivery::Waiting(None)));
+            }
             let result = match dispatch.clone() {
                 Dispatch::Turn { cancel, .. } => {
                     let routed = self.routed_antigravity_generation().map(|generation| {
@@ -4425,6 +4449,19 @@ impl Actor {
                     .await
                 }
             };
+            let acp_unknown =
+                acp && matches!(result, Err(HarnessError::Timeout(_) | HarnessError::Closed));
+            if acp_unknown {
+                if self.tracks_acp_delivery(turn) {
+                    self.acp_delivery = Some((turn, AcpDelivery::Unknown));
+                }
+            } else if acp
+                && let Some((_, AcpDelivery::Waiting(Some(end)))) = self.acp_delivery.take()
+            {
+                let (outcome, usage) = *end;
+                Box::pin(self.on_turn_ended(turn, outcome, usage, TurnEndSource::AdapterLocal))
+                    .await;
+            }
             let error = match result {
                 Ok(()) => {
                     if let Err(error) = self
@@ -4473,7 +4510,8 @@ impl Actor {
                 | HarnessError::AuthorityChanged => StartOutcome::Refused,
                 _ => StartOutcome::Ambiguous,
             };
-            let uncharged_unknown = pending
+            let uncharged_unknown = !acp_unknown
+                && pending
                 && owner.map_or(!delegated, |owner| owner.key.reservation.is_none())
                 && matches!(dispatch, Dispatch::Turn { .. })
                 && (matches!(error, HarnessError::Timeout(_))
@@ -4485,7 +4523,42 @@ impl Actor {
             } else {
                 broker_delivery::DispatchVerdict::Unknown
             };
-            self.record_owned_dispatch(turn, verdict).await?;
+            let recorded = self.record_owned_dispatch(turn, verdict).await;
+            if acp_unknown {
+                if !self.tracks_acp_delivery(turn)
+                    || (!pending && self.live.handle.history_turn_started(turn))
+                {
+                    return recorded;
+                }
+                self.emitter.emit(EventKind::Notice {
+                    notice: Notice {
+                        severity: Severity::Warning,
+                        code: "delivery_unknown".into(),
+                        message: "The previous turn's delivery is unknown. Wait for its confirmed end or stop the session. Fleet will not send the prompt again.".into(),
+                        limit: None,
+                        compaction: None,
+                    },
+                });
+                recorded?;
+                if pending
+                    && matches!(error, HarnessError::Timeout(_))
+                    && matches!(
+                        dispatch,
+                        Dispatch::Turn {
+                            cancel: Some(_),
+                            ..
+                        }
+                    )
+                    && self.charged_input_unknown()
+                {
+                    return Ok(());
+                }
+                return Err(StartFailed {
+                    error: CallError::Rejected(ServiceError::from(error)),
+                    outcome,
+                });
+            }
+            recorded?;
             if uncharged_unknown {
                 self.emitter.emit(EventKind::Notice {
                     notice: Notice {
@@ -7551,6 +7624,18 @@ impl Actor {
     }
 
     async fn on_turn_started(&mut self, turn: TurnId) {
+        if self.live.writer_life.is_none()
+            && self
+                .acp_delivery
+                .as_ref()
+                .is_some_and(|(id, _)| *id != turn)
+        {
+            self.emitter.emit(EventKind::TurnStarted {
+                turn,
+                provenance: Provenance::System,
+            });
+            return;
+        }
         self.quota_notices();
         let provider_start = self.live.writer_life.is_some()
             && !self.has_turn(turn)
@@ -9056,6 +9141,12 @@ impl Actor {
     ) {
         #[cfg(test)]
         self.env.turn_settlement_gate.pause(self.id).await;
+        if source == TurnEndSource::AdapterLocal && self.tracks_acp_delivery(turn) {
+            if let Some((_, AcpDelivery::Waiting(end))) = self.acp_delivery.as_mut() {
+                *end = Some(Box::new((outcome, usage)));
+            }
+            return;
+        }
         self.focus_originals.end_turn(turn);
         let provider_end = self.provider_turn == Some(turn);
         if provider_end {
@@ -9090,13 +9181,21 @@ impl Actor {
             });
             return;
         }
-        if self.owned_turn.is_some() && !self.owns_committed_turn(turn) {
+        if (self.owned_turn.is_some() && !self.owns_committed_turn(turn))
+            || self
+                .acp_delivery
+                .as_ref()
+                .is_some_and(|(id, _)| *id != turn)
+        {
             self.emitter.emit(EventKind::TurnEnded {
                 turn,
                 outcome,
                 usage,
             });
             return;
+        }
+        if source == TurnEndSource::Provider && self.tracks_acp_delivery(turn) {
+            self.acp_delivery = None;
         }
         if self
             .report_steer
@@ -10577,6 +10676,9 @@ impl Actor {
         // a running one ends with the session: a fork of the closed session
         // is not refused as "compacting".
         self.drop_queued_compact(&format!("the session {why} before it could start"));
+        if confirmed {
+            self.acp_delivery = None;
+        }
         self.compact_hold = None;
         self.publish_deferred_offers();
         // One rule for a proposed plan: kept whenever the session can come
@@ -11047,6 +11149,7 @@ impl Actor {
     fn sync_phase(&mut self) {
         let phase = match self.state {
             SessionState::Starting => Phase::Starting,
+            SessionState::Idle if self.acp_delivery.is_some() => Phase::Busy,
             SessionState::Idle => Phase::Idle,
             SessionState::Running { .. } | SessionState::AwaitingApproval { .. } => Phase::Busy,
             SessionState::Parked | SessionState::Stopped | SessionState::Failed { .. } => {
