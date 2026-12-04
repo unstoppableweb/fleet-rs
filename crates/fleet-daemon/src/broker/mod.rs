@@ -276,6 +276,7 @@ pub(crate) struct Gates {
     /// An overdue listing, after reading the dropped-report evidence.
     pub(crate) overdue_read: crate::test_gate::Gate,
     pub(crate) background_expiring: crate::test_gate::Gate,
+    pub(crate) background_expiry_checked: crate::test_gate::Gate,
     /// The event task, before it handles a turn end of the session.
     pub(crate) turn: crate::test_gate::Gate,
     /// The event task, before it handles the session's end.
@@ -285,6 +286,7 @@ pub(crate) struct Gates {
     pub(crate) settlement_published: crate::test_gate::Gate,
     pub(crate) settlement_report_visible: crate::test_gate::Gate<u32>,
     pub(crate) wait_write_failed: crate::test_gate::Gate<(uuid::Uuid, uuid::Uuid)>,
+    pub(crate) owned_wait_committed: crate::test_gate::Gate,
     pub(crate) settlement_receipt_ready: crate::test_gate::Gate,
     /// A `fleet_delegate` call of this parent, after its awaits and before
     /// it takes the state lock to decide admission.

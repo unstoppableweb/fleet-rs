@@ -78,6 +78,7 @@ impl Actor {
         let CloseExpiredWait {
             mut proof,
             operation,
+            current,
             committed,
             reply,
         } = command;
@@ -86,6 +87,7 @@ impl Actor {
             .writer_life
             .map(|(incarnation, life)| (incarnation, Some(life)))
             != Some((proof.key.incarnation, proof.key.life))
+            || !current()
         {
             let _ = reply.send(Err(ServiceError::conflict("background_wait_stale").into()));
             return;

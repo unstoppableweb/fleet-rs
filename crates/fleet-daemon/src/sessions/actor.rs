@@ -468,6 +468,7 @@ pub(super) enum FlushScope {
 pub(super) struct CloseExpiredWait {
     pub(super) proof: OwnedEnd,
     pub(super) operation: uuid::Uuid,
+    pub(super) current: Box<dyn FnOnce() -> bool + Send>,
     pub(super) committed: Box<dyn FnOnce() + Send>,
     pub(super) reply: Reply<()>,
 }

@@ -345,7 +345,7 @@ impl Inner {
                     } else if waiting {
                         if let Some(run) = st.runs.get_mut(&ev.session) {
                             if ev.background {
-                                self.wait_for_background(ev.session, run);
+                                self.wait_for_background(ev.session, run, false);
                             }
                             run.rec.phase = DelegationPhase::Idle;
                             run.rec.updated_at = Timestamp::now();
@@ -520,6 +520,8 @@ impl Inner {
                 }
                 retry = (retry * 2).min(Duration::from_secs(2));
             }
+            #[cfg(test)]
+            inner.gates.owned_wait_committed.pause(child).await;
             let launched = {
                 let mut st = inner.state.lock();
                 let ended = st
@@ -539,7 +541,7 @@ impl Inner {
                 run.owned_wait = Some(waiting);
                 if background {
                     run.owned_background_wait = Some(wait);
-                    inner.wait_for_background(child, run);
+                    inner.wait_for_background(child, run, false);
                 }
                 run.rec.phase = DelegationPhase::Idle;
                 run.rec.updated_at = Timestamp::now();
@@ -638,12 +640,28 @@ impl Inner {
         let mut st = self.state.lock();
         if !self.closing() && !st.ends.contains_key(&session) {
             self.reconcile_wait_locked(&mut st, session, Some(owner));
+            if let Some(run) = st.runs.get_mut(&session)
+                && !run.settling
+                && run.owned_background_wait.is_some()
+                && run.owned_wait.is_some_and(|proof| proof.key == owner)
+                && run
+                    .background_wait
+                    .as_ref()
+                    .is_none_or(|wait| wait.expiry_requested)
+            {
+                self.wait_for_background(session, run, true);
+            }
         }
     }
 
     /// One sleeping task per wait, never a scan over sessions. Starts and
     /// expiries use the same ordered hook queue as turn ends.
-    fn wait_for_background(self: &Arc<Self>, child: SessionId, run: &mut super::state::Run) {
+    fn wait_for_background(
+        self: &Arc<Self>,
+        child: SessionId,
+        run: &mut super::state::Run,
+        overdue: bool,
+    ) {
         run.background_epoch += 1;
         let epoch = run.background_epoch;
         let generation = run.rec.generation;
@@ -656,7 +674,7 @@ impl Inner {
         let timer = tokio::spawn(async move {
             tokio::select! {
                 () = shutdown.cancelled() => {}
-                () = tokio::time::sleep(limit) => {
+                () = tokio::time::sleep(if overdue { Duration::ZERO } else { limit }) => {
                     if let Some(inner) = weak.upgrade() {
                         let _ = inner.events.send(HookEvent::BackgroundExpired { child, generation, epoch });
                     }
@@ -711,6 +729,8 @@ impl Inner {
         tokio::spawn(async move {
             if let Some(proof) = proof {
                 inner.expire_owned_wait(child, epoch, proof).await;
+                #[cfg(test)]
+                inner.gates.background_expiry_checked.pause(child).await;
                 return;
             }
             if let Err(error) = inner.sessions.stop(child).await {
@@ -760,6 +780,16 @@ impl Inner {
                     #[cfg(test)]
                     self.gates.background_expiring.pause(child).await;
                     let weak = Arc::downgrade(self);
+                    let broker = weak.clone();
+                    let current = move || {
+                        broker.upgrade().is_some_and(|inner| {
+                            inner.state.lock().runs.get(&child).is_some_and(|run| {
+                                run.owned_wait == Some(proof)
+                                    && run.background_epoch == epoch
+                                    && !run.settlement_pending
+                            })
+                        })
+                    };
                     let projection = move || {
                         if let Some(inner) = weak.upgrade() {
                             let mut state = inner.state.lock();
@@ -773,7 +803,7 @@ impl Inner {
                     };
                     if let Err(error) = self
                         .sessions
-                        .close_expired_wait(child, proof, operation, projection)
+                        .close_expired_wait(child, proof, operation, current, projection)
                         .await
                     {
                         if error.message == "background_wait_stale" {
