@@ -196,7 +196,12 @@ impl Peer {
         });
         if shared.guard.is_some() {
             shared
-                .publish_prompt(self.sequence, self.sequence, Vec::new())
+                .publish_prompt(
+                    self.sequence,
+                    self.sequence,
+                    Vec::new(),
+                    Instant::now() + WAIT,
+                )
                 .unwrap();
         }
     }
@@ -1554,6 +1559,8 @@ async fn guarded_peer_progresses_during_handed_off_refusal_reply() {
                     turn: 0,
                     sequence: 0,
                 },
+                Instant::now() + WAIT,
+                &shared.caps,
             )
             .unwrap();
             let prompt = peer.message().await;
@@ -1753,6 +1760,7 @@ async fn permission_during_compaction_does_not_treat_deferred_flush_as_shown() {
             .tx
             .try_send(Inbound::Cmd(Cmd::Compact {
                 turn: TurnId::new(),
+                deadline: Instant::now() + WAIT,
                 epoch: None,
                 reply,
             }))

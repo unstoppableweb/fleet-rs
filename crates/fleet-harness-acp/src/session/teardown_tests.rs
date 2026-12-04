@@ -706,9 +706,17 @@ async fn mode_write_rechecks_the_reserved_edit_and_the_running_prompt() {
 }
 
 async fn with_mode_peer(check: impl AsyncFnOnce(&AcpSession, &mut Channel, &mut EventStream)) {
+    with_option_peer(false, check).await;
+}
+
+async fn with_option_peer(
+    guarded: bool,
+    check: impl AsyncFnOnce(&AcpSession, &mut Channel, &mut EventStream),
+) {
     let (client, mut peer) = Channel::duplex();
     Client.v1().connect_with(client, async move |cx| {
         let mut agent = AcpAgentConfig::new(ANTIGRAVITY_ID, "unused");
+        agent.require_model = guarded;
         agent.antigravity_preset = Some(fleet_core::endpoint::AntigravityPreset::Explicit);
         agent.steer_by_prompt = true;
         agent.compact_by_command = true;
@@ -720,6 +728,7 @@ async fn with_mode_peer(check: impl AsyncFnOnce(&AcpSession, &mut Channel, &mut 
         let session = try_attach(&launch).unwrap();
         session.shared.ready.store(true, Ordering::Release);
         session.shared.set_surface(None, Some(tests::agent_options()));
+        if guarded { session.shared.options.lock().want_model = Some("fast".into()); }
         *session.shared.modes.lock() = tests::surface("bypassPermissions", &["default", "plan", "bypassPermissions"]);
         conn.router.route_update("synthetic-session", json!({"sessionUpdate":"available_commands_update","availableCommands":[{"name":"compact","description":"Compact"}]})).await;
         assert!(matches!(events.recv().await, Some(HarnessEvent::Commands(_))));
@@ -727,6 +736,170 @@ async fn with_mode_peer(check: impl AsyncFnOnce(&AcpSession, &mut Channel, &mut 
         conn.prompts.exited();
         Ok(peer)
     }).await.unwrap();
+}
+
+async fn confirm_fast(session: &AcpSession, peer: &mut Channel, request: Value) {
+    send_peer_frame(
+        peer,
+        json!({"jsonrpc":"2.0", "id":request, "result":{"configOptions":tests::agent_options()}}),
+    );
+    session
+        .shared
+        .conn
+        .settings_fence
+        .wait_for_proof("synthetic-session")
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn prompt_publication_uses_the_entry_deadline() {
+    for operation in [
+        "inbox",
+        "effort",
+        "commit",
+        "compact acceptance",
+        "queued compact",
+        "reserved mode",
+    ] {
+        with_option_peer(true, async |session, peer, events| {
+            let shared = &session.shared;
+            if operation == "reserved mode" {
+                let edit = session.try_begin_mode_edit(PermissionMode::Plan).unwrap();
+                tokio::time::advance(ENQUEUE_BUDGET).await;
+                assert!(
+                    session
+                        .set_permission_mode_for(PermissionMode::Plan, edit)
+                        .await
+                        .is_err()
+                );
+            } else {
+                let compact = operation.contains("compact");
+                let room = (operation == "inbox")
+                    .then(|| session.tx.try_reserve_many(session.tx.capacity()).unwrap());
+                if operation == "effort" {
+                    shared.options.lock().want_effort = Some("low".into());
+                }
+                let (hook_ready, confirmed) = std::sync::mpsc::channel();
+                let hook = |event: TurnModelEvent<'_>| {
+                    if operation == "commit" && matches!(event, TurnModelEvent::Confirmed(_)) {
+                        hook_ready.send(()).unwrap();
+                    }
+                    None
+                };
+                let send = async {
+                    if compact {
+                        session.compact(TurnId::new(), None).await
+                    } else {
+                        session
+                            .dispatch_prompt(
+                                TurnId::new(),
+                                TurnInput::text("next"),
+                                None,
+                                Some(&hook),
+                                None,
+                            )
+                            .await
+                    }
+                };
+                tokio::pin!(send);
+                assert!(futures::poll!(&mut send).is_pending());
+                tokio::time::advance(ENQUEUE_BUDGET / 2).await;
+                drop(room);
+                assert!(futures::poll!(&mut send).is_pending());
+                let request = peer_message(peer, "session/set_config_option").await;
+                if operation != "inbox" {
+                    confirm_fast(session, peer, request.clone()).await;
+                }
+                let room = (operation == "compact acceptance")
+                    .then(|| session.tx.try_reserve_many(session.tx.capacity()).unwrap());
+                if compact {
+                    assert!(futures::poll!(&mut send).is_pending());
+                }
+                let fence_thread = if operation == "commit" {
+                    events.fence_turn_enqueues();
+                    let fence = shared.sink.turn_enqueue_fence();
+                    let runtime = tokio::runtime::Handle::current();
+                    let (locked, ready) = std::sync::mpsc::sync_channel(0);
+                    let thread = std::thread::spawn(move || {
+                        let _runtime = runtime.enter();
+                        fence.commit(TurnId::new(), || {
+                            locked.send(()).unwrap();
+                            confirmed.recv_timeout(Duration::from_secs(5)).unwrap();
+                            let _ = futures::FutureExt::now_or_never(tokio::time::advance(ENQUEUE_BUDGET));
+                            Ok(())
+                        }).unwrap();
+                    });
+                    ready.recv_timeout(Duration::from_secs(5)).unwrap();
+                    Some(thread)
+                } else {
+                    tokio::time::advance(ENQUEUE_BUDGET / 2).await;
+                    None
+                };
+                if operation == "queued compact" {
+                    shared.conn.router.route_update("synthetic-session", json!({"sessionUpdate":"available_commands_update","availableCommands":[]})).await;
+                    assert!(matches!(events.recv().await, Some(HarnessEvent::Commands(_))));
+                }
+                assert!(
+                    matches!(futures::poll!(&mut send), Poll::Ready(Err(_))),
+                    "{operation} accepted or waited beyond the deadline"
+                );
+                if let Some(thread) = fence_thread { thread.join().unwrap(); }
+                if operation == "inbox" {
+                    assert!(shared.conn.settings_fence.unsettled("synthetic-session"));
+                    confirm_fast(session, peer, request).await;
+                }
+                drop(room);
+            }
+            tokio::task::yield_now().await;
+            assert!(
+                futures::poll!(peer.rx.next()).is_pending(),
+                "late request: {operation}"
+            );
+            assert!(!shared.turn_reserved.load(Ordering::Acquire));
+            assert!(shared.turns.lock().active.is_none());
+            assert_eq!(shared.turns.lock().next_sequence, 0);
+            assert!(!shared.conn.prompts.pending("synthetic-session"));
+            while let Some(event) = events.try_recv() {
+                assert!(!matches!(event, HarnessEvent::Event(EventKind::TurnStarted { .. } | EventKind::TurnEnded { .. }) | HarnessEvent::LocalTurnEnd { .. }));
+            }
+        })
+        .await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_guarded_prompt_uses_the_observed_pair_at_publication() {
+    for compact in [false, true] {
+        for (model, effort) in [("smart", "low"), ("fast", "high"), ("fast", "low")] {
+            with_option_peer(true, async |session, peer, events| {
+                let send = async {
+                    if compact { session.compact(TurnId::new(), None).await }
+                    else { session.start_turn(TurnId::new(), TurnInput::text("next")).await }
+                };
+                tokio::pin!(send);
+                assert!(futures::poll!(&mut send).is_pending());
+                let request = peer_message(peer, "session/set_config_option").await;
+                confirm_fast(session, peer, request).await;
+                let mut values = serde_json::to_value(tests::agent_options()).unwrap();
+                values[0]["currentValue"] = model.into();
+                values[1]["currentValue"] = effort.into();
+                let router = &session.shared.conn.router;
+                router.route_update("synthetic-session", json!({"sessionUpdate":"config_option_update","configOptions":values})).await;
+                if compact { assert!(futures::poll!(&mut send).is_pending()); }
+                router.route_update("synthetic-session", json!({"sessionUpdate":"available_commands_update","availableCommands":[{"name":"compact","description":"Compact now"}]})).await;
+                while !matches!(events.recv().await.unwrap(), HarnessEvent::Commands(_)) {}
+                assert_eq!(current_of(&session.shared.options.lock().values, Named::Model), Some(model));
+                let matches = model == "fast" && effort == "low";
+                assert_eq!(send.await.is_ok(), matches);
+                if matches { peer_message(peer, "session/prompt").await; }
+                else {
+                    assert!(futures::poll!(peer.rx.next()).is_pending());
+                    assert!(!session.shared.turn_reserved.load(Ordering::Acquire));
+                    assert!(session.shared.turns.lock().active.is_none());
+                }
+            }).await;
+        }
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -840,6 +1013,7 @@ async fn rejected_compaction_releases_the_idle_route_before_waking_the_caller() 
             .is_pending());
         session.tx.try_send(Inbound::Cmd(Cmd::Compact {
             turn: TurnId::new(),
+            deadline: Instant::now() + STALL,
             epoch: None,
             reply,
         })).unwrap();
@@ -852,7 +1026,7 @@ async fn rejected_compaction_releases_the_idle_route_before_waking_the_caller() 
         });
         let (reply, mut decision) = oneshot::channel();
         assert!(std::pin::Pin::new(&mut decision).poll(&mut Context::from_waker(&waker)).is_pending());
-        session.tx.try_send(Inbound::Cmd(Cmd::Compact { turn: TurnId::new(), epoch: None, reply })).unwrap();
+        session.tx.try_send(Inbound::Cmd(Cmd::Compact { turn: TurnId::new(), deadline: Instant::now() + STALL, epoch: None, reply })).unwrap();
         tokio::time::timeout(STALL, at_wake.called.notified()).await.unwrap();
         decision.try_recv().unwrap().unwrap();
         assert!(at_wake.fenced.load(Ordering::Acquire), "settings were not fenced at acceptance");

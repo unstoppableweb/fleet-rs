@@ -7659,8 +7659,8 @@ A process-free daemon config test checks that omitting `telemetry` adds
     Before the guarded dispatch, the daemon stages the whole wanted pair
     from the row. A discarded report cannot leave the harness with only
     part of a more recent choice.
-  - *Refusal and hold.* The lock wait and both replies get at most 4 s
-    (`CONFIRM_BUDGET`, counted once the session's queue has room). An
+  - *Refusal and hold.* Queue admission, model and effort confirmation, and
+    the decision to send a prompt share one 4 s deadline. An
     error, a timeout, an id the agent does not offer, or another value
     refuses the prompt (`HarnessError::Unavailable`, nothing sent) with a
     `prompt_refused` error notice naming the requested model and effort and
