@@ -4394,6 +4394,83 @@ async fn agy_review_shutdown_during_cold_route_wait_keeps_scheduled_send_pending
     restarted.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_park_reply_allows_a_fork_of_settled_history() {
+    use std::future::Future as _;
+    use std::sync::mpsc;
+    use std::task::{Context, Poll, Wake, Waker};
+
+    const WAIT: Duration = Duration::from_secs(10);
+
+    struct ParkReplyWake {
+        ready: tokio::sync::Notify,
+        release: Mutex<mpsc::Receiver<()>>,
+        paused: AtomicBool,
+    }
+
+    impl Wake for ParkReplyWake {
+        fn wake(self: Arc<Self>) {
+            self.paused.store(true, Ordering::Release);
+            self.ready.notify_one();
+            let _ = self.release.lock().recv_timeout(WAIT);
+            self.paused.store(false, Ordering::Release);
+        }
+    }
+
+    let rig = rig(RoutingConfig::default()).await;
+    let id = rig.create(|_| {}).await.unwrap().id;
+    let turn = rig
+        .kernel
+        .sessions
+        .send_turn(&RequestCtx::internal(), id, TurnInput::text("Fork source"))
+        .await
+        .unwrap();
+    crate::wait::turn_ended(&rig.kernel, id, turn).await;
+
+    let (slot_released, finish) = rig.kernel.sessions.slot_released_pause().arm(id);
+    let (release, blocked) = mpsc::channel();
+    let reply = Arc::new(ParkReplyWake {
+        ready: tokio::sync::Notify::new(),
+        release: Mutex::new(blocked),
+        paused: AtomicBool::new(false),
+    });
+    let waker = Waker::from(Arc::clone(&reply));
+    let park = rig.call(RequestBody::ParkSession { id });
+    tokio::pin!(park);
+    assert!(
+        park.as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
+    tokio::time::timeout(WAIT, slot_released)
+        .await
+        .unwrap()
+        .unwrap();
+    finish.send(()).unwrap();
+    tokio::time::timeout(WAIT, reply.ready.notified())
+        .await
+        .unwrap();
+    let parked = park.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+    assert!(
+        matches!(parked, Poll::Ready(Ok(ResponseBody::Ok))),
+        "{parked:?}"
+    );
+    assert_eq!(
+        rig.kernel.sessions.get(id).await.unwrap().state,
+        SessionState::Parked
+    );
+
+    let fork = tokio::time::timeout(WAIT, rig.call(RequestBody::ForkSession { id })).await;
+    let paused = reply.paused.load(Ordering::Acquire);
+    release.send(()).unwrap();
+    assert!(paused, "the park reply must still hold the actor");
+    match fork.unwrap() {
+        Ok(ResponseBody::Session(child)) => assert_ne!(child.id, id),
+        result => panic!("fork after park did not succeed: {result:?}"),
+    }
+    rig.kernel.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn agy_review_fork_uses_native_when_parked_source_changes_after_first_read() {
     let stub = Stub::start().await;
@@ -4409,23 +4486,14 @@ async fn agy_review_fork_uses_native_when_parked_source_changes_after_first_read
     assert!(source.endpoint.is_some());
     settle_fork_source_turn(&rig, source.id).await;
     rig.kernel.sessions.park(source.id).await.unwrap();
-    let (mut read, release) = rig.kernel.sessions.fork_held_pause().arm(source.id);
+    let (read, release) = rig.kernel.sessions.fork_held_pause().arm(source.id);
     let ctx = RequestCtx::internal();
-    // The fork is retried while the source settles.
-    let fork = crate::wait::wait_for(FORK_SOURCE_SETTLING, async || {
-        let mut fork = Box::pin(rig.kernel.sessions.fork(&ctx, source.id));
-        tokio::select! {
-            result = &mut fork => match result {
-                Err(error) if source_has_unsettled_history(&error) => None,
-                result => panic!("fork did not wait: {result:?}"),
-            },
-            result = &mut read => {
-                result.unwrap();
-                Some(fork)
-            }
-        }
-    })
-    .await;
+    let fork = rig.kernel.sessions.fork(&ctx, source.id);
+    tokio::pin!(fork);
+    tokio::select! {
+        result = &mut fork => panic!("fork did not wait: {result:?}"),
+        result = read => result.unwrap(),
+    }
     rig.call_as_person(RequestBody::UpdateSessionEndpoint {
         id: source.id,
         endpoint: None,
@@ -4868,15 +4936,12 @@ async fn agy_fork_uses_the_native_choice_instead_of_the_proxy_default_or_a_stale
                 .await
                 .unwrap();
         }
-        let ctx = RequestCtx::internal();
-        let sessions = &rig.kernel.sessions;
-        let fork = crate::wait::wait_for(FORK_SOURCE_SETTLING, || async {
-            match sessions.fork(&ctx, native.id).await {
-                Err(error) if stale && source_has_unsettled_history(&error) => None,
-                result => Some(result.unwrap()),
-            }
-        })
-        .await;
+        let fork = rig
+            .kernel
+            .sessions
+            .fork(&RequestCtx::internal(), native.id)
+            .await
+            .unwrap();
         assert_eq!(fork.root, fork.id);
         assert_eq!(
             (fork.endpoint, fork.native_sign_in),
@@ -4888,12 +4953,6 @@ async fn agy_fork_uses_the_native_choice_instead_of_the_proxy_default_or_a_stale
         assert!(launch.endpoint.is_none());
     }
     rig.kernel.shutdown().await;
-}
-
-const FORK_SOURCE_SETTLING: &str = "fork admission: the source still has unsettled history";
-
-fn source_has_unsettled_history(error: &ServiceError) -> bool {
-    error.code == ErrorCode::Conflict && error.message.contains("unsettled history")
 }
 
 async fn settle_fork_source_turn(rig: &Rig, session: SessionId) {
