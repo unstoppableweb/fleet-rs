@@ -3146,7 +3146,9 @@ that harness is gone or at its usage limit and costs no model call.
     its new mode before its next turn. Any other change, a lowering on a
     drained process included, applies in place when the agent accepts it.
     A requested lowering withdraws automatic approval before any refusal.
-    The native mode stays in force if Fleet refuses the change. The ACP harness
+    If Fleet refuses before it sends the change, the native mode stays in force.
+    After a sent change times out, Fleet treats the native mode as unknown and keeps automatic approval off until the agent replies.
+    Fleet does not queue a retry. The ACP harness
     counts the mode an agent reports when it opens like any later report.
     Thus on Codex and ACP a raise that fleet asks for, leaving plan mode
     included, is a restart. An ACP agent that switches itself higher (its own
@@ -6510,8 +6512,8 @@ ACP agents can opt in to steering with a concurrent `session/prompt`
 (`steer_by_prompt`). Antigravity accepts a steer without interrupting the running
 turn on agy 1.5.0 or newer and refuses it on older versions. Fleet accepts up to
 eight prompts per turn, including the original. The actor admits steers in inbox
-order and refuses them after the turn ends. On Antigravity, a rejected steer does not end earlier work.
-The latest prompt that the agent did not reject supplies the outcome and cumulative usage. Steers do not split
+order and refuses them after the turn ends. On Antigravity, a rejected or cancelled steer does not end earlier work.
+The latest remaining prompt supplies the outcome and cumulative usage. Steers do not split
 an open assistant message. Neither steer acceptance nor a `user_message_chunk`
 echo proves delivery. Only a successful, non-cancelled reply to that prompt proves delivery.
 An accepted interrupt immediately revokes pending approvals and sends one

@@ -333,7 +333,7 @@ impl SettingsFence {
         }
     }
 
-    fn confirm_exit(&self) {
+    pub(super) fn confirm_exit(&self) {
         self.process_exited.store(true, Ordering::Release);
         self.answered.notify_waiters();
     }

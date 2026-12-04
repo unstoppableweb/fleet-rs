@@ -750,7 +750,10 @@ async fn main() -> Result<()> {
                         return responder
                             .respond_with_error(agent_client_protocol::Error::auth_required());
                     }
-                    if text == "reject-after-original" {
+                    if matches!(
+                        text.as_str(),
+                        "reject-after-original" | "cancel-after-original"
+                    ) {
                         let script = state
                             .sessions
                             .lock()
@@ -759,6 +762,9 @@ async fn main() -> Result<()> {
                             .ok_or_else(agent_client_protocol::Error::invalid_params)?;
                         script.second_arrived.notify_one();
                         script.first_reply_sent.notified().await;
+                        if text == "cancel-after-original" {
+                            return responder.respond(PromptResponse::new(StopReason::Cancelled));
+                        }
                     }
                     if matches!(text.as_str(), "failpath" | "reject-after-original") {
                         let home = std::env::var("HOME").unwrap_or_default();
@@ -810,6 +816,10 @@ async fn main() -> Result<()> {
                         notify(&task_cx, &id, chunk(&format!("late:{outcome}")))?;
                     }
                     let stop = match text.as_str() {
+                        "late-usage" => {
+                            state.release_late_prompts.cancelled().await;
+                            StopReason::EndTurn
+                        }
                         "late-reply" | "late-reply-without-permission" | "/compact"
                             if text != "/compact" || flag("MOCK_GATE_LATE_COMPACT") =>
                         {
@@ -900,7 +910,7 @@ async fn main() -> Result<()> {
                         _ => script(&task_cx, &id, &text, &token, &view).await?,
                     };
                     let mut response = PromptResponse::new(stop);
-                    if matches!(text.as_str(), "usage" | "wire-result") {
+                    if matches!(text.as_str(), "usage" | "wire-result" | "late-usage") {
                         response = response.usage(Usage::new(30, 10, 20));
                     }
                     responder.respond(response)?;

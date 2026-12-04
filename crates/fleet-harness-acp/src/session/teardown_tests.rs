@@ -555,6 +555,229 @@ async fn with_trailing_prompt(check: impl AsyncFnOnce(&AcpSession, &mut Channel,
 }
 
 #[tokio::test(start_paused = true)]
+async fn mode_write_waits_for_peer_evidence_after_a_timeout() {
+    for config in [false, true] {
+        for result in ["success", "error", "loss"] {
+            with_mode_peer(async |session, peer, _| {
+                let shared = &session.shared;
+                if config { shared.modes.lock().kind = ModeKind::ConfigOption("mode".into()); }
+                let write = session.set_permission_mode(PermissionMode::Plan);
+                tokio::pin!(write);
+                assert!(futures::poll!(&mut write).is_pending());
+                let request = peer_message(peer, if config { "session/set_config_option" } else { "session/set_mode" }).await;
+                tokio::time::advance(STALL * 2).await;
+                assert!(write.await.is_err());
+                let fence = &shared.conn.settings_fence;
+                assert!(fence.unsettled("synthetic-session"));
+                assert!(restore_exchange(Some(fence), "synthetic-session", async { Ok(()) }).await.is_err());
+                assert!(session.set_permission_mode(PermissionMode::Plan).await.is_err());
+                assert!(session.start_turn(TurnId::new(), TurnInput::text("next")).await.is_err());
+                assert!(session.compact(TurnId::new(), None).await.is_err());
+                assert!(session.steer(TurnInput::text("extra")).await.is_err());
+                assert!(session.choose_settings(Some("smart".into()), None).await.is_err());
+                assert!(futures::poll!(peer.rx.next()).is_pending());
+                if result == "loss" {
+                    peer.tx.close_channel();
+                    tokio::time::timeout(STALL, fence.settled("synthetic-session")).await.unwrap();
+                    assert!(fence.unsettled("synthetic-session"));
+                    assert!(restore_exchange(Some(fence), "synthetic-session", async { Ok(()) }).await.is_err());
+                    fence.confirm_exit();
+                    assert!(!fence.unsettled("synthetic-session"));
+                    return;
+                }
+                let success = result == "success";
+                let mut response = json!({"jsonrpc":"2.0", "id":request});
+                if success {
+                    response["result"] = if config { json!({"configOptions":[{"id":"mode", "name":"Mode", "type":"select", "category":"mode", "currentValue":"plan", "options":[]}]}) } else { json!({}) };
+                } else { response["error"] = json!({"code":-32603, "message":"refused"}); }
+                send_peer_frame(peer, response);
+                tokio::time::timeout(STALL, fence.wait_for_proof("synthetic-session")).await.unwrap();
+                assert!(!shared.turns.lock().automatic);
+                assert_eq!(shared.modes.lock().confirmed.as_deref(), Some(if success { "plan" } else { "bypassPermissions" }));
+            }).await;
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn mode_write_uses_the_reported_mode_and_withdraws_on_refusal() {
+    with_mode_peer(async |session, _, _| {
+        let shared = &session.shared;
+        let first = shared.turns.lock().begin(false);
+        for sequence in [first, first + 1] {
+            shared.conn.prompts.sent(
+                &shared.acp_id.0,
+                PromptKey {
+                    route: shared.route_token.load(Ordering::Acquire),
+                    turn: first,
+                    sequence,
+                },
+            );
+        }
+        assert!(
+            session
+                .try_begin_mode_edit(PermissionMode::FullAccess)
+                .is_err()
+        );
+        assert!(!shared.turns.lock().automatic);
+    })
+    .await;
+    with_mode_peer(async |session, _, _| {
+        let edit = session
+            .try_begin_mode_edit(PermissionMode::FullAccess)
+            .unwrap();
+        let router = &session.shared.conn.router;
+        let _opening = router
+            .begin_new(Instant::now() + STALL, None)
+            .await
+            .unwrap();
+        assert!(
+            session
+                .set_permission_mode_for(PermissionMode::FullAccess, edit)
+                .await
+                .is_err()
+        );
+        assert!(!session.shared.turns.lock().automatic);
+    })
+    .await;
+    for current in [Some("default"), None] {
+        with_mode_peer(async |session, peer, _| {
+            session.shared.modes.lock().kind = ModeKind::ConfigOption("mode".into());
+            let write = session.set_permission_mode(PermissionMode::Plan);
+            tokio::pin!(write);
+            assert!(futures::poll!(&mut write).is_pending());
+            let id = peer_message(peer, "session/set_config_option").await;
+            let options: Vec<_> = current.into_iter().map(|mode| json!({"id":"mode", "name":"Mode", "type":"select", "category":"mode", "currentValue":mode, "options":[]})).collect();
+            send_peer_frame(peer, json!({"jsonrpc":"2.0", "id":id, "result":{"configOptions":options}}));
+            assert!(write.await.is_err());
+            assert_eq!(session.shared.modes.lock().confirmed.as_deref(), current);
+            assert!(!session.shared.turns.lock().automatic);
+        }).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn mode_write_rechecks_the_reserved_edit_and_the_running_prompt() {
+    for ended in [true, false] {
+        with_mode_peer(async |session, peer, _| {
+            let shared = &session.shared;
+            session.compact(TurnId::new(), None).await.unwrap();
+            peer_message(peer, "session/prompt").await;
+            let edit = session
+                .try_begin_mode_edit(PermissionMode::Plan)
+                .unwrap()
+                .unwrap();
+            let config = shared.config.lock().await;
+            let write = session.set_permission_mode_for(PermissionMode::Plan, Some(edit));
+            tokio::pin!(write);
+            assert!(futures::poll!(&mut write).is_pending());
+            if ended {
+                tokio::time::advance(STALL * 2).await;
+                tokio::task::yield_now().await;
+                assert!(!shared.turns.lock().busy());
+            }
+            drop(config);
+            if ended {
+                assert!(write.await.is_err());
+                while let Poll::Ready(Some(TransportFrame::Single(message))) =
+                    futures::poll!(peer.rx.next())
+                {
+                    assert_ne!(
+                        serde_json::to_value(message).unwrap()["method"],
+                        "session/set_mode"
+                    );
+                }
+            } else {
+                assert!(futures::poll!(&mut write).is_pending());
+                let id = peer_message(peer, "session/set_mode").await;
+                send_peer_frame(peer, json!({"jsonrpc":"2.0","id":id,"result":{}}));
+                write.await.unwrap();
+                assert!(
+                    session
+                        .set_permission_mode_for(PermissionMode::Plan, Some(edit))
+                        .await
+                        .is_err()
+                );
+            }
+            assert!(!shared.turns.lock().automatic);
+        })
+        .await;
+    }
+}
+
+async fn with_mode_peer(check: impl AsyncFnOnce(&AcpSession, &mut Channel, &mut EventStream)) {
+    let (client, mut peer) = Channel::duplex();
+    Client.v1().connect_with(client, async move |cx| {
+        let mut agent = AcpAgentConfig::new(ANTIGRAVITY_ID, "unused");
+        agent.antigravity_preset = Some(fleet_core::endpoint::AntigravityPreset::Explicit);
+        agent.steer_by_prompt = true;
+        agent.compact_by_command = true;
+        let mut conn = Connection::in_memory_with_config(STALL, agent);
+        Arc::get_mut(&mut conn).unwrap().prompts = crate::guard::ProcessPrompts::new(true);
+        let (mut launch, _) = launch_in_mode(cx, Arc::clone(&conn), false, PermissionMode::FullAccess);
+        let (sink, mut events) = fleet_harness::sink::channel(64);
+        launch.sink = sink;
+        let session = try_attach(&launch).unwrap();
+        session.shared.ready.store(true, Ordering::Release);
+        session.shared.set_surface(None, Some(tests::agent_options()));
+        *session.shared.modes.lock() = tests::surface("bypassPermissions", &["default", "plan", "bypassPermissions"]);
+        conn.router.route_update("synthetic-session", json!({"sessionUpdate":"available_commands_update","availableCommands":[{"name":"compact","description":"Compact"}]})).await;
+        assert!(matches!(events.recv().await, Some(HarnessEvent::Commands(_))));
+        check(&session, &mut peer, &mut events).await;
+        conn.prompts.exited();
+        Ok(peer)
+    }).await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_prompt_without_a_reply_handler_does_not_start_or_end_a_turn() {
+    for operation in ["start", "plain start", "steer", "compact"] {
+        let (client, mut peer) = Channel::duplex();
+        let mut agent = AcpAgentConfig::new(ANTIGRAVITY_ID, "unused");
+        agent.antigravity_preset = Some(fleet_core::endpoint::AntigravityPreset::Explicit);
+        agent.steer_by_prompt = true;
+        agent.compact_by_command = true;
+        let mut conn = Connection::in_memory_with_config(STALL, agent);
+        Arc::get_mut(&mut conn).unwrap().prompts =
+            crate::guard::ProcessPrompts::new(operation != "plain start");
+        let (session, mut events, mut peer) = Client.v1().connect_with(client, async move |cx| {
+            let (session, mut events) = attach(cx, conn, false);
+            session.shared.ready.store(true, Ordering::Release);
+            if operation == "steer" {
+                session.start_turn(TurnId::new(), TurnInput::text("first")).await.unwrap();
+                peer_message(&mut peer, "session/prompt").await;
+                while !matches!(events.recv().await, Some(HarnessEvent::Event(EventKind::ItemUpserted { .. }))) {}
+            } else if operation == "compact" {
+                session.shared.conn.router.route_update("synthetic-session", json!({"sessionUpdate":"available_commands_update","availableCommands":[{"name":"compact","description":"Compact"}]})).await;
+                assert!(matches!(events.recv().await, Some(HarnessEvent::Commands(_))));
+            }
+            Ok((session, events, peer))
+        }).await.unwrap();
+        let result = match operation {
+            "steer" => session.steer(TurnInput::text("second")).await,
+            "compact" => session.compact(TurnId::new(), None).await,
+            _ => {
+                session
+                    .start_turn(TurnId::new(), TurnInput::text("first"))
+                    .await
+            }
+        };
+        assert!(
+            matches!(result, Err(HarnessError::NotDispatched(_))),
+            "{operation}: {result:?}"
+        );
+        assert_eq!(session.shared.turns.lock().busy(), operation == "steer");
+        assert_eq!(
+            session.shared.conn.prompts.pending("synthetic-session"),
+            operation == "steer"
+        );
+        assert!(futures::poll!(std::pin::pin!(events.recv())).is_pending());
+        assert!(peer.rx.next().await.is_none());
+        session.shared.conn.prompts.exited();
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn rejected_compaction_releases_the_idle_route_before_waking_the_caller() {
     use std::task::{Context, Wake, Waker};
 

@@ -5828,10 +5828,6 @@ async fn guarded_steer_uses_the_version_from_initialize() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn guarded_steer_latest_reply_ends_the_turn_before_settings_can_change() {
-    check_latest_steer_reply("usage").await;
-}
-
-async fn check_latest_steer_reply(prompt: &str) {
     use tokio::io::AsyncWriteExt as _;
 
     let log = tempfile::NamedTempFile::new().unwrap();
@@ -5853,30 +5849,12 @@ async fn check_latest_steer_reply(prompt: &str) {
         .start_turn(turn, TurnInput::text("late-reply"))
         .await
         .unwrap();
-    session.steer(TurnInput::text(prompt)).await.unwrap();
+    session.steer(TurnInput::text("usage")).await.unwrap();
     let end = authoritative_end(&mut stream, turn).await;
-    match prompt {
-        "cancelled-reply" => assert!(matches!(
-            end,
-            EventKind::TurnEnded {
-                outcome: TurnOutcome::Interrupted,
-                usage: None,
-                ..
-            }
-        )),
-        _ => assert_steer_result(&[end], turn, &TurnOutcome::Completed),
-    }
+    assert_steer_result(&[end], turn, &TurnOutcome::Completed);
     let before = sets(&log, "model");
     let send = session.start_turn(TurnId::new(), TurnInput::text("too soon"));
-    if prompt == "usage" {
-        assert!(send.await.unwrap_err().to_string().contains("superseded"));
-    } else {
-        assert!(
-            tokio::time::timeout(Duration::from_millis(50), send)
-                .await
-                .is_err()
-        );
-    }
+    assert!(send.await.unwrap_err().to_string().contains("superseded"));
     assert!(!log_text(&log).contains("too soon"));
     assert!(session.steer(TurnInput::text("too late")).await.is_err());
     let deferred = session.set_permission_mode(PermissionMode::Plan).await;
@@ -5927,14 +5905,14 @@ async fn authoritative_end(stream: &mut EventStream, expected: TurnId) -> EventK
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn guarded_steer_terminal_replies_release_the_turn() {
-    check_latest_steer_reply("cancelled-reply").await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_rejected_steer_preserves_the_original_prompt() {
+async fn a_cancelled_or_rejected_steer_preserves_the_live_prompt() {
     use tokio::io::AsyncWriteExt as _;
-    for original_first in [false, true] {
+    for (original_first, second) in [
+        (false, "cancelled-reply"),
+        (true, "cancel-after-original"),
+        (false, "failpath"),
+        (true, "reject-after-original"),
+    ] {
         let gate = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
             .await
             .unwrap();
@@ -5942,6 +5920,7 @@ async fn a_rejected_steer_preserves_the_original_prompt() {
         let agent = agy_effort_mock()
             .env("MOCK_AGENT_VERSION", "1.5.0")
             .env("MOCK_ORIGINAL_USAGE", "1")
+            .env("MOCK_MODES", "1")
             .env("MOCK_LOG", log.path().display().to_string())
             .env(
                 "MOCK_LATE_PROMPT_GATE",
@@ -5950,10 +5929,10 @@ async fn a_rejected_steer_preserves_the_original_prompt() {
         let (driver, _sup) = driver(vec![agent]);
         let (session, mut stream) = open(&driver, fleet_harness_acp::ANTIGRAVITY_ID).await;
         let turn = TurnId::new();
-        let (first, second) = if original_first {
-            ("steer-first", "reject-after-original")
+        let first = if original_first {
+            "steer-first"
         } else {
-            ("late-reply-without-permission", "failpath")
+            "late-reply-without-permission"
         };
         session
             .start_turn(turn, TurnInput::text(first))
@@ -5988,6 +5967,10 @@ async fn a_rejected_steer_preserves_the_original_prompt() {
                 .await
                 .is_err()
             );
+            session
+                .set_permission_mode(PermissionMode::Plan)
+                .await
+                .unwrap();
             session.interrupt().await.unwrap();
             let id = session.native_ref().id.unwrap();
             wait_for_log(&log, &format!("cancel {id}")).await;
@@ -6002,6 +5985,119 @@ async fn a_rejected_steer_preserves_the_original_prompt() {
             ));
         }
         assert_quiet(&mut stream).await;
+        driver.shutdown().await;
+    }
+    let gate = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let (driver, _sup) = driver(vec![
+        agy_effort_mock().env("MOCK_AGENT_VERSION", "1.5.0").env(
+            "MOCK_LATE_PROMPT_GATE",
+            gate.local_addr().unwrap().to_string(),
+        ),
+    ]);
+    let (session, mut stream) = open(&driver, fleet_harness_acp::ANTIGRAVITY_ID).await;
+    let turn = TurnId::new();
+    session
+        .start_turn(turn, TurnInput::text("steer-hold-first"))
+        .await
+        .unwrap();
+    session.steer(TurnInput::text("late-usage")).await.unwrap();
+    for prompt in ["failpath", "cancelled-reply"].into_iter().cycle().take(6) {
+        let mut steer = TurnInput::text(prompt);
+        let id = ItemId::new();
+        steer.meta.set_echo(id);
+        session.steer(steer).await.unwrap();
+        loop {
+            match recv(&mut stream).await {
+                HarnessEvent::InputSettled { echo, item: None } if echo == id => break,
+                HarnessEvent::Event(EventKind::TurnEnded { .. })
+                | HarnessEvent::LocalTurnEnd { .. } => panic!("the middle prompt is still running"),
+                _ => {}
+            }
+        }
+    }
+    assert!(
+        session
+            .steer(TurnInput::text("extra"))
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("at most 8")
+    );
+    gate.accept().await.unwrap().0.write_u8(1).await.unwrap();
+    assert_steer_result(
+        &[authoritative_end(&mut stream, turn).await],
+        turn,
+        &TurnOutcome::Completed,
+    );
+    assert_quiet(&mut stream).await;
+    driver.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_steer_disposition_names_the_original_input() {
+    use tokio::io::AsyncWriteExt as _;
+    for (prompt, disposition, supplied) in [
+        ("failpath", "rejected", false),
+        ("cancelled-reply", "cancelled", true),
+        ("late-reply-without-permission", "cancelled", false),
+        ("crash", "unknown", true),
+    ] {
+        let gate = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let (driver, _sup) = driver(vec![
+            agy_effort_mock().env("MOCK_AGENT_VERSION", "1.5.0").env(
+                "MOCK_LATE_PROMPT_GATE",
+                gate.local_addr().unwrap().to_string(),
+            ),
+        ]);
+        let (session, mut stream) = open(&driver, fleet_harness_acp::ANTIGRAVITY_ID).await;
+        let turn = TurnId::new();
+        session
+            .start_turn(turn, TurnInput::text("steer-hold-first"))
+            .await
+            .unwrap();
+        let mut steer = TurnInput::text(prompt);
+        let echo = ItemId::new();
+        if supplied {
+            steer.meta.set_echo(echo);
+        }
+        session.steer(steer).await.unwrap();
+        let id = loop {
+            if let HarnessEvent::Event(EventKind::ItemUpserted { item }) = recv(&mut stream).await
+                && matches!(&item.body, ItemBody::Message { role: fleet_core::event::Role::User, content } if content == &TurnInput::text(prompt).content)
+            {
+                break item.id;
+            }
+        };
+        assert!(!supplied || id == echo);
+        if prompt == "late-reply-without-permission" {
+            session.steer(TurnInput::text("usage")).await.unwrap();
+            authoritative_end(&mut stream, turn).await;
+            gate.accept().await.unwrap().0.write_u8(1).await.unwrap();
+        }
+        let code = format!("acp_steer_{disposition}");
+        loop {
+            match recv(&mut stream).await {
+                HarnessEvent::Event(EventKind::ItemUpserted { item }) if matches!(&item.body, ItemBody::Notice(notice) if notice.code == code.as_str() && notice.message.contains(&id.to_string())) =>
+                {
+                    assert_eq!(item.turn, Some(turn));
+                    break;
+                }
+                HarnessEvent::InputSettled {
+                    echo: settled,
+                    item,
+                } if settled == id => {
+                    assert!(item.is_none() && disposition != "unknown");
+                }
+                HarnessEvent::Exited { .. } | HarnessEvent::UnconfirmedExit { .. } => {
+                    panic!("missing input disposition")
+                }
+                _ => {}
+            }
+        }
         driver.shutdown().await;
     }
 }
@@ -6048,15 +6144,17 @@ async fn check_overlap_permission(lower: bool) {
             .respond(request.id, Decision::Cancelled)
             .await
             .unwrap();
+        wait_for_delta(&mut stream, "perm:cancelled").await;
+        session.steer(TurnInput::text("usage")).await.unwrap();
     }
     let events = until_turn_end(&mut stream).await;
-    assert!(
-        assistant_texts(&events)
-            .iter()
-            .any(|text| text == if lower { "perm:cancelled" } else { "allowed" }),
-        "{:?}",
-        assistant_texts(&events)
-    );
+    if !lower {
+        assert!(
+            assistant_texts(&events)
+                .iter()
+                .any(|text| text == "allowed")
+        );
+    }
     driver.shutdown().await;
 }
 

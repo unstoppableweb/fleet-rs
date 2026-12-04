@@ -227,6 +227,7 @@ pub(crate) enum Setting {
         mode: PermissionMode,
         id: String,
         result: Result<(), HarnessError>,
+        ticket: Option<FenceTicket>,
         /// The mode edit waiting for this outcome (`set_permission_mode`).
         reply: Option<oneshot::Sender<Result<(), HarnessError>>>,
         /// The edit's id in `TurnState::mode_edits` and the generation it was
@@ -908,16 +909,15 @@ impl TurnState {
         self.next_mode_edit
     }
 
-    /// Marks `edit` (registered now when `None` or unknown) sent; returns
-    /// its id and generation.
-    fn send_mode_edit(&mut self, edit: Option<ModeEditId>) -> (u64, u64) {
-        let id = match edit {
-            Some(ModeEditId(id)) if self.mode_edits.contains_key(&id) => id,
-            _ => self.register_mode_edit(),
-        };
+    fn send_mode_edit(&mut self, ModeEditId(id): ModeEditId) -> Result<(u64, u64), HarnessError> {
+        if self.mode_edits.get(&id) != Some(&None) {
+            return Err(HarnessError::Unavailable(
+                "The permission mode reservation is no longer open.".into(),
+            ));
+        }
         self.mode_generation += 1;
         self.mode_edits.insert(id, Some(self.mode_generation));
-        (id, self.mode_generation)
+        Ok((id, self.mode_generation))
     }
 
     /// Turns automatic authority off for the rest of this connection, and
@@ -1012,7 +1012,7 @@ impl TurnState {
             compacting,
             outstanding: 1,
             latest_reply: None,
-            rejected_steers: Vec::new(),
+            dead_steers: Vec::new(),
             cancelled: false,
             cancelled_approvals: Vec::new(),
             interrupted_on_form: false,
@@ -1028,7 +1028,7 @@ struct ActiveTurn {
     compacting: bool,
     outstanding: u64,
     latest_reply: Option<(u64, PromptResult, bool)>,
-    rejected_steers: Vec<u64>,
+    dead_steers: Vec<u64>,
     cancelled: bool,
     cancelled_approvals: Vec<ApprovalResolution>,
     interrupted_on_form: bool,
@@ -1037,6 +1037,12 @@ struct ActiveTurn {
 }
 
 pub(crate) type PromptResult = Result<acp::PromptResponse, agent_client_protocol::Error>;
+
+impl ActiveTurn {
+    fn latest_live(&self, sequence: u64, next: u64) -> bool {
+        (sequence + 1..next).all(|later| self.dead_steers.contains(&later))
+    }
+}
 
 impl Shared {
     fn take_turn(&self) -> Option<ActiveTurn> {
@@ -1073,20 +1079,25 @@ impl Shared {
 
     fn mode_fenced(&self, turns: &TurnState, mode: PermissionMode) -> bool {
         self.fences_settings()
-            && self.guard.as_ref().is_some_and(|guard| {
-                let session = self.acp_id.0.as_ref();
-                guard.pending(session)
-                    && !turns.active.as_ref().is_some_and(|active| {
-                        (!active.compacting || mode.rank() < self.mode.lock().rank())
-                            && guard
-                                .sole_prompt(
-                                    session,
-                                    self.route_token.load(Ordering::Acquire),
-                                    active.first_sequence,
-                                )
-                                .is_some_and(|key| key.sequence + 1 == turns.next_sequence)
-                    })
-            })
+            && (self.conn.settings_fence.unsettled(&self.acp_id.0)
+                || self.guard.as_ref().is_some_and(|guard| {
+                    let session = self.acp_id.0.as_ref();
+                    guard.pending(session)
+                        && !turns.active.as_ref().is_some_and(|active| {
+                            (!active.compacting
+                                || (self.modes.lock().confirmed.is_some()
+                                    && mode.rank() < self.mode.lock().rank()))
+                                && guard
+                                    .sole_prompt(
+                                        session,
+                                        self.route_token.load(Ordering::Acquire),
+                                        active.first_sequence,
+                                    )
+                                    .is_some_and(|key| {
+                                        active.latest_live(key.sequence, turns.next_sequence)
+                                    })
+                        })
+                }))
     }
 
     fn check_turn_idle(&self, turns: &TurnState) -> Result<(), HarnessError> {
@@ -1472,43 +1483,26 @@ impl Shared {
         first_sequence: u64,
         sequence: u64,
         prompt: Vec<acp::ContentBlock>,
-    ) -> bool {
-        let Some(guard) = &self.guard else {
-            return false;
-        };
+    ) -> Result<(), HarnessError> {
         let origin_route = self.route_token.load(Ordering::Acquire);
         let key = PromptKey {
             route: origin_route,
             turn: first_sequence,
             sequence,
         };
-        if let Err(error) = send_tracked_prompt(
+        send_tracked_prompt(
             self.prepare_prompt(key, prompt),
             Arc::clone(&self.conn.router),
-            &guard.current,
+            &self.conn.prompts,
             &self.acp_id,
             key,
-        ) {
-            let shared = Arc::clone(self);
-            tokio::spawn(async move {
-                shared
-                    .conn
-                    .router
-                    .route_prompt_done(
-                        shared.acp_id.0.as_ref(),
-                        Inbound::PromptDone {
-                            origin_route,
-                            first_sequence,
-                            sequence,
-                            result: Err(error),
-                            settlement: None,
-                        },
-                    )
-                    .await;
-            });
-            return false;
-        }
-        true
+        )
+        .map_err(|error| {
+            self.prompt_tickets
+                .lock()
+                .retain(|ticket| ticket.key != key);
+            map_rpc_error(&error, "session/prompt", &self.caps).not_dispatched()
+        })
     }
 
     /// Teardown (stall, dropped handle): closing, the open approvals
@@ -3441,7 +3435,7 @@ async fn restore_exchange<T>(
     request: impl Future<Output = Result<T, HarnessError>>,
 ) -> Result<T, HarnessError> {
     if let Some(fence) = fence {
-        tokio::time::timeout(CONFIRM_BUDGET, fence.settled(id))
+        tokio::time::timeout(CONFIRM_BUDGET, fence.wait_for_proof(id))
             .await
             .map_err(|_| {
                 HarnessError::Timeout("unanswered model or effort request before restore")
@@ -4250,9 +4244,34 @@ fn mode_request(
     shared: &Arc<Shared>,
     kind: &ModeKind,
     target: &str,
+    tracked: bool,
 ) -> BoxFuture<'static, Result<(), HarnessError>> {
-    let caps = shared.caps.clone();
-    let timeout = shared.tuning.new_session_timeout;
+    async fn observe<T>(
+        shared: &Shared,
+        tracked: bool,
+        method: &'static str,
+        request: impl Future<Output = Result<T, agent_client_protocol::Error>>,
+    ) -> Result<T, HarnessError> {
+        if !tracked {
+            return rpc(
+                shared.tuning.new_session_timeout,
+                method,
+                &shared.caps,
+                request,
+            )
+            .await;
+        }
+        request.await.map_err(|error| {
+            let error = map_rpc_error(&error, method, &shared.caps);
+            if matches!(error, HarnessError::Closed) {
+                shared.conn.settings_fence.transport_closed();
+                shared.options.lock().confirmed_steer = None;
+                shared.modes.lock().confirmed = None;
+            }
+            error
+        })
+    }
+    let shared = Arc::clone(shared);
     match kind {
         ModeKind::Modes => {
             let sent = shared.cx.send_request(SetSessionModeRequest::new(
@@ -4260,13 +4279,12 @@ fn mode_request(
                 target.to_owned(),
             ));
             Box::pin(async move {
-                rpc(timeout, "session/set_mode", &caps, sent.block_task())
+                observe(&shared, tracked, "session/set_mode", sent.block_task())
                     .await
                     .map(|_| ())
             })
         }
         ModeKind::ConfigOption(config_id) => {
-            let shared = Arc::clone(shared);
             let sent = shared.cx.send_request(SetSessionConfigOptionRequest::new(
                 shared.acp_id.clone(),
                 config_id.clone(),
@@ -4274,13 +4292,25 @@ fn mode_request(
             ));
             let (config_id, target) = (config_id.clone(), target.to_owned());
             Box::pin(async move {
-                let response = rpc(
-                    timeout,
+                let response = observe(
+                    &shared,
+                    tracked,
                     "session/set_config_option",
-                    &caps,
                     sent.block_task(),
                 )
                 .await?;
+                if tracked {
+                    shared.modes.lock().confirmed = response
+                        .config_options
+                        .iter()
+                        .find(|option| option.id.to_string() == config_id)
+                        .and_then(|option| match &option.kind {
+                            SessionConfigKind::Select(select) => {
+                                Some(select.current_value.to_string())
+                            }
+                            _ => None,
+                        });
+                }
                 let mut options = shared.options.lock();
                 if !options.matches_steer_pair(&response.config_options) {
                     options.confirmed_steer = None;
@@ -4336,6 +4366,7 @@ impl AcpSession {
             turns.withdraw();
         }
         if self.shared.mode_fenced(&turns, mode) {
+            turns.withdraw();
             self.refused.wake.notify_one();
             return Err(HarnessError::Unavailable("Cannot change the permission mode while earlier ACP prompts are outstanding. Retry after they settle.".into()));
         }
@@ -4346,7 +4377,7 @@ impl AcpSession {
     async fn apply_permission_mode(
         &self,
         mode: PermissionMode,
-        edit: Option<ModeEditId>,
+        edit: ModeEditId,
     ) -> Result<(), HarnessError> {
         let shared = &self.shared;
         shared.check_open()?;
@@ -4367,7 +4398,13 @@ impl AcpSession {
                 "raising the permission mode needs a restart onto an agent process for the new mode (this one has served a lower mode); it applies once the session can restart",
             ));
         }
-        shared.record_mode(mode);
+        if shared.fences_settings() {
+            if let Some(slot) = shared.slot.lock().as_ref() {
+                slot.lower_floor(mode);
+            }
+        } else {
+            shared.record_mode(mode);
+        }
         let deadline = Instant::now() + ENQUEUE_BUDGET;
         let _config = if shared.fences_settings() {
             Some(
@@ -4412,6 +4449,11 @@ impl AcpSession {
             // confirms.
             let mut turns = shared.turns.lock();
             shared.check_open()?;
+            if shared.mode_fenced(&turns, mode) {
+                return Err(HarnessError::Unavailable(
+                    "An earlier ACP prompt or settings change is still pending.".into(),
+                ));
+            }
             // A raise never turns automatic authority back on: that needs a
             // new connection (the daemon restarts before the next turn).
             // While an earlier edit is unconfirmed, the mode cache is only
@@ -4419,7 +4461,7 @@ impl AcpSession {
             // request goes out again and only the agent's answer confirms it.
             let unconfirmed = turns.mode_edits.values().any(Option::is_some);
             let target = target.or_else(|| unconfirmed.then(|| surface.current.clone()).flatten());
-            edit_id = turns.send_mode_edit(edit);
+            edit_id = turns.send_mode_edit(edit)?;
             let edit = edit_id;
             if mode != PermissionMode::FullAccess {
                 turns.withdraw();
@@ -4430,13 +4472,17 @@ impl AcpSession {
                         mode,
                         id: surface.current.clone().unwrap_or_default(),
                         result: Ok(()),
+                        ticket: None,
                         reply: Some(reply),
                         edit,
                     })));
                 }
                 Some(target) => {
                     drop(permit);
-                    let response = mode_request(shared, &surface.kind, &target);
+                    let ticket = shared
+                        .fences_settings()
+                        .then(|| FenceTicket::enter(&shared.conn, &shared.acp_id.0));
+                    let response = mode_request(shared, &surface.kind, &target, ticket.is_some());
                     // Optimistic, so back-to-back changes plan against what
                     // the agent will be in once the queued requests are done.
                     shared.modes.lock().current = Some(target.clone());
@@ -4449,6 +4495,7 @@ impl AcpSession {
                                     mode,
                                     id: target,
                                     result,
+                                    ticket,
                                     reply: Some(reply),
                                     edit,
                                 })))
@@ -4466,6 +4513,7 @@ impl AcpSession {
             .conn
             .router
             .stall_timeout()
+            .min(shared.tuning.new_session_timeout)
             .min(deadline.saturating_duration_since(Instant::now()));
         match tokio::time::timeout(wait, &mut applied).await {
             Ok(Ok(result)) => result,
@@ -4479,8 +4527,9 @@ impl AcpSession {
                 if turns.mode_edits.contains_key(&edit_id.0) {
                     turns.abandoned_edits.insert(edit_id.0);
                     turns.withdraw();
+                    shared.options.lock().confirmed_steer = None;
                     return Err(HarnessError::Timeout(
-                        "the session did not apply the mode change in time",
+                        "the agent did not confirm the mode change in time",
                     ));
                 }
                 drop(turns);
@@ -4522,7 +4571,7 @@ impl AcpSession {
                         .await
                         .map_err(|_| HarnessError::Unavailable(PENDING_PROMPT.into()))?;
                 }
-                let result = mode_request(shared, &surface.kind, &target).await;
+                let result = mode_request(shared, &surface.kind, &target, false).await;
                 match result {
                     Ok(()) => {
                         let mut modes = shared.modes.lock();
@@ -4664,8 +4713,18 @@ impl AcpSession {
     ) -> Result<Vec<SessionConfigOption>, HarnessError> {
         let (done, reply) = oneshot::channel();
         {
-            let _turns = self.shared.turns.lock();
+            let turns = self.shared.turns.lock();
             self.shared.check_open()?;
+            if self.shared.fences_settings()
+                && (!turns.mode_edits.is_empty()
+                    || self
+                        .shared
+                        .conn
+                        .settings_fence
+                        .unsettled(&self.shared.acp_id.0))
+            {
+                return Err(HarnessError::Busy);
+            }
             self.send_choice(&mut self.shared.options.lock(), what, choice, Some(done));
         }
         reply.await.unwrap_or(Err(HarnessError::Closed))
@@ -4920,6 +4979,17 @@ impl AcpSession {
         } else {
             None
         };
+        let turns = self.shared.native_steer.then(|| self.shared.turns.lock());
+        if turns.as_ref().is_some_and(|turns| {
+            !turns.mode_edits.is_empty()
+                || self
+                    .shared
+                    .conn
+                    .settings_fence
+                    .unsettled(&self.shared.acp_id.0)
+        }) {
+            return Err(HarnessError::Busy);
+        }
         let mut options = self.shared.options.lock();
         for (what, value) in [(Named::Model, model), (Named::Effort, effort)] {
             let Some(value) = value else {
@@ -5281,6 +5351,7 @@ impl AcpSession {
         if let Ok(result) = tokio::time::timeout_at(deadline, &mut accepted).await {
             return result.unwrap_or(Err(HarnessError::Closed));
         }
+        let _turns = self.shared.turns.lock();
         accepted.close();
         accepted
             .try_recv()
@@ -5327,58 +5398,36 @@ impl AcpSession {
         let commit = shared.sink.enqueue_turn(turn, || {
             let dispatch = cancel.map(LaunchCancellation::enter_dispatch).transpose()?;
             AuthorityEpoch::check(epoch.as_ref())?;
-            shared.turn_reserved.store(true, Ordering::Release);
-            let sequence = turns.begin(false);
-            if shared.agent.require_model {
-                options.confirmed_steer = current_of(&options.replied, Named::Model).map(|model| {
-                    (
-                        turn,
-                        model.into(),
-                        current_of(&options.replied, Named::Effort).map(Into::into),
-                    )
-                });
-                if !options.steer_matches(turn) {
-                    options.confirmed_steer = None;
-                }
-            }
-            shared.reopen_permission_scope();
-            shared.resume_forms();
-            let start = Inbound::Cmd(Cmd::StartTurn {
-                turn,
-                content: (input.meta.echo(), input.content),
-                echo,
-                attribution: options.capture_turn(turn),
-                model_notice: model_notice.map(Box::new),
-            });
-            self.refused.start_turn(sequence, || {
-                permit.send(start);
-            });
-            if shared.guard.is_some() {
-                if !shared.publish_prompt(sequence, sequence, prompt) {
-                    options.confirmed_steer = None;
-                    if let Some(observe) = model_hook {
-                        observe(TurnModelEvent::DispatchFailed);
+            let sequence = turns.next_sequence;
+            self.refused.publish_start(sequence, || {
+                shared.publish_prompt(sequence, sequence, prompt)?;
+                shared.turn_reserved.store(true, Ordering::Release);
+                turns.begin(false);
+                if shared.agent.require_model {
+                    options.confirmed_steer =
+                        current_of(&options.replied, Named::Model).map(|model| {
+                            (
+                                turn,
+                                model.into(),
+                                current_of(&options.replied, Named::Effort).map(Into::into),
+                            )
+                        });
+                    if !options.steer_matches(turn) {
+                        options.confirmed_steer = None;
                     }
                 }
-            } else {
-                // Register the reply callback before publishing the prompt so
-                // messages after the reply enter the inbox in wire order.
-                let key = PromptKey {
-                    route: shared.route_token.load(Ordering::Acquire),
-                    turn: sequence,
-                    sequence,
-                };
-                let published = send_tracked_prompt(
-                    shared.prepare_prompt(key, prompt),
-                    Arc::clone(&shared.conn.router),
-                    &shared.conn.prompts,
-                    &shared.acp_id,
-                    key,
-                );
-                if let Err(error) = published {
-                    tracing::debug!(%error, "prompt reply not tracked");
-                }
-            }
+                shared.reopen_permission_scope();
+                shared.resume_forms();
+                let start = Inbound::Cmd(Cmd::StartTurn {
+                    turn,
+                    content: (input.meta.echo(), input.content),
+                    echo,
+                    attribution: options.capture_turn(turn),
+                    model_notice: model_notice.map(Box::new),
+                });
+                permit.send(start);
+                Ok::<_, HarnessError>(())
+            })?;
             drop(dispatch);
             Ok(())
         });
@@ -5700,10 +5749,13 @@ impl HarnessSession for AcpSession {
         }
         let edit = edit.map_or_else(|| self.reserve_mode_edit(mode), Ok)?;
         let _unsent = UnsentEdit(self, edit);
-        let _work = self.shared.conn.router.begin_work()?;
-        let result = self.apply_permission_mode(mode, Some(edit)).await;
+        let result = match self.shared.conn.router.begin_work() {
+            Ok(_work) => self.apply_permission_mode(mode, edit).await,
+            Err(error) => Err(error),
+        };
         if result.is_err() {
             self.shared.turns.lock().withdraw();
+            self.refused.wake.notify_one();
         }
         result
     }
@@ -6008,7 +6060,7 @@ struct Actor {
     out: Output,
     /// Prompts sent for inputs the daemon gave an echo id, by sequence,
     /// until the agent's response to each (see `await_response`).
-    awaiting_response: Vec<(u64, ItemId)>,
+    awaiting_response: Vec<(u64, ItemId, Option<TurnId>)>,
     local_ends: HashSet<TurnId>,
     tuning: Tuning,
     cancel_deadline: Option<Instant>,
@@ -6796,6 +6848,7 @@ impl Actor {
                 mode,
                 id,
                 result,
+                ticket,
                 reply,
                 edit,
             } => {
@@ -6812,6 +6865,9 @@ impl Actor {
                 match settled {
                     ModeSettled::Stale => return self.then_flush().await,
                     ModeSettled::Applied { waited } => {
+                        if !waited && ticket.is_some() {
+                            self.shared.options.lock().confirmed_steer = None;
+                        }
                         self.shared.modes.lock().confirmed = Some(id);
                         self.report_mode(mode);
                         if !waited {
@@ -6840,7 +6896,9 @@ impl Actor {
                         // Tell the daemon what the agent is really in (the
                         // same fail-closed rule as for its own reports).
                         let current = self.shared.modes.lock().current.clone();
-                        if let Some(actual) = self.mode_to_report(current.as_deref()) {
+                        if (ticket.is_none() || current.is_some())
+                            && let Some(actual) = self.mode_to_report(current.as_deref())
+                        {
                             self.reported_mode = Some(actual);
                             self.pending_mode = Some(actual);
                             self.shared.record_mode(actual);
@@ -6952,25 +7010,22 @@ impl Actor {
                 let _ = reply.send(Err(error));
                 return Flow::Continue;
             }
-            self.shared.turn_reserved.store(true, Ordering::Release);
-            let key = PromptKey {
-                route: self.shared.route_token.load(Ordering::Acquire),
-                turn: turns.next_sequence,
-                sequence: turns.next_sequence,
-            };
-            let ledger = &self.shared.conn.prompts;
-            ledger.sent(&self.shared.acp_id.0, key);
-            if reply.send(Ok(())).is_err() {
-                ledger.settled(&self.shared.acp_id.0, key);
-                self.shared.turn_reserved.store(false, Ordering::Release);
+            if reply.is_closed() {
                 return Flow::Continue;
             }
-            let sequence = turns.begin(true);
+            let sequence = turns.next_sequence;
+            if let Err(error) = self.refused.publish_start(sequence, || {
+                self.shared.publish_prompt(sequence, sequence, prompt)
+            }) {
+                let _ = reply.send(Err(error));
+                return Flow::Continue;
+            }
+            self.shared.turn_reserved.store(true, Ordering::Release);
+            turns.begin(true);
             self.shared.reopen_permission_scope();
-            self.refused.start_turn(sequence, || {});
             self.shared.resume_forms();
             self.compact_deadline = Some(Instant::now() + self.tuning.compact_timeout);
-            self.shared.publish_prompt(sequence, sequence, prompt);
+            let _ = reply.send(Ok(()));
             options.capture_turn(turn)
         };
         self.start_turn(
@@ -7014,7 +7069,7 @@ impl Actor {
             .as_ref()
             .map(|active| active.first_sequence);
         if let Some(first) = first {
-            self.await_response(first, content.0);
+            self.await_response(first, content.0, None);
         }
         self.record_prompt(turn, content);
         if let Some(notice) = model_notice {
@@ -7070,31 +7125,37 @@ impl Actor {
                     return;
                 }
             };
-            if reply.send(Ok(())).is_err() {
+            if reply.is_closed() {
+                return;
+            }
+            if let Err(error) = self.shared.publish_prompt(first_sequence, sequence, prompt) {
+                let _ = reply.send(Err(error));
                 return;
             }
             active.outstanding += 1;
             turns.next_sequence += 1;
-            self.shared.publish_prompt(first_sequence, sequence, prompt);
+            let _ = reply.send(Ok(()));
             (turn, sequence)
         };
         let (turn, sequence) = turn;
         self.norm.expect_echo(echo);
-        self.await_response(sequence, content.0);
-        self.record_prompt(turn, content);
+        let steer = self.shared.native_steer.then_some(turn);
+        let id = content.0.or_else(|| steer.map(|_| ItemId::new()));
+        self.await_response(sequence, id, steer);
+        self.record_prompt(turn, (id, content.1));
     }
 
     /// Waits for the agent's response to the prompt sent as `sequence`,
     /// for an input the daemon gave an echo id: only that response proves
     /// the agent took it (the prompt being queued or published does not).
-    fn await_response(&mut self, sequence: u64, echo: Option<ItemId>) {
+    fn await_response(&mut self, sequence: u64, echo: Option<ItemId>, steer: Option<TurnId>) {
         let Some(echo) = echo else {
             return;
         };
         if self.awaiting_response.len() == MAX_AWAITING_RESPONSE {
             self.awaiting_response.remove(0);
         }
-        self.awaiting_response.push((sequence, echo));
+        self.awaiting_response.push((sequence, echo, steer));
     }
 
     fn record_interrupt(&mut self, first_sequence: u64) -> bool {
@@ -7746,6 +7807,27 @@ impl Actor {
         }
     }
 
+    fn note_steer(&mut self, turn: TurnId, echo: ItemId, disposition: &str) {
+        self.out.push(EventKind::ItemUpserted {
+            item: Item {
+                id: ItemId::new(),
+                turn: Some(turn),
+                native_id: None,
+                parent: None,
+                order: None,
+                created_at: None,
+                source: None,
+                body: ItemBody::Notice(Notice {
+                    severity: Severity::Warning,
+                    code: format!("acp_steer_{disposition}").into(),
+                    message: format!("Steer input {echo}: delivery {disposition}."),
+                    limit: None,
+                    compaction: None,
+                }),
+            },
+        });
+    }
+
     async fn on_prompt_done(
         &mut self,
         first_sequence: u64,
@@ -7756,44 +7838,50 @@ impl Actor {
         // The agent's response to that very prompt: it consumed the input
         // sent as `sequence`. An error, or a response that says the prompt
         // was cancelled, is not consumption.
+        let consumed =
+            matches!(&result, Ok(reply) if reply.stop_reason != acp::StopReason::Cancelled);
+        let lost = prompt_transport_lost(&result);
         if let Some(at) = self
             .awaiting_response
             .iter()
-            .position(|(waiting, _)| *waiting == sequence)
+            .position(|(waiting, ..)| *waiting == sequence)
         {
-            let (_, echo) = self.awaiting_response.remove(at);
-            let consumed = matches!(
-                &result,
-                Ok(response) if response.stop_reason != acp::StopReason::Cancelled
-            );
-            let settled = HarnessEvent::InputSettled {
-                echo,
-                item: consumed.then_some(echo),
-            };
-            if self.sink.send(settled).await.is_err() {
-                return Flow::SinkGone;
+            let (_, echo, steer) = self.awaiting_response.remove(at);
+            if let Some(turn) = steer
+                && !consumed
+            {
+                self.note_steer(
+                    turn,
+                    echo,
+                    if lost {
+                        "unknown"
+                    } else if result.is_ok() {
+                        "cancelled"
+                    } else {
+                        "rejected"
+                    },
+                );
+            }
+            if steer.is_none() || !lost {
+                self.out.raw.push(HarnessEvent::InputSettled {
+                    echo,
+                    item: consumed.then_some(echo),
+                });
             }
         }
         let Some(turn) = self.norm.turn() else {
-            return Flow::Continue;
+            return self.then_flush().await;
         };
-        let Some((last_sequence, result, terminal_reply)) = ({
+        let terminal = (|| {
             let mut turns = self.shared.turns.lock();
             let next = turns.next_sequence;
-            let Some(active) = turns
+            let active = turns
                 .active
                 .as_mut()
-                .filter(|active| active.first_sequence == first_sequence)
-            else {
-                return Flow::Continue;
-            };
+                .filter(|active| active.first_sequence == first_sequence)?;
             active.outstanding -= 1;
-            if self.shared.native_steer
-                && sequence != first_sequence
-                && result.is_err()
-                && !prompt_transport_lost(&result)
-            {
-                active.rejected_steers.push(sequence);
+            if self.shared.native_steer && sequence != first_sequence && !consumed && !lost {
+                active.dead_steers.push(sequence);
             } else if active
                 .latest_reply
                 .as_ref()
@@ -7806,15 +7894,15 @@ impl Actor {
                     .latest_reply
                     .as_ref()
                     .is_some_and(|(last, _, answered)| {
-                        *answered
-                            && (last + 1..next).all(|seq| active.rejected_steers.contains(&seq))
+                        *answered && active.latest_live(*last, next)
                     });
             if active.outstanding != 0 && !latest_native_reply {
-                return Flow::Continue;
+                return None;
             }
             active.latest_reply.take()
-        }) else {
-            return Flow::Continue;
+        })();
+        let Some((last_sequence, result, terminal_reply)) = terminal else {
+            return self.then_flush().await;
         };
         // Let the loss notification report the exit status, stderr tail or
         // clean shutdown instead of replacing it with a prompt error.
@@ -8252,6 +8340,11 @@ impl Actor {
         // later step may block on that sink.
         emit &= drained;
         if process && emit {
+            for (_, echo, steer) in std::mem::take(&mut self.awaiting_response) {
+                if let Some(turn) = steer {
+                    self.note_steer(turn, echo, "unknown");
+                }
+            }
             emit = tokio::time::timeout_at(deadline, self.flush())
                 .await
                 .unwrap_or(false);
@@ -8620,8 +8713,10 @@ mod tests {
             automatic: true,
             ..TurnState::default()
         };
-        let older = turns.send_mode_edit(None);
-        let newer = turns.send_mode_edit(None);
+        let older = ModeEditId(turns.register_mode_edit());
+        let older = turns.send_mode_edit(older).unwrap();
+        let newer = ModeEditId(turns.register_mode_edit());
+        let newer = turns.send_mode_edit(newer).unwrap();
         let (reply, mut waiter) = oneshot::channel();
         let settled = turns.settle_mode_edit(older, false, Ok(()), Some(reply));
         assert_eq!(settled, ModeSettled::Stale);

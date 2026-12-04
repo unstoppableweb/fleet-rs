@@ -195,7 +195,9 @@ impl Peer {
             }));
         });
         if shared.guard.is_some() {
-            assert!(shared.publish_prompt(self.sequence, self.sequence, Vec::new()));
+            shared
+                .publish_prompt(self.sequence, self.sequence, Vec::new())
+                .unwrap();
         }
     }
 
@@ -1760,6 +1762,9 @@ async fn permission_during_compaction_does_not_treat_deferred_flush_as_shown() {
             .unwrap()
             .unwrap()
             .unwrap();
+        let compact = peer.message().await;
+        assert_eq!(compact["method"], "session/prompt");
+        assert_eq!(compact["params"]["prompt"][0]["text"], "/compact");
         assert!(matches!(
             peer.event().await,
             HarnessEvent::Event(EventKind::TurnStarted { .. })

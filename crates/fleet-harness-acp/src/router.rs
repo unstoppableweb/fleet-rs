@@ -362,6 +362,18 @@ impl RefusalBatch {
 }
 
 impl Refused {
+    pub(crate) fn publish_start<E>(
+        &self,
+        generation: u64,
+        publish: impl FnOnce() -> Result<(), E>,
+    ) -> Result<(), E> {
+        let mut state = self.state.lock();
+        publish()?;
+        state.prompt_generation = Some(generation);
+        Ok(())
+    }
+
+    #[cfg(test)]
     pub(crate) fn start_turn(&self, generation: u64, queue_start: impl FnOnce()) {
         let mut state = self.state.lock();
         state.prompt_generation = Some(generation);
@@ -505,22 +517,20 @@ impl Refused {
     }
 
     fn send(&self, permit: mpsc::Permit<'_, Inbound>, mut msg: Inbound, route: u64) {
-        let _order = match &mut msg {
+        let mut state = self.state.lock();
+        match &mut msg {
             Inbound::PromptDone {
                 origin_route,
                 first_sequence,
                 ..
             } if *origin_route == route => {
-                let mut state = self.state.lock();
                 let preceding = std::mem::take(&mut state.open);
                 state.before_prompt_done.push_back(preceding);
                 state
                     .watches
                     .retain(|(generation, _)| *generation != Some(*first_sequence));
-                Some(state)
             }
             Inbound::Permission(request, responder, _) => {
-                let mut state = self.state.lock();
                 if self.track_permission_owners {
                     request.first_generation = state.note_tool(request.watch.tool.0.as_ref(), true);
                 } else {
@@ -531,7 +541,6 @@ impl Refused {
                         .watches
                         .push((generation, Arc::downgrade(&request.watch)));
                 }
-                Some(state)
             }
             Inbound::Update(update)
                 if self.track_permission_owners
@@ -541,12 +550,10 @@ impl Refused {
                     )
                     && let Some(tool) = update["toolCallId"].as_str() =>
             {
-                let mut state = self.state.lock();
                 state.note_tool(tool, false);
-                Some(state)
             }
-            _ => None,
-        };
+            _ => {}
+        }
         permit.send(msg);
     }
 

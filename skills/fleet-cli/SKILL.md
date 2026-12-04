@@ -1317,7 +1317,9 @@ fleet session deny <ses> <req>                       # keep planning, send nothi
   agent before its next turn. On Codex and ACP agents, any raise restarts the agent
   before its next turn (pooled processes are split by mode). A requested lowering withdraws automatic approval before any refusal.
   Fleet refuses mode changes while Antigravity prompts overlap or an earlier prompt is still pending after the turn ends.
-  Fleet keeps the native mode and does not queue the change. Retry after all prompts settle.
+  If Fleet refuses before it sends the change, the native mode stays in force.
+  After a sent change times out, Fleet treats the native mode as unknown and keeps automatic approval off until the agent replies.
+  Fleet does not queue a retry. Retry after all prompts and sent mode requests settle.
   A session that cannot restart yet (live delegates or background
   work) keeps the lower mode, and the raise applies once it can restart. An ACP agent
   that raises itself (its own plan tool, such as `ExitPlanMode`), or that refuses a
