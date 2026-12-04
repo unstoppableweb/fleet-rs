@@ -506,17 +506,17 @@ impl Env {
                     if let Some(origin) = origin {
                         self.check_harness_launch(&live.row.lock().harness, origin)?;
                     }
+                    let mode_edit = patch
+                        .permission_mode
+                        .map(|mode| live.mode_edit_pending(mode))
+                        .transpose()?;
                     let edited = live
                         .call_then(
                             |reply| {
                                 Command::Edit(Box::new(EditCmd {
                                     patch: patch.clone(),
                                     guard: guard.clone(),
-                                    // Received now: no automatic allow until
-                                    // the actor applied the mode.
-                                    mode_edit: patch
-                                        .permission_mode
-                                        .map(|mode| live.mode_edit_pending(mode)),
+                                    mode_edit,
                                     reply,
                                 }))
                             },

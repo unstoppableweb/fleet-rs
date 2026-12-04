@@ -147,7 +147,7 @@ project   a repository fleet knows (it keeps its own bare mirror)
   revision before sending. A refused send has no started-turn JSON.
   An agent cannot change or reset the held settings. A restart keeps the hold.
   If the agent never answers, its process must exit or be restarted first. Such a
-  session takes no mid-turn steer (send the message again when the turn ends), and its
+  session takes no steer while the hold applies, and its
   compaction is refused while a change that needs a restart is pending),
   and `fake` (a scripted echo agent, see "Practising safely"). `fleet harnesses` lists what this daemon
   can run, with models and reasoning efforts; `fleet harnesses show <harness>` details
@@ -465,8 +465,10 @@ is invalid. A pending accepted turn counts as running even before its first even
 Steering is opt-in. Plain send still refuses an active turn (`Conflict`, exit 1).
 `fleet session steer <ses> <text|-> [--attach PATH] [--json]` injects guidance into
 that turn and reports `status: "steered"` when accepted. Claude, Codex and
-ACP agents with steering support it. The Antigravity preset's model guard
-refuses it: send the message again when the turn ends.
+ACP agents with steering support it. On agy 1.5.0 or newer, Antigravity accepts the message
+without interrupting the running turn. Older versions do not accept a steer.
+After the turn ends, a new send waits up to four seconds for an earlier prompt reply.
+Without that reply, Fleet refuses the send and does not cancel the earlier prompt.
 ACP agents without steering return `Unsupported` (exit 5).
 For Antigravity ACP, a raw `/compact` prompt or steer is refused with
 `Unsupported` after earlier session, capability, attachment (when present),
@@ -889,8 +891,7 @@ delegate reports it missed in front, marked `[delegate update]`; one that cannot
 refused with the reason). Without `--wait` it prints the accepted turn id. On a **running**
 session it fails with a Conflict (never queued), with a hint to use
 `fleet session steer <ses> -` or `fleet session send <ses> - --steer`.
-Claude, Codex and ACP agents with steering can steer (not the Antigravity
-preset: its model guard refuses a steer). For the others, interrupt or wait.
+Claude, Codex and ACP agents with steering can steer. Antigravity requires agy 1.5.0 or newer.
 
 If you send to an idle delegate that is waiting and its tree has no free slot,
 Fleet queues the send instead of starting a turn. It prints `queued`, the turn
@@ -1314,8 +1315,9 @@ fleet session deny <ses> <req>                       # keep planning, send nothi
   permission mode. Unlike `--model`, it reaches a live agent **at once**, even mid-turn
   (Codex: from its next turn). `full-access` on a session not created in it restarts the
   agent before its next turn. On Codex and ACP agents, any raise restarts the agent
-  before its next turn (pooled processes are split by mode). A lowering still reaches
-  the agent at once. A session that cannot restart yet (live delegates or background
+  before its next turn (pooled processes are split by mode). A lowering applies at once.
+  Fleet refuses a lowering while Antigravity prompts overlap; retry after their replies.
+  A session that cannot restart yet (live delegates or background
   work) keeps the lower mode, and the raise applies once it can restart. An ACP agent
   that raises itself (its own plan tool, such as `ExitPlanMode`), or that refuses a
   switch to plan, stays in place, and its autonomy toward other sessions stays at the

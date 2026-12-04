@@ -4393,6 +4393,19 @@ fn harnesses_lists_the_registered_drivers() {
         .find(|h| h["kind"] == "fake")
         .unwrap();
     assert_eq!(fake["capabilities"]["in_band_tools"], true);
+    let acp = json
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|harness| harness["kind"] == "acp")
+        .unwrap();
+    let antigravity = acp["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|agent| agent["id"] == "antigravity")
+        .unwrap();
+    assert_eq!(antigravity["capabilities"]["steer_mid_turn"], false);
 
     let table = fleet.ok(&["harnesses"]);
     assert!(table.starts_with("HARNESS"), "{table}");

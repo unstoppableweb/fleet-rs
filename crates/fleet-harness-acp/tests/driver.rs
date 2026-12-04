@@ -5551,7 +5551,9 @@ fn agy_spec(mode: PermissionMode) -> SessionSpec {
 }
 
 fn phase04_agent() -> AcpAgentConfig {
-    phase04_agent_with_command(MOCK)
+    let mut agent = phase04_agent_with_command(MOCK);
+    agent.antigravity_preset = None;
+    agent
 }
 
 fn phase04_agent_with_command(command: &str) -> AcpAgentConfig {
@@ -5563,8 +5565,7 @@ fn phase04_agent_with_command(command: &str) -> AcpAgentConfig {
         false,
     );
     agent.min_version = None;
-    // The steer and compaction mechanics of phase 04, without the model guard
-    // (a guarded session takes no steer and needs a confirmed model).
+    // Exercise the overlap mechanics independently of model confirmation.
     agent.require_model = false;
     agent
         .with_test_request_window(16, 64 * 1024)
@@ -5572,9 +5573,11 @@ fn phase04_agent_with_command(command: &str) -> AcpAgentConfig {
 }
 
 fn agy_effort_mock() -> AcpAgentConfig {
-    let mut agent = phase04_agent();
+    let mut agent = phase04_agent_with_command(MOCK);
     agent.require_model = true;
-    agent.env("MOCK_MODELS", "1")
+    agent
+        .env("MOCK_MODELS", "1")
+        .env("MOCK_AGENT_NAME", "Antigravity ACP Server")
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -5740,7 +5743,7 @@ fn assert_steer_result(events: &[EventKind], turn: TurnId, expected: &TurnOutcom
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn phase04_steer_keeps_one_turn_with_total_usage() {
-    let (driver, _sup) = driver(vec![phase04_agent()]);
+    let (driver, _sup) = driver(vec![agy_effort_mock().env("MOCK_AGENT_VERSION", "1.5.0")]);
     let (session, mut stream) = open(&driver, fleet_harness_acp::ANTIGRAVITY_ID).await;
     let turn = TurnId::new();
     session
@@ -5748,6 +5751,12 @@ async fn phase04_steer_keeps_one_turn_with_total_usage() {
         .await
         .unwrap();
     wait_for_delta(&mut stream, "first prompt running").await;
+    let edit = session.begin_mode_edit(PermissionMode::Ask).unwrap();
+    let refused = session
+        .steer(TurnInput::text("before the edit settles"))
+        .await;
+    session.end_mode_edit(edit);
+    assert!(refused.is_err());
     session.steer(TurnInput::text("steer-next")).await.unwrap();
     let events = until_turn_end(&mut stream).await;
     assert!(
@@ -5763,6 +5772,284 @@ async fn phase04_steer_keeps_one_turn_with_total_usage() {
     assert_eq!(user_texts(&events), ["steer-next"]);
     assert_steer_result(&events, turn, &TurnOutcome::Completed);
     assert_quiet(&mut stream).await;
+    driver.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn guarded_steer_uses_the_version_from_initialize() {
+    for (version, guarded, foreign, enabled) in [
+        ("1.4.9", true, false, false),
+        ("unknown", true, false, false),
+        ("1.5.bad", true, false, false),
+        ("1.5.13", true, true, false),
+        ("1.4.9", false, false, false),
+        ("1.5.13", false, false, true),
+        ("1.5.13", true, false, true),
+    ] {
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let mut agent = agy_effort_mock()
+            .env("MOCK_AGENT_VERSION", version)
+            .env("MOCK_LOG", log.path().display().to_string());
+        agent.require_model = guarded;
+        if foreign {
+            agent = agent.env("MOCK_AGENT_NAME", "other agent");
+        }
+        let (driver, _sup) = driver(vec![agent]);
+        let id = fleet_harness_acp::ANTIGRAVITY_ID;
+        assert!(!driver.capabilities(Some(id)).steer_mid_turn);
+        let (session, mut stream) = open(&driver, id).await;
+        loop {
+            if let HarnessEvent::Capabilities(caps) = recv(&mut stream).await {
+                assert_eq!(caps.steer_mid_turn, enabled, "{version}");
+                break;
+            }
+        }
+        assert_eq!(
+            driver.capabilities(Some(id)).steer_mid_turn,
+            enabled,
+            "{version}"
+        );
+        session
+            .start_turn(TurnId::new(), TurnInput::text("steer-hold-first"))
+            .await
+            .unwrap();
+        let native = session.native_ref().id.unwrap();
+        wait_for_log(&log, &format!("prompt {native}: steer-hold-first")).await;
+        assert_eq!(
+            session.steer(TurnInput::text("steer-hold")).await.is_ok(),
+            enabled,
+            "{version}"
+        );
+        session.interrupt().await.unwrap();
+        until_turn_end(&mut stream).await;
+        driver.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn guarded_steer_latest_reply_ends_the_turn_before_settings_can_change() {
+    check_latest_steer_reply("usage").await;
+}
+
+async fn check_latest_steer_reply(prompt: &str) {
+    use tokio::io::AsyncWriteExt as _;
+
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let gate = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let agent = agy_effort_mock()
+        .env("MOCK_AGENT_VERSION", "1.5.0")
+        .env("MOCK_MODES", "1")
+        .env("MOCK_LOG", log.path().display().to_string())
+        .env(
+            "MOCK_LATE_PROMPT_GATE",
+            gate.local_addr().unwrap().to_string(),
+        );
+    let (driver, _sup) = driver(vec![agent]);
+    let (session, mut stream) = open(&driver, fleet_harness_acp::ANTIGRAVITY_ID).await;
+    let turn = TurnId::new();
+    session
+        .start_turn(turn, TurnInput::text("late-reply"))
+        .await
+        .unwrap();
+    session.steer(TurnInput::text(prompt)).await.unwrap();
+    let end = authoritative_end(&mut stream, turn).await;
+    match prompt {
+        "failpath" => assert!(matches!(
+            end,
+            EventKind::TurnEnded {
+                outcome: TurnOutcome::Failed { .. },
+                usage: None,
+                ..
+            }
+        )),
+        "cancelled-reply" => assert!(matches!(
+            end,
+            EventKind::TurnEnded {
+                outcome: TurnOutcome::Interrupted,
+                usage: None,
+                ..
+            }
+        )),
+        _ => assert_steer_result(&[end], turn, &TurnOutcome::Completed),
+    }
+    let before = sets(&log, "model");
+    let send = session.start_turn(TurnId::new(), TurnInput::text("too soon"));
+    if prompt == "usage" {
+        assert!(send.await.unwrap_err().to_string().contains("superseded"));
+    } else {
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), send)
+                .await
+                .is_err()
+        );
+    }
+    assert!(!log_text(&log).contains("too soon"));
+    assert!(session.steer(TurnInput::text("too late")).await.is_err());
+    let deferred = session.set_permission_mode(PermissionMode::Plan).await;
+    assert!(
+        matches!(deferred, Err(HarnessError::Unavailable(ref reason)) if reason.contains("settle")),
+        "{deferred:?}"
+    );
+    assert!(!log_text(&log).contains("set_mode plan"));
+    let mut choice = std::pin::pin!(session.choose_settings(Some("smart".into()), None));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut choice)
+            .await
+            .is_err()
+    );
+    assert_eq!(sets(&log, "model"), before);
+    let (mut release, _) = gate.accept().await.unwrap();
+    release.write_u8(1).await.unwrap();
+    choice.await.unwrap();
+    assert!(log_text(&log).contains("late permission cancelled"));
+    assert_eq!(sets(&log, "model"), before + 1);
+    session
+        .set_permission_mode(PermissionMode::Plan)
+        .await
+        .unwrap();
+    assert!(log_text(&log).contains("set_mode plan"));
+    let next = TurnId::new();
+    session
+        .start_turn(next, TurnInput::text("pong"))
+        .await
+        .unwrap();
+    authoritative_end(&mut stream, next).await;
+    driver.shutdown().await;
+}
+
+async fn authoritative_end(stream: &mut EventStream, expected: TurnId) -> EventKind {
+    loop {
+        match recv(stream).await {
+            HarnessEvent::Event(end @ EventKind::TurnEnded { turn, .. }) => {
+                assert_eq!(turn, expected);
+                return end;
+            }
+            HarnessEvent::LocalTurnEnd { .. } => {
+                panic!("the reply did not release the charged turn")
+            }
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn guarded_steer_terminal_replies_release_the_turn() {
+    for prompt in ["failpath", "cancelled-reply"] {
+        check_latest_steer_reply(prompt).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn guarded_steer_full_access_answers_in_the_running_turn() {
+    let agent = agy_effort_mock()
+        .env("MOCK_AGENT_VERSION", "1.5.0")
+        .env("MOCK_MODES", "1");
+    let (driver, _sup) = driver(vec![agent]);
+    let (session, mut stream) = open_spec(&driver, phase04_gate_full_access())
+        .await
+        .unwrap();
+    session
+        .start_turn(TurnId::new(), TurnInput::text("steer-first"))
+        .await
+        .unwrap();
+    wait_for_delta(&mut stream, "first prompt running").await;
+    session.steer(TurnInput::text("steer-hold")).await.unwrap();
+    assert!(session.try_begin_mode_edit(PermissionMode::Plan).is_err());
+    assert!(matches!(
+        session.set_permission_mode(PermissionMode::Plan).await,
+        Err(HarnessError::Unavailable(_))
+    ));
+    session.steer(TurnInput::text("ask")).await.unwrap();
+    let events = until_turn_end(&mut stream).await;
+    assert!(
+        assistant_texts(&events)
+            .iter()
+            .any(|text| text == "allowed"),
+        "{:?}",
+        assistant_texts(&events)
+    );
+    driver.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn guarded_steer_preserves_an_open_approval() {
+    let agent = agy_effort_mock().env("MOCK_AGENT_VERSION", "1.5.0");
+    let (driver, _sup) = driver(vec![agent]);
+    let (session, mut stream) = open(&driver, fleet_harness_acp::ANTIGRAVITY_ID).await;
+    let turn = TurnId::new();
+    session
+        .start_turn(turn, TurnInput::text("ask"))
+        .await
+        .unwrap();
+    let request = approval(&mut stream).await;
+    session
+        .steer(TurnInput::text("steer-hold-first"))
+        .await
+        .unwrap();
+    let option = &request.options[0];
+    let decision = Decision::Selected {
+        option: option.id.clone(),
+        effect: option.effect,
+        message: None,
+    };
+    assert_eq!(
+        session
+            .respond_with_outcome(request.id, decision.clone(), None)
+            .await
+            .unwrap(),
+        decision
+    );
+    wait_for_delta(&mut stream, "allowed").await;
+    session.interrupt().await.unwrap();
+    authoritative_end(&mut stream, turn).await;
+    driver.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn guarded_steer_mode_lowering_applies_during_a_prompt() {
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let agent = agy_effort_mock()
+        .env("MOCK_AGENT_VERSION", "1.5.0")
+        .env("MOCK_MODES", "1")
+        .env("MOCK_LOG", log.path().display().to_string());
+    let (driver, _sup) = driver(vec![agent]);
+    let (session, mut stream) = open_spec(&driver, phase04_gate_full_access())
+        .await
+        .unwrap();
+    session
+        .start_turn(TurnId::new(), TurnInput::text("steer-hold-first"))
+        .await
+        .unwrap();
+    session
+        .set_permission_mode(PermissionMode::Plan)
+        .await
+        .unwrap();
+    assert!(log_text(&log).contains("set_mode plan"));
+    session.interrupt().await.unwrap();
+    until_turn_end(&mut stream).await;
+    driver.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn guarded_steer_refuses_a_changed_effort() {
+    let agent = agy_effort_mock()
+        .env("MOCK_AGENT_VERSION", "1.5.0")
+        .env("MOCK_EFFORTS", "1")
+        .env("MOCK_STEER_DRIFT", "1");
+    let (driver, _sup) = driver(vec![agent]);
+    let (session, mut stream) = open(&driver, fleet_harness_acp::ANTIGRAVITY_ID).await;
+    session
+        .start_turn(TurnId::new(), TurnInput::text("steer-first"))
+        .await
+        .unwrap();
+    wait_for_delta(&mut stream, "first prompt running").await;
+    let refused = session
+        .steer(TurnInput::text("steer-next"))
+        .await
+        .unwrap_err();
+    assert!(refused.to_string().contains("settings"), "{refused}");
     driver.shutdown().await;
 }
 
@@ -6161,27 +6448,47 @@ async fn phase04_review_compact_checks_a_queued_replacement_list() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn phase04_review_bounds_the_number_of_prompts_in_a_turn() {
+    check_prompt_limit(true).await;
+    check_prompt_limit(false).await;
+}
+
+async fn check_prompt_limit(guarded: bool) {
     let log = tempfile::NamedTempFile::new().unwrap();
-    let agent = phase04_agent().env("MOCK_LOG", log.path().display().to_string());
+    let mut agent = agy_effort_mock()
+        .env("MOCK_AGENT_VERSION", "1.5.0")
+        .env("MOCK_LOG", log.path().display().to_string());
+    agent.require_model = guarded;
     let (driver, _sup) = driver(vec![agent]);
     let (session, mut stream) = open(&driver, fleet_harness_acp::ANTIGRAVITY_ID).await;
+    let turn = TurnId::new();
     session
-        .start_turn(TurnId::new(), TurnInput::text("steer-hold-first"))
+        .start_turn(turn, TurnInput::text("steer-hold-first"))
         .await
         .unwrap();
     let id = session.native_ref().id.unwrap();
     wait_for_log(&log, &format!("prompt {id}: steer-hold-first")).await;
+    {
+        let mut choice = std::pin::pin!(session.choose_settings(Some("smart".into()), None));
+        assert!(futures::poll!(&mut choice).is_pending());
+        let refused = session.steer(TurnInput::text("blocked steer")).await;
+        assert!(
+            matches!(refused, Err(HarnessError::Unavailable(_))),
+            "{refused:?}"
+        );
+    }
     for _ in 0..7 {
         session.steer(TurnInput::text("steer-hold")).await.unwrap();
     }
+    assert!(session.try_begin_mode_edit(PermissionMode::Plan).is_err());
     let refused = session.steer(TurnInput::text("steer-hold")).await;
     assert!(
         matches!(refused, Err(HarnessError::Unavailable(ref message)) if message.contains("8 prompts")),
         "{refused:?}"
     );
     session.interrupt().await.unwrap();
-    let events = until_turn_end(&mut stream).await;
-    assert_eq!(outcome(&events), &TurnOutcome::Interrupted);
+    let end = authoritative_end(&mut stream, turn).await;
+    assert_eq!(outcome(&[end]), &TurnOutcome::Interrupted);
+    assert!(!log_text(&log).contains("blocked steer"));
     assert_quiet(&mut stream).await;
     driver.shutdown().await;
 }
@@ -6660,8 +6967,17 @@ async fn phase04_gate_reattach_disowns_late_permission() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn phase04_gate_close_snapshot_marks_outstanding_prompt() {
+    check_outstanding_close(phase04_agent(), CloseMode::Park).await;
+    check_outstanding_close(
+        agy_effort_mock().env("MOCK_AGENT_VERSION", "1.5.0"),
+        CloseMode::Stop,
+    )
+    .await;
+}
+
+async fn check_outstanding_close(agent: AcpAgentConfig, mode: CloseMode) {
     let log = tempfile::NamedTempFile::new().unwrap();
-    let agent = phase04_agent().env("MOCK_LOG", log.path().display().to_string());
+    let agent = agent.env("MOCK_LOG", log.path().display().to_string());
     let (driver, _sup) = driver(vec![agent]);
     let (session, mut stream) = open(&driver, fleet_harness_acp::ANTIGRAVITY_ID).await;
     let id = session.native_ref().id.unwrap();
@@ -6671,15 +6987,26 @@ async fn phase04_gate_close_snapshot_marks_outstanding_prompt() {
         .await
         .unwrap();
     wait_for_log(&log, &format!("prompt {id}: late-reply")).await;
-    let snapshot = session.close(CloseMode::Park).await.unwrap();
+    if mode == CloseMode::Stop {
+        session
+            .steer(TurnInput::text("late-reply-without-permission"))
+            .await
+            .unwrap();
+        wait_for_log(&log, &format!("prompt {id}: late-reply-without-permission")).await;
+    }
+    let snapshot = session.close(mode).await.unwrap();
     assert!(
         !snapshot.extra["acp_compaction_unsettled"].is_null(),
         "close did not report outstanding work: {snapshot:?}"
     );
-    let mut local_end = false;
+    let mut ends = Vec::new();
     let exit = loop {
         match recv(&mut stream).await {
-            HarnessEvent::LocalTurnEnd { turn: id, .. } if id == turn => local_end = true,
+            HarnessEvent::LocalTurnEnd {
+                turn,
+                outcome,
+                usage,
+            } => ends.push((turn, outcome, usage)),
             HarnessEvent::Event(EventKind::TurnEnded { turn: id, .. }) if id == turn => {
                 panic!("expected a local end")
             }
@@ -6690,8 +7017,12 @@ async fn phase04_gate_close_snapshot_marks_outstanding_prompt() {
         }
     };
     driver.shutdown().await;
-    assert_eq!(exit, HarnessEvent::UnconfirmedExit { error: None });
-    assert!(local_end, "expected a local transcript end");
+    assert_eq!(ends, [(turn, TurnOutcome::Interrupted, None)]);
+    if mode == CloseMode::Stop {
+        assert_eq!(exit, HarnessEvent::Exited { error: None });
+    } else {
+        assert_eq!(exit, HarnessEvent::UnconfirmedExit { error: None });
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

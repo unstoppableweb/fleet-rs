@@ -3144,7 +3144,8 @@ that harness is gone or at its usage limit and costs no model call.
     with `initial_prompt_failed`. A raise above both the process's floor and the session's own
     mode is `Unsupported` in place, so the session restarts on a process for
     its new mode before its next turn. Any other change, a lowering on a
-    drained process included, applies in place at once. The ACP harness
+    drained process included, applies in place at once. Fleet refuses a lowering while
+    Antigravity prompts overlap; retry after their replies. The ACP harness
     counts the mode an agent reports when it opens like any later report.
     Thus on Codex and ACP a raise that fleet asks for, leaving plan mode
     included, is a restart. An ACP agent that switches itself higher (its own
@@ -6505,15 +6506,19 @@ the prompt.
 Agents without the capability keep their text fallback.
 
 ACP agents can opt in to steering with a concurrent `session/prompt`
-(`steer_by_prompt`). Fleet accepts up to eight prompts per turn, including
-the original. The actor admits steers in inbox order and refuses them after
-it handles the final prompt reply. The latest submitted prompt supplies the
+(`steer_by_prompt`). Antigravity accepts a steer without interrupting the running
+turn on agy 1.5.0 or newer and refuses it on older versions. Fleet accepts up to
+eight prompts per turn, including the original. The actor admits steers in inbox
+order and refuses them after it handles the final prompt reply. The latest submitted prompt supplies the
 outcome and cumulative usage, regardless of reply order. Steers do not split
-an open assistant message. The adapter consumes prompt echoes in send order.
+an open assistant message. Neither steer acceptance nor a `user_message_chunk`
+echo proves delivery. Only a successful, non-cancelled reply to that prompt proves delivery.
 An accepted interrupt immediately revokes pending approvals and sends one
 `session/cancel`. The actor ends a steered turn as interrupted when the
-replies arrive or the cancel grace expires. On grace expiry, the session
-releases the turn slot. Late replies cannot end a newer turn.
+replies arrive or the cancel grace expires.
+Late replies cannot end a newer turn.
+After an Antigravity turn ends, a new send waits up to four seconds for an earlier prompt reply.
+Without that reply, Fleet refuses the send and does not cancel the earlier prompt.
 The prompt-bound driver test waits for the mock to register the first prompt
 before steering. The mock shares that prompt's cancellation token with later
 prompts.
@@ -6523,9 +6528,8 @@ deciding whether to send `/compact`. Ordinary prompts and steers cannot send
 this command. The actor refuses compaction while an earlier prompt remains
 outstanding. The native reference carries unsettled state across reattach.
 A prompt settles on its own reply or confirmed exit of its agent process.
-For agents with either switch, the turn's permission policy applies only
-when exactly one outstanding prompt belongs to the active, uncancelled
-ordinary turn. The actor orders permission responses with prompt replies.
+Native Antigravity tool permissions use the active, uncancelled ordinary turn if all outstanding prompts belong to it.
+Other agents with either switch require exactly one prompt in that turn. The actor orders permission responses with prompt replies.
 The guard keeps the prompt ledger locked through the response commit. An
 answer must be claimed before it can commit. A deadline abandons an
 unclaimed answer. A claimed answer returns the decision sent, even if the
@@ -7564,16 +7568,16 @@ A process-free daemon config test checks that omitting `telemetry` adds
   without HTTP MCP gets neither on any session. The `antigravity` preset
   declares both before launch. The advertised `_meta` key is kept only up to 64 bytes.
 - **Known before launch:** `resume`, `mcp_http`, `model_select` (so the
-  model can change after open), `system_prompt`, `steer_mid_turn` and `compact`.
-  The preset also sets `require_model`. So an open `agy` session reports
-  `steer_mid_turn` false and refuses a steer (see *No mid-turn message*
-  below).
-  The preset enables both prompt switches above. Each active session uses
-  its own process. An idle process can be reused when its route is clear.
+  model can change after open), `system_prompt` and `compact`.
+  Fleet lists `steer` only after `initialize` reports agy 1.5.0 or newer.
+  The reply to the last prompt Fleet sent ends the Antigravity turn.
+  After that end, a superseded request still blocks new prompts and settings writes until it settles.
+  Fleet can change the permission mode while one prompt runs. It refuses the edit before changing the session if prompts overlap.
+  Each active session uses its own process. An idle process can be reused when its route is clear.
 - **Resume and model guard (phase 03).** A resume or load resets `agy` to
   its default model and effort (`gemini-4-neon`, `high`). The preset sets
   `AcpAgentConfig::require_model` on both the native and CLIProxyAPI-routed
-  presets: **apply and confirm before every prompt**.
+  presets: **apply and confirm before each new turn or compaction**.
   - *Standalone creation.* `fleet session new` and `fleet_session_create`
     accept a named effort for the built-in Antigravity preset before the route
     has a learned catalog. Fleet checks the model's levels when the route has
@@ -7617,11 +7621,8 @@ A process-free daemon config test checks that omitting `telemetry` adds
     create check, a model reply without an effort selector means no effort
     applies. The row clears its effort. This includes later model changes,
     forks and restores.
-  - *No mid-turn message.* A guarded session reports `steer_mid_turn`
-    false: a steer could not be confirmed when sent. The daemon refuses a
-    steer with `Unsupported` with `unsupported_feature: steer_mid_turn`. The harness also refuses
-    it (`HarnessError::Unavailable`) as a second guard. The caller must send the message again when the
-    turn ends; it is not kept.
+  - *Mid-turn message.* A steer uses the running turn's confirmed model and effort.
+    Fleet refuses it if settings change, a settings request is pending, or a model hold applies.
   - *Compaction.* Before a guarded compaction the daemon applies the row's
     current choice in place, so the compaction confirms it; a choice that
     needs a restart, or an effort reset the harness cannot make in place,

@@ -116,8 +116,8 @@ that the daemon is still saving the confirmed choice, wait for the save and retr
 The person does not need to choose again. An agent's
 `fleet_session_set` of the model or effort, a reset included, is refused then (`Conflict`). A
 restart keeps the refusal. If the agent never answers, its process must exit or be restarted
-before a choice can be confirmed. Such a session takes no mid-turn message (`steer: true` is
-refused): send it again when the turn ends. Its compaction is refused (`Conflict`) while a model
+before a choice can be confirmed. Fleet refuses a steer while the hold applies.
+Its compaction is refused (`Conflict`) while a model
 or effort change that needs a restart is pending: send a message first.
 
 ## Tracked worktree base
@@ -296,7 +296,7 @@ Create and change things:
   can replay a stored result. A session credential alone does not verify the caller.
 - `fleet_session_send` - send a message to an idle, parked or stopped (if it can resume) session; `wait` to get the reply; `attachments` to attach files by absolute path. `if_state` restricts delivery atomically; `steer: true` steers an active turn instead. A send from an agent (and a scheduled send an agent made) is not the user's: it does not reopen a stopped session (`Conflict`; use `fleet_session_resume`) and does not settle the target's open questions or plan.
   The first prompt and later sends use the same file checks. Protected stores cannot be attachments or local file references. Linux attachments must be on a supported data filesystem.
-- `fleet_session_steer` - inject guidance into the turn that is running now (Claude, Codex and ACP agents with steering; not the Antigravity preset, whose model guard refuses it: send the message again when the turn ends).
+- `fleet_session_steer` - inject guidance into the running turn without interrupting it. Antigravity accepts a steer on agy 1.5.0 or newer and refuses it on older versions.
 - `fleet_schedule_send` - send a message to a session later (`at` or `in_s`); it goes
   through `fleet_session_send`'s path when due. See "Scheduled sends".
 - `fleet_scheduled_sends`, `fleet_scheduled_send` - list scheduled sends (pending, or
@@ -673,8 +673,9 @@ refuses speed requests locally instead of silently ignoring them.
 reaches a live agent **at once**, even mid-turn (Codex: from its next turn).
 `full_access` on a session that was not created in it restarts the agent before its next
 turn. On Codex and ACP agents, **any raise** restarts the agent before its next turn
-(pooled processes are split by mode). A lowering still reaches the agent at once. A
-session that cannot restart yet (it has live delegates or background work) keeps the
+(pooled processes are split by mode). A lowering applies at once.
+Fleet refuses a lowering while Antigravity prompts overlap; retry after their replies.
+A session that cannot restart yet (it has live delegates or background work) keeps the
 lower mode, and the raise applies once it can restart. An ACP agent that raises itself
 (its own plan tool, such as `ExitPlanMode`), or that refuses a switch to plan, stays in
 place, and its autonomy toward other sessions stays at the lower level until its next
@@ -800,8 +801,10 @@ For one-shot start-or-steer delivery use
 `running` and `awaiting_approval` require `steer: true`; this does not answer approvals.
 Without `steer`, busy sends remain `Conflict` with a `fleet_session_steer` hint
 (or `fleet_session_interrupt`/`fleet_session_wait` when the harness cannot steer).
-Claude, Codex and ACP agents with steering can steer (not the Antigravity preset,
-whose model guard refuses a steer). ACP agents without steering return `Unsupported`.
+Claude, Codex and ACP agents with steering can steer. Antigravity requires agy 1.5.0 or newer.
+After the Antigravity turn ends, a new send waits up to four seconds for an earlier prompt reply.
+Without that reply, Fleet refuses the send and does not cancel the earlier prompt.
+ACP agents without steering return `Unsupported`.
 For Antigravity ACP, a raw `/compact` prompt or steer is refused with
 `Unsupported` after earlier session, capability, attachment (when present),
 and compaction checks pass. A locally refused prompt sends nothing and does

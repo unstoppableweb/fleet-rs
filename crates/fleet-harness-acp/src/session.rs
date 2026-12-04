@@ -30,7 +30,7 @@
 //! A restored session that had a prompt is first looked up in `session/list`
 //! (`session/load` of an unknown id can succeed with an empty session). On a
 //! `require_model` agent the model and effort the session names are applied
-//! and confirmed before every prompt, by the agent's replies (see
+//! and confirmed before each new turn or compaction, by the agent's replies (see
 //! `AcpSession::confirm`); any other agent gets them at open, with a warning
 //! when they do not take.
 //!
@@ -145,6 +145,7 @@ const MAX_AWAITING_RESPONSE: usize = 64;
 /// `start_turn` (the handle budget of 5 s less 1 s). A reply that does not
 /// come in time refuses the prompt.
 pub(crate) const CONFIRM_BUDGET: Duration = ENQUEUE_BUDGET;
+const PENDING_PROMPT: &str = "An interrupted or superseded ACP prompt is still pending. Retry after its reply, or stop and resume the session.";
 
 /// Timeouts and switches for sessions.
 #[derive(Debug, Clone, Copy)]
@@ -615,6 +616,8 @@ struct ModeSurface {
 #[derive(Default)]
 struct SessionOptions {
     values: Vec<SessionConfigOption>,
+    waiting_choices: usize,
+    confirmed_steer: Option<(TurnId, CompactString, Option<CompactString>)>,
     applied_turn_model: Option<(TurnId, CompactString)>,
     /// Requests queued on the wire but not yet applied by the actor.
     pending: usize,
@@ -622,7 +625,7 @@ struct SessionOptions {
     /// unknown until a new session open obtains authoritative settings.
     uncertain: bool,
     /// The model value id a guarded session must run on (exact, as named at
-    /// open or set later). Applied and confirmed before every prompt.
+    /// open or set later). Applied and confirmed before each new turn or compaction.
     want_model: Option<String>,
     /// The same for the reasoning effort.
     want_effort: Option<String>,
@@ -637,7 +640,29 @@ struct SessionOptions {
     replied: Vec<SessionConfigOption>,
 }
 
+struct WaitingChoice<'a>(&'a Mutex<SessionOptions>);
+
+impl Drop for WaitingChoice<'_> {
+    fn drop(&mut self) {
+        self.0.lock().waiting_choices -= 1;
+    }
+}
+
 impl SessionOptions {
+    fn steer_matches(&self, turn: TurnId) -> bool {
+        !self.uncertain
+            && self.pending == 0
+            && self.hold.is_none()
+            && self
+                .confirmed_steer
+                .as_ref()
+                .is_some_and(|(confirmed, model, effort)| {
+                    *confirmed == turn
+                        && current_of(&self.values, Named::Model) == Some(model.as_str())
+                        && current_of(&self.values, Named::Effort) == effort.as_deref()
+                })
+    }
+
     fn capture_turn(&mut self, turn: TurnId) -> (Option<CompactString>, Option<CompactString>) {
         let attribution = self.attribution();
         self.applied_turn_model = attribution.0.clone().map(|model| (turn, model));
@@ -732,6 +757,7 @@ impl SessionOptions {
 enum ConfirmationFailure {
     Rejected,
     ModelMovedAfterEffort,
+    PromptPending,
     TimedOut,
     Unknown,
 }
@@ -748,9 +774,9 @@ impl ConfirmationError {
             ConfirmationFailure::Rejected | ConfirmationFailure::ModelMovedAfterEffort => {
                 HarnessError::InvalidSetting(self.reason)
             }
-            ConfirmationFailure::Unknown | ConfirmationFailure::TimedOut => {
-                HarnessError::Unavailable(self.reason)
-            }
+            ConfirmationFailure::PromptPending
+            | ConfirmationFailure::Unknown
+            | ConfirmationFailure::TimedOut => HarnessError::Unavailable(self.reason),
         };
         if matches!(self.setting, Some(Named::Effort)) {
             HarnessError::StartupEffortRefused(Box::new(error))
@@ -770,6 +796,7 @@ struct Shared {
     /// The agent answered a prompt of this session (see [`PROMPTED`]).
     prompted: AtomicBool,
     guard: Option<PromptGuard>,
+    native_steer: bool,
     prompt_tickets: Mutex<Vec<PromptTicket>>,
     /// The session's open approvals, permission requests and question
     /// forms alike: one store, one lock (shared with each form's
@@ -785,9 +812,8 @@ struct Shared {
     modes: Mutex<ModeSurface>,
     /// The agent's config options (the model selector among them).
     options: Mutex<SessionOptions>,
-    /// Held by every guarded prompt from its first model or effort request
-    /// to the prompt, and by every model or effort change of a guarded
-    /// session: no change runs between the confirmation and the prompt.
+    /// A guarded turn holds this lock from confirmation to dispatch.
+    /// Settings writes cannot change the agent between those two steps.
     config: tokio::sync::Mutex<()>,
     /// Refusals and model fault reports from the handle. They never wait for
     /// room in the inbox: the actor drains them first (`urgent_ready`).
@@ -1033,12 +1059,54 @@ impl Shared {
         native
     }
 
-    fn sole_prompt(&self, active: &ActiveTurn) -> Option<PromptKey> {
-        self.guard.as_ref()?.sole_prompt(
-            self.acp_id.0.as_ref(),
-            self.route_token.load(Ordering::Acquire),
-            active.first_sequence,
-        )
+    fn fences_settings(&self) -> bool {
+        self.native_steer || self.agent.require_model
+    }
+
+    fn mode_fenced(&self, turns: &TurnState) -> bool {
+        self.fences_settings()
+            && self.guard.as_ref().is_some_and(|guard| {
+                let session = self.acp_id.0.as_ref();
+                guard.pending(session)
+                    && !turns.active.as_ref().is_some_and(|active| {
+                        !active.compacting
+                            && guard
+                                .sole_prompt(
+                                    session,
+                                    self.route_token.load(Ordering::Acquire),
+                                    active.first_sequence,
+                                )
+                                .is_some_and(|key| key.sequence + 1 == turns.next_sequence)
+                    })
+            })
+    }
+
+    fn check_turn_idle(&self, turns: &TurnState) -> Result<(), HarnessError> {
+        if turns.busy() {
+            return Err(HarnessError::Busy);
+        }
+        if self.native_steer
+            && self
+                .guard
+                .as_ref()
+                .is_some_and(|guard| guard.pending(self.acp_id.0.as_ref()))
+        {
+            return Err(HarnessError::Unavailable(PENDING_PROMPT.into()));
+        }
+        Ok(())
+    }
+
+    async fn wait_trailing_prompt(&self) -> Result<(), HarnessError> {
+        if self.native_steer
+            && !self.turns.lock().busy()
+            && let Some(guard) = &self.guard
+        {
+            let _ = guard
+                .wait_idle(self.acp_id.0.as_ref(), Instant::now() + CONFIRM_BUDGET)
+                .await;
+            self.check_turn_idle(&self.turns.lock())?;
+        }
+        Ok(())
     }
 
     /// A question form's answer, at the one commit point (`answer_approval`,
@@ -1092,11 +1160,12 @@ impl Shared {
                 .map_err(|_| HarnessError::Closed)
         };
         let mut result = if let Some(guard) = &self.guard {
-            guard.with_sole_prompt(
+            guard.with_prompt(
                 self.acp_id.0.as_ref(),
                 self.route_token.load(Ordering::Acquire),
                 active.first_sequence,
-                |sole| {
+                false,
+                |sole, _| {
                     commit(
                         &mut pending.forms,
                         if sole.is_some() && sole == expected {
@@ -1180,24 +1249,30 @@ impl Shared {
                 self.pending.lock().insert(request, pending);
                 return Err(HarnessError::NeedsPerson(why));
             }
-            let generation = self.permission_prompt(pending.prompt, active);
-            let published = self.conn.publications.is_none()
-                || self.prompt_ack(generation).is_some_and(|ack| *ack.borrow());
-            if agy_automatic && (!published || generation != pending.prompt) {
-                decision = Decision::Cancelled;
-            } else if !published {
-                self.pending.lock().insert(request, pending);
-                return Err(HarnessError::NeedsPerson(
-                    "the active prompt is not published",
-                ));
-            }
         }
         let expected = pending.prompt;
         // The agent withdrew the request (`$/cancel_request`): nothing but
         // `cancelled` may go out for it.
         #[cfg(test)]
         let mut replies = Vec::new();
-        let commit = |eligible: bool| {
+        let commit = |eligible: bool, outstanding: Option<&HashSet<PromptKey>>| {
+            if eligible
+                && automatic
+                && effect.is_some_and(DecisionEffect::allows)
+                && self.conn.publications.is_some()
+                && !self
+                    .prompt_ack(expected, outstanding)
+                    .is_some_and(|ack| *ack.borrow())
+            {
+                if agy_automatic {
+                    decision = Decision::Cancelled;
+                } else {
+                    self.pending.lock().insert(request, pending);
+                    return Err(HarnessError::NeedsPerson(
+                        "the active prompt is not published",
+                    ));
+                }
+            }
             if !eligible || pending.responder.is_cancelled() {
                 decision = Decision::Cancelled;
             }
@@ -1320,14 +1395,18 @@ impl Shared {
         };
         let active = active.filter(|_| !self.closing.load(Ordering::Acquire));
         let result = match (&self.guard, active) {
-            (Some(guard), Some(active)) if !active.compacting => guard.with_sole_prompt(
+            (Some(guard), Some(active)) if !active.compacting => guard.with_prompt(
                 self.acp_id.0.as_ref(),
                 self.route_token.load(Ordering::Acquire),
                 active.first_sequence,
-                |sole| commit(expected.is_some() && sole == expected),
+                self.native_steer,
+                |sole, keys| commit(expected.is_some() && sole == expected, keys),
             ),
-            (None, Some(_)) => commit(true),
-            _ => commit(false),
+            (None, Some(_)) => commit(
+                !agy_automatic || expected == self.permission_prompt(active),
+                None,
+            ),
+            _ => commit(false, None),
         };
         #[cfg(test)]
         for reply in replies {
@@ -1357,14 +1436,7 @@ impl Shared {
         request
     }
 
-    fn permission_prompt(
-        &self,
-        guarded: Option<PromptKey>,
-        active: Option<&ActiveTurn>,
-    ) -> Option<PromptKey> {
-        if self.guard.is_some() {
-            return guarded;
-        }
+    fn permission_prompt(&self, active: Option<&ActiveTurn>) -> Option<PromptKey> {
         let sequence = active?.first_sequence;
         Some(PromptKey {
             route: self.route_token.load(Ordering::Acquire),
@@ -1373,12 +1445,19 @@ impl Shared {
         })
     }
 
-    fn prompt_ack(&self, generation: Option<PromptKey>) -> Option<watch::Receiver<bool>> {
+    fn prompt_ack(
+        &self,
+        generation: Option<PromptKey>,
+        outstanding: Option<&HashSet<PromptKey>>,
+    ) -> Option<watch::Receiver<bool>> {
         let generation = generation?;
         self.prompt_tickets
             .lock()
             .iter()
-            .find(|ticket| ticket.key == generation)
+            .filter(|ticket| {
+                outstanding.map_or(ticket.key == generation, |keys| keys.contains(&ticket.key))
+            })
+            .min_by_key(|ticket| !*ticket.published.borrow())
             .map(|ticket| ticket.published.clone())
     }
 
@@ -2085,6 +2164,10 @@ struct Attachment<'a> {
 }
 
 impl Launch {
+    fn native_steer(&self) -> bool {
+        self.agent.antigravity_preset.is_some() && self.agent.supports_steer(Some(&self.caps))
+    }
+
     fn native_ref(&self, id: &acp::SessionId) -> NativeRef {
         NativeRef {
             id: Some(id.to_string()),
@@ -2142,6 +2225,7 @@ impl Launch {
             agent: Arc::clone(&self.agent),
             caps: self.caps.clone(),
             native,
+            native_steer: self.native_steer(),
             prompted: AtomicBool::new(false),
             guard: self
                 .conn
@@ -2865,12 +2949,6 @@ pub(crate) async fn open(
     events.insert(0, HarnessEvent::NativeRef(native));
     let mut live_caps = capabilities_for(&launch.agent, Some(&launch.caps));
     live_caps.reasoning_effort = session.advertised().effort;
-    // A guarded session confirms every prompt; a mid-turn message could not
-    // be confirmed when it is sent, so the caller must send it again after
-    // the turn.
-    if required {
-        live_caps.steer_mid_turn = false;
-    }
     live_caps.account_plan = plan;
     events.insert(1, HarnessEvent::Capabilities(live_caps));
     let reject_open = async |error| {
@@ -2893,7 +2971,7 @@ pub(crate) async fn open(
         return Err(reject_open(error).await);
     }
     // A named model and effort: an agent with `require_model` applies and
-    // confirms them before every prompt (a resume or load resets `agy`'s);
+    // confirms them before each new turn (a resume or load resets `agy`'s);
     // any other agent gets them now, and a warning when they do not take.
     let model = spec
         .endpoint
@@ -2908,7 +2986,7 @@ pub(crate) async fn open(
         let Some(wanted) = wanted else { continue };
         if required {
             // The row's wanted id (the one source of truth), applied and
-            // confirmed before each prompt.
+            // confirmed before each new turn.
             *session.shared.options.lock().want(what) = Some(wanted.to_owned());
         } else if let Err(fault) = session.apply_named(what, wanted).await {
             fault.report(&mut events);
@@ -3336,9 +3414,7 @@ async fn resume_session(
     restore: RestoreRequest<'_>,
 ) -> Result<Opened, HarnessError> {
     restore_exchange(
-        launch
-            .agent
-            .require_model
+        (launch.agent.require_model || launch.native_steer())
             .then_some(launch.conn.settings_fence.as_ref()),
         id.0.as_ref(),
         resume_request(launch, cwd, mcp_servers, meta, dirs, id, restore),
@@ -4217,7 +4293,7 @@ fn model_request(
     // A guarded session's request is never given up locally: until the agent
     // answers (or the process is gone) it could still move the agent, so it
     // keeps the fence for the next request (see `confirm`).
-    let bounded = !shared.agent.require_model;
+    let bounded = !shared.fences_settings();
     let guarded_connection = (!bounded).then(|| Arc::clone(&shared.conn));
     Box::pin(async move {
         let method = "session/set_config_option";
@@ -4236,6 +4312,17 @@ fn model_request(
 }
 
 impl AcpSession {
+    fn reserve_mode_edit(&self, mode: PermissionMode) -> Result<ModeEditId, HarnessError> {
+        let mut turns = self.shared.turns.lock();
+        if self.shared.mode_fenced(&turns) {
+            return Err(HarnessError::Unavailable("Cannot change the permission mode while earlier ACP prompts are outstanding. Retry after they settle.".into()));
+        }
+        if mode != PermissionMode::FullAccess {
+            turns.withdraw();
+        }
+        Ok(ModeEditId(turns.register_mode_edit()))
+    }
+
     /// [`HarnessSession::set_permission_mode_for`] without the withdrawal.
     async fn apply_permission_mode(
         &self,
@@ -4263,6 +4350,15 @@ impl AcpSession {
         }
         shared.record_mode(mode);
         let deadline = Instant::now() + ENQUEUE_BUDGET;
+        let _config = if shared.fences_settings() {
+            Some(
+                self.config_lock(deadline)
+                    .await
+                    .ok_or(HarnessError::Timeout("permission mode change"))?,
+            )
+        } else {
+            None
+        };
         // Room for the outcome first (a change with nothing to send is
         // confirmed through the actor, in order).
         let permit = reserve(&self.tx).await?;
@@ -4399,6 +4495,14 @@ impl AcpSession {
         match plan_mode(wire, &shared.agent.mode_overrides, &surface) {
             ModePlan::Noop => Ok(()),
             ModePlan::Set(target) => {
+                if shared.fences_settings()
+                    && let Some(guard) = &shared.guard
+                {
+                    guard
+                        .wait_idle(shared.acp_id.0.as_ref(), Instant::now() + CONFIRM_BUDGET)
+                        .await
+                        .map_err(|_| HarnessError::Unavailable(PENDING_PROMPT.into()))?;
+                }
                 let result = mode_request(shared, &surface.kind, &target).await;
                 match result {
                     Ok(()) => {
@@ -4508,6 +4612,17 @@ impl AcpSession {
             code: failed,
             message,
         };
+        if self.shared.native_steer
+            && let Some(guard) = &self.shared.guard
+        {
+            guard
+                .wait_idle(
+                    self.shared.acp_id.0.as_ref(),
+                    Instant::now() + CONFIRM_BUDGET,
+                )
+                .await
+                .map_err(|_| failed(PENDING_PROMPT.into()))?;
+        }
         let reply = self
             .request(what, &choice)
             .await
@@ -4546,6 +4661,7 @@ impl AcpSession {
     /// The caller holds the config lock.
     async fn confirm(
         &self,
+        deadline: Instant,
         require_effort: bool,
         setting: &mut Option<Named>,
     ) -> Result<Vec<SessionConfigOption>, ConfirmationError> {
@@ -4587,6 +4703,18 @@ impl AcpSession {
                     reason: format!("the agent offers no {noun} `{want}`"),
                 });
             };
+            if asked.is_empty()
+                && let Some(guard) = &self.shared.guard
+            {
+                guard
+                    .wait_idle(id, deadline)
+                    .await
+                    .map_err(|_| ConfirmationError {
+                        failure: ConfirmationFailure::PromptPending,
+                        setting: Some(what),
+                        reason: PENDING_PROMPT.into(),
+                    })?;
+            }
             let reply = self
                 .request(what, &choice)
                 .await
@@ -4670,6 +4798,20 @@ impl AcpSession {
             .ok()
     }
 
+    async fn config_write_lock(
+        &self,
+        deadline: Instant,
+    ) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        let config = self.config_lock(deadline).await?;
+        if let Some(guard) = &self.shared.guard {
+            guard
+                .wait_idle(self.shared.acp_id.0.as_ref(), deadline)
+                .await
+                .ok()?;
+        }
+        Some(config)
+    }
+
     /// Applies and confirms under the config lock, by `deadline`.
     async fn confirm_by(
         &self,
@@ -4677,25 +4819,28 @@ impl AcpSession {
         require_effort: bool,
     ) -> Result<Vec<SessionConfigOption>, ConfirmationError> {
         let mut setting = None;
-        tokio::time::timeout_at(deadline, self.confirm(require_effort, &mut setting))
-            .await
-            .unwrap_or_else(|_| {
-                let secs = CONFIRM_BUDGET.as_secs();
-                let id = self.shared.acp_id.0.as_ref();
-                Err(ConfirmationError {
-                    failure: ConfirmationFailure::TimedOut,
-                    setting,
-                    reason: if self.shared.conn.settings_fence.unanswered(id) {
-                        format!(
-                            "a model or effort request is still unanswered after {secs} s (if the \
+        tokio::time::timeout_at(
+            deadline,
+            self.confirm(deadline, require_effort, &mut setting),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            let secs = CONFIRM_BUDGET.as_secs();
+            let id = self.shared.acp_id.0.as_ref();
+            Err(ConfirmationError {
+                failure: ConfirmationFailure::TimedOut,
+                setting,
+                reason: if self.shared.conn.settings_fence.unanswered(id) {
+                    format!(
+                        "a model or effort request is still unanswered after {secs} s (if the \
                              agent never answers, its process must exit or be restarted before a \
                              choice can be confirmed)"
-                        )
-                    } else {
-                        format!("the agent did not confirm within {secs} s")
-                    },
-                })
+                    )
+                } else {
+                    format!("the agent did not confirm within {secs} s")
+                },
             })
+        })
     }
 
     async fn confirm_startup_effort(
@@ -4703,7 +4848,7 @@ impl AcpSession {
         deadline: Instant,
     ) -> Result<Option<HarnessEvent>, HarnessError> {
         let _config = self
-            .config_lock(deadline)
+            .config_write_lock(deadline)
             .await
             .ok_or(HarnessError::Timeout("model or effort confirmation"))?;
         match self.confirm_by(deadline, true).await {
@@ -4743,20 +4888,35 @@ impl AcpSession {
         HarnessError::Unavailable(text)
     }
 
-    /// A model or effort change on an agent without `require_model`: sent
-    /// now, its outcome applied by the actor (a warning if it fails).
-    fn change(&self, what: Named, value: &str) -> Result<(), HarnessError> {
+    /// Sends unguarded choices after any native prompts settle.
+    async fn change(&self, model: Option<&str>, effort: Option<&str>) -> Result<(), HarnessError> {
+        let _config = if self.shared.native_steer {
+            self.shared.options.lock().waiting_choices += 1;
+            let _waiting = WaitingChoice(&self.shared.options);
+            Some(
+                self.config_write_lock(Instant::now() + CONFIRM_BUDGET)
+                    .await
+                    .ok_or(HarnessError::Timeout("model or effort change"))?,
+            )
+        } else {
+            None
+        };
         let mut options = self.shared.options.lock();
-        // Not `Unsupported`: that asks the daemon for a restart, which would
-        // not make the agent offer it.
-        let choice = what.find(&options.values, value).ok_or_else(|| {
-            HarnessError::Protocol(format!(
-                "the agent offers no {} matching `{value}`",
-                what.noun()
-            ))
-        })?;
-        if !choice.is_current {
-            self.send_choice(&mut options, what, &choice, None);
+        for (what, value) in [(Named::Model, model), (Named::Effort, effort)] {
+            let Some(value) = value else {
+                continue;
+            };
+            // Not `Unsupported`: that asks the daemon for a restart, which would
+            // not make the agent offer it.
+            let choice = what.find(&options.values, value).ok_or_else(|| {
+                HarnessError::Protocol(format!(
+                    "the agent offers no {} matching `{value}`",
+                    what.noun()
+                ))
+            })?;
+            if !choice.is_current {
+                self.send_choice(&mut options, what, &choice, None);
+            }
         }
         Ok(())
     }
@@ -4793,16 +4953,34 @@ impl AcpSession {
         turn: Option<TurnId>,
     ) -> Result<Option<tokio::sync::MutexGuard<'_, ()>>, HarnessError> {
         let shared = &self.shared;
-        if !shared.agent.require_model {
+        if !shared.fences_settings() {
             return Ok(None);
         }
-        let Some(config) = self.config_lock(deadline).await else {
+        shared.check_turn_idle(&shared.turns.lock())?;
+        let config = if shared.agent.require_model {
+            self.config_lock(deadline).await
+        } else {
+            self.config_write_lock(deadline).await
+        };
+        let Some(config) = config else {
             let why = format!(
-                "another model or effort change did not finish within {} s",
+                "an earlier prompt or settings change did not finish within {} s",
                 CONFIRM_BUDGET.as_secs()
             );
             return Err(self.refuse(&why, false));
         };
+        if !shared.agent.require_model {
+            tokio::time::timeout_at(
+                deadline,
+                shared
+                    .conn
+                    .settings_fence
+                    .wait_for_proof(shared.acp_id.0.as_ref()),
+            )
+            .await
+            .map_err(|_| HarnessError::Timeout("model or effort change"))?;
+            return Ok(Some(config));
+        }
         self.refuse_on_hold()?;
         let (model_chosen, startup_effort) = {
             let mut options = shared.options.lock();
@@ -4821,6 +4999,9 @@ impl AcpSession {
         }
         let last = match self.confirm_by(deadline, startup_effort).await {
             Ok(last) => last,
+            Err(error) if error.failure == ConfirmationFailure::PromptPending => {
+                return Err(self.refuse(&error.reason, false));
+            }
             Err(error) if startup_effort && matches!(error.setting, Some(Named::Effort)) => {
                 return Err(error.into_startup_error());
             }
@@ -4857,15 +5038,14 @@ impl AcpSession {
         }
     }
 
-    /// A guarded session takes no mid-turn message: it could not be
-    /// confirmed when it is sent. It waits for the next turn instead.
     fn refuse_steer(&self) -> Result<(), HarnessError> {
-        if self.shared.agent.require_model {
-            return Err(self.refuse(
-                "a session that names its model takes no message in the middle of a turn \
-                 (it could not be confirmed when sent); send it again when the turn ends",
-                false,
-            ));
+        if !self.shared.agent.supports_steer(Some(&self.shared.caps)) {
+            let why = if self.shared.agent.antigravity_preset.is_some() {
+                "Antigravity steering requires agy 1.5.0 or newer; send the message again when the turn ends"
+            } else {
+                "this agent cannot confirm a message in the middle of a turn; send it again when the turn ends"
+            };
+            return Err(self.refuse(why, false));
         }
         Ok(())
     }
@@ -4880,7 +5060,7 @@ impl AcpSession {
     ) {
         options.pending += 1;
         let response = model_request(&self.shared, choice);
-        if self.shared.agent.require_model {
+        if self.shared.fences_settings() {
             // The fence lives with the process: a reopen of this session on
             // it sees the request, and the reply reaches whichever instance
             // holds the session's route by then.
@@ -5088,6 +5268,7 @@ impl AcpSession {
         cancel: Option<&LaunchCancellation>,
     ) -> Result<(), HarnessError> {
         let shared = &self.shared;
+        shared.wait_trailing_prompt().await?;
         let _work = shared
             .conn
             .router
@@ -5104,13 +5285,14 @@ impl AcpSession {
         let mut turns = shared.turns.lock();
         shared.check_open()?;
         AuthorityEpoch::check(epoch.as_ref())?;
-        if turns.busy() {
-            return Err(HarnessError::Busy);
-        }
+        shared.check_turn_idle(&turns)?;
         // Serialize the snapshot and prompt enqueue with setting requests.
         // An unresolved change leaves attribution unknown for this whole turn.
         let mut options = shared.options.lock();
-        let model_hook = model_hook.filter(|_| config.is_some());
+        if config.is_some() && !turns.mode_edits.is_empty() {
+            return Err(HarnessError::Busy);
+        }
+        let model_hook = model_hook.filter(|_| shared.agent.require_model);
         let model_notice = model_hook.and_then(|observe| {
             observe(TurnModelEvent::Confirmed(current_of(
                 &options.replied,
@@ -5122,6 +5304,18 @@ impl AcpSession {
             AuthorityEpoch::check(epoch.as_ref())?;
             shared.turn_reserved.store(true, Ordering::Release);
             let sequence = turns.begin(false);
+            if shared.agent.require_model {
+                options.confirmed_steer = current_of(&options.replied, Named::Model).map(|model| {
+                    (
+                        turn,
+                        model.into(),
+                        current_of(&options.replied, Named::Effort).map(Into::into),
+                    )
+                });
+                if !options.steer_matches(turn) {
+                    options.confirmed_steer = None;
+                }
+            }
             shared.reopen_permission_scope();
             shared.resume_forms();
             let start = Inbound::Cmd(Cmd::StartTurn {
@@ -5135,10 +5329,11 @@ impl AcpSession {
                 permit.send(start);
             });
             if shared.guard.is_some() {
-                if !shared.publish_prompt(sequence, sequence, prompt)
-                    && let Some(observe) = model_hook
-                {
-                    observe(TurnModelEvent::DispatchFailed);
+                if !shared.publish_prompt(sequence, sequence, prompt) {
+                    options.confirmed_steer = None;
+                    if let Some(observe) = model_hook {
+                        observe(TurnModelEvent::DispatchFailed);
+                    }
                 }
             } else {
                 // Register the reply callback before publishing the prompt so
@@ -5355,6 +5550,10 @@ impl HarnessSession for AcpSession {
         }
         self.shared.check_open()?;
         // `/compact` is a prompt the model answers: guarded like a turn.
+        if self.shared.agent.require_model {
+            self.refuse_on_hold()?;
+        }
+        self.shared.wait_trailing_prompt().await?;
         let _config = self
             .guard_prompt(Instant::now() + CONFIRM_BUDGET, None)
             .await?;
@@ -5467,13 +5666,16 @@ impl HarnessSession for AcpSession {
         mode: PermissionMode,
         edit: Option<ModeEditId>,
     ) -> Result<(), HarnessError> {
-        // A downgrade turns automatic authority off at once, before anything
-        // else; any edit that does not apply cleanly does too.
-        if mode != PermissionMode::FullAccess {
-            self.shared.turns.lock().withdraw();
+        struct UnsentEdit<'a>(&'a AcpSession, ModeEditId);
+        impl Drop for UnsentEdit<'_> {
+            fn drop(&mut self) {
+                self.0.end_mode_edit(self.1);
+            }
         }
+        let edit = edit.map_or_else(|| self.reserve_mode_edit(mode), Ok)?;
+        let _unsent = UnsentEdit(self, edit);
         let _work = self.shared.conn.router.begin_work()?;
-        let result = self.apply_permission_mode(mode, edit).await;
+        let result = self.apply_permission_mode(mode, Some(edit)).await;
         if result.is_err() {
             self.shared.turns.lock().withdraw();
         }
@@ -5481,11 +5683,14 @@ impl HarnessSession for AcpSession {
     }
 
     fn begin_mode_edit(&self, mode: PermissionMode) -> Option<ModeEditId> {
-        let mut turns = self.shared.turns.lock();
-        if mode != PermissionMode::FullAccess {
-            turns.withdraw();
-        }
-        Some(ModeEditId(turns.register_mode_edit()))
+        self.reserve_mode_edit(mode).ok()
+    }
+
+    fn try_begin_mode_edit(
+        &self,
+        mode: PermissionMode,
+    ) -> Result<Option<ModeEditId>, HarnessError> {
+        self.reserve_mode_edit(mode).map(Some)
     }
 
     fn automatic_withdrawal(&self) -> Option<bool> {
@@ -5506,7 +5711,7 @@ impl HarnessSession for AcpSession {
         if shared.agent.require_model {
             return self.set_want(Named::Model, &model).await;
         }
-        self.change(Named::Model, &model)
+        self.change(Some(&model), None).await
     }
 
     /// The person's explicit choice: the session's whole wanted pair (the
@@ -5530,12 +5735,7 @@ impl HarnessSession for AcpSession {
         let _work = shared.conn.router.begin_work()?;
         shared.check_open()?;
         if !shared.agent.require_model {
-            if let Some(model) = model.clone() {
-                self.set_model(model).await?;
-            }
-            if effort.is_some() {
-                self.set_reasoning_effort(effort.clone()).await?;
-            }
+            self.change(model.as_deref(), effort.as_deref()).await?;
             return Ok(ChosenSettings::asked(model, effort));
         }
         // A recovery has the requirements of a prompt: a wanted model,
@@ -5545,9 +5745,11 @@ impl HarnessSession for AcpSession {
                 "a choice during a model fault needs a model: choose one".into(),
             ));
         };
+        shared.options.lock().waiting_choices += 1;
+        let _choice = WaitingChoice(&shared.options);
         let deadline = Instant::now() + CONFIRM_BUDGET;
         let _config = self
-            .config_lock(deadline)
+            .config_write_lock(deadline)
             .await
             .ok_or(HarnessError::Timeout("model or effort change"))?;
         let id = shared.acp_id.0.as_ref();
@@ -5628,7 +5830,9 @@ impl HarnessSession for AcpSession {
                         }
                         ConfirmationFailure::Rejected
                         | ConfirmationFailure::ModelMovedAfterEffort => HarnessError::Protocol(why),
-                        ConfirmationFailure::Unknown => HarnessError::Unavailable(why),
+                        ConfirmationFailure::PromptPending | ConfirmationFailure::Unknown => {
+                            HarnessError::Unavailable(why)
+                        }
                     }),
                 )
             }
@@ -5735,7 +5939,7 @@ impl HarnessSession for AcpSession {
         if shared.agent.require_model {
             return self.set_want(Named::Effort, &effort).await;
         }
-        self.change(Named::Effort, &effort)
+        self.change(None, Some(&effort)).await
     }
 
     fn ready_for_reuse(&self) -> bool {
@@ -6328,11 +6532,14 @@ impl Actor {
                     }
                     SessionUpdate::ConfigOptionUpdate(u) => {
                         // The cache follows; a guarded prompt still asks.
-                        self.shared
-                            .options
-                            .lock()
-                            .values
-                            .clone_from(&u.config_options);
+                        let mut options = self.shared.options.lock();
+                        options.values.clone_from(&u.config_options);
+                        if let Some((turn, ..)) = options.confirmed_steer
+                            && !options.steer_matches(turn)
+                        {
+                            options.confirmed_steer = None;
+                        }
+                        drop(options);
                         let surface = derive_mode_surface(None, Some(&u.config_options));
                         if !matches!(surface.kind, ModeKind::None) {
                             let current = surface.current.clone();
@@ -6403,13 +6610,15 @@ impl Actor {
                 result,
                 settlement,
             } => {
+                let answered = settlement.is_some();
                 drop(settlement);
                 if origin_route != self.shared.route_token.load(Ordering::Acquire) {
                     return Flow::Continue;
                 }
                 let refused = Arc::clone(&self.refused);
                 let _boundary = refused.processing_prompt_done();
-                self.on_prompt_done(first_sequence, sequence, result).await
+                self.on_prompt_done(first_sequence, sequence, result, answered)
+                    .await
             }
             Inbound::Cmd(cmd) => self.on_cmd(cmd).await,
         }
@@ -6689,7 +6898,7 @@ impl Actor {
             let mut turns = self.shared.turns.lock();
             let mut options = self.shared.options.lock();
             let accepted = self.shared.check_open().and_then(|()| {
-                if turns.busy() {
+                if turns.busy() || (self.shared.fences_settings() && !turns.mode_edits.is_empty()) {
                     Err(HarnessError::Busy)
                 } else if !self.compact_available {
                     Err(HarnessError::Unsupported("compact"))
@@ -6710,7 +6919,15 @@ impl Actor {
                 return Flow::Continue;
             }
             self.shared.turn_reserved.store(true, Ordering::Release);
+            let key = PromptKey {
+                route: self.shared.route_token.load(Ordering::Acquire),
+                turn: turns.next_sequence,
+                sequence: turns.next_sequence,
+            };
+            let ledger = &self.shared.conn.prompts;
+            ledger.sent(&self.shared.acp_id.0, key);
             if reply.send(Ok(())).is_err() {
+                ledger.settled(&self.shared.acp_id.0, key);
                 self.shared.turn_reserved.store(false, Ordering::Release);
                 return Flow::Continue;
             }
@@ -6783,10 +7000,16 @@ impl Actor {
     ) {
         let turn = {
             let mut turns = self.shared.turns.lock();
+            let settings = self.shared.native_steer.then(|| self.shared.options.lock());
             let sequence = turns.next_sequence;
             let accepted = self.shared.check_open().and_then(|()| {
                 AuthorityEpoch::check(epoch)?;
                 let turn = self.norm.turn();
+                if let Some(settings) = &settings && (settings.waiting_choices != 0 || !turns.mode_edits.is_empty()
+                    || self.shared.conn.settings_fence.unsettled(self.shared.acp_id.0.as_ref())
+                    || settings.pending != 0 || (self.shared.agent.require_model && !turn.is_some_and(|turn| settings.steer_matches(turn)))) {
+                    return Err(HarnessError::Unavailable("cannot steer: settings are not confirmed for this running turn".into()));
+                }
                 let Some((active, turn)) = turns.active.as_mut()
                     .filter(|active| active.first_sequence == first_sequence && active.outstanding > 0)
                     .zip(turn)
@@ -7121,13 +7344,21 @@ impl Actor {
                 ));
                 break 'prepare None;
             }
-            let prompt = if self.shared.guard.is_some() {
-                let Some((active, prompt)) = active
+            let (prompt, ack) = if let Some(guard) = &self.shared.guard {
+                let Some((active, prompt, ack)) = active
                     .filter(|_| !self.shared.closing.load(Ordering::Acquire))
                     .and_then(|active| {
-                        self.shared
-                            .sole_prompt(active)
-                            .map(|prompt| (active, prompt))
+                        guard.with_prompt(
+                            self.shared.acp_id.0.as_ref(),
+                            self.shared.route_token.load(Ordering::Acquire),
+                            active.first_sequence,
+                            self.shared.native_steer,
+                            |key, keys| {
+                                key.map(|prompt| {
+                                    (active, prompt, self.shared.prompt_ack(key, keys))
+                                })
+                            },
+                        )
                     })
                 else {
                     cancel_permission(responder);
@@ -7158,9 +7389,10 @@ impl Actor {
                     let _ = send_answer(responder, outcome);
                     return Flow::Continue;
                 }
-                Some(prompt)
+                (Some(prompt), ack)
             } else {
-                None
+                let prompt = self.shared.permission_prompt(active);
+                (prompt, self.shared.prompt_ack(prompt, None))
             };
             let target = target.filter(|_| !routed);
             let proof = if !first {
@@ -7206,7 +7438,7 @@ impl Actor {
                 responder,
                 options: option_effects,
                 tool: tool.approval,
-                prompt: self.shared.permission_prompt(prompt, active),
+                prompt,
                 wire_bytes: serde_json::to_vec(&request).map_or(usize::MAX, |wire| wire.len()),
             };
             let mut pending = self.shared.pending.lock();
@@ -7230,21 +7462,17 @@ impl Actor {
                 break 'prepare None;
             }
             pending.insert(id, approval);
-            Some((
-                request,
-                automatic,
-                self.shared.permission_prompt(prompt, active),
-            ))
+            Some((request, automatic, ack))
         };
         drop(charge);
-        if let Some((request, automatic, generation)) = prepared {
+        if let Some((request, automatic, ack)) = prepared {
             let for_person = match automatic {
                 Some(Ok(option)) => {
                     let admission = (!antigravity).then(|| watch.prepare());
                     if !self.flush_raw().await {
                         return Flow::SinkGone;
                     }
-                    if let Some(mut ack) = self.shared.prompt_ack(generation) {
+                    if let Some(mut ack) = ack {
                         let _ = tokio::time::timeout(
                             self.shared.conn.router.stall_timeout(),
                             ack.wait_for(|published| *published),
@@ -7410,7 +7638,13 @@ impl Actor {
             else {
                 return Flow::Continue;
             };
-            let prompt = self.shared.sole_prompt(active);
+            let prompt = self.shared.guard.as_ref().and_then(|guard| {
+                guard.sole_prompt(
+                    self.shared.acp_id.0.as_ref(),
+                    self.shared.route_token.load(Ordering::Acquire),
+                    active.first_sequence,
+                )
+            });
             if marker.is_cancelled() || (self.shared.guard.is_some() && prompt.is_none()) {
                 drop((charge, responder));
             } else if PendingForm::admit(
@@ -7478,6 +7712,7 @@ impl Actor {
         first_sequence: u64,
         sequence: u64,
         result: PromptResult,
+        answered: bool,
     ) -> Flow {
         // The agent's response to that very prompt: it consumed the input
         // sent as `sequence`. An error, or a response that says the prompt
@@ -7505,6 +7740,7 @@ impl Actor {
         };
         let Some((last_sequence, result)) = ({
             let mut turns = self.shared.turns.lock();
+            let latest = sequence + 1 == turns.next_sequence;
             let Some(active) = turns
                 .active
                 .as_mut()
@@ -7520,7 +7756,8 @@ impl Actor {
             {
                 active.latest_reply = Some((sequence, result));
             }
-            if active.outstanding != 0 {
+            let latest_native_reply = self.shared.native_steer && latest && answered;
+            if active.outstanding != 0 && !latest_native_reply {
                 return Flow::Continue;
             }
             active.latest_reply.take()
@@ -7613,7 +7850,9 @@ impl Actor {
                 },
             });
         }
-        self.mark_local_end(turn, active.first_sequence);
+        if !self.shared.native_steer || !answered || sequence != last_sequence {
+            self.mark_local_end(turn, active.first_sequence);
+        }
         if !self.local_ends.contains(&turn) {
             *self.shared.history_closed_turn.lock() = Some(turn);
             *self.shared.history_latest_fork.lock() = confirmed_point.then_some(turn);
@@ -8550,7 +8789,7 @@ mod tests {
         .category(category)
     }
 
-    fn agent_options() -> Vec<SessionConfigOption> {
+    pub(super) fn agent_options() -> Vec<SessionConfigOption> {
         vec![
             select(
                 "model",
@@ -8669,7 +8908,7 @@ mod tests {
         assert_eq!(pick_mode(PermissionMode::Plan, &[], &modes), None);
     }
 
-    fn surface(current: &str, available: &[&str]) -> ModeSurface {
+    pub(super) fn surface(current: &str, available: &[&str]) -> ModeSurface {
         ModeSurface {
             kind: ModeKind::Modes,
             current: Some(current.to_owned()),

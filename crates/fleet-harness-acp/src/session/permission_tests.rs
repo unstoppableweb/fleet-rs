@@ -1336,9 +1336,23 @@ async fn permission_stays_manual_when_the_prompt_was_not_admitted_to_the_writer(
 
 #[tokio::test(start_paused = true)]
 async fn acknowledged_prompt_cannot_authorize_an_unpublished_steer() {
-    let mut conn = Connection::in_memory(WAIT / 4);
+    check_unpublished_steer(false).await;
+    check_unpublished_steer(true).await;
+}
+
+async fn check_unpublished_steer(native: bool) {
+    let mut agent = AcpAgentConfig::new(
+        if native {
+            ANTIGRAVITY_ID
+        } else {
+            "synthetic-agent"
+        },
+        "unused",
+    );
+    agent.steer_by_prompt = true;
+    agent.antigravity_preset = native.then_some(fleet_core::endpoint::AntigravityPreset::Explicit);
+    let mut conn = Connection::in_memory_with_config(WAIT / 4, agent);
     let connection = Arc::get_mut(&mut conn).unwrap();
-    Arc::get_mut(&mut connection.agent).unwrap().steer_by_prompt = true;
     let prompts = ProcessPrompts::new(true);
     connection.prompts = Arc::clone(&prompts);
     let bridge = Arc::default();
@@ -1368,8 +1382,16 @@ async fn acknowledged_prompt_cannot_authorize_an_unpublished_steer() {
                 tickets[0].key
             };
             prompts.settled(shared.acp_id.0.as_ref(), earlier);
+            let current = peer.message().await;
+            assert_eq!(current["method"], "session/prompt");
+            assert_ne!(first["id"], current["id"]);
             peer.announce(TOOL, "write_file").await;
             peer.ask(1, TOOL, target(), false);
+            if native {
+                peer.reply_without_card(1, json!({"outcome":"cancelled"}))
+                    .await;
+                return;
+            }
             let (mut card, mut noticed) = (None, false);
             while card.is_none() || !noticed {
                 match peer.event().await {
@@ -1389,9 +1411,6 @@ async fn acknowledged_prompt_cannot_authorize_an_unpublished_steer() {
                     _ => {}
                 }
             }
-            let current = peer.message().await;
-            assert_eq!(current["method"], "session/prompt");
-            assert_ne!(first["id"], current["id"]);
             peer.select(1, &card.unwrap(), "deny", DecisionEffect::DenyOnce)
                 .await;
         },

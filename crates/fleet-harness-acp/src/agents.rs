@@ -338,6 +338,20 @@ pub struct PluginFolders {
 }
 
 impl AcpAgentConfig {
+    pub(crate) fn supports_steer(&self, peer: Option<&crate::connection::AgentCaps>) -> bool {
+        self.steer_by_prompt
+            && if self.antigravity_preset.is_none() {
+                !self.require_model
+            } else {
+                peer.filter(|peer| peer.agent_name.as_deref() == Some("Antigravity ACP Server"))
+                    .and_then(|peer| peer.agent_version.as_deref())
+                    .and_then(|value| {
+                        semver::Version::parse(value.strip_prefix('v').unwrap_or(value)).ok()
+                    })
+                    .is_some_and(|version| version >= semver::Version::new(1, 5, 0))
+            }
+    }
+
     /// A generic agent run as `command`, with default limits.
     #[must_use]
     pub fn new(id: impl Into<CompactString>, command: impl Into<PathBuf>) -> Self {

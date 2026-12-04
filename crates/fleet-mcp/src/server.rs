@@ -874,7 +874,7 @@ impl FleetMcp {
 
     #[tool(
         name = "fleet_session_send",
-        description = "Send a message to a session that is not running a turn, starting one; attachments names files to attach by absolute path. A parked session is resumed by it, and so is a stopped one that can resume (refused with the reason otherwise); delegate reports the session missed while it was away lead the same turn. if_state limits delivery to the listed session states, checked atomically; a mismatch returns state_mismatch and actual_state without resuming or copying attachments. steer=true steers an active turn instead of starting one. Claude, Codex, and ACP agents with steering, such as the antigravity preset, support it. Running and awaiting_approval in if_state require steer=true. Without steer a session with a turn running refuses the message (it is not queued): fleet_session_wait, fleet_session_steer, or fleet_session_interrupt. A person's send to an idle waiting delegate can queue for a slot; it returns status queued, turn, and queue_position immediately, even with wait=true. To retry the same queued send, reuse its idempotency_key. Otherwise with wait=true (up to timeout_s) it returns when the turn ends: outcome plus the final assistant message (truncated), or pending_approvals if the agent needs a decision (answer with fleet_session_approve). Without wait it returns the turn id immediately; use fleet_session_wait later.",
+        description = "Send a message to a session that is not running a turn, starting one; attachments names files to attach by absolute path. A parked session is resumed by it, and so is a stopped one that can resume (refused with the reason otherwise); delegate reports the session missed while it was away lead the same turn. if_state limits delivery to the listed session states, checked atomically; a mismatch returns state_mismatch and actual_state without resuming or copying attachments. steer=true steers an active turn instead of starting one. Antigravity accepts a steer without interrupting the running turn on agy 1.5.0 or newer. Older versions refuse it. Running and awaiting_approval in if_state require steer=true. Without steer a session with a turn running refuses the message (it is not queued): fleet_session_wait, fleet_session_steer, or fleet_session_interrupt. A person's send to an idle waiting delegate can queue for a slot; it returns status queued, turn, and queue_position immediately, even with wait=true. To retry the same queued send, reuse its idempotency_key. Otherwise with wait=true (up to timeout_s) it returns when the turn ends: outcome plus the final assistant message (truncated), or pending_approvals if the agent needs a decision (answer with fleet_session_approve). Without wait it returns the turn id immediately; use fleet_session_wait later.",
         annotations(
             title = "Send message to session",
             read_only_hint = false,
@@ -891,7 +891,7 @@ impl FleetMcp {
 
     #[tool(
         name = "fleet_session_steer",
-        description = "Inject extra guidance into a session's running turn. Claude, Codex, and ACP agents with steering, such as the antigravity preset, support it. For an idle session, use fleet_session_send.",
+        description = "Inject extra guidance into a session's running turn. Antigravity accepts a steer without interrupting the running turn on agy 1.5.0 or newer. Older versions refuse it. For an idle session, use fleet_session_send.",
         annotations(
             title = "Steer running turn",
             read_only_hint = false,

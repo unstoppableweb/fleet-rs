@@ -348,12 +348,15 @@ fn launch_in_mode(
     created_mode: PermissionMode,
 ) -> (Launch, EventStream) {
     let (sink, events) = fleet_harness::sink::channel(1);
+    let native = conn.agent.antigravity_preset.is_some();
     let launch = Launch {
         cx,
         agent: Arc::clone(&conn.agent),
         conn,
         caps: AgentCaps {
             close,
+            agent_name: native.then(|| "Antigravity ACP Server".into()),
+            agent_version: native.then(|| "1.5.0".into()),
             ..AgentCaps::default()
         },
         sink,
@@ -399,17 +402,120 @@ async fn peer_message(agent: &mut Channel, method: &str) -> Value {
 }
 
 #[tokio::test(start_paused = true)]
+async fn trailing_prompt_refusal_precedes_inbox_admission() {
+    check_trailing_prompt(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn trailing_prompt_can_settle_before_send() {
+    check_trailing_prompt(false).await;
+}
+
+async fn check_trailing_prompt(hold_inbox: bool) {
+    with_trailing_prompt(async |session, peer, key| {
+        let send = session.start_turn(TurnId::new(), TurnInput::text("next"));
+        tokio::pin!(send);
+        if hold_inbox {
+            let _permits = session.tx.try_reserve_many(session.tx.capacity()).unwrap();
+            let start = Instant::now();
+            let error = send.await.unwrap_err();
+            assert!(error.to_string().contains("superseded"), "{error}");
+            assert!(start.elapsed() >= CONFIRM_BUDGET);
+        } else {
+            assert!(futures::poll!(&mut send).is_pending());
+            tokio::time::advance(CONFIRM_BUDGET / 2).await;
+            assert!(futures::poll!(&mut send).is_pending());
+            session
+                .shared
+                .conn
+                .prompts
+                .settled("synthetic-session", key);
+            send.await.unwrap();
+            peer_message(peer, "session/prompt").await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn trailing_prompt_bounds_the_named_choice_wait() {
+    with_trailing_prompt(async |session, _, _| {
+        session
+            .shared
+            .set_surface(None, Some(tests::agent_options()));
+        let change = session.apply_named(Named::Model, "smart");
+        tokio::pin!(change);
+        assert!(futures::poll!(&mut change).is_pending());
+        tokio::time::advance(CONFIRM_BUDGET).await;
+        let Poll::Ready(Err(fault)) = futures::poll!(change) else {
+            panic!("model choice did not fail within the confirmation budget");
+        };
+        assert_eq!(fault.code, "model_select_failed");
+        assert!(fault.message.contains("still pending"), "{}", fault.message);
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn trailing_prompt_bounds_the_initial_mode_wait() {
+    with_trailing_prompt(async |session, _, _| {
+        *session.shared.modes.lock() = tests::surface("default", &["default", "plan"]);
+        let mut spec = SessionSpec::new(SessionId::new(), HarnessKind::Acp, std::env::temp_dir());
+        spec.permission_mode = PermissionMode::Plan;
+        let mut events = Vec::new();
+        let change = session.enforce_initial_mode(&spec, &mut events);
+        tokio::pin!(change);
+        assert!(futures::poll!(&mut change).is_pending());
+        tokio::time::advance(CONFIRM_BUDGET).await;
+        let Poll::Ready(Err(HarnessError::Unavailable(reason))) = futures::poll!(change) else {
+            panic!("mode change did not fail within the confirmation budget");
+        };
+        assert!(reason.contains("still pending"), "{reason}");
+    })
+    .await;
+}
+
+async fn with_trailing_prompt(check: impl AsyncFnOnce(&AcpSession, &mut Channel, PromptKey)) {
+    let (client, mut peer) = Channel::duplex();
+    Client
+        .v1()
+        .connect_with(client, async move |cx| {
+            let mut agent = AcpAgentConfig::new(ANTIGRAVITY_ID, "unused");
+            agent.antigravity_preset = Some(fleet_core::endpoint::AntigravityPreset::Explicit);
+            agent.steer_by_prompt = true;
+            let mut conn = Connection::in_memory_with_config(STALL, agent);
+            Arc::get_mut(&mut conn).unwrap().prompts = crate::guard::ProcessPrompts::new(true);
+            let (session, _events) = attach(cx, Arc::clone(&conn), false);
+            let key = PromptKey {
+                route: 0,
+                turn: 0,
+                sequence: 0,
+            };
+            conn.prompts.sent(&session.shared.acp_id.0, key);
+            check(&session, &mut peer, key).await;
+            conn.prompts.exited();
+            Ok(peer)
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
 async fn rejected_compaction_releases_the_idle_route_before_waking_the_caller() {
     use std::task::{Context, Wake, Waker};
 
     struct PlacementAtWake {
         router: Arc<crate::router::Router>,
+        prompts: Arc<crate::guard::ProcessPrompts>,
+        fenced: AtomicBool,
         eligible: AtomicBool,
         called: tokio::sync::Notify,
     }
 
     impl Wake for PlacementAtWake {
         fn wake(self: Arc<Self>) {
+            self.fenced
+                .store(self.prompts.pending("synthetic-session"), Ordering::Release);
             self.eligible
                 .store(self.router.eligible(true), Ordering::Release);
             self.called.notify_one();
@@ -445,6 +551,8 @@ async fn rejected_compaction_releases_the_idle_route_before_waking_the_caller() 
         assert!(conn.router.eligible(true));
         let at_wake = Arc::new(PlacementAtWake {
             router: Arc::clone(&conn.router),
+            prompts: Arc::clone(&conn.prompts),
+            fenced: AtomicBool::new(false),
             eligible: AtomicBool::new(false),
             called: tokio::sync::Notify::new(),
         });
@@ -460,9 +568,18 @@ async fn rejected_compaction_releases_the_idle_route_before_waking_the_caller() 
         })).unwrap();
         tokio::time::timeout(STALL, at_wake.called.notified()).await.unwrap();
         let decision = decision.try_recv().unwrap();
-        conn.prompts.exited();
         assert!(matches!(decision, Err(HarnessError::Unavailable(message)) if message.contains("cancelled prompts")));
         assert!(at_wake.eligible.load(Ordering::Acquire));
+        conn.prompts.settled("synthetic-session", crate::guard::PromptKey {
+            route: session.shared.route_token.load(Ordering::Acquire), turn: 1, sequence: 1,
+        });
+        let (reply, mut decision) = oneshot::channel();
+        assert!(std::pin::Pin::new(&mut decision).poll(&mut Context::from_waker(&waker)).is_pending());
+        session.tx.try_send(Inbound::Cmd(Cmd::Compact { turn: TurnId::new(), epoch: None, reply })).unwrap();
+        tokio::time::timeout(STALL, at_wake.called.notified()).await.unwrap();
+        decision.try_recv().unwrap().unwrap();
+        assert!(at_wake.fenced.load(Ordering::Acquire), "settings were not fenced at acceptance");
+        conn.prompts.exited();
         Ok(peer)
     }).await.unwrap();
 }

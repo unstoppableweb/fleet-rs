@@ -1075,6 +1075,14 @@ pub trait HarnessSession: Send + Sync + std::fmt::Debug {
         None
     }
 
+    /// Registers the edit or refuses it before the daemon queues a row change.
+    fn try_begin_mode_edit(
+        &self,
+        mode: PermissionMode,
+    ) -> Result<Option<ModeEditId>, HarnessError> {
+        Ok(self.begin_mode_edit(mode))
+    }
+
     /// `Some(at_open)` once a harness that answers permission requests
     /// itself withdrew its automatic authority for this connection (the
     /// same fact as `HarnessEvent::AutomaticWithdrawn`, read now: the daemon

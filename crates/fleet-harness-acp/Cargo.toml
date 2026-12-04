@@ -27,6 +27,7 @@ iri-string = "0.7.14"
 num-bigint = "0.4.8"
 parking_lot.workspace = true
 regex-automata = { version = "0.4", default-features = false, features = ["std", "meta", "perf", "unicode", "hybrid", "nfa-backtrack", "dfa-onepass"] }
+semver.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

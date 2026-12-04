@@ -2029,7 +2029,7 @@ pub(crate) enum SessionCommand {
         /// Running and awaiting-approval require --steer.
         #[arg(long, value_enum, value_delimiter = ',', num_args = 1)]
         if_state: Option<Vec<StateArg>>,
-        /// Steer an active turn; otherwise start a turn (opt-in).
+        /// Steer an active turn; otherwise start a turn. Antigravity requires agy 1.5.0 or newer to steer.
         #[arg(long)]
         steer: bool,
         /// Reuse this key to retry the same queued send. Generated if omitted.
@@ -2054,8 +2054,8 @@ pub(crate) enum SessionCommand {
     /// (`--in 15m`). Attached files are read when it is sent; `--if-state`
     /// and `--steer` are checked then too.
     Schedule(ScheduleArgs),
-    /// Inject guidance into a running turn. Supported by Claude, Codex, and
-    /// ACP agents with steering, such as the `antigravity` preset.
+    /// Inject guidance into a running turn without interrupting it. Antigravity
+    /// accepts a steer on agy 1.5.0 or newer and refuses it on older versions.
     Steer {
         /// Session id.
         session: String,

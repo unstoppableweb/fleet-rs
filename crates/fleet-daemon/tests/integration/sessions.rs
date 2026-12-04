@@ -3681,6 +3681,7 @@ struct Probe {
     /// Mode edits registered with the harness (`begin_mode_edit`) and not
     /// ended.
     mode_edits: std::sync::atomic::AtomicUsize,
+    refuse_mode_registration: std::sync::atomic::AtomicBool,
     /// What `automatic_withdrawal` answers (no event is sent for it).
     withdrawal: std::sync::Mutex<Option<bool>>,
     /// The native id each `open` was asked to resume, in order.
@@ -4296,6 +4297,16 @@ impl HarnessSession for ProbeSession {
     fn begin_mode_edit(&self, _mode: PermissionMode) -> Option<fleet_harness::ModeEditId> {
         let edit = self.probe.mode_edits.fetch_add(1, Ordering::SeqCst);
         Some(fleet_harness::ModeEditId(edit as u64))
+    }
+
+    fn try_begin_mode_edit(
+        &self,
+        mode: PermissionMode,
+    ) -> Result<Option<fleet_harness::ModeEditId>, HarnessError> {
+        if self.probe.refuse_mode_registration.load(Ordering::SeqCst) {
+            return Err(HarnessError::Busy);
+        }
+        Ok(self.begin_mode_edit(mode))
     }
 
     fn automatic_withdrawal(&self) -> Option<bool> {
@@ -16000,6 +16011,31 @@ async fn a_mode_edit_waiting_in_the_queue_stops_automatic_allows() {
         .await
         .unwrap();
     let turn = rig.probe_turn(&probe, session.id).await;
+    probe.refuse_mode_registration.store(true, Ordering::SeqCst);
+    let refused = rig
+        .kernel
+        .sessions
+        .update_settings(
+            session.id,
+            fleet_core::Change::Keep,
+            fleet_core::Change::Keep,
+            Some(PermissionMode::Ask),
+            None,
+        )
+        .await;
+    assert!(refused.is_err(), "the daemon stored a refused mode");
+    assert_eq!(
+        rig.kernel
+            .sessions
+            .get(session.id)
+            .await
+            .unwrap()
+            .permission_mode,
+        PermissionMode::FullAccess
+    );
+    probe
+        .refuse_mode_registration
+        .store(false, Ordering::SeqCst);
     let mut sub = rig.subscribe();
     let sink = probe.sink(session.id);
     let first = approval(

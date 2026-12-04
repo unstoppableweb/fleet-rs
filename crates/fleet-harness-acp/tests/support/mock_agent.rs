@@ -388,7 +388,11 @@ async fn main() -> Result<()> {
                 }
                 let mut response = InitializeResponse::new(req.protocol_version)
                     .agent_capabilities(caps)
-                    .agent_info(Implementation::new("fleet-acp-mock-agent", "0.0.1"));
+                    .agent_info(Implementation::new(
+                        std::env::var("MOCK_AGENT_NAME")
+                            .unwrap_or_else(|_| "fleet-acp-mock-agent".to_owned()),
+                        std::env::var("MOCK_AGENT_VERSION").unwrap_or_else(|_| "0.0.1".to_owned()),
+                    ));
                 if flag("MOCK_AUTH") {
                     response = response.auth_methods(vec![AuthMethod::Agent(
                         AuthMethodAgent::new("key", "API key"),
@@ -967,6 +971,16 @@ async fn steer_response(
     if second {
         script.second_arrived.notify_one();
     } else {
+        if flag("MOCK_STEER_DRIFT") {
+            let options = config_options("fast", "high", &start_mode());
+            notify(
+                cx,
+                id,
+                SessionUpdate::ConfigOptionUpdate(
+                    agent_client_protocol::v1::schema::ConfigOptionUpdate::new(options),
+                ),
+            )?;
+        }
         notify(cx, id, chunk("first prompt running"))?;
         script.second_arrived.notified().await;
     }

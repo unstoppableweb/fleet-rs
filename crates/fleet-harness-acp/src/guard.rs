@@ -7,6 +7,7 @@ use fleet_core::SessionId;
 use fleet_core::model::NativeRef;
 use fleet_harness::HarnessEvent;
 use parking_lot::Mutex;
+use tokio::time::{Instant, error::Elapsed, timeout_at};
 
 const REATTACH_KEY: &str = "acp_compaction_unsettled";
 
@@ -23,6 +24,7 @@ pub(crate) struct PromptKey {
 pub(crate) struct ProcessPrompts {
     id: SessionId,
     reattachable: bool,
+    changed: tokio::sync::Notify,
     prompts: Mutex<Option<HashMap<Arc<str>, HashSet<PromptKey>>>>,
 }
 
@@ -31,6 +33,7 @@ impl ProcessPrompts {
         let process = Arc::new(Self {
             id: SessionId::new(),
             reattachable,
+            changed: tokio::sync::Notify::new(),
             prompts: Mutex::new(Some(HashMap::new())),
         });
         if reattachable {
@@ -57,12 +60,14 @@ impl ProcessPrompts {
             keys.remove(&key);
             if keys.is_empty() {
                 prompts.remove(session);
+                self.changed.notify_waiters();
             }
         }
     }
 
     pub(crate) fn exited(&self) {
         self.prompts.lock().take();
+        self.changed.notify_waiters();
         PROCESSES.lock().remove(&self.id);
     }
 
@@ -136,32 +141,54 @@ impl PromptGuard {
         self.current.pending(session) || self.pending_previous(session)
     }
 
-    pub(crate) fn sole_prompt(&self, session: &str, route: u64, turn: u64) -> Option<PromptKey> {
-        self.with_sole_prompt(session, route, turn, |prompt| prompt)
+    pub(crate) async fn wait_idle(&self, session: &str, deadline: Instant) -> Result<(), Elapsed> {
+        for process in self.previous.iter().chain(std::iter::once(&self.current)) {
+            loop {
+                let changed = process.changed.notified();
+                if !process.pending(session) {
+                    break;
+                }
+                timeout_at(deadline, changed).await?;
+            }
+        }
+        Ok(())
     }
 
-    pub(crate) fn with_sole_prompt<T>(
+    pub(crate) fn sole_prompt(&self, session: &str, route: u64, turn: u64) -> Option<PromptKey> {
+        self.with_prompt(session, route, turn, false, |prompt, _| prompt)
+    }
+
+    pub(crate) fn with_prompt<T>(
         &self,
         session: &str,
         route: u64,
         turn: u64,
-        commit: impl FnOnce(Option<PromptKey>) -> T,
+        same_turn: bool,
+        commit: impl FnOnce(Option<PromptKey>, Option<&HashSet<PromptKey>>) -> T,
     ) -> T {
         if self.pending_previous(session) {
-            return commit(None);
+            return commit(None, None);
         }
         let prompts = self.current.prompts.lock();
-        let sole = prompts
-            .as_ref()
-            .and_then(|prompts| prompts.get(session))
-            .filter(|prompts| prompts.len() == 1)
-            .and_then(|prompts| {
-                prompts
-                    .iter()
-                    .copied()
-                    .find(|prompt| prompt.route == route && prompt.turn == turn)
-            });
-        commit(sole)
+        let outstanding = prompts.as_ref().and_then(|prompts| prompts.get(session));
+        let sole = outstanding.and_then(|prompts| {
+            let first = *prompts.iter().next()?;
+            if !prompts
+                .iter()
+                .all(|key| key.route == route && key.turn == turn)
+            {
+                None
+            } else if same_turn {
+                Some(PromptKey {
+                    route,
+                    turn,
+                    sequence: turn,
+                })
+            } else {
+                (prompts.len() == 1).then_some(first)
+            }
+        });
+        commit(sole, outstanding)
     }
 
     pub(crate) fn snapshot(&self, session: &str, native: &mut NativeRef) {

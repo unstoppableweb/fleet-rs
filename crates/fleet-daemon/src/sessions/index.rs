@@ -383,14 +383,15 @@ impl Live {
     pub(super) fn mode_edit_pending(
         &self,
         mode: fleet_core::model::PermissionMode,
-    ) -> ModeEditPending {
+    ) -> ServiceResult<ModeEditPending> {
+        let edit = self.handle.try_begin_mode_edit(mode)?;
         self.mode_edits.fetch_add(1, Ordering::SeqCst);
-        ModeEditPending {
+        Ok(ModeEditPending {
             count: Arc::clone(&self.mode_edits),
             harness: Arc::clone(&self.handle),
-            edit: self.handle.begin_mode_edit(mode),
+            edit,
             mode,
-        }
+        })
     }
 
     /// Whether a mode edit is received but not yet applied.
