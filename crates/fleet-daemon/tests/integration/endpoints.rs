@@ -4398,14 +4398,23 @@ async fn agy_review_fork_uses_native_when_parked_source_changes_after_first_read
     assert!(source.endpoint.is_some());
     settle_fork_source_turn(&rig, source.id).await;
     rig.kernel.sessions.park(source.id).await.unwrap();
-    let (read, release) = rig.kernel.sessions.fork_held_pause().arm(source.id);
+    let (mut read, release) = rig.kernel.sessions.fork_held_pause().arm(source.id);
     let ctx = RequestCtx::internal();
-    let fork = rig.kernel.sessions.fork(&ctx, source.id);
-    tokio::pin!(fork);
-    tokio::select! {
-        result = &mut fork => panic!("fork did not wait: {result:?}"),
-        result = read => result.unwrap(),
-    }
+    // The fork is retried while the source settles.
+    let fork = crate::wait::wait_for(FORK_SOURCE_SETTLING, async || {
+        let mut fork = Box::pin(rig.kernel.sessions.fork(&ctx, source.id));
+        tokio::select! {
+            result = &mut fork => match result {
+                Err(error) if source_has_unsettled_history(&error) => None,
+                result => panic!("fork did not wait: {result:?}"),
+            },
+            result = &mut read => {
+                result.unwrap();
+                Some(fork)
+            }
+        }
+    })
+    .await;
     rig.call_as_person(RequestBody::UpdateSessionEndpoint {
         id: source.id,
         endpoint: None,
@@ -4848,12 +4857,15 @@ async fn agy_fork_uses_the_native_choice_instead_of_the_proxy_default_or_a_stale
                 .await
                 .unwrap();
         }
-        let fork = rig
-            .kernel
-            .sessions
-            .fork(&RequestCtx::internal(), native.id)
-            .await
-            .unwrap();
+        let ctx = RequestCtx::internal();
+        let sessions = &rig.kernel.sessions;
+        let fork = crate::wait::wait_for(FORK_SOURCE_SETTLING, || async {
+            match sessions.fork(&ctx, native.id).await {
+                Err(error) if stale && source_has_unsettled_history(&error) => None,
+                result => Some(result.unwrap()),
+            }
+        })
+        .await;
         assert_eq!(fork.root, fork.id);
         assert_eq!(
             (fork.endpoint, fork.native_sign_in),
@@ -4865,6 +4877,12 @@ async fn agy_fork_uses_the_native_choice_instead_of_the_proxy_default_or_a_stale
         assert!(launch.endpoint.is_none());
     }
     rig.kernel.shutdown().await;
+}
+
+const FORK_SOURCE_SETTLING: &str = "fork admission: the source still has unsettled history";
+
+fn source_has_unsettled_history(error: &ServiceError) -> bool {
+    error.code == ErrorCode::Conflict && error.message.contains("unsettled history")
 }
 
 async fn settle_fork_source_turn(rig: &Rig, session: SessionId) {
