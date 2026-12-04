@@ -2485,6 +2485,31 @@ impl Env {
         )))
     }
 
+    pub(super) async fn check_lifecycle_admission(
+        &self,
+        id: SessionId,
+        check: &LifecycleCheck,
+        tree_stop: Option<&super::tree::TreeStop>,
+    ) -> ServiceResult<()> {
+        #[cfg(test)]
+        self.lifecycle_admission_pause.pause(id).await;
+        match tree_stop {
+            Some(stopping) => stopping.apply(self, check, true).await,
+            None => check.check(id).await,
+        }
+    }
+
+    pub(super) async fn admit_lifecycle(
+        &self,
+        id: SessionId,
+        check: &LifecycleCheck,
+        tree_stop: Option<&super::tree::TreeStop>,
+    ) -> ServiceResult<super::source_use::SourceHold> {
+        let history = self.source_uses.reserve_invalidation(id).await;
+        self.check_lifecycle_admission(id, check, tree_stop).await?;
+        Ok(history.invalidate())
+    }
+
     /// `park`/`stop` of a session without an actor: only the row changes.
     async fn close_cold(
         self: &Arc<Self>,
@@ -2502,11 +2527,6 @@ impl Env {
         {
             return Err(blocked);
         }
-        if let Some(stopping) = tree_stop {
-            stopping.apply(self, check, true).await?;
-        } else {
-            check.check(id).await?;
-        }
         if mode == CloseMode::Stop
             && session.harness.kind == HarnessKind::Acp
             && self
@@ -2521,6 +2541,7 @@ impl Env {
                         ServiceError::unavailable("ACP close recovery check timed out")
                     })??
             {
+                self.check_lifecycle_admission(id, check, tree_stop).await?;
                 let env = Arc::clone(self);
                 let check = check.clone();
                 return tokio::spawn(async move {
@@ -2532,58 +2553,58 @@ impl Env {
                 .map_err(|_| ServiceError::internal("ACP close recovery task failed"))?;
             }
         }
-        if mode == CloseMode::Stop && session.interrupted.take().is_some() {
-            self.store()
-                .write(WriteCmd::UpsertSession(session.clone()))
-                .await?;
-            self.bus()
-                .publish(EventBody::SessionUpserted(session.clone()));
-            check.check(id).await?;
-        }
+        let cleared = mode == CloseMode::Stop && session.interrupted.take().is_some();
+        let failed = matches!(session.state, SessionState::Failed { .. });
         let target = match (mode, &session.state) {
             // Already terminal: nothing to do. (A `Failed` session keeps its
             // reason; stopping it must not turn it into a plain `Stopped`.)
-            (CloseMode::Stop, SessionState::Failed { .. }) => {
-                self.store()
-                    .write(WriteCmd::SetDispatchFailure(id, None))
-                    .await?;
-                return Ok(());
-            }
-            (CloseMode::Park, SessionState::Parked) | (CloseMode::Stop, SessionState::Stopped) => {
-                return Ok(());
-            }
+            (CloseMode::Park, SessionState::Parked)
+            | (CloseMode::Stop, SessionState::Stopped | SessionState::Failed { .. }) => None,
             (CloseMode::Park, state) => {
                 return Err(ServiceError::conflict(format!(
                     "session {id} is {}, not live; nothing to park",
                     kind_of(state)
                 )));
             }
-            (CloseMode::Stop, _) => SessionState::Stopped,
+            (CloseMode::Stop, _) => Some(SessionState::Stopped),
+        };
+        let Some(target) = target else {
+            self.check_lifecycle_admission(id, check, tree_stop).await?;
+            let mut writes = Vec::new();
+            if cleared {
+                writes.push(WriteCmd::UpsertSession(session.clone()));
+            }
+            if mode == CloseMode::Stop && failed {
+                writes.push(WriteCmd::SetDispatchFailure(id, None));
+            }
+            if !writes.is_empty() {
+                self.store().write(WriteCmd::Batch(writes)).await?;
+            }
+            if cleared {
+                self.bus().publish(EventBody::SessionUpserted(session));
+            }
+            return Ok(());
         };
         let previous = std::mem::replace(&mut session.state, target.clone());
-        let _history = self.source_uses.invalidate(id).await;
         session.last_active_at = Timestamp::now();
         let mut emitter = Emitter::restored(self.store(), self.bus().clone(), &session).await?;
-        check.check(id).await?;
-        if ancestor {
-            // Before the stop, like a live descendant's notice.
-            emitter.emit(EventKind::Notice {
-                notice: Notice {
-                    severity: Severity::Info,
-                    code: "ancestor_stopped".into(),
-                    message: "an ancestor session was stopped".into(),
-                    limit: None,
-                    compaction: None,
-                },
-            });
-        }
+        let _history = self.admit_lifecycle(id, check, tree_stop).await?;
+        let notice = ancestor.then(|| EventKind::Notice {
+            notice: Notice {
+                severity: Severity::Info,
+                code: "ancestor_stopped".into(),
+                message: "an ancestor session was stopped".into(),
+                limit: None,
+                compaction: None,
+            },
+        });
         emitter
             .state(
                 self.store(),
                 WriteCmd::UpsertSession(session.clone()),
                 Some(previous),
                 &session,
-                None,
+                notice,
                 &self.turn_signal_tap,
             )
             .await?;

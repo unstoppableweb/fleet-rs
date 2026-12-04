@@ -76,6 +76,8 @@ mod implement_restart_tests;
 mod index;
 mod interrupted;
 mod lifecycle;
+#[cfg(test)]
+mod lifecycle_tests;
 mod open;
 mod ops;
 mod order;

@@ -106,15 +106,11 @@ impl QueuedAuthority {
 pub type SendGuard = Arc<dyn Fn() -> BoxFuture<'static, ServiceResult<()>> + Send + Sync>;
 
 #[derive(Clone, Default)]
-pub(crate) struct LifecycleCheck(Option<Arc<(Arc<Reach>, Caller)>>);
+pub(crate) struct LifecycleCheck(Option<Arc<(Arc<Reach>, Caller, SessionId)>>);
 
 impl LifecycleCheck {
-    pub(crate) fn new(reach: &Arc<Reach>, caller: &Caller) -> Self {
-        Self((!caller.is_person()).then(|| Arc::new((Arc::clone(reach), caller.clone()))))
-    }
-
-    pub(crate) fn is_restricted(&self) -> bool {
-        self.0.is_some()
+    pub(crate) fn new(reach: &Arc<Reach>, caller: &Caller, named: SessionId) -> Self {
+        Self((!caller.is_person()).then(|| Arc::new((Arc::clone(reach), caller.clone(), named))))
     }
 
     pub(crate) async fn check(&self, target: SessionId) -> ServiceResult<()> {
@@ -125,7 +121,7 @@ impl LifecycleCheck {
         &self,
         ids: &[SessionId],
     ) -> ServiceResult<Option<CallerAuthority>> {
-        let Some((reach, caller)) = self.0.as_deref() else {
+        let Some((reach, caller, named)) = self.0.as_deref() else {
             return Ok(None);
         };
         let checked = parking_lot::Mutex::new(None);
@@ -133,7 +129,15 @@ impl LifecycleCheck {
             .settled_check(|| async {
                 let auth = reach.authority(caller).await;
                 for &id in ids {
-                    reach.check_reach(&auth, id).await?;
+                    reach.check_reach(&auth, id).await.map_err(|error| {
+                        if id != *named
+                            && matches!(error.code, ErrorCode::Unauthorized | ErrorCode::NotFound)
+                        {
+                            tree_refusal()
+                        } else {
+                            error
+                        }
+                    })?;
                 }
                 *checked.lock() = Some(auth);
                 Ok(())
@@ -141,6 +145,13 @@ impl LifecycleCheck {
             .await?;
         Ok(checked.into_inner())
     }
+}
+
+pub(crate) fn tree_refusal() -> ServiceError {
+    ServiceError::new(
+        ErrorCode::Unauthorized,
+        "The caller does not have authority for the full session tree.",
+    )
 }
 
 /// Shared authority checks for socket requests and scheduled delivery.

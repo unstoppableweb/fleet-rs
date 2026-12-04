@@ -411,6 +411,9 @@ Create and change things:
   `confirm: true`.
 - `fleet_import_apply` - import named items from Canopy.
 
+Interrupt, stop, and park check the caller's authority for each target.
+A refused lifecycle request is not applied.
+
 Destructive (confirm with the user first):
 
 - `fleet_session_stop` - end a session's agent (transcript kept). `scope: tree` also

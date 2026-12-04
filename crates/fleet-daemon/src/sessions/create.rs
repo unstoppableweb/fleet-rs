@@ -1182,6 +1182,12 @@ impl Env {
             let (resume, resume_mode, fork_history) = match fork {
                 None => (None, ResumeMode::Continue, None),
                 Some(fork) => {
+                    #[cfg(test)]
+                    if let Some(attempt) = &attempt {
+                        self.lifecycle_fork_pause
+                            .pause_with(fork.id, Arc::clone(&attempt.fence))
+                            .await;
+                    }
                     #[cfg(feature = "test-support")]
                     self.fork_copy_pause.pause(fork.id).await;
                     if ctx.cancel.is_cancelled() {

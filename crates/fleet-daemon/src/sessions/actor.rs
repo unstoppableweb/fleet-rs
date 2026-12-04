@@ -479,6 +479,8 @@ pub(super) struct CloseExpiredWait {
 pub(super) enum Command {
     #[cfg(test)]
     ReadActiveTurn(oneshot::Sender<Option<TurnId>>),
+    #[cfg(test)]
+    ReadLifecycleState(oneshot::Sender<(Option<TurnId>, bool)>),
     StartTurn(Box<StartTurnCmd>),
     Compact(Box<CompactCmd>),
     Steer(Box<SteerCmd>),
@@ -2194,6 +2196,10 @@ impl Actor {
                 Command::ReadActiveTurn(reply) => {
                     let _ = reply.send(self.turn.as_ref().map(|turn| turn.id));
                 }
+                #[cfg(test)]
+                Command::ReadLifecycleState(reply) => {
+                    let _ = reply.send((self.interrupted_turn, self.closing_ancestor));
+                }
                 Command::Flush { reply, scope } => self.flush_command(reply, scope).await,
                 // Nobody reads a link announced while the session is ending.
                 Command::LinkChild { .. } | Command::NoteDelegation { .. } => {}
@@ -2251,6 +2257,10 @@ impl Actor {
             #[cfg(test)]
             Command::ReadActiveTurn(reply) => {
                 let _ = reply.send(self.turn.as_ref().map(|turn| turn.id));
+            }
+            #[cfg(test)]
+            Command::ReadLifecycleState(reply) => {
+                let _ = reply.send((self.interrupted_turn, self.closing_ancestor));
             }
             Command::StartTurn(c) => {
                 let StartTurnCmd {
@@ -2372,10 +2382,7 @@ impl Actor {
                 ancestor,
                 check,
             } => {
-                let result = match check.check(self.id).await {
-                    Ok(()) => self.interrupt(ancestor).await,
-                    Err(error) => Err(error.into()),
-                };
+                let result = self.interrupt(ancestor, &check).await;
                 let _ = reply.send(result);
             }
             Command::Edit(c) => {
@@ -2505,18 +2512,11 @@ impl Actor {
                 } else {
                     policy
                 };
-                if ancestor {
-                    self.closing_ancestor = true;
-                    self.emit_ancestor_notice(
-                        "ancestor_stopped",
-                        "an ancestor session was stopped",
-                    );
-                }
                 self.close(
                     mode,
                     policy,
                     reply,
-                    Some((&check, tree_stop.as_deref())),
+                    Some((&check, tree_stop.as_deref(), ancestor)),
                     None,
                 )
                 .await;
@@ -5746,10 +5746,12 @@ impl Actor {
         Ok(())
     }
 
-    async fn interrupt(&mut self, ancestor: bool) -> Result<(), CallError> {
+    async fn interrupt(&mut self, ancestor: bool, check: &LifecycleCheck) -> Result<(), CallError> {
         if !self.is_busy() {
+            check.check(self.id).await?;
             return Err(ServiceError::conflict("no turn is running").into());
         }
+        let history = self.env.admit_lifecycle(self.id, check, None).await?;
         if ancestor {
             self.emit_ancestor_notice(
                 "ancestor_interrupted",
@@ -5768,6 +5770,7 @@ impl Actor {
             .drive_history(
                 async move { handle.interrupt().await },
                 Some(Instant::now() + CALL_TIMEOUT),
+                history,
             )
             .await;
         if result.is_err() && self.interrupted_turn == turn {
@@ -6658,7 +6661,7 @@ impl Actor {
         mode: CloseMode,
         policy: ClosePolicy,
         mut reply: Reply<()>,
-        request: Option<(&LifecycleCheck, Option<&super::tree::TreeStop>)>,
+        request: Option<(&LifecycleCheck, Option<&super::tree::TreeStop>, bool)>,
         guard: Option<&crate::reach::SendGuard>,
     ) {
         let acp = self.live.row.lock().harness.kind == fleet_core::model::HarnessKind::Acp;
@@ -6764,20 +6767,26 @@ impl Actor {
                 return;
             }
         }
-        let mut history = None;
-        if let Some((check, tree_stop)) = request {
-            if check.is_restricted() {
-                history = Some(self.env.source_uses.invalidate(self.id).await);
+        let history = if let Some((check, tree_stop, ancestor)) = request {
+            match self.env.admit_lifecycle(self.id, check, tree_stop).await {
+                Ok(history) => {
+                    if ancestor {
+                        self.closing_ancestor = true;
+                        self.emit_ancestor_notice(
+                            "ancestor_stopped",
+                            "an ancestor session was stopped",
+                        );
+                    }
+                    history
+                }
+                Err(error) => {
+                    let _ = reply.send(Err(error.into()));
+                    return;
+                }
             }
-            let decision = match tree_stop {
-                Some(stopping) => stopping.apply(&self.env, check, true).await,
-                None => check.check(self.id).await,
-            };
-            if let Err(error) = decision {
-                let _ = reply.send(Err(error.into()));
-                return;
-            }
-        }
+        } else {
+            self.env.source_uses.invalidate(self.id).await
+        };
         let usage = if mode == CloseMode::Stop
             && matches!(policy, ClosePolicy::Stop | ClosePolicy::Force)
         {
@@ -6789,10 +6798,7 @@ impl Actor {
             mode,
             policy,
             deadline: None,
-            _history: match history {
-                Some(history) => history,
-                None => self.env.source_uses.invalidate(self.id).await,
-            },
+            _history: history,
         });
         self.live.set_mailbox_close(match (mode, policy) {
             (_, ClosePolicy::Shutdown { .. }) => MailboxClose::Shutdown,
@@ -7064,20 +7070,21 @@ impl Actor {
     ) -> Result<T, HarnessError> {
         let deadline =
             (!self.live.handle.approval_has_own_deadline()).then(|| Instant::now() + CALL_TIMEOUT);
-        Box::pin(self.drive_history(fut, deadline)).await
+        let history = self.env.source_uses.invalidate(self.id).await;
+        Box::pin(self.drive_history(fut, deadline, history)).await
     }
 
     async fn drive_history<T>(
         &mut self,
         fut: impl Future<Output = Result<T, HarnessError>>,
         deadline: Option<Instant>,
+        _history: super::source_use::SourceHold,
     ) -> Result<T, HarnessError> {
         let turn = self
             .turn
             .as_ref()
             .map(|active| active.id)
             .or_else(|| self.pending_turn.as_ref().map(|(turn, _)| *turn));
-        let _history = self.env.source_uses.invalidate(self.id).await;
         let was_inflight = std::mem::replace(&mut self.native_write_inflight, true);
         let result = self.drive_until(fut, deadline).await;
         self.native_write_inflight = was_inflight;

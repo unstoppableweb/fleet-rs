@@ -1663,7 +1663,7 @@ impl Kernel {
                 .interrupt_checked(
                     session,
                     scope,
-                    LifecycleCheck::new(&self.reach, &ctx.caller),
+                    LifecycleCheck::new(&self.reach, &ctx.caller, session),
                 )
                 .await
                 .map(|()| S::Ok),
@@ -1686,12 +1686,12 @@ impl Kernel {
                     id,
                     fleet_protocol::StopScope::Session,
                     fleet_harness::CloseMode::Park,
-                    LifecycleCheck::new(&self.reach, &ctx.caller),
+                    LifecycleCheck::new(&self.reach, &ctx.caller, id),
                 )
                 .await
                 .map(|()| S::Ok),
             R::StopSession { id, scope } => {
-                let check = LifecycleCheck::new(&self.reach, &ctx.caller);
+                let check = LifecycleCheck::new(&self.reach, &ctx.caller, id);
                 check.check(id).await?;
                 Box::pin(
                     self.broker

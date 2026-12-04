@@ -1703,9 +1703,10 @@ impl Inner {
                         .runs
                         .get(&child)
                         .and_then(|run| run.planned_mode)
-                        .ok_or_else(|| ServiceError::not_found(child))?;
+                        .ok_or_else(crate::reach::tree_refusal)?;
                     let ceiling = self.sessions.autonomy(child, mode).ceiling;
-                    crate::reach::Reach::check_target_mode(auth, child, ceiling)?;
+                    crate::reach::Reach::check_target_mode(auth, child, ceiling)
+                        .map_err(|_| crate::reach::tree_refusal())?;
                 }
             }
             if !announce {

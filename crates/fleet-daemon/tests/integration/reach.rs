@@ -1179,6 +1179,13 @@ mod request_contracts {
         .await
     }
 
+    fn assert_public_refusal(error: &fleet_daemon::ServiceError, id: SessionId, path: &Path) {
+        assert_eq!(error.code, ErrorCode::Unauthorized);
+        assert!(!error.message.contains(&id.to_string()));
+        assert!(!error.message.to_ascii_lowercase().contains("ask"));
+        assert!(!error.message.contains(path.to_str().expect("fixture path")));
+    }
+
     async fn delegate_for_stop(
         kernel: &Kernel,
         parent: SessionId,
@@ -1253,15 +1260,26 @@ mod request_contracts {
         let child_running = hold_turn(kernel, child.id).await;
         let mut events = watch_lifecycle(kernel);
 
-        for (session, scope) in [(child.id, StopScope::Session), (root.id, StopScope::Tree)] {
-            assert_same_refusal(
-                kernel,
-                &limited,
-                child.id,
-                RequestBody::Interrupt { session, scope },
-            )
-            .await;
-        }
+        assert_same_refusal(
+            kernel,
+            &limited,
+            child.id,
+            RequestBody::Interrupt {
+                session: child.id,
+                scope: StopScope::Session,
+            },
+        )
+        .await;
+        let refusal = denied(
+            kernel,
+            &limited,
+            RequestBody::Interrupt {
+                session: root.id,
+                scope: StopScope::Tree,
+            },
+        )
+        .await;
+        assert_public_refusal(&refusal, child.id, rig.home.path());
         assert_eq!(
             kernel.sessions.get(root.id).await.expect("root").state,
             root_running.state
@@ -1345,7 +1363,8 @@ mod request_contracts {
             stop(child.id, StopScope::Session),
         )
         .await;
-        assert_same_refusal(kernel, &limited, child.id, stop(root.id, StopScope::Tree)).await;
+        let refusal = denied(kernel, &limited, stop(root.id, StopScope::Tree)).await;
+        assert_public_refusal(&refusal, child.id, rig.home.path());
         assert_eq!(kernel.sessions.get(child.id).await.expect("child"), before);
         assert!(kernel.sessions.is_live(root.id));
         assert_eq!(driver.lifecycle.closes.load(Ordering::SeqCst), 0);
@@ -1391,7 +1410,28 @@ mod request_contracts {
             SessionState::Stopped
         );
 
-        let comparison = send_refusal(kernel, &limited, child.id).await;
+        for new_descendant in [false, true] {
+            later_stop_targets(&rig, &driver, new_descendant).await;
+        }
+        kernel.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn tree_refusal_text_is_fixed() {
+        let config = DaemonConfig {
+            limits: fleet_daemon::config::Limits {
+                max_tree_concurrency: 1,
+                ..Default::default()
+            }
+            .into(),
+            ..Default::default()
+        };
+        let driver = lifecycle_driver();
+        let rig = Rig::with_driver(config, driver.clone()).await;
+        let kernel = &rig.kernel;
+        let limited = request_caller(Caller::Unverified);
+        let person = request_caller(Caller::Person);
+        let stop = |id, scope| RequestBody::StopSession { id, scope };
         let root = rig.session(PermissionMode::FullAccess).await;
         delegate_for_stop(kernel, root.id, HELD_TURN, "plan", "running").await;
         let queued = delegate_for_stop(kernel, root.id, "next task", "ask", "queued").await;
@@ -1411,15 +1451,22 @@ mod request_contracts {
             .expect("change the parked root's mode");
         let closes = driver.lifecycle.closes.load(Ordering::SeqCst);
         let mut events = watch_lifecycle(kernel);
+        let queued_before = kernel
+            .broker
+            .list_queued(&PageRequest::default())
+            .expect("queue");
+        assert_eq!(queued_before.items.len(), 1);
+        assert_eq!(queued_before.items[0].child, queued);
         let refusal = denied(kernel, &limited, stop(root.id, StopScope::Tree)).await;
-        assert_eq!(
-            refusal.message,
-            comparison
-                .message
-                .replace(&child.id.to_string(), &queued.to_string())
-        );
+        assert_public_refusal(&refusal, queued, rig.home.path());
         assert_eq!(kernel.sessions.get(root.id).await.expect("root"), parked);
-        assert_eq!(kernel.broker.tree_stats(root.id).queued, 1);
+        assert_eq!(
+            kernel
+                .broker
+                .list_queued(&PageRequest::default())
+                .expect("queue"),
+            queued_before
+        );
         assert_eq!(
             kernel
                 .sessions
@@ -1437,69 +1484,72 @@ mod request_contracts {
         call(kernel, &person, stop(root.id, StopScope::Tree))
             .await
             .expect("stop the tree");
-
-        for new_descendant in [false, true] {
-            let root = rig.session(PermissionMode::Plan).await;
-            let (sink_reply, sink) = tokio::sync::oneshot::channel();
-            *driver.lifecycle.next_sink.lock() = Some(sink_reply);
-            let child = rig.child(root.id, PermissionMode::Plan).await;
-            let sink = sink.await.expect("child event sink");
-            driver.lifecycle.pause_close.store(true, Ordering::SeqCst);
-            let stopped = tokio::spawn({
-                let kernel = Arc::clone(kernel);
-                let limited = request_caller(Caller::Unverified);
-                async move { denied(&kernel, &limited, stop(root.id, StopScope::Tree)).await }
-            });
-            tokio::time::timeout(CALL_TIMEOUT, driver.lifecycle.close_gate.entered.notified())
-                .await
-                .expect("root starts closing");
-            let retained = if new_descendant {
-                rig.child(child.id, PermissionMode::Ask).await
-            } else {
-                sink.send(fleet_harness::HarnessEvent::PermissionMode(
-                    PermissionMode::Ask,
-                ))
-                .await
-                .expect("report the child's mode");
-                tokio::time::timeout(CALL_TIMEOUT, async {
-                    loop {
-                        let row = kernel.sessions.get(child.id).await.expect("child");
-                        if row.permission_mode == PermissionMode::Ask {
-                            break row;
-                        }
-                        tokio::time::sleep(Duration::from_millis(2)).await;
-                    }
-                })
-                .await
-                .expect("apply the mode report")
-            };
-            drop(sink);
-            let mut events = watch_lifecycle(kernel);
-            driver.lifecycle.close_gate.release.notify_one();
-            let refusal = stopped.await.expect("stop request");
-            let send = send_refusal(kernel, &limited, retained.id).await;
-            assert_eq!(refusal.message, send.message);
-            assert_eq!(
-                kernel.sessions.get(root.id).await.expect("root").state,
-                SessionState::Stopped
-            );
-            assert_eq!(
-                kernel
-                    .sessions
-                    .get(retained.id)
-                    .await
-                    .expect("retained descendant")
-                    .state,
-                retained.state
-            );
-            let noticed: &[_] = if new_descendant {
-                std::slice::from_ref(&child.id)
-            } else {
-                &[]
-            };
-            assert_eq!(ancestor_notices(&mut events, "ancestor_stopped"), noticed);
-        }
+        assert_eq!(kernel.broker.tree_stats(root.id).queued, 0);
+        assert_eq!(driver.lifecycle.closes.load(Ordering::SeqCst), closes + 1);
         kernel.shutdown().await;
+    }
+
+    async fn later_stop_targets(rig: &Rig, driver: &RecordingDriver, new_descendant: bool) {
+        let kernel = &rig.kernel;
+        let stop = |id, scope| RequestBody::StopSession { id, scope };
+        let root = rig.session(PermissionMode::Plan).await;
+        let (sink_reply, sink) = tokio::sync::oneshot::channel();
+        *driver.lifecycle.next_sink.lock() = Some(sink_reply);
+        let child = rig.child(root.id, PermissionMode::Plan).await;
+        let sink = sink.await.expect("child event sink");
+        driver.lifecycle.pause_close.store(true, Ordering::SeqCst);
+        let stopped = tokio::spawn({
+            let kernel = Arc::clone(kernel);
+            let limited = request_caller(Caller::Unverified);
+            async move { denied(&kernel, &limited, stop(root.id, StopScope::Tree)).await }
+        });
+        tokio::time::timeout(CALL_TIMEOUT, driver.lifecycle.close_gate.entered.notified())
+            .await
+            .expect("root starts closing");
+        let retained = if new_descendant {
+            rig.child(child.id, PermissionMode::Ask).await
+        } else {
+            sink.send(fleet_harness::HarnessEvent::PermissionMode(
+                PermissionMode::Ask,
+            ))
+            .await
+            .expect("report the child's mode");
+            tokio::time::timeout(CALL_TIMEOUT, async {
+                loop {
+                    let row = kernel.sessions.get(child.id).await.expect("child");
+                    if row.permission_mode == PermissionMode::Ask {
+                        break row;
+                    }
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            })
+            .await
+            .expect("apply the mode report")
+        };
+        drop(sink);
+        let mut events = watch_lifecycle(kernel);
+        driver.lifecycle.close_gate.release.notify_one();
+        let refusal = stopped.await.expect("stop request");
+        assert_eq!(refusal.code, ErrorCode::Unauthorized);
+        assert_eq!(
+            kernel.sessions.get(root.id).await.expect("root").state,
+            SessionState::Stopped
+        );
+        assert_eq!(
+            kernel
+                .sessions
+                .get(retained.id)
+                .await
+                .expect("retained descendant")
+                .state,
+            retained.state
+        );
+        let noticed: &[_] = if new_descendant {
+            std::slice::from_ref(&child.id)
+        } else {
+            &[]
+        };
+        assert_eq!(ancestor_notices(&mut events, "ancestor_stopped"), noticed);
     }
 
     #[tokio::test]
