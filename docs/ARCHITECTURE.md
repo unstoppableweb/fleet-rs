@@ -10896,9 +10896,8 @@ the retry time and the owed push.
 | New epoch | Reads in flight and queued are forgotten; tries stay | Read every unnamed turn and every session with open questions |
 
 Serving rules: `pendingQuestions` comes only from `questions` whose `row_gen`
-is the session's current one, else `[]`; since a read result applies only in
-its own epoch and view and a reload start clears them, no other path serves
-prompt text, and a closed prompt is never served from cache.
+is the session's current one, else `[]`. A read result applies only in its own
+epoch and view, and a reload start clears the questions.
 `chatTurnGroups` holds the last ended turn's group when named (`complete:
 true`), then the running turn's when named (`complete: false`): an unnamed
 running turn never hides the last ended one. `lastTurnEnd` comes from the
@@ -10908,8 +10907,8 @@ has no group and no `lastTurnEnd`.
 
 Limits and liveness: at most 1 read in flight per session (`again` queues
 one more) and 32 in all (the rest wait in order). A read holds its place
-until the daemon answers or the epoch ends; there is no client timeout per
-read, and a read's result is applied before the next queued read starts.
+until the daemon answers or the epoch ends. A read's result is applied before
+the next queued read starts.
 A turn that is never named costs at most 4 reads while it runs and 4 after
 it ends. The liveness assumption is that an open daemon connection always
 answers a read: when a read is older than 60 s, the watchdog ends the
