@@ -19,6 +19,10 @@ use serde_json::{Value, json};
 
 use crate::expected_tools::EXPECTED_TOOLS;
 
+#[cfg(unix)]
+#[path = "../../../fleet/tests/fixtures/steer_agent.rs"]
+mod steer_agent;
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn harnesses_reports_unavailable_agents_in_a_separate_field() {
     let env = Env::new();
@@ -295,16 +299,9 @@ for line in sys.stdin:
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn codex_compaction_returns_thread_outcomes_without_claiming_completion() {
-    use std::os::unix::fs::PermissionsExt as _;
-
     let env = Env::new();
     let binary = env.dir.path().join("codex");
-    std::fs::write(
-        &binary,
-        include_str!("../../../fleet/tests/fixtures/steer-agent.py"),
-    )
-    .unwrap();
-    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+    steer_agent::install_steering_fixture(&binary);
     std::fs::write(env.dir.path().join("reply-without-ack"), []).unwrap();
     std::fs::create_dir_all(&env.paths.home).unwrap();
     std::fs::write(
@@ -3515,25 +3512,11 @@ async fn mcp_send_steer_resolves_missing_attachment_before_compacting_conflict()
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[cfg(unix)]
 async fn steer_wait_reports_an_existing_blocking_approval() {
-    use std::os::unix::fs::PermissionsExt as _;
-    use std::process::{Command, Stdio};
     use std::time::Duration;
     let env = Env::new();
     let cwd = tempfile::tempdir().unwrap();
     let binary = cwd.path().join("codex");
-    std::fs::write(
-        &binary,
-        include_str!("../../../fleet/tests/fixtures/steer-agent.py"),
-    )
-    .unwrap();
-    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
-    assert!(
-        Command::new(&binary)
-            .stdin(Stdio::null())
-            .status()
-            .unwrap()
-            .success()
-    );
+    steer_agent::install_steering_fixture(&binary);
     std::fs::write(
         cwd.path().join("approval.json"),
         include_str!("../../../fleet-harness-codex/tests/fixtures/command_approval.json"),
