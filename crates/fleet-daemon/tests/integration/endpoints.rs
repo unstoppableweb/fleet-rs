@@ -4211,6 +4211,11 @@ async fn agy_review_delegate_replies_mark_only_unstarted_settings() {
     gate.entered.notified().await;
     gate.release.notify_one();
     settled_lineage_delegate(&rig, lineage_child(&queued)).await;
+    crate::wait::wait_for("delegate slot released", || async {
+        let stats = rig.kernel.broker.tree_stats(root);
+        (stats.running == 0 && stats.queued == 0).then_some(())
+    })
+    .await;
     gate.release.notify_one();
     let (failed, running) = lineage_tool(
         &rig,
