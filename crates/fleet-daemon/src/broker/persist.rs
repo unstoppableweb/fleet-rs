@@ -895,7 +895,7 @@ async fn project_settlement(
     });
 }
 
-async fn publish_projection(
+pub(super) async fn publish_projection(
     store: &Store,
     bus: &EventBus,
     generation: GenerationId,

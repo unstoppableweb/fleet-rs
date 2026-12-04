@@ -125,6 +125,7 @@ pub(crate) use person_send::PersonSendResponse;
 mod read;
 #[cfg(test)]
 mod reopen_tests;
+mod restart_wait;
 mod routes;
 mod settle;
 mod spawn;
@@ -880,6 +881,7 @@ impl Broker {
             if self.inner.delivery.get().is_some() {
                 self.inner.restore_recovery_charges().await?;
                 self.inner.seed_cutover_wakes().await?;
+                self.inner.reconcile_restart_waits().await?;
             } else {
                 self.inner.recover().await?;
             }

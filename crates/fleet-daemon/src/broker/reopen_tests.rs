@@ -2933,6 +2933,237 @@ async fn record(rig: &Rig, parent: SessionId, child: SessionId) -> fleet_core::m
         .expect("the delegation")
 }
 
+mod restart_wait {
+    use super::*;
+    use fleet_protocol::{
+        RequestBody, ResponseBody,
+        request::{SendOptions, SendTurnIfBusy},
+    };
+
+    async fn first_send(rig: &Rig, session: SessionId, text: &str) -> TurnId {
+        let mut person = RequestCtx::internal();
+        person.caller = crate::ctx::Caller::Person;
+        let result = rig
+            .kernel
+            .handle(
+                &person,
+                RequestBody::SendTurn {
+                    session,
+                    input: TurnInput::text(text),
+                    options: SendOptions {
+                        steer: true,
+                        ..Default::default()
+                    },
+                    if_busy: SendTurnIfBusy::Queue,
+                    source_label: None,
+                },
+            )
+            .await;
+        let Ok(ResponseBody::TurnStarted { turn }) = result else {
+            panic!("the first send must start a turn: {result:?}");
+        };
+        turn
+    }
+
+    async fn wake_claims(rig: &Rig, session: SessionId) -> u32 {
+        rig.kernel
+            .deps
+            .store
+            .read(move |conn| {
+                Ok(conn.query_row(
+                    "SELECT count(*) FROM broker_delivery_owner_operations
+                WHERE session_id = ?1 AND kind = 'claim_wake' AND outcome = 'input_committed'",
+                    [session.as_bytes()],
+                    |row| row.get(0),
+                )?)
+            })
+            .await
+            .unwrap()
+    }
+
+    fn settlement_events(rig: &Rig, child: SessionId) -> usize {
+        use fleet_protocol::event::{Cursor, EventBody, SubscriptionFilter};
+        use futures::FutureExt as _;
+
+        let bus = rig.kernel.bus();
+        let head = bus.head();
+        let mut sub = bus
+            .subscribe(
+                SubscriptionFilter::default(),
+                Some(Cursor { seq: 0, ..head }),
+            )
+            .unwrap();
+        let mut count = 0;
+        while let Some(Some(crate::bus::Delivery::Event(event))) = sub.next().now_or_never() {
+            if event.cursor.seq > head.seq {
+                break;
+            }
+            if matches!(&*event.body, EventBody::DelegationUpserted(record) if record.child == child && record.reason.as_deref() == Some("daemon_restarted"))
+            {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    #[tokio::test]
+    async fn nonresumable_wait_reports_the_interruption_once() {
+        use fleet_store::broker_delivery::{GenerationId, generation};
+
+        Box::pin(tokio::time::timeout(WAIT, async {
+            let mut rig = Rig::new().await;
+            enable_cutover(&rig).await;
+            let root = rig.root().await;
+            let child = rig.idle_waiting_delegate(root).await;
+            rig.kernel.sessions.park(child).await.unwrap();
+            let mut row = rig.kernel.sessions.get(child).await.unwrap();
+            row.native = fleet_core::model::NativeRef::default();
+            row.state = SessionState::Stopped;
+            rig.kernel
+                .deps
+                .store
+                .write(fleet_store::WriteCmd::UpsertSession(row))
+                .await
+                .unwrap();
+            let id = GenerationId {
+                parent: root,
+                child,
+                generation: 1,
+            };
+            rig.restart().await;
+            let load = |store: fleet_store::Store| async move {
+                store
+                    .read(move |conn| generation(conn, id))
+                    .await
+                    .unwrap()
+                    .unwrap()
+            };
+            let first = load(rig.kernel.deps.store.clone()).await;
+            assert_eq!(first.record.reason.as_deref(), Some("daemon_restarted"));
+            assert_eq!(first.record.status, DelegationStatus::Stopped);
+            assert!(first.report && first.accepted_by.is_none());
+            rig.inner().reconcile_restart_waits().await.unwrap();
+            assert_eq!(settlement_events(&rig, child), 1);
+            rig.restart().await;
+            assert_eq!(load(rig.kernel.deps.store.clone()).await, first);
+            assert_eq!(settlement_events(&rig, child), 0);
+            rig.kernel.shutdown().await;
+        }))
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_parked_report_wait_survives_a_restart() {
+        use fleet_store::broker_delivery::{
+            GenerationId, OwnerPhase, owner_snapshot, unread_generation,
+        };
+
+        Box::pin(tokio::time::timeout(WAIT, async {
+            let mut rig = Rig::new().await;
+            enable_cutover(&rig).await;
+            let root = rig.root().await;
+            let receiver = rig
+                .delegate(root, "fake:chunks=1,steer=1,dispatch_gate=1", "!wait")
+                .await;
+            let child = rig
+                .delegate(receiver, "fake:chunks=1,steer=1", "!wait")
+                .await;
+            rig.end_person_send_wait(receiver).await;
+            rig.kernel.sessions.park(receiver).await.unwrap();
+            let SessionState::Running { turn } = rig.state(child).await else {
+                panic!("expected a running child")
+            };
+            rig.end_person_send_turn(child, turn).await;
+            let report = GenerationId {
+                parent: receiver,
+                child,
+                generation: 1,
+            };
+            wait_for("the child report commits", || async {
+                rig.kernel
+                    .deps
+                    .store
+                    .read(move |conn| unread_generation(conn, report))
+                    .await
+                    .unwrap()
+            })
+            .await;
+            let owner = rig
+                .kernel
+                .deps
+                .store
+                .read(move |conn| owner_snapshot(conn, receiver))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(owner.phase, OwnerPhase::Waiting);
+            assert!(owner.wait.is_some() && !owner.slot_held);
+            let empty = start_background(&rig, root).await;
+            let (transport, mut sends) = tokio::sync::mpsc::unbounded_channel();
+            *rig.probe.dispatch.lock() = Some(transport);
+            rig.restart().await;
+            assert_eq!(rig.state(receiver).await, SessionState::Parked);
+            let store = &rig.kernel.deps.store;
+            let proof = rig.inner().state.lock().runs[&receiver].owned_wait.unwrap();
+            assert_eq!(proof.turn, owner.turn.unwrap());
+            assert_eq!(
+                proof.evidence,
+                fleet_store::broker_delivery::EndEvidence::Waiting(owner.wait.unwrap())
+            );
+            rig.inner().reconcile_restart_waits().await.unwrap();
+            {
+                let mut state = rig.inner().state.lock();
+                assert_eq!(state.runs[&receiver].owned_wait, Some(proof));
+                assert_eq!(state.kids_of(empty), 0);
+                assert!(
+                    state
+                        .notices
+                        .get(&empty)
+                        .is_none_or(|batch| batch.entries().is_empty())
+                );
+                rig.inner().reconcile_parent_wait_locked(&mut state, empty);
+                assert!(!state.runs[&empty].settling);
+                assert!(state.runs[&empty].wait_completion.is_some());
+            }
+            assert!(accepted_test_report(store, report).await.is_none());
+            let (turn, dispatched) =
+                tokio::join!(first_send(&rig, receiver, "continue the review"), async {
+                    let dispatch = sends.recv().await.unwrap();
+                    dispatch.reply.send(Ok(())).unwrap();
+                    (dispatch.turn, dispatch.input)
+                });
+            let receipt = accepted_test_report(store, report)
+                .await
+                .expect("the turn accepts the unread report");
+            assert_eq!(receipt.target.turn, turn);
+            assert_eq!(receipt.reports, [report]);
+            assert_eq!(dispatched, (turn, receipt.input));
+            let text: String = dispatched
+                .1
+                .content
+                .iter()
+                .filter_map(|block| match block {
+                    ContentBlock::Text { text } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(text.matches(&child.to_string()).count(), 1);
+            assert_eq!(text.matches("continue the review").count(), 1);
+            rig.turn_ended(receiver, turn).await;
+            assert!(sends.try_recv().is_err());
+            assert_eq!(wake_claims(&rig, receiver).await, 1);
+            assert_eq!(wake_claims(&rig, empty).await, 0);
+            let turn = first_send(&rig, empty, "continue the empty wait").await;
+            rig.turn_ended(empty, turn).await;
+            assert_eq!(wake_claims(&rig, empty).await, 1);
+            rig.kernel.shutdown().await;
+        }))
+        .await
+        .unwrap();
+    }
+}
+
 struct OverdueReport {
     rig: Rig,
     clock: Arc<ManualClock>,

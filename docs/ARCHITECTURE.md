@@ -9317,7 +9317,11 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     that commits while the parent is opening joins the batch for delivery
     once the actor can accept it. Keep normal reopen and person holds. If
     shutdown interrupts acceptance, the reports stay durably unread for the
-    next open. Startup does not reconstruct a cold parked receiver's wait.
+    next open. After broker recovery and before admission, Fleet restores the
+    wait of a resumable receiver. A child report or a person's send claims it
+    through the normal claim. Restoring a wait accepts no report. A terminal
+    receiver with no live run, actor, resume handle, interruption or handoff
+    has its wait settled as Stopped/daemon_restarted, once.
 
     An orphan recheck can commit its proof and enqueue a report at startup,
     but cannot dispatch a notice before release. Kernel open binds the Codex

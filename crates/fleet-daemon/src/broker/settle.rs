@@ -521,7 +521,7 @@ impl Inner {
                 run.settling = false;
                 run.turn = Some(stamp);
                 run.submitting = None;
-                run.wait_completion = Some((stamp, outcome));
+                run.wait_completion = Some((stamp, Some(outcome)));
                 run.owned_wait = Some(OwnedEnd {
                     key: fleet_store::broker_delivery::InputOwner {
                         revision,
@@ -595,7 +595,9 @@ impl Inner {
         let Some(run) = st.runs.get_mut(&parent) else {
             return;
         };
-        if let Some((_, outcome)) = run.wait_completion.take() {
+        if let Some((_, Some(outcome))) =
+            run.wait_completion.take_if(|(_, result)| result.is_some())
+        {
             self.begin_durable_settlement(st, parent, outcome);
         }
     }
