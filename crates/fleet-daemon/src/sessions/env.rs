@@ -206,7 +206,7 @@ pub(super) struct Env {
     /// (`SessionManager::fork_held_pause`).
     #[cfg(feature = "test-support")]
     pub(crate) fork_held_pause: TestPause,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(super) lifecycle_admission_pause: TestPause,
     #[cfg(test)]
     pub(super) lifecycle_fork_pause: TestPause<Arc<fleet_store::forks::CommitFence>>,
@@ -652,7 +652,7 @@ impl Env {
             fork_admitted_pause: TestPause::default(),
             #[cfg(feature = "test-support")]
             fork_held_pause: TestPause::default(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             lifecycle_admission_pause: TestPause::default(),
             #[cfg(test)]
             lifecycle_fork_pause: TestPause::default(),

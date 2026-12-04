@@ -1101,6 +1101,12 @@ impl SessionManager {
         &self.env.dispatch_pause
     }
 
+    #[doc(hidden)]
+    #[cfg(feature = "test-support")]
+    pub fn lifecycle_admission_pause(&self) -> &env::TestPause {
+        &self.env.lifecycle_admission_pause
+    }
+
     /// Pauses a thread compaction after marker installation, before preflight.
     #[cfg(feature = "test-support")]
     pub fn compaction_preflight_pause(&self) -> &env::TestPause {

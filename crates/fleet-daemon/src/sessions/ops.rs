@@ -2391,7 +2391,7 @@ impl Env {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(40);
         for _ in 0..MAX_ATTEMPTS {
             if let Some(stopping) = &tree_stop {
-                stopping.apply(self, &check, false).await?;
+                stopping.apply(self, &check, false, &|| Ok(())).await?;
             } else {
                 check.check(id).await?;
             }
@@ -2490,12 +2490,15 @@ impl Env {
         id: SessionId,
         check: &LifecycleCheck,
         tree_stop: Option<&super::tree::TreeStop>,
+        admit: &(dyn Fn() -> ServiceResult<()> + Sync),
     ) -> ServiceResult<()> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         self.lifecycle_admission_pause.pause(id).await;
-        match tree_stop {
-            Some(stopping) => stopping.apply(self, check, true).await,
-            None => check.check(id).await,
+        if let Some(stopping) = tree_stop {
+            stopping.apply(self, check, true, admit).await
+        } else {
+            check.check(id).await?;
+            admit()
         }
     }
 
@@ -2504,9 +2507,11 @@ impl Env {
         id: SessionId,
         check: &LifecycleCheck,
         tree_stop: Option<&super::tree::TreeStop>,
+        admit: &(dyn Fn() -> ServiceResult<()> + Sync),
     ) -> ServiceResult<super::source_use::SourceHold> {
         let history = self.source_uses.reserve_invalidation(id).await;
-        self.check_lifecycle_admission(id, check, tree_stop).await?;
+        self.check_lifecycle_admission(id, check, tree_stop, admit)
+            .await?;
         Ok(history.invalidate())
     }
 
@@ -2541,7 +2546,8 @@ impl Env {
                         ServiceError::unavailable("ACP close recovery check timed out")
                     })??
             {
-                self.check_lifecycle_admission(id, check, tree_stop).await?;
+                self.check_lifecycle_admission(id, check, tree_stop, &|| Ok(()))
+                    .await?;
                 let env = Arc::clone(self);
                 let check = check.clone();
                 return tokio::spawn(async move {
@@ -2569,7 +2575,8 @@ impl Env {
             (CloseMode::Stop, _) => Some(SessionState::Stopped),
         };
         let Some(target) = target else {
-            self.check_lifecycle_admission(id, check, tree_stop).await?;
+            self.check_lifecycle_admission(id, check, tree_stop, &|| Ok(()))
+                .await?;
             let mut writes = Vec::new();
             if cleared {
                 writes.push(WriteCmd::UpsertSession(session.clone()));
@@ -2588,7 +2595,9 @@ impl Env {
         let previous = std::mem::replace(&mut session.state, target.clone());
         session.last_active_at = Timestamp::now();
         let mut emitter = Emitter::restored(self.store(), self.bus().clone(), &session).await?;
-        let _history = self.admit_lifecycle(id, check, tree_stop).await?;
+        let _history = self
+            .admit_lifecycle(id, check, tree_stop, &|| Ok(()))
+            .await?;
         let notice = ancestor.then(|| EventKind::Notice {
             notice: Notice {
                 severity: Severity::Info,

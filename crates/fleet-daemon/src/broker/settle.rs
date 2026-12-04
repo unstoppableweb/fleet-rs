@@ -1679,9 +1679,10 @@ impl Inner {
         ids: &[SessionId],
         auth: Option<&crate::reach::CallerAuthority>,
         announce: bool,
+        admit: &(dyn Fn() -> ServiceResult<()> + Sync),
     ) -> ServiceResult<()> {
         if auth.is_none() && !announce {
-            return Ok(());
+            return admit();
         }
         let in_tree: HashSet<SessionId> = ids.iter().copied().collect();
         let doomed = {
@@ -1709,6 +1710,7 @@ impl Inner {
                         .map_err(|_| crate::reach::tree_refusal())?;
                 }
             }
+            admit()?;
             if !announce {
                 return Ok(());
             }

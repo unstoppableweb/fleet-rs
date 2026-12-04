@@ -117,6 +117,10 @@ impl LifecycleCheck {
         self.targets(&[target]).await.map(|_| ())
     }
 
+    pub(crate) fn checks_authority(&self) -> bool {
+        self.0.is_some()
+    }
+
     pub(crate) async fn targets(
         &self,
         ids: &[SessionId],

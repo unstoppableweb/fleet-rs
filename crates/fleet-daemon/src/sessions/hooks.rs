@@ -459,9 +459,10 @@ pub trait SessionHooks: Send + Sync + 'static {
         sessions: &[SessionId],
         auth: Option<&crate::reach::CallerAuthority>,
         announce: bool,
+        admit: &(dyn Fn() -> crate::error::ServiceResult<()> + Sync),
     ) -> crate::error::ServiceResult<()> {
         let _ = (tree, sessions, auth, announce);
-        Ok(())
+        admit()
     }
 
     /// `session`'s running turn entered its harness's native wait for its

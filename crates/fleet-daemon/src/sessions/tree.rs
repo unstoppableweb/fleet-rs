@@ -56,12 +56,15 @@ impl TreeStop {
         env: &Env,
         check: &LifecycleCheck,
         announce: bool,
+        admit: &(dyn Fn() -> ServiceResult<()> + Sync),
     ) -> ServiceResult<()> {
         let auth = check.targets(&self.ids).await?;
-        if let Some(hooks) = env.hooks() {
-            hooks.tree_stopping(self.tree, &self.ids, auth.as_ref(), announce)?;
+        match env.hooks() {
+            Some(hooks) => {
+                hooks.tree_stopping(self.tree, &self.ids, auth.as_ref(), announce, admit)
+            }
+            None => admit(),
         }
-        Ok(())
     }
 }
 
@@ -141,7 +144,7 @@ impl Env {
             // Sessions a still-running descendant created meanwhile.
             nodes = self.subtree(root).await?;
             TreeStop::new(tree, root, &nodes)
-                .apply(self, &check, true)
+                .apply(self, &check, true, &|| Ok(()))
                 .await?;
         }
         match failures.into_iter().next() {
@@ -161,6 +164,7 @@ impl Env {
         check: LifecycleCheck,
     ) -> ServiceResult<()> {
         self.check_open()?;
+        check.check(root).await?;
         let selected = TreeStop::new(root, root, &self.subtree(root).await?).ids;
         check.targets(&selected).await?;
         let results: Vec<ServiceResult<bool>> = stream::iter(selected)

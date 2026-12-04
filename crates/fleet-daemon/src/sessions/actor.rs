@@ -2497,7 +2497,7 @@ impl Actor {
                 check,
             } => {
                 let decision = match &tree_stop {
-                    Some(stopping) => stopping.apply(&self.env, &check, false).await,
+                    Some(stopping) => stopping.apply(&self.env, &check, false, &|| Ok(())).await,
                     None => check.check(self.id).await,
                 };
                 if let Err(error) = decision {
@@ -5751,12 +5751,33 @@ impl Actor {
         Ok(())
     }
 
+    fn lifecycle_mode_check(
+        &self,
+        check: &LifecycleCheck,
+    ) -> impl Fn() -> ServiceResult<()> + use<> {
+        let epoch = check
+            .checks_authority()
+            .then(|| AuthorityEpoch::at(self.stream.mode_reports(), self.mode_reports_handled));
+        move || {
+            if epoch.as_ref().is_some_and(|epoch| !epoch.is_current()) {
+                return Err(ServiceError::new(
+                    fleet_protocol::ErrorCode::Unauthorized,
+                    "The session mode is not settled.",
+                ));
+            }
+            Ok(())
+        }
+    }
+
     async fn interrupt(&mut self, ancestor: bool, check: &LifecycleCheck) -> Result<(), CallError> {
         if !self.is_busy() {
             check.check(self.id).await?;
             return Err(ServiceError::conflict("no turn is running").into());
         }
-        let history = self.env.admit_lifecycle(self.id, check, None).await?;
+        let history = self
+            .env
+            .admit_lifecycle(self.id, check, None, &self.lifecycle_mode_check(check))
+            .await?;
         if ancestor {
             self.emit_ancestor_notice(
                 "ancestor_interrupted",
@@ -6773,7 +6794,20 @@ impl Actor {
             }
         }
         let history = if let Some((check, tree_stop, ancestor)) = request {
-            match self.env.admit_lifecycle(self.id, check, tree_stop).await {
+            let mode_check = self.lifecycle_mode_check(check);
+            let admit = || {
+                if acp && reply.is_closed() {
+                    return Err(ServiceError::unavailable(
+                        "ACP close requester left before acceptance",
+                    ));
+                }
+                mode_check()
+            };
+            match self
+                .env
+                .admit_lifecycle(self.id, check, tree_stop, &admit)
+                .await
+            {
                 Ok(history) => {
                     if ancestor {
                         self.closing_ancestor = true;
