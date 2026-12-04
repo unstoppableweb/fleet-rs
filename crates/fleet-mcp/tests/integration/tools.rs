@@ -417,8 +417,19 @@ async fn tools_list_returns_the_catalog_with_schemas_and_hints() {
 
     // Arguments are described for the model, and unknown ones are refused.
     let send = Value::Object((*by_name("fleet_session_send").input_schema).clone());
+    let description = |name: &str| send["properties"][name]["description"].as_str().unwrap();
+    assert!(description("wait").contains("held reply"), "{send}");
+    assert!(description("wait").contains("queue receipt"), "{send}");
     assert!(
-        send["properties"]["wait"]["description"].is_string(),
+        description("idempotency_key").contains("An explicit key prevents a hold."),
+        "{send}"
+    );
+    assert!(
+        description("idempotency_key").contains("An omitted key stays absent"),
+        "{send}"
+    );
+    assert!(
+        description("if_state").contains("requires `steer=true`"),
         "{send}"
     );
     assert!(

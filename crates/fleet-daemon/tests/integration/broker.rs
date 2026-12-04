@@ -1970,7 +1970,6 @@ async fn held_messages_check_the_requested_state_at_start() {
 #[tokio::test]
 async fn held_messages_do_not_cross_a_harness_change() {
     use fleet_core::Change;
-    use fleet_core::attachment::AttachmentRequest;
     use fleet_protocol::{ErrorCode, HandoffChange, request::RequestBody};
 
     let driver = FakeDriver::new(FakeConfig {
@@ -1982,15 +1981,7 @@ async fn held_messages_do_not_cross_a_harness_change() {
     let (rig, _, mut person) = antigravity_launch_callers_with_driver(true, driver.clone()).await;
     person.held_turn_replies = true;
     let events = Events::start(&rig.kernel);
-    let folder = tempfile::tempdir().unwrap();
-    let path = folder.path().join("document.txt");
-    std::fs::write(&path, "attachment data").unwrap();
-    let attachment = || {
-        TurnInput::text("message with attachment").with_attachments([AttachmentRequest {
-            path: path.clone(),
-            name: None,
-        }])
-    };
+    let input = || TurnInput::text("next message");
     for handoff in [false, true] {
         let (session, first) =
             held_test_turn(&rig, &person, "first\n!fail turn did not complete").await;
@@ -2023,7 +2014,7 @@ async fn held_messages_do_not_cross_a_harness_change() {
             .await
             .unwrap();
         for (explicit, steer) in [(false, false), (false, true), (true, true)] {
-            let mut request = held_test_request(session, attachment(), explicit);
+            let mut request = held_test_request(session, input(), explicit);
             if let RequestBody::SendTurn { options, .. } = &mut request {
                 options.steer = steer;
             }
@@ -2035,7 +2026,6 @@ async fn held_messages_do_not_cross_a_harness_change() {
                 assert_eq!(error.code, ErrorCode::Conflict);
             }
         }
-        assert_eq!(rig.kernel.attachments.copy_attempts(session), 0);
         assert!(rig.kernel.sessions.park(session).await.is_err());
         assert_eq!(held_test_count(&rig, &person, session).await, 2);
         assert!(held_test_notices(&events, session, "held_message_cancelled").is_empty());
@@ -2069,7 +2059,6 @@ async fn held_messages_do_not_cross_a_harness_change() {
             },
         )
         .await;
-        assert_eq!(rig.kernel.attachments.copy_attempts(session), 0);
         assert_eq!(held_test_count(&rig, &person, session).await, 0);
         assert_eq!(
             held_test_notices(&events, session, "held_message_cancelled"),
@@ -2092,14 +2081,12 @@ async fn held_messages_do_not_cross_a_harness_change() {
     }
 
     let (session, _) = held_test_turn(&rig, &person, "first").await;
-    let held = hold_test_input(&rig, &person, session, attachment(), true).await;
-    assert_eq!(rig.kernel.attachments.copy_attempts(session), 0);
+    let held = hold_test_input(&rig, &person, session, input(), true).await;
     rig.release_turn(session).await;
     wait_for_held_test_turn_end(&events, session, held).await;
-    assert_eq!(rig.kernel.attachments.copy_attempts(session), 1);
 
     let (session, first) = held_test_turn(&rig, &person, "first").await;
-    let held = hold_test_input(&rig, &person, session, attachment(), true).await;
+    let held = hold_test_input(&rig, &person, session, input(), true).await;
     rig.kernel
         .sessions
         .update_settings(
@@ -2112,7 +2099,7 @@ async fn held_messages_do_not_cross_a_harness_change() {
         .await
         .unwrap();
     rig.release_turn(session).await;
-    let notices = wait_for("held message is refused before copying", || async {
+    let notices = wait_for("the held message is refused", || async {
         let notices = held_test_notices(&events, session, "held_message_refused");
         (!notices.is_empty()).then_some(notices)
     })
@@ -2123,7 +2110,6 @@ async fn held_messages_do_not_cross_a_harness_change() {
             "{held}: Queued message did not start: the session could not accept the message."
         )]
     );
-    assert_eq!(rig.kernel.attachments.copy_attempts(session), 0);
     let sent = crate::send_records::read_sent(&rig.kernel.deps.store, session).await;
     assert_eq!(
         sent.iter().map(|entry| entry.turn).collect::<Vec<_>>(),
@@ -2153,8 +2139,7 @@ async fn held_messages_do_not_cross_a_harness_change() {
             )
             .await
             .unwrap();
-        let input = TurnInput::text("next message");
-        let held = hold_test_input(&rig, &person, session, input, steer).await;
+        let held = hold_test_input(&rig, &person, session, input(), steer).await;
         assert_eq!(driver.settings_of(session), Some(settings.clone()));
         rig.release_turn(session).await;
         wait_for_held_test_turn_end(&events, session, held).await;
@@ -2316,8 +2301,6 @@ async fn held_dispatch_reports_one_result_per_message() {
 
 #[tokio::test]
 async fn held_messages_wait_for_an_available_delegate_slot() {
-    use fleet_core::attachment::AttachmentRequest;
-
     let (rig, person, events) = held_test_rig(0).await;
     rig.set_limits(&[("max_tree_concurrency", Some(2))]).await;
     let root = rig.root(FAST).await;
@@ -2336,20 +2319,11 @@ async fn held_messages_wait_for_an_available_delegate_slot() {
         )
         .await;
     rig.held_question(other_blocker.id).await;
-    let folder = tempfile::tempdir().unwrap();
-    let path = folder.path().join("document.txt");
-    std::fs::write(&path, "attachment data").unwrap();
-    let input = |text| {
-        TurnInput::text(text).with_attachments([AttachmentRequest {
-            path: path.clone(),
-            name: None,
-        }])
-    };
     let other_second = hold_test_input(
         &rig,
         &person,
         other_child,
-        input("second in second tree"),
+        TurnInput::text("second in second tree"),
         false,
     )
     .await;
@@ -2373,7 +2347,7 @@ async fn held_messages_wait_for_an_available_delegate_slot() {
         .await;
     let blocker = blocker.id;
     rig.held_question(blocker).await;
-    let second = hold_test_input(&rig, &person, child, input("second"), false).await;
+    let second = hold_test_input(&rig, &person, child, TurnInput::text("second"), false).await;
     let third = hold_test_input(&rig, &person, child, TurnInput::text("third"), false).await;
     rig.set_limits(&[("max_tree_concurrency", Some(1))]).await;
     let (queued, failed) = rig
@@ -2402,8 +2376,6 @@ async fn held_messages_wait_for_an_available_delegate_slot() {
         ))
     })
     .await;
-    assert_eq!(rig.kernel.attachments.copy_attempts(child), 0);
-    assert_eq!(rig.kernel.attachments.copy_attempts(other_child), 0);
     let mode = rig.session(child).await.permission_mode;
     tokio::time::timeout(
         WAIT,
@@ -2425,7 +2397,6 @@ async fn held_messages_wait_for_an_available_delegate_slot() {
     assert!(wake.has_changed().unwrap());
     assert!(!other_wake.has_changed().unwrap());
     assert_eq!(held_test_count(&rig, &person, child).await, 2);
-    assert_eq!(rig.kernel.attachments.copy_attempts(child), 0);
     assert!(held_test_notices(&events, child, "held_message_delivered").is_empty());
     rig.release_turn(older).await;
     wait_for_with_state(
@@ -2451,14 +2422,11 @@ async fn held_messages_wait_for_an_available_delegate_slot() {
         sent.iter().map(|entry| entry.turn).collect::<Vec<_>>(),
         [first, second, third]
     );
-    assert_eq!(rig.kernel.attachments.copy_attempts(child), 1);
     assert!(!other_wake.has_changed().unwrap());
     assert_eq!(held_test_count(&rig, &person, other_child).await, 1);
-    assert_eq!(rig.kernel.attachments.copy_attempts(other_child), 0);
     rig.set_limits(&[("max_tree_concurrency", Some(2))]).await;
     assert!(other_wake.has_changed().unwrap());
     wait_for_held_test_turn_end(&events, other_child, other_second).await;
-    assert_eq!(rig.kernel.attachments.copy_attempts(other_child), 1);
     let sent = crate::send_records::read_sent(&rig.kernel.deps.store, other_child).await;
     assert_eq!(
         sent.iter().map(|entry| entry.turn).collect::<Vec<_>>(),
@@ -2469,39 +2437,144 @@ async fn held_messages_wait_for_an_available_delegate_slot() {
 }
 
 #[tokio::test]
-async fn held_send_and_steer_check_attachments_at_start() {
+async fn messages_with_attachments_are_not_held() {
     use fleet_core::attachment::AttachmentRequest;
+    use fleet_protocol::{ErrorCode, request::RequestBody, response::ResponseBody};
 
     let (rig, person, events) = held_test_rig(0).await;
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("document.txt");
+    std::fs::write(&path, "attachment data").unwrap();
     for steer in [false, true] {
         let (session, first) = held_test_turn(&rig, &person, "first").await;
-        let folder = tempfile::tempdir().unwrap();
-        let path = folder.path().join("document.txt");
-        std::fs::write(&path, "attachment data").unwrap();
-        let input = TurnInput::text("held with attachment").with_attachments([AttachmentRequest {
+        let request = |input| {
+            let mut request = held_test_request(session, input, false);
+            if let RequestBody::SendTurn { options, .. } = &mut request {
+                options.steer = steer;
+            }
+            request
+        };
+        let message = TurnInput::text("next message");
+        let file = AttachmentRequest {
             path: path.clone(),
             name: None,
-        }]);
-        let held = hold_test_input(&rig, &person, session, input, steer).await;
-        std::fs::rename(&path, folder.path().join("moved.txt")).unwrap();
+        };
+        let with_file = message.clone().with_attachments([file]);
+        let error = rig
+            .kernel
+            .handle(&person, request(with_file.clone()))
+            .await
+            .unwrap_err();
+        if steer {
+            assert_eq!(error.code, ErrorCode::Unsupported);
+            assert_eq!(error.unsupported_feature.as_deref(), Some("steer_mid_turn"));
+        } else {
+            assert_eq!(error.code, ErrorCode::Conflict);
+        }
+        assert_eq!(held_test_count(&rig, &person, session).await, 0);
+        assert_eq!(rig.kernel.attachments.copy_attempts(session), 0);
+        if steer {
+            let error = rig
+                .kernel
+                .handle(&person, held_test_request(session, with_file, true))
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, ErrorCode::Unsupported);
+            assert_eq!(rig.kernel.attachments.copy_attempts(session), 1);
+            assert!(
+                rig.kernel
+                    .attachments
+                    .session_dir(session)
+                    .read_dir()
+                    .unwrap()
+                    .next()
+                    .is_none()
+            );
+            assert_eq!(held_test_count(&rig, &person, session).await, 0);
+        }
+        let ResponseBody::TurnHeld { turn: held } =
+            rig.kernel.handle(&person, request(message)).await.unwrap()
+        else {
+            panic!("expected a held reply");
+        };
+        assert_eq!(held_test_count(&rig, &person, session).await, 1);
         rig.release_turn(session).await;
-        let notices = wait_for("attachment refusal collected", || async {
-            let notices = held_test_notices(&events, session, "held_message_refused");
-            (!notices.is_empty()).then_some(notices)
-        })
-        .await;
-        assert_eq!(
-            notices,
-            [format!(
-                "{held}: Queued message did not start: the input is not valid."
-            )]
-        );
-        assert!(!notices[0].contains(path.to_str().unwrap()));
+        wait_for_held_test_turn_end(&events, session, held).await;
         let sent = crate::send_records::read_sent(&rig.kernel.deps.store, session).await;
         assert_eq!(
             sent.iter().map(|entry| entry.turn).collect::<Vec<_>>(),
-            [first]
+            [first, held]
         );
+    }
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn explicit_steer_prepares_attachments_before_actor_dispatch() {
+    use fleet_core::attachment::AttachmentRequest;
+    use fleet_protocol::response::ResponseBody;
+
+    let driver = FakeDriver::new(FakeConfig {
+        steer: true,
+        ..FakeConfig::default()
+    });
+    let (rig, _, mut person) = antigravity_launch_callers_with_driver(true, driver).await;
+    person.held_turn_replies = true;
+    let (session, _) = held_test_turn(&rig, &person, "first").await;
+    rig.release_turn(session).await;
+    rig.wait_idle(session).await;
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("document.txt");
+    std::fs::write(&path, "attachment data").unwrap();
+    for (text, with_file) in [("with file", true), ("without file", false)] {
+        let (reached, release) = rig.kernel.sessions.dispatch_pause().arm(session);
+        let kernel = Arc::clone(&rig.kernel);
+        let caller = person.clone();
+        let start = tokio::spawn(async move {
+            kernel
+                .sessions
+                .send_turn(&caller, session, TurnInput::text("!wait"))
+                .await
+                .unwrap()
+        });
+        tokio::time::timeout(WAIT, reached).await.unwrap().unwrap();
+        let mut input = TurnInput::text(text);
+        if with_file {
+            input = input.with_attachments([AttachmentRequest {
+                path: path.clone(),
+                name: None,
+            }]);
+        }
+        let kernel = Arc::clone(&rig.kernel);
+        let caller = person.clone();
+        let steer = tokio::spawn(async move {
+            kernel
+                .handle(&caller, held_test_request(session, input, true))
+                .await
+                .unwrap()
+        });
+        if with_file {
+            wait_for("the kernel prepares the file", || async {
+                (rig.kernel.attachments.copy_attempts(session) == 1).then_some(())
+            })
+            .await;
+            assert!(!steer.is_finished());
+        }
+        release.send(()).unwrap();
+        let turn = tokio::time::timeout(WAIT, start).await.unwrap().unwrap();
+        assert!(matches!(
+            tokio::time::timeout(WAIT, steer).await.unwrap().unwrap(),
+            ResponseBody::Ok
+        ));
+        crate::wait::turn_ended(&rig.kernel, session, turn).await;
+        assert!(
+            rig.user_texts(session)
+                .await
+                .iter()
+                .any(|value| value == text)
+        );
+        assert_eq!(held_test_count(&rig, &person, session).await, 0);
+        assert_eq!(rig.kernel.attachments.copy_attempts(session), 1);
     }
     rig.kernel.shutdown().await;
 }

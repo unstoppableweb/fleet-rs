@@ -356,8 +356,8 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
   `--json`. Nothing machine-readable is printed on stdout for a failure. The one
   exception is a refused conditional send or steer (exit 4 or 5) under `--json`: stderr
   then carries a JSON error object with `code` `state_mismatch` or `unsupported_feature`,
-  and stdout stays empty. Other failures keep their usual text. Busy sends remain
-  `Conflict`, exit 1, with commands to steer or wait.
+  and stdout stays empty. Other failures keep their usual text.
+  The CLI exits 0 for a held reply and 1 for a refused busy send (`Conflict`).
 - Account sign-in is the person's decision. fleetd refuses `fleet canopy login`,
   `fleet canopy logout`, `fleet canopy open` and `fleet mcp-server login` from an agent
   session (see "Person-only commands"): ask the person to run them; never route around
@@ -460,15 +460,17 @@ stopped. `--if-state` takes a comma-separated list: `starting`, `idle`, `parked`
 `stopped`, `failed`, `running`, `awaiting-approval`. Matching allows the usual
 operation; it does not make a starting or failed session sendable. An empty list
 is invalid. A pending accepted turn counts as running even before its first event.
+An explicit state list with `running` or `awaiting-approval` requires `--steer`.
 
 `fleet session steer <ses> <text|-> [--attach PATH] [--json]` injects guidance into
 a running turn when the harness supports steering. `fleet session steer --json` reports `outcome: "steered"` only for a native steer.
 `fleet session show` lists the held count.
 A busy Antigravity session can hold an unkeyed message when native steering is unavailable.
+A message with attachments is not held.
 A held receipt reserves a turn ID. It does not confirm a start.
 Do not repeat a request that returned `held` or `queued`.
 The hold accepts up to 8 messages and 1 MiB of encoded input per session.
-The daemon starts held messages in order after a normal turn end. It checks reach, permissions, state and attachments at start.
+The daemon starts held messages in order after a normal turn end. It checks reach, permissions and state at start.
 A held reply returns immediately, even when the caller requests a wait.
 A queued delegate-slot send waits for a slot.
 After a daemon restart, check the transcript and send again if the message is missing.
@@ -892,7 +894,8 @@ fleet session new --harness claude --worktree app/fix-x \
 `fleet session send <ses> "text"` starts a turn on an idle or parked session (parked
 resumes, and so does a **stopped** one that can resume: the prompt runs as its turn, with any
 delegate reports it missed in front, marked `[delegate update]`; one that cannot resume is
-refused with the reason). Without `--wait` it prints the accepted turn id.
+refused with the reason). Without `--wait`, a started send prints its turn ID.
+A held reply gives the reserved turn ID, even with `--wait`.
 
 If you send to an idle delegate that is waiting and its tree has no free slot,
 Fleet queues the send instead of starting a turn. It prints `queued`, the turn

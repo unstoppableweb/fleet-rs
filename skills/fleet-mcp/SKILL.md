@@ -295,6 +295,9 @@ Create and change things:
   A keyed create requires a verified caller. Only the original caller and request
   can replay a stored result. A session credential alone does not verify the caller.
 - `fleet_session_send` - send a message to an idle, parked or stopped (if it can resume) session; `wait` to get the reply; `attachments` to attach files by absolute path. `if_state` restricts delivery atomically; `steer: true` steers an active turn instead. A send from an agent (and a scheduled send an agent made) is not the user's: it does not reopen a stopped session (`Conflict`; use `fleet_session_resume`) and does not settle the target's open questions or plan.
+  A held reply gives `status: "held"` and the reserved turn ID, even with `wait: true`.
+  An omitted `idempotency_key` stays absent on a connection that supports held replies. An explicit key prevents a hold.
+  An explicit `if_state` list with `running` or `awaiting_approval` requires `steer: true`.
   The first prompt and later sends use the same file checks. Protected stores cannot be attachments or local file references. Linux attachments must be on a supported data filesystem.
 - `fleet_session_steer` - send guidance to a session with a running turn.
 - `fleet_schedule_send` - send a message to a session later (`at` or `in_s`); it goes
@@ -797,10 +800,11 @@ For one-shot start-or-steer delivery use
 `running` and `awaiting_approval` require `steer: true`; this does not answer approvals.
 `fleet session show` lists the held count.
 A busy Antigravity session can hold an unkeyed message when native steering is unavailable.
+A message with attachments is not held.
 A held receipt reserves a turn ID. It does not confirm a start.
 Do not repeat a request that returned `held` or `queued`.
 The hold accepts up to 8 messages and 1 MiB of encoded input per session.
-The daemon starts held messages in order after a normal turn end. It checks reach, permissions, state and attachments at start.
+The daemon starts held messages in order after a normal turn end. It checks reach, permissions and state at start.
 A tool returns `status: "held"` and the reserved turn ID immediately, even with `wait: true`.
 A held reply returns immediately, even when the caller requests a wait.
 A queued delegate-slot send waits for a slot.

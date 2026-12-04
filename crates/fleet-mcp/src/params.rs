@@ -481,7 +481,7 @@ mirror_enum! {
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SessionSendArgs {
-    /// Session id (`ses_…`); an active turn requires steer=true.
+    /// Session ID (`ses_…`).
     pub session: String,
     /// The message to send.
     pub text: String,
@@ -489,22 +489,23 @@ pub(crate) struct SessionSendArgs {
     /// copies them for the session; images reach agents that take them as
     /// images, other files as paths the agent reads. Folders are refused.
     pub attachments: Option<Vec<String>>,
-    /// Only deliver in these states, checked atomically in the daemon. A
-    /// mismatch returns `state_mismatch` and `actual_state` without side effects.
-    /// Running and `awaiting_approval` require `steer=true`.
+    /// The daemon checks the listed states before it accepts the message.
+    /// A mismatch returns `state_mismatch` and `actual_state` without side effects.
+    /// An explicit list with `running` or `awaiting_approval` requires `steer=true`.
     pub if_state: Option<Vec<StateArg>>,
-    /// Steer an active turn; otherwise start one. Default false.
+    /// Allow native steering during a turn. Default false.
     pub steer: Option<bool>,
     /// Whether to queue or refuse when the delegated receiver needs a slot.
     pub if_busy: Option<SendTurnIfBusyArg>,
-    /// Wait for the turn to finish (or to need an approval) and return the
-    /// reply. If the send queues, return the queue receipt immediately.
-    /// Default false: return as soon as the turn has started or queued.
+    /// Wait for the turn to finish or need approval. A held reply or queue receipt
+    /// returns immediately. Default false.
     pub wait: Option<bool>,
     /// Seconds to wait when `wait` is true (default 60, max 600). On timeout the
     /// turn keeps running; use `fleet_session_wait`.
     pub timeout_s: Option<u64>,
-    /// Reuse this key to retry the same queued send. Generated if omitted.
+    /// An omitted key stays absent if the connection supports held replies.
+    /// Otherwise the client generates a key. An explicit key prevents a hold.
+    /// Reuse the same key only to retry the same queued send.
     pub idempotency_key: Option<String>,
 }
 

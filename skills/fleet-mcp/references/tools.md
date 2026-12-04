@@ -67,6 +67,7 @@ The session posts `handoff_transcript_gap` if the stored transcript may be incom
 
 `fleet session show` lists the held count.
 A busy Antigravity session can hold an unkeyed message when native steering is unavailable.
+A message with attachments is not held.
 A held receipt reserves a turn ID. It does not confirm a start.
 Do not repeat a request that returned `held` or `queued`.
 When the connection supports held replies, the bridge leaves an omitted send key absent.
@@ -77,7 +78,7 @@ A held reply gives `status: "held"` and the reserved turn ID, even with `wait: t
 A held reply returns immediately, even when the caller requests a wait.
 A queued delegate-slot send waits for a slot.
 After a daemon restart, check the transcript and send again if the message is missing.
-The daemon starts held messages in order after a normal turn end. It checks reach, permissions, state and attachments at start.
+The daemon starts held messages in order after a normal turn end. It checks reach, permissions and state at start.
 If delivery is unknown, the daemon does not send the message again or advance the hold.
 Interrupt, stop, tab close and accepted park cancel messages that still wait for delivery.
 A full hold queue refuses the new message. Existing entries do not change.

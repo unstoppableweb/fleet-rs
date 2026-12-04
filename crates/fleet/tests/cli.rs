@@ -2916,6 +2916,61 @@ async fn session_send_during_model_confirmation_exits_without_started_turn_json(
 
 #[cfg(unix)]
 #[tokio::test]
+async fn session_send_reports_the_held_turn_and_busy_exit_status() {
+    use fleet_core::{SessionId, TurnId, event::TurnInput};
+    use fleet_protocol::{
+        RequestBody, ResponseBody,
+        request::{SendOptions, SendTurnIfBusy},
+    };
+
+    let session = SessionId::new();
+    let session_arg = session.to_string();
+    let args = ["session", "send", &session_arg, "Continue."];
+    let send = RequestBody::SendTurn {
+        session,
+        input: TurnInput::text("Continue."),
+        options: SendOptions::default(),
+        if_busy: SendTurnIfBusy::Queue,
+        source_label: None,
+    };
+    let refused = run_scripted_cli(
+        &args,
+        [(
+            send.clone(),
+            serde_json::json!({"err": {"code": "conflict", "message": "The session is busy."}}),
+        )],
+    )
+    .await;
+    assert_eq!(refused.status.code(), Some(1));
+    assert_eq!(refused.stdout, [] as [u8; 0]);
+
+    let first = TurnId::new();
+    let second = TurnId::new();
+    for (turn, other) in [(first, second), (second, first)] {
+        let reply = serde_json::json!({"ok": ResponseBody::TurnHeld { turn }});
+        let held = run_scripted_cli(&args, [(send.clone(), reply.clone())]).await;
+        assert_eq!(held.status.code(), Some(0));
+        let text = String::from_utf8(held.stdout).unwrap();
+        assert!(!text.contains(&other.to_string()), "{text}");
+        assert_eq!(
+            text.trim_end(),
+            format!(
+                "The message is held. Reserved turn: {turn}. After a daemon restart, check the transcript and send again if the message is missing."
+            )
+        );
+        assert!(!text.contains("started"), "{text}");
+
+        let json_args = ["session", "send", &session_arg, "Continue.", "--json"];
+        let held = run_scripted_cli(&json_args, [(send.clone(), reply)]).await;
+        assert_eq!(held.status.code(), Some(0));
+        let body: Value = serde_json::from_slice(&held.stdout).unwrap();
+        assert_eq!(body["status"], "held");
+        assert_eq!(body["turn"], turn.to_string());
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn session_send_priority_conflict_is_discoverable_without_a_notice() {
     use fleet_core::{SessionId, TurnId, event::TurnInput};
     use fleet_protocol::{RequestBody, ResponseBody, request::SendOptions};

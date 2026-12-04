@@ -677,7 +677,7 @@ impl Undo {
 /// Refuses input whose content already carries attachment metadata: only
 /// the daemon sets it, so a client cannot point an adapter at any path it
 /// likes as an "attachment".
-fn refuse_forged(input: &TurnInput) -> ServiceResult<()> {
+pub(crate) fn refuse_forged(input: &TurnInput) -> ServiceResult<()> {
     let forged = input.content.iter().any(|b| {
         matches!(
             b,

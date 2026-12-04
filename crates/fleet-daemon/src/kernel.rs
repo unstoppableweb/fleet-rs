@@ -9,6 +9,7 @@ use std::fmt;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
+use fleet_core::event::TurnInput;
 use fleet_core::model::{HarnessKind, HarnessRef, WorktreeState};
 use fleet_core::plugins::PluginSelection;
 use fleet_core::{SessionId, Timestamp, WorktreeId};
@@ -31,7 +32,7 @@ use fleet_store::broker_delivery::TransportProcess;
 use fleet_store::{Store, StoreConfig};
 use tokio_util::sync::CancellationToken;
 
-use crate::attachments::Attachments;
+use crate::attachments::{Attachments, Resolved};
 use crate::broker::Broker;
 use crate::bus::{BusConfig, EventBus};
 use crate::catalog_events::CatalogEvents;
@@ -1635,11 +1636,12 @@ impl Kernel {
                 }
                 let auth = self.reach.authority(&ctx.caller).await;
                 self.reach.check_reach(&auth, session).await?;
+                let may_hold = ctx.may_hold_turn() && input.attachments.is_empty();
                 let guard = request_send_guard(
                     &self.reach,
                     &ctx.caller,
                     session,
-                    auth.floor.filter(|_| ctx.may_hold_turn()),
+                    auth.floor.filter(|_| may_hold),
                 );
                 #[cfg(feature = "test-support")]
                 let test_gate = self
@@ -1651,6 +1653,7 @@ impl Kernel {
                     self.steer_test_gate.authorized.notify_one();
                     self.steer_test_gate.proceed.notified().await;
                 }
+                let (input, undo) = self.attach(session, input).await?.into_parts();
                 let before = self.scheduled.usage_mark(session);
                 let provenance = ctx.caller.provenance();
                 let steered = self
@@ -1660,13 +1663,12 @@ impl Kernel {
                         input,
                         provenance,
                         guard,
-                        (
-                            ctx.caller.open_origin(),
-                            ctx.may_hold_turn().then_some(before),
-                        ),
+                        (ctx.caller.open_origin(), may_hold.then_some(before)),
                     )
                     .await;
-                if matches!(steered, Ok(None)) {
+                if steered.is_err() {
+                    self.attachments.undo(undo).await;
+                } else if matches!(steered, Ok(None)) {
                     self.scheduled.supersede_usage_resume(session, before).await;
                 }
                 steered.map(|held| held.map_or(S::Ok, |turn| S::TurnHeld { turn }))
@@ -2373,6 +2375,34 @@ impl Kernel {
             | R::OpenSession { .. } => Err(ServiceError::invalid(
                 "connection-level method routed to the kernel",
             )),
+        }
+    }
+
+    /// Resolves what `input` attaches for `session` (copies made; see
+    /// [`Attachments::resolve`]). Input without attachments costs nothing.
+    async fn attach(&self, session: SessionId, input: TurnInput) -> ServiceResult<Resolved> {
+        if !input.attachments.is_empty() {
+            self.attachable(session).await?;
+        }
+        if input
+            .content
+            .iter()
+            .any(crate::attachments::is_local_reference)
+        {
+            let row = self.sessions.get(session).await?;
+            self.attachments
+                .resolve_with_privacy(
+                    session,
+                    input,
+                    false,
+                    Some((
+                        self.worktrees.clone(),
+                        crate::attachments::ReferenceScope::new(&row, row.harness.kind),
+                    )),
+                )
+                .await
+        } else {
+            self.attachments.resolve(session, input).await
         }
     }
 

@@ -10,7 +10,6 @@ use tokio_util::sync::CancellationToken;
 
 use super::super::settings::{Applied, plan};
 use super::{Actor, CallError, ExplicitSteer, StartTurnOutcome, TurnAdditions};
-use crate::attachments::ReferenceScope;
 use crate::broker::{HeldContinuation, HeldSlot};
 use crate::ctx::OpenOrigin;
 use crate::error::ServiceError;
@@ -134,23 +133,8 @@ impl Actor {
             .await?;
             return Ok(Some(turn));
         }
-        let receiver = {
-            let row = self.live.row.lock();
-            ReferenceScope::new(&row, row.harness.kind)
-        };
-        let (input, undo) = self
-            .env
-            .resolve_send(self.id, input, &self.caps, false, receiver)
-            .await?
-            .into_parts();
-        let result = match self.preflight_explicit_steer(&input) {
-            Ok(()) => self.steer(input, provenance, guard).await,
-            Err(error) => Err(error),
-        };
-        if result.is_err() {
-            self.env.attachments.undo(undo).await;
-        }
-        result.map(|()| None)
+        self.preflight_explicit_steer(&input)?;
+        self.steer(input, provenance, guard).await.map(|()| None)
     }
 
     pub(super) async fn hold_message(
@@ -193,6 +177,7 @@ impl Actor {
             .not_sent()
             .into());
         }
+        crate::attachments::refuse_forged(&message.input).map_err(ServiceError::not_sent)?;
         self.live
             .handle
             .preflight_compact_command(&message.input)

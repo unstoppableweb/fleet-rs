@@ -863,7 +863,6 @@ struct TurnAdditions {
     delivery: Option<super::hooks::PendingTurnClaim>,
     dispatch_fence: Option<Arc<crate::broker::FollowupDispatch>>,
     held_dispatch: bool,
-    receiver_hold: Option<super::source_use::SourceHold>,
 }
 
 struct RestartDispatch {
@@ -3109,6 +3108,7 @@ impl Actor {
         let continuation = options.is_some() && additions.dispatch_fence.is_some();
         if let Some(usage) = hold_usage
             && !continuation
+            && input.attachments.is_empty()
             && self.can_hold_message()
         {
             self.hold_message(
@@ -3197,27 +3197,6 @@ impl Actor {
         if marked {
             self.publish_row().await;
         }
-        if held_dispatch {
-            if let Some(blocked) = super::choice::blocked(&self.env, &self.live.row.lock(), true) {
-                return Err(blocked.not_sent().into());
-            }
-            additions.receiver_hold = Some(
-                self.settle_turn_receiver(interactive_person, true)
-                    .await
-                    .map_err(|error| error.into_service(self.id).not_sent())?,
-            );
-            if self.finished {
-                return Err(CallError::Gone);
-            }
-            if let Some(guard) = &guard {
-                self.env
-                    .deps
-                    .credentials
-                    .settled_check(|| guard())
-                    .await
-                    .map_err(ServiceError::not_sent)?;
-            }
-        }
         let (input, undo) = if options.is_some() {
             let receiver = {
                 let row = self.live.row.lock();
@@ -3302,9 +3281,8 @@ impl Actor {
                 });
             started.map(|()| turn)
         };
-        if result.as_ref().is_err_and(|error| {
-            !held_dispatch || !matches!(error, CallError::Rejected(error) if !error.not_sent)
-        }) && let Some(undo) = undo
+        if result.is_err()
+            && let Some(undo) = undo
         {
             self.env.attachments.undo(undo).await;
         }
@@ -3673,13 +3651,18 @@ impl Actor {
         // or an agent. Do not apply changes before a compaction: a change
         // stays pending for the next real turn, and a change that
         // needs a restart (`CallError::Reopen`) cannot refuse it.
-        let dispatch_hold = if let Some(hold) = additions.receiver_hold.take() {
-            Some(hold)
-        } else if let Dispatch::Turn {
+        let dispatch_hold = if let Dispatch::Turn {
             interactive_person, ..
         } = dispatch
         {
-            Some(self.settle_turn_receiver(interactive_person, false).await?)
+            let hold = self.env.source_uses.dispatch(
+                self.id,
+                self.live.handle.confirms_settings(),
+                interactive_person,
+            )?;
+            self.settle_plugins().await?;
+            self.settle_settings(additions.held_dispatch).await?;
+            Some(hold)
         } else {
             // A compaction applies the current model and effort or is refused.
             self.settle_switch_for_compaction().await?;
@@ -3774,21 +3757,6 @@ impl Actor {
         }
         drop(model_check_hold);
         result
-    }
-
-    async fn settle_turn_receiver(
-        &mut self,
-        interactive_person: bool,
-        held_dispatch: bool,
-    ) -> Result<super::source_use::SourceHold, CallError> {
-        let hold = self.env.source_uses.dispatch(
-            self.id,
-            self.live.handle.confirms_settings(),
-            interactive_person,
-        )?;
-        self.settle_plugins().await?;
-        self.settle_settings(held_dispatch).await?;
-        Ok(hold)
     }
 
     async fn reconcile_prior_history(&mut self) {
