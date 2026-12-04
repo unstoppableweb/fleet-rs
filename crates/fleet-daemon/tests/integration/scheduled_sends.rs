@@ -2772,6 +2772,12 @@ async fn rehit_endpoint_probe(immediate: bool) -> ProbeRehit {
     seed_scheduled_rows(home.path(), rows, sends.clone()).await;
 
     let kernel = open_unstarted_endpoint_routing_fake(home.path(), Arc::clone(&clock)).await;
+    for id in sessions {
+        let row = kernel.sessions.get(id).await.unwrap();
+        let stop = row.interrupted.unwrap();
+        assert_eq!(stop.cause, InterruptionCause::UsageLimit);
+        assert_eq!(stop.limit.unwrap().endpoint, Some(endpoint));
+    }
     let (reached, release) = kernel.scheduled.delivery_gate().arm();
     kernel.start_scheduled_sends();
     tokio::time::timeout(Duration::from_secs(20), reached)
