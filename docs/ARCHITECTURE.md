@@ -5485,7 +5485,7 @@ reports the process that serves a session: the `claude` process, the Codex
 app-server, or the ACP adapter. The daemon maps that pid to its sessions while
 the session is open. Supervised children keep their own process group
 (`process_group(0)`; a per-spawn `setsid` would force `fork`). The spawn setup
-gives the child the default disposition for `SIGHUP`, `SIGINT` and `SIGQUIT`.
+sets the default disposition for each of `SIGHUP`, `SIGINT` and `SIGQUIT` that is ignored. Exec resets a signal that has a handler.
 The children share fleetd's Unix session: the one it leads when a client
 started it with `--detach`, or the one it shares otherwise (§4, "Callers").
 

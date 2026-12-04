@@ -32,8 +32,8 @@
 //!
 //! This crate is a generic leaf: it knows nothing about agents or sessions.
 //!
-//! The spawn setup gives the child the default disposition for SIGHUP,
-//! SIGINT and SIGQUIT.
+//! The spawn setup sets the default disposition for each of SIGHUP, SIGINT
+//! and SIGQUIT that is ignored. Exec resets a signal that has a handler.
 //! On macOS, `unsafe` also covers `libc::proc_pidinfo` and `sysctl`
 //! (`KERN_PROC_PID`) to read a process's start time and parent, and
 //! `libc::proc_listpids` to list a process group's members (see
