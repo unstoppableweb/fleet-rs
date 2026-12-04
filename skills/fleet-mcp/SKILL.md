@@ -670,11 +670,12 @@ refuses speed requests locally instead of silently ignoring them.
 
 `fleet_session_set {session, permission_mode}` (`ask`, `accept_edits`, `plan`,
 `full_access`) changes how much the agent may do without asking. Unlike a model, it
-reaches a live agent **at once**, even mid-turn (Codex: from its next turn).
+can reach a live agent mid-turn (Codex: from its next turn).
 `full_access` on a session that was not created in it restarts the agent before its next
 turn. On Codex and ACP agents, **any raise** restarts the agent before its next turn
-(pooled processes are split by mode). A lowering applies at once.
-Fleet refuses a lowering while Antigravity prompts overlap; retry after their replies.
+(pooled processes are split by mode). A requested lowering withdraws automatic approval before any refusal.
+Fleet refuses mode changes while Antigravity prompts overlap or an earlier prompt is still pending after the turn ends.
+Fleet keeps the native mode and does not queue the change. Retry after all prompts settle.
 A session that cannot restart yet (it has live delegates or background work) keeps the
 lower mode, and the raise applies once it can restart. An ACP agent that raises itself
 (its own plan tool, such as `ExitPlanMode`), or that refuses a switch to plan, stays in

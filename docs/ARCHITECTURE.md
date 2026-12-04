@@ -3144,8 +3144,9 @@ that harness is gone or at its usage limit and costs no model call.
     with `initial_prompt_failed`. A raise above both the process's floor and the session's own
     mode is `Unsupported` in place, so the session restarts on a process for
     its new mode before its next turn. Any other change, a lowering on a
-    drained process included, applies in place at once. Fleet refuses a lowering while
-    Antigravity prompts overlap; retry after their replies. The ACP harness
+    drained process included, applies in place when the agent accepts it.
+    A requested lowering withdraws automatic approval before any refusal.
+    The native mode stays in force if Fleet refuses the change. The ACP harness
     counts the mode an agent reports when it opens like any later report.
     Thus on Codex and ACP a raise that fleet asks for, leaving plan mode
     included, is a restart. An ACP agent that switches itself higher (its own
@@ -6509,8 +6510,8 @@ ACP agents can opt in to steering with a concurrent `session/prompt`
 (`steer_by_prompt`). Antigravity accepts a steer without interrupting the running
 turn on agy 1.5.0 or newer and refuses it on older versions. Fleet accepts up to
 eight prompts per turn, including the original. The actor admits steers in inbox
-order and refuses them after it handles the final prompt reply. The latest submitted prompt supplies the
-outcome and cumulative usage, regardless of reply order. Steers do not split
+order and refuses them after the turn ends. On Antigravity, a rejected steer does not end earlier work.
+The latest prompt that the agent did not reject supplies the outcome and cumulative usage. Steers do not split
 an open assistant message. Neither steer acceptance nor a `user_message_chunk`
 echo proves delivery. Only a successful, non-cancelled reply to that prompt proves delivery.
 An accepted interrupt immediately revokes pending approvals and sends one
@@ -6539,8 +6540,8 @@ eligibility, the adapter reports the cancellation it sent, not the requested
 approval. Transport loss alone does not release the reattach guard. A
 successful wait or shutdown confirms exit for the old process only.
 Compaction never grants permissions, even in FullAccess.
-Compaction refuses question forms. For guarded agents, an ordinary form and
-its answer must belong to the same sole active prompt.
+Compaction refuses question forms. On native Antigravity, a form and its answer must belong to the same active turn.
+Other guarded agents require one active prompt for both.
 
 A `/compact` prompt has 120 seconds to reply by default. The actor checks
 its queued replies before enforcing the deadline. If there is no reply,
@@ -7570,9 +7571,9 @@ A process-free daemon config test checks that omitting `telemetry` adds
 - **Known before launch:** `resume`, `mcp_http`, `model_select` (so the
   model can change after open), `system_prompt` and `compact`.
   Fleet lists `steer` only after `initialize` reports agy 1.5.0 or newer.
-  The reply to the last prompt Fleet sent ends the Antigravity turn.
-  After that end, a superseded request still blocks new prompts and settings writes until it settles.
-  Fleet can change the permission mode while one prompt runs. It refuses the edit before changing the session if prompts overlap.
+  After the turn ends, a superseded request still blocks new prompts and settings writes until it settles.
+  Fleet can lower the permission mode during a single active prompt, including compaction.
+  Fleet does not queue a refused mode change. Retry after all pending prompts settle.
   Each active session uses its own process. An idle process can be reused when its route is clear.
 - **Resume and model guard (phase 03).** A resume or load resets `agy` to
   its default model and effort (`gemini-4-neon`, `high`). The preset sets

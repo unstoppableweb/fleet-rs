@@ -458,6 +458,7 @@ async fn only_the_agents_response_to_its_prompt_settles_an_input() {
                 .tx
                 .send(Inbound::Cmd(Cmd::Steer {
                     first_sequence: peer.sequence,
+                    deadline: Instant::now() + ENQUEUE_BUDGET,
                     prompt: Vec::new(),
                     content: (Some(echo), vec![ContentBlock::Text { text: text.into() }]),
                     echo: String::new(),

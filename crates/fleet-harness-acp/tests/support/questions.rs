@@ -43,6 +43,10 @@ fn unanswered(question: &str, reason: Unanswered) -> Answer {
 }
 
 fn fixture(opt_in: bool, exchange: &[(bool, Value)]) -> tempfile::NamedTempFile {
+    peer_fixture("mock", opt_in, exchange)
+}
+
+fn peer_fixture(peer: &str, opt_in: bool, exchange: &[(bool, Value)]) -> tempfile::NamedTempFile {
     let mut caps = json!({"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false,"auth":{"terminal":false}});
     if opt_in {
         caps["elicitation"] = json!({"form":{}});
@@ -50,7 +54,7 @@ fn fixture(opt_in: bool, exchange: &[(bool, Value)]) -> tempfile::NamedTempFile 
     let mut file = tempfile::NamedTempFile::new().unwrap();
     for (out, msg) in [
         (false, json!({"id":1,"method":"initialize","params":{"clientCapabilities":caps}})),
-        (true, json!({"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"mock","version":"1.5.13"}}})),
+        (true, json!({"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":peer,"version":"1.5.13"}}})),
         (false, json!({"id":2,"method":"session/new"})),
         (true, json!({"jsonrpc":"2.0","id":2,"result":{"sessionId":"mock-form"}})),
     ]
@@ -87,6 +91,54 @@ fn schema(properties: &Value) -> Value {
 
 fn invalid_params(id: u64) -> Value {
     json!({"id":id,"error":{"code":-32602}})
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn same_turn_forms_keep_the_persons_answers_during_a_steer() {
+    let fields = schema(&json!({"text":{"type":"string"}}));
+    let answer =
+        |id, value: &str| expected_answer(id, &json!({"action":"accept","content":{"text":value}}));
+    let file = peer_fixture(
+        "Antigravity ACP Server",
+        true,
+        &[
+            (false, prompt()),
+            (true, form(&fields, 70)),
+            (false, json!({"id":4,"method":"session/prompt"})),
+            (false, answer(70, "first")),
+            (true, form(&fields, 71)),
+            (false, answer(71, "second")),
+            (true, prompt_end(3)),
+            (true, prompt_end(4)),
+        ],
+    );
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let (driver, _sup) = driver(vec![recorded_agent(file.path(), &log)]);
+    let (session, mut stream, first) = start_form(&driver).await;
+    session.steer(TurnInput::text("next")).await.unwrap();
+    for (request, value) in [(Some(first), "first"), (None, "second")] {
+        let request = match request {
+            Some(request) => request,
+            None => approval(&mut stream).await,
+        };
+        let answer = session
+            .respond_with_outcome(
+                request.id,
+                Decision::Answers {
+                    answers: vec![given("text", &[], Some(value))],
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(answer, Decision::Answers { .. }), "{answer:?}");
+    }
+    assert_eq!(
+        outcome(&until_turn_end(&mut stream).await),
+        &TurnOutcome::Completed
+    );
+    assert_eq!(agy_log(&log).matches("client-response").count(), 2);
+    driver.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

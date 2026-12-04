@@ -438,6 +438,59 @@ async fn check_trailing_prompt(hold_inbox: bool) {
 }
 
 #[tokio::test(start_paused = true)]
+async fn prompt_admission_shares_the_entry_deadline() {
+    for operation in ["start", "compact", "steer"] {
+        with_trailing_prompt(async |session, peer, key| {
+            let shared = &session.shared;
+            let permits = session.tx.try_reserve_many(session.tx.capacity()).unwrap();
+            let connection = if operation == "steer" {
+                shared.conn.prompts.settled("synthetic-session", key);
+                shared.ready.store(true, Ordering::Release);
+                let connection = shared
+                    .conn
+                    .router
+                    .begin_new(Instant::now() + CONFIRM_BUDGET, None)
+                    .await
+                    .unwrap();
+                shared.turns.lock().begin(false);
+                Some(connection)
+            } else {
+                None
+            };
+            let config = shared.config.lock().await;
+            let send = async {
+                match operation {
+                    "start" => {
+                        session
+                            .start_turn(TurnId::new(), TurnInput::text("next"))
+                            .await
+                    }
+                    "compact" => session.compact(TurnId::new(), None).await,
+                    _ => session.steer(TurnInput::text("next")).await,
+                }
+            };
+            tokio::pin!(send);
+            assert!(futures::poll!(&mut send).is_pending(), "{operation}");
+            tokio::time::advance(ENQUEUE_BUDGET / 2).await;
+            if connection.is_none() {
+                shared.conn.prompts.settled("synthetic-session", key);
+            }
+            drop(connection);
+            assert!(futures::poll!(&mut send).is_pending(), "{operation}");
+            tokio::time::advance(ENQUEUE_BUDGET / 2).await;
+            assert!(
+                matches!(futures::poll!(&mut send), Poll::Ready(Err(_))),
+                "{operation} received a second budget"
+            );
+            drop((config, permits));
+            tokio::task::yield_now().await;
+            assert!(futures::poll!(peer.rx.next()).is_pending());
+        })
+        .await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn trailing_prompt_bounds_the_named_choice_wait() {
     with_trailing_prompt(async |session, _, _| {
         session
@@ -483,6 +536,7 @@ async fn with_trailing_prompt(check: impl AsyncFnOnce(&AcpSession, &mut Channel,
             let mut agent = AcpAgentConfig::new(ANTIGRAVITY_ID, "unused");
             agent.antigravity_preset = Some(fleet_core::endpoint::AntigravityPreset::Explicit);
             agent.steer_by_prompt = true;
+            agent.compact_by_command = true;
             let mut conn = Connection::in_memory_with_config(STALL, agent);
             Arc::get_mut(&mut conn).unwrap().prompts = crate::guard::ProcessPrompts::new(true);
             let (session, _events) = attach(cx, Arc::clone(&conn), false);

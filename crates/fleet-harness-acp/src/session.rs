@@ -183,6 +183,7 @@ pub(crate) enum Cmd {
     },
     Steer {
         first_sequence: u64,
+        deadline: Instant,
         prompt: Vec<acp::ContentBlock>,
         /// The user item's id (the daemon's echo id) and its blocks.
         content: (Option<ItemId>, Vec<ContentBlock>),
@@ -650,17 +651,22 @@ impl Drop for WaitingChoice<'_> {
 
 impl SessionOptions {
     fn steer_matches(&self, turn: TurnId) -> bool {
-        !self.uncertain
-            && self.pending == 0
+        self.pending == 0
             && self.hold.is_none()
             && self
                 .confirmed_steer
                 .as_ref()
-                .is_some_and(|(confirmed, model, effort)| {
-                    *confirmed == turn
-                        && current_of(&self.values, Named::Model) == Some(model.as_str())
-                        && current_of(&self.values, Named::Effort) == effort.as_deref()
-                })
+                .is_some_and(|(confirmed, ..)| *confirmed == turn)
+            && self.matches_steer_pair(&self.values)
+    }
+
+    fn matches_steer_pair(&self, values: &[SessionConfigOption]) -> bool {
+        self.confirmed_steer
+            .as_ref()
+            .is_some_and(|(_, model, effort)| {
+                current_of(values, Named::Model) == Some(model.as_str())
+                    && current_of(values, Named::Effort) == effort.as_deref()
+            })
     }
 
     fn capture_turn(&mut self, turn: TurnId) -> (Option<CompactString>, Option<CompactString>) {
@@ -1006,6 +1012,7 @@ impl TurnState {
             compacting,
             outstanding: 1,
             latest_reply: None,
+            rejected_steers: Vec::new(),
             cancelled: false,
             cancelled_approvals: Vec::new(),
             interrupted_on_form: false,
@@ -1020,7 +1027,8 @@ struct ActiveTurn {
     first_sequence: u64,
     compacting: bool,
     outstanding: u64,
-    latest_reply: Option<(u64, PromptResult)>,
+    latest_reply: Option<(u64, PromptResult, bool)>,
+    rejected_steers: Vec<u64>,
     cancelled: bool,
     cancelled_approvals: Vec<ApprovalResolution>,
     interrupted_on_form: bool,
@@ -1063,13 +1071,13 @@ impl Shared {
         self.native_steer || self.agent.require_model
     }
 
-    fn mode_fenced(&self, turns: &TurnState) -> bool {
+    fn mode_fenced(&self, turns: &TurnState, mode: PermissionMode) -> bool {
         self.fences_settings()
             && self.guard.as_ref().is_some_and(|guard| {
                 let session = self.acp_id.0.as_ref();
                 guard.pending(session)
                     && !turns.active.as_ref().is_some_and(|active| {
-                        !active.compacting
+                        (!active.compacting || mode.rank() < self.mode.lock().rank())
                             && guard
                                 .sole_prompt(
                                     session,
@@ -1096,14 +1104,12 @@ impl Shared {
         Ok(())
     }
 
-    async fn wait_trailing_prompt(&self) -> Result<(), HarnessError> {
+    async fn wait_trailing_prompt(&self, deadline: Instant) -> Result<(), HarnessError> {
         if self.native_steer
             && !self.turns.lock().busy()
             && let Some(guard) = &self.guard
         {
-            let _ = guard
-                .wait_idle(self.acp_id.0.as_ref(), Instant::now() + CONFIRM_BUDGET)
-                .await;
+            let _ = guard.wait_idle(self.acp_id.0.as_ref(), deadline).await;
             self.check_turn_idle(&self.turns.lock())?;
         }
         Ok(())
@@ -1112,7 +1118,7 @@ impl Shared {
     /// A question form's answer, at the one commit point (`answer_approval`,
     /// which holds the turn lock as `turns`): only while its turn runs
     /// (not cancelled, not compacting, not closing, the connection alive)
-    /// and, for a guarded agent, while its prompt is the sole one; else it
+    /// and while the prompt guard can identify the form's turn; else it
     /// is answered `cancel`. Returns the result and whether the form left the
     /// store (then it is recorded).
     fn answer_form_locked(
@@ -1164,11 +1170,11 @@ impl Shared {
                 self.acp_id.0.as_ref(),
                 self.route_token.load(Ordering::Acquire),
                 active.first_sequence,
-                false,
-                |sole, _| {
+                self.native_steer,
+                |prompt, _| {
                     commit(
                         &mut pending.forms,
-                        if sole.is_some() && sole == expected {
+                        if prompt.is_some() && prompt == expected {
                             decision
                         } else {
                             Decision::Cancelled
@@ -1976,8 +1982,15 @@ async fn reserve(tx: &mpsc::Sender<Inbound>) -> Result<mpsc::Permit<'_, Inbound>
 
 async fn reserve_dispatch(
     tx: &mpsc::Sender<Inbound>,
+    deadline: Instant,
 ) -> Result<mpsc::Permit<'_, Inbound>, HarnessError> {
-    reserve(tx).await.map_err(HarnessError::not_dispatched)
+    let permit = tokio::time::timeout_at(deadline, tx.reserve()).await;
+    if Instant::now() >= deadline {
+        return Err(HarnessError::Timeout("session command queue").not_dispatched());
+    }
+    permit
+        .map_err(|_| HarnessError::Timeout("session command queue").not_dispatched())?
+        .map_err(|_| HarnessError::Closed.not_dispatched())
 }
 
 fn notice_event(severity: Severity, code: &str, message: impl Into<String>) -> EventKind {
@@ -4234,7 +4247,7 @@ pub(crate) fn offers_effort(options: &[SessionConfigOption]) -> bool {
 /// enqueued on the wire before this returns (so changes keep their order);
 /// the returned future awaits the response.
 fn mode_request(
-    shared: &Shared,
+    shared: &Arc<Shared>,
     kind: &ModeKind,
     target: &str,
 ) -> BoxFuture<'static, Result<(), HarnessError>> {
@@ -4253,6 +4266,7 @@ fn mode_request(
             })
         }
         ModeKind::ConfigOption(config_id) => {
+            let shared = Arc::clone(shared);
             let sent = shared.cx.send_request(SetSessionConfigOptionRequest::new(
                 shared.acp_id.clone(),
                 config_id.clone(),
@@ -4267,6 +4281,10 @@ fn mode_request(
                     sent.block_task(),
                 )
                 .await?;
+                let mut options = shared.options.lock();
+                if !options.matches_steer_pair(&response.config_options) {
+                    options.confirmed_steer = None;
+                }
                 check_mode_reply(&response.config_options, &config_id, &target)
             })
         }
@@ -4314,11 +4332,12 @@ fn model_request(
 impl AcpSession {
     fn reserve_mode_edit(&self, mode: PermissionMode) -> Result<ModeEditId, HarnessError> {
         let mut turns = self.shared.turns.lock();
-        if self.shared.mode_fenced(&turns) {
-            return Err(HarnessError::Unavailable("Cannot change the permission mode while earlier ACP prompts are outstanding. Retry after they settle.".into()));
-        }
         if mode != PermissionMode::FullAccess {
             turns.withdraw();
+        }
+        if self.shared.mode_fenced(&turns, mode) {
+            self.refused.wake.notify_one();
+            return Err(HarnessError::Unavailable("Cannot change the permission mode while earlier ACP prompts are outstanding. Retry after they settle.".into()));
         }
         Ok(ModeEditId(turns.register_mode_edit()))
     }
@@ -5221,8 +5240,12 @@ impl AcpSession {
     async fn prepare_prompt(
         &self,
         input: &TurnInput,
+        deadline: Instant,
     ) -> Result<(Vec<acp::ContentBlock>, String), HarnessError> {
-        let images = inline_images(input, self.shared.caps.image).await;
+        let images =
+            tokio::time::timeout_at(deadline, inline_images(input, self.shared.caps.image))
+                .await
+                .map_err(|_| HarnessError::Timeout("ACP prompt preparation").not_dispatched())?;
         let (prompt, echo, skipped) = to_prompt(input, &images);
         if prompt.is_empty() {
             return Err(HarnessError::Unsupported(if skipped > 0 {
@@ -5237,9 +5260,10 @@ impl AcpSession {
     async fn actor_decision<T>(
         &self,
         operation: &'static str,
+        entry: Option<Instant>,
         command: impl FnOnce(oneshot::Sender<Result<T, HarnessError>>) -> Cmd,
     ) -> Result<T, HarnessError> {
-        let deadline = Instant::now() + ENQUEUE_BUDGET;
+        let deadline = entry.unwrap_or_else(|| Instant::now() + ENQUEUE_BUDGET);
         let _work = self
             .shared
             .conn
@@ -5247,7 +5271,11 @@ impl AcpSession {
             .work_until(deadline)
             .await
             .map_err(HarnessError::not_dispatched)?;
-        let permit = reserve_dispatch(&self.tx).await?;
+        let permit = reserve_dispatch(
+            &self.tx,
+            entry.unwrap_or_else(|| Instant::now() + ENQUEUE_BUDGET),
+        )
+        .await?;
         let (reply, mut accepted) = oneshot::channel();
         permit.send(Inbound::Cmd(command(reply)));
         if let Ok(result) = tokio::time::timeout_at(deadline, &mut accepted).await {
@@ -5268,15 +5296,12 @@ impl AcpSession {
         cancel: Option<&LaunchCancellation>,
     ) -> Result<(), HarnessError> {
         let shared = &self.shared;
-        shared.wait_trailing_prompt().await?;
-        let _work = shared
-            .conn
-            .router
-            .work_until(Instant::now() + ENQUEUE_BUDGET)
-            .await?;
+        let deadline = Instant::now() + ENQUEUE_BUDGET;
+        shared.wait_trailing_prompt(deadline).await?;
+        let _work = shared.conn.router.work_until(deadline).await?;
         self.preflight_turn(&input)?;
-        let (prompt, echo) = self.prepare_prompt(&input).await?;
-        let permit = reserve_dispatch(&self.tx).await?;
+        let (prompt, echo) = self.prepare_prompt(&input, deadline).await?;
+        let permit = reserve_dispatch(&self.tx, deadline).await?;
         // The confirmation's budget starts once the queue has room.
         let deadline = Instant::now() + CONFIRM_BUDGET;
         // A guarded session's model and effort are applied and confirmed under
@@ -5494,6 +5519,7 @@ impl HarnessSession for AcpSession {
         if !self.shared.agent.steer_by_prompt {
             return Err(HarnessError::Unsupported("steer"));
         }
+        let deadline = Instant::now() + ENQUEUE_BUDGET;
         self.shared
             .check_open()
             .map_err(HarnessError::not_dispatched)?;
@@ -5507,11 +5533,12 @@ impl HarnessSession for AcpSession {
             .ok_or_else(|| {
                 HarnessError::Protocol("no running turn to steer".into()).not_dispatched()
             })?;
-        let (prompt, echo) = self.prepare_prompt(&input).await?;
+        let (prompt, echo) = self.prepare_prompt(&input, deadline).await?;
         refuse_compact_prompt(&input)?;
         self.refuse_steer()?;
-        self.actor_decision("ACP steer acceptance", |reply| Cmd::Steer {
+        self.actor_decision("ACP steer acceptance", Some(deadline), |reply| Cmd::Steer {
             first_sequence,
+            deadline,
             prompt,
             content: (input.meta.echo(), input.content),
             echo,
@@ -5553,11 +5580,10 @@ impl HarnessSession for AcpSession {
         if self.shared.agent.require_model {
             self.refuse_on_hold()?;
         }
-        self.shared.wait_trailing_prompt().await?;
-        let _config = self
-            .guard_prompt(Instant::now() + CONFIRM_BUDGET, None)
-            .await?;
-        self.actor_decision("ACP compaction acceptance", |reply| Cmd::Compact {
+        let deadline = Instant::now() + CONFIRM_BUDGET;
+        self.shared.wait_trailing_prompt(deadline).await?;
+        let _config = self.guard_prompt(deadline, None).await?;
+        self.actor_decision("ACP compaction acceptance", None, |reply| Cmd::Compact {
             turn,
             epoch,
             reply,
@@ -6671,13 +6697,21 @@ impl Actor {
             }
             Cmd::Steer {
                 first_sequence,
+                deadline,
                 prompt,
                 content,
                 echo,
                 epoch,
                 reply,
             } => {
-                self.on_steer(first_sequence, prompt, content, echo, epoch.as_ref(), reply);
+                self.on_steer(
+                    first_sequence,
+                    prompt,
+                    content,
+                    echo,
+                    epoch.as_ref(),
+                    (deadline, reply),
+                );
                 self.then_flush().await
             }
             Cmd::Compact { turn, epoch, reply } => self.compact(turn, epoch.as_ref(), reply).await,
@@ -6996,13 +7030,16 @@ impl Actor {
         content: (Option<ItemId>, Vec<ContentBlock>),
         echo: String,
         epoch: Option<&AuthorityEpoch>,
-        reply: oneshot::Sender<Result<(), HarnessError>>,
+        (deadline, reply): (Instant, oneshot::Sender<Result<(), HarnessError>>),
     ) {
         let turn = {
             let mut turns = self.shared.turns.lock();
             let settings = self.shared.native_steer.then(|| self.shared.options.lock());
             let sequence = turns.next_sequence;
             let accepted = self.shared.check_open().and_then(|()| {
+                if Instant::now() >= deadline {
+                    return Err(HarnessError::Timeout("ACP steer acceptance"));
+                }
                 AuthorityEpoch::check(epoch)?;
                 let turn = self.norm.turn();
                 if let Some(settings) = &settings && (settings.waiting_choices != 0 || !turns.mode_edits.is_empty()
@@ -7639,10 +7676,12 @@ impl Actor {
                 return Flow::Continue;
             };
             let prompt = self.shared.guard.as_ref().and_then(|guard| {
-                guard.sole_prompt(
+                guard.with_prompt(
                     self.shared.acp_id.0.as_ref(),
                     self.shared.route_token.load(Ordering::Acquire),
                     active.first_sequence,
+                    self.shared.native_steer,
+                    |prompt, _| prompt,
                 )
             });
             if marker.is_cancelled() || (self.shared.guard.is_some() && prompt.is_none()) {
@@ -7738,9 +7777,9 @@ impl Actor {
         let Some(turn) = self.norm.turn() else {
             return Flow::Continue;
         };
-        let Some((last_sequence, result)) = ({
+        let Some((last_sequence, result, terminal_reply)) = ({
             let mut turns = self.shared.turns.lock();
-            let latest = sequence + 1 == turns.next_sequence;
+            let next = turns.next_sequence;
             let Some(active) = turns
                 .active
                 .as_mut()
@@ -7749,14 +7788,27 @@ impl Actor {
                 return Flow::Continue;
             };
             active.outstanding -= 1;
-            if active
+            if self.shared.native_steer
+                && sequence != first_sequence
+                && result.is_err()
+                && !prompt_transport_lost(&result)
+            {
+                active.rejected_steers.push(sequence);
+            } else if active
                 .latest_reply
                 .as_ref()
-                .is_none_or(|(latest, _)| sequence > *latest)
+                .is_none_or(|(latest, ..)| sequence > *latest)
             {
-                active.latest_reply = Some((sequence, result));
+                active.latest_reply = Some((sequence, result, answered));
             }
-            let latest_native_reply = self.shared.native_steer && latest && answered;
+            let latest_native_reply = self.shared.native_steer
+                && active
+                    .latest_reply
+                    .as_ref()
+                    .is_some_and(|(last, _, answered)| {
+                        *answered
+                            && (last + 1..next).all(|seq| active.rejected_steers.contains(&seq))
+                    });
             if active.outstanding != 0 && !latest_native_reply {
                 return Flow::Continue;
             }
@@ -7850,7 +7902,7 @@ impl Actor {
                 },
             });
         }
-        if !self.shared.native_steer || !answered || sequence != last_sequence {
+        if !self.shared.native_steer || !terminal_reply {
             self.mark_local_end(turn, active.first_sequence);
         }
         if !self.local_ends.contains(&turn) {
@@ -8476,7 +8528,9 @@ mod tests {
     async fn gate230_closed_command_queue_proves_no_turn_submitted() {
         let (sender, mailbox) = mpsc::channel(1);
         drop(mailbox);
-        let error = reserve_dispatch(&sender).await.unwrap_err();
+        let error = reserve_dispatch(&sender, Instant::now() + ENQUEUE_BUDGET)
+            .await
+            .unwrap_err();
         assert!(
             matches!(&error, HarnessError::NotDispatched(cause) if matches!(**cause, HarnessError::Closed)),
             "{error:?}"

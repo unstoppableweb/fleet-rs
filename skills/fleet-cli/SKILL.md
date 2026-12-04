@@ -1312,11 +1312,12 @@ fleet session deny <ses> <req>                       # keep planning, send nothi
   becomes unavailable; the next turn rechecks admission.
   Older daemons without the `session.speed` feature refuse speed changes locally.
 - `fleet session set <ses> --mode ask|accept-edits|plan|full-access` changes the
-  permission mode. Unlike `--model`, it reaches a live agent **at once**, even mid-turn
+  permission mode. Unlike `--model`, it can reach a live agent mid-turn
   (Codex: from its next turn). `full-access` on a session not created in it restarts the
   agent before its next turn. On Codex and ACP agents, any raise restarts the agent
-  before its next turn (pooled processes are split by mode). A lowering applies at once.
-  Fleet refuses a lowering while Antigravity prompts overlap; retry after their replies.
+  before its next turn (pooled processes are split by mode). A requested lowering withdraws automatic approval before any refusal.
+  Fleet refuses mode changes while Antigravity prompts overlap or an earlier prompt is still pending after the turn ends.
+  Fleet keeps the native mode and does not queue the change. Retry after all prompts settle.
   A session that cannot restart yet (live delegates or background
   work) keeps the lower mode, and the raise applies once it can restart. An ACP agent
   that raises itself (its own plan tool, such as `ExitPlanMode`), or that refuses a

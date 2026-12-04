@@ -750,7 +750,17 @@ async fn main() -> Result<()> {
                         return responder
                             .respond_with_error(agent_client_protocol::Error::auth_required());
                     }
-                    if text == "failpath" {
+                    if text == "reject-after-original" {
+                        let script = state
+                            .sessions
+                            .lock()
+                            .get(id.0.as_ref())
+                            .and_then(|session| session.steer.clone())
+                            .ok_or_else(agent_client_protocol::Error::invalid_params)?;
+                        script.second_arrived.notify_one();
+                        script.first_reply_sent.notified().await;
+                    }
+                    if matches!(text.as_str(), "failpath" | "reject-after-original") {
                         let home = std::env::var("HOME").unwrap_or_default();
                         return responder.respond_with_error(agent_client_protocol::Error::new(
                             -32603,
@@ -1028,7 +1038,7 @@ async fn steer_response(
         _ => {}
     }
     let response = PromptResponse::new(StopReason::EndTurn);
-    Ok(if second {
+    Ok(if second || flag("MOCK_ORIGINAL_USAGE") {
         response.usage(Usage::new(30, 10, 20))
     } else {
         response
