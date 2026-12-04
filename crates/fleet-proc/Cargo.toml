@@ -16,10 +16,10 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 
-# macOS only: the start-time probe (`proc_pidinfo`) needs raw libc, and the
-# kqueue reaper uses rustix's `event::kqueue`.
-[target.'cfg(target_os = "macos")'.dependencies]
+[target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
 rustix = { workspace = true, features = ["event"] }
 
 # Linux only: clock ticks per second, to turn a start time into wall time.
