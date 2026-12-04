@@ -72,6 +72,7 @@ pub struct OpenSnapshot {
 pub struct SessionDetail {
     /// The session row (live state if it has an actor).
     pub session: Session,
+    pub(crate) held_count: u8,
     /// Approval requests the session is blocked on, oldest first.
     pub pending_approvals: Vec<ApprovalRequest>,
     /// What the session's harness reported.
@@ -384,6 +385,7 @@ impl Env {
             let running_turn_user_item = self.running_turn_user_item(&session).await?;
             return Ok(SessionDetail {
                 session,
+                held_count: live.held_count.load(std::sync::atomic::Ordering::Relaxed),
                 pending_approvals: live.approvals.lock().clone(),
                 capabilities: live.shown_caps(),
                 plugins,
@@ -411,6 +413,7 @@ impl Env {
         let running_turn_user_item = self.running_turn_user_item(&session).await?;
         Ok(SessionDetail {
             session,
+            held_count: 0,
             pending_approvals,
             capabilities: None,
             plugins,

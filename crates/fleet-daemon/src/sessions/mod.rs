@@ -126,6 +126,7 @@ pub use hooks::{
     TurnEnd, TurnEndSource, TurnFrom, TurnRider, UsageLimitHit,
 };
 use open::OpenRequest;
+pub(crate) use ops::TurnAdmission;
 pub use read::{OpenSnapshot, SessionDetail};
 use tabs::RowPatch;
 pub(crate) use turn_signal::clip_model;
@@ -848,6 +849,24 @@ impl SessionManager {
         options: fleet_protocol::request::SendOptions,
         guard: Option<crate::reach::SendGuard>,
     ) -> ServiceResult<TurnId> {
+        match self
+            .submit_turn_with_options(ctx, id, input, options, guard, false)
+            .await?
+        {
+            TurnAdmission::Started(turn) => Ok(turn),
+            TurnAdmission::Held(_) => unreachable!("holding is disabled"),
+        }
+    }
+
+    pub(crate) async fn submit_turn_with_options(
+        &self,
+        ctx: &RequestCtx,
+        id: SessionId,
+        input: TurnInput,
+        options: fleet_protocol::request::SendOptions,
+        guard: Option<crate::reach::SendGuard>,
+        may_hold: bool,
+    ) -> ServiceResult<TurnAdmission> {
         options
             .validate()
             .map_err(crate::error::ServiceError::invalid)?;
@@ -855,7 +874,7 @@ impl SessionManager {
         // agent's send, steered or not, settles nothing and wakes no
         // stopped session.
         self.env
-            .send_turn_inner(
+            .submit_turn(
                 id,
                 input,
                 ctx.caller.provenance(),
@@ -864,6 +883,7 @@ impl SessionManager {
                 ops::TurnPlan {
                     guard,
                     explicit: true,
+                    may_hold,
                     interactive_person: matches!(ctx.caller, crate::ctx::Caller::Person),
                     ..ops::TurnPlan::default()
                 },
@@ -966,6 +986,7 @@ impl SessionManager {
                     interactive_person: false,
                     hand_off: false,
                     handoff_deferred: false,
+                    may_hold: false,
                 },
             )
             .await
@@ -1264,8 +1285,9 @@ impl SessionManager {
 
     /// Injects a person's input into the running turn.
     pub async fn steer(&self, id: SessionId, input: TurnInput) -> ServiceResult<()> {
-        self.steer_with_guard(id, input, Provenance::Human, None, None, false)
+        self.steer_with_guard(id, input, Provenance::Human, None, None, None)
             .await
+            .map(|_| ())
     }
 
     /// Injects input from `provenance` after rechecking `guard` in the
@@ -1279,8 +1301,9 @@ impl SessionManager {
         provenance: Provenance,
         guard: Option<crate::reach::SendGuard>,
     ) -> ServiceResult<()> {
-        self.steer_with_guard(id, input, provenance, None, guard, false)
+        self.steer_with_guard(id, input, provenance, None, guard, None)
             .await
+            .map(|_| ())
     }
 
     /// Injects an explicit request steer after checking it against the
@@ -1291,9 +1314,25 @@ impl SessionManager {
         input: TurnInput,
         provenance: Provenance,
         guard: Option<crate::reach::SendGuard>,
-    ) -> ServiceResult<()> {
-        self.steer_with_guard(id, input, provenance, None, guard, true)
-            .await
+        (origin, may_hold, copies): (
+            OpenOrigin,
+            bool,
+            Option<Arc<crate::attachments::InitialCopies>>,
+        ),
+    ) -> ServiceResult<Option<TurnId>> {
+        self.steer_with_guard(
+            id,
+            input,
+            provenance,
+            None,
+            guard,
+            Some(actor::ExplicitSteer {
+                origin,
+                may_hold,
+                copies,
+            }),
+        )
+        .await
     }
 
     /// [`SessionManager::steer`] with the given provenance: a steer that is
@@ -1306,8 +1345,9 @@ impl SessionManager {
         provenance: Provenance,
         turn: Option<TurnId>,
     ) -> ServiceResult<()> {
-        self.steer_with_guard(id, input, provenance, turn, None, false)
+        self.steer_with_guard(id, input, provenance, turn, None, None)
             .await
+            .map(|_| ())
     }
 
     pub(crate) async fn steer_reports(
@@ -1361,8 +1401,8 @@ impl SessionManager {
         provenance: Provenance,
         turn: Option<TurnId>,
         guard: Option<crate::reach::SendGuard>,
-        explicit: bool,
-    ) -> ServiceResult<()> {
+        explicit: Option<actor::ExplicitSteer>,
+    ) -> ServiceResult<Option<TurnId>> {
         if self.env.index.live(id).is_some_and(|l| l.row.lock().hidden) {
             return Err(tabs::hidden_conflict(id));
         }

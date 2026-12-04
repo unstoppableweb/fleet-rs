@@ -310,6 +310,15 @@ fn ack(session: Option<&str>, note: Option<&str>) -> Result<String, ToolError> {
     })
 }
 
+fn held_reply(session: SessionId, turn: fleet_core::TurnId) -> Result<String, ToolError> {
+    to_text(&serde_json::json!({
+        "session": session,
+        "turn": turn,
+        "status": "held",
+        "message": "The message is held. A held message is lost if fleetd restarts.",
+    }))
+}
+
 /// Result of `fleet_session_resume`.
 #[derive(Debug, Serialize)]
 struct ResumedView {
@@ -874,7 +883,7 @@ impl FleetMcp {
 
     #[tool(
         name = "fleet_session_send",
-        description = "Send a message to a session that is not running a turn, starting one; attachments names files to attach by absolute path. A parked session is resumed by it, and so is a stopped one that can resume (refused with the reason otherwise); delegate reports the session missed while it was away lead the same turn. if_state limits delivery to the listed session states, checked atomically; a mismatch returns state_mismatch and actual_state without resuming or copying attachments. steer=true steers an active turn instead of starting one. Claude, Codex, and ACP agents with steering, such as the antigravity preset, support it. Running and awaiting_approval in if_state require steer=true. Without steer a session with a turn running refuses the message (it is not queued): fleet_session_wait, fleet_session_steer, or fleet_session_interrupt. A person's send to an idle waiting delegate can queue for a slot; it returns status queued, turn, and queue_position immediately, even with wait=true. To retry the same queued send, reuse its idempotency_key. Otherwise with wait=true (up to timeout_s) it returns when the turn ends: outcome plus the final assistant message (truncated), or pending_approvals if the agent needs a decision (answer with fleet_session_approve). Without wait it returns the turn id immediately; use fleet_session_wait later.",
+        description = "Send a message to a session. List files to attach by absolute path. A send resumes a parked session or a stopped session that can resume. Missed delegate reports lead the same turn. if_state checks the listed states before resume or file copy. A mismatch returns state_mismatch and actual_state. Running and awaiting_approval in if_state require steer=true. Native steering uses steer=true. A person's send to an idle waiting delegate can queue for a slot. That reply gives status queued, turn, and queue_position, even with wait=true. Reuse the idempotency_key to retry the same send that is queued for a slot. For a turn that starts or accepts a native steer, wait=true returns the outcome and final assistant message, or pending_approvals. It waits up to timeout_s. Without wait it returns the turn ID.",
         annotations(
             title = "Send message to session",
             read_only_hint = false,
@@ -891,7 +900,7 @@ impl FleetMcp {
 
     #[tool(
         name = "fleet_session_steer",
-        description = "Inject extra guidance into a session's running turn. Claude, Codex, and ACP agents with steering, such as the antigravity preset, support it. For an idle session, use fleet_session_send.",
+        description = "Send guidance to a session with a running turn.",
         annotations(
             title = "Steer running turn",
             read_only_hint = false,
@@ -940,7 +949,7 @@ impl FleetMcp {
 
     #[tool(
         name = "fleet_session_interrupt",
-        description = "Interrupt the session's running turn (the session stays usable). scope=tree also interrupts delegated child sessions.",
+        description = "Interrupt the running turn and cancel held messages. scope=tree also applies to delegated child sessions.",
         annotations(
             title = "Interrupt turn",
             read_only_hint = false,
@@ -1930,6 +1939,13 @@ impl FleetMcp {
         };
         let turn = match mutate(&client, meta, body).await? {
             ResponseBody::TurnStarted { turn } => turn,
+            ResponseBody::TurnHeld { turn }
+                if client
+                    .manifest()
+                    .has_feature(fleet_protocol::handshake::feature::HELD_TURN_REPLIES) =>
+            {
+                return held_reply(session, turn);
+            }
             ResponseBody::TurnQueued {
                 turn,
                 queue_position,
@@ -1990,6 +2006,13 @@ impl FleetMcp {
         };
         match mutate(&client, meta, body).await? {
             ResponseBody::Ok => ack(Some(&session.to_string()), None),
+            ResponseBody::TurnHeld { turn }
+                if client
+                    .manifest()
+                    .has_feature(fleet_protocol::handshake::feature::HELD_TURN_REPLIES) =>
+            {
+                held_reply(session, turn)
+            }
             other => Err(unexpected("steer", &other)),
         }
     }

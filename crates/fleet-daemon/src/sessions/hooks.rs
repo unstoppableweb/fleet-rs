@@ -478,6 +478,15 @@ pub trait SessionHooks: Send + Sync + 'static {
         let _ = session;
         false
     }
+
+    /// Checks delegate-slot admission for a held message.
+    fn admit_held_continuation(
+        &self,
+        _session: SessionId,
+        _person: bool,
+    ) -> BoxFuture<'_, crate::error::ServiceResult<Option<crate::broker::HeldContinuation>>> {
+        Box::pin(std::future::ready(Ok(None)))
+    }
 }
 
 /// Shared handle.

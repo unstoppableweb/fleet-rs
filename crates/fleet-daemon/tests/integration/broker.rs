@@ -1474,6 +1474,163 @@ async fn antigravity_launch_callers_with_driver(
 }
 
 #[tokio::test]
+async fn antigravity_held_messages_start_in_order_at_the_current_mode() {
+    use fleet_core::Change;
+    use fleet_core::event::{Decision, DecisionEffect};
+    use fleet_protocol::{
+        request::{RequestBody, SendOptions, SendTurnIfBusy},
+        response::ResponseBody,
+    };
+
+    let driver = FakeDriver::new(FakeConfig {
+        steer: false,
+        tools: 1,
+        approval: true,
+        ..FakeConfig::default()
+    });
+    let (rig, _, mut person) = antigravity_launch_callers_with_driver(true, driver).await;
+    let mut req = create("antigravity", rig.worktree);
+    req.harness.kind = HarnessKind::Acp;
+    req.permission_mode = Some(PermissionMode::FullAccess);
+    let ResponseBody::Session(row) = rig
+        .kernel
+        .handle(&person, RequestBody::CreateSession(req))
+        .await
+        .unwrap()
+    else {
+        panic!("expected a session");
+    };
+    let session = row.id;
+    let events = Events::start(&rig.kernel);
+    let first_prompt = held_prompt("first");
+    let first = rig
+        .kernel
+        .sessions
+        .send_turn(&person, session, TurnInput::text(first_prompt.clone()))
+        .await
+        .unwrap();
+    assert_eq!(rig.held_question(session).await.turn, first);
+
+    let steer = || RequestBody::Steer {
+        session,
+        input: TurnInput::text("second"),
+        source_label: None,
+    };
+    let send = || RequestBody::SendTurn {
+        session,
+        input: TurnInput::text("third"),
+        source_label: None,
+        options: SendOptions::default(),
+        if_busy: SendTurnIfBusy::default(),
+    };
+    assert!(rig.kernel.handle(&person, steer()).await.is_err());
+    assert!(rig.kernel.handle(&person, send()).await.is_err());
+    person.held_turn_replies = true;
+    let held = |reply| match reply {
+        ResponseBody::TurnHeld { turn } => turn,
+        other => panic!("expected a held message: {other:?}"),
+    };
+    let second = held(rig.kernel.handle(&person, steer()).await.unwrap());
+    let third = held(rig.kernel.handle(&person, send()).await.unwrap());
+    assert_ne!(first, second);
+    assert_ne!(first, third);
+    assert_ne!(second, third);
+    assert_eq!(
+        rig.user_texts(session).await.as_slice(),
+        std::slice::from_ref(&first_prompt)
+    );
+
+    rig.kernel
+        .handle(
+            &person,
+            RequestBody::UpdateSessionSettings {
+                id: session,
+                model: Change::Keep,
+                reasoning_effort: Change::Keep,
+                permission_mode: Some(PermissionMode::Ask),
+                speed: None,
+                handoff: None,
+            },
+        )
+        .await
+        .unwrap();
+    rig.release_turn(session).await;
+    for turn in [second, third] {
+        let request = wait_for("held turn asks for tool approval", || async {
+            rig.kernel
+                .sessions
+                .detail(session)
+                .await
+                .ok()?
+                .pending_approvals
+                .into_iter()
+                .find(|request| {
+                    request.turn == turn && matches!(request.subject, ApprovalSubject::Tool { .. })
+                })
+        })
+        .await;
+        rig.kernel
+            .sessions
+            .respond(
+                session,
+                request.id,
+                Decision::Selected {
+                    option: "allow".into(),
+                    effect: DecisionEffect::AllowOnce,
+                    message: None,
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let order = wait_for("all three turns ended", || async {
+        let order = events
+            .all()
+            .into_iter()
+            .filter_map(|body| {
+                let EventBody::Session { event, .. } = body else {
+                    return None;
+                };
+                if event.session != session {
+                    return None;
+                }
+                match event.kind {
+                    EventKind::TurnStarted { turn, .. } => Some((turn, true)),
+                    EventKind::TurnEnded { turn, outcome, .. } => {
+                        assert_eq!(outcome, TurnOutcome::Completed);
+                        Some((turn, false))
+                    }
+                    _ => None,
+                }
+            })
+            .collect::<Vec<_>>();
+        (order.len() >= 6).then_some(order)
+    })
+    .await;
+    assert_eq!(
+        order,
+        [
+            (first, true),
+            (first, false),
+            (second, true),
+            (second, false),
+            (third, true),
+            (third, false)
+        ]
+    );
+    assert_eq!(
+        rig.user_texts(session).await,
+        [first_prompt, "second".into(), "third".into()]
+    );
+    let sent = crate::send_records::read_sent(&rig.kernel.deps.store, session).await;
+    assert_eq!(
+        sent.iter().map(|input| input.turn).collect::<Vec<_>>(),
+        [first, second, third]
+    );
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
 async fn antigravity_opt_out_blocks_agent_create_only() {
     use fleet_protocol::{request::RequestBody, response::ResponseBody};
 

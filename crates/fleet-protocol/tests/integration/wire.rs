@@ -155,8 +155,7 @@ mod legacy_plugin_layout {
     }
 }
 
-/// A session detail read by a client from before the turns' user items, and
-/// written by a daemon from before them, in both codecs and through a frame.
+/// A session detail read and written by older versions, in both codecs.
 mod legacy_session_detail {
     use super::{CODECS, Frame, all_responses, round_trip, session_id, turn_id};
     use fleet_core::TurnId;
@@ -216,19 +215,21 @@ mod legacy_session_detail {
         Some(detail)
     }
 
-    fn without_user_items(mut detail: SessionDetail) -> SessionDetail {
+    fn without_new_fields(mut detail: SessionDetail) -> SessionDetail {
+        detail.held_count = None;
         detail.last_turn_user_item = None;
         detail.running_turn_user_item = None;
         detail
     }
 
-    /// An older client reads a new daemon's detail: it skips the two ids and
+    /// An older client reads a new daemon's detail: it skips new fields and
     /// keeps every field it knows.
     #[test]
     fn an_older_client_reads_a_detail_with_turn_user_items() {
         let detail = detail().expect("session detail sample");
         assert!(detail.last_turn_user_item.is_some());
         assert!(detail.running_turn_user_item.is_some());
+        assert!(detail.held_count.is_some());
         round_trip(&detail);
         for codec in CODECS {
             let old: LegacyDetail = Frame::encode_message(codec, &detail)
@@ -236,19 +237,19 @@ mod legacy_session_detail {
                 .decode_message()
                 .unwrap_or_else(|error| panic!("{codec:?}: {error}"));
             // What the old client knows, written back, is the new detail
-            // without the two ids.
+            // without the new fields.
             let back: SessionDetail = Frame::encode_message(codec, &old)
                 .unwrap()
                 .decode_message()
                 .unwrap();
-            assert_eq!(back, without_user_items(detail.clone()), "{codec:?}");
+            assert_eq!(back, without_new_fields(detail.clone()), "{codec:?}");
         }
     }
 
-    /// A new client reads an older daemon's detail: the two ids are absent.
+    /// A new client reads an older daemon's detail: the new fields are absent.
     #[test]
     fn a_new_client_reads_a_detail_from_an_older_daemon() {
-        let expected = without_user_items(detail().expect("session detail sample"));
+        let expected = without_new_fields(detail().expect("session detail sample"));
         for codec in CODECS {
             let old: LegacyDetail = Frame::encode_message(codec, &expected)
                 .unwrap()
@@ -260,6 +261,7 @@ mod legacy_session_detail {
                 .unwrap_or_else(|error| panic!("{codec:?}: {error}"));
             assert_eq!(decoded.last_turn_user_item, None, "{codec:?}");
             assert_eq!(decoded.running_turn_user_item, None, "{codec:?}");
+            assert_eq!(decoded.held_count, None, "{codec:?}");
             assert_eq!(decoded, expected, "{codec:?}");
         }
     }

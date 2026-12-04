@@ -157,6 +157,8 @@ pub enum CompactResult {
 pub enum TurnSubmission {
     /// The adapter accepted the turn or steer.
     Started(TurnId),
+    /// The actor holds the message. This turn has not started.
+    Held(TurnId),
     /// The request is in the tree's slot queue and has not started a turn.
     Queued {
         /// The turn ID reserved for this send.
@@ -853,6 +855,7 @@ impl Client {
             Err(ClientError::Unsupported { .. }) => Ok((
                 SessionDetail {
                     session: self.get_session(id).await?,
+                    held_count: None,
                     pending_approvals: Vec::new(),
                     capabilities: None,
                     plugins: None,
@@ -1576,6 +1579,13 @@ impl Client {
         };
         match self.request_with(meta, body).await? {
             ResponseBody::TurnStarted { turn } => Ok(TurnSubmission::Started(turn)),
+            ResponseBody::TurnHeld { turn }
+                if self
+                    .manifest()
+                    .has_feature(fleet_protocol::handshake::feature::HELD_TURN_REPLIES) =>
+            {
+                Ok(TurnSubmission::Held(turn))
+            }
             ResponseBody::TurnQueued {
                 turn,
                 queue_position,
@@ -1597,6 +1607,33 @@ impl Client {
             source_label: None,
         })
         .await
+    }
+
+    /// Steers an active turn, or returns the reserved ID if the actor holds the message.
+    pub async fn submit_steer(
+        &self,
+        session: SessionId,
+        input: TurnInput,
+    ) -> Result<Option<TurnId>> {
+        self.check_attachments(&input, "steer")?;
+        match self
+            .request(RequestBody::Steer {
+                session,
+                input,
+                source_label: None,
+            })
+            .await?
+        {
+            ResponseBody::Ok => Ok(None),
+            ResponseBody::TurnHeld { turn }
+                if self
+                    .manifest()
+                    .has_feature(fleet_protocol::handshake::feature::HELD_TURN_REPLIES) =>
+            {
+                Ok(Some(turn))
+            }
+            other => Err(ClientError::unexpected("steer", &other)),
+        }
     }
 
     /// Whether the daemon takes files attached to a message

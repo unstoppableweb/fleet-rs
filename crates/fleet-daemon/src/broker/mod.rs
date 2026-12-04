@@ -121,6 +121,7 @@ mod legacy_recovery;
 mod notice;
 mod persist;
 mod person_send;
+pub use person_send::HeldContinuation;
 pub(crate) use person_send::PersonSendResponse;
 mod read;
 #[cfg(test)]
@@ -156,6 +157,7 @@ pub use routes::ToolRoutes;
 pub use state::ResumeAttempt;
 use state::{GrantedJob, Job, State};
 
+#[derive(Debug)]
 pub(crate) struct FollowupDispatch {
     owner: Weak<Inner>,
     pub(crate) attempt: ResumeAttempt,
@@ -751,6 +753,17 @@ impl SessionHooks for Hooks {
         self.0
             .upgrade()
             .is_some_and(|inner| inner.state.lock().runs.contains_key(&session))
+    }
+
+    fn admit_held_continuation(
+        &self,
+        session: SessionId,
+        person: bool,
+    ) -> BoxFuture<'_, ServiceResult<Option<HeldContinuation>>> {
+        Box::pin(async move {
+            let inner = self.0.upgrade().ok_or_else(ServiceError::shutting_down)?;
+            inner.admit_held_continuation(session, person).await
+        })
     }
 
     fn session_resumed(&self, session: SessionId, reopen: Reopen) -> BoxFuture<'_, ()> {

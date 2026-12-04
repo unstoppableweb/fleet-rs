@@ -296,7 +296,7 @@ Create and change things:
   can replay a stored result. A session credential alone does not verify the caller.
 - `fleet_session_send` - send a message to an idle, parked or stopped (if it can resume) session; `wait` to get the reply; `attachments` to attach files by absolute path. `if_state` restricts delivery atomically; `steer: true` steers an active turn instead. A send from an agent (and a scheduled send an agent made) is not the user's: it does not reopen a stopped session (`Conflict`; use `fleet_session_resume`) and does not settle the target's open questions or plan.
   The first prompt and later sends use the same file checks. Protected stores cannot be attachments or local file references. Linux attachments must be on a supported data filesystem.
-- `fleet_session_steer` - inject guidance into the turn that is running now (Claude, Codex and ACP agents with steering; not the Antigravity preset, whose model guard refuses it: send the message again when the turn ends).
+- `fleet_session_steer` - send guidance to a session with a running turn.
 - `fleet_schedule_send` - send a message to a session later (`at` or `in_s`); it goes
   through `fleet_session_send`'s path when due. See "Scheduled sends".
 - `fleet_scheduled_sends`, `fleet_scheduled_send` - list scheduled sends (pending, or
@@ -798,10 +798,7 @@ reserved person can retry without a notice. An agent cannot claim the reservatio
 For one-shot start-or-steer delivery use
 `fleet_session_send {session, text, steer: true, if_state: ["idle", "parked", "running", "awaiting_approval"]}`.
 `running` and `awaiting_approval` require `steer: true`; this does not answer approvals.
-Without `steer`, busy sends remain `Conflict` with a `fleet_session_steer` hint
-(or `fleet_session_interrupt`/`fleet_session_wait` when the harness cannot steer).
-Claude, Codex and ACP agents with steering can steer (not the Antigravity preset,
-whose model guard refuses a steer). ACP agents without steering return `Unsupported`.
+A held message is kept in memory and is lost if fleetd restarts. `fleet session show` lists the held count.
 For Antigravity ACP, a raw `/compact` prompt or steer is refused with
 `Unsupported` after earlier session, capability, attachment (when present),
 and compaction checks pass. A locally refused prompt sends nothing and does
@@ -809,8 +806,7 @@ not apply a deferred permission-mode restart. Earlier errors keep their
 existing results.
 An ACP agent that steers by prompt sends another prompt within the same fleet turn.
 It accepts up to eight prompts per turn, including the original.
-Claude may consume guidance at its next tool boundary or in its next turn. A send with `steer: true` returns
-`status: "accepted"` and the new or steered turn id; `wait` follows that turn.
+Claude may consume guidance at its next tool boundary or in its next turn. A send with `steer: true` that starts or steers a turn returns `status: "accepted"` and the turn ID. `wait` follows that turn.
 If it already has a blocking approval, `wait` returns `awaiting_approval`
 with the existing requests promptly; steering does not grant them.
 An older daemon refuses either new option with `Unsupported`; restart fleetd.

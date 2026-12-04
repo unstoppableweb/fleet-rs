@@ -795,6 +795,11 @@ pub enum ResponseBody {
         /// One-based place in the tree's slot queue at admission.
         queue_position: u32,
     },
+    /// Answer to `send_turn` or `steer` for a client that lists `send_turn.held_reply`.
+    TurnHeld {
+        /// The reserved turn ID. The message has not reached the agent.
+        turn: TurnId,
+    },
     /// Answer to `compact_session`.
     CompactStarted {
         /// The compaction's turn: started now, or when the running turn ends.
@@ -1274,6 +1279,9 @@ pub struct SessionOpened {
 pub struct SessionDetail {
     /// The session row (live state if it has a running actor).
     pub session: Session,
+    /// Number of held messages. Present only for clients that opt in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_count: Option<u8>,
     /// Approval requests the session is blocked on, oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending_approvals: Vec<ApprovalRequest>,

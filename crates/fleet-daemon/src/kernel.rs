@@ -1538,6 +1538,7 @@ impl Kernel {
             R::GetSessionDetail { id } => self.sessions.detail(id).await.map(|detail| {
                 S::SessionDetail(Box::new(SessionDetail {
                     session: detail.session,
+                    held_count: ctx.held_turn_replies.then_some(detail.held_count),
                     pending_approvals: detail.pending_approvals,
                     capabilities: detail.capabilities,
                     plugins: detail.plugins,
@@ -1601,12 +1602,18 @@ impl Kernel {
                         turn,
                         queue_position,
                     },
-                    None => S::TurnStarted {
-                        turn: Box::pin(
-                            self.sessions
-                                .send_turn_with_options(ctx, session, input, options, guard),
-                        )
-                        .await?,
+                    None => match Box::pin(self.sessions.submit_turn_with_options(
+                        ctx,
+                        session,
+                        input,
+                        options,
+                        guard,
+                        ctx.held_turn_replies,
+                    ))
+                    .await?
+                    {
+                        crate::sessions::TurnAdmission::Started(turn) => S::TurnStarted { turn },
+                        crate::sessions::TurnAdmission::Held(turn) => S::TurnHeld { turn },
                     },
                 };
                 self.scheduled.supersede_usage_resume(session, before).await;
@@ -1634,18 +1641,30 @@ impl Kernel {
                     self.steer_test_gate.proceed.notified().await;
                 }
                 let (input, undo) = self.attach(session, input).await?.into_parts();
+                let copies = crate::attachments::InitialCopies::arm(undo);
                 let before = self.scheduled.usage_mark(session);
                 let provenance = ctx.caller.provenance();
                 let steered = self
                     .sessions
-                    .steer_explicit_guarded(session, input, provenance, guard)
+                    .steer_explicit_guarded(
+                        session,
+                        input,
+                        provenance,
+                        guard,
+                        (
+                            ctx.caller.open_origin(),
+                            ctx.held_turn_replies,
+                            copies.clone(),
+                        ),
+                    )
                     .await;
-                if steered.is_err() {
-                    self.attachments.undo(undo).await;
-                } else {
+                if let Some(copies) = copies {
+                    crate::attachments::InitialCopies::finish(copies, &self.attachments).await;
+                }
+                if steered.is_ok() {
                     self.scheduled.supersede_usage_resume(session, before).await;
                 }
-                steered.map(|()| S::Ok)
+                steered.map(|held| held.map_or(S::Ok, |turn| S::TurnHeld { turn }))
             }
             R::StageAttachment {
                 session,

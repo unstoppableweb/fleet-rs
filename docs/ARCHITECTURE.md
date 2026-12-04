@@ -3380,9 +3380,8 @@ that harness is gone or at its usage limit and costs no model call.
   exclusive index claim, before reopening. Accepted pending turns count as running.
   `StateMismatch` (`state_mismatch`) carries optional `actual_state` on `ProtoError`
   and has no delivery side effects. `running`/`awaiting_approval` predicates require
-  `steer: true`. A steer returns the existing `TurnStarted { turn }` shape with
-  the active turn id; no new response variant or protocol bump. Plain send still
-  returns `Conflict` for busy sessions, with capability-aware CLI/MCP hints.
+  `steer: true`. A native steer returns `TurnStarted { turn }` with the active
+  turn ID. An explicit native `Steer` returns `Ok`.
   Unsupported delivery options/capabilities carry optional `unsupported_feature`
   (`send_turn.options` or `steer_mid_turn`) on `ProtoError`, so CLI exit 5 does
   not classify unrelated `Unsupported` errors such as an unresumable session.
@@ -3393,6 +3392,11 @@ that harness is gone or at its usage limit and costs no model call.
   waiting for new events, so an existing approval returns promptly.
   Conditional sends needing a settings/plugin reopen return `Conflict` rather
   than parking themselves and changing the state being tested.
+- Held messages (`feature::HELD_TURN_REPLIES`, `send_turn.held_reply`):
+  The daemon lists this feature in `Welcome`. The client lists it in `Hello` to opt in.
+  `SendTurn` and `Steer` return `TurnHeld { turn }` for a hold. The ID identifies
+  the held message, not a turn that has started. The daemon omits `SessionDetail.held_count`
+  for clients that do not opt in. These clients receive the existing busy or unsupported refusal.
 - Scheduled sends (`feature::SCHEDULED_SENDS`, `scheduled_sends`):
   `schedule_send { session, input, options?, due_at }`,
   `list_scheduled_sends { session?, states?, page }` (soonest due first, keyset
@@ -7617,11 +7621,7 @@ A process-free daemon config test checks that omitting `telemetry` adds
     create check, a model reply without an effort selector means no effort
     applies. The row clears its effort. This includes later model changes,
     forks and restores.
-  - *No mid-turn message.* A guarded session reports `steer_mid_turn`
-    false: a steer could not be confirmed when sent. The daemon refuses a
-    steer with `Unsupported` with `unsupported_feature: steer_mid_turn`. The harness also refuses
-    it (`HarnessError::Unavailable`) as a second guard. The caller must send the message again when the
-    turn ends; it is not kept.
+  - A held message is kept in memory and is lost if fleetd restarts. `fleet session show` lists the held count.
   - *Compaction.* Before a guarded compaction the daemon applies the row's
     current choice in place, so the compaction confirms it; a choice that
     needs a restart, or an effort reset the harness cannot make in place,

@@ -622,7 +622,7 @@ pub enum RequestBody {
     CreateSessionWithTurn(CreateSession),
     /// Create with a live subscription to the new session. Does not take an idempotency key.
     CreateSessionWithTurnAndSubscribe(CreateSession),
-    /// Starts a turn. Answered with `TurnStarted`. Files named in
+    /// Starts a turn. Answered with `TurnStarted` or a negotiated receipt. Files named in
     /// `input.attachments` are checked and copied first (see
     /// `fleet_core::attachment`); one that cannot be attached fails the whole
     /// request with `InvalidRequest` and the reason, and nothing is sent. A
@@ -645,7 +645,7 @@ pub enum RequestBody {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         source_label: Option<CompactString>,
     },
-    /// Injects input into the running turn. Answered with `Ok`.
+    /// Sends input to a busy session. Answered with `Ok` or a negotiated `TurnHeld`.
     Steer {
         /// Target session.
         session: SessionId,

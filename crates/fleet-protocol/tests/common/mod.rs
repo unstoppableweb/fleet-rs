@@ -1482,6 +1482,7 @@ pub(crate) fn all_responses() -> Vec<ResponseBody> {
         }),
         ResponseBody::SessionDetail(Box::new(SessionDetail {
             session: session(),
+            held_count: Some(2),
             pending_approvals: vec![approval_request()],
             capabilities: Some(Capabilities::default()),
             plugins: Some(session_plugins_info()),
@@ -1823,6 +1824,7 @@ pub(crate) fn all_responses() -> Vec<ResponseBody> {
                 seq: 17,
             },
         },
+        ResponseBody::TurnHeld { turn: turn_id() },
     ]
 }
 

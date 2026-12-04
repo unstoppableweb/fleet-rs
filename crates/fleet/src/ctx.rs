@@ -31,6 +31,7 @@ impl Ctx {
         ConnectOptions::new(ClientKind::Cli, "fleet")
             .build_id(crate::BUILD_ID)
             .queued_turn_replies()
+            .held_turn_replies()
     }
 
     /// The options every command connects with (they carry the session

@@ -279,6 +279,9 @@ pub mod feature {
     /// A daemon advertising this feature also honours `send_turn.if_busy`.
     pub const QUEUED_TURN_REPLIES: &str = "send_turn.queued_reply";
 
+    /// Enables `TurnHeld` replies and the count in `SessionDetail`.
+    pub const HELD_TURN_REPLIES: &str = "send_turn.held_reply";
+
     /// `send_turn` and `steer` honour `TurnInput::attachments` (and
     /// `stage_attachment` takes uploads). An older daemon ignores the field
     /// and would send the text without the files, so a client never attaches
@@ -501,6 +504,7 @@ pub mod feature {
         TURN_ATTACHMENTS,
         SEND_TURN_OPTIONS,
         QUEUED_TURN_REPLIES,
+        HELD_TURN_REPLIES,
         SESSION_SETTINGS_PERMISSION_MODE,
         SESSION_SPEED,
         CLAUDE_SETTING_SOURCES,

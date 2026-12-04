@@ -249,6 +249,7 @@ pub(super) struct Live {
     pub(super) acp_close: Mutex<Option<AcpClose>>,
     mailbox_close: AtomicU8,
     pending_sends: Mutex<usize>,
+    pub(super) held_count: AtomicU8,
     pub(super) compaction_markers: Mutex<Vec<CompactionMarker>>,
     /// Wall-clock millis of the last turn start/end or command.
     pub(super) last_active: AtomicI64,
@@ -483,6 +484,7 @@ impl Live {
             acp_close: Mutex::default(),
             mailbox_close: AtomicU8::new(MailboxClose::Other as u8),
             pending_sends: Mutex::new(0),
+            held_count: AtomicU8::new(0),
             compaction_markers: Mutex::new(Vec::new()),
             last_active: AtomicI64::new(session.last_active_at.as_millis()),
             opened: AtomicI64::new(0),

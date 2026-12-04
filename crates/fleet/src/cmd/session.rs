@@ -113,6 +113,8 @@ pub(crate) async fn run(ctx: &Ctx, command: SessionCommand) -> Result<ExitCode> 
                 struct Shown<'a> {
                     #[serde(flatten)]
                     session: &'a Session,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    held_count: Option<u8>,
                     usage: Option<&'a fleet_protocol::SessionUsage>,
                     pending_approvals: &'a [ApprovalRequest],
                     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -126,6 +128,7 @@ pub(crate) async fn run(ctx: &Ctx, command: SessionCommand) -> Result<ExitCode> 
                 }
                 json(&Shown {
                     session: &detail.session,
+                    held_count: detail.held_count,
                     usage: usage.as_ref(),
                     pending_approvals: &detail.pending_approvals,
                     stale_legacy_owner: detail.stale_legacy_owner,
@@ -135,6 +138,9 @@ pub(crate) async fn run(ctx: &Ctx, command: SessionCommand) -> Result<ExitCode> 
                 })?;
             } else {
                 show(&detail.session)?;
+                if let Some(count) = detail.held_count {
+                    line(&format!("held messages: {count}"))?;
+                }
                 if detail.stale_legacy_owner {
                     line("stale legacy owner: only a person can release it with session stop")?;
                 }
@@ -379,6 +385,10 @@ pub(crate) async fn run(ctx: &Ctx, command: SessionCommand) -> Result<ExitCode> 
                 .context("send turn")?;
             let turn = match submission {
                 TurnSubmission::Started(turn) => turn,
+                TurnSubmission::Held(turn) => {
+                    follow::held(id, turn, ctx.json)?;
+                    return Ok(ExitCode::SUCCESS);
+                }
                 TurnSubmission::Queued {
                     turn,
                     queue_position,
@@ -413,8 +423,11 @@ pub(crate) async fn run(ctx: &Ctx, command: SessionCommand) -> Result<ExitCode> 
                     .collect::<std::io::Result<Vec<_>>>()
                     .context("resolve --attach paths")?,
             );
-            client.steer(id, input).await.context("steer turn")?;
-            done(ctx, id, "steered")?;
+            if let Some(turn) = client.submit_steer(id, input).await.context("steer turn")? {
+                follow::held(id, turn, ctx.json)?;
+            } else {
+                done(ctx, id, "steered")?;
+            }
         }
         SessionCommand::Interrupt { session, tree } => {
             let id = session_id(&session)?;

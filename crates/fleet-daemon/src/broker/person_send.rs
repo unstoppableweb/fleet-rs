@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use compact_str::CompactString;
 use fleet_core::{SessionId, TurnId};
 use fleet_protocol::request::{SendOptions, SendTurnIfBusy, TurnInput};
-use fleet_store::broker_delivery::GenerationId;
+use fleet_store::broker_delivery::{GenerationId, WakeReservation};
 use fleet_store::slot_reservation::SlotReservationProof;
 use sha2::{Digest, Sha256};
 use tokio::sync::watch;
@@ -21,6 +21,24 @@ const PERSON_SEND_REPLAY_WINDOW: Duration = Duration::from_mins(10);
 pub(crate) enum PersonSendResponse {
     Started(TurnId),
     Queued { turn: TurnId, queue_position: u32 },
+}
+
+/// A slot grant for a held message that is ready to start.
+#[derive(Debug)]
+pub struct HeldContinuation {
+    pub(crate) fence: Arc<FollowupDispatch>,
+    claim: Option<WakeReservation>,
+}
+
+impl HeldContinuation {
+    pub(crate) async fn refused(self) {
+        if let Some(inner) = self.fence.owner.upgrade() {
+            inner
+                .release_person_slot(self.fence.attempt, self.claim.as_ref())
+                .await
+                .ok();
+        }
+    }
 }
 
 pub(super) struct PersonSendReceipt {
@@ -252,29 +270,8 @@ impl Broker {
             return Ok(None);
         }
         options.validate().map_err(ServiceError::invalid)?;
-        let attempt = {
-            let mut state = inner.state.lock();
-            let Some(record) = waiting(&state, child) else {
-                return Ok(None);
-            };
-            let root = record.root;
-            if needs_slot_queue(&state, root, child, inner.limits().tree_concurrency_cap()) {
-                return Err(slot_busy(if_busy));
-            }
-            let issuer = inner.reservation_issuer.read();
-            let issuer = issuer
-                .as_ref()
-                .ok_or_else(|| ServiceError::unavailable("the delegation broker is closing"))?;
-            let Some(run) = state.runs.get_mut(&child) else {
-                return Ok(None);
-            };
-            let reservation = run.reserve_slot(issuer).id();
-            let attempt = ResumeAttempt {
-                key: (&run.rec).into(),
-                reservation,
-            };
-            state.trees.entry(root).or_default().running += 1;
-            attempt
+        let Some(attempt) = inner.reserve_person_slot(child, if_busy, false)? else {
+            return Ok(None);
         };
         inner
             .send_person(
@@ -326,6 +323,94 @@ pub(super) fn matches_generation(run: &super::state::Run, send: &PersonSend) -> 
 }
 
 impl Inner {
+    fn reserve_person_slot(
+        &self,
+        child: SessionId,
+        if_busy: SendTurnIfBusy,
+        held: bool,
+    ) -> ServiceResult<Option<ResumeAttempt>> {
+        let mut state = self.state.lock();
+        let Some(record) = waiting(&state, child) else {
+            if held && state.runs.contains_key(&child) {
+                return Err(slot_busy(if_busy));
+            }
+            return Ok(None);
+        };
+        let root = record.root;
+        if needs_slot_queue(&state, root, child, self.limits().tree_concurrency_cap()) {
+            return Err(slot_busy(if_busy));
+        }
+        let issuer = self.reservation_issuer.read();
+        let issuer = issuer
+            .as_ref()
+            .ok_or_else(|| ServiceError::unavailable("the delegation broker is closing"))?;
+        let Some(run) = state.runs.get_mut(&child) else {
+            return Ok(None);
+        };
+        let reservation = run.reserve_slot(issuer).id();
+        let attempt = ResumeAttempt {
+            key: (&run.rec).into(),
+            reservation,
+        };
+        state.trees.entry(root).or_default().running += 1;
+        Ok(Some(attempt))
+    }
+
+    pub(super) async fn admit_held_continuation(
+        self: &Arc<Self>,
+        child: SessionId,
+        person: bool,
+    ) -> ServiceResult<Option<HeldContinuation>> {
+        if self.delivery.get().is_none() {
+            return Ok(None);
+        }
+        if !person && self.state.lock().runs.contains_key(&child) {
+            return Err(ServiceError::conflict(
+                "The delegate requires a person to continue its turn",
+            )
+            .not_sent());
+        }
+        let Some(attempt) = self
+            .reserve_person_slot(child, SendTurnIfBusy::Reject, true)
+            .map_err(ServiceError::not_sent)?
+        else {
+            return Ok(None);
+        };
+        match self.claim_continuation(attempt).await {
+            Ok(claim) => Ok(Some(HeldContinuation {
+                fence: Arc::new(FollowupDispatch {
+                    owner: Arc::downgrade(self),
+                    attempt,
+                    deadline: None,
+                    followups: Arc::default(),
+                }),
+                claim,
+            })),
+            Err(error) => {
+                if error.not_sent {
+                    self.release_person_slot(attempt, None).await?;
+                }
+                Err(error)
+            }
+        }
+    }
+
+    async fn release_person_slot(
+        self: &Arc<Self>,
+        attempt: ResumeAttempt,
+        claim: Option<&WakeReservation>,
+    ) -> ServiceResult<()> {
+        if let Some(claim) = claim {
+            self.restore_continuation(claim).await?;
+        }
+        let launched = self.undo_wake_locked(
+            &mut self.state.lock(),
+            attempt.key.child,
+            attempt.reservation,
+        );
+        self.launch(launched);
+        Ok(())
+    }
     async fn person_receiver_reachable(&self, child: SessionId) -> ServiceResult<bool> {
         Ok(self.sessions.is_live(child)
             || self.sessions.get(child).await?.state == fleet_core::model::SessionState::Parked)
@@ -396,12 +481,7 @@ impl Inner {
             Err(error) => (None, Err(error)),
         };
         if sent.as_ref().is_err_and(|error| error.not_sent) {
-            if let Some(claim) = claim.as_ref() {
-                self.restore_continuation(claim).await?;
-            }
-            let launched =
-                self.undo_wake_locked(&mut self.state.lock(), child, attempt.reservation);
-            self.launch(launched);
+            self.release_person_slot(attempt, claim.as_ref()).await?;
         }
         sent
     }

@@ -462,12 +462,9 @@ stopped. `--if-state` takes a comma-separated list: `starting`, `idle`, `parked`
 operation; it does not make a starting or failed session sendable. An empty list
 is invalid. A pending accepted turn counts as running even before its first event.
 
-Steering is opt-in. Plain send still refuses an active turn (`Conflict`, exit 1).
 `fleet session steer <ses> <text|-> [--attach PATH] [--json]` injects guidance into
-that turn and reports `status: "steered"` when accepted. Claude, Codex and
-ACP agents with steering support it. The Antigravity preset's model guard
-refuses it: send the message again when the turn ends.
-ACP agents without steering return `Unsupported` (exit 5).
+a running turn when the harness supports steering. `fleet session steer --json` reports `outcome: "steered"` only for a native steer.
+A held message is kept in memory and is lost if fleetd restarts. `fleet session show` lists the held count.
 For Antigravity ACP, a raw `/compact` prompt or steer is refused with
 `Unsupported` after earlier session, capability, attachment (when present),
 and compaction checks pass. A locally refused prompt sends nothing and does
@@ -886,11 +883,7 @@ fleet session new --harness claude --worktree app/fix-x \
 `fleet session send <ses> "text"` starts a turn on an idle or parked session (parked
 resumes, and so does a **stopped** one that can resume: the prompt runs as its turn, with any
 delegate reports it missed in front, marked `[delegate update]`; one that cannot resume is
-refused with the reason). Without `--wait` it prints the accepted turn id. On a **running**
-session it fails with a Conflict (never queued), with a hint to use
-`fleet session steer <ses> -` or `fleet session send <ses> - --steer`.
-Claude, Codex and ACP agents with steering can steer (not the Antigravity
-preset: its model guard refuses a steer). For the others, interrupt or wait.
+refused with the reason). Without `--wait` it prints the accepted turn id.
 
 If you send to an idle delegate that is waiting and its tree has no free slot,
 Fleet queues the send instead of starting a turn. It prints `queued`, the turn

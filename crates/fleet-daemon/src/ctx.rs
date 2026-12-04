@@ -21,6 +21,8 @@ pub struct RequestCtx {
     pub client: ClientInfo,
     /// The connection announced `send_turn.queued_reply` in `Hello`.
     pub queued_turn_replies: bool,
+    /// The connection opted in to next-turn holds.
+    pub held_turn_replies: bool,
     /// The connection opted in to a thread-scoped compaction receipt.
     pub compact_thread_reply: bool,
     /// Idempotency key, deadline, trace id.
@@ -54,6 +56,7 @@ impl RequestCtx {
                 version: env!("CARGO_PKG_VERSION").into(),
             },
             queued_turn_replies: false,
+            held_turn_replies: false,
             compact_thread_reply: true,
             meta: RequestMeta::default(),
             cancel: CancellationToken::new(),

@@ -2013,8 +2013,7 @@ pub(crate) enum SessionCommand {
     },
     /// Send a prompt to a session. A parked session is resumed by it, and so
     /// is a stopped one that can resume (it runs the prompt as its turn, with
-    /// any delegate reports it missed in front). A session whose turn is
-    /// running refuses the prompt unless --steer is set (it is never queued).
+    /// any delegate reports it missed in front).
     Send {
         /// Session id.
         session: String,
@@ -2029,7 +2028,7 @@ pub(crate) enum SessionCommand {
         /// Running and awaiting-approval require --steer.
         #[arg(long, value_enum, value_delimiter = ',', num_args = 1)]
         if_state: Option<Vec<StateArg>>,
-        /// Steer an active turn; otherwise start a turn (opt-in).
+        /// Use native steering when the running turn supports it.
         #[arg(long)]
         steer: bool,
         /// Reuse this key to retry the same queued send. Generated if omitted.
@@ -2038,7 +2037,7 @@ pub(crate) enum SessionCommand {
         /// Queue when a waiting delegate needs a slot, or reject without queueing.
         #[arg(long, value_enum, default_value = "queue")]
         if_busy: SendTurnIfBusyArg,
-        /// Stream the turn until it ends, or return its queue receipt if queued.
+        /// Stream the turn until it ends. Return a held or queued reply immediately.
         #[arg(long)]
         wait: bool,
         /// A short name for the program that sends this (for example
@@ -2054,8 +2053,7 @@ pub(crate) enum SessionCommand {
     /// (`--in 15m`). Attached files are read when it is sent; `--if-state`
     /// and `--steer` are checked then too.
     Schedule(ScheduleArgs),
-    /// Inject guidance into a running turn. Supported by Claude, Codex, and
-    /// ACP agents with steering, such as the `antigravity` preset.
+    /// Send guidance to a session with a running turn.
     Steer {
         /// Session id.
         session: String,
@@ -2065,7 +2063,7 @@ pub(crate) enum SessionCommand {
         #[arg(long = "attach", value_name = "PATH")]
         attach: Vec<PathBuf>,
     },
-    /// Interrupt the running turn.
+    /// Interrupt the running turn and cancel held messages.
     Interrupt {
         /// Session id.
         session: String,

@@ -114,7 +114,9 @@ use fleet_store::{HistoryMarkerOwner, HistoryWriteFailure, TurnRecord, WriteCmd}
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
+mod held;
 mod owned_dispatch;
+use held::{HeldMessage, HeldMessages};
 use owned_dispatch::OwnedTurn;
 
 use super::env::{Admitted, Env};
@@ -295,6 +297,7 @@ pub(super) struct StartTurnCmd {
     pub(super) scheduled: bool,
     pub(super) dequeued: Option<Arc<std::sync::atomic::AtomicBool>>,
     pub(super) interactive_person: bool,
+    pub(super) may_hold: bool,
     pub(super) handoff_deferred: bool,
     /// Checked again here, right before the turn starts: a command can wait
     /// in the queue behind others, and its creator may be narrowed meanwhile.
@@ -308,6 +311,7 @@ pub(super) struct StartTurnCmd {
 
 pub(super) enum StartTurnOutcome {
     Started(TurnId),
+    Held(TurnId),
     Handoff(ItemId),
     RetryAfterUnsentEnd(ServiceError),
 }
@@ -386,7 +390,7 @@ enum Dispatch {
 pub(super) struct SteerCmd {
     pub(super) input: TurnInput,
     /// A direct protocol request, not an internal or scheduled steer.
-    pub(super) explicit: bool,
+    pub(super) explicit: Option<ExplicitSteer>,
     /// Who writes it: only a person's steer answers their open questions.
     pub(super) provenance: Provenance,
     /// Only into this turn, when given.
@@ -394,7 +398,13 @@ pub(super) struct SteerCmd {
     /// Checked in the actor, after any queued or awaited preparation and
     /// immediately before the harness receives the steer.
     pub(super) guard: Option<crate::reach::SendGuard>,
-    pub(super) reply: Reply<()>,
+    pub(super) reply: Reply<Option<TurnId>>,
+}
+
+pub(super) struct ExplicitSteer {
+    pub(super) origin: OpenOrigin,
+    pub(super) may_hold: bool,
+    pub(super) copies: Option<Arc<crate::attachments::InitialCopies>>,
 }
 
 pub(crate) struct ReportSteer {
@@ -853,6 +863,7 @@ struct TurnAdditions {
     riders: Vec<super::TurnRider>,
     delivery: Option<super::hooks::PendingTurnClaim>,
     dispatch_fence: Option<Arc<crate::broker::FollowupDispatch>>,
+    held_dispatch: bool,
 }
 
 struct RestartDispatch {
@@ -1415,6 +1426,7 @@ pub(super) struct Actor {
     /// A compaction asked for while a turn ran: it starts as soon as the
     /// session is idle again, before the next command is taken.
     queued_compact: Option<QueuedCompact>,
+    held_messages: Option<Box<HeldMessages>>,
     /// The running (or starting) compaction's turn and its hold on this
     /// session, so no fork copies it meanwhile (see `source_use`). Released
     /// when that turn ends, its start fails, or the actor goes.
@@ -1660,6 +1672,7 @@ impl Actor {
             last_input_n: 0,
             answer_by_person: true,
             queued_compact: None,
+            held_messages: None,
             compact_hold: None,
             dispatch_hold: None,
             history_checkpoint: None,
@@ -1763,6 +1776,10 @@ impl Actor {
             }
             if self.compact_due() {
                 Box::pin(self.start_queued_compact()).await;
+                continue;
+            }
+            if self.held_due() {
+                Box::pin(self.start_held_message()).await;
                 continue;
             }
             let exit_deadline = self.closing.as_ref().and_then(|c| c.deadline);
@@ -2262,6 +2279,7 @@ impl Actor {
                     scheduled,
                     dequeued,
                     interactive_person,
+                    may_hold,
                     handoff_deferred,
                     guard,
                     dispatch_fence,
@@ -2295,8 +2313,10 @@ impl Actor {
                                 riders,
                                 delivery,
                                 dispatch_fence,
+                                held_dispatch: false,
                             },
                             cancel,
+                            may_hold,
                         ),
                     )
                     .await;
@@ -2333,17 +2353,19 @@ impl Actor {
                     Some(want) if !self.has_turn(want) => {
                         Err(ServiceError::conflict("that turn is not running").into())
                     }
-                    _ if c.explicit => match self.check_steer_available() {
-                        Ok(()) => match self.preflight_explicit_steer(&c.input) {
-                            Ok(()) => self.steer(c.input, &c.provenance, c.guard).await,
-                            Err(error) => Err(error),
-                        },
-                        Err(error) => Err(error),
+                    _ => match c.explicit {
+                        Some(explicit) => {
+                            self.steer_or_hold(c.input, &c.provenance, c.guard, explicit)
+                                .await
+                        }
+                        None => self
+                            .steer(c.input, &c.provenance, c.guard)
+                            .await
+                            .map(|()| None),
                     },
-                    _ => self.steer(c.input, &c.provenance, c.guard).await,
                 };
                 // A person's steer is them writing into the running turn.
-                if result.is_ok() && c.provenance == Provenance::Human {
+                if matches!(result, Ok(None)) && c.provenance == Provenance::Human {
                     self.settle_async_questions(Unanswered::RepliedInChat, None);
                     self.sync_pending_plan().await;
                 }
@@ -3034,18 +3056,21 @@ impl Actor {
             bool,
             OpenOrigin,
         ),
-        (guard, mut additions, cancel): (
+        (guard, mut additions, cancel, may_hold): (
             Option<crate::reach::SendGuard>,
             TurnAdditions,
             tokio_util::sync::CancellationToken,
+            bool,
         ),
     ) -> Result<StartTurnOutcome, CallError> {
-        let hands_off = super::handoff::may_hand_off(
-            &provenance,
-            options.is_some_and(|o| o.if_state.is_some()),
-            restart_continuation.is_some() || usage_stop.is_some() || held_first,
-            scheduled,
-        );
+        let held_dispatch = additions.held_dispatch;
+        let hands_off = !held_dispatch
+            && super::handoff::may_hand_off(
+                &provenance,
+                options.is_some_and(|o| o.if_state.is_some()),
+                restart_continuation.is_some() || usage_stop.is_some() || held_first,
+                scheduled,
+            );
         let (hidden, top_level, mut actual) = {
             let row = self.live.row.lock();
             if let Some(guard) = usage_stop {
@@ -3075,6 +3100,17 @@ impl Actor {
             return Err(CallError::Busy(self.busy_send()));
         }
         let continuation = options.is_some() && additions.dispatch_fence.is_some();
+        if may_hold && !continuation && self.can_hold_message() {
+            self.hold_message(HeldMessage {
+                turn,
+                input,
+                provenance,
+                guard,
+                origin,
+                copies: None,
+            })?;
+            return Ok(StartTurnOutcome::Held(turn));
+        }
         let steering = !continuation && self.is_busy() && options.is_some_and(|o| o.steer);
         if self.is_busy() && !steering {
             return Err(CallError::Busy(self.busy_send()));
@@ -3126,7 +3162,12 @@ impl Actor {
                         != self.live.plugins.applied.load(Ordering::Acquire)
                     || self.live.process_held_below_floor())
             {
-                return Err(error.into());
+                return Err(if held_dispatch {
+                    error.not_sent()
+                } else {
+                    error
+                }
+                .into());
             }
         }
         // The old harness is live, so this is no interrupted apply: a park
@@ -3175,7 +3216,7 @@ impl Actor {
                 .ok_or_else(|| ServiceError::conflict("no turn is running to steer").not_sent())?;
             self.steer(input, &provenance, guard).await.map(|()| active)
         } else if let Err(error) = self.live.handle.preflight_turn(&input) {
-            Err(if continuation || scheduled {
+            Err(if continuation || scheduled || held_dispatch {
                 ServiceError::from(error).not_sent().into()
             } else {
                 CallError::from(error)
@@ -3212,7 +3253,9 @@ impl Actor {
                 .await
                 .map_err(|failed| {
                     ended_unsent = failed.outcome == StartOutcome::EndedUnsent;
-                    if scheduled && !matches!(failed.error, CallError::Busy(_) | CallError::Reopen)
+                    if held_dispatch
+                        || (scheduled
+                            && !matches!(failed.error, CallError::Busy(_) | CallError::Reopen))
                     {
                         failed.delivery_error(self.id).into()
                     } else if continuation && failed.outcome != StartOutcome::Ambiguous {
@@ -3223,8 +3266,9 @@ impl Actor {
                 });
             started.map(|()| turn)
         };
-        if result.is_err()
-            && let Some(undo) = undo
+        if result.as_ref().is_err_and(|error| {
+            !held_dispatch || !matches!(error, CallError::Rejected(error) if !error.not_sent)
+        }) && let Some(undo) = undo
         {
             self.env.attachments.undo(undo).await;
         }
@@ -3518,6 +3562,7 @@ impl Actor {
                 riders: first.riders,
                 delivery: first.delivery,
                 dispatch_fence: first.dispatch_fence,
+                held_dispatch: false,
             },
             Dispatch::Turn {
                 interactive_person: first.interactive_person,
@@ -3932,6 +3977,7 @@ impl Actor {
             riders,
             mut delivery,
             dispatch_fence,
+            held_dispatch,
         }: TurnAdditions,
         dispatch: Dispatch,
     ) -> Result<(), StartFailed> {
@@ -4063,8 +4109,9 @@ impl Actor {
                     }
                     if rechecks == AUTHORITY_RECHECKS {
                         if committed_input.is_some() {
-                            self.end_refused_input(turn, authority_unsettled()).await;
-                            return Ok(());
+                            return self
+                                .end_refused_input(turn, authority_unsettled(), held_dispatch)
+                                .await;
                         }
                         return Err(CallError::Rejected(authority_unsettled()).into());
                     }
@@ -4095,8 +4142,7 @@ impl Actor {
                                 outcome: StartOutcome::Refused,
                             });
                         }
-                        self.end_refused_input(turn, refused).await;
-                        return Ok(());
+                        return self.end_refused_input(turn, refused, held_dispatch).await;
                     }
                     return Err(CallError::Rejected(refused).into());
                 }
@@ -4116,8 +4162,7 @@ impl Actor {
             }
             if let Err(refused) = self.check_input_references(&mut input).await {
                 if committed_input.is_some() {
-                    self.end_refused_input(turn, refused).await;
-                    return Ok(());
+                    return self.end_refused_input(turn, refused, held_dispatch).await;
                 }
                 return Err(refused.not_sent().into());
             }
@@ -4125,12 +4170,13 @@ impl Actor {
                 .as_ref()
                 .is_some_and(|accepted| *accepted != input)
             {
-                self.end_refused_input(
-                    turn,
-                    ServiceError::conflict("cannot change a committed turn input"),
-                )
-                .await;
-                return Ok(());
+                return self
+                    .end_refused_input(
+                        turn,
+                        ServiceError::conflict("cannot change a committed turn input"),
+                        held_dispatch,
+                    )
+                    .await;
             }
             // The id the harness's user item for this input takes (its echo).
             let echo = matches!(dispatch, Dispatch::Turn { .. }).then(|| {
@@ -4329,8 +4375,7 @@ impl Actor {
                     self.forget_echo(echo);
                 }
                 if committed_input.is_some() {
-                    self.end_refused_input(turn, error).await;
-                    return Ok(());
+                    return self.end_refused_input(turn, error, held_dispatch).await;
                 }
                 self.restore_failed_start();
                 if delegated && let Some(hooks) = self.env.hooks() {
@@ -4352,12 +4397,9 @@ impl Actor {
                     if let Some(echo) = echo {
                         self.forget_echo(echo);
                     }
-                    if scheduled {
-                        self.end_refused_input(turn, error.clone()).await;
-                        return Err(error.into());
-                    }
-                    self.end_refused_input(turn, error).await;
-                    return Ok(());
+                    return self
+                        .end_refused_input(turn, error, scheduled || held_dispatch)
+                        .await;
                 }
                 Err(error) => return Err(error),
             }
@@ -4572,12 +4614,9 @@ impl Actor {
                     continue;
                 }
                 let error = ServiceError::from(error).not_sent();
-                if scheduled {
-                    self.end_refused_input(turn, error.clone()).await;
-                    return Err(error.into());
-                }
-                self.end_refused_input(turn, error).await;
-                return Ok(());
+                return self
+                    .end_refused_input(turn, error, scheduled || held_dispatch)
+                    .await;
             }
             if pending {
                 self.restore_failed_start();
@@ -4621,7 +4660,17 @@ impl Actor {
         self.live.row.lock().last_turn = self.prior_last_turn.take();
     }
 
-    async fn end_refused_input(&mut self, turn: TurnId, error: ServiceError) {
+    async fn end_refused_input(
+        &mut self,
+        turn: TurnId,
+        error: ServiceError,
+        report: bool,
+    ) -> Result<(), StartFailed> {
+        let result = if report {
+            Err(error.clone().not_sent().into())
+        } else {
+            Ok(())
+        };
         let writer_owned = self.owns_committed_turn(turn);
         let outcome = TurnOutcome::Failed {
             message: error.message,
@@ -4637,6 +4686,7 @@ impl Actor {
             self.settle_handoff_due(turn, Some(StartOutcome::Refused))
                 .await;
         }
+        result
     }
 
     /// A restart continuation that was refused before the harness took it:
@@ -5722,6 +5772,7 @@ impl Actor {
     }
 
     async fn interrupt(&mut self, ancestor: bool) -> Result<(), CallError> {
+        self.cancel_held_messages();
         if !self.is_busy() {
             return Err(ServiceError::conflict("no turn is running").into());
         }
@@ -6620,6 +6671,7 @@ impl Actor {
                     )
                 }),
                 dispatch_fence: None,
+                held_dispatch: false,
             },
         )
         .await?;
@@ -6824,6 +6876,7 @@ impl Actor {
                 return;
             }
         }
+        self.cancel_held_messages();
         // Answered by `end()`, once the session is fully gone: the index
         // entry removed and the permit released.
         self.close_reply = Some((reply, usage));
@@ -9418,6 +9471,13 @@ impl Actor {
             .turns_ended
             .fetch_add(1, Ordering::Relaxed);
         let final_message = self.final_message.take();
+        if known
+            && !compacting
+            && source == TurnEndSource::Provider
+            && outcome == TurnOutcome::Completed
+        {
+            self.release_held_messages();
+        }
         if provider_end
             && self.closing.is_none()
             && let Some(hooks) = self.env.hooks()
@@ -10572,6 +10632,7 @@ impl Actor {
         // a running one ends with the session: a fork of the closed session
         // is not refused as "compacting".
         self.drop_queued_compact(&format!("the session {why} before it could start"));
+        self.cancel_held_messages();
         self.compact_hold = None;
         self.publish_deferred_offers();
         // One rule for a proposed plan: kept whenever the session can come

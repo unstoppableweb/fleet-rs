@@ -162,6 +162,19 @@ impl ConnectOptions {
         self
     }
 
+    /// Opts in to held replies. Use `Client::submit_turn` and `Client::submit_steer`.
+    #[must_use]
+    pub fn held_turn_replies(mut self) -> Self {
+        if !self
+            .features
+            .iter()
+            .any(|name| name == feature::HELD_TURN_REPLIES)
+        {
+            self.features.push(feature::HELD_TURN_REPLIES.into());
+        }
+        self
+    }
+
     /// Sets the codec this client sends with.
     #[must_use]
     pub const fn codec(mut self, codec: Codec) -> Self {

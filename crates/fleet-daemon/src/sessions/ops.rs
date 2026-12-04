@@ -348,6 +348,7 @@ pub(super) fn check_state(
 #[derive(Default)]
 pub(super) struct TurnPlan {
     pub(super) interactive_person: bool,
+    pub(super) may_hold: bool,
     /// Re-evaluated before every attempt, including a cold resume's first turn.
     pub(super) guard: Option<SendGuard>,
     pub(super) dispatch_fence: Option<Arc<crate::broker::FollowupDispatch>>,
@@ -391,6 +392,11 @@ impl TurnPlan {
     }
 }
 
+pub(crate) enum TurnAdmission {
+    Started(TurnId),
+    Held(TurnId),
+}
+
 impl Env {
     /// Starts a turn, resuming the session first if it is parked, or stopped
     /// and able to resume (a message from a person reopens it).
@@ -411,8 +417,23 @@ impl Env {
         provenance: Provenance,
         request: OpenRequest<'_>,
         options: Option<&SendOptions>,
-        mut plan: TurnPlan,
+        plan: TurnPlan,
     ) -> ServiceResult<TurnId> {
+        match Box::pin(self.submit_turn(id, input, provenance, request, options, plan)).await? {
+            TurnAdmission::Started(turn) => Ok(turn),
+            TurnAdmission::Held(_) => Err(ServiceError::conflict("The message is held.")),
+        }
+    }
+
+    pub(super) async fn submit_turn(
+        self: &Arc<Self>,
+        id: SessionId,
+        input: TurnInput,
+        provenance: Provenance,
+        request: OpenRequest<'_>,
+        options: Option<&SendOptions>,
+        mut plan: TurnPlan,
+    ) -> ServiceResult<TurnAdmission> {
         let restart_continuation = plan.restart_continuation;
         let continuation = options.is_some() && plan.dispatch_fence.is_some();
         self.check_open().map_err(ServiceError::not_sent)?;
@@ -461,6 +482,7 @@ impl Env {
                                         scheduled: plan.scheduled,
                                         dequeued: dequeued.clone(),
                                         interactive_person: plan.interactive_person,
+                                        may_hold: plan.may_hold,
                                         handoff_deferred: plan.handoff_deferred,
                                         guard: plan.guard.clone(),
                                         dispatch_fence: plan.dispatch_fence.clone(),
@@ -540,7 +562,10 @@ impl Env {
                         continue;
                     }
                     match sent {
-                        Ok(StartTurnOutcome::Started(turn)) => return Ok(turn),
+                        Ok(StartTurnOutcome::Started(turn)) => {
+                            return Ok(TurnAdmission::Started(turn));
+                        }
+                        Ok(StartTurnOutcome::Held(turn)) => return Ok(TurnAdmission::Held(turn)),
                         Err(CallError::Rejected(e)) => return Err(e),
                         Err(CallError::Busy(e)) | Ok(StartTurnOutcome::RetryAfterUnsentEnd(e)) => {
                             return Err(e.not_sent());
@@ -677,7 +702,8 @@ impl Env {
                             request,
                             (options, plan),
                         ))
-                        .await;
+                        .await
+                        .map(TurnAdmission::Started);
                     }
                     // Someone claimed it between the lookup and the claim.
                 }

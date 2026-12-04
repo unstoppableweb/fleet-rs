@@ -150,6 +150,10 @@ async fn follow_submission(
             sent = &mut send, if turn.is_none() => {
                 let accepted = match sent? {
                     TurnSubmission::Started(turn) => turn,
+                    TurnSubmission::Held(turn) => {
+                        held(session, turn, as_json)?;
+                        return Ok(ExitCode::SUCCESS);
+                    }
                     TurnSubmission::Queued { turn, queue_position } => {
                         queued(session, turn, queue_position, as_json)?;
                         return Ok(ExitCode::SUCCESS);
@@ -260,6 +264,17 @@ pub(crate) fn queued(
         line(&format!("turn {turn} queued (place {queue_position})"))?;
     }
     Ok(())
+}
+
+pub(crate) fn held(session: SessionId, turn: TurnId, as_json: bool) -> std::io::Result<()> {
+    let message = "The message is held. A held message is lost if fleetd restarts.";
+    if as_json {
+        json(
+            &serde_json::json!({ "session": session, "turn": turn, "status": "held", "message": message }),
+        )
+    } else {
+        line(message)
+    }
 }
 
 /// `fleet session attach`: shows the newest `tail` items, then follows the
