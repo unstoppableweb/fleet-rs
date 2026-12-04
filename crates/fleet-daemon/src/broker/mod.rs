@@ -284,7 +284,10 @@ pub(crate) struct Gates {
     pub(crate) ended: crate::test_gate::Gate,
     pub(crate) settlement_published: crate::test_gate::Gate,
     pub(crate) settlement_report_visible: crate::test_gate::Gate<u32>,
+    pub(crate) before_wait_write: crate::test_gate::Gate,
     pub(crate) wait_write_failed: crate::test_gate::Gate<(uuid::Uuid, uuid::Uuid)>,
+    pub(crate) wait_write_committed: crate::test_gate::Gate,
+    pub(crate) provider_wait_observed: crate::test_gate::Gate,
     pub(crate) settlement_receipt_ready: crate::test_gate::Gate,
     /// A `fleet_delegate` call of this parent, after its awaits and before
     /// it takes the state lock to decide admission.
@@ -657,7 +660,11 @@ impl SessionHooks for Hooks {
         session: SessionId,
         owner: fleet_store::broker_delivery::InputOwner,
     ) -> Option<oneshot::Receiver<()>> {
-        self.0.upgrade()?.settle_provider_wait(session, owner)
+        let inner = self.0.upgrade()?;
+        let verdict = inner.settle_provider_wait(session, owner);
+        #[cfg(test)]
+        inner.gates.provider_wait_observed.signal(session);
+        verdict
     }
 
     fn turn_refused(&self, session: SessionId, turn: TurnId) {

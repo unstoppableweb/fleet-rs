@@ -3,8 +3,8 @@ use std::time::Duration;
 use fleet_core::{SessionId, TurnId, event::TurnInput};
 use fleet_store::broker_delivery::{
     Acceptance, DispatchAttempt, DispatchOwner, DispatchTransport, DispatchUpdate, DispatchVerdict,
-    EndDisposition, EndEvidence, EndOwner, InputConditions, InputOwner, InputTarget, ProviderFence,
-    ProviderFenceUpdate, TransportProcess, TurnStamp, WaitingTurn, Write, cutover,
+    EndDisposition, EndEvidence, EndOwner, InputConditions, InputOwner, InputTarget, OwnerPhase,
+    ProviderFence, ProviderFenceUpdate, TransportProcess, TurnStamp, WaitingTurn, Write, cutover,
     dispatch_receipt_matches, owner_snapshot,
 };
 use fleet_store::{StoreError, WriteCmd};
@@ -206,14 +206,29 @@ impl Actor {
                     }),
                 ))))
                 .await?;
-            Ok(current.key)
+            Ok(current)
         }
         .await;
         if let Err(error) = &result {
             tracing::warn!(%session, %turn, ended, %error, "provider fence write did not commit");
         }
         let owner = result.ok();
-        self.provider_wait = owner.filter(|key| !ended || self.provider_wait.as_ref() == Some(key));
+        self.provider_wait = owner.filter(|current| {
+            !ended
+                || self.provider_wait.is_some_and(|start| {
+                    let predecessor = InputOwner {
+                        revision: start.key.revision,
+                        ..current.key
+                    };
+                    start.key == current.key
+                        || (start.has_dispatch_fence()
+                            && current.phase == OwnerPhase::Waiting
+                            && current.turn == start.turn
+                            && current.provider_fence == Some(turn.as_uuid())
+                            && start.key.revision.checked_add(1) == Some(current.key.revision)
+                            && predecessor == start.key)
+                })
+        });
         owner.is_some()
     }
 

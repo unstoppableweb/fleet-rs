@@ -463,12 +463,22 @@ impl Inner {
             tracing::error!(session = %child, "owner_epoch_exhausted");
             return;
         };
+        let prior_end = st.ends.get(&child).map(|ended| ended.at);
         let Some(run) = st.runs.get_mut(&child) else {
             return;
         };
         run.settling = true;
         let wait = Uuid::now_v7();
         let background = ev.background;
+        let waiting = OwnedEnd {
+            key: fleet_store::broker_delivery::InputOwner {
+                revision,
+                ..proof.key
+            },
+            turn: proof.turn,
+            evidence: EndEvidence::Waiting(wait),
+        };
+        run.installing_background_wait = background.then_some(waiting.key);
         let inner = Arc::clone(self);
         tokio::spawn(async move {
             let operation = Uuid::now_v7();
@@ -480,6 +490,8 @@ impl Inner {
                 evidence: proof.evidence,
                 disposition: EndDisposition::Wait(wait),
             }))));
+            #[cfg(test)]
+            inner.gates.before_wait_write.pause(child).await;
             let mut retry = Duration::from_millis(100);
             loop {
                 let result = tokio::select! {
@@ -494,6 +506,8 @@ impl Inner {
                         && run.observed_turn() == Some(stamp)
                     {
                         run.settling = false;
+                        run.installing_background_wait = None;
+                        run.provider_settlement = None;
                     }
                     tracing::warn!(session = %child, %reason, "exact turn wait was refused");
                     return;
@@ -511,8 +525,15 @@ impl Inner {
                 }
                 retry = (retry * 2).min(Duration::from_secs(2));
             }
+            #[cfg(test)]
+            inner.gates.wait_write_committed.pause(child).await;
             let launched = {
                 let mut st = inner.state.lock();
+                let ended = st
+                    .ends
+                    .get(&child)
+                    .filter(|ended| Some(ended.at) != prior_end)
+                    .cloned();
                 let Some(run) = st.runs.get_mut(&child).filter(|run| {
                     run.matches_owner(proof.key) && run.observed_turn() == Some(stamp)
                 }) else {
@@ -522,15 +543,10 @@ impl Inner {
                 run.turn = Some(stamp);
                 run.submitting = None;
                 run.wait_completion = Some((stamp, outcome));
-                run.owned_wait = Some(OwnedEnd {
-                    key: fleet_store::broker_delivery::InputOwner {
-                        revision,
-                        ..proof.key
-                    },
-                    turn: proof.turn,
-                    evidence: EndEvidence::Waiting(wait),
-                });
-                if background {
+                run.owned_wait = Some(waiting);
+                run.installing_background_wait = None;
+                if background && run.provider_settlement.is_none() {
+                    run.owned_background_wait = Some(wait);
                     inner.wait_for_background(child, run);
                 }
                 run.rec.phase = DelegationPhase::Idle;
@@ -540,7 +556,16 @@ impl Inner {
                 if let Some((from, text, authority)) = st.take_followup(child) {
                     st.enqueue_resume(root, child, from, text, false, authority);
                 }
-                inner.reconcile_parent_wait_locked(&mut st, child);
+                if let Some(ended) = ended.filter(|_| st.runs[&child].pending_end.is_none()) {
+                    let outcome =
+                        Outcome::new(ended.status, Some(ended.reason)).silent(ended.silent);
+                    inner.begin_durable_settlement_with(&mut st, child, outcome, Some(waiting));
+                } else {
+                    inner.reconcile_parent_wait_locked(&mut st, child);
+                }
+                if let Some(run) = st.runs.get_mut(&child) {
+                    run.provider_settlement = None;
+                }
                 let launched = inner.pump(&mut st, root, inner.limits().tree_concurrency_cap());
                 inner.publish_waits(&mut st);
                 launched
@@ -578,6 +603,7 @@ impl Inner {
             || run.pending_end.is_some()
             || run.rec.phase != DelegationPhase::Idle
             || run.background_wait.is_some()
+            || run.owned_background_wait.is_some()
             || run.reservation.is_some()
             || run.queued_followup.is_some()
             || run.rec.waiting_on.is_some()
@@ -606,20 +632,31 @@ impl Inner {
         owner: fleet_store::broker_delivery::InputOwner,
     ) -> Option<oneshot::Receiver<()>> {
         let mut st = self.state.lock();
-        let run = st.runs.get_mut(&session)?;
-        if self.closing() || run.settling || run.owned_wait.is_none_or(|proof| proof.key != owner) {
+        if self.closing() || st.intents.contains_key(&session) || st.ends.contains_key(&session) {
             return None;
         }
-        let background_wait = run.background_wait.take()?;
+        let run = st.runs.get_mut(&session)?;
+        let installing = run.installing_background_wait == Some(owner);
+        let installed = !run.settling && run.owned_wait.is_some_and(|proof| {
+            proof.key == owner
+                && matches!(proof.evidence, EndEvidence::Waiting(wait) if run.owned_background_wait == Some(wait))
+        });
+        if !(installing || installed) || run.provider_settlement.is_some() {
+            return None;
+        }
         let (written, receipt) = oneshot::channel();
         run.provider_settlement = Some(written);
+        if installing {
+            return Some(receipt);
+        }
+        run.background_wait = None;
+        run.owned_background_wait = None;
         self.reconcile_parent_wait_locked(&mut st, session);
         let run = st.runs.get_mut(&session)?;
         if run.settlement_pending {
             return Some(receipt);
         }
         run.provider_settlement = None;
-        run.background_wait = Some(background_wait);
         None
     }
 
@@ -1121,6 +1158,7 @@ impl Inner {
         run.settling = true;
         run.settlement_pending = true;
         run.background_wait = None;
+        run.owned_background_wait = None;
         run.wait_completion = None;
         let provider_settlement = run.provider_settlement.take();
         let (operation, mut ack, activation_checked) =
