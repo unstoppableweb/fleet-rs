@@ -1134,6 +1134,11 @@ pub trait HarnessSession: Send + Sync + std::fmt::Debug {
         false
     }
 
+    /// Checks concrete model and effort changes without applying them.
+    fn can_switch_settings_in_place(&self, _model: Option<&str>, _effort: Option<&str>) -> bool {
+        false
+    }
+
     /// A guarded open's `ModelFault` report, if any. The daemon records it
     /// before accepting edits or sending the first prompt.
     fn take_open_model_report(&self) -> Option<crate::sink::HarnessEvent> {

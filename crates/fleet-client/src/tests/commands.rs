@@ -393,15 +393,54 @@ async fn held_turn_replies_require_hello_and_welcome() {
         let session = SessionId::new();
         let turn = TurnId::new();
 
-        let caller = client.clone();
-        let legacy_send =
-            tokio::spawn(async move { caller.send_turn(session, TurnInput::text("send")).await });
-        let request = fake.request().await;
-        assert_eq!(request.meta.idempotency_key.is_some(), enabled);
-        let send_key = request.meta.idempotency_key;
-        fake.respond(request.id, ResponseBody::TurnStarted { turn })
-            .await;
-        assert_eq!(legacy_send.await.unwrap().unwrap(), turn);
+        let mut queued = Vec::new();
+        let mut send_key = None;
+        for slot_available in [false, false, true] {
+            let caller = client.clone();
+            let legacy_send =
+                tokio::spawn(
+                    async move { caller.send_turn(session, TurnInput::text("send")).await },
+                );
+            let request = fake.request().await;
+            assert_eq!(request.meta.idempotency_key.is_some(), enabled);
+            let RequestBody::SendTurn { if_busy, .. } = request.body else {
+                panic!("expected a send request");
+            };
+            if slot_available {
+                assert_eq!(if_busy == SendTurnIfBusy::Reject, enabled);
+                send_key = request.meta.idempotency_key;
+                fake.respond(request.id, ResponseBody::TurnStarted { turn })
+                    .await;
+                assert_eq!(legacy_send.await.unwrap().unwrap(), turn);
+            } else {
+                let before = queued.clone();
+                if if_busy == SendTurnIfBusy::Queue && request.meta.idempotency_key.is_some() {
+                    queued.push(turn);
+                    fake.respond(
+                        request.id,
+                        ResponseBody::TurnQueued {
+                            turn,
+                            queue_position: 1,
+                        },
+                    )
+                    .await;
+                } else {
+                    fake.fail(
+                        request.id,
+                        fleet_protocol::ProtoError::new(
+                            fleet_protocol::error::ErrorCode::Conflict,
+                            "",
+                        ),
+                    )
+                    .await;
+                }
+                assert_eq!(queued, before);
+                assert!(matches!(
+                    legacy_send.await.unwrap(),
+                    Err(ClientError::Daemon(_))
+                ));
+            }
+        }
 
         let caller = client.clone();
         let legacy_steer =
@@ -432,12 +471,30 @@ async fn held_turn_replies_require_hello_and_welcome() {
             let sent_key = request.meta.idempotency_key.as_deref();
             if let Some(key) = key {
                 assert_eq!(sent_key, Some(key));
-                fake.respond(request.id, ResponseBody::TurnStarted { turn })
-                    .await;
+                assert!(matches!(
+                    request.body,
+                    RequestBody::SendTurn {
+                        if_busy: SendTurnIfBusy::Queue,
+                        ..
+                    }
+                ));
+                queued.push(turn);
+                fake.respond(
+                    request.id,
+                    ResponseBody::TurnQueued {
+                        turn,
+                        queue_position: 1,
+                    },
+                )
+                .await;
                 assert_eq!(
                     send.await.unwrap().unwrap(),
-                    crate::TurnSubmission::Started(turn)
+                    crate::TurnSubmission::Queued {
+                        turn,
+                        queue_position: 1
+                    }
                 );
+                assert_eq!(queued, [turn]);
             } else {
                 assert_eq!(sent_key.is_none(), enabled);
                 fake.respond(request.id, ResponseBody::TurnHeld { turn })

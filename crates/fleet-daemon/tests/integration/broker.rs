@@ -2130,6 +2130,49 @@ async fn held_messages_do_not_cross_a_harness_change() {
         [first]
     );
     rig.kernel.shutdown().await;
+
+    let driver = FakeDriver::new(FakeConfig {
+        steer: false,
+        ..FakeConfig::default()
+    })
+    .recording();
+    let (rig, _, mut person) = antigravity_launch_callers_with_driver(true, driver.clone()).await;
+    person.held_turn_replies = true;
+    let events = Events::start(&rig.kernel);
+    for (model, effort, steer) in [(Some("fake-deep"), None, false), (None, Some("high"), true)] {
+        let (session, first) = held_test_turn(&rig, &person, "first").await;
+        let settings = driver.settings_of(session).unwrap();
+        rig.kernel
+            .sessions
+            .update_settings(
+                session,
+                model.map_or(Change::Keep, |model| Change::Set(model.into())),
+                effort.map_or(Change::Keep, |effort| Change::Set(effort.into())),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let input = TurnInput::text("next message");
+        let held = hold_test_input(&rig, &person, session, input, steer).await;
+        assert_eq!(driver.settings_of(session), Some(settings.clone()));
+        rig.release_turn(session).await;
+        wait_for_held_test_turn_end(&events, session, held).await;
+        assert_eq!(driver.resume_refs(session).len(), 1);
+        assert_eq!(
+            driver.settings_of(session),
+            Some((
+                model.map(Into::into).or(settings.0),
+                effort.map(Into::into).or(settings.1)
+            ))
+        );
+        let sent = crate::send_records::read_sent(&rig.kernel.deps.store, session).await;
+        assert_eq!(
+            sent.iter().map(|entry| entry.turn).collect::<Vec<_>>(),
+            [first, held]
+        );
+    }
+    rig.kernel.shutdown().await;
 }
 
 #[tokio::test]

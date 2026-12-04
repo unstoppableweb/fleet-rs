@@ -5641,6 +5641,30 @@ impl HarnessSession for AcpSession {
         self.shared.agent.require_model
     }
 
+    fn can_switch_settings_in_place(&self, model: Option<&str>, effort: Option<&str>) -> bool {
+        let options = self.shared.options.lock();
+        if options.pending != 0 || options.uncertain {
+            return false;
+        }
+        let exact = self.shared.agent.require_model;
+        let values = if exact {
+            &options.replied
+        } else {
+            &options.values
+        };
+        let same_model = if let Some(model) = model {
+            let Some(choice) = Named::Model.find_by(values, model, exact) else {
+                return false;
+            };
+            choice.is_current
+        } else {
+            true
+        };
+        effort.is_none_or(|effort| {
+            same_model && Named::Effort.find_by(values, effort, exact).is_some()
+        })
+    }
+
     fn take_open_model_report(&self) -> Option<HarnessEvent> {
         self.shared
             .open_model_report

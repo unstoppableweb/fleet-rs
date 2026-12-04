@@ -1558,14 +1558,19 @@ impl Client {
         options: fleet_protocol::request::SendOptions,
     ) -> Result<TurnId> {
         self.check_attachments(&input, "send_turn")?;
+        let meta = self.legacy_turn_meta();
         let body = RequestBody::SendTurn {
             session,
             input,
             options,
-            if_busy: fleet_protocol::request::SendTurnIfBusy::Queue,
+            if_busy: if meta.idempotency_key.is_some() {
+                fleet_protocol::request::SendTurnIfBusy::Reject
+            } else {
+                fleet_protocol::request::SendTurnIfBusy::Queue
+            },
             source_label: None,
         };
-        match self.request_with(self.legacy_turn_meta(), body).await? {
+        match self.request_with(meta, body).await? {
             ResponseBody::TurnStarted { turn } => Ok(turn),
             other => Err(ClientError::unexpected("send_turn", &other)),
         }

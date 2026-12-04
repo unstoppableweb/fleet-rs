@@ -3202,7 +3202,7 @@ impl Actor {
                 return Err(blocked.not_sent().into());
             }
             additions.receiver_hold = Some(
-                self.settle_turn_receiver(interactive_person)
+                self.settle_turn_receiver(interactive_person, true)
                     .await
                     .map_err(|error| error.into_service(self.id).not_sent())?,
             );
@@ -3679,7 +3679,7 @@ impl Actor {
             interactive_person, ..
         } = dispatch
         {
-            Some(self.settle_turn_receiver(interactive_person).await?)
+            Some(self.settle_turn_receiver(interactive_person, false).await?)
         } else {
             // A compaction applies the current model and effort or is refused.
             self.settle_switch_for_compaction().await?;
@@ -3779,6 +3779,7 @@ impl Actor {
     async fn settle_turn_receiver(
         &mut self,
         interactive_person: bool,
+        held_dispatch: bool,
     ) -> Result<super::source_use::SourceHold, CallError> {
         let hold = self.env.source_uses.dispatch(
             self.id,
@@ -3786,7 +3787,7 @@ impl Actor {
             interactive_person,
         )?;
         self.settle_plugins().await?;
-        self.settle_settings().await?;
+        self.settle_settings(held_dispatch).await?;
         Ok(hold)
     }
 
@@ -4882,13 +4883,24 @@ impl Actor {
         }
     }
 
-    /// Brings the harness up to date with the row's permission mode, model
-    /// and reasoning effort, right before a turn starts (see
-    /// `sessions::settings`). `Err(Reopen)` asks the caller to park and resume
-    /// the session; any other problem is reported as a notice and the turn
-    /// goes ahead — except that a turn never runs with more autonomy than
-    /// the row says.
-    async fn settle_settings(&mut self) -> Result<(), CallError> {
+    fn held_settings_in_place(&self, plan: &super::settings::Plan) -> bool {
+        use super::settings::Plan;
+        match plan {
+            Plan::Nothing => true,
+            Plan::Switch { model, effort } if !matches!(effort, fleet_core::Change::Reset) => {
+                let model = model.as_ref().map(|model| self.model_sent(model));
+                self.live.handle.can_switch_settings_in_place(
+                    model.as_deref(),
+                    effort.value().map(CompactString::as_str),
+                )
+            }
+            _ => false,
+        }
+    }
+
+    /// Applies pending settings before a turn starts.
+    /// A held message cannot reopen the harness.
+    async fn settle_settings(&mut self, held_dispatch: bool) -> Result<(), CallError> {
         use super::settings::{Applied, Plan, plan};
         let wanted = Applied::wanted(&self.live.row.lock());
         // The mode first, whatever the model and effort need: every path
@@ -4914,23 +4926,17 @@ impl Actor {
         if wanted.speed != fleet_core::SessionSpeed::Ultrafast || wanted.model == now.model {
             self.switch_speed(wanted.speed, &mut now).await?;
         }
-        let (model, effort) = match plan(&wanted, &now) {
+        let plan = plan(&wanted, &now);
+        if held_dispatch && (mode_waits || !self.held_settings_in_place(&plan)) {
+            return Err(CallError::Reopen);
+        }
+        let (model, effort) = match plan {
             Plan::Nothing => (None, fleet_core::Change::Keep),
             Plan::Restart => return self.settings_restart(&wanted, &now),
             Plan::Switch { model, effort } => (model, effort),
         };
         if let Some(model) = model {
-            // The endpoint profile renames models for the upstream; a switch
-            // is renamed like the model the session opened with
-            // (`model_override`), or the next turn would ask for an id the
-            // account behind the endpoint does not serve.
-            let sent = self
-                .live
-                .endpoint_models
-                .as_ref()
-                .and_then(|map| map.get(&model))
-                .cloned()
-                .unwrap_or_else(|| model.clone());
+            let sent = self.model_sent(&model);
             let handle = Arc::clone(&self.live.handle);
             let result = self
                 .drive(async move { handle.set_model(sent).await }, CALL_TIMEOUT)
@@ -4938,6 +4944,7 @@ impl Actor {
             match result {
                 Ok(()) => now.model = Some(model),
                 Err(HarnessError::Closed) => return Err(CallError::Gone),
+                Err(e) if held_dispatch => return Err(e.into()),
                 Err(HarnessError::Unsupported(_)) => {
                     return self.settings_restart(&wanted, &now);
                 }
@@ -4966,6 +4973,7 @@ impl Actor {
             match result {
                 Ok(()) => now.effort = effort,
                 Err(HarnessError::Closed) => return Err(CallError::Gone),
+                Err(e) if held_dispatch => return Err(e.into()),
                 Err(HarnessError::Unsupported(_)) => {
                     // What was switched so far stays switched.
                     self.live.set_applied_settings(now.clone());

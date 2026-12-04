@@ -8,6 +8,7 @@ use fleet_protocol::error::ErrorCode;
 use fleet_protocol::request::SendOptions;
 use tokio_util::sync::CancellationToken;
 
+use super::super::settings::{Applied, plan};
 use super::{Actor, CallError, ExplicitSteer, StartTurnOutcome, TurnAdditions};
 use crate::attachments::ReferenceScope;
 use crate::broker::{HeldContinuation, HeldSlot};
@@ -196,7 +197,7 @@ impl Actor {
             .handle
             .preflight_compact_command(&message.input)
             .map_err(|error| ServiceError::from(error).not_sent())?;
-        let receiver_may_change = {
+        let (wanted, handoff) = {
             let row = self.live.row.lock();
             let handoff = super::super::handoff::may_hand_off(
                 &message.provenance,
@@ -207,14 +208,18 @@ impl Actor {
                 .handoff
                 .as_ref()
                 .is_some_and(|state| state.pending.is_some());
-            handoff
-                || super::super::settings::Applied::wanted(&row) != *self.live.settings.lock()
-                || self.live.plugins.desired.load(Ordering::Acquire)
-                    != self.live.plugins.applied.load(Ordering::Acquire)
-                || self.live.process_held_below_floor()
-                || self.full_access_restart
-                    && row.permission_mode == fleet_core::model::PermissionMode::FullAccess
+            (Applied::wanted(&row), handoff)
         };
+        let applied = self.live.settings.lock().clone();
+        let receiver_may_change = handoff
+            || wanted.mode != applied.mode
+            || wanted.speed != applied.speed
+            || self.live.plugins.desired.load(Ordering::Acquire)
+                != self.live.plugins.applied.load(Ordering::Acquire)
+            || self.live.process_held_below_floor()
+            || self.full_access_restart
+                && wanted.mode == fleet_core::model::PermissionMode::FullAccess
+            || !self.held_settings_in_place(&plan(&wanted, &applied));
         if receiver_may_change {
             return Err(if steer {
                 ServiceError::unsupported("harness cannot steer a running turn")

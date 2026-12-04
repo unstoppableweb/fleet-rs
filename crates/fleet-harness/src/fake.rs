@@ -933,6 +933,10 @@ impl HarnessSession for FakeSession {
         self.shared.confirms_settings
     }
 
+    fn can_switch_settings_in_place(&self, _model: Option<&str>, _effort: Option<&str>) -> bool {
+        !self.shared.restart_settings
+    }
+
     async fn set_model(&self, model: CompactString) -> Result<(), HarnessError> {
         if self.shared.restart_settings {
             return Err(HarnessError::Unsupported("set_model"));
