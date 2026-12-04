@@ -780,7 +780,7 @@ impl SessionOptions {
 enum ConfirmationFailure {
     Rejected,
     ModelMovedAfterEffort,
-    PromptPending,
+    Local,
     TimedOut,
     Unknown,
 }
@@ -797,9 +797,10 @@ impl ConfirmationError {
             ConfirmationFailure::Rejected | ConfirmationFailure::ModelMovedAfterEffort => {
                 HarnessError::InvalidSetting(self.reason)
             }
-            ConfirmationFailure::PromptPending
-            | ConfirmationFailure::Unknown
-            | ConfirmationFailure::TimedOut => HarnessError::Unavailable(self.reason),
+            ConfirmationFailure::Local => return HarnessError::Busy,
+            ConfirmationFailure::Unknown | ConfirmationFailure::TimedOut => {
+                HarnessError::Unavailable(self.reason)
+            }
         };
         if matches!(self.setting, Some(Named::Effort)) {
             HarnessError::StartupEffortRefused(Box::new(error))
@@ -4758,7 +4759,9 @@ impl AcpSession {
         let (done, reply) = oneshot::channel();
         {
             let turns = self.shared.turns.lock();
-            self.shared.check_open()?;
+            self.shared
+                .check_open()
+                .map_err(HarnessError::not_dispatched)?;
             if self.shared.fences_settings()
                 && (self
                     .shared
@@ -4772,7 +4775,7 @@ impl AcpSession {
                         .settings_fence
                         .unsettled(&self.shared.acp_id.0))
             {
-                return Err(HarnessError::Busy);
+                return Err(HarnessError::Busy.not_dispatched());
             }
             self.send_choice(
                 &mut self.shared.options.lock(),
@@ -4780,7 +4783,8 @@ impl AcpSession {
                 choice,
                 Some(done),
                 deadline,
-            )?;
+            )
+            .map_err(HarnessError::not_dispatched)?;
         }
         reply.await.unwrap_or(Err(HarnessError::Closed))
     }
@@ -4818,7 +4822,6 @@ impl AcpSession {
             // Never a new request while an earlier one is unanswered: its late
             // reply could still move the agent after this confirmation.
             fence.settled(id).await;
-            *setting = Some(what);
             if matches!(what, Named::Effort) && !offers_effort(&last) {
                 if require_effort {
                     return Err(ConfirmationError {
@@ -4843,19 +4846,25 @@ impl AcpSession {
                     .wait_idle(id, deadline)
                     .await
                     .map_err(|_| ConfirmationError {
-                        failure: ConfirmationFailure::PromptPending,
+                        failure: ConfirmationFailure::Local,
                         setting: Some(what),
                         reason: PENDING_PROMPT.into(),
                     })?;
             }
+            *setting = Some(what);
             let reply = self
                 .request(what, &choice, deadline)
                 .await
                 .map_err(|error| ConfirmationError {
-                    failure: ConfirmationFailure::Unknown,
+                    failure: if matches!(error, HarnessError::NotDispatched(_)) {
+                        ConfirmationFailure::Local
+                    } else {
+                        ConfirmationFailure::Unknown
+                    },
                     setting: Some(what),
                     reason: format!("setting the {noun} to `{want}` failed: {error}"),
                 })?;
+            *setting = None;
             // Every reply shows every id asked for so far: the last one, both.
             asked.push((what, want));
             for (setting, requested) in asked.iter().rev() {
@@ -4909,6 +4918,7 @@ impl AcpSession {
                         reason: None,
                     };
                 }
+                Err(error) if error.failure == ConfirmationFailure::Local => {}
                 Err(ConfirmationError {
                     failure, reason, ..
                 }) => {
@@ -4961,7 +4971,11 @@ impl AcpSession {
             let secs = CONFIRM_BUDGET.as_secs();
             let id = self.shared.acp_id.0.as_ref();
             Err(ConfirmationError {
-                failure: ConfirmationFailure::TimedOut,
+                failure: if setting.is_some() || self.shared.options.lock().pending != 0 {
+                    ConfirmationFailure::TimedOut
+                } else {
+                    ConfirmationFailure::Local
+                },
                 setting,
                 reason: if self.shared.conn.settings_fence.unanswered(id) {
                     format!(
@@ -5128,11 +5142,8 @@ impl AcpSession {
         }
         self.refuse_on_hold()?;
         let (model_chosen, startup_effort) = {
-            let mut options = shared.options.lock();
-            let startup_effort = options
-                .startup_effort_turn
-                .take_if(|expected| Some(*expected) == turn)
-                .is_some();
+            let options = shared.options.lock();
+            let startup_effort = turn.is_some() && options.startup_effort_turn == turn;
             (options.want_model.is_some(), startup_effort)
         };
         if !model_chosen {
@@ -5144,8 +5155,8 @@ impl AcpSession {
         }
         let last = match self.confirm_by(deadline, startup_effort).await {
             Ok(last) => last,
-            Err(error) if error.failure == ConfirmationFailure::PromptPending => {
-                return Err(self.refuse(&error.reason, false));
+            Err(error) if error.failure == ConfirmationFailure::Local => {
+                return Err(self.refuse(&error.reason, false).not_dispatched());
             }
             Err(error) if startup_effort && matches!(error.setting, Some(Named::Effort)) => {
                 return Err(error.into_startup_error());
@@ -5204,11 +5215,11 @@ impl AcpSession {
         done: Option<oneshot::Sender<Result<Vec<SessionConfigOption>, HarnessError>>>,
         deadline: Instant,
     ) -> Result<(), HarnessError> {
+        check_time(deadline, "model or effort change")?;
         let ticket = self
             .shared
             .fences_settings()
             .then(|| FenceTicket::enter(&self.shared.conn, &self.shared.acp_id.0));
-        check_time(deadline, "model or effort change")?;
         options.pending += 1;
         let response = model_request(&self.shared, choice);
         if let Some(ticket) = ticket {
@@ -5462,6 +5473,9 @@ impl AcpSession {
             self.refused.publish_start(sequence, || {
                 options.check_prompt_pair(shared.agent.require_model)?;
                 shared.publish_first(sequence, prompt, deadline)?;
+                options
+                    .startup_effort_turn
+                    .take_if(|expected| *expected == turn);
                 shared.turn_reserved.store(true, Ordering::Release);
                 turns.begin(false);
                 if shared.agent.require_model {
@@ -5501,6 +5515,10 @@ impl AcpSession {
 
 #[async_trait]
 impl HarnessSession for AcpSession {
+    fn session_steer(&self) -> Option<bool> {
+        Some(self.shared.agent.supports_steer(Some(&self.shared.caps)))
+    }
+
     fn abandon_acp_open(&self) {
         self.shared.unresolved_open.store(true, Ordering::Release);
     }
@@ -5914,7 +5932,11 @@ impl HarnessSession for AcpSession {
             self.confirm_by(deadline, false).await
         } else {
             Err(ConfirmationError {
-                failure: ConfirmationFailure::TimedOut,
+                failure: if shared.options.lock().pending != 0 {
+                    ConfirmationFailure::TimedOut
+                } else {
+                    ConfirmationFailure::Local
+                },
                 setting: None,
                 reason: format!(
                     "a model or effort request is still unanswered after {} s (if the agent \
@@ -5945,9 +5967,12 @@ impl HarnessSession for AcpSession {
                 reason: why,
                 ..
             }) => {
-                options.hold_for(&why);
                 // A failed choice leaves the row as it was: so does the copy.
                 (options.want_model, options.want_effort) = previous;
+                if failure == ConfirmationFailure::Local {
+                    return Err(HarnessError::Busy);
+                }
+                options.hold_for(&why);
                 let mut asked = format!("model `{model}`");
                 if let Some(effort) = &effort {
                     asked.push_str(" and reasoning effort `");
@@ -5974,7 +5999,7 @@ impl HarnessSession for AcpSession {
                         }
                         ConfirmationFailure::Rejected
                         | ConfirmationFailure::ModelMovedAfterEffort => HarnessError::Protocol(why),
-                        ConfirmationFailure::PromptPending | ConfirmationFailure::Unknown => {
+                        ConfirmationFailure::Local | ConfirmationFailure::Unknown => {
                             HarnessError::Unavailable(why)
                         }
                     }),

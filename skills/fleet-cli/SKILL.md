@@ -467,6 +467,9 @@ Steering is opt-in. Plain send still refuses an active turn (`Conflict`, exit 1)
 that turn and reports `status: "steered"` when accepted. Claude, Codex and
 ACP agents with steering support it. On agy 1.5.0 or newer, Antigravity accepts the message
 without interrupting the running turn. Older versions do not accept a steer.
+To confirm an Antigravity steer, look for a successful, non-cancelled reply to that input.
+Use `fleet session transcript <ses> --all` to see the warning for that input:
+`acp_steer_rejected`, `acp_steer_cancelled`, or `acp_steer_unknown`.
 After the turn ends, a new send waits up to four seconds for an earlier prompt reply.
 Without that reply, Fleet refuses the send and does not cancel the earlier prompt.
 ACP agents without steering return `Unsupported` (exit 5).

@@ -758,6 +758,11 @@ pub trait HarnessDriver: Send + Sync + 'static {
 ///   [`PermissionMode::FullAccess`] must refuse to switch to it.
 #[async_trait]
 pub trait HarnessSession: Send + Sync + std::fmt::Debug {
+    /// Steering support from this session’s peer, if negotiated.
+    fn session_steer(&self) -> Option<bool> {
+        None
+    }
+
     /// Ends an ACP open before an actor is available to settle teardown.
     fn abandon_acp_open(&self) {}
 

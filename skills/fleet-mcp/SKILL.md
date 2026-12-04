@@ -805,6 +805,9 @@ For one-shot start-or-steer delivery use
 Without `steer`, busy sends remain `Conflict` with a `fleet_session_steer` hint
 (or `fleet_session_interrupt`/`fleet_session_wait` when the harness cannot steer).
 Claude, Codex and ACP agents with steering can steer. Antigravity requires agy 1.5.0 or newer.
+To confirm an Antigravity steer, look for a successful, non-cancelled reply to that input.
+Use `fleet_session_transcript` to see the warning for that input:
+`acp_steer_rejected`, `acp_steer_cancelled`, or `acp_steer_unknown`.
 After the Antigravity turn ends, a new send waits up to four seconds for an earlier prompt reply.
 Without that reply, Fleet refuses the send and does not cancel the earlier prompt.
 ACP agents without steering return `Unsupported`.

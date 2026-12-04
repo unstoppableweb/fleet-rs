@@ -1201,6 +1201,9 @@ async fn open_session_inner(
         ))
         .await;
     }
+    if let Some(steer) = handle.session_steer() {
+        caps.steer_mid_turn = steer;
+    }
     let resumable = caps.resume && session.native.id.is_some();
     // Focus Mode needs the tool: an open that cannot give it ends Focus Mode.
     let focus_off = session.focus && !fleet_tools;

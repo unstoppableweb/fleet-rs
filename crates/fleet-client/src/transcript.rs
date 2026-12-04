@@ -115,6 +115,7 @@ struct Segment {
 #[derive(Debug, Clone)]
 pub struct TranscriptModel {
     session: Session,
+    steerable: bool,
     items: VecDeque<Item>,
     /// `ItemId` → absolute position; the index of an item is its position
     /// minus `base`, so prepending and evicting never re-key the map.
@@ -141,6 +142,7 @@ impl TranscriptModel {
     pub fn new(session: Session, items: Vec<Item>, before: Option<String>, event_seq: u64) -> Self {
         let mut model = Self {
             session,
+            steerable: false,
             items: VecDeque::new(),
             positions: HashMap::new(),
             base: ORIGIN,
@@ -169,7 +171,15 @@ impl TranscriptModel {
             event_seq,
             ..
         } = opened;
-        Self::new(session, items, before, event_seq)
+        let mut model = Self::new(session, items, before, event_seq);
+        model.steerable = opened.capabilities.is_some_and(|caps| caps.steer_mid_turn);
+        model
+    }
+
+    /// Whether the peer in this snapshot accepts steering.
+    #[must_use]
+    pub const fn steerable(&self) -> bool {
+        self.steerable && !self.stale
     }
 
     /// Sets the window size (items kept before the oldest pages are
@@ -288,6 +298,10 @@ impl TranscriptModel {
                 }
             }
             EventBody::SessionUpserted(session) if session.id == self.session.id => {
+                self.steerable &= session.harness == self.session.harness
+                    && session.native.id == self.session.native.id
+                    && session.state.is_live()
+                    && !matches!(session.state, fleet_core::model::SessionState::Starting);
                 self.session = session.clone();
                 on_change(TranscriptChange::SessionUpdated);
             }

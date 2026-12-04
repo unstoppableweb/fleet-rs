@@ -515,6 +515,15 @@ impl Live {
         self.caps.lock().clone()
     }
 
+    pub(super) fn can_steer(&self) -> bool {
+        self.provisional.lock().is_none()
+            && self
+                .caps
+                .lock()
+                .as_ref()
+                .is_some_and(|caps| caps.steer_mid_turn)
+    }
+
     /// The row a read shows: the stored one while a handoff's target is not
     /// committed yet, else the live one.
     pub(super) fn shown_row(&self) -> Session {

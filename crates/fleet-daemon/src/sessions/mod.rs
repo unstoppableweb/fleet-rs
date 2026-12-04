@@ -2050,20 +2050,17 @@ impl SessionManager {
             .is_some_and(|l| l.native_wait.load(Ordering::Relaxed))
     }
 
+    pub(crate) fn can_steer(&self, id: SessionId) -> bool {
+        self.env.index.live(id).is_some_and(|live| live.can_steer())
+    }
+
     pub(crate) fn in_busy_codex(&self, id: SessionId) -> bool {
         self.env.index.live(id).is_some_and(|live| {
+            let steer = live.can_steer();
             let row = live.row.lock();
             row.harness.kind == HarnessKind::Codex
                 && matches!(row.state, SessionState::Running { .. })
-                && self
-                    .env
-                    .drivers
-                    .get(row.harness.kind)
-                    .is_some_and(|driver| {
-                        driver
-                            .capabilities(row.harness.agent.as_deref())
-                            .steer_mid_turn
-                    })
+                && steer
         })
     }
 

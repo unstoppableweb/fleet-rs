@@ -82,9 +82,7 @@ pub struct Facts {
     /// A blocking question is shown in the composer's place: only the footer
     /// row (harness, model, effort, mode) stays, under the question card.
     pub asking: bool,
-    /// The agent takes input into a running turn (`steer_mid_turn`). Unknown
-    /// (the catalog has not loaded) counts as yes: the daemon decides, and a
-    /// refusal keeps the text.
+    /// The selected session accepts steering.
     pub steerable: bool,
     /// Why a stopped session cannot be resumed, if it cannot.
     pub resume_blocker: Option<&'static str>,
@@ -254,7 +252,10 @@ impl Composer {
             handoff_settling: s.handoffs_settling.contains(&slot.id()),
             asking: crate::views::pending_question(approvals)
                 .is_some_and(crate::views::approval_blocks),
-            steerable: caps.is_none_or(|c| c.steer_mid_turn),
+            steerable: matches!(slot.phase(), crate::transcript::Phase::Ready)
+                && slot.model().is_some_and(|model| {
+                    model.session().harness == row.harness && model.steerable()
+                }),
             // A pending handoff opens the new harness: the old one need not
             // resume (the daemon skips that check for the person's send).
             resume_blocker: if row.pending_handoff().is_some() {

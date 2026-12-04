@@ -212,11 +212,7 @@ impl Inner {
         } else {
             None
         };
-        let can_steer = row.as_ref().is_some_and(|r| {
-            self.drivers
-                .get(r.harness.kind)
-                .is_some_and(|d| d.capabilities(r.harness.agent.as_deref()).steer_mid_turn)
-        });
+        let can_steer = self.sessions.can_steer(child);
         self.ensure_tree(rec.root).await?;
         let followup_id = if let Some(authority) = &mut authority
             && self.delivery.get().is_some()
@@ -1118,11 +1114,7 @@ impl Inner {
         guard: &crate::reach::SendGuard,
         authority: &crate::reach::QueuedAuthority,
     ) -> Result<&'static str, ToolError> {
-        let can_steer = self.drivers.get(target.harness.kind).is_some_and(|d| {
-            d.capabilities(target.harness.agent.as_deref())
-                .steer_mid_turn
-        });
-        if can_steer {
+        if self.sessions.can_steer(target.id) {
             match self
                 .sessions
                 .steer_guarded(

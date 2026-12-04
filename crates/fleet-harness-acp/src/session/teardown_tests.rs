@@ -800,6 +800,43 @@ async fn mode_write_uses_the_reported_mode_and_withdraws_on_refusal() {
 
 #[tokio::test(start_paused = true)]
 async fn mode_write_rechecks_the_reserved_edit_and_the_running_prompt() {
+    for operation in ["start", "compact", "choice", "held choice"] {
+        with_option_peer(true, async |session, peer, _| {
+            let shared = &session.shared;
+            let turn = TurnId::new();
+            let hold = (operation == "held choice").then(|| "choose a model".to_owned());
+            shared.options.lock().hold.clone_from(&hold);
+            shared.options.lock().startup_effort_turn = Some(turn);
+            let edit = session
+                .try_begin_mode_edit(PermissionMode::Plan)
+                .unwrap()
+                .unwrap();
+            let submit = || async {
+                match operation {
+                    "start" => session.start_turn(turn, TurnInput::text("next")).await,
+                    "compact" => session.compact(turn, None).await,
+                    _ => session
+                        .choose_settings(Some("fast".into()), None)
+                        .await
+                        .map(|_| ()),
+                }
+            };
+            assert!(submit().await.is_err());
+            assert_eq!(shared.options.lock().hold, hold, "{operation}");
+            assert_eq!(shared.options.lock().startup_effort_turn, Some(turn));
+            assert!(!shared.turn_reserved.load(Ordering::Acquire));
+            assert!(!shared.conn.settings_fence.unsettled("synthetic-session"));
+            assert!(futures::poll!(peer.rx.next()).is_pending());
+            session.end_mode_edit(edit);
+            let retry = submit();
+            tokio::pin!(retry);
+            assert!(futures::poll!(&mut retry).is_pending());
+            let request = peer_message(peer, "session/set_config_option").await;
+            confirm_fast(session, peer, request).await;
+            retry.await.unwrap();
+        })
+        .await;
+    }
     for ended in [true, false] {
         with_mode_peer(async |session, peer, _| {
             let shared = &session.shared;
@@ -1012,8 +1049,6 @@ async fn prompt_publication_uses_the_entry_deadline() {
                 };
                 if operation == "inbox" {
                     assert!(matches!(error, HarnessError::Unavailable(ref why) if why.contains("unanswered")), "{error:?}");
-                } else if operation == "effort" {
-                    assert!(matches!(error, HarnessError::Unavailable(ref why) if why.contains("model or effort change")), "{error:?}");
                 } else {
                     assert!(matches!(error, HarnessError::NotDispatched(_)), "{operation}: {error:?}");
                 }
