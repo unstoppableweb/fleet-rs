@@ -843,6 +843,9 @@ pub(super) struct Startup {
 }
 
 /// The notice of a create's initial prompt that did not start.
+const ACP_PROMPT_DELIVERY_UNKNOWN: &str =
+    "The provider may have received the prompt. Wait for the turn to end or stop the session.";
+
 pub(super) fn initial_prompt_failed(error: &ServiceError) -> Notice {
     Notice {
         severity: Severity::Warning,
@@ -1086,7 +1089,7 @@ impl From<StartFailed> for CallError {
 impl StartFailed {
     fn delivery_error(self, session: SessionId) -> ServiceError {
         let mut error = self.error.into_service(session);
-        error.not_sent |= self.outcome != StartOutcome::Ambiguous;
+        error.not_sent |= !self.outcome.is_ambiguous();
         error
     }
 }
@@ -1105,6 +1108,13 @@ enum StartOutcome {
     /// The harness may have taken the turn (a timeout, a closed connection,
     /// an I/O or protocol error).
     Ambiguous,
+    AcpUnknown,
+}
+
+impl StartOutcome {
+    fn is_ambiguous(self) -> bool {
+        matches!(self, Self::Ambiguous | Self::AcpUnknown)
+    }
 }
 
 /// The refusal of a compaction or a fork on a process that may still emit
@@ -1369,6 +1379,7 @@ pub(super) struct Actor {
     turn: Option<ActiveTurn>,
     pending_turn: Option<(TurnId, Provenance)>,
     acp_delivery: Option<(TurnId, AcpDelivery)>,
+    acp_admission_evidence: Option<TurnId>,
     prior_last_turn: Option<LastTurn>,
     dispatch_hold: Option<(TurnId, super::source_use::SourceHold)>,
     history_checkpoint: Option<TurnId>,
@@ -1649,6 +1660,7 @@ impl Actor {
             turn: None,
             pending_turn: None,
             acp_delivery: None,
+            acp_admission_evidence: None,
             prior_last_turn: None,
             installed_reservation: actor_owner
                 .filter(|owner| owner.reservation.is_some())
@@ -2090,10 +2102,13 @@ impl Actor {
                     copies.dispatched(true);
                 }
                 let started = self.start_first_turn(f).await;
+                let acp_unknown = started
+                    .as_ref()
+                    .is_err_and(|failed| failed.outcome == StartOutcome::AcpUnknown);
                 if let Some(copies) = &retry.initial_copies
                     && let Err(failed) = &started
                 {
-                    copies.dispatched(failed.outcome == StartOutcome::Ambiguous);
+                    copies.dispatched(failed.outcome.is_ambiguous());
                 }
                 let reopen = matches!(
                     &started,
@@ -2120,6 +2135,7 @@ impl Actor {
                 }
                 if announce
                     && !reopen
+                    && !acp_unknown
                     && let Err(e) = &result
                 {
                     self.emitter.emit(EventKind::Notice {
@@ -3235,7 +3251,7 @@ impl Actor {
                     if scheduled && !matches!(failed.error, CallError::Busy(_) | CallError::Reopen)
                     {
                         failed.delivery_error(self.id).into()
-                    } else if continuation && failed.outcome != StartOutcome::Ambiguous {
+                    } else if continuation && !failed.outcome.is_ambiguous() {
                         failed.error.into_service(self.id).not_sent().into()
                     } else {
                         CallError::from(failed)
@@ -3680,7 +3696,7 @@ impl Actor {
         };
         self.native_write_inflight = false;
         let outcome = result.as_ref().err().map(|failed| failed.outcome);
-        if restart.claimed && outcome.is_some_and(|outcome| outcome != StartOutcome::Ambiguous) {
+        if restart.claimed && outcome.is_some_and(|outcome| !outcome.is_ambiguous()) {
             self.release_restart_claim(turn).await;
         }
         if checkpoint && self.model_check_pending {
@@ -3689,9 +3705,7 @@ impl Actor {
         // A definite refusal keeps the debt owed (`due_sent` cleared), on
         // every turn path.
         self.settle_handoff_due(turn, outcome).await;
-        if let Err(failed) = &result
-            && matches!(failed.outcome, StartOutcome::Ambiguous)
-        {
+        if outcome.is_some_and(StartOutcome::is_ambiguous) {
             self.fail_history();
             if self.history_checkpoint == Some(turn) && self.history_quiet != Some(turn) {
                 self.env.source_uses.set_dispatch_block(
@@ -3703,7 +3717,7 @@ impl Actor {
         }
         let refused_before_start = result
             .as_ref()
-            .is_err_and(|failed| failed.outcome != StartOutcome::Ambiguous)
+            .is_err_and(|failed| !failed.outcome.is_ambiguous())
             && !self.has_turn(turn)
             && self
                 .live
@@ -4449,6 +4463,7 @@ impl Actor {
                     .await
                 }
             };
+            let acp_delivery_proven = acp && self.acp_admission_evidence.take() == Some(turn);
             let acp_unknown =
                 acp && matches!(result, Err(HarnessError::Timeout(_) | HarnessError::Closed));
             if acp_unknown {
@@ -4525,22 +4540,25 @@ impl Actor {
             };
             let recorded = self.record_owned_dispatch(turn, verdict).await;
             if acp_unknown {
-                if !self.tracks_acp_delivery(turn)
-                    || (!pending && self.live.handle.history_turn_started(turn))
-                {
+                let recorded = recorded.map_err(|mut failed| {
+                    failed.outcome = StartOutcome::AcpUnknown;
+                    failed
+                });
+                if acp_delivery_proven {
                     return recorded;
                 }
                 self.emitter.emit(EventKind::Notice {
                     notice: Notice {
                         severity: Severity::Warning,
                         code: "delivery_unknown".into(),
-                        message: "The previous turn's delivery is unknown. Wait for its confirmed end or stop the session. Fleet will not send the prompt again.".into(),
+                        message: ACP_PROMPT_DELIVERY_UNKNOWN.into(),
                         limit: None,
                         compaction: None,
                     },
                 });
                 recorded?;
                 if pending
+                    && self.tracks_acp_delivery(turn)
                     && matches!(error, HarnessError::Timeout(_))
                     && matches!(
                         dispatch,
@@ -4553,9 +4571,11 @@ impl Actor {
                 {
                     return Ok(());
                 }
+                let mut error = ServiceError::from(error);
+                error.message = ACP_PROMPT_DELIVERY_UNKNOWN.into();
                 return Err(StartFailed {
-                    error: CallError::Rejected(ServiceError::from(error)),
-                    outcome,
+                    error: CallError::Rejected(error),
+                    outcome: StartOutcome::AcpUnknown,
                 });
             }
             recorded?;
@@ -6344,7 +6364,7 @@ impl Actor {
         let decision = implement_decision();
         if let Err(StartFailed { error, outcome }) = started {
             tracing::warn!(session = %self.id, error = %error.into_service(self.id), "an approved plan did not start");
-            if outcome == StartOutcome::Ambiguous {
+            if outcome.is_ambiguous() {
                 // The harness may have taken it: offering the plan again could
                 // implement it twice. It stays answered.
                 self.on_approval_resolved(pending.request, decision).await;
@@ -7673,6 +7693,12 @@ impl Actor {
                 (Provenance::System, false)
             }
         };
+        if accepted
+            && matches!(&self.acp_delivery, Some((id, AcpDelivery::Waiting(_))) if *id == turn)
+            && self.live.handle.history_turn_started(turn)
+        {
+            self.acp_admission_evidence = Some(turn);
+        }
         let continuation = accepted
             .then_some(self.pending_restart_continuation)
             .flatten()
@@ -9195,7 +9221,10 @@ impl Actor {
             return;
         }
         if source == TurnEndSource::Provider && self.tracks_acp_delivery(turn) {
-            self.acp_delivery = None;
+            let delivery = self.acp_delivery.take();
+            if matches!(delivery, Some((_, AcpDelivery::Waiting(_)))) {
+                self.acp_admission_evidence = Some(turn);
+            }
         }
         if self
             .report_steer

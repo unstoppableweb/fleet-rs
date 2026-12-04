@@ -295,6 +295,7 @@ Create and change things:
   A keyed create requires a verified caller. Only the original caller and request
   can replay a stored result. A session credential alone does not verify the caller.
 - `fleet_session_send` - send a message to an idle, parked or stopped (if it can resume) session; `wait` to get the reply; `attachments` to attach files by absolute path. `if_state` restricts delivery atomically; `steer: true` steers an active turn instead. A send from an agent (and a scheduled send an agent made) is not the user's: it does not reopen a stopped session (`Conflict`; use `fleet_session_resume`) and does not settle the target's open questions or plan.
+  For unknown ACP delivery, wait for the turn to end or stop the session instead of sending the prompt again.
   The first prompt and later sends use the same file checks. Protected stores cannot be attachments or local file references. Linux attachments must be on a supported data filesystem.
 - `fleet_session_steer` - inject guidance into the turn that is running now (Claude, Codex and ACP agents with steering; not the Antigravity preset, whose model guard refuses it: send the message again when the turn ends).
 - `fleet_schedule_send` - send a message to a session later (`at` or `in_s`); it goes
@@ -388,7 +389,9 @@ Create and change things:
   now when idle, else when the running turn ends: pass your own session id to compact
   yourself at a task boundary (do not wait on it from your own turn: the reply then has
   `own_session: true` and a `warning`). A queued compaction that cannot start ends its
-  turn `failed` after a `compact_skipped` notice. While it runs, steers into it are
+  turn `failed` after a `compact_skipped` notice.
+  A `compact_skipped` notice means the queued compaction did not start.
+  While it runs, steers into it are
   refused, and so is a fork of the session. Returns `turn` and `queued`; the turn's compaction notice
   carries `compaction` (token counts before and after, when reported). Codex uses a thread
   operation instead. Fleet refuses busy sessions and does not queue the request. Codex

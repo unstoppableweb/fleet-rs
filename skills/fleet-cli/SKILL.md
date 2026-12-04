@@ -891,6 +891,7 @@ session it fails with a Conflict (never queued), with a hint to use
 `fleet session steer <ses> -` or `fleet session send <ses> - --steer`.
 Claude, Codex and ACP agents with steering can steer (not the Antigravity
 preset: its model guard refuses a steer). For the others, interrupt or wait.
+For unknown ACP delivery, wait for the turn to end or stop the session instead of sending the prompt again.
 
 If you send to an idle delegate that is waiting and its tree has no free slot,
 Fleet queues the send instead of starting a turn. It prints `queued`, the turn
@@ -1154,7 +1155,9 @@ fleet session deny <ses> <req>                       # keep planning, send nothi
   `--wait` does not follow the turn (it reports the queued compaction and exits 0). A queued
   compaction that cannot start (the session stopped or parked first, a fork of it is
   starting, or a pending approval appeared without `--confirm`) ends its turn `failed`
-  after a `compact_skipped` notice. A compaction the agent reports as failed, or does not
+  after a `compact_skipped` notice.
+  A `compact_skipped` notice means the queued compaction did not start.
+  A compaction the agent reports as failed, or does not
   report at all, ends `failed` too. While a compaction runs, a steer into it (`send
   --steer`, an answer to an async question) is refused: send it when the compaction ends.
   A fork of the session is refused while it compacts, and a compaction while a fork of it
