@@ -4788,6 +4788,7 @@ impl Actor {
             let driver = self.env.driver_for(row.harness.kind)?;
             super::settings::check_speed(
                 &*driver,
+                &self.env.deps.config.agent_build,
                 &row.harness,
                 row.model.as_deref(),
                 row.endpoint.is_some(),

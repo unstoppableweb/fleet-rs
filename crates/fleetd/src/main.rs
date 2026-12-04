@@ -53,10 +53,6 @@ struct Args {
 }
 
 fn main() -> ExitCode {
-    // Started through a shim symlink: be `cargo`, not the daemon.
-    if let Some(code) = build_guard::dispatch() {
-        return code;
-    }
     lead_own_session();
     daemon_main()
 }
@@ -160,25 +156,26 @@ async fn run(args: Args) -> anyhow::Result<()> {
     // Codex app-servers of the previous run may still be exiting (on their
     // stdin EOF; the sweep signals nothing): Codex thread loads wait for
     // them, and for any the sweep could not prove gone.
-    let drivers = config::build_drivers(&file_config, &paths.home, &supervisor, &report)?;
-    tracing::info!(drivers = ?drivers.names, "harness drivers registered");
-
-    let mut routing = file_config.routing();
-    if !drivers.antigravity_routing {
-        routing.antigravity_account_proxy = None;
-    }
     let server_options = file_config.server_options();
     // A config.toml value outside its limit's bounds is brought to the
     // nearest bound (a single-value bound, as set_limits checks), so no value
     // a person wrote disables a limit or overflows a timer.
     let mut daemon_config = file_config.daemon_config();
     env!("FLEET_BUILD_ID_RESOLVED").clone_into(&mut daemon_config.build_id);
-    // A guard that cannot be set up must not keep the daemon from starting.
-    daemon_config.agent_env = build_guard::prepare(&paths.home, &file_config.agents.build)
-        .unwrap_or_else(|error| {
-            tracing::warn!(error = %format!("{error:#}"), "agent build guard is off");
-            Vec::new()
-        });
+    let mut routing = file_config.routing();
+    (daemon_config.agent_build, daemon_config.agent_env) =
+        build_guard::prepare(&paths, &file_config.agents.build, &routing).await?;
+    let drivers = config::build_drivers(
+        &file_config,
+        &paths.home,
+        &supervisor,
+        &report,
+        &daemon_config,
+    )?;
+    tracing::info!(drivers = ?drivers.names, "harness drivers registered");
+    if !drivers.antigravity_routing {
+        routing.antigravity_account_proxy = None;
+    }
     // Tests run real daemons; they must never touch the person's keychain.
     if std::env::var_os("FLEET_VAULT_KEYS").is_some_and(|keys| keys == "ephemeral") {
         daemon_config.vault_keys = fleet_daemon::secrets::sealed::VaultKeys::Ephemeral;
@@ -275,7 +272,7 @@ async fn recheck_leftovers(
 }
 
 #[cfg(test)]
-use ::tempfile as test_tempdir;
+use ::fleet_test_tempdir as test_tempdir;
 
 #[cfg(test)]
 mod tests {

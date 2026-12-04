@@ -86,6 +86,7 @@ use fleet_core::{ItemId, OperationId, RequestId, TurnId};
 use fleet_harness::acp::{AcpExit, AcpFailure, AcpWork};
 use fleet_harness::attachments::{self, InlineImage};
 use fleet_harness::sink::{HarnessEvent, ModelChoiceFence, ModelReportOrigin};
+use fleet_harness::spi::{OpenCheck, check_admission};
 
 use crate::lifecycle::{
     BoundJournal, Claim, DispatchProof, ForkClaim, Lifecycle, STORE_TIMEOUT, Settlement,
@@ -761,6 +762,7 @@ impl ConfirmationError {
 }
 
 struct Shared {
+    build_check: Option<OpenCheck>,
     acp_id: acp::SessionId,
     cx: Cx,
     conn: Arc<Connection>,
@@ -2014,6 +2016,7 @@ async fn rpc_with_variants<R: serde::de::DeserializeOwned>(
     request: &impl serde::Serialize,
     mut restore: Option<RestoreRequest<'_>>,
 ) -> Result<(R, Vec<String>), HarnessError> {
+    check_admission(launch.build_check.as_ref())?;
     let message = agent_client_protocol::UntypedMessage::new(method, request)
         .map_err(|e| HarnessError::Protocol(format!("{method}: {}", e.message)))?;
     let request = launch.cx.prepare_request(message);
@@ -2067,6 +2070,7 @@ async fn rpc_with_variants<R: serde::de::DeserializeOwned>(
 
 /// Everything that is the same however the session is created.
 struct Launch {
+    build_check: Option<OpenCheck>,
     conn: Arc<Connection>,
     cx: Cx,
     caps: AgentCaps,
@@ -2136,6 +2140,7 @@ impl Launch {
                 serde_json::json!(&claim.key().namespace);
         }
         let shared = Arc::new(Shared {
+            build_check: self.build_check.clone(),
             acp_id: id.clone(),
             cx: self.cx.clone(),
             conn: Arc::clone(&self.conn),
@@ -2380,6 +2385,7 @@ pub(crate) async fn open(
     let up = conn.wait_ready().await?;
     let cwd = std::path::absolute(&spec.cwd)?;
     let launch = Launch {
+        build_check: spec.check_open.clone(),
         cx: up.cx.clone(),
         caps: up.caps.clone(),
         agent: Arc::clone(&conn.agent),
@@ -2498,6 +2504,7 @@ pub(crate) async fn open(
                 guard.confirm_ingress()?;
                 match &origin {
                     Origin::Fork(source) => {
+                        spec.ensure_can_open()?;
                         let proof = Arc::new(DispatchProof::default());
                         if let Some(settlement) = &mut fork_settlement {
                             settlement.track_dispatch(Arc::clone(&proof));
@@ -5119,6 +5126,7 @@ impl AcpSession {
         });
         let commit = shared.sink.enqueue_turn(turn, || {
             let dispatch = cancel.map(LaunchCancellation::enter_dispatch).transpose()?;
+            check_admission(shared.build_check.as_ref())?;
             AuthorityEpoch::check(epoch.as_ref())?;
             shared.turn_reserved.store(true, Ordering::Release);
             let sequence = turns.begin(false);
@@ -6689,6 +6697,7 @@ impl Actor {
             let mut turns = self.shared.turns.lock();
             let mut options = self.shared.options.lock();
             let accepted = self.shared.check_open().and_then(|()| {
+                check_admission(self.shared.build_check.as_ref())?;
                 if turns.busy() {
                     Err(HarnessError::Busy)
                 } else if !self.compact_available {
@@ -6785,6 +6794,7 @@ impl Actor {
             let mut turns = self.shared.turns.lock();
             let sequence = turns.next_sequence;
             let accepted = self.shared.check_open().and_then(|()| {
+                check_admission(self.shared.build_check.as_ref())?;
                 AuthorityEpoch::check(epoch)?;
                 let turn = self.norm.turn();
                 let Some((active, turn)) = turns.active.as_mut()

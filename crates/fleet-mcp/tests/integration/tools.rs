@@ -26,13 +26,10 @@ mod steer_agent;
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn harnesses_reports_unavailable_agents_in_a_separate_field() {
     let env = Env::new();
-    std::fs::create_dir(&env.paths.home).unwrap();
-    std::fs::write(
-        env.paths.home.join("config.toml"),
+    env.append_config(
         "[antigravity]\nbinary = 'fleet-test-missing-agy-binary'\n\
          [[acp.custom]]\nid = 'custom'\ncommand = 'unused-custom'\n",
-    )
-    .unwrap();
+    );
     let mcp = Mcp::connect(env.options()).await;
     let result = mcp.call("fleet_harnesses", json!({})).await.ok();
     let agents = result.as_array().unwrap();
@@ -86,15 +83,10 @@ for line in sys.stdin:
     std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
     let version = env.dir.path().join("fixture-version");
     std::fs::write(&version, "2.1.247").unwrap();
-    std::fs::create_dir_all(&env.paths.home).unwrap();
-    std::fs::write(
-        env.paths.home.join("config.toml"),
-        format!(
-            "[claude]\nbinary = {}\n[codex]\nenabled = false\n",
-            serde_json::to_string(&binary).unwrap()
-        ),
-    )
-    .unwrap();
+    env.append_config(&format!(
+        "[claude]\nbinary = {}\n[codex]\nenabled = false\n",
+        serde_json::to_string(&binary).unwrap()
+    ));
     let protected = env.paths.home.join("synthetic-note");
     std::fs::write(&protected, b"fixture").unwrap();
     let mcp = Mcp::connect(env.options()).await;
@@ -303,15 +295,10 @@ async fn codex_compaction_returns_thread_outcomes_without_claiming_completion() 
     let binary = env.dir.path().join("codex");
     steer_agent::install_steering_fixture(&binary);
     std::fs::write(env.dir.path().join("reply-without-ack"), []).unwrap();
-    std::fs::create_dir_all(&env.paths.home).unwrap();
-    std::fs::write(
-        env.paths.home.join("config.toml"),
-        format!(
-            "[codex]\nbinary = {}\n[claude]\nenabled = false\n",
-            serde_json::to_string(&binary).unwrap(),
-        ),
-    )
-    .unwrap();
+    env.append_config(&format!(
+        "[codex]\nbinary = {}\n[claude]\nenabled = false\n",
+        serde_json::to_string(&binary).unwrap(),
+    ));
     let mcp = Mcp::connect(env.options()).await;
     let session = mcp
         .call(
@@ -3526,7 +3513,7 @@ async fn steer_wait_reports_an_existing_blocking_approval() {
     std::fs::write(
         env.paths.home.join("config.toml"),
         format!(
-            "[codex]\nbinary = {}\n[claude]\nenabled = false\n",
+            "[agents.build]\nenabled = false\n[codex]\nbinary = {}\n[claude]\nenabled = false\n",
             serde_json::to_string(&binary).unwrap()
         ),
     )

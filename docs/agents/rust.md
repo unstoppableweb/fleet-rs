@@ -148,19 +148,19 @@ mounts a disk image with `hdiutil`) are `#[ignore]`d and gated the same way:
 
 Tooling: `cargo deny` — CI. `cargo hack`, `cargo udeps`, `miri` — not used.
 
-Agents run by fleet build through fleet's `cargo` shim: `CARGO_BUILD_JOBS=8`
-and at most 3 compiling cargo commands at once across all agents (a waiting
-build says `fleet: waiting for a build slot` on stderr; keep waiting, and never
-bypass the shim). Run build, check, clippy and test commands one after another,
+When `[agents.build] enabled = true`, Fleet agents use the ferric `cargo` shim.
+Ferric is off by default. When enabled, ferric sets
+`CARGO_BUILD_JOBS` and admits builds to its machine-wide slots. A waiting
+build can print a line to stderr. Do not bypass the shim. Run build, check,
+clippy and test commands one after another,
 never in parallel. While editing, prefer `cargo check`/clippy and test only the
 target you changed (`--lib <filter>` or `--test integration <module>::`). Reuse
 this worktree's `target/`; never create per-agent target directories or run
 `cargo clean`. Give every test run a timeout. On macOS, before a heavy command, read
 `memory_pressure -Q | tail -1`; below about 15% free, wait before starting it.
-Keep review fan-outs to one at a time per tree. `fleet build-slots` shows the
-holders. A person's own
-terminal, IDE and CI never see the shim (ARCHITECTURE section 7, "Agent build
-guard").
+Keep review fan-outs to one at a time per tree. Use `ferric slots` to see the
+holders. Fleet does not change cargo in the person's terminal, IDE or CI
+(ARCHITECTURE section 7, "Agent build guard").
 
 ## Posture
 

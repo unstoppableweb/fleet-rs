@@ -3699,8 +3699,7 @@ that harness is gone or at its usage limit and costs no model call.
     person or lead and stops nothing. fleet never signals a saved pid. No
     recheck re-reads the registry file: removing it only clears what the
     next start reads.
-  - Outside this model (an open follow-up): `holders::sweep` and the
-    build-slot signal-0 probe.
+  - Outside this model (an open follow-up): `holders::sweep`.
   - Kept from the caller checks: the parent walk and the daemon-session test
     that keep agents agents; the shared-session record of earlier terminal
     sessions, now dropped only on proof that its leader is gone; and the
@@ -5712,7 +5711,7 @@ daemon to restore normal inheritance.
 |---|---|---|---|---|
 | Ambient daemon environment; default `SessionSpec.env_inherit` (`crates/fleet-harness/src/spi.rs:143`, `crates/fleet-daemon/src/sessions/open.rs:1342`) | No. Reading a name is not registration. At this revision the kernel binds the endpoint service's set (`crates/fleet-daemon/src/kernel.rs:905`). A **No** below does not undo another source's **Yes** for the same name. | None. Session `MinimalPlus` and `All` expand inheritance, not the explicit assignment list; neither defeats removal for real providers. Claude help does not use the session override. | **D(n)** in this table means: for the actual source name *n*, Codex uses the safe list plus its exact names and prefixes (`crates/fleet-harness-codex/src/process.rs:99`); Claude session and help use the safe list plus Claude's exact names and prefixes (`crates/fleet-harness-claude/src/launch.rs:82`, `crates/fleet-harness-claude/src/help.rs:68`). ACP uses the safe list plus its preset patterns (`crates/fleet-harness-acp/src/env.rs:55`, `crates/fleet-harness-acp/src/agents.rs:50`): Claude ACP adds the Claude/Anthropic prefixes, Codex ACP adds the Codex/OpenAI prefixes, Antigravity and an unconfigured custom agent add none. The common list is `crates/fleet-proc/src/spec.rs:9`. Without a configured name there is no unconditional provider yes/no. | in 259 |
 | Process environment classes: common OS names, network proxy/certificate and XDG names, native provider prefixes (`crates/fleet-proc/src/spec.rs:9`, `crates/fleet-harness-codex/src/process.rs:27`, `crates/fleet-harness-claude/src/launch.rs:45`, `crates/fleet-harness-acp/src/agents.rs:50`) | No by class. Only a separately registered reference adds a name. | Ambient copies, not explicit assignments. A proxy URL used by the **process** is distinct from an account-proxy key reference. | Common safe names: all. Listed network/XDG names: native Codex and both Claude paths; the additional Node CA name: both Claude paths. Provider prefixes follow the corresponding native provider and matching ACP preset; unrelated names match none. | in 259 |
-| Fake harness process mode (`crates/fleetd/src/config.rs:566`, `crates/fleet-harness/src/fake.rs:538`, `crates/fleet-proc/src/spec.rs:14`) | No. The optional child does not apply the set. | No provider or session edits; the fake harness starts no child by default. | Its opt-in process inherits the daemon environment. It is not one of the four provider paths. | tracked: open follow-up |
+| Fake harness process mode (`crates/fleet-harness/src/fake.rs`) | No. The optional child does not apply the set. | The optional child gets the session edits, including the build environment. The fake harness starts no child by default. | The optional child uses the safe environment list. It is not one of the four provider paths. | updated for ferric |
 | macOS Keychain lookup helper: `/usr/bin/security` (`crates/fleet-daemon/src/secrets.rs:238`, `crates/fleet-daemon/src/secrets.rs:518-525`) | No. Applying the set to this helper is tracked work. | Fleet passes the service and account as arguments, not environment assignments. | The helper inherits the daemon environment, independently of provider selectors. | tracked: open follow-up |
 | macOS ACP plugin-folder helpers: `/bin/chmod` and `/bin/ls` (`crates/fleet-harness-acp/src/session.rs:2620`, `crates/fleet-harness-acp/src/plugin_dir.rs:292-293`, `crates/fleet-harness-acp/src/plugin_dir.rs:308-309`, `crates/fleet-harness-acp/src/plugin_dir.rs:345-347`) | No. Applying the set to these helpers is tracked work. | Fleet passes the path and ACL options as arguments, not environment assignments. | The helpers inherit the daemon environment, independently of the ACP agent's selectors. | tracked: open follow-up |
 | Gateway endpoint `auth.bearer.secret` or `auth.api_key.secret`, configured or stored (`crates/fleet-core/src/endpoint.rs:94`, `crates/fleet-daemon/src/endpoints.rs:341`) | Yes for a valid, nonreserved `env:` source name. Startup, save and route activation collect it; names persist for the daemon run. | Daemon resolves upstream auth. Only the selected session gets its loopback route and local credential, not an assignment of the upstream value. See the routed-open row for a same-name session edit. | D(n); the bound set removes the inherited value on all four paths. | in 259 |
@@ -5737,7 +5736,7 @@ daemon to restore normal inheritance.
 | Fleet session home/credential and endpoint credential destination; reserved process names (`crates/fleet-core/src/session_credential.rs:12`, `crates/fleet-harness/src/endpoint.rs:298`, `crates/fleet-daemon/src/sessions/open.rs:1359`) | No. Reserved names cannot serve as gateway/proxy env sources. | Open replaces the home chain and drops the ancestor credential; Claude sets its own session credential (`crates/fleet-harness-claude/src/launch.rs:378`); Codex sets it on the thread's shell, not the shared app-server (`crates/fleet-harness-codex/src/driver.rs:1155`). The MCP session-route bearer and daemon HTTP MCP token file are separately minted, not env references (`crates/fleetd/src/mcp.rs:73`). | Common safe names: all. Codex home: Codex and Codex ACP. Fleet-specific names: none by default. | in 259 |
 | Standalone MCP client configuration, including a native client's `bearer_token_env_var` (`crates/fleet/src/cli.rs:2290`), versus managed MCP catalog input (`crates/fleet/src/cmd/mcp_server.rs:929`) | No. A native client can name a variable in its own configuration; Fleet does not import it into the bound set. Catalog add/edit parses references into the four managed slots above. | A standalone client supplies its own auth. Fleet does not inject an external client's environment when serving its HTTP/stdio endpoint. | No daemon inheritance for an external client. For a Fleet-spawned provider, any ambient name is subject to D(n). | in 259 |
 | Claude launch metadata, entrypoint, working directory, generated MCP env (`crates/fleet-harness-claude/src/launch.rs:351`) | No. They are generated or assigned by the launch builder. | Claude session applies endpoint edits, generated MCP edits, session edits and its credential in order. The help probe receives no launch edits. | D(n) for same-name ambient values; generated MCP names match no default. | in 259 |
-| Build configuration `[agents.build]`: shim path, slot count/dir, held marker, shell env file, Cargo jobs/incremental (`crates/fleetd/src/main.rs:177`, `crates/fleetd/src/build_guard.rs:132`, `crates/fleet-proc/src/build_slots.rs:24`) | No. These control builds, not secret resolution. | The guard builds `agent_env` from the daemon path and config and removes the inherited held marker. Selected session providers get these edits; help does not. When the shim acquires a slot, it starts the slot-holder child with no further environment edits (`crates/fleetd/src/build_guard.rs:279-286`), then execs Cargo with `FLEET_BUILD_SLOT_HELD=1` (`crates/fleetd/src/build_guard.rs:227-242`). | The holder and Cargo both inherit the agent's environment, already filtered by the provider removal set, not the daemon's unfiltered environment. Ambient path: all. Claude shell env file: Claude session/help and Claude ACP. Slot and Cargo controls: none by default. | in 259 |
+| Build configuration `[agents.build]` (`crates/fleetd/src/build_guard.rs`) | No. These settings control builds. | Fleet passes ferric's build environment to sessions and Codex model discovery. The Claude Bash environment file restores those settings. Claude help does not get the build edits. | The provider removes inherited gateway and proxy secrets. The build guard also removes stale build variables. See [Agent build guard](#agent-build-guard-agentsbuild-fleetdbuild_guard). | updated for ferric |
 | GitHub helper auth and Git subprocess environment (`crates/fleet-github/src/auth.rs:81`, `crates/fleet-git/src/runner.rs:491`) | No. Fleet requests a token from the `gh` helper; it does not take a caller-selected env reference. Git applies its own removals, fixed env and command/runner overrides. | Helper environment and returned token are not provider injections. Git-specific assignments apply to Git children only. | Conventional GitHub token and SSH agent socket names: none of these provider defaults. Other helper names follow D(n). | in 259 |
 | Runtime locations and controls: daemon home, executable/path search, logging, initialize timeout, reaper choice and vault **mode** (`crates/fleet-daemon/src/config.rs:81`, `crates/fleetd/src/config.rs:521`, `crates/fleetd/src/config.rs:774`, `crates/fleetd/src/logging.rs:31`, `crates/fleet-proc/src/reaper.rs:55`, `crates/fleetd/src/main.rs:183`) | No. These select behavior or a path; the vault mode is not key material. | No session injection from these reads. The explicit build path and session-home chain have separate rows. | Path and home: all; Fleet-specific control names: none by default. | in 259 |
 | Import roots, client daemon discovery and build-time identity (`crates/fleet-import/src/source.rs:45`, `crates/fleet-client/src/spawn.rs:62`, `crates/fleet-client/src/options.rs:263`, `scripts/build-id.rs:32`) | No. Import reads directory overrides; client reads locate/start the daemon. Cargo/build-script variables are compile-time inputs, not runtime credential references. | None from these reads. Likewise UI preferences, benchmark/live opt-ins and test-only variables do not define a daemon-to-provider config source. | Home/path: all. Import-specific and Fleet client/build controls: none by default. | in 259 |
@@ -6306,69 +6305,83 @@ of the stream). A `plan` item maps to `ItemBody::Plan` with its `markdown`.
 Nothing is pending in the adapter for it.
 
 ### Agent build guard (`[agents.build]`, `fleetd::build_guard`)
-Parallel agent Rust builds once starved macOS enough (syspolicyd assessing
-fresh binaries, WindowServer killed by its watchdog) to log the owner out. So
-fleet-run agents get a build environment, and nothing else does:
+Parallel agent Rust builds once starved macOS and logged the owner out.
+Ferric owns the machine-wide build limits. Fleet no longer creates cargo
+shims, takes slots, or tracks slot usage. Use `ferric slots` to see usage.
 
-- **Where it applies.** fleetd builds the edits once at start and the session
-  open puts them in every `SessionSpec.env` (Claude, Codex, ACP, delegates;
-  each adapter already layers `spec.env` last). They are the same for every
-  session, so Codex's app-server pool is not split. The agents' shell tools
-  inherit them. fleetd never changes its own environment, never edits a shell
-  profile, and its other children (git, MCP servers) do not get them; a login
-  shell, an IDE, a script or CI never sees the shim.
-- **The edits.** `CARGO_BUILD_JOBS=<jobs>` (default 8), `CARGO_INCREMENTAL=0`
-  by default to limit build disk use; `PATH` with
-  `$FLEET_HOME/build-guard/bin` first, ahead of the daemon's own `PATH`;
-  `FLEET_BUILD_SLOTS=<slots>` (default 3) and `FLEET_BUILD_SLOT_DIR`;
-  `FLEET_BUILD_SLOT_HELD` removed; `CLAUDE_ENV_FILE` pointing at
-  `build-guard/claude-env.sh` (read-only), which re-prepends `bin` before every
-  Bash command, because Claude's Bash tool replays a login-shell snapshot
-  whose `export PATH` can put `~/.cargo/bin` first. Codex and ACP shell tools
-  use the inherited `PATH`; a login profile that reorders it can still put a
-  real cargo first there. A custom ACP agent configured with its own `PATH`
-  keeps it, behind the shim directories. Another fleet's `build-guard/bin` in
-  the daemon's `PATH` (a fleetd started by an agent) is dropped.
-- **The shim.** `bin/cargo` and `bin/cargo-clippy` are symlinks to the fleetd
-  binary, which acts as the shim when started under those names (no daemon
-  round trip). For a compiling subcommand (`build`, `check`, `clippy`, `test`,
-  `run`, `bench`, `doc`, `nextest`, `install`, their one-letter aliases, `fix`,
-  `rustc`, `rustdoc`, `llvm-cov`, `miri`, `package`, `publish`) it takes one of
-  `FLEET_BUILD_SLOTS` slots: an exclusive `flock` on `slots/slot-<i>`
-  (`fleet_proc::build_slots`). While all are taken it prints one line to
-  stderr (`fleet: waiting for a build slot (N in use)`), nothing to stdout,
-  and polls every 200 ms. It then `exec`s the first `cargo` on `PATH` that is
-  neither itself nor in any `build-guard/bin` (so two fleets' shims never exec
-  each other, and rustup proxies and `cargo +toolchain` work). Just before the
-  exec it hands the locked descriptor to a holder: fleetd again under argv0
-  `fleet-build-slot`, with the slot as its stdin, no output, polling every
-  100 ms that its parent is still the shim's pid (now cargo). When cargo
-  exits, crashes or is killed the holder is reparented and exits, and the
-  kernel drops the lock; a holder killed with the build's process group frees
-  it at once. No lock file can be stranded by a dead process, and cargo and
-  what it starts never hold the descriptor, so a process a build leaves
-  running does not keep the slot. The exec'd cargo gets
-  `FLEET_BUILD_SLOT_HELD=1`, so a nested cargo does not wait for a second
-  slot. Other subcommands (`fmt`, `metadata`, `tree`, `--version`, aliases from
-  a cargo config, ...) pass straight through. Arguments, exit code and signals
-  are cargo's own (exec). Slot files are opened read-only when writing is
-  refused (a `workspace-write` Codex sandbox): the lock still holds, only the
-  record for `fleet build-slots` is missing. A slot directory that cannot be
-  used at all runs the build without a slot and says so on stderr.
-  `fleet build-slots` ignores a record whose pid is gone (left by a holder
-  that could not overwrite it).
-- **Visibility.** Each holder writes its pid, start time, directory and
-  subcommand (never the rest of the command line) into its slot file; a
-  waiter does the same in `slots/waiting/<pid>`, which it locks, so a dead
-  waiter's record is recognized and removed. `fleet build-slots` reads them
-  directly.
-- **Configuration.** `[agents.build] enabled` (default `true`; `false`: no
-  edits, plain cargo), `jobs` (`0`: leave `CARGO_BUILD_JOBS` alone), `slots`
-  (`0`: no limit), `incremental` (default `false`: set `CARGO_INCREMENTAL=0`;
-  `true`: add no `CARGO_INCREMENTAL` edit). The normal agent environment
-  inheritance policy still applies. Read at start; sessions started afterwards
-  get the change.
-  Not per project yet.
+- **Startup.** When enabled, the daemon reads the endpoint environment policy
+  without changing the database before it starts either probe. It refuses to
+  start if the store path is unsafe or the schema is too new. If the store is
+  missing, older, or unreadable, it logs the reason and continues. In this case,
+  the probes use only `HOME`, `TMPDIR`, `PATH`, `FERRIC_HOME`, and `LANG`.
+  In this case, Fleet uses `[agents.build] ferric_home` or the default install.
+  It does not use the inherited `FERRIC_HOME`.
+  The normal store open creates or migrates the database later.
+  Each probe inherits only the settings it needs, by exact name, and can
+  return at most 64 KiB on each output stream.
+  Fleet runs `ferric env` without `--kache` and parses literal exports for
+  `FERRIC_HOME`, `PATH`, and optional `CARGO_BUILD_JOBS`. It accepts comment
+  lines and does not evaluate shell
+  code. It rejects empty, relative, and old shim entries in the reported
+  `PATH` and in a custom ACP `PATH`. These checks also resolve existing paths
+  to detect aliases to the old shim directory.
+- **Session environment.** The daemon puts ferric's `bin` first and removes
+  all `build-guard/bin` entries from `PATH`. A custom ACP `PATH` follows
+  ferric's `bin` and precedes the remaining daemon paths. The daemon removes
+  `CARGO` and ferric's per-build bookkeeping variables when enabled.
+  It removes `FLEET_BUILD_SLOT*` and old shim entries from the inherited
+  `PATH` even when ferric is disabled. It also removes the inherited Claude
+  environment file setting if it refers to the old shim setup.
+  When the build guard is enabled, a gateway credential cannot use a build
+  environment variable as its source.
+  It lets harnesses inherit ferric's owner-level switches without changing
+  their values. The daemon uses the same
+  edits for all harness opens, including a resume after a graceful restart.
+  Other processes, such as git and managed MCP servers, do not get these edits.
+- **Claude shells.** Claude can restore a login-shell `PATH` before each command.
+  The daemon sets `CLAUDE_ENV_FILE` to `$FLEET_HOME/claude-env.sh`. It replaces
+  that file atomically with mode `0400`. The file restores the prepared
+  `PATH` and build variables. It removes stale variables and clears jobs if
+  ferric did not provide them. The file uses POSIX shell syntax.
+- **Other shells.** Fleet sets the Codex shell environment for the thread and
+  disables login-shell execution when the build guard is enabled. Codex's
+  shell policy can still set stale variables. Fleet does not replace the
+  owner's shell policy. ACP has no common shell policy. An ACP adapter's
+  login profile can replace its `PATH`.
+- **Refusal.** The daemon records the resolved path and file identity of
+  both ferric and its cargo shim at startup. It checks these identities at
+  harness open and turn admission. Codex uses the same environment and
+  check for model discovery. Recovery applies the same build and endpoint
+  checks before starting a new provider. It can still clean up on a provider
+  that is already running. ACP checks the retry after authentication too.
+  A tool can still change between the check and execution. Fleet does not
+  pin executables or supervise tool execution inside an admitted turn.
+  At startup the daemon runs `ferric doctor --json` and requires the `shim`
+  and `pools` results.
+  Doctor warnings do not block opens. If the installation or startup
+  report is not usable, the daemon still serves requests but refuses to
+  open sessions.
+  `fleet status` shows a startup failure. Run `ferric setup` and restart if
+  startup failed. Run `ferric setup` and restart fleetd after the tools
+  change. The daemon does not retry an admission with plain cargo.
+- **Configuration.** Ferric is off by default. Set `[agents.build] enabled = true`
+  to turn it on. `[agents.build] ferric_home` is an absolute UTF-8 path.
+  It defaults to the daemon's `FERRIC_HOME` or `$HOME/.ferric`.
+  `enabled = false` stops Fleet from adding ferric. This does not remove ferric
+  from the daemon's inherited `PATH`. When enabled, Fleet sets
+  `CARGO_INCREMENTAL=0` to reduce build disk use. Set
+  `incremental = true` to omit that edit. This release accepts and ignores the
+  old `jobs` and `slots` keys and logs a warning for each key it finds.
+- **Cutover.** Set `[agents.build] enabled = true` and start fleetd with
+  `FERRIC_PRUNE_SWEEP=0`. Confirm that `fleet status` shows no startup refusal.
+  In a new guarded session, verify `test "$FERRIC_PRUNE_SWEEP" = 0`. Check that
+  `[prune] incremental_delete = false` in the active ferric configuration.
+  Keep both settings in place for this step.
+- **Rollback.** Stop fleetd and its agents. Restore the matching previous
+  Fleet binaries and daemon configuration. The previous daemon rejects the
+  `ferric_home` key. Restore the previous session environment, including
+  `PATH`, before starting fleetd and reopening agents. Check that a new
+  session uses the previous build guard.
 
 The workspace dev and test profiles use `debug = "line-tables-only"` to reduce
 object-file disk use. Backtraces retain file and line numbers. These profiles

@@ -1,7 +1,6 @@
 //! Command implementations.
 
 mod bench;
-mod build_slots;
 mod canopy;
 mod daemon;
 mod endpoint;
@@ -66,6 +65,5 @@ pub(crate) async fn run(cli: Cli) -> Result<ExitCode> {
         Command::Harnesses { command } => harnesses::run(&ctx, command).await,
         Command::Mcp(args) => mcp::run(&ctx, args).await,
         Command::Bench(args) => bench::run(&ctx, args).await,
-        Command::BuildSlots => build_slots::run(&ctx),
     }
 }

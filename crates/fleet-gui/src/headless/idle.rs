@@ -221,6 +221,7 @@ impl IdleApp {
             earlier_children_total: 0,
             outside_callers_limited: false,
             earlier_registry_problem: None,
+            agent_build_error: None,
             // Allocator noise: a few hundred KB around 30 MB.
             rss_bytes: Some(30 * MB + (self.heartbeats % 5) * 64 * 1024),
             counters: DaemonCounters {

@@ -67,6 +67,18 @@ struct StoredRow {
     key_ref: Option<SecretRef>,
 }
 
+pub(super) fn stored_env_name(
+    conn: &fleet_store::Connection,
+) -> fleet_store::Result<Option<String>> {
+    let Some(value) = fleet_store::kv::get(conn, KV_CONNECTION)? else {
+        return Ok(None);
+    };
+    let row: StoredRow = serde_json::from_slice(&value)?;
+    Ok(row
+        .key_ref
+        .and_then(|key| key.0.strip_prefix("env:").map(str::to_owned)))
+}
+
 /// The last check of the connection at `url`, and the models of the last ok
 /// one (a failed re-check keeps them).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

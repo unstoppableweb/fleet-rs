@@ -8,6 +8,7 @@
 //! - [`fake`]: a deterministic harness for tests and benchmarks.
 
 pub mod acp;
+pub mod agent_build;
 pub mod attachments;
 pub mod compaction;
 pub mod endpoint;

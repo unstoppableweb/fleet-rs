@@ -92,6 +92,7 @@ impl HeadlessApp {
                     earlier_children_total: 0,
                     outside_callers_limited: false,
                     earlier_registry_problem: None,
+                    agent_build_error: None,
                     rss_bytes: Some(63 * 1024 * 1024),
                     counters: DaemonCounters::default(),
                     mcp_http: None,

@@ -60,6 +60,12 @@ impl Env {
     pub(crate) fn new() -> Self {
         let dir = tempfile::Builder::new().prefix("fm").tempdir().unwrap();
         let paths = Paths::new(dir.path().join("home"));
+        std::fs::create_dir(&paths.home).unwrap();
+        std::fs::write(
+            paths.home.join("config.toml"),
+            "[agents.build]\nenabled = false\n",
+        )
+        .unwrap();
         Self {
             _daemon: HomeGuard::new(&paths.home),
             dir,
@@ -70,6 +76,16 @@ impl Env {
     pub(crate) fn options(&self) -> McpOptions {
         McpOptions::stdio(self.paths.clone())
             .spawn(SpawnOptions::with_bin(fleetd_bin()).timeout(WAIT))
+    }
+
+    pub(crate) fn append_config(&self, extra: &str) {
+        use std::io::Write as _;
+
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(self.paths.home.join("config.toml"))
+            .unwrap();
+        writeln!(file, "\n{extra}").unwrap();
     }
 }
 

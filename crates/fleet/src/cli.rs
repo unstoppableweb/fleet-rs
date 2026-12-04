@@ -167,10 +167,6 @@ pub(crate) enum Command {
     /// with the fake harness and report latency, throughput and resource use
     /// against the SLO targets in docs/ARCHITECTURE.md section 12.
     Bench(BenchArgs),
-    /// Show the machine-wide build slots of fleet-run agents: which builds
-    /// hold them (pid, cargo subcommand, directory) and which wait.
-    #[command(name = "build-slots")]
-    BuildSlots,
 }
 
 #[derive(Debug, Args)]

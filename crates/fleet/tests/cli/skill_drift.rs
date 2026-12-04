@@ -361,6 +361,13 @@ fn skill_and_cli_agree() {
     );
     let skill_root = repo_root().join(SKILL_DIR);
     let files = markdown_files(&skill_root);
+    for (path, text) in &files {
+        assert!(
+            !text.contains("fleet build-slots"),
+            "{} names the removed slot command. Use `ferric slots` instead.",
+            path.display()
+        );
+    }
     let problems = problems(&commands, &flags, &skill_root, &files);
     if problems.is_empty() {
         return;
