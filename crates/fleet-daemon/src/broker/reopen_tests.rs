@@ -13300,14 +13300,9 @@ async fn cutover_native_followup_settles_the_waiting_generation() {
     native_end(&rig, child, turn).await;
     rig.actor_idle(child).await;
     assert_eq!(read_generation().await.state, GenerationState::Active);
-    assert!(
-        !rig.kernel
-            .sessions
-            .get(child)
-            .await
-            .unwrap()
-            .background
-            .is_empty()
+    assert_ne!(
+        rig.kernel.sessions.get(child).await.unwrap().background,
+        [] as [fleet_core::background::BackgroundTask; 0]
     );
 
     clear_background(&rig, child).await;
@@ -13320,7 +13315,7 @@ async fn cutover_native_followup_settles_the_waiting_generation() {
         .unwrap();
     let turn = native_start(&rig, child).await;
     assert_eq!(read_generation().await.state, GenerationState::Active);
-    assert!(rig.user_texts(root).await.is_empty());
+    assert_eq!(rig.user_texts(root).await, [] as [String; 0]);
     native_end(&rig, child, turn).await;
     rig.actor_idle(child).await;
     let settled = wait_for("the native follow-up to settle its generation", || async {
