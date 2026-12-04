@@ -13311,10 +13311,8 @@ async fn cutover_stop_answers_during_delegate_wait_settlement() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn cutover_wait_installation_keeps_the_native_end() {
-    use fleet_store::broker_delivery::{
-        GenerationId, GenerationState, OwnerPhase, generation, owner_snapshot,
-    };
+async fn cutover_blocked_provider_end_keeps_the_background_wait() {
+    use fleet_store::broker_delivery::{GenerationId, GenerationState, generation};
 
     let rig = Rig::with(Limits {
         notice_quiet: Duration::from_millis(10),
@@ -13324,107 +13322,59 @@ async fn cutover_wait_installation_keeps_the_native_end() {
     })
     .await;
     enable_cutover(&rig).await;
+    let root = rig.root().await;
+    let child = start_background(&rig, root).await;
+    clear_background(&rig, child).await;
     let inner = rig.inner();
-    let store = &inner.deps.store;
-    for (start_before_commit, stop_first) in [(false, false), (true, false), (false, true)] {
-        let root = rig.root().await;
-        let before = start_before_commit.then(|| inner.gates.before_wait_write.arm_any());
-        let (committed, install) = inner.gates.wait_write_committed.arm_any();
-        let out = rig
-            .tool(
-                root,
-                "fleet_delegate",
-                json!({"agent": "fake:chunks=1", "prompt": "!background shell build"}),
-            )
-            .await;
-        let child = out["delegate"].as_str().unwrap().parse().unwrap();
-        let early_turn = if let Some((writing, write)) = before {
-            writing.await.unwrap();
-            let turn = native_start(&rig, child).await;
-            write.send(()).unwrap();
-            Some(turn)
-        } else {
-            None
-        };
-        committed.await.unwrap();
-        let read_owner = || async {
-            store
-                .read(move |conn| owner_snapshot(conn, child))
-                .await
-                .unwrap()
-                .unwrap()
-        };
-        let waiting = read_owner().await;
-        assert_eq!(waiting.phase, OwnerPhase::Waiting);
-        assert!(waiting.wait.is_some());
-        assert!(inner.state.lock().runs[&child].owned_wait.is_none());
-        let turn = match early_turn {
-            Some(turn) => turn,
-            None => native_start(&rig, child).await,
-        };
-        clear_background(&rig, child).await;
-        let (observed, _release) = inner.gates.provider_wait_observed.arm(child);
-        if stop_first {
-            let (ending, finish) = rig.kernel.sessions.turn_settlement_gate().arm(child);
-            tokio::join!(native_end(&rig, child, turn), async {
-                ending.await.unwrap();
-                tokio::join!(
-                    rig.tool(root, "fleet_delegate_stop", json!({"delegate": child})),
-                    async {
-                        wait_for("the Stop intent during wait installation", || async {
-                            inner
-                                .state
-                                .lock()
-                                .intents
-                                .contains_key(&child)
-                                .then_some(())
-                        })
-                        .await;
-                        finish.send(()).unwrap();
-                    }
-                );
-            });
-            drain_broker_events(inner).await;
-        } else {
-            native_end(&rig, child, turn).await;
-        }
-        tokio::time::timeout(WAIT, observed)
-            .await
-            .expect("the broker sees the provider end")
-            .unwrap();
-        let ended = read_owner().await;
-        assert_eq!(ended.wait, waiting.wait);
-        assert_eq!(ended.provider_fence, None);
-        install.send(()).unwrap();
-        let key = GenerationId {
-            parent: root,
-            child,
-            generation: 1,
-        };
-        let settled = wait_for("the saved wait to settle after installation", || async {
-            let row = store
-                .read(move |conn| generation(conn, key))
-                .await
-                .unwrap()
-                .unwrap();
-            (row.state == GenerationState::Settled).then_some(row)
-        })
-        .await;
-        assert_eq!(settled.record.results.len(), 1);
-        if stop_first {
-            assert_eq!(settled.record.status, DelegationStatus::Stopped);
-            assert_eq!(settled.record.results[0].item, None);
-            assert!(accepted_test_report(store, key).await.is_none());
-            continue;
-        }
-        assert_eq!(settled.record.status, DelegationStatus::Completed);
-        assert!(settled.record.results[0].item.is_some());
-        let accepted = wait_for("the parent to accept the saved wait report", || async {
-            accepted_test_report(store, key).await
-        })
-        .await;
-        assert_eq!(accepted.reports, [key]);
+    let (wait_id, epoch, saved_item) = {
+        let state = inner.state.lock();
+        let run = &state.runs[&child];
+        (
+            run.owned_background_wait.unwrap(),
+            run.background_wait.as_ref().unwrap().epoch,
+            run.wait_completion.as_ref().unwrap().1.item.unwrap(),
+        )
+    };
+    let turn = native_start(&rig, child).await;
+    assert_eq!(inner.state.lock().away.insert(child, Away::Stopped), None);
+    native_end(&rig, child, turn).await;
+    rig.actor_idle(child).await;
+    {
+        let mut state = inner.state.lock();
+        let run = &state.runs[&child];
+        let wait = run
+            .background_wait
+            .as_ref()
+            .expect("Blocked settlement must keep the background timer");
+        assert_eq!(wait.epoch, epoch);
+        assert!(!wait.timer.is_finished());
+        assert_eq!(run.owned_background_wait, Some(wait_id));
+        assert!(!run.settlement_pending);
+        assert_eq!(state.away.remove(&child), Some(Away::Stopped));
     }
+
+    let turn = native_start(&rig, child).await;
+    native_end(&rig, child, turn).await;
+    let store = &inner.deps.store;
+    let key = GenerationId {
+        parent: root,
+        child,
+        generation: 1,
+    };
+    let report = wait_for("the parent to accept the saved wait report", || async {
+        accepted_test_report(store, key).await
+    })
+    .await;
+    assert_eq!(report.reports, [key]);
+    let settled = store
+        .read(move |conn| generation(conn, key))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(settled.state, GenerationState::Settled);
+    assert_eq!(settled.record.status, DelegationStatus::Completed);
+    assert_eq!(settled.record.results.len(), 1);
+    assert_eq!(settled.record.results[0].item, Some(saved_item));
     rig.kernel.shutdown().await;
 }
 

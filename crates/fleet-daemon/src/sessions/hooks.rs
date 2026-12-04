@@ -381,8 +381,7 @@ pub trait SessionHooks: Send + Sync + 'static {
         &self,
         _session: SessionId,
         _owner: fleet_store::broker_delivery::InputOwner,
-    ) -> Option<tokio::sync::oneshot::Receiver<()>> {
-        None
+    ) {
     }
 
     /// A turn without committed input was refused before submission.

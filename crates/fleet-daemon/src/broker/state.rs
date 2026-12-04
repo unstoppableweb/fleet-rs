@@ -309,7 +309,6 @@ pub(crate) struct Run {
     pub(crate) settling: bool,
     pub(crate) settlement_pending: bool,
     pub(super) settlement_waiters: Vec<oneshot::Sender<bool>>,
-    pub(super) provider_settlement: Option<oneshot::Sender<()>>,
     pub(super) resume_after_stop: bool,
     pub(crate) pending_end: Option<Uuid>,
     pub(super) turn_life: Uuid,
@@ -319,7 +318,6 @@ pub(crate) struct Run {
     pub(super) wait_completion: Option<(TurnStamp, super::settle::Outcome)>,
     pub(super) owned_wait: Option<crate::sessions::OwnedEnd>,
     pub(super) owned_background_wait: Option<Uuid>,
-    pub(super) installing_background_wait: Option<fleet_store::broker_delivery::InputOwner>,
     pub(super) failed_reports: HashSet<(SessionId, u32)>,
     pub(super) unresolved_delivery: BTreeSet<(SessionId, u32)>,
     pub(super) delivery_teardown: Option<TurnStamp>,
@@ -403,7 +401,6 @@ impl Run {
             settling: false,
             settlement_pending: false,
             settlement_waiters: Vec::new(),
-            provider_settlement: None,
             resume_after_stop: false,
             pending_end: None,
             turn_life: Uuid::now_v7(),
@@ -413,7 +410,6 @@ impl Run {
             wait_completion: None,
             owned_wait: None,
             owned_background_wait: None,
-            installing_background_wait: None,
             failed_reports: HashSet::new(),
             unresolved_delivery: BTreeSet::new(),
             delivery_teardown: None,
@@ -485,8 +481,6 @@ impl Run {
 
     pub(super) fn reset_turns(&mut self, keep_wait: bool) {
         self.turn_life = Uuid::now_v7();
-        self.installing_background_wait = None;
-        self.provider_settlement = None;
         self.delivery_teardown = None;
         self.turn = None;
         self.submitting = None;

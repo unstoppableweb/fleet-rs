@@ -9434,7 +9434,7 @@ impl Actor {
                 && matches!(outcome, TurnOutcome::Completed | TurnOutcome::Failed { .. })
                 && let Some(owner) = provider_wait
             {
-                drop(hooks.settle_provider_wait(self.id, owner));
+                hooks.settle_provider_wait(self.id, owner);
             }
             hooks.provider_turn_ended(self.id);
         }
