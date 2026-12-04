@@ -1914,10 +1914,7 @@ impl FleetMcp {
         let wait = args.wait.unwrap_or(false);
         let budget = wait_budget(args.timeout_s, self.limits());
         let (client, _lease) = self.watching(wait, budget).await?;
-        if !client
-            .manifest()
-            .has_feature(fleet_protocol::handshake::feature::HELD_TURN_REPLIES)
-        {
+        if !client.held_turn_replies_enabled() {
             meta.idempotency_key
                 .get_or_insert_with(|| fleet_core::TurnId::new().to_string().into());
         }
@@ -1943,11 +1940,7 @@ impl FleetMcp {
         };
         let turn = match mutate(&client, meta, body).await? {
             ResponseBody::TurnStarted { turn } => turn,
-            ResponseBody::TurnHeld { turn }
-                if client
-                    .manifest()
-                    .has_feature(fleet_protocol::handshake::feature::HELD_TURN_REPLIES) =>
-            {
+            ResponseBody::TurnHeld { turn } if client.held_turn_replies_enabled() => {
                 return held_reply(session, turn);
             }
             ResponseBody::TurnQueued {
@@ -2010,11 +2003,7 @@ impl FleetMcp {
         };
         match mutate(&client, meta, body).await? {
             ResponseBody::Ok => ack(Some(&session.to_string()), None),
-            ResponseBody::TurnHeld { turn }
-                if client
-                    .manifest()
-                    .has_feature(fleet_protocol::handshake::feature::HELD_TURN_REPLIES) =>
-            {
+            ResponseBody::TurnHeld { turn } if client.held_turn_replies_enabled() => {
                 held_reply(session, turn)
             }
             other => Err(unexpected("steer", &other)),

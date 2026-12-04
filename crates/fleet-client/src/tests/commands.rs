@@ -311,16 +311,18 @@ async fn conditional_send_options_are_gated_even_for_raw_requests() {
 }
 
 #[tokio::test]
-async fn queued_turn_submission_preserves_or_generates_the_send_key() {
+async fn queued_turn_submission_uses_keys_without_held_reply_opt_in() {
     use fleet_core::TurnId;
     use fleet_core::event::TurnInput;
     use fleet_protocol::RequestMeta;
-    use fleet_protocol::handshake::feature::QUEUED_TURN_REPLIES;
+    use fleet_protocol::handshake::feature::{HELD_TURN_REPLIES, QUEUED_TURN_REPLIES};
     use fleet_protocol::request::SendOptions;
 
     let options = ConnectOptions::default().queued_turn_replies();
     let (client, mut fake) = pair_with_options(Script::default(), &options).await;
     assert!(fake.hello.understands(QUEUED_TURN_REPLIES));
+    assert!(!fake.hello.understands(HELD_TURN_REPLIES));
+    assert!(client.manifest().has_feature(HELD_TURN_REPLIES));
     let session = SessionId::new();
     let mut keys = Vec::new();
     for key in [Some("caller-key"), None, None] {
@@ -361,5 +363,91 @@ async fn queued_turn_submission_preserves_or_generates_the_send_key() {
                 queue_position: 2
             },
         );
+    }
+}
+
+#[tokio::test]
+async fn held_turn_replies_require_hello_and_welcome() {
+    use fleet_core::TurnId;
+    use fleet_core::event::TurnInput;
+    use fleet_protocol::RequestMeta;
+    use fleet_protocol::handshake::feature::HELD_TURN_REPLIES;
+    use fleet_protocol::request::{SendOptions, SendTurnIfBusy};
+
+    for (opt_in, advertised) in [(true, true), (false, true), (true, false)] {
+        let options = ConnectOptions::default().queued_turn_replies();
+        let options = if opt_in {
+            options.held_turn_replies()
+        } else {
+            options
+        };
+        let mut script = Script::default();
+        if !advertised {
+            script
+                .manifest
+                .features
+                .retain(|feature| feature != HELD_TURN_REPLIES);
+        }
+        let (client, mut fake) = pair_with_options(script, &options).await;
+        let enabled = opt_in && advertised;
+        let session = SessionId::new();
+        let turn = TurnId::new();
+
+        for key in [None, Some("caller-key")] {
+            let caller = client.clone();
+            let send = tokio::spawn(async move {
+                caller
+                    .submit_turn(
+                        session,
+                        TurnInput::text("send"),
+                        SendOptions::default(),
+                        SendTurnIfBusy::Queue,
+                        key.map_or_else(RequestMeta::default, RequestMeta::idempotent),
+                        None,
+                    )
+                    .await
+            });
+            let request = fake.request().await;
+            let sent_key = request.meta.idempotency_key.as_deref();
+            if let Some(key) = key {
+                assert_eq!(sent_key, Some(key));
+                fake.respond(request.id, ResponseBody::TurnStarted { turn })
+                    .await;
+                assert_eq!(
+                    send.await.unwrap().unwrap(),
+                    crate::TurnSubmission::Started(turn)
+                );
+            } else {
+                assert_eq!(sent_key.is_none(), enabled);
+                fake.respond(request.id, ResponseBody::TurnHeld { turn })
+                    .await;
+                let result = send.await.unwrap();
+                if enabled {
+                    assert_eq!(result.unwrap(), crate::TurnSubmission::Held(turn));
+                } else {
+                    assert!(matches!(
+                        result,
+                        Err(ClientError::UnexpectedResponse { .. })
+                    ));
+                }
+            }
+        }
+
+        let steer =
+            tokio::spawn(
+                async move { client.submit_steer(session, TurnInput::text("steer")).await },
+            );
+        let request = fake.request().await;
+        fake.respond(request.id, ResponseBody::TurnHeld { turn })
+            .await;
+        let result = steer.await.unwrap();
+        if enabled {
+            assert_eq!(result.unwrap(), Some(turn));
+        } else {
+            assert!(matches!(
+                result,
+                Err(ClientError::UnexpectedResponse { .. })
+            ));
+        }
     }
 }

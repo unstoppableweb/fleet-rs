@@ -8,7 +8,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use fleet_core::SessionId;
 use fleet_core::build_id::BuildMatch;
-use fleet_protocol::handshake::RemoteProof;
+use fleet_protocol::handshake::{RemoteProof, feature::HELD_TURN_REPLIES};
 use fleet_protocol::response::SessionCreateReceipt;
 use fleet_protocol::{
     Auth, ClientCodec, ClientMessage, Codec, CreateSession, Cursor, DaemonInfo, Epoch,
@@ -135,6 +135,7 @@ struct Core {
     shared: Arc<Shared>,
     out: mpsc::Sender<Bytes>,
     welcome: Welcome,
+    held_turn_replies: bool,
     build_id: compact_str::CompactString,
     codec: Codec,
     subscription_queue: usize,
@@ -244,6 +245,11 @@ impl Client {
                 method: "handshake",
                 after: limit,
             })??;
+        let held_turn_replies = welcome.manifest.has_feature(HELD_TURN_REPLIES)
+            && options
+                .features
+                .iter()
+                .any(|feature| feature == HELD_TURN_REPLIES);
 
         // Nothing follows `Welcome` until we speak, so the read buffer is
         // normally empty; carry it over anyway.
@@ -274,6 +280,7 @@ impl Client {
                 shared,
                 out,
                 welcome,
+                held_turn_replies,
                 build_id: options.build_id.clone(),
                 codec: options.codec,
                 subscription_queue: options.subscription_queue.max(1),
@@ -303,6 +310,12 @@ impl Client {
     #[must_use]
     pub fn manifest(&self) -> &Manifest {
         &self.core.welcome.manifest
+    }
+
+    /// Whether the client requested held turn replies and the daemon supports them.
+    #[must_use]
+    pub fn held_turn_replies_enabled(&self) -> bool {
+        self.core.held_turn_replies
     }
 
     /// The journal epoch at connect time.

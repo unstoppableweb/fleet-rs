@@ -1553,7 +1553,7 @@ impl Client {
         expect!(self, RequestBody::SendTurn { session, input, options, if_busy: fleet_protocol::request::SendTurnIfBusy::Queue, source_label: None }, ResponseBody::TurnStarted { turn } => turn)
     }
 
-    /// Sends a turn with a caller-supplied key, or generates one when omitted.
+    /// Sends a turn. If held turn replies are not enabled, generates a key when omitted.
     /// Use on a connection that opted into [`ConnectOptions::queued_turn_replies`](crate::ConnectOptions::queued_turn_replies).
     /// `source_label` is what the sending program calls itself (shown as
     /// "Sent from <label>"; display text only, and an older daemon ignores
@@ -1568,10 +1568,7 @@ impl Client {
         source_label: Option<CompactString>,
     ) -> Result<TurnSubmission> {
         self.check_attachments(&input, "send_turn")?;
-        if !self
-            .manifest()
-            .has_feature(fleet_protocol::handshake::feature::HELD_TURN_REPLIES)
-        {
+        if !self.held_turn_replies_enabled() {
             meta.idempotency_key
                 .get_or_insert_with(|| TurnId::new().to_string().into());
         }
@@ -1584,11 +1581,7 @@ impl Client {
         };
         match self.request_with(meta, body).await? {
             ResponseBody::TurnStarted { turn } => Ok(TurnSubmission::Started(turn)),
-            ResponseBody::TurnHeld { turn }
-                if self
-                    .manifest()
-                    .has_feature(fleet_protocol::handshake::feature::HELD_TURN_REPLIES) =>
-            {
+            ResponseBody::TurnHeld { turn } if self.held_turn_replies_enabled() => {
                 Ok(TurnSubmission::Held(turn))
             }
             ResponseBody::TurnQueued {
@@ -1630,13 +1623,7 @@ impl Client {
             .await?
         {
             ResponseBody::Ok => Ok(None),
-            ResponseBody::TurnHeld { turn }
-                if self
-                    .manifest()
-                    .has_feature(fleet_protocol::handshake::feature::HELD_TURN_REPLIES) =>
-            {
-                Ok(Some(turn))
-            }
+            ResponseBody::TurnHeld { turn } if self.held_turn_replies_enabled() => Ok(Some(turn)),
             other => Err(ClientError::unexpected("steer", &other)),
         }
     }
