@@ -107,6 +107,17 @@ struct Recorder {
     dispatch_failure: Option<Arc<DispatchFailure>>,
 }
 
+pub(super) fn compaction_gated_fake(
+    inner: FakeDriver,
+    release: Arc<tokio::sync::Notify>,
+) -> DriverRegistry {
+    DriverRegistry::new().with(Arc::new(Recorder {
+        inner,
+        compact_release: Some(release),
+        ..Recorder::default()
+    }))
+}
+
 #[derive(Debug, Default)]
 struct CloseGate {
     entered: tokio::sync::Notify,
