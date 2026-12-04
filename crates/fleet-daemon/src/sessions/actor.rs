@@ -1855,8 +1855,8 @@ impl Actor {
         } else {
             None
         };
-        let _teardown = self.env.source_uses.invalidate(self.id).await;
-        self.end().await;
+        let mut teardown = Some(self.env.source_uses.invalidate(self.id).await);
+        self.end(&mut teardown).await;
         if let Some((reply, result)) = endpoint_result {
             let _ = reply.send(result);
         }
@@ -2169,7 +2169,7 @@ impl Actor {
 
     /// Final bookkeeping. Order matters: leave the index, then give the permit
     /// back, then answer whoever waits for the close.
-    async fn end(&mut self) {
+    async fn end(&mut self, teardown: &mut Option<super::source_use::SourceHold>) {
         self.cancel_held_messages();
         self.reg.release().await;
         drop(self.admitted.take());
@@ -2203,6 +2203,10 @@ impl Actor {
                 self.env.supersede_usage_resume(self.id, usage).await;
                 Ok(())
             };
+            if result.is_ok() {
+                drop(self.closing.take());
+                drop(teardown.take());
+            }
             self.publish_acp_close(result.clone());
             let _ = reply.send(result.map_err(CallError::from));
         }

@@ -107,6 +107,17 @@ struct Recorder {
     dispatch_failure: Option<Arc<DispatchFailure>>,
 }
 
+pub(super) fn compaction_gated_fake(
+    inner: FakeDriver,
+    release: Arc<tokio::sync::Notify>,
+) -> DriverRegistry {
+    DriverRegistry::new().with(Arc::new(Recorder {
+        inner,
+        compact_release: Some(release),
+        ..Recorder::default()
+    }))
+}
+
 #[derive(Debug, Default)]
 struct CloseGate {
     entered: tokio::sync::Notify,
@@ -4211,6 +4222,11 @@ async fn agy_review_delegate_replies_mark_only_unstarted_settings() {
     gate.entered.notified().await;
     gate.release.notify_one();
     settled_lineage_delegate(&rig, lineage_child(&queued)).await;
+    crate::wait::wait_for("delegate slot released", || async {
+        let stats = rig.kernel.broker.tree_stats(root);
+        (stats.running == 0 && stats.queued == 0).then_some(())
+    })
+    .await;
     gate.release.notify_one();
     let (failed, running) = lineage_tool(
         &rig,
@@ -4376,6 +4392,83 @@ async fn agy_review_shutdown_during_cold_route_wait_keeps_scheduled_send_pending
     assert_eq!(recovered.state, ScheduledState::Pending);
     assert!(recovered.turn.is_none());
     restarted.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_park_reply_allows_a_fork_of_settled_history() {
+    use std::future::Future as _;
+    use std::sync::mpsc;
+    use std::task::{Context, Poll, Wake, Waker};
+
+    const WAIT: Duration = Duration::from_secs(10);
+
+    struct ParkReplyWake {
+        ready: tokio::sync::Notify,
+        release: Mutex<mpsc::Receiver<()>>,
+        paused: AtomicBool,
+    }
+
+    impl Wake for ParkReplyWake {
+        fn wake(self: Arc<Self>) {
+            self.paused.store(true, Ordering::Release);
+            self.ready.notify_one();
+            let _ = self.release.lock().recv_timeout(WAIT);
+            self.paused.store(false, Ordering::Release);
+        }
+    }
+
+    let rig = rig(RoutingConfig::default()).await;
+    let id = rig.create(|_| {}).await.unwrap().id;
+    let turn = rig
+        .kernel
+        .sessions
+        .send_turn(&RequestCtx::internal(), id, TurnInput::text("Fork source"))
+        .await
+        .unwrap();
+    crate::wait::turn_ended(&rig.kernel, id, turn).await;
+
+    let (slot_released, finish) = rig.kernel.sessions.slot_released_pause().arm(id);
+    let (release, blocked) = mpsc::channel();
+    let reply = Arc::new(ParkReplyWake {
+        ready: tokio::sync::Notify::new(),
+        release: Mutex::new(blocked),
+        paused: AtomicBool::new(false),
+    });
+    let waker = Waker::from(Arc::clone(&reply));
+    let park = rig.call(RequestBody::ParkSession { id });
+    tokio::pin!(park);
+    assert!(
+        park.as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
+    tokio::time::timeout(WAIT, slot_released)
+        .await
+        .unwrap()
+        .unwrap();
+    finish.send(()).unwrap();
+    tokio::time::timeout(WAIT, reply.ready.notified())
+        .await
+        .unwrap();
+    let parked = park.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+    assert!(
+        matches!(parked, Poll::Ready(Ok(ResponseBody::Ok))),
+        "{parked:?}"
+    );
+    assert_eq!(
+        rig.kernel.sessions.get(id).await.unwrap().state,
+        SessionState::Parked
+    );
+
+    let fork = tokio::time::timeout(WAIT, rig.call(RequestBody::ForkSession { id })).await;
+    let paused = reply.paused.load(Ordering::Acquire);
+    release.send(()).unwrap();
+    assert!(paused, "the park reply must still hold the actor");
+    match fork.unwrap() {
+        Ok(ResponseBody::Session(child)) => assert_ne!(child.id, id),
+        result => panic!("fork after park did not succeed: {result:?}"),
+    }
+    rig.kernel.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

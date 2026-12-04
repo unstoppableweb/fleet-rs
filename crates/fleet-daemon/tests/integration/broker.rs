@@ -6148,16 +6148,25 @@ async fn the_tree_lifetime_cap_is_enforced() {
     )
     .await
     .unwrap();
-    // The root is parked after the restart; resume it (the worktree index
-    // loads in the background, so the first attempts may be refused).
-    wait_for("root resumed", || async {
+    let mut stage = "waiting for the root lease";
+    tokio::time::timeout(WAIT, async {
+        while kernel.worktrees.lease(rig.worktree).is_err() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        stage = "send did not return";
         kernel
             .sessions
             .send_turn(&RequestCtx::internal(), root.id, TurnInput::text("back"))
             .await
-            .ok()
     })
-    .await;
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "timed out after {WAIT:?}: {stage}: {:?}",
+            kernel.sessions.activity(root.id)
+        )
+    })
+    .expect("send to the recovered root failed");
     let host = kernel.broker.tool_host(root.id);
     let out = host
         .call(

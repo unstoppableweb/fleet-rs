@@ -5537,6 +5537,26 @@ fn agy_replay(log: &tempfile::NamedTempFile) -> AcpAgentConfig {
     .env("MOCK_LOG", log.path().display().to_string())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn agy_recorded_turn_excludes_cache_from_input() {
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let (driver, _sup) = driver(vec![agy_replay(&log)]);
+    let (session, mut stream) = open_spec(&driver, agy_spec(PermissionMode::FullAccess))
+        .await
+        .unwrap();
+    let events = run_turn(&session, &mut stream, "create probe.txt").await;
+    driver.shutdown().await;
+    let Some(EventKind::TurnEnded {
+        usage: Some(usage), ..
+    }) = events.last()
+    else {
+        panic!("TurnEnded must include usage");
+    };
+    let tokens = usage.tokens.as_ref().unwrap();
+    assert_eq!(tokens.input_includes_cache, Some(false));
+    assert_eq!(tokens.output_includes_reasoning, None);
+}
+
 /// The system-prompt append the replayed `session/new` must carry.
 const AGY_APPEND: &str =
     "Use fleet_get_base_branch to inspect this worktree's tracked and effective base.";

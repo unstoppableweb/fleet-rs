@@ -2118,6 +2118,12 @@ overlap. Claude and Codex normalize input to exclude separately reported cache
 categories and output to include reasoning. Their flags are false and true.
 Generic ACP retains native counts and leaves both flags unknown. Its unstable
 usage contract does not define category overlap. Fleet does not invent a split.
+The Antigravity preset also retains native counts. Fleet sets
+`input_includes_cache` to `false` only when `totalTokens` equals the sum of
+`inputTokens`, `outputTokens`, `cachedReadTokens`, and `cachedWriteTokens`.
+Missing counts or a different total leave the flag unknown. The recordings
+report zero `thoughtTokens`. Fleet leaves `output_includes_reasoning` unknown
+until a recording with nonzero `thoughtTokens` shows whether output includes them.
 Model and effort describe the turn. Context consumption and capacity are
 metadata, not additive counters. The parser retains only these allowlisted
 fields, never a raw provider payload or account identity.
