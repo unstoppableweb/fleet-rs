@@ -252,6 +252,7 @@ Read-only (safe to call freely):
   session whose last turn did not complete it returns that outcome (`failed`, `interrupted`,
   `limit_reached`, with `detail`), not a bare `idle`. A session that is starting with
   nothing to run returns `idle` once it is.
+  After unknown ACP delivery, check the transcript for the turn end before you send again.
 - `fleet_import_scan` - what Canopy holds and what fleet already has (read-only).
 
 PR results come from one daemon-wide poller and are cached for Ready, branched worktrees
@@ -389,9 +390,7 @@ Create and change things:
   now when idle, else when the running turn ends: pass your own session id to compact
   yourself at a task boundary (do not wait on it from your own turn: the reply then has
   `own_session: true` and a `warning`). A queued compaction that cannot start ends its
-  turn `failed` after a `compact_skipped` notice.
-  A `compact_skipped` notice means the queued compaction did not start.
-  While it runs, steers into it are
+  turn `failed` after a `compact_skipped` notice. While it runs, steers into it are
   refused, and so is a fork of the session. Returns `turn` and `queued`; the turn's compaction notice
   carries `compaction` (token counts before and after, when reported). Codex uses a thread
   operation instead. Fleet refuses busy sessions and does not queue the request. Codex

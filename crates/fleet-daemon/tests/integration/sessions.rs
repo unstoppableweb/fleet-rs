@@ -115,6 +115,15 @@ impl Rig {
             .await
     }
 
+    async fn person_send(&self, id: SessionId, text: &str) -> Result<TurnId, ServiceError> {
+        let mut ctx = RequestCtx::internal();
+        ctx.caller = Caller::Person;
+        self.kernel
+            .sessions
+            .send_turn(&ctx, id, TurnInput::text(text))
+            .await
+    }
+
     async fn state(&self, id: SessionId) -> SessionState {
         self.kernel.sessions.get(id).await.expect("get").state
     }
@@ -3631,9 +3640,6 @@ struct Probe {
     ambiguous_start: std::sync::atomic::AtomicBool,
     unsent_start_timeout: std::sync::atomic::AtomicBool,
     closed_start_once: std::sync::atomic::AtomicBool,
-    ambiguous_compact: bool,
-    refused_compact: bool,
-    compact_entry: Option<Arc<Gate>>,
     definite_start_refusal: std::sync::atomic::AtomicBool,
     startup_effort_refusal: bool,
     unconfirmed_native_end: std::sync::atomic::AtomicBool,
@@ -3869,9 +3875,7 @@ impl HarnessDriver for ProbeDriver {
             model_select: true,
             reasoning_effort: true,
             endpoint_routing: self.probe.acp || self.probe.codex,
-            compact: self.probe.guarded_settings
-                || self.probe.ambiguous_compact
-                || self.probe.refused_compact,
+            compact: self.probe.guarded_settings,
             permission_modes: vec![
                 PermissionMode::Ask,
                 PermissionMode::Plan,
@@ -4208,16 +4212,6 @@ impl HarnessSession for ProbeSession {
         _instructions: Option<String>,
     ) -> Result<(), HarnessError> {
         self.probe.compact_calls.fetch_add(1, Ordering::Relaxed);
-        if let Some(entry) = &self.probe.compact_entry {
-            entry.entered.add_permits(1);
-            entry.release.acquire().await.unwrap().forget();
-        }
-        if self.probe.refused_compact {
-            return Err(HarnessError::Timeout("compaction request").not_dispatched());
-        }
-        if self.probe.ambiguous_compact {
-            return Err(HarnessError::Timeout("compaction request"));
-        }
         if let Some(gate) = &self.probe.compact_reply {
             let sink = self.probe.sink(self.session);
             sink.emit(EventKind::TurnStarted {
@@ -12111,22 +12105,22 @@ async fn acp_delivery_probe(probe: Probe) -> (Rig, Arc<Probe>, SessionId) {
 async fn an_acp_start_keeps_its_reservation_until_delivery_is_known() {
     let (control, probe, session) = acp_delivery_probe(Probe::default()).await;
     probe.unsent_start_timeout.store(true, Ordering::Relaxed);
-    let error = control.send(session, "first").await.unwrap_err();
+    let error = control.person_send(session, "first").await.unwrap_err();
     assert_eq!(error.code, ErrorCode::Timeout);
     assert!(error.not_sent);
-    control.send(session, "second").await.unwrap();
+    control.person_send(session, "second").await.unwrap();
     assert_eq!(probe.starts.load(Ordering::Relaxed), 2);
 
     let (rig, probe, session) = acp_delivery_probe(Probe::default()).await;
     let mut sub = rig.subscribe();
     probe.ambiguous_start.store(true, Ordering::Relaxed);
-    let error = rig.send(session, "first").await.unwrap_err();
+    let error = rig.person_send(session, "first").await.unwrap_err();
     assert_eq!(error.code, ErrorCode::Timeout);
     assert!(!error.not_sent);
     collect_until(&mut sub, |event| event == "notice:delivery_unknown").await;
 
     probe.ambiguous_start.store(false, Ordering::Relaxed);
-    let next = rig.send(session, "second").await;
+    let next = rig.person_send(session, "second").await;
     let entries = probe.starts.load(Ordering::Relaxed);
     assert_eq!(
         (next.as_ref().err().map(|error| error.code), entries),
@@ -12141,7 +12135,7 @@ async fn an_acp_closed_start_is_not_retried() {
     let (rig, probe, session) = acp_delivery_probe(Probe::default()).await;
     let mut sub = rig.subscribe();
     probe.closed_start_once.store(true, Ordering::Relaxed);
-    let error = rig.send(session, "first").await.unwrap_err();
+    let error = rig.person_send(session, "first").await.unwrap_err();
     assert_eq!(error.code, ErrorCode::Unavailable);
     assert!(!error.not_sent);
     assert_eq!(probe.starts.load(Ordering::Relaxed), 1);
@@ -12182,10 +12176,12 @@ async fn collect_through_probe_notice(sink: &EventSink, sub: &mut Subscription) 
 async fn reported_delivery_matches_the_evidence() {
     let message =
         "The provider may have received the prompt. Wait for the turn to end or stop the session.";
-    for (code, refused) in [
-        (ErrorCode::Timeout, true),
-        (ErrorCode::Timeout, false),
-        (ErrorCode::Unavailable, false),
+    for (code, refused, reject_verdict) in [
+        (ErrorCode::Timeout, true, false),
+        (ErrorCode::Timeout, false, false),
+        (ErrorCode::Unavailable, false, false),
+        (ErrorCode::Timeout, false, true),
+        (ErrorCode::Unavailable, false, true),
     ] {
         let probe = Arc::new(Probe {
             acp: true,
@@ -12199,6 +12195,15 @@ async fn reported_delivery_matches_the_evidence() {
             .closed_start_once
             .store(code == ErrorCode::Unavailable, Ordering::Relaxed);
         let rig = rig_with(limits(4, 4), probe_registry(&probe, true)).await;
+        if reject_verdict {
+            let db = rusqlite::Connection::open(Paths::new(rig.home.path()).db).unwrap();
+            db.execute_batch(
+                "CREATE TRIGGER reject_verdict BEFORE UPDATE ON broker_delivery_turn_owners
+                 WHEN OLD.phase = 'submitting' AND NEW.phase = 'unresolved'
+                 BEGIN SELECT RAISE(ABORT, 'test verdict write failure'); END;",
+            )
+            .unwrap();
+        }
         let mut sub = rig.subscribe();
         let mut request = rig.req(None, Some("first"));
         request.harness.kind = HarnessKind::Acp;
@@ -12214,7 +12219,7 @@ async fn reported_delivery_matches_the_evidence() {
         };
         let session = receipt.session.id;
         let error = receipt.initial_turn.unwrap().unwrap_err();
-        assert_eq!(error.code, code);
+        assert_eq!(error.code, code, "{error}");
         let events = collect_through_probe_notice(&probe.sink(session), &mut sub).await;
         let notices = events
             .iter()
@@ -12234,7 +12239,7 @@ async fn reported_delivery_matches_the_evidence() {
             .collect::<Vec<_>>();
         let owner = acp_delivery_owner(&rig, session).await;
         probe.ambiguous_start.store(false, Ordering::Relaxed);
-        let next = rig.send(session, "second").await;
+        let next = rig.person_send(session, "second").await;
         if refused {
             assert!(matches!(&notices[..], [("initial_prompt_failed", _)]));
             assert!(owner.turn.is_none());
@@ -12271,34 +12276,35 @@ async fn a_start_success_needs_turn_evidence() {
         probe
             .closed_start_once
             .store(code == ErrorCode::Unavailable, Ordering::Relaxed);
-        let (result, (turn, owner, last_turn)) = tokio::join!(rig.send(session, "first"), async {
-            tokio::time::timeout(WAIT, entry.entered.acquire())
-                .await
-                .unwrap()
-                .unwrap()
-                .forget();
-            let turn = acp_delivery_owner(&rig, session).await.turn.unwrap().turn;
-            let sink = probe.sink(session);
-            if provider_ended {
-                sink.emit_turn_end(turn, TurnOutcome::Completed, None, false)
+        let (result, (turn, owner, last_turn)) =
+            tokio::join!(rig.person_send(session, "first"), async {
+                tokio::time::timeout(WAIT, entry.entered.acquire())
                     .await
-                    .unwrap();
-                collect_until(&mut sub, |event| event == "turn_ended:completed").await;
-            } else {
-                probe.confirmed_process_exit.store(true, Ordering::Release);
-                sink.send(HarnessEvent::Exited { error: None })
-                    .await
-                    .unwrap();
-                collect_until(&mut sub, |event| {
-                    matches!(event, "upsert:parked" | "upsert:stopped")
-                })
-                .await;
-            }
-            let owner = acp_delivery_owner(&rig, session).await;
-            let last_turn = rig.kernel.sessions.get(session).await.unwrap().last_turn;
-            entry.release.add_permits(1);
-            (turn, owner, last_turn)
-        });
+                    .unwrap()
+                    .unwrap()
+                    .forget();
+                let turn = acp_delivery_owner(&rig, session).await.turn.unwrap().turn;
+                let sink = probe.sink(session);
+                if provider_ended {
+                    sink.emit_turn_end(turn, TurnOutcome::Completed, None, false)
+                        .await
+                        .unwrap();
+                    collect_until(&mut sub, |event| event == "turn_ended:completed").await;
+                } else {
+                    probe.confirmed_process_exit.store(true, Ordering::Release);
+                    sink.send(HarnessEvent::Exited { error: None })
+                        .await
+                        .unwrap();
+                    collect_until(&mut sub, |event| {
+                        matches!(event, "upsert:parked" | "upsert:stopped")
+                    })
+                    .await;
+                }
+                let owner = acp_delivery_owner(&rig, session).await;
+                let last_turn = rig.kernel.sessions.get(session).await.unwrap().last_turn;
+                entry.release.add_permits(1);
+                (turn, owner, last_turn)
+            });
         if provider_ended {
             assert_eq!(result.unwrap(), turn);
             assert_eq!(last_turn.as_ref().map(|last| last.turn), Some(turn));
@@ -12340,7 +12346,7 @@ async fn an_acp_start_waits_for_its_provider_end() {
     probe.ambiguous_start.store(true, Ordering::Relaxed);
     let entry = Arc::new(Gate::new());
     *probe.dispatch_entry.lock().unwrap() = Some(Arc::clone(&entry));
-    let (result, submitting) = tokio::join!(rig.send(session, "first"), async {
+    let (result, submitting) = tokio::join!(rig.person_send(session, "first"), async {
         tokio::time::timeout(WAIT, entry.entered.acquire())
             .await
             .unwrap()
@@ -12370,7 +12376,7 @@ async fn an_acp_start_waits_for_its_provider_end() {
     let events = after_acp_local_end(&sink, turn, &mut sub).await;
     assert!(!events.iter().any(|event| event == "turn_ended:completed"));
     probe.ambiguous_start.store(false, Ordering::Relaxed);
-    let error = rig.send(session, "second").await.unwrap_err();
+    let error = rig.person_send(session, "second").await.unwrap_err();
     assert_eq!(error.code, ErrorCode::Conflict);
     assert_eq!(probe.starts.load(Ordering::Relaxed), 1);
 
@@ -12379,103 +12385,7 @@ async fn an_acp_start_waits_for_its_provider_end() {
         .unwrap();
     collect_until(&mut sub, |event| event == "turn_ended:completed").await;
     assert!(acp_delivery_owner(&rig, session).await.turn.is_none());
-    rig.send(session, "third").await.unwrap();
-    assert_eq!(probe.starts.load(Ordering::Relaxed), 2);
-}
-
-#[tokio::test]
-async fn a_skipped_compaction_did_not_start() {
-    check_queued_compaction(true).await;
-    check_queued_compaction(false).await;
-}
-
-async fn check_queued_compaction(refused: bool) {
-    let entry = Arc::new(Gate::new());
-    let (rig, probe, session) = acp_delivery_probe(Probe {
-        ambiguous_compact: !refused,
-        refused_compact: refused,
-        compact_entry: Some(Arc::clone(&entry)),
-        ..Probe::default()
-    })
-    .await;
-    let first = rig.send(session, "first").await.unwrap();
-    let (compact, queued) = rig
-        .kernel
-        .sessions
-        .compact(
-            session,
-            CompactRequest {
-                instructions: None,
-                confirm: false,
-                provenance: Provenance::Human,
-                guard: None,
-            },
-        )
-        .await
-        .unwrap();
-    assert!(queued);
-    assert_eq!(probe.compact_calls.load(Ordering::Relaxed), 0);
-
-    let mut sub = rig.subscribe();
-    let sink = probe.sink(session);
-    sink.emit_turn_end(first, TurnOutcome::Completed, None, false)
-        .await
-        .unwrap();
-    collect_until(&mut sub, |event| event == "turn_ended:completed").await;
-    entry.wait().await;
-    let submitted = acp_delivery_owner(&rig, session).await;
-    assert_eq!(submitted.turn.map(|stamp| stamp.turn), Some(compact));
-    assert!(rig.kernel.sessions.source_slot_held(session));
-    entry.release.add_permits(1);
-    if refused {
-        let mut events = collect_until(&mut sub, |event| event == "notice:compact_skipped").await;
-        events.extend(collect_through_probe_notice(&sink, &mut sub).await);
-        let events = labels(&events);
-        assert_eq!(
-            events
-                .iter()
-                .filter(|event| *event == "notice:compact_skipped")
-                .count(),
-            1
-        );
-        assert!(
-            !events
-                .iter()
-                .any(|event| event.starts_with("turn_started:"))
-        );
-        assert!(!rig.kernel.sessions.source_slot_held(session));
-        assert!(acp_delivery_owner(&rig, session).await.turn.is_none());
-        assert_eq!(probe.compact_calls.load(Ordering::Relaxed), 1);
-        return;
-    }
-    let events = labels(&collect_until(&mut sub, |event| event == "notice:delivery_unknown").await);
-    let events = events
-        .into_iter()
-        .chain(after_acp_local_end(&sink, compact, &mut sub).await);
-    for event in events {
-        assert_ne!(event, "notice:compact_skipped");
-        assert!(!event.starts_with("turn_ended:failed"), "{event}");
-        assert_ne!(event, "turn_ended:completed");
-    }
-    assert!(rig.kernel.sessions.source_slot_held(session));
-    let unresolved = acp_delivery_owner(&rig, session).await;
-    assert_eq!(unresolved.turn, submitted.turn);
-    assert_eq!(unresolved.dispatch_attempt, submitted.dispatch_attempt);
-    assert_eq!(
-        unresolved.phase,
-        fleet_store::broker_delivery::OwnerPhase::Unresolved
-    );
-    assert_eq!(probe.compact_calls.load(Ordering::Relaxed), 1);
-    let error = rig.send(session, "second").await.unwrap_err();
-    assert_eq!(error.code, ErrorCode::Conflict);
-    assert_eq!(probe.starts.load(Ordering::Relaxed), 1);
-
-    sink.emit_turn_end(compact, TurnOutcome::Completed, None, false)
-        .await
-        .unwrap();
-    collect_until(&mut sub, |event| event == "turn_ended:completed").await;
-    rig.send(session, "third").await.unwrap();
-    assert!(!rig.kernel.sessions.source_slot_held(session));
+    rig.person_send(session, "third").await.unwrap();
     assert_eq!(probe.starts.load(Ordering::Relaxed), 2);
 }
 

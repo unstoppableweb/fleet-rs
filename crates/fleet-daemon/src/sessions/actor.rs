@@ -3411,7 +3411,7 @@ impl Actor {
             )
             .await
             .map_err(CallError::from);
-        if started.is_err() && !self.tracks_acp_delivery(compact.turn) {
+        if started.is_err() {
             self.release_compact_hold(compact.turn);
         }
         started
@@ -3440,9 +3440,7 @@ impl Actor {
             return;
         };
         let turn = compact.turn;
-        if let Err(error) = self.run_compact(compact).await
-            && !self.tracks_acp_delivery(turn)
-        {
+        if let Err(error) = self.run_compact(compact).await {
             let error = error.into_service(self.id);
             self.skip_compact(turn, &error.message);
         }
@@ -3991,6 +3989,15 @@ impl Actor {
             let row = self.live.row.lock();
             (row.parent.is_some(), row.harness.kind == HarnessKind::Acp)
         };
+        let person_acp = acp
+            && matches!(
+                dispatch,
+                Dispatch::Turn {
+                    interactive_person: true,
+                    scheduled: false,
+                    cancel: None,
+                }
+            );
         let superseding = if delegated && reservation.is_none() && provenance == Provenance::Human {
             self.superseded_uncharged_turn()
         } else {
@@ -4404,7 +4411,7 @@ impl Actor {
             if let Some(claim) = &dispatch_claim {
                 claim.set_may_run(true);
             }
-            if acp {
+            if person_acp {
                 self.acp_delivery = Some((turn, AcpDelivery::Waiting(None)));
             }
             let result = match dispatch.clone() {
@@ -4463,14 +4470,15 @@ impl Actor {
                     .await
                 }
             };
-            let acp_delivery_proven = acp && self.acp_admission_evidence.take() == Some(turn);
-            let acp_unknown =
-                acp && matches!(result, Err(HarnessError::Timeout(_) | HarnessError::Closed));
+            let acp_delivery_proven =
+                person_acp && self.acp_admission_evidence.take() == Some(turn);
+            let acp_unknown = person_acp
+                && matches!(result, Err(HarnessError::Timeout(_) | HarnessError::Closed));
             if acp_unknown {
                 if self.tracks_acp_delivery(turn) {
                     self.acp_delivery = Some((turn, AcpDelivery::Unknown));
                 }
-            } else if acp
+            } else if person_acp
                 && let Some((_, AcpDelivery::Waiting(Some(end)))) = self.acp_delivery.take()
             {
                 let (outcome, usage) = *end;
@@ -4540,12 +4548,14 @@ impl Actor {
             };
             let recorded = self.record_owned_dispatch(turn, verdict).await;
             if acp_unknown {
-                let recorded = recorded.map_err(|mut failed| {
-                    failed.outcome = StartOutcome::AcpUnknown;
-                    failed
-                });
                 if acp_delivery_proven {
-                    return recorded;
+                    return recorded.map_err(|mut failed| {
+                        failed.outcome = StartOutcome::AcpUnknown;
+                        failed
+                    });
+                }
+                if let Err(error) = recorded {
+                    tracing::warn!(session = %self.id, %turn, ?error, "Could not record the unknown delivery verdict.");
                 }
                 self.emitter.emit(EventKind::Notice {
                     notice: Notice {
@@ -4556,21 +4566,6 @@ impl Actor {
                         compaction: None,
                     },
                 });
-                recorded?;
-                if pending
-                    && self.tracks_acp_delivery(turn)
-                    && matches!(error, HarnessError::Timeout(_))
-                    && matches!(
-                        dispatch,
-                        Dispatch::Turn {
-                            cancel: Some(_),
-                            ..
-                        }
-                    )
-                    && self.charged_input_unknown()
-                {
-                    return Ok(());
-                }
                 let mut error = ServiceError::from(error);
                 error.message = ACP_PROMPT_DELIVERY_UNKNOWN.into();
                 return Err(StartFailed {

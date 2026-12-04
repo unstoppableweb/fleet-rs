@@ -1155,9 +1155,7 @@ fleet session deny <ses> <req>                       # keep planning, send nothi
   `--wait` does not follow the turn (it reports the queued compaction and exits 0). A queued
   compaction that cannot start (the session stopped or parked first, a fork of it is
   starting, or a pending approval appeared without `--confirm`) ends its turn `failed`
-  after a `compact_skipped` notice.
-  A `compact_skipped` notice means the queued compaction did not start.
-  A compaction the agent reports as failed, or does not
+  after a `compact_skipped` notice. A compaction the agent reports as failed, or does not
   report at all, ends `failed` too. While a compaction runs, a steer into it (`send
   --steer`, an answer to an async question) is refused: send it when the compaction ends.
   A fork of the session is refused while it compacts, and a compaction while a fork of it
