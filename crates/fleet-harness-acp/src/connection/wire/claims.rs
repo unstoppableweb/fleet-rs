@@ -379,6 +379,7 @@ struct Provisional {
 }
 
 pub(crate) struct Claims {
+    pub(crate) prompt_admission: Mutex<()>,
     live: Mutex<Live>,
     placement_changed: Notify,
     overload_started: OnceLock<Instant>,
@@ -398,6 +399,7 @@ impl Claims {
 
     fn with_slots(pooled_slots: Option<usize>) -> Self {
         Self {
+            prompt_admission: Mutex::default(),
             live: Mutex::default(),
             placement_changed: Notify::new(),
             overload_started: OnceLock::new(),
@@ -890,6 +892,7 @@ impl Claims {
         scope: Option<RouteScope>,
     ) -> Result<Admission, Error> {
         let bytes = id_bytes(id);
+        let _admission = self.prompt_admission.lock();
         let mut live = self.live.lock();
         if live.sealed || live.lost || live.by_wire.contains_key(id) {
             return Ok(Admission::Ignored);
@@ -1670,6 +1673,15 @@ impl Claims {
         let live = self.live.lock();
         let token = live.by_wire.get(&RawJsonRpcId::Number(id))?;
         Some(live.by_token.get(token)?.owner == Owner::PermissionPublished)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ingress_for_test(&self, frame: TransportFrame) -> Option<TransportFrame> {
+        let (writer, _reader) = mpsc::unbounded_channel();
+        self.attach_writer(writer);
+        let result = self.ingress(frame).unwrap();
+        self.detach_writer();
+        result
     }
 
     #[cfg(test)]

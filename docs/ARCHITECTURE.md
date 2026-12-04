@@ -7306,8 +7306,9 @@ $FLEET_HOME/acp/antigravity --app-data-dir antigravity-cli
 [--disable-telemetry]`. The ACP harness's teardown
 no longer signals a group after its leader is reaped, and the restart sweep
 no longer signals saved pids (see "Process teardown model" in §4).
-Phase 03 added the model guard. The guard applies and confirms the model
-before every prompt (below). (`[antigravity] binary`,
+Before a new turn or compaction, Fleet confirms the model and applicable effort.
+A native steer uses the running turn's confirmed settings. Fleet refuses the steer if that proof no longer applies.
+(`[antigravity] binary`,
 default `agy` on `PATH`; `telemetry`, default `false`). It is a profile on the
 generic ACP harness, not a new `HarnessKind`.
 A process-free daemon config test checks that omitting `telemetry` adds
@@ -7659,14 +7660,12 @@ A process-free daemon config test checks that omitting `telemetry` adds
     Before the guarded dispatch, the daemon stages the whole wanted pair
     from the row. A discarded report cannot leave the harness with only
     part of a more recent choice.
-  - *Refusal and hold.* Queue admission, model and effort confirmation, and
-    the decision to send a prompt share one 4 s deadline. An
-    error, a timeout, an id the agent does not offer, or another value
-    refuses the prompt (`HarnessError::Unavailable`, nothing sent) with a
-    `prompt_refused` error notice naming the requested model and effort and
-    the reason, and starts a **hold**: the harness reports it with the pair
-    the agent runs (`HarnessEvent::ModelFault`), and the daemon stores it on
-    the row; the row's wanted pair stays the person's. Before a guarded
+  - *Refusal and hold.* Admission, confirmation, and the prompt handoff share one four-second deadline.
+    If local admission fails, Fleet does not send the prompt. Retry after the contention clears.
+    Local contention does not start a model hold. If the agent rejects the requested pair,
+    reports a different value, or leaves a sent request unconfirmed, Fleet refuses the prompt and starts a hold.
+    The `prompt_refused` notice names the requested pair and the reason. The daemon stores the hold
+    and the reported pair without changing the person's choice. Before a guarded
     dispatch without an existing hold, the daemon commits a provisional
     hold to the same row. The daemon removes it only after it knows that
     the harness did not enter a hold, or replaces it with the actual hold.

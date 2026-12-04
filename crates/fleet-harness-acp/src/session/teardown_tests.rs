@@ -16,6 +16,145 @@ use std::task::Poll;
 
 const STALL: Duration = Duration::from_secs(1);
 
+thread_local! { static AT_PUBLICATION: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) }; }
+
+pub(super) fn at_publication() {
+    if let Some(probe) = AT_PUBLICATION.take() {
+        probe();
+    }
+}
+
+fn form_frame(id: u64) -> TransportFrame {
+    TransportFrame::parse_json(&json!({"jsonrpc":"2.0","id":id,"method":"elicitation/create","params":{"sessionId":"synthetic-session","mode":"form","message":"Question","requestedSchema":{"type":"object","properties":{"text":{"type":"string"}}}}}).to_string())
+}
+
+#[tokio::test]
+async fn the_first_form_after_publication_uses_the_new_turn() {
+    for operation in ["start", "hook", "launch", "compact"] {
+        let (client, mut peer) = Channel::duplex();
+        let mut config = AcpAgentConfig::new("forms", "unused");
+        config.compact_by_command = true;
+        let conn = Connection::in_memory_with_config(STALL, config);
+        let claims = Arc::clone(&conn.permission_claims);
+        let (forms, mut work) =
+            FormIngress::channel(Arc::clone(&conn.router), Some(Arc::clone(&claims)));
+        let exercise = async move |cx| {
+            let (launch, _) = launch_in_mode(cx, Arc::clone(&conn), false, PermissionMode::Ask);
+            let (sink, mut events) = fleet_harness::sink::channel(64);
+            let session = try_attach(&Launch { sink, ..launch }).unwrap();
+            session.shared.ready.store(true, Ordering::Release);
+            if operation == "compact" {
+                conn.router.route_update("synthetic-session", json!({"sessionUpdate":"available_commands_update","availableCommands":[{"name":"compact","description":"Compact"}]})).await;
+                assert!(matches!(
+                    events.recv().await,
+                    Some(HarnessEvent::Commands(_))
+                ));
+            }
+            let old = TurnId::new();
+            session
+                .start_turn(old, TurnInput::text("first"))
+                .await
+                .unwrap();
+            let first = peer_message(&mut peer, "session/prompt").await;
+            let Some(TransportFrame::Single(agent_client_protocol::RawJsonRpcMessage::Request(
+                held,
+            ))) = claims.ingress_for_test(form_frame(41))
+            else {
+                panic!("expected form claim");
+            };
+            session.interrupt().await.unwrap();
+            peer_message(&mut peer, "session/cancel").await;
+            send_peer_frame(
+                &peer,
+                json!({"jsonrpc":"2.0","id":first,"result":{"stopReason":"cancelled"}}),
+            );
+            while !matches!(
+                events.recv().await.unwrap(),
+                HarnessEvent::Event(EventKind::TurnEnded { .. })
+                    | HarnessEvent::LocalTurnEnd { .. }
+            ) {}
+            let (ready, start) = std::sync::mpsc::sync_channel(0);
+            let (admitted, result) = std::sync::mpsc::channel();
+            let ingress = Arc::clone(&claims);
+            let peer_thread = std::thread::spawn(move || {
+                start.recv_timeout(Duration::from_secs(5)).unwrap();
+                let frame = ingress.ingress_for_test(form_frame(42));
+                let _ = admitted.send(());
+                frame
+            });
+            AT_PUBLICATION.set(Some(Box::new(move || {
+                ready.send(()).unwrap();
+                let _ = result.recv_timeout(Duration::from_millis(100));
+            })));
+            let turn = TurnId::new();
+            let input = TurnInput::text("next");
+            match operation {
+                "compact" => session.compact(turn, None).await,
+                "launch" => {
+                    session
+                        .start_launch_turn(
+                            turn,
+                            input,
+                            None,
+                            Some(&|_| None),
+                            &LaunchCancellation::new(CancellationToken::new()),
+                        )
+                        .await
+                }
+                "hook" => {
+                    session
+                        .start_turn_with_model(turn, input, None, Some(&|_| None))
+                        .await
+                }
+                _ => session.start_turn(turn, input).await,
+            }
+            .unwrap();
+            let frame = peer_thread
+                .join()
+                .unwrap()
+                .expect("the new turn admits the form at publication");
+            assert!(claims.sdk_claim(&held.id).is_none());
+            peer.tx.unbounded_send(frame).unwrap();
+            peer_message(&mut peer, "session/prompt").await;
+            let delivery = async {
+                if operation == "compact" {
+                    let Some(TransportFrame::Single(response)) = peer.rx.next().await else {
+                        panic!("expected form reply");
+                    };
+                    assert_eq!(
+                        serde_json::to_value(response).unwrap()["result"]["action"],
+                        "cancel"
+                    );
+                } else {
+                    while let Some(event) = events.recv().await {
+                        if let HarnessEvent::Event(EventKind::ApprovalRequested { request }) = event
+                        {
+                            assert_eq!(request.turn, turn);
+                            return;
+                        }
+                    }
+                    panic!("expected form on the new turn");
+                }
+            };
+            tokio::select! {
+                _ = crate::router::Router::run_forms(&mut work, true) => panic!("form worker stopped"),
+                result = tokio::time::timeout(Duration::from_secs(5), delivery) => result.unwrap(),
+            }
+            Ok(peer)
+        };
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            Client
+                .v1()
+                .with_handler(forms)
+                .connect_with(client, exercise),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    }
+}
+
 async fn test_slot(
     pool: &crate::pool::Pool,
     conn: &Connection,
@@ -478,9 +617,12 @@ async fn prompt_admission_shares_the_entry_deadline() {
             drop(connection);
             assert!(futures::poll!(&mut send).is_pending(), "{operation}");
             tokio::time::advance(ENQUEUE_BUDGET / 2).await;
+            let Poll::Ready(Err(error)) = futures::poll!(&mut send) else {
+                panic!("{operation} received a second budget");
+            };
             assert!(
-                matches!(futures::poll!(&mut send), Poll::Ready(Err(_))),
-                "{operation} received a second budget"
+                matches!(error, HarnessError::NotDispatched(_)),
+                "{operation}: {error:?}"
             );
             drop((config, permits));
             tokio::task::yield_now().await;
@@ -753,6 +895,32 @@ async fn confirm_fast(session: &AcpSession, peer: &mut Channel, request: Value) 
 
 #[tokio::test(start_paused = true)]
 async fn prompt_publication_uses_the_entry_deadline() {
+    with_option_peer(false, async |session, peer, _| {
+        let compact = session.compact(TurnId::new(), None);
+        tokio::pin!(compact);
+        assert!(futures::poll!(&mut compact).is_pending());
+        peer_message(peer, "session/prompt").await;
+        tokio::time::advance(ENQUEUE_BUDGET).await;
+        compact.await.unwrap();
+    })
+    .await;
+    for compact in [false, true] {
+        with_option_peer(false, async |session, peer, _| {
+            let router = &session.shared.conn.router;
+            let admission = router.begin_new(Instant::now() + ENQUEUE_BUDGET, None).await.unwrap();
+            let submit = || async {
+                if compact { session.compact(TurnId::new(), None).await }
+                else { session.start_turn(TurnId::new(), TurnInput::text("next")).await }
+            };
+            let error = submit().await.unwrap_err();
+            assert!(matches!(error, HarnessError::NotDispatched(ref cause) if matches!(**cause, HarnessError::Timeout("ACP connection admission"))), "{error:?}");
+            drop(admission);
+            assert!(!session.shared.turn_reserved.load(Ordering::Acquire));
+            assert!(futures::poll!(peer.rx.next()).is_pending());
+            submit().await.unwrap();
+            peer_message(peer, "session/prompt").await;
+        }).await;
+    }
     for operation in [
         "inbox",
         "effort",
@@ -839,10 +1007,16 @@ async fn prompt_publication_uses_the_entry_deadline() {
                     shared.conn.router.route_update("synthetic-session", json!({"sessionUpdate":"available_commands_update","availableCommands":[]})).await;
                     assert!(matches!(events.recv().await, Some(HarnessEvent::Commands(_))));
                 }
-                assert!(
-                    matches!(futures::poll!(&mut send), Poll::Ready(Err(_))),
-                    "{operation} accepted or waited beyond the deadline"
-                );
+                let Poll::Ready(Err(error)) = futures::poll!(&mut send) else {
+                    panic!("{operation} accepted or waited beyond the deadline");
+                };
+                if operation == "inbox" {
+                    assert!(matches!(error, HarnessError::Unavailable(ref why) if why.contains("unanswered")), "{error:?}");
+                } else if operation == "effort" {
+                    assert!(matches!(error, HarnessError::Unavailable(ref why) if why.contains("model or effort change")), "{error:?}");
+                } else {
+                    assert!(matches!(error, HarnessError::NotDispatched(_)), "{operation}: {error:?}");
+                }
                 if let Some(thread) = fence_thread { thread.join().unwrap(); }
                 if operation == "inbox" {
                     assert!(shared.conn.settings_fence.unsettled("synthetic-session"));
@@ -920,9 +1094,18 @@ async fn a_prompt_without_a_reply_handler_does_not_start_or_end_a_turn() {
                 session.start_turn(TurnId::new(), TurnInput::text("first")).await.unwrap();
                 peer_message(&mut peer, "session/prompt").await;
                 while !matches!(events.recv().await, Some(HarnessEvent::Event(EventKind::ItemUpserted { .. }))) {}
-            } else if operation == "compact" {
-                session.shared.conn.router.route_update("synthetic-session", json!({"sessionUpdate":"available_commands_update","availableCommands":[{"name":"compact","description":"Compact"}]})).await;
-                assert!(matches!(events.recv().await, Some(HarnessEvent::Commands(_))));
+            } else {
+                if operation == "compact" {
+                    session.shared.conn.router.route_update("synthetic-session", json!({"sessionUpdate":"available_commands_update","availableCommands":[{"name":"compact","description":"Compact"}]})).await;
+                    assert!(matches!(events.recv().await, Some(HarnessEvent::Commands(_))));
+                }
+                session.start_turn(TurnId::new(), TurnInput::text("first")).await.unwrap();
+                let first = peer_message(&mut peer, "session/prompt").await;
+                while !matches!(events.recv().await, Some(HarnessEvent::Event(EventKind::ItemUpserted { .. }))) {}
+                session.interrupt().await.unwrap();
+                peer_message(&mut peer, "session/cancel").await;
+                send_peer_frame(&peer, json!({"jsonrpc":"2.0","id":first,"result":{"stopReason":"cancelled"}}));
+                while !matches!(events.recv().await.unwrap(), HarnessEvent::Event(EventKind::TurnEnded { .. }) | HarnessEvent::LocalTurnEnd { .. }) {}
             }
             Ok((session, events, peer))
         }).await.unwrap();
@@ -940,6 +1123,20 @@ async fn a_prompt_without_a_reply_handler_does_not_start_or_end_a_turn() {
             "{operation}: {result:?}"
         );
         assert_eq!(session.shared.turns.lock().busy(), operation == "steer");
+        if operation != "steer" {
+            let refused = session
+                .shared
+                .conn
+                .permission_claims
+                .refusal_for_test(form_frame(43));
+            assert_eq!(refused["id"], 43);
+            assert_eq!(
+                refused["error"]["code"],
+                json!(agent_client_protocol::ErrorCode::REQUEST_CANCELLED)
+            );
+            assert!(!session.shared.turn_reserved.load(Ordering::Acquire));
+            assert_eq!(session.shared.turns.lock().next_sequence, 1);
+        }
         assert_eq!(
             session.shared.conn.prompts.pending("synthetic-session"),
             operation == "steer"

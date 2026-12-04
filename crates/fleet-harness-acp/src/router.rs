@@ -121,8 +121,14 @@ impl HeldRequests {
         cancelled
     }
 
-    pub(crate) fn resume_forms(&self) {
-        self.forms.lock().stopped = false;
+    pub(crate) fn resume_forms_after<E>(
+        &self,
+        publish: impl FnOnce() -> Result<(), E>,
+    ) -> Result<(), E> {
+        let mut forms = self.forms.lock();
+        publish()?;
+        forms.stopped = false;
+        Ok(())
     }
 }
 

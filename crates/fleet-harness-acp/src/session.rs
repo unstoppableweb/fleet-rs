@@ -170,9 +170,7 @@ pub(crate) enum Cmd {
         observe: Box<permission_tests::TraceObservation>,
         release: Option<oneshot::Receiver<()>>,
     },
-    /// A turn the handle reserved and whose prompt it sends right
-    /// after queueing this, so the actor begins the turn before anything the
-    /// agent answers.
+    /// The handle queues the accepted turn before the router delivers its replies.
     StartTurn {
         turn: TurnId,
         /// The user item's id (the daemon's echo id) and its blocks.
@@ -1527,7 +1525,10 @@ impl Shared {
                 .lock()
                 .retain(|ticket| ticket.key != key);
             error.not_dispatched()
-        })
+        })?;
+        #[cfg(test)]
+        teardown_tests::at_publication();
+        Ok(())
     }
 
     /// Teardown (stall, dropped handle): closing, the open approvals
@@ -1787,10 +1788,20 @@ impl Shared {
         self.cancel_running(&mut self.turns.lock());
     }
 
-    fn resume_forms(&self) {
-        if let Some(held) = self.held.get() {
-            held.resume_forms();
-        }
+    fn publish_first(
+        self: &Arc<Self>,
+        sequence: u64,
+        prompt: Vec<acp::ContentBlock>,
+        deadline: Instant,
+    ) -> Result<(), HarnessError> {
+        let _admission = self.conn.permission_claims.prompt_admission.lock();
+        let held = self
+            .held
+            .get()
+            .ok_or_else(|| HarnessError::Closed.not_dispatched())?;
+        held.resume_forms_after(|| self.publish_prompt(sequence, sequence, prompt, deadline))?;
+        self.reopen_permission_scope();
+        Ok(())
     }
 
     fn release(&self) {
@@ -5101,7 +5112,7 @@ impl AcpSession {
                 "an earlier prompt or settings change did not finish within {} s",
                 CONFIRM_BUDGET.as_secs()
             );
-            return Err(self.refuse(&why, false));
+            return Err(self.refuse(&why, false).not_dispatched());
         };
         if !shared.agent.require_model {
             tokio::time::timeout_at(
@@ -5112,7 +5123,7 @@ impl AcpSession {
                     .wait_for_proof(shared.acp_id.0.as_ref()),
             )
             .await
-            .map_err(|_| HarnessError::Timeout("model or effort change"))?;
+            .map_err(|_| HarnessError::Timeout("model or effort change").not_dispatched())?;
             return Ok(Some(config));
         }
         self.refuse_on_hold()?;
@@ -5395,13 +5406,13 @@ impl AcpSession {
         let (reply, mut accepted) = oneshot::channel();
         permit.send(Inbound::Cmd(command(reply)));
         if let Ok(result) = tokio::time::timeout_at(deadline, &mut accepted).await {
-            return result.unwrap_or(Err(HarnessError::Closed));
+            return result.unwrap_or_else(|_| Err(HarnessError::Closed.not_dispatched()));
         }
         let _turns = self.shared.turns.lock();
         accepted.close();
         accepted
             .try_recv()
-            .unwrap_or(Err(HarnessError::Timeout(operation)))
+            .unwrap_or_else(|_| Err(HarnessError::Timeout(operation).not_dispatched()))
     }
 
     async fn dispatch_prompt(
@@ -5415,7 +5426,12 @@ impl AcpSession {
         let shared = &self.shared;
         let deadline = Instant::now() + ENQUEUE_BUDGET;
         shared.wait_trailing_prompt(deadline).await?;
-        let _work = shared.conn.router.work_until(deadline).await?;
+        let _work = shared
+            .conn
+            .router
+            .work_until(deadline)
+            .await
+            .map_err(HarnessError::not_dispatched)?;
         self.preflight_turn(&input)?;
         let (prompt, echo) = self.prepare_prompt(&input, deadline).await?;
         let permit = reserve_dispatch(&self.tx, deadline).await?;
@@ -5423,7 +5439,7 @@ impl AcpSession {
         // the config lock, held until the prompt is sent.
         let config = self.guard_prompt(deadline, Some(turn)).await?;
         let mut turns = shared.turns.lock();
-        shared.check_open()?;
+        shared.check_open().map_err(HarnessError::not_dispatched)?;
         AuthorityEpoch::check(epoch.as_ref())?;
         shared.check_turn_idle(&turns)?;
         // Serialize the snapshot and prompt enqueue with setting requests.
@@ -5445,7 +5461,7 @@ impl AcpSession {
             let sequence = turns.next_sequence;
             self.refused.publish_start(sequence, || {
                 options.check_prompt_pair(shared.agent.require_model)?;
-                shared.publish_prompt(sequence, sequence, prompt, deadline)?;
+                shared.publish_first(sequence, prompt, deadline)?;
                 shared.turn_reserved.store(true, Ordering::Release);
                 turns.begin(false);
                 if shared.agent.require_model {
@@ -5461,8 +5477,6 @@ impl AcpSession {
                         options.confirmed_steer = None;
                     }
                 }
-                shared.reopen_permission_scope();
-                shared.resume_forms();
                 let start = Inbound::Cmd(Cmd::StartTurn {
                     turn,
                     content: (input.meta.echo(), input.content),
@@ -5509,7 +5523,9 @@ impl HarnessSession for AcpSession {
     }
 
     fn preflight_turn(&self, input: &TurnInput) -> Result<(), HarnessError> {
-        self.shared.check_open()?;
+        self.shared
+            .check_open()
+            .map_err(HarnessError::not_dispatched)?;
         validate_prompt(input, self.shared.guard.is_some())
     }
 
@@ -5670,7 +5686,9 @@ impl HarnessSession for AcpSession {
         {
             return Err(HarnessError::Unsupported("compact instructions"));
         }
-        self.shared.check_open()?;
+        self.shared
+            .check_open()
+            .map_err(HarnessError::not_dispatched)?;
         // `/compact` is a prompt the model answers: guarded like a turn.
         if self.shared.agent.require_model {
             self.refuse_on_hold()?;
@@ -7049,7 +7067,7 @@ impl Actor {
         let attribution = {
             let mut turns = self.shared.turns.lock();
             let mut options = self.shared.options.lock();
-            let accepted = self.shared.check_open().and_then(|()| {
+            let accepted = self.shared.check_open().map_err(HarnessError::not_dispatched).and_then(|()| {
                 if turns.busy() || (self.shared.fences_settings() && !turns.mode_edits.is_empty()) {
                     Err(HarnessError::Busy)
                 } else if !self.compact_available {
@@ -7076,16 +7094,13 @@ impl Actor {
             let sequence = turns.next_sequence;
             if let Err(error) = self.refused.publish_start(sequence, || {
                 options.check_prompt_pair(self.shared.agent.require_model)?;
-                self.shared
-                    .publish_prompt(sequence, sequence, prompt, deadline)
+                self.shared.publish_first(sequence, prompt, deadline)
             }) {
                 let _ = reply.send(Err(error));
                 return Flow::Continue;
             }
             self.shared.turn_reserved.store(true, Ordering::Release);
             turns.begin(true);
-            self.shared.reopen_permission_scope();
-            self.shared.resume_forms();
             self.compact_deadline = Some(Instant::now() + self.tuning.compact_timeout);
             let _ = reply.send(Ok(()));
             options.capture_turn(turn)
@@ -7112,8 +7127,7 @@ impl Actor {
             tracing::error!("start_turn while a turn is active; ignoring");
             return Flow::Continue;
         }
-        // The handle sent the prompt right after queueing this (see
-        // `Cmd::StartTurn`): nothing the agent answers is handled before it.
+        // The actor starts the turn before it handles the agent's first reply.
         self.norm.flush_text(&mut self.out);
         self.usage_attribution = attribution;
         self.norm.begin_turn(turn, echo);
