@@ -1481,24 +1481,22 @@ fn gated(driver: &Arc<GatedResume>) -> DriverRegistry {
 async fn scheduled_compact_steers_keep_preflight_and_compaction_paths_separate() {
     let (home, cwd) = (TempDir::new().unwrap(), TempDir::new().unwrap());
     let clock = ManualClock::new(T0);
+    let release = Arc::new(tokio::sync::Notify::new());
     let driver = FakeDriver::new(FakeConfig {
-        chunks: 32,
-        interval: Duration::from_millis(20),
         preflight_compact: true,
         steer: true,
-        compact_delay: Duration::from_millis(5_000),
         ..FakeConfig::default()
     });
     let kernel = open_with(
         home.path(),
         Arc::clone(&clock),
-        DriverRegistry::new().with(Arc::new(driver)),
+        crate::endpoints::compaction_gated_fake(driver, Arc::clone(&release)),
     )
     .await;
     let id = session(&kernel, cwd.path()).await;
     let first = kernel
         .sessions
-        .send_turn(&RequestCtx::internal(), id, TurnInput::text("hello"))
+        .send_turn(&RequestCtx::internal(), id, TurnInput::text("!wait"))
         .await
         .expect("first turn starts");
 
@@ -1567,6 +1565,7 @@ async fn scheduled_compact_steers_keep_preflight_and_compaction_paths_separate()
     assert_eq!(error.code, "conflict", "{error:?}");
     assert!(error.message.contains("compacting"), "{error:?}");
 
+    release.notify_one();
     crate::wait::turn_ended(&kernel, id, compact_turn).await;
     kernel.shutdown().await;
 }
