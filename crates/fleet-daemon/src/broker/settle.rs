@@ -47,7 +47,7 @@ pub(super) const DAEMON_RESTARTED: &str = "daemon_restarted";
 const RECOVERY_PAGE: u32 = 2_000;
 const UNREAD_PAGE: u32 = fleet_store::MAX_PAGE_LIMIT;
 // Restores a wait of at most this many entries.
-const WAIT_ENTRY_LIMIT: usize = 1_024;
+const WAIT_ENTRY_LIMIT: u32 = 1_024;
 const REPORT_REOPEN_READ_BUDGET: Duration = Duration::from_secs(5);
 const REPORT_READ_RETRY_MIN: Duration = Duration::from_millis(100);
 const REPORT_READ_RETRY_MAX: Duration = Duration::from_secs(2);
@@ -1780,8 +1780,17 @@ impl Inner {
         let deadline = Instant::now() + STARTUP_WAKE_BUDGET;
         let store = &self.deps.store;
         let mut cursor = None;
-        loop {
-            let read = store.read(move |conn| active_generation_ids(conn, cursor, 128));
+        let mut deferred = std::collections::BTreeMap::<_, Vec<GenerationId>>::new();
+        let mut scanning = true;
+        while Instant::now() < deadline {
+            let read = async {
+                if !scanning {
+                    return Ok(deferred.pop_last().map_or_else(Vec::new, |(_, keys)| keys));
+                }
+                store
+                    .read(move |conn| active_generation_ids(conn, cursor, 128))
+                    .await
+            };
             let page = match timeout_at(deadline, read).await {
                 Ok(Ok(page)) => page,
                 Ok(Err(error)) if Instant::now() < deadline => {
@@ -1796,13 +1805,18 @@ impl Inner {
                 }
             };
             let Some(last) = page.last().copied() else {
+                if scanning && !deferred.is_empty() {
+                    scanning = false;
+                    continue;
+                }
                 return;
             };
             cursor = Some(last);
             for id in page.into_iter().rev() {
                 let limit = deadline.min(Instant::now() + REPORT_REOPEN_READ_BUDGET);
                 match timeout_at(limit, self.restore_wait(id, limit)).await {
-                    Ok(Ok(())) => {}
+                    Ok(Ok(Some(depth))) if scanning => deferred.entry(depth).or_default().push(id),
+                    Ok(Ok(_)) => {}
                     Ok(Err(error)) => {
                         tracing::warn!(session = %id.child, %error, "skipping a wait");
                     }
@@ -1819,12 +1833,12 @@ impl Inner {
         self: &Arc<Self>,
         id: GenerationId,
         limit: tokio::time::Instant,
-    ) -> ServiceResult<()> {
+    ) -> ServiceResult<Option<u16>> {
         use fleet_store::{
             StoreError, acp_lifecycle,
             broker_delivery::{
-                GenerationState, OwnerSnapshot, active_generation_ids, count_active_children,
-                cutover, generation,
+                GenerationState, OwnerSnapshot, active_child_count, active_generation_ids, cutover,
+                generation,
             },
         };
 
@@ -1887,8 +1901,9 @@ impl Inner {
             let mut children = Vec::new();
             let mut reports = Vec::new();
             let mut unread_count = 0;
+            let active = active_child_count(&db, child, WAIT_ENTRY_LIMIT + 1)? as usize;
             for notices in [false, true] {
-                if !notices && count_active_children(&db, child)? == 0 {
+                if !notices && active == 0 {
                     continue;
                 }
                 let mut cursor = Some(GenerationId {
@@ -1915,7 +1930,7 @@ impl Inner {
                     if !notices {
                         children.extend(keys.iter().take_while(|key| key.parent == child).copied());
                     }
-                    if unread_count.max(children.len()) > WAIT_ENTRY_LIMIT {
+                    if unread_count.max(active) > WAIT_ENTRY_LIMIT as usize {
                         return Err(StoreError::Exhausted("wait entry limit exceeded".into()));
                     }
                     cursor = keys.last().copied().filter(|key| key.parent == child);
@@ -1924,15 +1939,18 @@ impl Inner {
                     }
                 }
             }
+            if active != children.len() {
+                return Ok(None);
+            }
             Ok(Some((row, gen_row.record, proof, children, reports)))
         });
         let Some((row, mut record, proof, children, reports)) = load.await? else {
-            return Ok(());
+            return Ok(None);
         };
         if writer.is_none()
-            && !(row.state == SessionState::Parked && sessions.can_restore_wait(&row))
+            && !(row.state == SessionState::Parked && sessions.can_restore_wait(&row).await?)
         {
-            return Ok(());
+            return Ok(None);
         }
         self.ensure_tree(record.root)
             .await
@@ -1950,15 +1968,17 @@ impl Inner {
                 && (writer != proof.key.life.map(|life| (proof.key.incarnation, life))
                     || sessions.writer_life(child) != writer
                     || sessions.activity(child) != crate::sessions::Activity::Free))
-            || children.iter().any(|id: &GenerationId| {
-                state
-                    .runs
-                    .get(&id.child)
-                    .map(|run| GenerationId::from(&run.rec))
-                    != Some(*id)
-            })
         {
-            return Ok(());
+            return Ok(None);
+        }
+        if children.iter().any(|id: &GenerationId| {
+            state
+                .runs
+                .get(&id.child)
+                .map(|run| GenerationId::from(&run.rec))
+                != Some(*id)
+        }) {
+            return Ok(Some(record.depth));
         }
         record.phase = DelegationPhase::Idle;
         record.status = DelegationStatus::Running;
@@ -1987,7 +2007,7 @@ impl Inner {
         drop(state);
         self.repin(id.parent);
         self.repin(id.child);
-        Ok(())
+        Ok(None)
     }
 
     pub(super) async fn seed_cutover_wakes(self: &Arc<Self>) -> ServiceResult<()> {

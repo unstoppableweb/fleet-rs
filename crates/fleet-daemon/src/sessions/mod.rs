@@ -260,10 +260,14 @@ impl SessionManager {
         self.env.claim_cold(id, "retry the wait lookup").await
     }
 
-    pub(crate) fn can_restore_wait(&self, session: &Session) -> bool {
+    pub(crate) async fn can_restore_wait(&self, session: &Session) -> ServiceResult<bool> {
         let env = &self.env;
-        env.resume_blocker(session).is_none()
-            && env.check_recovery_harness(session, Some(false)).is_ok()
+        if env.resume_blocker(session).is_some() {
+            return Ok(false);
+        }
+        env.check_recovery_harness(session, None)?;
+        ops::cwd_exists(session, false).await?;
+        Ok(true)
     }
 
     pub(crate) fn attachment_store(&self) -> &crate::attachments::Attachments {

@@ -144,6 +144,11 @@ fn active_ids_page_without_reading_the_payload() {
     }
     let excluded = ids.remove(1);
     conn.execute("INSERT INTO broker_delivery_cutover_dispositions(child_id,parent_id,generation,disposition) VALUES (?1,?2,1,'storage_error')", params![excluded.child.as_bytes(), parent.as_bytes()]).unwrap();
+    assert_eq!(active_child_count(&conn, parent, 3).unwrap(), 3);
+    assert_eq!(
+        active_child_count(&conn, parent, u32::MAX).unwrap(),
+        MAX_PAGE_LIMIT + 2
+    );
     assert!(generation(&conn, ids[0]).is_err());
     assert_eq!(
         generation(&conn, ids[1]).unwrap().unwrap().record.child,

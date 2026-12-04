@@ -672,6 +672,16 @@ pub fn active_generation_ids(
         .collect::<rusqlite::Result<_>>()?)
 }
 
+/// Counts active children up to the limit, including marked children.
+pub fn active_child_count(conn: &Connection, parent: SessionId, limit: u32) -> Result<u32> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT count(*) FROM (SELECT 1 FROM broker_delivery_generations
+             WHERE parent_id = ?1 AND state = 'active' LIMIT ?2)",
+        )?
+        .query_row(params![parent.as_bytes(), limit], |row| row.get(0))?)
+}
+
 /// Lists only unaccepted reports of a visible parent after activation.
 pub fn unread(
     conn: &Connection,

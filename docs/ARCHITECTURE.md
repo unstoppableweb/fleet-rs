@@ -9035,8 +9035,8 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     delegates is still running)`). The count is read with the batch it ends:
     a delegate that settles while the notice is sent is still counted. A zero
     count describes active work, not reports outside the batch.
-  - *Daemon restarts.* A shutdown parks the delegate (resumable) and leaves its
-    delegation `running`; the next start settles it `stopped` /
+  - *Daemon restarts.* For interrupted work, a shutdown parks the delegate
+    (resumable) and leaves its delegation `running`; the next start settles it `stopped` /
     `daemon_restarted` with `notified: false` (a crash lands in the same
     place). The parent's next turn is prefixed with a notice that says so
     ("The daemon restarted; N delegates were interrupted before they
@@ -9323,7 +9323,9 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     that commits while the parent is opening joins the batch for delivery
     once the actor can accept it. Keep normal reopen and person holds. If
     shutdown interrupts acceptance, the reports stay durably unread for the
-    next open. Startup does not reconstruct a cold parked receiver's wait.
+    next open. For an active wait, startup can restore the exact wait of a
+    resumable receiver. This keeps the same generation for the next input.
+    Restore does not accept a report.
 
     An orphan recheck can commit its proof and enqueue a report at startup,
     but cannot dispatch a notice before release. Kernel open binds the Codex

@@ -226,6 +226,131 @@ pub(super) mod resumable_wait {
     }
 
     #[tokio::test]
+    async fn a_parked_antigravity_wait_uses_the_saved_receiver() {
+        let mut rig = Rig::new().await;
+        enable_cutover(&rig).await;
+        rig.probe.antigravity.store(true, Ordering::Relaxed);
+        let root = rig.root().await;
+        let mut receivers = Vec::new();
+        for missing_cwd in [false, true] {
+            let parent = rig.delegate(root, "fake:chunks=1,steer=1", "!wait").await;
+            start_background(&rig, parent).await;
+            rig.end_person_send_wait(parent).await;
+            rig.kernel.sessions.park(parent).await.unwrap();
+            let mut saved = rig.kernel.sessions.get(parent).await.unwrap();
+            assert!(saved.native.id.is_some());
+            if missing_cwd {
+                saved.cwd = rig.home.join("absent-directory");
+            } else {
+                saved.harness = HarnessRef {
+                    kind: HarnessKind::Acp,
+                    agent: Some("antigravity".into()),
+                };
+            }
+            rig.kernel
+                .deps
+                .store
+                .write(fleet_store::WriteCmd::UpsertSession(saved))
+                .await
+                .unwrap();
+            receivers.push(parent);
+        }
+        rig.restart().await;
+        let restored: Vec<_> = receivers
+            .iter()
+            .map(|id| rig.inner().state.lock().runs.contains_key(id))
+            .collect();
+        assert_eq!(restored, [true, false]);
+        rig.kernel.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_parent_wait_can_follow_a_child_on_the_next_page() {
+        use fleet_store::broker_delivery::{Write, active_generation_ids};
+        let mut rig = Rig::new().await;
+        enable_cutover(&rig).await;
+        let root = rig.root().await;
+        let parent = rig.delegate(root, "fake:chunks=1,steer=1", "!wait").await;
+        let child = start_background(&rig, parent).await;
+        rig.end_person_send_wait(parent).await;
+        rig.kernel.sessions.park(parent).await.unwrap();
+        let template = record(&rig, root, parent).await;
+        PROBE
+            .scope(
+                Arc::new(Probe {
+                    skip: Some(child),
+                    ..Default::default()
+                }),
+                rig.restart(),
+            )
+            .await;
+        assert!(!rig.inner().state.lock().runs.contains_key(&parent));
+        assert!(!rig.inner().state.lock().runs.contains_key(&child));
+        let session = rig.kernel.sessions.get(parent).await.unwrap();
+        let filler = (0..127)
+            .flat_map(|_| {
+                let mut row = template.clone();
+                row.child = SessionId::new();
+                let mut saved = session.clone();
+                saved.id = row.child;
+                saved.state = SessionState::Stopped;
+                saved.native.id = None;
+                [
+                    fleet_store::WriteCmd::UpsertSession(saved),
+                    fleet_store::WriteCmd::BrokerDelivery(Box::new(Write::Start(row))),
+                ]
+            })
+            .collect();
+        rig.kernel
+            .deps
+            .store
+            .write(fleet_store::WriteCmd::Batch(filler))
+            .await
+            .unwrap();
+        rig.kernel
+            .deps
+            .store
+            .read(move |conn| {
+                let page = active_generation_ids(conn, None, 128)?;
+                assert!(page.iter().any(|id| id.child == parent));
+                assert_eq!(
+                    active_generation_ids(conn, page.last().copied(), 128)?[0].child,
+                    child
+                );
+                Ok(())
+            })
+            .await
+            .unwrap();
+        rig.inner().restore_waits().await;
+        assert!(rig.inner().state.lock().runs.contains_key(&child));
+        assert!(rig.inner().state.lock().runs.contains_key(&parent));
+        rig.kernel.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_parent_wait_counts_a_marked_active_child() {
+        let mut rig = Rig::new().await;
+        enable_cutover(&rig).await;
+        let root = rig.root().await;
+        let parent = rig.delegate(root, "fake:chunks=1,steer=1", "!wait").await;
+        let child = start_background(&rig, parent).await;
+        let control = start_background(&rig, root).await;
+        rig.end_person_send_wait(parent).await;
+        rig.kernel.sessions.park(parent).await.unwrap();
+        let db = rusqlite::Connection::open(Paths::new(&rig.home).db).unwrap();
+        assert_eq!(db.execute(
+            "INSERT INTO broker_delivery_cutover_dispositions (parent_id, child_id, generation, disposition)
+             SELECT parent_id, child_id, generation, 'storage_error' FROM broker_delivery_generations
+             WHERE child_id = ?1 AND state = 'active'", [child.as_bytes()],
+        ).unwrap(), 1);
+        rig.restart().await;
+        assert!(rig.inner().state.lock().runs.contains_key(&control));
+        assert!(!rig.inner().state.lock().runs.contains_key(&child));
+        assert!(!rig.inner().state.lock().runs.contains_key(&parent));
+        rig.kernel.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn a_restored_parent_accounts_for_its_active_children() {
         let mut rig = Rig::new().await;
         enable_cutover(&rig).await;
@@ -1790,6 +1915,7 @@ struct Rig {
 /// background clears and follow-up turns independently of user messages.
 #[derive(Debug, Default)]
 struct ControlledFake {
+    antigravity: std::sync::atomic::AtomicBool,
     driver: FakeDriver,
     sinks: Mutex<HashMap<SessionId, EventSink>>,
     fail_open: Mutex<Option<SessionId>>,
@@ -1957,6 +2083,18 @@ struct ControlledKind(Arc<ControlledFake>, HarnessKind);
 
 #[async_trait]
 impl HarnessDriver for ControlledKind {
+    fn agents(&self) -> Vec<fleet_harness::AgentInfo> {
+        if self.1 == HarnessKind::Acp && self.0.antigravity.load(Ordering::Relaxed) {
+            vec![fleet_harness::AgentInfo {
+                id: "antigravity".into(),
+                display_name: "Antigravity".into(),
+                unavailable_reason: None,
+                antigravity_preset: None,
+            }]
+        } else {
+            Vec::new()
+        }
+    }
     fn kind(&self) -> HarnessKind {
         self.1
     }
@@ -2027,7 +2165,7 @@ async fn open_kernel_with_policy(
         Arc::clone(&probe),
         HarnessKind::Codex,
     )));
-    let drivers = if antigravity_delegates {
+    let drivers = if antigravity_delegates && !probe.antigravity.load(Ordering::Relaxed) {
         drivers
     } else {
         drivers.with(Arc::new(ControlledKind(
