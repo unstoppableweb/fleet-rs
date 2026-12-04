@@ -12,11 +12,14 @@
 //!   session. A read holds its place until the daemon answers or its epoch
 //!   ends. A read's result is applied before the next queued read starts.
 //! - At most 4 reads per turn phase: the first read and [`RETRIES`].
+//! - Each read of an unnamed turn counts when it starts, also when its result is discarded.
 //! - A read that is still in flight after [`READ_WATCHDOG`] ends the epoch; the
 //!   mirror then reconnects and the new epoch frees every place.
 //! - A question prompt is served only from a read whose row generation and view
 //!   are current, and it is cleared when its question closes or a reload starts.
 //! - A result from an old view or epoch is discarded.
+//! - A read that ends while a reload runs is discarded; the install reads again.
+//! - Question text is clipped per session, and all sessions together hold at most 2 MiB of it; a session over that total shows no questions.
 //! - A snapshot never starts a read. Only the events in the table do.
 
 use std::{
@@ -39,6 +42,7 @@ const READS: usize = 32;
 const READ_WATCHDOG: Duration = Duration::from_secs(60);
 /// The latest a stale push that waits for a read goes out after its change.
 const PUSH_WAIT: Duration = Duration::from_secs(5);
+const QUESTION_BYTES: usize = 2 * 1024 * 1024;
 /// The waits before the next read of a turn that no read has named: with the
 /// first read, at most 4 reads per turn phase.
 const RETRIES: [Duration; 3] = [
@@ -63,11 +67,13 @@ pub(crate) struct Row {
 pub(crate) struct Found {
     running: Option<(TurnId, Option<ItemId>)>,
     last: Option<(TurnId, Option<ItemId>)>,
+    question_count: usize,
     questions: Vec<serde_json::Value>,
 }
 
 impl Found {
     pub(crate) fn of(detail: &SessionDetail) -> Self {
+        let (question_count, questions) = projection::question_states(&detail.pending_approvals);
         Self {
             running: projection::running(&detail.session.state)
                 .map(|turn| (turn, detail.running_turn_user_item)),
@@ -76,20 +82,18 @@ impl Found {
                 .last_turn
                 .as_ref()
                 .map(|last| (last.turn, detail.last_turn_user_item)),
-            questions: detail
-                .pending_approvals
-                .iter()
-                .filter_map(projection::question_state)
-                .collect(),
+            question_count,
+            questions,
         }
     }
 }
 
-/// Names one read: the connection epoch and the view it started in.
+/// Names one read in the connection epoch and view where it starts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct ReadId {
     epoch: u64,
     view: u64,
+    seq: u64,
 }
 
 pub(crate) enum Event {
@@ -148,6 +152,13 @@ struct Inflight {
     ignore: bool,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct Questions {
+    row_gen: u64,
+    bytes: usize,
+    values: Vec<serde_json::Value>,
+}
+
 #[derive(Debug, Default)]
 struct Session {
     /// `None` once the session left the view (`Gone`). Such an entry is kept
@@ -156,7 +167,7 @@ struct Session {
     row_gen: u64,
     turn: Option<Turn>,
     last_ended: Option<(TurnId, Item)>,
-    questions: Option<(u64, Vec<serde_json::Value>)>,
+    questions: Option<Questions>,
     inflight: Option<Inflight>,
     again: bool,
     queued: bool,
@@ -169,6 +180,15 @@ impl Session {
         self.turn.is_some_and(|turn| turn.item == Item::Unknown)
     }
 
+    fn give_up_if_spent(&mut self) {
+        if let Some(turn) = &mut self.turn
+            && turn.item == Item::Unknown
+            && usize::from(turn.tries) > RETRIES.len()
+        {
+            turn.item = Item::GaveUp;
+        }
+    }
+
     fn needs_read(&self) -> bool {
         self.row.is_some_and(|row| {
             self.again
@@ -177,7 +197,7 @@ impl Session {
                     && self
                         .questions
                         .as_ref()
-                        .is_none_or(|(row_gen, _)| *row_gen != self.row_gen))
+                        .is_none_or(|questions| questions.row_gen != self.row_gen))
         })
     }
 }
@@ -196,6 +216,8 @@ pub(crate) struct SessionDetailState {
     sessions: HashMap<SessionId, Session>,
     epoch: u64,
     view: u64,
+    seq: u64,
+    reloading: bool,
     /// Reads in flight in this epoch: at most [`READS`].
     reads: usize,
     queue: VecDeque<SessionId>,
@@ -229,6 +251,7 @@ pub(crate) fn step(state: &mut SessionDetailState, event: Event, now: Instant) -
         Event::Done(id, read, found) => state.done(id, read, found, now, &mut out),
         Event::Tick => state.tick(now, &mut out),
         Event::ReloadStart => {
+            state.reloading = true;
             for session in state.sessions.values_mut() {
                 session.questions = None;
             }
@@ -246,10 +269,13 @@ pub(crate) fn step(state: &mut SessionDetailState, event: Event, now: Instant) -
             for (id, row) in rows {
                 state.row(id, row, now, &mut out);
             }
+            state.reloading = false;
             state.read_needed(now, &mut out);
+            state.pump(now, &mut out);
         }
         Event::NewEpoch => {
             state.epoch += 1;
+            state.reloading = false;
             state.reads = 0;
             state.queue.clear();
             state.sessions.retain(|_, session| session.row.is_some());
@@ -257,6 +283,7 @@ pub(crate) fn step(state: &mut SessionDetailState, event: Event, now: Instant) -
                 session.inflight = None;
                 session.queued = false;
                 session.again = false;
+                session.give_up_if_spent();
             }
             let ids: Vec<SessionId> = state
                 .sessions
@@ -297,9 +324,9 @@ impl SessionDetailState {
                     session
                         .questions
                         .as_ref()
-                        .filter(|(row_gen, _)| *row_gen == session.row_gen)
+                        .filter(|questions| questions.row_gen == session.row_gen)
                 })
-                .map_or(&[], |(_, questions)| questions.as_slice()),
+                .map_or(&[], |questions| questions.values.as_slice()),
             last: session
                 .and_then(|session| session.last_ended)
                 .and_then(|(turn, item)| Some((turn, known(item)?))),
@@ -319,7 +346,14 @@ impl SessionDetailState {
         // never saw run (a load, or a turn that ran while no one watched).
         let ended = match session.turn {
             Some(turn) if turn.running && row.running != Some(turn.id) => {
-                Some((turn.id, turn.item))
+                if let Some(last) = row
+                    .last
+                    .filter(|last| row.running.is_none() && *last != turn.id)
+                {
+                    Some((last, Item::Unknown))
+                } else {
+                    Some((turn.id, turn.item))
+                }
             }
             _ => row
                 .last
@@ -419,9 +453,9 @@ impl SessionDetailState {
         self.reads -= 1;
         if session.row.is_none() {
             self.sessions.remove(&id);
-        } else if inflight.ignore || read.view != self.view {
-            // From an old view: discarded, also when `row_gen` matches.
-            if session.needs_read() {
+        } else if self.reloading || inflight.ignore || read.view != self.view {
+            session.give_up_if_spent();
+            if !self.reloading && session.needs_read() {
                 session.again = false;
                 self.request(id, now, out);
             }
@@ -429,6 +463,30 @@ impl SessionDetailState {
             self.apply(id, inflight.row_gen, found, now, out);
         }
         self.pump(now, out);
+    }
+
+    fn question_bytes(&self, id: SessionId, started: u64, found: &Found) -> Option<usize> {
+        let session = self.sessions.get(&id)?;
+        if started != session.row_gen
+            || usize::try_from(session.row?.questions).ok()? != found.question_count
+        {
+            return None;
+        }
+        if found.questions.is_empty() {
+            return Some(0);
+        }
+        let bytes = serde_json::to_vec(&found.questions).ok()?.len();
+        let stored: usize = self
+            .sessions
+            .iter()
+            .filter(|(other, _)| **other != id)
+            .filter_map(|(_, session)| session.questions.as_ref().map(|questions| questions.bytes))
+            .sum();
+        Some(if bytes + stored <= QUESTION_BYTES {
+            bytes
+        } else {
+            0
+        })
     }
 
     /// Applies a current read's result. It runs before the next queued read
@@ -441,6 +499,9 @@ impl SessionDetailState {
         now: Instant,
         out: &mut Vec<Action>,
     ) {
+        let bytes = found
+            .as_ref()
+            .and_then(|found| self.question_bytes(id, started, found));
         let Some(session) = self.sessions.get_mut(&id) else {
             return;
         };
@@ -465,13 +526,17 @@ impl SessionDetailState {
                     push = true;
                 }
             }
-            if started == session.row_gen
-                && session.row.is_some_and(|row| {
-                    usize::try_from(row.questions).is_ok_and(|count| count == found.questions.len())
-                })
-            {
+            if let Some(bytes) = bytes {
                 // A retry that finds the same questions shows nothing new.
-                let questions = Some((started, found.questions));
+                let questions = Some(Questions {
+                    row_gen: started,
+                    bytes,
+                    values: if bytes > 0 {
+                        found.questions
+                    } else {
+                        Vec::new()
+                    },
+                });
                 push |= session.questions != questions;
                 session.questions = questions;
             }
@@ -480,18 +545,15 @@ impl SessionDetailState {
                 push = true;
             }
         }
-        if let Some(turn) = &mut session.turn
+        session.give_up_if_spent();
+        if let Some(turn) = session.turn
             && turn.item == Item::Unknown
+            && let Some(attempt) = turn.tries.checked_sub(1)
         {
-            if let Some(wait) = RETRIES.get(usize::from(turn.tries)) {
-                turn.tries += 1;
-                let at = now + *wait;
-                session.retry_at = Some(at);
-                self.timers.push(Reverse((at, id, Timer::Retry)));
-                out.push(Action::Timer);
-            } else {
-                turn.item = Item::GaveUp;
-            }
+            let at = now + RETRIES[usize::from(attempt)];
+            session.retry_at = Some(at);
+            self.timers.push(Reverse((at, id, Timer::Retry)));
+            out.push(Action::Timer);
         }
         if session.again {
             session.again = false;
@@ -549,25 +611,33 @@ impl SessionDetailState {
         };
         if session.inflight.is_some() {
             session.again = true;
-        } else if !session.queued {
-            if self.reads < READS {
-                self.start(id, now, out);
-            } else {
+        } else if !self.reloading {
+            if !session.queued {
                 session.queued = true;
                 self.queue.push_back(id);
             }
+            self.pump(now, out);
         }
     }
 
     fn start(&mut self, id: SessionId, now: Instant, out: &mut Vec<Action>) {
-        let read = ReadId {
-            epoch: self.epoch,
-            view: self.view,
-        };
         let Some(session) = self.sessions.get_mut(&id) else {
             return;
         };
+        let read = ReadId {
+            epoch: self.epoch,
+            view: self.view,
+            seq: self.seq,
+        };
+        self.seq += 1;
+        if let Some(turn) = &mut session.turn
+            && turn.item == Item::Unknown
+        {
+            turn.tries += 1;
+        }
+        session.retry_at = None;
         session.queued = false;
+        session.again = false;
         session.inflight = Some(Inflight {
             read,
             row_gen: session.row_gen,
@@ -581,6 +651,9 @@ impl SessionDetailState {
 
     /// Starts queued reads while places are free.
     fn pump(&mut self, now: Instant, out: &mut Vec<Action>) {
+        if self.reloading {
+            return;
+        }
         while self.reads < READS
             && let Some(id) = self.queue.pop_front()
         {
@@ -722,11 +795,17 @@ mod tests {
         Found {
             running,
             last,
+            question_count: questions,
             questions: (0..questions).map(|n| json!({"requestId": n})).collect(),
         }
     }
 
-    const FIRST: ReadId = ReadId { epoch: 0, view: 0 };
+    const FIRST: ReadId = ReadId {
+        epoch: 0,
+        view: 0,
+        seq: 0,
+    };
+    const SECOND: ReadId = ReadId { seq: 1, ..FIRST };
 
     #[test]
     fn row_a_new_running_turn_reads_and_owes_its_push() {
@@ -743,11 +822,11 @@ mod tests {
             Some(Turn {
                 id: turn,
                 item: Item::Unknown,
-                tries: 0,
+                tries: 1,
                 running: true
             })
         );
-        assert_eq!(session.owed, Some(rig.now + PUSH_WAIT));
+        assert_eq!(session.owed, Some(rig.now + Duration::from_secs(5)));
     }
 
     #[test]
@@ -757,12 +836,12 @@ mod tests {
         rig.row(id, Some(turn), None, 0);
         rig.done(id, FIRST, found(Some((turn, None)), None, 0));
         let actions = rig.row(id, None, Some(turn), 0);
-        assert_eq!(actions, [Action::Read(id, FIRST), Action::Timer]);
+        assert_eq!(actions, [Action::Read(id, SECOND), Action::Timer]);
         let session = rig.session(id);
         assert_eq!(session.last_ended, Some((turn, Item::Unknown)));
         assert_eq!(
             session.turn.map(|turn| (turn.running, turn.tries)),
-            Some((false, 0))
+            Some((false, 1))
         );
     }
 
@@ -778,6 +857,28 @@ mod tests {
     }
 
     #[test]
+    fn row_a_newer_last_turn_than_the_running_one_is_read() {
+        let mut rig = Rig::new();
+        let id = SessionId::new();
+        let (running, last, item) = (TurnId::new(), TurnId::new(), ItemId::new());
+        let read = read_of(&rig.row(id, Some(running), None, 0), id);
+        rig.done(
+            id,
+            read,
+            found(Some((running, Some(ItemId::new()))), None, 0),
+        );
+
+        let actions = rig.row(id, None, Some(last), 0);
+        assert_eq!(reads(&actions), 1, "the newer last turn needs a read");
+        rig.done(
+            id,
+            read_of(&actions, id),
+            found(None, Some((last, Some(item))), 0),
+        );
+        assert_eq!(rig.state.shown(&id).last, Some((last, item)));
+    }
+
+    #[test]
     fn row_a_question_change_clears_the_questions_and_reads() {
         let mut rig = Rig::new();
         let id = SessionId::new();
@@ -790,7 +891,7 @@ mod tests {
         // The same count with a new question: an upsert with a count above
         // 0 clears the questions and reads again.
         let actions = rig.row(id, None, None, 1);
-        assert_eq!(actions, [Action::Read(id, FIRST), Action::Timer]);
+        assert_eq!(actions, [Action::Read(id, SECOND), Action::Timer]);
         assert_eq!(rig.shown(id).0, 0);
         assert!(rig.session(id).questions.is_none());
         // During that read, another change sets `again` and owes no new
@@ -823,7 +924,7 @@ mod tests {
         assert_eq!(rig.shown(id), (1, None, None));
         // A count the read does not match serves no questions.
         rig.row(id, Some(turn), None, 2);
-        rig.done(id, FIRST, found(Some((turn, None)), None, 1));
+        rig.done(id, SECOND, found(Some((turn, None)), None, 1));
         assert_eq!(rig.shown(id).0, 0);
     }
 
@@ -836,7 +937,7 @@ mod tests {
         assert_eq!(rig.step(Event::Install(vec![(id, row)])), [Action::Push]);
         assert!(rig.session(id).again);
         let actions = rig.done(id, FIRST, found(Some((turn, Some(item))), None, 1));
-        let next = ReadId { epoch: 0, view: 1 };
+        let next = ReadId { view: 1, ..SECOND };
         assert_eq!(actions, [Action::Read(id, next)]);
         assert_eq!(
             rig.shown(id),
@@ -852,15 +953,18 @@ mod tests {
     #[test]
     fn row_the_watchdog_ends_the_epoch_and_the_new_epoch_frees_every_place() {
         let mut rig = Rig::new();
-        let ids: Vec<SessionId> = (0..=READS).map(|_| SessionId::new()).collect();
-        for id in &ids {
-            rig.row(*id, Some(TurnId::new()), None, 0);
-        }
+        let started: Vec<_> = (0..=READS)
+            .filter_map(|_| {
+                let id = SessionId::new();
+                let actions = rig.row(id, Some(TurnId::new()), None, 0);
+                (reads(&actions) != 0).then(|| (id, read_of(&actions, id)))
+            })
+            .collect();
         assert_eq!(rig.state.reads, READS);
         assert_eq!(rig.state.queue.len(), 1);
-        // No read answers. Before 60 s nothing ends; at 60 s the epoch ends.
+        // If no read answers, the read deadline ends the epoch.
         assert!(
-            !rig.later(READ_WATCHDOG.saturating_sub(Duration::from_millis(1)))
+            !rig.later(Duration::from_secs(60) - Duration::from_millis(1))
                 .contains(&Action::EndEpoch)
         );
         assert!(
@@ -873,10 +977,31 @@ mod tests {
         assert_eq!(rig.state.reads, READS);
         assert_eq!(rig.state.queue.len(), 1);
         // Reads of the ended epoch that answer late change nothing.
-        for id in &ids {
-            assert_eq!(rig.done(*id, FIRST, None), []);
+        for (id, read) in started {
+            assert_eq!(rig.done(id, read, None), []);
         }
         assert_eq!(rig.state.reads, READS);
+    }
+
+    #[test]
+    fn a_read_has_its_own_deadline() {
+        let mut rig = Rig::new();
+        let id = SessionId::new();
+        let first = read_of(&rig.row(id, None, None, 1), id);
+        rig.later(Duration::from_secs(1));
+        rig.done(id, first, found(None, None, 1));
+        rig.later(Duration::from_secs(1));
+        assert_eq!(reads(&rig.row(id, None, None, 1)), 1);
+
+        assert!(
+            !rig.later(Duration::from_secs(58))
+                .contains(&Action::EndEpoch),
+            "the first read deadline must not end the second read"
+        );
+        assert!(
+            rig.later(Duration::from_secs(2))
+                .contains(&Action::EndEpoch)
+        );
     }
 
     #[test]
@@ -888,9 +1013,9 @@ mod tests {
         let session = rig.session(id);
         assert!(session.questions.is_none());
         assert_eq!(session.turn.map(|turn| turn.tries), Some(1));
-        assert_eq!(rig.later(RETRIES[0]), [Action::Read(id, FIRST)]);
+        assert_eq!(rig.later(RETRIES[0]), [Action::Read(id, SECOND)]);
         assert_eq!(
-            rig.later(PUSH_WAIT.saturating_sub(RETRIES[0])),
+            rig.later(Duration::from_secs(5).saturating_sub(RETRIES[0])),
             [Action::Push]
         );
     }
@@ -904,8 +1029,11 @@ mod tests {
         // A question change starts a read before the retry is due.
         rig.row(id, Some(turn), None, 1);
         assert_eq!(rig.later(RETRIES[0]), []);
-        rig.done(id, FIRST, found(Some((turn, None)), None, 1));
-        assert_eq!(rig.later(RETRIES[1]), [Action::Read(id, FIRST)]);
+        rig.done(id, SECOND, found(Some((turn, None)), None, 1));
+        assert_eq!(
+            rig.later(RETRIES[1]),
+            [Action::Read(id, ReadId { seq: 2, ..FIRST })]
+        );
     }
 
     #[test]
@@ -914,13 +1042,13 @@ mod tests {
         let id = SessionId::new();
         rig.row(id, None, None, 1);
         assert_eq!(
-            rig.later(PUSH_WAIT.saturating_sub(Duration::from_millis(1))),
+            rig.later(Duration::from_secs(5) - Duration::from_millis(1)),
             []
         );
         // A later change does not move the deadline.
         rig.row(id, None, None, 2);
         assert_eq!(rig.later(Duration::from_millis(1)), [Action::Push]);
-        assert_eq!(rig.later(PUSH_WAIT), []);
+        assert_eq!(rig.later(Duration::from_secs(5)), []);
     }
 
     #[test]
@@ -935,11 +1063,12 @@ mod tests {
         // one follows it.
         rig.row(id, None, None, 1);
         let actions = rig.done(id, FIRST, found(None, None, 1));
-        assert_eq!(actions, [Action::Read(id, FIRST)]);
+        let next = ReadId { seq: 2, ..FIRST };
+        assert_eq!(actions, [Action::Read(id, next)]);
         assert_eq!(rig.shown(id).0, 0);
         // Gone again, the end of its read removes it.
         rig.step(Event::Gone(id));
-        assert_eq!(rig.done(id, FIRST, found(None, None, 1)), []);
+        assert_eq!(rig.done(id, next, found(None, None, 1)), []);
         assert!(!rig.state.sessions.contains_key(&id));
         assert_eq!(rig.state.reads, 1);
     }
@@ -957,6 +1086,23 @@ mod tests {
     }
 
     #[test]
+    fn row_a_read_that_ends_during_a_reload_is_discarded() {
+        let mut rig = Rig::new();
+        let id = SessionId::new();
+        let read = read_of(&rig.row(id, None, None, 1), id);
+        rig.step(Event::ReloadStart);
+        let actions = rig.done(id, read, found(None, None, 1));
+        assert_eq!(
+            rig.shown(id).0,
+            0,
+            "the read filled questions during the reload"
+        );
+        assert_eq!(reads(&actions), 0);
+        let row = rig.facts(None, None, 1);
+        assert_eq!(reads(&rig.step(Event::Install(vec![(id, row)]))), 1);
+    }
+
+    #[test]
     fn row_an_install_reads_what_the_new_view_needs_and_drops_the_rest() {
         let mut rig = Rig::new();
         let (named, asking, left) = (SessionId::new(), SessionId::new(), SessionId::new());
@@ -964,7 +1110,7 @@ mod tests {
         rig.row(named, Some(turn), None, 0);
         rig.done(named, FIRST, found(Some((turn, Some(item))), None, 0));
         rig.row(asking, None, None, 1);
-        rig.done(asking, FIRST, found(None, None, 1));
+        rig.done(asking, SECOND, found(None, None, 1));
         rig.row(left, None, None, 0);
         rig.step(Event::ReloadStart);
         let rows = vec![
@@ -978,7 +1124,14 @@ mod tests {
                 .iter()
                 .filter(|action| matches!(action, Action::Read(..)))
                 .collect::<Vec<_>>(),
-            [&Action::Read(asking, ReadId { epoch: 0, view: 1 })]
+            [&Action::Read(
+                asking,
+                ReadId {
+                    view: 1,
+                    seq: 2,
+                    ..FIRST
+                }
+            )]
         );
         assert!(!rig.state.sessions.contains_key(&left));
         assert_eq!(rig.shown(named), (0, None, Some(item)));
@@ -994,11 +1147,11 @@ mod tests {
         rig.row(asking, None, None, 1);
         rig.row(idle, None, None, 0);
         let actions = rig.step(Event::NewEpoch);
-        let epoch = ReadId { epoch: 1, view: 0 };
         assert_eq!(reads(&actions), 2);
-        assert_eq!(read_of(&actions, unnamed), epoch);
-        assert_eq!(read_of(&actions, asking), epoch);
-        assert_eq!(rig.session(unnamed).turn.map(|turn| turn.tries), Some(1));
+        for id in [unnamed, asking] {
+            assert_eq!(read_of(&actions, id).epoch, 1);
+        }
+        assert_eq!(rig.session(unnamed).turn.map(|turn| turn.tries), Some(2));
         assert_eq!(rig.state.reads, 2);
     }
 
@@ -1016,8 +1169,8 @@ mod tests {
             RETRIES[2],
         ] {
             count += reads(&rig.later(wait));
-            if rig.session(id).inflight.is_some() {
-                let actions = rig.done(id, FIRST, found(Some((turn, None)), None, 0));
+            if let Some(inflight) = rig.session(id).inflight {
+                let actions = rig.done(id, inflight.read, found(Some((turn, None)), None, 0));
                 pushes += usize::from(actions.contains(&Action::Push));
             }
         }
@@ -1036,8 +1189,8 @@ mod tests {
             RETRIES[2],
             RETRIES[2],
         ] {
-            if rig.session(id).inflight.is_some() {
-                rig.done(id, FIRST, found(None, Some((turn, None)), 0));
+            if let Some(inflight) = rig.session(id).inflight {
+                rig.done(id, inflight.read, found(None, Some((turn, None)), 0));
             }
             count += reads(&rig.later(wait));
         }
@@ -1058,9 +1211,138 @@ mod tests {
         assert_eq!(started, READS);
         // A read's result is applied before the next queued read starts.
         let actions = rig.done(ids[0], FIRST, found(None, None, 1));
-        assert_eq!(actions[0], Action::Read(ids[0], FIRST), "the again read");
+        assert_eq!(
+            actions[0],
+            Action::Read(ids[32], ReadId { seq: 32, ..FIRST })
+        );
         assert_eq!(rig.state.reads, READS);
         assert_eq!(rig.state.queue.len(), 8);
+    }
+
+    #[test]
+    fn a_follow_up_read_waits_behind_the_queue() {
+        let mut rig = Rig::new();
+        let (id, queued) = (SessionId::new(), SessionId::new());
+        let read = read_of(&rig.row(id, None, None, 1), id);
+        for _ in 1..32 {
+            rig.row(SessionId::new(), None, None, 1);
+        }
+        assert_eq!(reads(&rig.row(queued, None, None, 1)), 0);
+        assert_eq!(reads(&rig.row(id, None, None, 1)), 0);
+        let actions = rig.done(id, read, found(None, None, 1));
+        assert!(
+            matches!(actions.as_slice(), [Action::Read(next, _)] if *next == queued),
+            "the queued session must read before the follow-up: {actions:?}"
+        );
+    }
+
+    #[test]
+    fn reads_are_counted_when_they_start() {
+        let mut rig = Rig::new();
+        let (id, turn) = (SessionId::new(), TurnId::new());
+        let first = read_of(&rig.row(id, Some(turn), None, 0), id);
+        rig.done(id, first, None);
+        let mut actions = rig.later(Duration::from_millis(250));
+        let mut count = 1 + reads(&actions);
+        for _ in 0..3 {
+            let read = read_of(&actions, id);
+            rig.step(Event::ReloadStart);
+            let row = rig.facts(Some(turn), None, 0);
+            count += reads(&rig.step(Event::Install(vec![(id, row)])));
+            actions = rig.done(id, read, None);
+            count += reads(&actions);
+        }
+        assert_eq!(count, 4, "discarded reads must count toward the limit");
+        assert_eq!(rig.session(id).turn.unwrap().item, Item::GaveUp);
+    }
+
+    #[test]
+    fn question_text_is_clipped_and_bounded_in_all() {
+        use fleet_core::{
+            RequestId,
+            event::{ApprovalRequest, ApprovalSubject},
+            question::{Question, QuestionDelivery, QuestionInput, QuestionOption},
+        };
+
+        let mut rig = Rig::new();
+        let (first, second) = (SessionId::new(), SessionId::new());
+        let prompt = "é".repeat(512 * 1024);
+        let label = "é".repeat(101);
+        let question = Question {
+            id: "key".into(),
+            header: label.as_str().into(),
+            prompt,
+            input: QuestionInput::Choice {
+                options: vec![QuestionOption::new(label.as_str()); 9],
+                multi_select: false,
+                other: false,
+            },
+            required: false,
+            secret: false,
+            placeholder: None,
+        };
+        let mut questions = vec![
+            Question {
+                prompt: "short".into(),
+                ..question.clone()
+            };
+            9
+        ];
+        questions[0] = question;
+        let request = ApprovalRequest {
+            id: RequestId::new(),
+            turn: TurnId::new(),
+            item: None,
+            subject: ApprovalSubject::Questions {
+                questions,
+                delivery: QuestionDelivery::Blocking,
+            },
+            options: Vec::new(),
+        };
+        for _ in 0..126 {
+            let filler = SessionId::new();
+            let read = read_of(&rig.row(filler, None, None, 1), filler);
+            rig.done(
+                filler,
+                read,
+                Found {
+                    question_count: 1,
+                    questions: vec![json!({"text": "x".repeat(16_369)})],
+                    ..Found::default()
+                },
+            );
+        }
+        for id in [first, second] {
+            let read = read_of(&rig.row(id, None, None, 1), id);
+            let (question_count, questions) =
+                projection::question_states(std::slice::from_ref(&request));
+            rig.done(
+                id,
+                read,
+                Found {
+                    question_count,
+                    questions,
+                    ..Found::default()
+                },
+            );
+        }
+        let shown = rig.state.shown(&first);
+        let questions = shown.questions[0]["questions"].as_array().unwrap();
+        let options = questions[0]["options"].as_array().unwrap();
+        let chars = |value: &serde_json::Value| value.as_str().unwrap().chars().count();
+        assert_eq!(
+            (
+                questions.len(),
+                chars(&questions[0]["question"]),
+                chars(&questions[0]["header"]),
+                options.len(),
+                chars(&options[0]),
+                rig.shown(second).0
+            ),
+            (8, 2_000, 100, 8, 100, 0),
+            "question text must meet the character, entry and shared byte limits"
+        );
+        assert_eq!(rig.session(second).row.unwrap().questions, 1);
     }
 
     #[test]
@@ -1082,7 +1364,7 @@ mod tests {
         rig.row(id, None, None, 1);
         rig.done(id, FIRST, found(None, None, 1));
         rig.row(id, None, None, 1);
-        rig.done(id, FIRST, None);
+        rig.done(id, SECOND, None);
         assert_eq!(rig.shown(id).0, 0);
     }
 
@@ -1124,9 +1406,9 @@ mod tests {
         // The first read ends: the later change's read follows, and the push
         // waits for it.
         let actions = rig.done(id, FIRST, found(None, None, 1));
-        assert_eq!(actions, [Action::Read(id, FIRST)]);
+        assert_eq!(actions, [Action::Read(id, SECOND)]);
         assert_eq!(rig.shown(id).0, 0);
-        let actions = rig.done(id, FIRST, found(None, None, 2));
+        let actions = rig.done(id, SECOND, found(None, None, 2));
         assert_eq!(actions, [Action::Push]);
         assert_eq!(rig.shown(id).0, 2);
     }
@@ -1174,7 +1456,8 @@ mod tests {
         rig.step(Event::WorktreesGone(trees.to_vec()));
         for id in &ids {
             assert!(rig.session(*id).row.is_none(), "still shown");
-            assert_eq!(rig.done(*id, FIRST, found(None, None, 1)), []);
+            let read = rig.session(*id).inflight.unwrap().read;
+            assert_eq!(rig.done(*id, read, found(None, None, 1)), []);
             assert!(!rig.state.sessions.contains_key(id));
         }
         assert!(rig.state.sessions.contains_key(&kept));

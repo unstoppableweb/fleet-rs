@@ -154,6 +154,7 @@ pub(crate) struct Chat {
     model: Option<String>,
     last_active_at: Timestamp,
     last_turn: Option<LastTurn>,
+    kept: Option<LastTurn>,
     open_questions: u32,
 }
 
@@ -168,7 +169,14 @@ impl Chat {
             model: session.model.as_ref().map(ToString::to_string),
             last_active_at: session.last_active_at,
             last_turn: session.last_turn.clone(),
+            kept: None,
             open_questions: session.open_questions,
+        }
+    }
+
+    pub(crate) fn keep_last_from(&mut self, old: Self) {
+        if self.last_turn.is_none() && self.kept.is_none() && running(&self.state).is_some() {
+            self.kept = old.last_turn.or(old.kept);
         }
     }
 
@@ -211,9 +219,12 @@ pub(crate) fn summary(id: SessionId, project: ProjectId, chat: &Chat, shown: &Sh
     if let Some(model) = &chat.model {
         row["model"] = json!(model);
     }
-    // The row keeps the outcome only while no next turn runs.
     if let Some((turn, item)) = shown.last
-        && let Some(last) = chat.last_turn.as_ref().filter(|last| last.turn == turn)
+        && let Some(last) = chat
+            .last_turn
+            .as_ref()
+            .or(chat.kept.as_ref())
+            .filter(|last| last.turn == turn)
     {
         row["lastTurnEnd"] = json!({"userMessageId": item.to_string(), "outcome": outcome(&last.outcome), "endedAt": iso(last.ended_at)});
     }
@@ -240,34 +251,58 @@ const fn outcome(outcome: &TurnOutcome) -> &'static str {
     }
 }
 
-/// Canopy's `PortalAskUserQuestionState` for a question approval; `None`
-/// for any other approval.
-pub(crate) fn question_state(request: &ApprovalRequest) -> Option<serde_json::Value> {
-    let questions: Vec<serde_json::Value> = match &request.subject {
-        ApprovalSubject::Questions { questions, .. } => questions.iter().map(question).collect(),
-        ApprovalSubject::Question { prompt } => {
-            let options: Vec<&str> = request
-                .options
-                .iter()
-                .map(|option| option.label.as_str())
-                .collect();
-            vec![json!({"question": prompt, "options": options})]
+const QUESTIONS: usize = 8;
+const OPTIONS: usize = 8;
+const PROMPT_CHARS: usize = 2_000;
+const LABEL_CHARS: usize = 100;
+
+/// Counts question approvals and projects the questions that fit the session limit.
+pub(crate) fn question_states(approvals: &[ApprovalRequest]) -> (usize, Vec<serde_json::Value>) {
+    let mut left = QUESTIONS;
+    let mut count = 0;
+    let mut states = Vec::new();
+    for request in approvals {
+        let questions: Vec<_> = match &request.subject {
+            ApprovalSubject::Questions { questions, .. } => {
+                questions.iter().take(left).map(question).collect()
+            }
+            ApprovalSubject::Question { prompt } if left > 0 => {
+                let options: Vec<_> = request
+                    .options
+                    .iter()
+                    .take(OPTIONS)
+                    .map(|option| clip(&option.label, LABEL_CHARS))
+                    .collect();
+                vec![json!({"question": clip(prompt, PROMPT_CHARS), "options": options})]
+            }
+            ApprovalSubject::Question { .. } => Vec::new(),
+            ApprovalSubject::Tool { .. } | ApprovalSubject::Plan { .. } => continue,
+        };
+        count += 1;
+        left -= questions.len();
+        if !questions.is_empty() {
+            states.push(json!({"requestId": request.id.to_string(), "questions": questions, "answered": false}));
         }
-        ApprovalSubject::Tool { .. } | ApprovalSubject::Plan { .. } => return None,
-    };
-    Some(json!({"requestId": request.id.to_string(), "questions": questions, "answered": false}))
+    }
+    (count, states)
+}
+
+fn clip(text: &str, chars: usize) -> &str {
+    text.char_indices()
+        .nth(chars)
+        .map_or(text, |(end, _)| &text[..end])
 }
 
 fn question(question: &Question) -> serde_json::Value {
     let options: Vec<&str> = question
         .options()
         .iter()
-        .map(|option| option.label.as_str())
+        .take(OPTIONS)
+        .map(|option| clip(&option.label, LABEL_CHARS))
         .collect();
-    let mut row =
-        json!({"id": question.id.as_str(), "question": question.prompt, "options": options});
+    let mut row = json!({"id": question.id.as_str(), "question": clip(&question.prompt, PROMPT_CHARS), "options": options});
     if !question.header.is_empty() {
-        row["header"] = json!(question.header.as_str());
+        row["header"] = json!(clip(&question.header, LABEL_CHARS));
     }
     let control = match &question.input {
         QuestionInput::Choice {

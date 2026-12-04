@@ -33,7 +33,7 @@ pub(super) struct Data {
     projects: Vec<Project>,
     trees: Vec<WorktreeEntry>,
     sessions: Vec<Session>,
-    during_load: Option<EventBody>,
+    during_load: Vec<EventBody>,
     /// The user item that started a turn, once the turn is named.
     items: HashMap<TurnId, ItemId>,
     approvals: HashMap<SessionId, Vec<ApprovalRequest>>,
@@ -323,7 +323,7 @@ async fn serve_daemon(
                 };
                 // Row reads; `control.reads` counts the detail reads.
                 if !matches!(request.body, RequestBody::GetSessionDetail { .. }) { calls.fetch_add(1, Ordering::SeqCst); }
-                let mut during_load = None;
+                let mut during_load = Vec::new();
                 let body = match request.body {
                     RequestBody::Subscribe { filter, .. } => {
                         assert!(!filter.topics.sessions && !filter.include_deltas && !filter.include_commands && !filter.include_catalogs);
@@ -337,7 +337,7 @@ async fn serve_daemon(
                         if page.after.is_none() {
                             while control.hold.load(Ordering::SeqCst) { tokio::time::sleep(Duration::from_millis(10)).await; }
                             loads.fetch_add(1, Ordering::SeqCst);
-                            during_load = data.lock().unwrap().during_load.take();
+                            during_load = std::mem::take(&mut data.lock().unwrap().during_load);
                         }
                         ResponseBody::Projects(page_of(&data.lock().unwrap().projects, &page))
                     },
@@ -360,7 +360,7 @@ async fn serve_daemon(
                     _ => panic!("mirror used a method outside its read set"),
                 };
                 if io.send(ServerMessage::Response(Response::ok(request.id, body))).await.is_err() { break; }
-                if let Some(event) = during_load { seq += 1; if io.send(envelope(event, seq)).await.is_err() { break; } }
+                for event in during_load { seq += 1; if io.send(envelope(event, seq)).await.is_err() { return; } }
             },
             event = events.recv(), if subscribed => {
                 let Ok(event) = event else { break; };
@@ -1181,7 +1181,7 @@ async fn pages_every_row_reconciles_removal_during_loading_and_reloads() {
         data.projects.push(project);
         data.trees.push(tree);
     }
-    data.during_load = Some(EventBody::ProjectRemoved { id: removed });
+    data.during_load = vec![EventBody::ProjectRemoved { id: removed }];
     let daemon = Daemon::start(&env, data);
     pair(&env, &controller).await;
     let (rpc, _) = control(&env, &controller, 1022).await;
@@ -1234,6 +1234,47 @@ async fn pages_every_row_reconciles_removal_during_loading_and_reloads() {
     );
     finish(host, controller).await;
     wait(|| daemon.active.load(Ordering::SeqCst) == 0).await;
+}
+
+#[tokio::test]
+async fn turns_buffered_during_a_load_are_replayed_in_order() {
+    let (env, host, controller) = setup().await;
+    let (mut data, mut ended) = one_chat();
+    let (last, running) = (TurnId::new(), TurnId::new());
+    let (last_item, running_item) = (ItemId::new(), ItemId::new());
+    ended.last_turn = Some(LastTurn::new(last, ENDED, &TurnOutcome::Completed));
+    let mut started = ended.clone();
+    started.state = SessionState::Running { turn: running };
+    data.sessions[0] = started.clone();
+    started.last_turn = None;
+    data.during_load = vec![
+        EventBody::SessionUpserted(ended),
+        EventBody::SessionUpserted(started),
+    ];
+    data.items
+        .extend([(last, last_item), (running, running_item)]);
+    let _daemon = Daemon::start(&env, data);
+    pair(&env, &controller).await;
+    let (rpc, _) = browser(&env, &controller).await;
+    let args = json!({"includeChatSummaries": true});
+    poll(&rpc, &args, "no prompt", |summary| {
+        summary["chatTurnGroups"].is_array()
+    })
+    .await;
+    let shell = snapshot(&rpc, args).await;
+    let summary = &shell["chatSummaries"][0];
+    assert_eq!(summary["turnActive"], true);
+    let groups = summary["chatTurnGroups"].as_array().unwrap();
+    assert_eq!(
+        groups.len(),
+        2,
+        "the summary must show the buffered end and start: {groups:?}"
+    );
+    assert_eq!(groups[0]["userMessageId"], last_item.to_string());
+    assert_eq!(groups[0]["complete"], true);
+    assert_eq!(groups[1]["userMessageId"], running_item.to_string());
+    assert_eq!(groups[1]["complete"], false);
+    finish(host, controller).await;
 }
 
 #[tokio::test]

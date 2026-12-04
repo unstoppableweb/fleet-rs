@@ -381,18 +381,28 @@ impl Mirror {
                     None => break,
                 }
             }
+            let rows = view.rows();
+            let mut found = Vec::new();
             for event in buffered {
-                // The install below gives the reader every row at once.
-                view.apply(event, &mut Vec::new());
+                view.apply(event, &mut found);
             }
             {
                 let mut served = lock(&self.state);
-                let rows = view.rows();
+                if let Some(old) = served.view.take() {
+                    for (id, chat) in old.chats {
+                        if let Some(next) = view.chats.get_mut(&id) {
+                            next.keep_last_from(chat);
+                        }
+                    }
+                }
                 served.view = Some(view);
                 // The new view always signals: a read waiting for a view
                 // takes it. A row whose detail needs a read pushes again
                 // when its read ends.
                 read_step(&mut served, reader::Event::Install(rows), asks);
+                for event in found {
+                    read_step(&mut served, event, asks);
+                }
             }
             self.signal();
             loop {
@@ -688,7 +698,8 @@ impl View {
 
     fn session(&mut self, session: &Session) -> bool {
         let mut relevant = false;
-        if let Some(old) = self.chats.remove(&session.id) {
+        let old = self.chats.remove(&session.id);
+        if let Some(old) = &old {
             let (id, old) = (old.worktree, old.activity());
             let counts = self.activity.entry(id).or_default();
             counts.streaming = counts.streaming.saturating_sub(old.streaming);
@@ -703,7 +714,10 @@ impl View {
             && !session.hidden
             && let Some(id) = session.worktree_id
         {
-            let chat = Chat::of(session, id);
+            let mut chat = Chat::of(session, id);
+            if let Some(old) = old {
+                chat.keep_last_from(old);
+            }
             let new = chat.activity();
             let counts = self.activity.entry(id).or_default();
             counts.streaming += new.streaming;
@@ -822,6 +836,47 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_last_turn_end_stays_while_the_next_turn_runs() {
+        use fleet_core::{
+            ItemId, TurnId,
+            event::TurnOutcome,
+            model::{HarnessKind, HarnessRef, LastTurn, PermissionMode, SessionState},
+        };
+        use serde_json::json;
+
+        let (id, tree, project) = (SessionId::new(), WorktreeId::new(), ProjectId::new());
+        let (last, running, item) = (TurnId::new(), TurnId::new(), ItemId::new());
+        let mut row: Session = serde_json::from_value(json!({
+            "id": id, "root": id, "depth": 0, "worktree_id": tree, "cwd": "/",
+            "harness": HarnessRef::new(HarnessKind::Fake), "permission_mode": PermissionMode::Ask,
+            "title": "chat", "state": SessionState::Idle, "created_at": 0, "last_active_at": 0,
+            "last_turn": LastTurn::new(last, Timestamp(1234), &TurnOutcome::Completed),
+        }))
+        .unwrap();
+        let mut view = View::default();
+        view.session(&row);
+        row.state = SessionState::Running { turn: running };
+        row.last_turn = None;
+        view.session(&row);
+
+        let chat = &view.chats[&id];
+        assert_eq!(chat.row().last, None);
+        let shown = reader::Shown {
+            questions: &[],
+            last: Some((last, item)),
+            running: None,
+        };
+        let summary = projection::summary(id, project, chat, &shown).to_json();
+        assert_eq!(
+            summary["lastTurnEnd"],
+            json!({
+                "userMessageId": item.to_string(), "outcome": "completed", "endedAt": "1970-01-01T00:00:01.234Z",
+            }),
+            "the summary must keep the record for the last ended turn"
+        );
+    }
 
     /// Records whether the mirror's lock is held when a push is sent.
     struct Probe {
