@@ -14,7 +14,10 @@ pub(super) fn install_steering_fixture(binary: &Path) {
     std::fs::set_permissions(binary, std::fs::Permissions::from_mode(0o755)).unwrap();
     // Pay macOS's first-exec check before the adapter's initialize deadline.
     let mut command = Command::new(binary);
-    command.arg("__warm_up__").stdin(Stdio::null());
+    command.env_clear().arg("__warm_up__").stdin(Stdio::null());
+    if let Some(path) = std::env::var_os("PATH") {
+        command.env("PATH", path);
+    }
     let mut retries = 10;
     let status = loop {
         match command.status() {
