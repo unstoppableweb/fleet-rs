@@ -269,7 +269,7 @@ impl Supervisor {
         }
         spec.env.apply(&mut cmd);
         #[cfg(unix)]
-        cmd.process_group(0);
+        configure_unix_spawn(&mut cmd);
         #[cfg(windows)]
         cmd.creation_flags(0x0000_0200); // CREATE_NEW_PROCESS_GROUP
 
@@ -486,6 +486,176 @@ async fn run_child(
     // supervisor no longer counts the child as live.
     drop(deregister);
     let _ = tx.send(Some(exit.unwrap_or(Err(io::ErrorKind::Other))));
+}
+
+#[cfg(unix)]
+#[expect(unsafe_code, reason = "set signal dispositions before exec")]
+fn configure_unix_spawn(command: &mut tokio::process::Command) {
+    command.process_group(0);
+    let signals = [libc::SIGHUP, libc::SIGINT, libc::SIGQUIT];
+    // The parent's dispositions are read once, here.
+    let needs_reset = signals.into_iter().any(|signal| {
+        let mut action = std::mem::MaybeUninit::<libc::sigaction>::uninit();
+        // SAFETY: The output pointer is valid and read only after sigaction succeeds.
+        unsafe {
+            libc::sigaction(signal, std::ptr::null(), action.as_mut_ptr()) != 0
+                || action.assume_init().sa_sigaction == libc::SIG_IGN
+        }
+    });
+    if !needs_reset {
+        return;
+    }
+    // SAFETY: The hook calls only `reset_ignored_dispositions`, which uses
+    // stack data and async-signal-safe libc functions.
+    unsafe {
+        command.pre_exec(move || reset_ignored_dispositions(signals));
+    }
+}
+
+/// Sets the default disposition for each of `signals` that is ignored. A
+/// signal with a handler is left as it is: exec clears a handler. It calls
+/// only `sigemptyset` and `sigaction`, so it allocates nothing and is safe to
+/// run between fork and exec.
+///
+/// # Errors
+///
+/// The operating system error of the first failing call.
+#[cfg(unix)]
+#[expect(unsafe_code, reason = "query and set signal dispositions")]
+fn reset_ignored_dispositions(signals: [libc::c_int; 3]) -> io::Result<()> {
+    for signal in signals {
+        // SAFETY: Every pointer refers to a local that outlives the call, and
+        // `current` is zeroed before sigaction fills it.
+        unsafe {
+            let mut current: libc::sigaction = std::mem::zeroed();
+            if libc::sigaction(signal, std::ptr::null(), &raw mut current) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if current.sa_sigaction != libc::SIG_IGN {
+                continue;
+            }
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = libc::SIG_DFL;
+            if libc::sigemptyset(&raw mut action.sa_mask) != 0
+                || libc::sigaction(signal, &raw const action, std::ptr::null_mut()) != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod spawn_tests {
+    use super::{configure_unix_spawn, reset_ignored_dispositions};
+    use std::mem::MaybeUninit;
+    use std::process::Command;
+    use std::ptr;
+
+    #[expect(unsafe_code, reason = "read signal dispositions with sigaction")]
+    fn assert_dispositions(expected: libc::sighandler_t) {
+        for signal in [libc::SIGHUP, libc::SIGINT, libc::SIGQUIT] {
+            let mut action = MaybeUninit::<libc::sigaction>::uninit();
+            // SAFETY: The output pointer is valid. A null input reads the disposition.
+            let status = unsafe { libc::sigaction(signal, ptr::null(), action.as_mut_ptr()) };
+            assert_eq!(status, 0, "read signal {signal}");
+            // SAFETY: sigaction initialized the output on success.
+            let disposition = unsafe { action.assume_init() }.sa_sigaction;
+            assert_eq!(disposition, expected, "signal {signal}");
+        }
+    }
+
+    extern "C" fn caught(_signal: libc::c_int) {}
+
+    #[expect(unsafe_code, reason = "set a signal disposition with sigaction")]
+    fn set_disposition(signal: libc::c_int, disposition: libc::sighandler_t) {
+        // SAFETY: The action is zeroed and then initialized, and the pointers
+        // are valid for the call.
+        let status = unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = disposition;
+            libc::sigemptyset(&raw mut action.sa_mask);
+            libc::sigaction(signal, &raw const action, ptr::null_mut())
+        };
+        assert_eq!(status, 0, "set signal {signal}");
+    }
+
+    #[expect(unsafe_code, reason = "read a signal disposition with sigaction")]
+    fn disposition(signal: libc::c_int) -> libc::sighandler_t {
+        let mut action = MaybeUninit::<libc::sigaction>::uninit();
+        // SAFETY: The output pointer is valid. A null input reads the disposition.
+        let status = unsafe { libc::sigaction(signal, ptr::null(), action.as_mut_ptr()) };
+        assert_eq!(status, 0, "read signal {signal}");
+        // SAFETY: sigaction initialized the output on success.
+        unsafe { action.assume_init() }.sa_sigaction
+    }
+
+    #[test]
+    fn reset_changes_only_ignored_dispositions() {
+        const PHASE: &str = "FLEET_PROC_MIXED_DISPOSITION_TEST";
+        const TEST: &str = "supervisor::spawn_tests::reset_changes_only_ignored_dispositions";
+        if std::env::var(PHASE).as_deref() == Ok("helper") {
+            // One ignored, one with a handler, one default; observed right
+            // after the reset and before any exec.
+            let handler = caught as *const () as libc::sighandler_t;
+            set_disposition(libc::SIGHUP, libc::SIG_IGN);
+            set_disposition(libc::SIGINT, handler);
+            set_disposition(libc::SIGQUIT, libc::SIG_DFL);
+            reset_ignored_dispositions([libc::SIGHUP, libc::SIGINT, libc::SIGQUIT]).unwrap();
+            assert_eq!(disposition(libc::SIGHUP), libc::SIG_DFL);
+            assert_eq!(disposition(libc::SIGINT), handler);
+            assert_eq!(disposition(libc::SIGQUIT), libc::SIG_DFL);
+            return;
+        }
+        let executable = std::env::current_exe().unwrap();
+        let output = Command::new(executable)
+            .args(["--exact", TEST])
+            .env(PHASE, "helper")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}"
+        );
+    }
+
+    #[test]
+    fn spawned_child_has_default_terminal_signal_dispositions() {
+        const PHASE: &str = "FLEET_PROC_DISPOSITION_TEST";
+        const TEST: &str =
+            "supervisor::spawn_tests::spawned_child_has_default_terminal_signal_dispositions";
+        let phase = std::env::var(PHASE);
+        if phase.as_deref() == Ok("child") {
+            assert_dispositions(libc::SIG_DFL);
+            return;
+        }
+        let executable = std::env::current_exe().unwrap();
+        let output = if phase.as_deref() == Ok("parent") {
+            assert_dispositions(libc::SIG_IGN);
+            let mut command = tokio::process::Command::new(executable);
+            configure_unix_spawn(&mut command);
+            command
+                .as_std_mut()
+                .args(["--exact", TEST])
+                .env(PHASE, "child")
+                .output()
+        } else {
+            Command::new("/bin/sh")
+                .args(["-c", "trap '' HUP INT QUIT; exec \"$@\"", "sh"])
+                .arg(executable)
+                .args(["--exact", TEST])
+                .env(PHASE, "parent")
+                .output()
+        }
+        .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}"
+        );
+    }
 }
 
 #[cfg(test)]
