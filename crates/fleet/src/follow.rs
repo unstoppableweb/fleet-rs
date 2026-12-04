@@ -268,7 +268,7 @@ pub(crate) fn queued(
 
 pub(crate) fn held(session: SessionId, turn: TurnId, as_json: bool) -> std::io::Result<()> {
     if as_json {
-        let message = "The message is held. A held message is lost if fleetd restarts.";
+        let message = "The message is held. After a daemon restart, check the transcript and send again if the message is missing.";
         json(
             &serde_json::json!({ "session": session, "turn": turn, "status": "held", "message": message }),
         )

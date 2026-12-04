@@ -315,7 +315,7 @@ fn held_reply(session: SessionId, turn: fleet_core::TurnId) -> Result<String, To
         "session": session,
         "turn": turn,
         "status": "held",
-        "message": "The message is held. A held message is lost if fleetd restarts.",
+        "message": "The message is held. After a daemon restart, check the transcript and send again if the message is missing.",
     }))
 }
 
