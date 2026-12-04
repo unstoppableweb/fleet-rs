@@ -175,7 +175,7 @@ impl Actor {
         .then_some(current.key)
     }
 
-    pub(super) async fn write_provider_fence(&self, turn: TurnId, ended: bool) -> bool {
+    pub(super) async fn write_provider_fence(&mut self, turn: TurnId, ended: bool) -> bool {
         let Some((incarnation, life)) = self.live.writer_life else {
             return false;
         };
@@ -206,14 +206,15 @@ impl Actor {
                     }),
                 ))))
                 .await?;
-            Ok(())
+            Ok(current.key)
         }
         .await;
-        if let Err(error) = result {
+        if let Err(error) = &result {
             tracing::warn!(%session, %turn, ended, %error, "provider fence write did not commit");
-            return false;
         }
-        true
+        let owner = result.ok();
+        self.provider_wait = owner.filter(|key| !ended || self.provider_wait.as_ref() == Some(key));
+        owner.is_some()
     }
 
     pub(super) fn owns_committed_turn(&self, turn: TurnId) -> bool {

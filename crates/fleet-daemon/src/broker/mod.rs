@@ -652,6 +652,14 @@ impl SessionHooks for Hooks {
         }
     }
 
+    fn settle_provider_wait(
+        &self,
+        session: SessionId,
+        owner: fleet_store::broker_delivery::InputOwner,
+    ) -> Option<oneshot::Receiver<()>> {
+        self.0.upgrade()?.settle_provider_wait(session, owner)
+    }
+
     fn turn_refused(&self, session: SessionId, turn: TurnId) {
         if let Some(inner) = self.0.upgrade()
             && inner.delivery.get().is_some()

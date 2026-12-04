@@ -377,6 +377,14 @@ pub trait SessionHooks: Send + Sync + 'static {
 
     fn provider_turn_ended(&self, _session: SessionId) {}
 
+    fn settle_provider_wait(
+        &self,
+        _session: SessionId,
+        _owner: fleet_store::broker_delivery::InputOwner,
+    ) -> Option<tokio::sync::oneshot::Receiver<()>> {
+        None
+    }
+
     /// A turn without committed input was refused before submission.
     fn turn_refused(&self, session: SessionId, turn: fleet_core::TurnId) {
         let _ = (session, turn);

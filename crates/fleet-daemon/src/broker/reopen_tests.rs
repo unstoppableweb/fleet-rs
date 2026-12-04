@@ -13215,6 +13215,141 @@ async fn background_clear_before_native_followup_does_not_settle() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cutover_native_followup_settles_the_waiting_generation() {
+    use fleet_store::broker_delivery::{
+        GenerationId, GenerationState, OwnerPhase, generation, owner_snapshot,
+    };
+
+    let rig = Rig::with(Limits {
+        notice_quiet: Duration::from_millis(10),
+        notice_cap: Duration::from_millis(10),
+        idle_park_after: Duration::from_hours(1),
+        ..Limits::default()
+    })
+    .await;
+    enable_cutover(&rig).await;
+    let store = &rig.inner().deps.store;
+    let stopped_root = rig.root().await;
+    let stopped_child = start_background(&rig, stopped_root).await;
+    clear_background(&rig, stopped_child).await;
+    let turn = native_start(&rig, stopped_child).await;
+    let (ending, finish) = rig
+        .kernel
+        .sessions
+        .turn_settlement_gate()
+        .arm(stopped_child);
+    tokio::join!(native_end(&rig, stopped_child, turn), async {
+        ending.await.unwrap();
+        tokio::join!(
+            rig.tool(
+                stopped_root,
+                "fleet_delegate_stop",
+                json!({"delegate": stopped_child})
+            ),
+            async {
+                wait_for("the Stop intent", || async {
+                    rig.inner()
+                        .state
+                        .lock()
+                        .intents
+                        .contains_key(&stopped_child)
+                        .then_some(())
+                })
+                .await;
+                finish.send(()).unwrap();
+            }
+        );
+    });
+    let stopped = GenerationId {
+        parent: stopped_root,
+        child: stopped_child,
+        generation: 1,
+    };
+    let status = wait_for("the Stop result", || async {
+        let row = store
+            .read(move |conn| generation(conn, stopped))
+            .await
+            .unwrap()
+            .unwrap();
+        (row.state == GenerationState::Settled).then_some(row.record.status)
+    })
+    .await;
+    assert_eq!(status, DelegationStatus::Stopped);
+
+    let root = rig.root().await;
+    let child = start_background(&rig, root).await;
+    let key = GenerationId {
+        parent: root,
+        child,
+        generation: 1,
+    };
+    let read_generation = || async {
+        store
+            .read(move |conn| generation(conn, key))
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    let owner = store
+        .read(move |conn| owner_snapshot(conn, child))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(owner.phase, OwnerPhase::Waiting);
+    let turn = native_start(&rig, child).await;
+    native_end(&rig, child, turn).await;
+    rig.actor_idle(child).await;
+    assert_eq!(read_generation().await.state, GenerationState::Active);
+    assert!(
+        !rig.kernel
+            .sessions
+            .get(child)
+            .await
+            .unwrap()
+            .background
+            .is_empty()
+    );
+
+    clear_background(&rig, child).await;
+    let saved_item = rig.inner().state.lock().runs[&child]
+        .wait_completion
+        .as_ref()
+        .unwrap()
+        .1
+        .item
+        .unwrap();
+    let turn = native_start(&rig, child).await;
+    assert_eq!(read_generation().await.state, GenerationState::Active);
+    assert!(rig.user_texts(root).await.is_empty());
+    native_end(&rig, child, turn).await;
+    rig.actor_idle(child).await;
+    let settled = wait_for("the native follow-up to settle its generation", || async {
+        let row = read_generation().await;
+        (row.state == GenerationState::Settled).then_some(row)
+    })
+    .await;
+    assert_eq!(settled.record.status, DelegationStatus::Completed);
+    assert_eq!(settled.record.results.len(), 1);
+    assert_eq!(settled.record.results[0].item, Some(saved_item));
+    let accepted = wait_for("the parent to accept the report", || async {
+        accepted_test_report(store, key).await
+    })
+    .await;
+    assert_eq!(accepted.reports, vec![key]);
+    rig.kernel.sessions.stop(child).await.unwrap();
+    drain_broker_events(rig.inner()).await;
+    let after_stop = read_generation().await;
+    assert_eq!(after_stop.record.status, DelegationStatus::Completed);
+    assert_eq!(after_stop.record.results.len(), 1);
+    assert!(after_stop.accepted_by.is_some());
+    wait_for("one report in the parent transcript", || async {
+        (rig.mentions(root, child).await == 1).then_some(())
+    })
+    .await;
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cutover_background_expiry_commits_the_exact_timeout_before_close() {
     use fleet_store::broker_delivery::owner_snapshot;
 

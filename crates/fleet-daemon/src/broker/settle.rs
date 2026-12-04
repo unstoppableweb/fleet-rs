@@ -600,6 +600,29 @@ impl Inner {
         }
     }
 
+    pub(super) fn settle_provider_wait(
+        self: &Arc<Self>,
+        session: SessionId,
+        owner: fleet_store::broker_delivery::InputOwner,
+    ) -> Option<oneshot::Receiver<()>> {
+        let mut st = self.state.lock();
+        let run = st.runs.get_mut(&session)?;
+        if self.closing() || run.settling || run.owned_wait.is_none_or(|proof| proof.key != owner) {
+            return None;
+        }
+        let background_wait = run.background_wait.take()?;
+        let (written, receipt) = oneshot::channel();
+        run.provider_settlement = Some(written);
+        self.reconcile_parent_wait_locked(&mut st, session);
+        let run = st.runs.get_mut(&session)?;
+        if run.settlement_pending {
+            return Some(receipt);
+        }
+        run.provider_settlement = None;
+        run.background_wait = Some(background_wait);
+        None
+    }
+
     /// One sleeping task per wait, never a scan over sessions. Starts and
     /// expiries use the same ordered hook queue as turn ends.
     fn wait_for_background(self: &Arc<Self>, child: SessionId, run: &mut super::state::Run) {
@@ -1099,6 +1122,7 @@ impl Inner {
         run.settlement_pending = true;
         run.background_wait = None;
         run.wait_completion = None;
+        let provider_settlement = run.provider_settlement.take();
         let (operation, mut ack, activation_checked) =
             self.persist.settle_tracked(record.clone(), proof);
 
@@ -1168,6 +1192,9 @@ impl Inner {
                 verdict,
                 SettlementCommit::Committed { .. } | SettlementCommit::ClosedBeforeAdmission
             );
+            if let Some(written) = provider_settlement {
+                let _ = written.send(());
+            }
             #[cfg(test)]
             inner.gates.settlement_receipt_ready.pause(child).await;
             let finish = |st: &mut State, state| {

@@ -1383,6 +1383,7 @@ pub(super) struct Actor {
     installed_reservation: Option<Box<broker_delivery::InputOwner>>,
     owned_turn: Option<Box<OwnedTurn>>,
     provider_turn: Option<TurnId>,
+    provider_wait: Option<broker_delivery::InputOwner>,
     closed_uncharged: Option<TurnId>,
     closing_owned_end: Option<Box<OwnedEnd>>,
     expired_wait: Option<Box<OwnedEnd>>,
@@ -1648,6 +1649,7 @@ impl Actor {
                 .map(Box::new),
             owned_turn: None,
             provider_turn: None,
+            provider_wait: None,
             closed_uncharged: None,
             closing_owned_end: None,
             expired_wait: None,
@@ -9057,6 +9059,7 @@ impl Actor {
         self.env.turn_settlement_gate.pause(self.id).await;
         self.focus_originals.end_turn(turn);
         let provider_end = self.provider_turn == Some(turn);
+        let mut provider_wait = None;
         if provider_end {
             if source != TurnEndSource::Provider
                 || !Box::pin(self.write_provider_fence(turn, true)).await
@@ -9064,6 +9067,7 @@ impl Actor {
                 return;
             }
             self.provider_turn = None;
+            provider_wait = self.provider_wait.take();
             self.stream.resolve_observed_start(turn);
             if !self.has_turn(turn) {
                 self.emitter.emit(EventKind::TurnEnded {
@@ -9426,6 +9430,13 @@ impl Actor {
             && self.closing.is_none()
             && let Some(hooks) = self.env.hooks()
         {
+            if !background
+                && matches!(outcome, TurnOutcome::Completed)
+                && let Some(receipt) =
+                    provider_wait.and_then(|owner| hooks.settle_provider_wait(self.id, owner))
+            {
+                let _ = receipt.await;
+            }
             hooks.provider_turn_ended(self.id);
         }
         if !provider_end
