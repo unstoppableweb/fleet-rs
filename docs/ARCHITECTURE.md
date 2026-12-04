@@ -5484,10 +5484,10 @@ for every session, so the pool key does not change. `HarnessSession::os_pid`
 reports the process that serves a session: the `claude` process, the Codex
 app-server, or the ACP adapter. The daemon maps that pid to its sessions while
 the session is open. Supervised children keep their own process group
-(`process_group(0)`, the fast `posix_spawn` path; a per-spawn `setsid` would
-force `fork`). They all share fleetd's Unix session: the one it leads when a
-client started it with `--detach`, or the one it shares otherwise (§4,
-"Callers").
+(`process_group(0)`; a per-spawn `setsid` would force `fork`). The spawn setup
+gives the child the default disposition for `SIGHUP`, `SIGINT` and `SIGQUIT`.
+The children share fleetd's Unix session: the one it leads when a client
+started it with `--detach`, or the one it shares otherwise (§4, "Callers").
 
 ### Claude Code adapter (stream-json; see `docs/research/claude-stream-json-protocol.md`)
 `claude --output-format stream-json --input-format stream-json --verbose
