@@ -295,6 +295,19 @@ pub(crate) struct Tree {
     /// Spawns admitted from the queue whose session is not up yet (at most
     /// `running`). A tree stop cancels the ones under the stopped sessions.
     pub(crate) spawning: HashMap<SessionId, Spawning>,
+    pub(super) held_slot_changed: Option<tokio::sync::watch::Sender<()>>,
+}
+
+impl Tree {
+    pub(super) fn wake_held_slots(&mut self) {
+        if self
+            .held_slot_changed
+            .as_ref()
+            .is_some_and(|wake| wake.send(()).is_err())
+        {
+            self.held_slot_changed = None;
+        }
+    }
 }
 
 /// An active delegation.
@@ -1069,6 +1082,7 @@ pub(crate) enum Away {
 #[derive(Default)]
 pub(crate) struct State {
     pub(crate) trees: HashMap<SessionId, Tree>,
+    pub(super) held_slot_cap: Option<u32>,
     pub(crate) runs: HashMap<SessionId, Run>,
     pub(super) uncharged_turns: HashMap<SessionId, TurnId>,
     pub(super) recovered_charges: HashMap<SessionId, fleet_store::broker_delivery::RecoveredCharge>,
@@ -1635,6 +1649,9 @@ impl State {
                 None => {}
             }
         }
+        if let Some(tree) = self.trees.get_mut(&root) {
+            tree.wake_held_slots();
+        }
         launched
     }
 
@@ -1665,6 +1682,7 @@ impl State {
         }
         let queued = keep.iter().any(|job| job.owner() == child);
         tree.queue = keep;
+        tree.wake_held_slots();
         if !queued
             && self
                 .runs
@@ -1698,6 +1716,7 @@ impl State {
         let at = tree.queue.iter().position(|j| j.owner() == owner)?;
         let job = tree.queue.remove(at)?;
         self.queued_bytes = self.queued_bytes.saturating_sub(job.bytes());
+        tree.wake_held_slots();
         Some(job)
     }
 

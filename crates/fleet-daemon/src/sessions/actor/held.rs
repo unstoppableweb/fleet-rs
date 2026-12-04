@@ -1,21 +1,14 @@
 use std::collections::VecDeque;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
 
+use fleet_core::TurnId;
 use fleet_core::event::{EventKind, Notice, Provenance, Severity, TurnInput};
 use fleet_core::model::SessionState;
-use fleet_core::{ItemId, SessionId, TurnId};
-use fleet_harness::{CloseMode, LaunchCancellation};
 use fleet_protocol::error::ErrorCode;
 use fleet_protocol::request::SendOptions;
 use tokio_util::sync::CancellationToken;
 
-use super::super::{admission::Wait, env::Env, open::OpenRequest, ops::TurnPlan};
-use super::{
-    Actor, CallError, ClosePolicy, Command, ExplicitSteer, FirstTurn, HandoffParkCmd,
-    StartTurnOutcome, TurnAdditions,
-};
+use super::{Actor, CallError, ExplicitSteer, StartTurnOutcome, TurnAdditions};
 use crate::attachments::ReferenceScope;
 use crate::broker::{HeldContinuation, HeldSlot};
 use crate::ctx::OpenOrigin;
@@ -26,7 +19,6 @@ use crate::scheduled::UsageMark;
 const MAX_MESSAGES: u8 = 8;
 const MAX_BYTES: usize = 1024 * 1024;
 
-#[derive(Clone)]
 pub(super) struct HeldMessage {
     pub(super) turn: TurnId,
     pub(super) input: TurnInput,
@@ -47,24 +39,10 @@ pub(super) struct HeldMessages {
     generation: Option<fleet_store::broker_delivery::GenerationId>,
 }
 
-pub(in crate::sessions) struct HeldTransfer {
-    queue: parking_lot::Mutex<Option<Box<HeldMessages>>>,
-    pub(in crate::sessions) cancel: LaunchCancellation,
-    pub(in crate::sessions) handoff: Option<ItemId>,
-}
-
-impl HeldTransfer {
-    pub(in crate::sessions) fn count(&self) -> u8 {
-        self.queue.lock().as_ref().map_or(0, |held| {
-            u8::try_from(held.messages.len()).unwrap_or(MAX_MESSAGES)
-        })
-    }
-}
-
-enum HeldStart {
-    Accepted,
-    Reopen(Option<ItemId>, Option<HeldContinuation>),
-    Waiting,
+pub(super) struct HeldDispatch {
+    pub(super) turn: TurnId,
+    pub(super) started: bool,
+    bytes: usize,
 }
 
 enum HeldDisposition {
@@ -140,15 +118,18 @@ impl Actor {
             && self.can_hold_message()
         {
             let turn = TurnId::new();
-            self.hold_message(HeldMessage {
-                turn,
-                input,
-                provenance: provenance.clone(),
-                guard,
-                origin: explicit.origin,
-                options: SendOptions::default(),
-                usage,
-            })
+            self.hold_message(
+                HeldMessage {
+                    turn,
+                    input,
+                    provenance: provenance.clone(),
+                    guard,
+                    origin: explicit.origin,
+                    options: SendOptions::default(),
+                    usage,
+                },
+                true,
+            )
             .await?;
             return Ok(Some(turn));
         }
@@ -171,7 +152,11 @@ impl Actor {
         result.map(|()| None)
     }
 
-    pub(super) async fn hold_message(&mut self, message: HeldMessage) -> Result<(), CallError> {
+    pub(super) async fn hold_message(
+        &mut self,
+        message: HeldMessage,
+        steer: bool,
+    ) -> Result<(), CallError> {
         self.env.check_open().map_err(ServiceError::not_sent)?;
         if message.provenance != Provenance::Human {
             self.env
@@ -211,6 +196,44 @@ impl Actor {
             .handle
             .preflight_compact_command(&message.input)
             .map_err(|error| ServiceError::from(error).not_sent())?;
+        let receiver_may_change = {
+            let row = self.live.row.lock();
+            let handoff = super::super::handoff::may_hand_off(
+                &message.provenance,
+                message.options.if_state.is_some(),
+                false,
+                false,
+            ) && row
+                .handoff
+                .as_ref()
+                .is_some_and(|state| state.pending.is_some());
+            handoff
+                || super::super::settings::Applied::wanted(&row) != *self.live.settings.lock()
+                || self.live.plugins.desired.load(Ordering::Acquire)
+                    != self.live.plugins.applied.load(Ordering::Acquire)
+                || self.live.process_held_below_floor()
+                || self.full_access_restart
+                    && row.permission_mode == fleet_core::model::PermissionMode::FullAccess
+        };
+        if receiver_may_change {
+            return Err(if steer {
+                ServiceError::unsupported("harness cannot steer a running turn")
+                    .with_unsupported_feature("steer_mid_turn")
+                    .not_sent()
+                    .into()
+            } else {
+                CallError::Busy(self.busy_send())
+            });
+        }
+        let delegate = self.live.row.lock().parent.is_some();
+        if delegate && message.provenance != Provenance::Human {
+            crate::broker::check_held_caller(
+                false,
+                self.env
+                    .hooks()
+                    .is_some_and(|hooks| hooks.in_delegation_run(self.id)),
+            )?;
+        }
         let count = self.live.held_count.load(Ordering::Relaxed);
         let overflow = || {
             ServiceError::exhausted(
@@ -260,29 +283,54 @@ impl Actor {
         let Some((message, _)) = held.messages.front() else {
             return;
         };
-        let (turn, usage) = (message.turn, message.usage);
-        let message = message.clone();
+        let (person, guard, generation) = (
+            message.provenance == Provenance::Human,
+            message.guard.clone(),
+            held.generation,
+        );
         held.ready = false;
-        let result = match self.dispatch_held_message(message).await {
-            Ok(HeldStart::Accepted) => Ok(()),
-            Ok(HeldStart::Waiting) => return,
-            Ok(HeldStart::Reopen(handoff, admission)) => {
-                match self.park_for_held_message(handoff, admission).await {
-                    Ok(()) => return,
-                    Err(error) => Err(error),
+        let admission = match self
+            .admit_held_message(person, guard.as_ref(), generation)
+            .await
+        {
+            Ok(HeldSlot::Wait(generation, wake)) => {
+                if let Some(held) = &mut self.held_messages {
+                    held.generation = Some(generation);
+                    held.wait = Some(wake);
                 }
+                return;
             }
+            Ok(HeldSlot::Ready(admission)) => Ok(admission),
             Err(error) => Err(error),
         };
-        self.finish_held_message(turn, usage, result).await;
+        let Some((message, bytes)) = self
+            .held_messages
+            .as_mut()
+            .and_then(|held| held.messages.pop_front())
+        else {
+            if let Ok(Some(admission)) = admission {
+                admission.refused().await;
+            }
+            return;
+        };
+        self.live.held_count.fetch_sub(1, Ordering::Relaxed);
+        self.held_dispatch = Some(HeldDispatch {
+            turn: message.turn,
+            started: false,
+            bytes,
+        });
+        let usage = message.usage;
+        let result = match admission {
+            Ok(admission) => self.dispatch_held_message(message, admission).await,
+            Err(error) => Err(error),
+        };
+        self.finish_held_message(usage, result).await;
     }
 
-    pub(super) async fn finish_held_message(
-        &mut self,
-        turn: TurnId,
-        usage: UsageMark,
-        result: Result<(), ServiceError>,
-    ) {
+    async fn finish_held_message(&mut self, usage: UsageMark, result: Result<(), ServiceError>) {
+        let Some(HeldDispatch { turn, bytes, .. }) = self.held_dispatch.take() else {
+            return;
+        };
         let disposition = match result {
             Ok(()) => HeldDisposition::Delivered,
             Err(ref error) if error.not_sent => HeldDisposition::Refused(error.code),
@@ -290,10 +338,7 @@ impl Actor {
         };
         if let Some(held) = &mut self.held_messages {
             held.generation = None;
-            if let Some((_, bytes)) = held.messages.pop_front() {
-                held.bytes -= bytes;
-                self.live.held_count.fetch_sub(1, Ordering::Relaxed);
-            }
+            held.bytes -= bytes;
             match disposition {
                 HeldDisposition::Unknown => held.unknown = Some(turn),
                 HeldDisposition::Refused(_) => held.ready = true,
@@ -313,10 +358,36 @@ impl Actor {
         }
     }
 
+    async fn admit_held_message(
+        &mut self,
+        person: bool,
+        guard: Option<&SendGuard>,
+        generation: Option<fleet_store::broker_delivery::GenerationId>,
+    ) -> Result<HeldSlot, ServiceError> {
+        self.env.check_open().map_err(ServiceError::not_sent)?;
+        if !person {
+            self.env
+                .source_uses
+                .check_priority(self.id)
+                .map_err(ServiceError::not_sent)?;
+        }
+        if let Some(guard) = guard {
+            guard().await.map_err(ServiceError::not_sent)?;
+        }
+        let delegate = self.live.row.lock().parent.is_some();
+        if delegate && let Some(hooks) = self.env.hooks() {
+            return hooks
+                .admit_held_continuation(self.id, person, generation)
+                .await;
+        }
+        Ok(HeldSlot::Ready(None))
+    }
+
     async fn dispatch_held_message(
         &mut self,
         message: HeldMessage,
-    ) -> Result<HeldStart, ServiceError> {
+        admission: Option<HeldContinuation>,
+    ) -> Result<(), ServiceError> {
         let HeldMessage {
             turn,
             input,
@@ -326,35 +397,7 @@ impl Actor {
             options,
             usage: _,
         } = message;
-        self.env.check_open().map_err(ServiceError::not_sent)?;
         let person = provenance == Provenance::Human;
-        if !person {
-            self.env
-                .source_uses
-                .check_priority(self.id)
-                .map_err(ServiceError::not_sent)?;
-        }
-        if let Some(guard) = &guard {
-            guard().await.map_err(ServiceError::not_sent)?;
-        }
-        let admission = if self.live.row.lock().parent.is_some()
-            && let Some(hooks) = self.env.hooks()
-            && let Some(held) = &mut self.held_messages
-        {
-            match hooks
-                .admit_held_continuation(self.id, person, held.generation)
-                .await?
-            {
-                HeldSlot::Ready(admission) => admission,
-                HeldSlot::Wait(generation, wake) => {
-                    held.generation = Some(generation);
-                    held.wait = Some(wake);
-                    return Ok(HeldStart::Waiting);
-                }
-            }
-        } else {
-            None
-        };
         let result = self
             .send_turn(
                 turn,
@@ -380,13 +423,10 @@ impl Actor {
                     self.settle_async_questions(super::Unanswered::RepliedInChat, None);
                     self.sync_pending_plan().await;
                 }
-                Ok(HeldStart::Accepted)
+                Ok(())
             }
-            Err(CallError::Reopen) if options.if_state.is_none() => {
-                return Ok(HeldStart::Reopen(None, admission));
-            }
-            Ok(StartTurnOutcome::Handoff(pending)) => {
-                return Ok(HeldStart::Reopen(Some(pending), admission));
+            Ok(StartTurnOutcome::Handoff(_)) => {
+                Err(CallError::Reopen.into_service(self.id).not_sent())
             }
             Ok(StartTurnOutcome::RetryAfterUnsentEnd(error)) | Err(CallError::Busy(error)) => {
                 Err(error.not_sent())
@@ -403,83 +443,6 @@ impl Actor {
             admission.refused().await;
         }
         result
-    }
-
-    async fn park_for_held_message(
-        &mut self,
-        handoff: Option<ItemId>,
-        admission: Option<HeldContinuation>,
-    ) -> Result<(), ServiceError> {
-        let Some((message, _)) = self
-            .held_messages
-            .as_ref()
-            .and_then(|held| held.messages.front())
-        else {
-            if let Some(admission) = admission {
-                admission.refused().await;
-            }
-            return Err(CallError::Gone.into_service(self.id).not_sent());
-        };
-        let (reply, mut parked) = tokio::sync::oneshot::channel();
-        let command = match handoff {
-            Some(pending) => Command::HandoffPark(Box::new(HandoffParkCmd {
-                pending,
-                attachments: !message.input.attachments.is_empty(),
-                guard: message.guard.clone(),
-                reply,
-            })),
-            None => Command::Close {
-                mode: CloseMode::Park,
-                policy: ClosePolicy::RequestPark(message.origin),
-                reply,
-                ancestor: false,
-                tree_stop: None,
-            },
-        };
-        let transfer = Arc::new(HeldTransfer {
-            queue: parking_lot::Mutex::default(),
-            cancel: LaunchCancellation::new(self.env.deps.shutdown.child_token()),
-            handoff,
-        });
-        self.env
-            .held_opens
-            .lock()
-            .insert(self.id, Arc::clone(&transfer));
-        self.held_parking = true;
-        Box::pin(self.on_command(command)).await;
-        self.held_parking = false;
-        if self.close_reply.is_none() {
-            self.env.held_opens.lock().remove(&self.id);
-            if let Some(admission) = admission {
-                admission.refused().await;
-            }
-            let error = parked
-                .try_recv()
-                .ok()
-                .and_then(Result::err)
-                .unwrap_or(CallError::Gone);
-            return Err(error.into_service(self.id).not_sent());
-        }
-        *transfer.queue.lock() = self.held_messages.take();
-        let env = Arc::clone(&self.env);
-        let id = self.id;
-        tokio::spawn(async move {
-            let parked = parked.await.is_ok_and(|result| result.is_ok());
-            env.resume_held_messages(id, transfer, admission, parked)
-                .await;
-        });
-        Ok(())
-    }
-
-    pub(super) fn take_held_transfer(&mut self, first: &FirstTurn) -> Option<(TurnId, UsageMark)> {
-        let held = first.held_transfer.as_ref()?.queue.lock().take()?;
-        let (message, _) = held.messages.front()?;
-        let key = (message.turn, message.usage);
-        debug_assert_eq!(first.turn, key.0);
-        let count = u8::try_from(held.messages.len()).unwrap_or(MAX_MESSAGES);
-        self.live.held_count.store(count, Ordering::Relaxed);
-        self.held_messages = Some(held);
-        Some(key)
     }
 
     pub(super) fn cancel_held_messages(&mut self) {
@@ -502,8 +465,7 @@ impl Actor {
         turn: TurnId,
         code: ErrorCode,
     ) -> Option<&'static str> {
-        let (message, _) = self.held_messages.as_ref()?.messages.front()?;
-        (message.turn == turn).then(|| refusal_reason(code))
+        (self.held_dispatch.as_ref()?.turn == turn).then(|| refusal_reason(code))
     }
 }
 
@@ -516,119 +478,6 @@ pub(super) async fn wait_for_held_slot(held: &mut Option<Box<HeldMessages>>) {
         held.ready = true;
     } else {
         std::future::pending::<()>().await;
-    }
-}
-
-impl Env {
-    fn resume_held_messages(
-        self: &Arc<Self>,
-        id: SessionId,
-        transfer: Arc<HeldTransfer>,
-        mut admission: Option<HeldContinuation>,
-        parked: bool,
-    ) -> futures::future::BoxFuture<'_, ()> {
-        Box::pin(async move {
-            loop {
-                let Some(message) = transfer
-                    .queue
-                    .lock()
-                    .as_ref()
-                    .and_then(|queue| queue.messages.front())
-                    .map(|(message, _)| message.clone())
-                else {
-                    break;
-                };
-                let result = self
-                    .start_held_cold(id, &transfer, &message, admission.as_ref(), parked)
-                    .await;
-                let pending = transfer.queue.lock().is_some();
-                if (pending || result.as_ref().is_err_and(|error| error.not_sent))
-                    && let Some(admission) = admission.take()
-                {
-                    admission.refused().await;
-                }
-                if !pending {
-                    break;
-                }
-                let code = result.err().map_or(ErrorCode::Conflict, |error| error.code);
-                let notice = if transfer.cancel.is_cancelled() {
-                    HeldDisposition::Cancelled
-                } else {
-                    HeldDisposition::Refused(code)
-                };
-                {
-                    let mut queue = transfer.queue.lock();
-                    let Some(queue) = queue.as_mut() else { break };
-                    if let Some((_, bytes)) = queue.messages.pop_front() {
-                        queue.bytes -= bytes;
-                    }
-                }
-                if let Err(error) = self.post_notice(id, notice.notice(message.turn)).await {
-                    tracing::warn!(session = %id, turn = %message.turn, ?error, "could not publish held message disposition");
-                }
-            }
-            let mut opens = self.held_opens.lock();
-            if opens
-                .get(&id)
-                .is_some_and(|current| Arc::ptr_eq(current, &transfer))
-            {
-                opens.remove(&id);
-            }
-        })
-    }
-
-    async fn start_held_cold(
-        self: &Arc<Self>,
-        id: SessionId,
-        transfer: &Arc<HeldTransfer>,
-        message: &HeldMessage,
-        admission: Option<&HeldContinuation>,
-        parked: bool,
-    ) -> Result<TurnId, ServiceError> {
-        if !parked || transfer.cancel.is_cancelled() {
-            return Err(ServiceError::conflict("the session cannot reopen").not_sent());
-        }
-        self.check_open().map_err(ServiceError::not_sent)?;
-        let person = message.provenance == Provenance::Human;
-        if !person {
-            self.source_uses
-                .check_priority(id)
-                .map_err(ServiceError::not_sent)?;
-        }
-        if let Some(guard) = &message.guard {
-            guard().await.map_err(ServiceError::not_sent)?;
-        }
-        if admission.is_none()
-            && self
-                .hooks()
-                .is_some_and(|hooks| hooks.in_delegation_run(id))
-        {
-            return Err(ServiceError::conflict("the delegate has no slot").not_sent());
-        }
-        let claim = self
-            .claim(id)
-            .map_err(|_| ServiceError::conflict("the session is not parked").not_sent())?;
-        let wait = Wait::Until(tokio::time::Instant::now() + Duration::from_secs(30));
-        self.resume_and_start(
-            claim,
-            id,
-            message.input.clone(),
-            message.provenance.clone(),
-            OpenRequest::new(&wait, transfer.cancel.token(), message.origin),
-            (
-                Some(&message.options),
-                TurnPlan {
-                    held_transfer: Some(Arc::clone(transfer)),
-                    guard: message.guard.clone(),
-                    turn: Some(message.turn),
-                    dispatch_fence: admission.map(|admission| admission.fence.clone()),
-                    explicit: true,
-                    interactive_person: person,
-                    ..TurnPlan::default()
-                },
-            ),
-        )
-        .await
     }
 }
 

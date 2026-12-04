@@ -981,7 +981,6 @@ impl SessionManager {
                 ops::TurnPlan {
                     guard,
                     dispatch_fence: None,
-                    held_transfer: None,
                     usage_stop,
                     riders: Vec::new(),
                     delivery: None,

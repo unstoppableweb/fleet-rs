@@ -312,6 +312,14 @@ impl Client {
         expect!(self, body, ResponseBody::Ok => ())
     }
 
+    fn legacy_turn_meta(&self) -> RequestMeta {
+        if self.held_turn_replies_enabled() {
+            RequestMeta::idempotent(TurnId::new().to_string())
+        } else {
+            RequestMeta::default()
+        }
+    }
+
     // -- daemon ---------------------------------------------------------------
 
     /// Liveness probe.
@@ -1550,7 +1558,17 @@ impl Client {
         options: fleet_protocol::request::SendOptions,
     ) -> Result<TurnId> {
         self.check_attachments(&input, "send_turn")?;
-        expect!(self, RequestBody::SendTurn { session, input, options, if_busy: fleet_protocol::request::SendTurnIfBusy::Queue, source_label: None }, ResponseBody::TurnStarted { turn } => turn)
+        let body = RequestBody::SendTurn {
+            session,
+            input,
+            options,
+            if_busy: fleet_protocol::request::SendTurnIfBusy::Queue,
+            source_label: None,
+        };
+        match self.request_with(self.legacy_turn_meta(), body).await? {
+            ResponseBody::TurnStarted { turn } => Ok(turn),
+            other => Err(ClientError::unexpected("send_turn", &other)),
+        }
     }
 
     /// Sends a turn. If held turn replies are not enabled, generates a key when omitted.
@@ -1599,12 +1617,15 @@ impl Client {
     /// [`Client::send_turn`]).
     pub async fn steer(&self, session: SessionId, input: TurnInput) -> Result<()> {
         self.check_attachments(&input, "steer")?;
-        self.acknowledged(RequestBody::Steer {
+        let body = RequestBody::Steer {
             session,
             input,
             source_label: None,
-        })
-        .await
+        };
+        match self.request_with(self.legacy_turn_meta(), body).await? {
+            ResponseBody::Ok => Ok(()),
+            other => Err(ClientError::unexpected("steer", &other)),
+        }
     }
 
     /// Steers an active turn, or returns the reserved ID if the actor holds the message.

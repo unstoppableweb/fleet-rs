@@ -393,6 +393,27 @@ async fn held_turn_replies_require_hello_and_welcome() {
         let session = SessionId::new();
         let turn = TurnId::new();
 
+        let caller = client.clone();
+        let legacy_send =
+            tokio::spawn(async move { caller.send_turn(session, TurnInput::text("send")).await });
+        let request = fake.request().await;
+        assert_eq!(request.meta.idempotency_key.is_some(), enabled);
+        let send_key = request.meta.idempotency_key;
+        fake.respond(request.id, ResponseBody::TurnStarted { turn })
+            .await;
+        assert_eq!(legacy_send.await.unwrap().unwrap(), turn);
+
+        let caller = client.clone();
+        let legacy_steer =
+            tokio::spawn(async move { caller.steer(session, TurnInput::text("steer")).await });
+        let request = fake.request().await;
+        assert_eq!(request.meta.idempotency_key.is_some(), enabled);
+        if enabled {
+            assert_ne!(request.meta.idempotency_key, send_key);
+        }
+        fake.respond(request.id, ResponseBody::Ok).await;
+        legacy_steer.await.unwrap().unwrap();
+
         for key in [None, Some("caller-key")] {
             let caller = client.clone();
             let send = tokio::spawn(async move {
@@ -438,6 +459,7 @@ async fn held_turn_replies_require_hello_and_welcome() {
                 async move { client.submit_steer(session, TurnInput::text("steer")).await },
             );
         let request = fake.request().await;
+        assert!(request.meta.idempotency_key.is_none());
         fake.respond(request.id, ResponseBody::TurnHeld { turn })
             .await;
         let result = steer.await.unwrap();

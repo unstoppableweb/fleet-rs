@@ -362,8 +362,7 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
   `fleet canopy logout`, `fleet canopy open` and `fleet mcp-server login` from an agent
   session (see "Person-only commands"): ask the person to run them; never route around
   it. `canopy open` hands the caller a single-use link to the signed-in web account.
-- There are no idempotency keys on the CLI (the MCP tools have them). Re-running
-  `fleet project add` for the same path creates a second project, so list first.
+- Re-running `fleet project add` for the same path creates a second project, so list first.
 - Output on `--wait`: assistant text streams to stdout; tool calls, approval
   notices and diagnostics go to stderr. Keep them apart when you capture.
 
@@ -464,11 +463,15 @@ is invalid. A pending accepted turn counts as running even before its first even
 
 `fleet session steer <ses> <text|-> [--attach PATH] [--json]` injects guidance into
 a running turn when the harness supports steering. `fleet session steer --json` reports `outcome: "steered"` only for a native steer.
-A held message is kept in memory and is lost if fleetd restarts. `fleet session show` lists the held count.
-A busy Antigravity session can hold an unkeyed send or steer if native steering is unavailable.
+`fleet session show` lists the held count.
+A busy Antigravity session can hold an unkeyed message when native steering is unavailable.
+A held receipt reserves a turn ID. It does not confirm a start.
+Do not repeat a request that returned `held` or `queued`.
 The hold accepts up to 8 messages and 1 MiB of encoded input per session.
 The daemon starts held messages in order after a normal turn end. It checks reach, permissions, state and attachments at start.
-`--wait` returns immediately for a hold. JSON reports `status: "held"` and the reserved turn ID.
+A held reply returns immediately, even when the caller requests a wait.
+A queued delegate-slot send waits for a slot.
+After a daemon restart, check the transcript and send again if the message is missing.
 If delivery is unknown, the daemon does not send the message again or advance the hold.
 Interrupt, stop, tab close and accepted park cancel messages that still wait for delivery.
 For Antigravity ACP, a raw `/compact` prompt or steer is refused with
@@ -894,13 +897,15 @@ refused with the reason). Without `--wait` it prints the accepted turn id.
 If you send to an idle delegate that is waiting and its tree has no free slot,
 Fleet queues the send instead of starting a turn. It prints `queued`, the turn
 ID, and the queue position (JSON: `status: "queued"` and `queue_position`). This
-receipt returns even with `--wait`. Do not send the prompt again to start it.
+receipt returns even with `--wait`.
 Use `--if-busy reject` for retryable `receiver_busy` instead of queueing.
 `--if-busy queue` is the default.
-The CLI generates an idempotency key. To retry a queued send after a timeout or
-disconnect, specify `--idempotency-key KEY` on the first call and reuse it for
-the same input. Use a different key for a separate send, even with the same
-text. A disconnect does not cancel a queued send; stopping the session does.
+When the connection supports held replies, the CLI leaves an omitted send key absent.
+For a replayable delegate-slot send, specify `--idempotency-key KEY` on the first request.
+Reuse that key only for the same request. An explicit key prevents a next-turn hold.
+A full hold queue refuses the new message. Existing entries do not change.
+After a timeout or disconnect without a receipt, check the transcript before sending unkeyed input again.
+If delivery is unknown, check the transcript before you send again.
 
 `--attach PATH` (repeatable; at most 10 files, 32 MB each, 64 MB together; a relative path is
 the caller's) attaches files. The daemon copies each into the session's folder
@@ -1965,8 +1970,7 @@ Always stop the daemon you started.
 - `session set --model/--effort/--speed` and plugin changes are for the *next* turn, not the
   running one; `--mode` applies at once where the agent can switch in place.
 - A stopped session that can resume is resumed by a `send`; one that cannot is refused with
-  the reason. A running one refuses a `send` (not queued). `close` hides,
-  `stop` ends the agent.
+  the reason. `close` hides the session. `stop` ends the agent.
 - `stop` without `--tree` leaves delegates running; `session tree` shows them.
 - `--home` is a global flag (anywhere on the line). A child process that inherits
   `FLEET_HOME` from your shell talks to the same daemon.

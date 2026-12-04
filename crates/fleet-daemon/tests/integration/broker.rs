@@ -150,10 +150,10 @@ fn sent_snapshot(sent: &[fleet_core::handoff::SentInput]) -> String {
 
 /// The fake harness registered under a second family, so cross-family
 /// delegation can be exercised without a real second agent.
-struct AsKind(FakeDriver, HarnessKind);
+struct AsKind<Driver = FakeDriver>(Driver, HarnessKind);
 
 #[async_trait]
-impl HarnessDriver for AsKind {
+impl<Driver: HarnessDriver> HarnessDriver for AsKind<Driver> {
     fn kind(&self) -> HarnessKind {
         self.1
     }
@@ -216,6 +216,7 @@ impl HarnessDriver for Flaky {
             refuse_compact: false,
             defer_permission_modes: false,
             withdrawal_on_settle: false,
+            exit_during_start: None,
         }))
     }
 }
@@ -313,6 +314,7 @@ struct Spy {
     refuse_compact: bool,
     defer_permission_modes: bool,
     withdrawal_on_settle: bool,
+    exit_during_start: Option<(EventSink, Arc<ExitDuringStart>)>,
 }
 
 impl Spy {
@@ -342,6 +344,19 @@ impl HarnessSession for Spy {
     async fn start_turn(&self, turn: TurnId, input: TurnInput) -> Result<(), HarnessError> {
         self.note("turn".into());
         self.preflight_turn(&input)?;
+        if let Some((sink, gate)) = &self.exit_during_start
+            && gate.armed.swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            sink.send(fleet_harness::HarnessEvent::Exited { error: None })
+                .await
+                .unwrap();
+            gate.release.notified().await;
+            return Err(if gate.ambiguous {
+                HarnessError::Timeout("start result unknown")
+            } else {
+                HarnessError::Closed.not_dispatched()
+            });
+        }
         self.inner.start_turn(turn, input).await
     }
     async fn steer(&self, input: TurnInput) -> Result<(), HarnessError> {
@@ -455,6 +470,44 @@ impl HarnessDriver for CompactRefusingDriver {
             refuse_compact: true,
             defer_permission_modes: true,
             withdrawal_on_settle,
+            exit_during_start: None,
+        }))
+    }
+}
+
+#[derive(Debug, Default)]
+struct ExitDuringStart {
+    armed: std::sync::atomic::AtomicBool,
+    release: tokio::sync::Notify,
+    ambiguous: bool,
+}
+
+struct ExitDuringStartDriver(FakeDriver, Arc<ExitDuringStart>);
+
+#[async_trait]
+impl HarnessDriver for ExitDuringStartDriver {
+    fn kind(&self) -> HarnessKind {
+        self.0.kind()
+    }
+
+    fn capabilities(&self, agent: Option<&str>) -> Capabilities {
+        self.0.capabilities(agent)
+    }
+
+    async fn open(
+        &self,
+        spec: SessionSpec,
+        sink: EventSink,
+    ) -> Result<Arc<dyn HarnessSession>, HarnessError> {
+        let id = spec.session;
+        let inner = self.0.open(spec, sink.clone()).await?;
+        Ok(Arc::new(Spy {
+            id,
+            inner,
+            refuse_compact: false,
+            defer_permission_modes: false,
+            withdrawal_on_settle: false,
+            exit_during_start: Some((sink, Arc::clone(&self.1))),
         }))
     }
 }
@@ -1652,9 +1705,18 @@ async fn held_test_rig(ambiguous_implement: u8) -> (Rig, RequestCtx, Events) {
 }
 
 async fn held_test_turn(rig: &Rig, person: &RequestCtx, text: &str) -> (SessionId, TurnId) {
+    held_test_turn_in_mode(rig, person, text, PermissionMode::FullAccess).await
+}
+
+async fn held_test_turn_in_mode(
+    rig: &Rig,
+    person: &RequestCtx,
+    text: &str,
+    mode: PermissionMode,
+) -> (SessionId, TurnId) {
     let mut request = create("antigravity", rig.worktree);
     request.harness.kind = HarnessKind::Acp;
-    request.permission_mode = Some(PermissionMode::FullAccess);
+    request.permission_mode = Some(mode);
     let session = rig
         .kernel
         .sessions
@@ -1679,12 +1741,23 @@ async fn hold_test_input(
     input: TurnInput,
     steer: bool,
 ) -> TurnId {
-    use fleet_protocol::{
-        request::{RequestBody, SendOptions, SendTurnIfBusy},
-        response::ResponseBody,
-    };
+    use fleet_protocol::response::ResponseBody;
 
-    let request = if steer {
+    let request = held_test_request(session, input, steer);
+    let ResponseBody::TurnHeld { turn } = rig.kernel.handle(person, request).await.unwrap() else {
+        panic!("expected a held reply");
+    };
+    turn
+}
+
+fn held_test_request(
+    session: SessionId,
+    input: TurnInput,
+    steer: bool,
+) -> fleet_protocol::request::RequestBody {
+    use fleet_protocol::request::{RequestBody, SendOptions, SendTurnIfBusy};
+
+    if steer {
         RequestBody::Steer {
             session,
             input,
@@ -1698,11 +1771,7 @@ async fn hold_test_input(
             options: SendOptions::default(),
             if_busy: SendTurnIfBusy::default(),
         }
-    };
-    let ResponseBody::TurnHeld { turn } = rig.kernel.handle(person, request).await.unwrap() else {
-        panic!("expected a held reply");
-    };
-    turn
+    }
 }
 
 async fn held_test_count(rig: &Rig, person: &RequestCtx, session: SessionId) -> u8 {
@@ -1744,6 +1813,8 @@ async fn wait_for_held_test_turn_end(events: &Events, session: SessionId, turn: 
 
 #[tokio::test]
 async fn held_messages_check_the_requested_state_at_start() {
+    use fleet_core::Change;
+    use fleet_daemon::ctx::{Caller, Evidence, SessionCaller};
     use fleet_protocol::{
         request::{RequestBody, SendOptions, SendTurnIfBusy, SessionStateKind},
         response::ResponseBody,
@@ -1802,10 +1873,106 @@ async fn held_messages_check_the_requested_state_at_start() {
         )]
     );
     rig.kernel.shutdown().await;
+
+    for raise_target in [false, true] {
+        let (rig, _, mut person) = antigravity_launch_callers_with_driver(
+            true,
+            FakeDriver::new(FakeConfig {
+                steer: false,
+                plan: true,
+                ..FakeConfig::default()
+            }),
+        )
+        .await;
+        person.held_turn_replies = true;
+        let events = Events::start(&rig.kernel);
+        let caller_mode = if raise_target {
+            PermissionMode::Ask
+        } else {
+            PermissionMode::FullAccess
+        };
+        let root = rig.root_with_mode(caller_mode).await;
+        let identity = process_identity(std::process::id());
+        let _binding = rig.kernel.deps.credentials.bind_process(
+            identity.pid,
+            identity.start_time,
+            root.id,
+            PermissionMode::FullAccess,
+        );
+        let mut caller = person.clone();
+        caller.caller = Caller::Session(SessionCaller {
+            session: Some(root.id),
+            harness: Some(identity),
+            evidence: Evidence::Tree,
+        });
+        let (session, first) =
+            held_test_turn_in_mode(&rig, &person, "first", PermissionMode::Ask).await;
+        let refused = hold_test_input(
+            &rig,
+            &caller,
+            session,
+            TurnInput::text("agent message"),
+            raise_target,
+        )
+        .await;
+        let accepted = hold_test_input(
+            &rig,
+            &person,
+            session,
+            TurnInput::text("person message"),
+            !raise_target,
+        )
+        .await;
+        if raise_target {
+            for id in [root.id, session] {
+                rig.kernel
+                    .sessions
+                    .update_settings(
+                        id,
+                        Change::Keep,
+                        Change::Keep,
+                        Some(PermissionMode::AcceptEdits),
+                        None,
+                    )
+                    .await
+                    .unwrap();
+            }
+            rig.run(root.id, "apply mode").await;
+            let authority = rig.kernel.reach.authority(&caller.caller).await;
+            rig.kernel
+                .reach
+                .check_reach(&authority, session)
+                .await
+                .unwrap();
+        } else {
+            rig.kernel
+                .deps
+                .credentials
+                .lower_floor(identity, PermissionMode::Plan);
+        }
+        rig.release_turn(session).await;
+        wait_for_held_test_turn_end(&events, session, accepted).await;
+        assert_eq!(
+            held_test_notices(&events, session, "held_message_refused"),
+            [format!(
+                "{refused}: Queued message did not start: the request is not permitted."
+            )]
+        );
+        let sent = crate::send_records::read_sent(&rig.kernel.deps.store, session).await;
+        assert_eq!(
+            sent.iter().map(|entry| entry.turn).collect::<Vec<_>>(),
+            [first, accepted]
+        );
+        rig.kernel.shutdown().await;
+    }
 }
 
 #[tokio::test]
-async fn held_messages_keep_their_order_when_the_harness_reopens() {
+async fn held_messages_do_not_cross_a_harness_change() {
+    use fleet_core::Change;
+    use fleet_core::attachment::AttachmentRequest;
+    use fleet_protocol::{ErrorCode, HandoffChange, request::RequestBody};
+
     let driver = FakeDriver::new(FakeConfig {
         steer: false,
         restart_settings: true,
@@ -1815,40 +1982,334 @@ async fn held_messages_keep_their_order_when_the_harness_reopens() {
     let (rig, _, mut person) = antigravity_launch_callers_with_driver(true, driver.clone()).await;
     person.held_turn_replies = true;
     let events = Events::start(&rig.kernel);
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("document.txt");
+    std::fs::write(&path, "attachment data").unwrap();
+    let attachment = || {
+        TurnInput::text("message with attachment").with_attachments([AttachmentRequest {
+            path: path.clone(),
+            name: None,
+        }])
+    };
+    for handoff in [false, true] {
+        let (session, first) =
+            held_test_turn(&rig, &person, "first\n!fail turn did not complete").await;
+        let second = hold_test_input(&rig, &person, session, TurnInput::text("second"), true).await;
+        let third = hold_test_input(&rig, &person, session, TurnInput::text("third"), false).await;
+        let target = HarnessRef {
+            kind: HarnessKind::Fake,
+            agent: Some(FAST.into()),
+        };
+        rig.kernel
+            .handle(
+                &person,
+                RequestBody::UpdateSessionSettings {
+                    id: session,
+                    model: if handoff {
+                        Change::Keep
+                    } else {
+                        Change::Set("fake-deep".into())
+                    },
+                    reasoning_effort: Change::Keep,
+                    permission_mode: None,
+                    speed: None,
+                    handoff: handoff.then(|| HandoffChange::Queue {
+                        harness: target.clone(),
+                        force: false,
+                        covers: None,
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+        for (explicit, steer) in [(false, false), (false, true), (true, true)] {
+            let mut request = held_test_request(session, attachment(), explicit);
+            if let RequestBody::SendTurn { options, .. } = &mut request {
+                options.steer = steer;
+            }
+            let error = rig.kernel.handle(&person, request).await.unwrap_err();
+            if steer {
+                assert_eq!(error.code, ErrorCode::Unsupported);
+                assert_eq!(error.unsupported_feature.as_deref(), Some("steer_mid_turn"));
+            } else {
+                assert_eq!(error.code, ErrorCode::Conflict);
+            }
+        }
+        assert_eq!(rig.kernel.attachments.copy_attempts(session), 0);
+        assert!(rig.kernel.sessions.park(session).await.is_err());
+        assert_eq!(held_test_count(&rig, &person, session).await, 2);
+        assert!(held_test_notices(&events, session, "held_message_cancelled").is_empty());
+
+        rig.release_turn(session).await;
+        crate::wait::turn_ended(&rig.kernel, session, first).await;
+        let replacement = rig
+            .kernel
+            .sessions
+            .send_turn(&person, session, TurnInput::text("next turn"))
+            .await
+            .unwrap();
+        if handoff {
+            assert_eq!(rig.held_question(session).await.turn, replacement);
+            rig.release_turn(session).await;
+        }
+        wait_for_with_state(
+            "replacement turn ends",
+            || async {
+                (rig.session(session)
+                    .await
+                    .last_turn
+                    .is_some_and(|last| last.turn == replacement))
+                .then_some(())
+            },
+            || async {
+                format!(
+                    "handoff: {handoff}, session: {:?}",
+                    rig.session(session).await.state
+                )
+            },
+        )
+        .await;
+        assert_eq!(rig.kernel.attachments.copy_attempts(session), 0);
+        assert_eq!(held_test_count(&rig, &person, session).await, 0);
+        assert_eq!(
+            held_test_notices(&events, session, "held_message_cancelled"),
+            [second, third].map(|turn| format!("{turn}: Queued message was not sent."))
+        );
+        if handoff {
+            assert_eq!(rig.session(session).await.harness, target);
+        } else {
+            assert_eq!(driver.resume_refs(session).len(), 2);
+            assert_eq!(
+                driver.settings_of(session).unwrap().0.as_deref(),
+                Some("fake-deep")
+            );
+        }
+        let sent = crate::send_records::read_sent(&rig.kernel.deps.store, session).await;
+        assert_eq!(
+            sent.iter().map(|entry| entry.turn).collect::<Vec<_>>(),
+            [first, replacement]
+        );
+    }
+
+    let (session, _) = held_test_turn(&rig, &person, "first").await;
+    let held = hold_test_input(&rig, &person, session, attachment(), true).await;
+    assert_eq!(rig.kernel.attachments.copy_attempts(session), 0);
+    rig.release_turn(session).await;
+    wait_for_held_test_turn_end(&events, session, held).await;
+    assert_eq!(rig.kernel.attachments.copy_attempts(session), 1);
+
     let (session, first) = held_test_turn(&rig, &person, "first").await;
-    let second = hold_test_input(&rig, &person, session, TurnInput::text("second"), true).await;
-    let third = hold_test_input(&rig, &person, session, TurnInput::text("third"), false).await;
+    let held = hold_test_input(&rig, &person, session, attachment(), true).await;
     rig.kernel
         .sessions
         .update_settings(
             session,
-            fleet_core::Change::Set("fake-deep".into()),
-            fleet_core::Change::Keep,
+            Change::Set("fake-deep".into()),
+            Change::Keep,
             None,
             None,
         )
         .await
         .unwrap();
     rig.release_turn(session).await;
-    wait_for_held_test_turn_end(&events, session, third).await;
-    assert_eq!(driver.resume_refs(session).len(), 2);
+    let notices = wait_for("held message is refused before copying", || async {
+        let notices = held_test_notices(&events, session, "held_message_refused");
+        (!notices.is_empty()).then_some(notices)
+    })
+    .await;
     assert_eq!(
-        driver.settings_of(session).unwrap().0.as_deref(),
-        Some("fake-deep")
+        notices,
+        [format!(
+            "{held}: Queued message did not start: the session could not accept the message."
+        )]
     );
+    assert_eq!(rig.kernel.attachments.copy_attempts(session), 0);
     let sent = crate::send_records::read_sent(&rig.kernel.deps.store, session).await;
     assert_eq!(
         sent.iter().map(|entry| entry.turn).collect::<Vec<_>>(),
-        [first, second, third]
+        [first]
     );
     rig.kernel.shutdown().await;
 }
 
 #[tokio::test]
+async fn delegate_hold_checks_the_caller_before_admission() {
+    let (rig, mut agent, mut person) = antigravity_launch_callers_with_driver(
+        true,
+        FakeDriver::new(FakeConfig {
+            steer: false,
+            plan: true,
+            ..FakeConfig::default()
+        }),
+    )
+    .await;
+    agent.held_turn_replies = true;
+    person.held_turn_replies = true;
+    let events = Events::start(&rig.kernel);
+    let root = rig.root(FAST).await;
+    let (_, row) = rig
+        .delegate_row(
+            root.id,
+            json!({
+                "prompt": held_prompt("first"), "harness": "acp", "agent": "antigravity",
+                "permission_mode": "plan"
+            }),
+        )
+        .await;
+    let child = row.id;
+    rig.held_question(child).await;
+    for steer in [false, true] {
+        let error = rig
+            .kernel
+            .handle(
+                &agent,
+                held_test_request(child, TurnInput::text("agent message"), steer),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, fleet_protocol::ErrorCode::Conflict);
+        assert_eq!(
+            error.message,
+            "The delegate requires a person to continue its turn"
+        );
+    }
+    assert_eq!(held_test_count(&rig, &person, child).await, 0);
+    assert!(held_test_notices(&events, child, "message_held").is_empty());
+    let held = hold_test_input(
+        &rig,
+        &person,
+        child,
+        TurnInput::text("person message"),
+        false,
+    )
+    .await;
+    assert_eq!(held_test_count(&rig, &person, child).await, 1);
+    rig.release_turn(child).await;
+    wait_for_held_test_turn_end(&events, child, held).await;
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn held_dispatch_reports_one_result_per_message() {
+    for ambiguous in [false, true] {
+        let gate = Arc::new(ExitDuringStart {
+            ambiguous,
+            ..ExitDuringStart::default()
+        });
+        let fake = FakeDriver::new(FakeConfig {
+            steer: false,
+            ..FakeConfig::default()
+        });
+        let drivers = DriverRegistry::new()
+            .with(Arc::new(FakeDriver::default()))
+            .with(Arc::new(AsKind(
+                ExitDuringStartDriver(fake, Arc::clone(&gate)),
+                HarnessKind::Acp,
+            )));
+        let rig = rig_with_drivers(DaemonConfig::default(), drivers).await;
+        let mut person = RequestCtx::internal();
+        person.caller = fleet_daemon::ctx::Caller::Person;
+        person.held_turn_replies = true;
+        let events = Events::start(&rig.kernel);
+        let (session, first) = held_test_turn(&rig, &person, "first").await;
+        let head = hold_test_input(&rig, &person, session, TurnInput::text("head"), false).await;
+        let tail = hold_test_input(&rig, &person, session, TurnInput::text("tail"), false).await;
+        gate.armed.store(true, std::sync::atomic::Ordering::Release);
+        rig.release_turn(session).await;
+        wait_for("exit cancels the waiting message", || async {
+            held_test_notices(&events, session, "held_message_cancelled")
+                .iter()
+                .any(|notice| notice.starts_with(&tail.to_string()))
+                .then_some(())
+        })
+        .await;
+        gate.release.notify_one();
+        wait_for("dispatch result is reported", || async {
+            [
+                "held_message_delivered",
+                "held_message_refused",
+                "held_message_unknown",
+            ]
+            .into_iter()
+            .any(|code| !held_test_notices(&events, session, code).is_empty())
+            .then_some(())
+        })
+        .await;
+        let code = if ambiguous {
+            "held_message_unknown"
+        } else {
+            "held_message_refused"
+        };
+        let message = if ambiguous {
+            "Delivery unknown. Check the transcript before sending again."
+        } else {
+            "Queued message did not start: the session could not accept the message."
+        };
+        for kind in [
+            "held_message_delivered",
+            "held_message_refused",
+            "held_message_unknown",
+        ] {
+            let notices = held_test_notices(&events, session, kind);
+            if kind == code {
+                assert_eq!(notices, [format!("{head}: {message}")]);
+            } else {
+                assert!(notices.is_empty(), "{kind}: {notices:?}");
+            }
+        }
+        assert_eq!(
+            held_test_notices(&events, session, "held_message_cancelled"),
+            [format!("{tail}: Queued message was not sent.")]
+        );
+        assert_eq!(events.turn_starts(session), [Provenance::Human]);
+        assert!(events.all().into_iter().any(|body| {
+            matches!(body, EventBody::Session { event, .. }
+                if event.session == session && matches!(event.kind, EventKind::TurnStarted { turn, .. } if turn == first))
+        }));
+        assert_eq!(held_test_count(&rig, &person, session).await, 0);
+        rig.kernel.shutdown().await;
+    }
+}
+
+#[tokio::test]
 async fn held_messages_wait_for_an_available_delegate_slot() {
+    use fleet_core::attachment::AttachmentRequest;
+
     let (rig, person, events) = held_test_rig(0).await;
     rig.set_limits(&[("max_tree_concurrency", Some(2))]).await;
     let root = rig.root(FAST).await;
+    let other_root = rig.root(FAST).await;
+    let (_, other_child) = rig.delegate_row(other_root.id, json!({
+        "prompt": held_prompt("first in second tree"), "harness": "acp", "agent": "antigravity"
+    })).await;
+    let other_child = other_child.id;
+    let other_first = rig.held_question(other_child).await.turn;
+    let (_, other_blocker) = rig
+        .delegate_row(
+            other_root.id,
+            json!({
+                "prompt": held_prompt("blocker in second tree"), "agent": FAST
+            }),
+        )
+        .await;
+    rig.held_question(other_blocker.id).await;
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("document.txt");
+    std::fs::write(&path, "attachment data").unwrap();
+    let input = |text| {
+        TurnInput::text(text).with_attachments([AttachmentRequest {
+            path: path.clone(),
+            name: None,
+        }])
+    };
+    let other_second = hold_test_input(
+        &rig,
+        &person,
+        other_child,
+        input("second in second tree"),
+        false,
+    )
+    .await;
     let (_, child) = rig
         .delegate_row(
             root.id,
@@ -1869,7 +2330,7 @@ async fn held_messages_wait_for_an_available_delegate_slot() {
         .await;
     let blocker = blocker.id;
     rig.held_question(blocker).await;
-    let second = hold_test_input(&rig, &person, child, TurnInput::text("second"), false).await;
+    let second = hold_test_input(&rig, &person, child, input("second"), false).await;
     let third = hold_test_input(&rig, &person, child, TurnInput::text("third"), false).await;
     rig.set_limits(&[("max_tree_concurrency", Some(1))]).await;
     let (queued, failed) = rig
@@ -1883,7 +2344,23 @@ async fn held_messages_wait_for_an_available_delegate_slot() {
     assert_eq!(queued["phase"], "queued");
     let older = id_of(&queued, "delegate");
     rig.release_turn(child).await;
+    rig.release_turn(other_child).await;
     wait_for_held_test_turn_end(&events, child, first).await;
+    wait_for_held_test_turn_end(&events, other_child, other_first).await;
+    let (wake, other_wake) = wait_for("both trees have held slot observers", || async {
+        let broker = &rig.kernel.broker;
+        if broker.tree_stats(root.id).running != 1 || broker.tree_stats(other_root.id).running != 1
+        {
+            return None;
+        }
+        Some((
+            broker.held_slot_observer(root.id)?,
+            broker.held_slot_observer(other_root.id)?,
+        ))
+    })
+    .await;
+    assert_eq!(rig.kernel.attachments.copy_attempts(child), 0);
+    assert_eq!(rig.kernel.attachments.copy_attempts(other_child), 0);
     let mode = rig.session(child).await.permission_mode;
     tokio::time::timeout(
         WAIT,
@@ -1902,7 +2379,10 @@ async fn held_messages_wait_for_an_available_delegate_slot() {
     assert!(held_test_notices(&events, child, "held_message_refused").is_empty());
     rig.release_turn(blocker).await;
     rig.held_question(older).await;
+    assert!(wake.has_changed().unwrap());
+    assert!(!other_wake.has_changed().unwrap());
     assert_eq!(held_test_count(&rig, &person, child).await, 2);
+    assert_eq!(rig.kernel.attachments.copy_attempts(child), 0);
     assert!(held_test_notices(&events, child, "held_message_delivered").is_empty());
     rig.release_turn(older).await;
     wait_for_with_state(
@@ -1928,6 +2408,20 @@ async fn held_messages_wait_for_an_available_delegate_slot() {
         sent.iter().map(|entry| entry.turn).collect::<Vec<_>>(),
         [first, second, third]
     );
+    assert_eq!(rig.kernel.attachments.copy_attempts(child), 1);
+    assert!(!other_wake.has_changed().unwrap());
+    assert_eq!(held_test_count(&rig, &person, other_child).await, 1);
+    assert_eq!(rig.kernel.attachments.copy_attempts(other_child), 0);
+    rig.set_limits(&[("max_tree_concurrency", Some(2))]).await;
+    assert!(other_wake.has_changed().unwrap());
+    wait_for_held_test_turn_end(&events, other_child, other_second).await;
+    assert_eq!(rig.kernel.attachments.copy_attempts(other_child), 1);
+    let sent = crate::send_records::read_sent(&rig.kernel.deps.store, other_child).await;
+    assert_eq!(
+        sent.iter().map(|entry| entry.turn).collect::<Vec<_>>(),
+        [other_first, other_second]
+    );
+    rig.release_turn(other_blocker.id).await;
     rig.kernel.shutdown().await;
 }
 

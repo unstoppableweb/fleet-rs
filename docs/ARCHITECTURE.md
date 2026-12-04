@@ -7629,10 +7629,14 @@ A process-free daemon config test checks that omitting `telemetry` adds
     forks and restores.
   - *Held messages.* A negotiated send or steer can enter the hold only while the session is busy and native steering is unavailable.
     A send or steer with an idempotency key is not held.
+    Fleet refuses new sends requiring reopen or handoff and cancels waiting messages when either transition starts.
+    Fleet checks the receiver before admitting a hold and before copying attachments at start.
+    A refused transition cancels no messages. An accepted transition does not transfer or re-admit canceled messages.
     The hold accepts up to 8 messages and 1 MiB of encoded input per session.
     After a turn completes normally, the daemon admits held messages in order, one at a time.
     At start, the daemon checks state, reach, permissions and attachments for the receiver.
     If delivery is unknown, the daemon does not send the message again or advance the hold.
+    Only the dispatch owner reports the result of an in-flight message. Unknown delivery stops automatic dispatch of later messages.
     Interrupt, stop, tab close and accepted park cancel messages that still wait for delivery.
     A held message is kept in memory and is lost if fleetd restarts. `fleet session show` lists the held count.
   - *Compaction.* Before a guarded compaction the daemon applies the row's

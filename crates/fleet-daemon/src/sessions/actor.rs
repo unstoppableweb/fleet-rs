@@ -116,8 +116,7 @@ use tokio::time::Instant;
 
 mod held;
 mod owned_dispatch;
-pub(super) use held::HeldTransfer;
-use held::{HeldMessage, HeldMessages};
+use held::{HeldDispatch, HeldMessage, HeldMessages};
 use owned_dispatch::OwnedTurn;
 
 use super::env::{Admitted, Env};
@@ -808,7 +807,6 @@ struct KeptError {
 /// between it becoming idle and its first turn starting).
 #[derive(Clone)]
 pub(super) struct FirstTurn {
-    pub(super) held_transfer: Option<Arc<HeldTransfer>>,
     pub(super) initial_copies: Option<Arc<crate::attachments::InitialCopies>>,
     pub(super) turn: TurnId,
     pub(super) input: TurnInput,
@@ -865,6 +863,7 @@ struct TurnAdditions {
     delivery: Option<super::hooks::PendingTurnClaim>,
     dispatch_fence: Option<Arc<crate::broker::FollowupDispatch>>,
     held_dispatch: bool,
+    receiver_hold: Option<super::source_use::SourceHold>,
 }
 
 struct RestartDispatch {
@@ -1428,7 +1427,7 @@ pub(super) struct Actor {
     /// session is idle again, before the next command is taken.
     queued_compact: Option<QueuedCompact>,
     held_messages: Option<Box<HeldMessages>>,
-    held_parking: bool,
+    held_dispatch: Option<HeldDispatch>,
     /// The running (or starting) compaction's turn and its hold on this
     /// session, so no fork copies it meanwhile (see `source_use`). Released
     /// when that turn ends, its start fails, or the actor goes.
@@ -1675,7 +1674,7 @@ impl Actor {
             answer_by_person: true,
             queued_compact: None,
             held_messages: None,
-            held_parking: false,
+            held_dispatch: None,
             compact_hold: None,
             dispatch_hold: None,
             history_checkpoint: None,
@@ -2098,7 +2097,6 @@ impl Actor {
         }
         let first = match first_turn {
             Some(f) => {
-                let held = self.take_held_transfer(&f);
                 let announce = f.announce_failure;
                 let retry = f.clone();
                 if let Some(copies) = &retry.initial_copies {
@@ -2118,10 +2116,7 @@ impl Actor {
                     })
                 );
                 let result = started.map_err(|error| {
-                    if held.is_some()
-                        || retry.scheduled
-                        || (announce && self.live.row.lock().parent.is_none())
-                    {
+                    if retry.scheduled || (announce && self.live.row.lock().parent.is_none()) {
                         error.delivery_error(self.id)
                     } else {
                         CallError::from(error).into_service(self.id)
@@ -2144,19 +2139,7 @@ impl Actor {
                         notice: initial_prompt_failed(e),
                     });
                 }
-                if let Some((turn, usage)) = held {
-                    if result.as_ref().is_err_and(|error| error.not_sent)
-                        && retry
-                            .held_transfer
-                            .as_ref()
-                            .is_some_and(|transfer| transfer.cancel.is_cancelled())
-                    {
-                        self.cancel_held_messages();
-                    } else {
-                        self.finish_held_message(turn, usage, result.clone()).await;
-                    }
-                }
-                if reopen && held.is_none() {
+                if reopen {
                     Err(FirstTurnFailed::Reopen(retry))
                 } else {
                     result.map_err(FirstTurnFailed::Error)
@@ -2338,7 +2321,7 @@ impl Actor {
                                 riders,
                                 delivery,
                                 dispatch_fence,
-                                held_dispatch: false,
+                                ..TurnAdditions::default()
                             },
                             cancel,
                             hold_usage,
@@ -3128,15 +3111,18 @@ impl Actor {
             && !continuation
             && self.can_hold_message()
         {
-            self.hold_message(HeldMessage {
-                turn,
-                input,
-                provenance,
-                guard,
-                origin,
-                options: options.cloned().unwrap_or_default(),
-                usage,
-            })
+            self.hold_message(
+                HeldMessage {
+                    turn,
+                    input,
+                    provenance,
+                    guard,
+                    origin,
+                    options: options.cloned().unwrap_or_default(),
+                    usage,
+                },
+                options.is_some_and(|options| options.steer),
+            )
             .await?;
             return Ok(StartTurnOutcome::Held(turn));
         }
@@ -3211,6 +3197,27 @@ impl Actor {
         if marked {
             self.publish_row().await;
         }
+        if held_dispatch {
+            if let Some(blocked) = super::choice::blocked(&self.env, &self.live.row.lock(), true) {
+                return Err(blocked.not_sent().into());
+            }
+            additions.receiver_hold = Some(
+                self.settle_turn_receiver(interactive_person)
+                    .await
+                    .map_err(|error| error.into_service(self.id).not_sent())?,
+            );
+            if self.finished {
+                return Err(CallError::Gone);
+            }
+            if let Some(guard) = &guard {
+                self.env
+                    .deps
+                    .credentials
+                    .settled_check(|| guard())
+                    .await
+                    .map_err(ServiceError::not_sent)?;
+            }
+        }
         let (input, undo) = if options.is_some() {
             let receiver = {
                 let row = self.live.row.lock();
@@ -3282,7 +3289,7 @@ impl Actor {
                 .await
                 .map_err(|failed| {
                     ended_unsent = failed.outcome == StartOutcome::EndedUnsent;
-                    if (held_dispatch && !matches!(failed.error, CallError::Reopen))
+                    if held_dispatch
                         || (scheduled
                             && !matches!(failed.error, CallError::Busy(_) | CallError::Reopen))
                     {
@@ -3591,7 +3598,7 @@ impl Actor {
                 riders: first.riders,
                 delivery: first.delivery,
                 dispatch_fence: first.dispatch_fence,
-                held_dispatch: first.held_transfer.is_some(),
+                ..TurnAdditions::default()
             },
             Dispatch::Turn {
                 interactive_person: first.interactive_person,
@@ -3666,18 +3673,13 @@ impl Actor {
         // or an agent. Do not apply changes before a compaction: a change
         // stays pending for the next real turn, and a change that
         // needs a restart (`CallError::Reopen`) cannot refuse it.
-        let dispatch_hold = if let Dispatch::Turn {
+        let dispatch_hold = if let Some(hold) = additions.receiver_hold.take() {
+            Some(hold)
+        } else if let Dispatch::Turn {
             interactive_person, ..
         } = dispatch
         {
-            let hold = self.env.source_uses.dispatch(
-                self.id,
-                self.live.handle.confirms_settings(),
-                interactive_person,
-            )?;
-            self.settle_plugins().await?;
-            self.settle_settings().await?;
-            Some(hold)
+            Some(self.settle_turn_receiver(interactive_person).await?)
         } else {
             // A compaction applies the current model and effort or is refused.
             self.settle_switch_for_compaction().await?;
@@ -3772,6 +3774,20 @@ impl Actor {
         }
         drop(model_check_hold);
         result
+    }
+
+    async fn settle_turn_receiver(
+        &mut self,
+        interactive_person: bool,
+    ) -> Result<super::source_use::SourceHold, CallError> {
+        let hold = self.env.source_uses.dispatch(
+            self.id,
+            self.live.handle.confirms_settings(),
+            interactive_person,
+        )?;
+        self.settle_plugins().await?;
+        self.settle_settings().await?;
+        Ok(hold)
     }
 
     async fn reconcile_prior_history(&mut self) {
@@ -4007,6 +4023,7 @@ impl Actor {
             mut delivery,
             dispatch_fence,
             held_dispatch,
+            ..
         }: TurnAdditions,
         dispatch: Dispatch,
     ) -> Result<(), StartFailed> {
@@ -4545,7 +4562,14 @@ impl Actor {
                 && matches!(dispatch, Dispatch::Turn { .. })
                 && (matches!(error, HarnessError::Timeout(_))
                     || (!delegated && outcome == StartOutcome::Ambiguous));
-            let verdict = if uncharged_unknown && !delegated {
+            let held_started = held_dispatch
+                && self
+                    .held_dispatch
+                    .as_ref()
+                    .is_some_and(|dispatch| dispatch.turn == turn && dispatch.started);
+            let verdict = if held_started {
+                broker_delivery::DispatchVerdict::Sent
+            } else if uncharged_unknown && !delegated {
                 broker_delivery::DispatchVerdict::RetireUnchargedUnknown
             } else if outcome == StartOutcome::Refused {
                 broker_delivery::DispatchVerdict::DefinitelyRefused
@@ -4553,6 +4577,15 @@ impl Actor {
                 broker_delivery::DispatchVerdict::Unknown
             };
             self.record_owned_dispatch(turn, verdict).await?;
+            if held_started {
+                return Ok(());
+            }
+            if held_dispatch && self.finished {
+                return Err(StartFailed {
+                    error: error.into(),
+                    outcome,
+                });
+            }
             if uncharged_unknown {
                 if !held_dispatch {
                     self.emitter.emit(EventKind::Notice {
@@ -4572,7 +4605,7 @@ impl Actor {
                 });
             }
             if committed_input.is_some() {
-                if !pending || self.finished {
+                if !held_dispatch && (!pending || self.finished) {
                     return Ok(());
                 }
                 if outcome == StartOutcome::Ambiguous {
@@ -6703,8 +6736,7 @@ impl Actor {
                         tokio_util::sync::CancellationToken::new(),
                     )
                 }),
-                dispatch_fence: None,
-                held_dispatch: false,
+                ..TurnAdditions::default()
             },
         )
         .await?;
@@ -6909,9 +6941,7 @@ impl Actor {
                 return;
             }
         }
-        if !self.held_parking {
-            self.cancel_held_messages();
-        }
+        self.cancel_held_messages();
         // Answered by `end()`, once the session is fully gone: the index
         // entry removed and the permit released.
         self.close_reply = Some((reply, usage));
@@ -7634,6 +7664,12 @@ impl Actor {
     }
 
     async fn on_turn_started(&mut self, turn: TurnId) {
+        if let Some(dispatch) = &mut self.held_dispatch
+            && dispatch.turn == turn
+            && self.live.handle.history_turn_started(turn)
+        {
+            dispatch.started = true;
+        }
         self.quota_notices();
         let provider_start = self.live.writer_life.is_some()
             && !self.has_turn(turn)
@@ -10667,9 +10703,7 @@ impl Actor {
         // a running one ends with the session: a fork of the closed session
         // is not refused as "compacting".
         self.drop_queued_compact(&format!("the session {why} before it could start"));
-        if !self.held_parking {
-            self.cancel_held_messages();
-        }
+        self.cancel_held_messages();
         self.compact_hold = None;
         self.publish_deferred_offers();
         // One rule for a proposed plan: kept whenever the session can come

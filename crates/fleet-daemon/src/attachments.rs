@@ -82,6 +82,8 @@ pub struct Attachments {
     /// `$FLEET_HOME`, to refuse fleet's own files.
     home: PathBuf,
     creates: std::sync::Arc<KeyedLocks>,
+    #[cfg(feature = "test-support")]
+    copy_attempts: std::sync::Arc<parking_lot::Mutex<std::collections::HashMap<SessionId, usize>>>,
 }
 
 /// Input whose attachments were copied, and how to take the copies back if
@@ -166,7 +168,19 @@ impl Attachments {
             root: paths.attachments.clone(),
             home: paths.home.clone(),
             creates: std::sync::Arc::default(),
+            #[cfg(feature = "test-support")]
+            copy_attempts: std::sync::Arc::default(),
         }
+    }
+
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn copy_attempts(&self, session: SessionId) -> usize {
+        self.copy_attempts
+            .lock()
+            .get(&session)
+            .copied()
+            .unwrap_or_default()
     }
 
     /// The folder of `session`'s attachments.
@@ -393,6 +407,10 @@ impl Attachments {
         undo: &mut Undo,
         hide_diagnostics: bool,
     ) -> ServiceResult<Vec<ContentBlock>> {
+        #[cfg(feature = "test-support")]
+        {
+            *self.copy_attempts.lock().entry(session).or_default() += 1;
+        }
         let io_failure = |action, error: &std::io::Error| {
             if let Some(reason) = filesystem_refusal(error) {
                 reason

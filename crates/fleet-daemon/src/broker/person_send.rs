@@ -333,6 +333,16 @@ pub(super) fn matches_generation(run: &super::state::Run, send: &PersonSend) -> 
     GenerationId::from(&run.rec) == send.generation
 }
 
+pub(crate) fn check_held_caller(person: bool, active_delegate: bool) -> ServiceResult<()> {
+    if !person && active_delegate {
+        return Err(
+            ServiceError::conflict("The delegate requires a person to continue its turn")
+                .not_sent(),
+        );
+    }
+    Ok(())
+}
+
 impl Inner {
     fn reserve_person_slot(
         &self,
@@ -378,24 +388,27 @@ impl Inner {
         }
         let attempt = {
             let mut state = self.state.lock();
-            let wake = self.held_slot_changed.subscribe();
-            let generation = state.runs.get(&child).map(|run| (&run.rec).into());
-            if expected.is_some() && generation != expected {
+            let run = state.runs.get(&child);
+            if expected.is_some() && run.map(|run| GenerationId::from(&run.rec)) != expected {
                 return Err(ServiceError::conflict("the delegate changed").not_sent());
             }
-            let Some(generation) = generation else {
+            let Some(run) = run else {
                 return Ok(HeldSlot::Ready(None));
             };
-            if !person {
-                return Err(ServiceError::conflict(
-                    "The delegate requires a person to continue its turn",
-                )
-                .not_sent());
-            }
+            let generation = GenerationId::from(&run.rec);
+            let root = run.rec.root;
+            check_held_caller(person, true)?;
             match self.reserve_person_slot(&mut state, child, SendTurnIfBusy::Reject, true) {
                 Ok(Some(attempt)) => attempt,
                 Ok(None) => return Ok(HeldSlot::Ready(None)),
                 Err(error) if error.code == fleet_protocol::error::ErrorCode::ResourceExhausted => {
+                    let wake = state
+                        .trees
+                        .entry(root)
+                        .or_default()
+                        .held_slot_changed
+                        .get_or_insert_with(|| watch::Sender::new(()))
+                        .subscribe();
                     return Ok(HeldSlot::Wait(generation, wake));
                 }
                 Err(error) => return Err(error.not_sent()),

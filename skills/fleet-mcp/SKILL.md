@@ -773,14 +773,11 @@ Every result is bounded; nothing is unbounded text.
 
 If the person sends to an idle delegate that is waiting and its tree has no
 free slot, `fleet_session_send` returns `status: "queued"`, `turn`, and
-`queue_position` immediately, even with `wait: true`. Do not send the prompt
-again to start it. Use `if_busy: "reject"` for retryable `receiver_busy` instead
-of queueing; `if_busy: "queue"` is the default. The bridge generates an
-`idempotency_key` if you omit one.
-To retry the same queued send after a timeout or disconnect, specify a key on
-the first call and reuse it for the same input. Use distinct keys for distinct
-sends, even with the same text. Disconnecting does not cancel a queued send;
-stopping the session does.
+`queue_position` immediately, even with `wait: true`. Use `if_busy: "reject"`
+for retryable `receiver_busy` instead of queueing. `if_busy: "queue"` is the default.
+When the connection supports held replies, the bridge leaves an omitted send key absent.
+For a replayable delegate-slot send, supply `idempotency_key` on the first request.
+Reuse that key only for the same request. An explicit key prevents a next-turn hold.
 
 `fleet_session_send {session, text, if_state: ["idle", "parked"]}` checks and acts
 atomically in the daemon. A mismatch is `isError: true` with a JSON text block:
@@ -798,11 +795,16 @@ reserved person can retry without a notice. An agent cannot claim the reservatio
 For one-shot start-or-steer delivery use
 `fleet_session_send {session, text, steer: true, if_state: ["idle", "parked", "running", "awaiting_approval"]}`.
 `running` and `awaiting_approval` require `steer: true`; this does not answer approvals.
-A held message is kept in memory and is lost if fleetd restarts. `fleet session show` lists the held count.
-A busy Antigravity session can hold a send or steer without an `idempotency_key` if native steering is unavailable.
+`fleet session show` lists the held count.
+A busy Antigravity session can hold an unkeyed message when native steering is unavailable.
+A held receipt reserves a turn ID. It does not confirm a start.
+Do not repeat a request that returned `held` or `queued`.
 The hold accepts up to 8 messages and 1 MiB of encoded input per session.
 The daemon starts held messages in order after a normal turn end. It checks reach, permissions, state and attachments at start.
 A tool returns `status: "held"` and the reserved turn ID immediately, even with `wait: true`.
+A held reply returns immediately, even when the caller requests a wait.
+A queued delegate-slot send waits for a slot.
+After a daemon restart, check the transcript and send again if the message is missing.
 If delivery is unknown, the daemon does not send the message again or advance the hold.
 Interrupt, stop, tab close and accepted park cancel messages that still wait for delivery.
 For Antigravity ACP, a raw `/compact` prompt or steer is refused with
@@ -861,18 +863,9 @@ moving on cancels it (`error.code` `superseded`). The owner turns it off with
 
 ## Errors and retries
 
-Messages name the failure class and the next step. Common ones: `NotFound` (list ids with
-`fleet_projects` / `fleet_worktrees` / `fleet_sessions`), `InvalidRequest` (fix arguments),
-`Conflict` (state does not allow it: a running session refuses a message, never queues it, and
-needs `fleet_session_wait`, `fleet_session_steer` or `fleet_session_interrupt`),
-`Unavailable` / `ResourceExhausted` (transient: retry shortly), `Timeout` (the operation
-may have been applied: check state first). If the daemon cannot be reached the message
-says to check `fleetd` and `FLEET_HOME`.
-
-Mutating tools accept `idempotency_key` (a short unique string, 1 to 128 bytes). Reuse the
-same key to retry after a timeout or lost connection: the daemon replays the first outcome
-instead of repeating the action (`fleet_project_add` twice with one key returns the same
-project). A different key means a new action, so do not generate fresh keys on retries.
+A full hold queue refuses the new message. Existing entries do not change.
+After a timeout or disconnect without a receipt, check the transcript before sending unkeyed input again.
+If delivery is unknown, check the transcript before you send again.
 
 ## Patterns to avoid
 

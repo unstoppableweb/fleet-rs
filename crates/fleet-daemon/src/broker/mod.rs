@@ -121,8 +121,8 @@ mod legacy_recovery;
 mod notice;
 mod persist;
 mod person_send;
-pub(crate) use person_send::PersonSendResponse;
 pub use person_send::{HeldContinuation, HeldSlot};
+pub(crate) use person_send::{PersonSendResponse, check_held_caller};
 mod read;
 #[cfg(test)]
 mod reopen_tests;
@@ -230,7 +230,6 @@ pub(crate) struct Inner {
     reservation_issuer: RwLock<Option<ReservationIssuer>>,
     pub(crate) persist: Persister,
     delivery: OnceLock<uuid::Uuid>,
-    held_slot_changed: tokio::sync::watch::Sender<()>,
     /// Tokens of the per-session HTTP MCP route.
     pub(crate) routes: Arc<ToolRoutes>,
     // Unbounded on purpose: a few small events per turn / session end of a
@@ -363,11 +362,16 @@ impl Inner {
         let launched = {
             let mut st = self.state.lock();
             let cap = self.limits().tree_concurrency_cap();
+            let cap_changed = st.held_slot_cap.replace(cap) != Some(cap);
             let roots: Vec<SessionId> = st
                 .trees
-                .iter()
-                .filter(|(_, t)| t.running < cap && !t.queue.is_empty())
-                .map(|(root, _)| *root)
+                .iter_mut()
+                .filter_map(|(root, tree)| {
+                    if cap_changed {
+                        tree.wake_held_slots();
+                    }
+                    (tree.running < cap && !tree.queue.is_empty()).then_some(*root)
+                })
                 .collect();
             let launched = roots
                 .into_iter()
@@ -383,7 +387,6 @@ impl Inner {
     /// (`State::waits_changed`). Call under the same lock, after them: the
     /// persister keeps the order of record changes.
     pub(crate) fn publish_waits(&self, st: &mut State) {
-        let _ = self.held_slot_changed.send(());
         if st.waits_changed.is_empty() {
             return;
         }
@@ -867,7 +870,6 @@ impl Broker {
             reservation_issuer: RwLock::new(Some(reservation_issuer)),
             persist,
             delivery: delivery.map_or_else(OnceLock::new, OnceLock::from),
-            held_slot_changed: tokio::sync::watch::Sender::new(()),
             routes: Arc::new(ToolRoutes::default()),
             events,
             interest: Interest::default(),
@@ -1118,6 +1120,14 @@ impl Broker {
     /// `SessionManager::limits_changed`.)
     pub fn limits_changed(&self) {
         self.inner.admit_waiting();
+    }
+
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn held_slot_observer(&self, root: SessionId) -> Option<tokio::sync::watch::Receiver<()>> {
+        let state = self.inner.state.lock();
+        let wake = state.trees.get(&root)?.held_slot_changed.as_ref()?;
+        (wake.receiver_count() > 0).then(|| wake.subscribe())
     }
 
     /// Waits until every record change made so far is committed.

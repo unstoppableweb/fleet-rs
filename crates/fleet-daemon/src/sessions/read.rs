@@ -374,12 +374,6 @@ impl Env {
     /// The session row plus its pending approvals and capabilities.
     pub(super) async fn session_detail(&self, id: SessionId) -> ServiceResult<SessionDetail> {
         let stale_legacy_owner = self.has_stale_owner(id).await?;
-        let transferring = || {
-            self.held_opens
-                .lock()
-                .get(&id)
-                .map_or(0, |transfer| transfer.count())
-        };
         // Capture the live facts first, then the row: a live session's row is
         // the in-memory one, so both come from the same instant.
         if let Some(live) = self.index.live(id) {
@@ -391,8 +385,7 @@ impl Env {
             let running_turn_user_item = self.running_turn_user_item(&session).await?;
             return Ok(SessionDetail {
                 session,
-                held_count: transferring()
-                    .max(live.held_count.load(std::sync::atomic::Ordering::Relaxed)),
+                held_count: live.held_count.load(std::sync::atomic::Ordering::Relaxed),
                 pending_approvals: live.approvals.lock().clone(),
                 capabilities: live.shown_caps(),
                 plugins,
@@ -420,7 +413,7 @@ impl Env {
         let running_turn_user_item = self.running_turn_user_item(&session).await?;
         Ok(SessionDetail {
             session,
-            held_count: transferring(),
+            held_count: 0,
             pending_approvals,
             capabilities: None,
             plugins,

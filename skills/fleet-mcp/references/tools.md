@@ -65,13 +65,24 @@ had to reopen. The session posts a `handoff_checkpoint_pending` notice.
 After confirmed exit, a failed transcript write does not postpone the handoff.
 The session posts `handoff_transcript_gap` if the stored transcript may be incomplete.
 
-A held message is kept in memory and is lost if fleetd restarts. `fleet session show` lists the held count.
-A busy Antigravity session can hold a send or steer without an `idempotency_key` if native steering is unavailable.
+`fleet session show` lists the held count.
+A busy Antigravity session can hold an unkeyed message when native steering is unavailable.
+A held receipt reserves a turn ID. It does not confirm a start.
+Do not repeat a request that returned `held` or `queued`.
+When the connection supports held replies, the bridge leaves an omitted send key absent.
+For a replayable delegate-slot send, supply `idempotency_key` on the first request.
+Reuse that key only for the same request. An explicit key prevents a next-turn hold.
 The hold accepts up to 8 messages and 1 MiB of encoded input per session.
 A held reply gives `status: "held"` and the reserved turn ID, even with `wait: true`.
+A held reply returns immediately, even when the caller requests a wait.
+A queued delegate-slot send waits for a slot.
+After a daemon restart, check the transcript and send again if the message is missing.
 The daemon starts held messages in order after a normal turn end. It checks reach, permissions, state and attachments at start.
 If delivery is unknown, the daemon does not send the message again or advance the hold.
 Interrupt, stop, tab close and accepted park cancel messages that still wait for delivery.
+A full hold queue refuses the new message. Existing entries do not change.
+After a timeout or disconnect without a receipt, check the transcript before sending unkeyed input again.
+If delivery is unknown, check the transcript before you send again.
 
 | Tool | Arguments | Notes |
 |---|---|---|

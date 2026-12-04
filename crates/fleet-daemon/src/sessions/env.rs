@@ -84,7 +84,6 @@ pub(super) struct Env {
     pub(super) attachments: crate::attachments::Attachments,
     pub(super) worktrees: Arc<WorktreeService>,
     pub(super) index: Index,
-    pub(super) held_opens: Mutex<HashMap<SessionId, Arc<super::actor::HeldTransfer>>>,
     pub(super) admission: Admission,
     pub(super) counters: Counters,
     /// Shared best-effort tap for human turn starts.
@@ -581,7 +580,6 @@ impl Env {
             drivers,
             worktrees,
             index: Index::default(),
-            held_opens: Mutex::default(),
             counters: Counters::default(),
             turn_signal_tap: super::TurnSignalTap::default(),
             ingest_tap: super::IngestTap::default(),
@@ -863,13 +861,6 @@ impl Drop for Hold {
 }
 
 impl Env {
-    pub(super) fn cancel_held_open(&self, id: SessionId) -> bool {
-        self.held_opens.lock().get(&id).is_some_and(|open| {
-            open.cancel.cancel();
-            true
-        })
-    }
-
     /// Takes the hold for a session that will run in `worktree` (or in a bare
     /// cwd when `None`). Fails if the worktree is gone, not ready, or being
     /// removed.
