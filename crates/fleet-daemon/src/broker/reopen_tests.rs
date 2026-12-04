@@ -13238,6 +13238,79 @@ async fn cutover_failed_native_followup_keeps_the_saved_result() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cutover_stop_answers_during_delegate_wait_settlement() {
+    use fleet_store::broker_delivery::{GenerationId, GenerationState, generation};
+
+    let rig = Rig::with(Limits {
+        notice_quiet: Duration::from_millis(10),
+        notice_cap: Duration::from_millis(10),
+        idle_park_after: Duration::from_hours(1),
+        ..Limits::default()
+    })
+    .await;
+    enable_cutover(&rig).await;
+    let root = rig.root().await;
+    let child = start_background(&rig, root).await;
+    clear_background(&rig, child).await;
+    let inner = rig.inner();
+    let store = &inner.deps.store;
+    let key = GenerationId {
+        parent: root,
+        child,
+        generation: 1,
+    };
+    let saved_item = inner.state.lock().runs[&child]
+        .wait_completion
+        .as_ref()
+        .unwrap()
+        .1
+        .item
+        .unwrap();
+    let turn = native_start(&rig, child).await;
+    let (submitted, release) = inner.persist.before_settle.arm(child);
+    native_end(&rig, child, turn).await;
+    tokio::time::timeout(WAIT, submitted)
+        .await
+        .expect("The broker must submit the settlement")
+        .unwrap();
+    let stopped = tokio::time::timeout(
+        WAIT,
+        rig.tool(root, "fleet_delegate_stop", json!({"delegate": child})),
+    )
+    .await
+    .expect("Stop must reply while the settlement verdict is pending");
+    assert_eq!(stopped["stopped"], true);
+    let still_active = store
+        .read(move |conn| generation(conn, key))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(still_active.state, GenerationState::Active);
+    release.send(()).unwrap();
+
+    let report = wait_for("one accepted report", || async {
+        accepted_test_report(store, key).await
+    })
+    .await;
+    assert_eq!(report.reports, [key]);
+    drain_broker_events(inner).await;
+    let settled = store
+        .read(move |conn| generation(conn, key))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(settled.state, GenerationState::Settled);
+    assert_eq!(settled.record.status, DelegationStatus::Completed);
+    assert_eq!(settled.record.results.len(), 1);
+    assert_eq!(settled.record.results[0].item, Some(saved_item));
+    wait_for("one report in the parent transcript", || async {
+        (rig.mentions(root, child).await == 1).then_some(())
+    })
+    .await;
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cutover_wait_installation_keeps_the_native_end() {
     use fleet_store::broker_delivery::{
         GenerationId, GenerationState, OwnerPhase, generation, owner_snapshot,
