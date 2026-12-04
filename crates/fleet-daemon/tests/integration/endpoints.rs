@@ -6602,17 +6602,20 @@ async fn session_endpoint_rejects_invalid_profile_credentials_and_busy_work_with
         )
         .await
         .unwrap();
-    eventually("background turn ends", async || {
-        rig.kernel
-            .sessions
-            .get(background.id)
-            .await
-            .unwrap()
-            .last_turn
-            .is_some_and(|t| t.turn == turn)
-    })
+    let before = crate::wait::wait_for_within(
+        "background session is idle after the turn ends",
+        Duration::from_secs(10),
+        || async {
+            let row = rig.kernel.sessions.get(background.id).await.unwrap();
+            (row.state == SessionState::Idle
+                && row
+                    .last_turn
+                    .as_ref()
+                    .is_some_and(|ended| ended.turn == turn))
+            .then_some(row)
+        },
+    )
     .await;
-    let before = rig.kernel.sessions.get(background.id).await.unwrap();
     assert_eq!(before.background.len(), 1);
     assert_eq!(
         rig.kernel
