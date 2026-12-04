@@ -29,22 +29,18 @@ use fleet_protocol::request::{CreateSession, RequestBody, SendOptions};
 use fleet_protocol::response::ResponseBody;
 use fleet_store::broker_delivery::{OwnerPhase, owner_snapshot};
 
+#[cfg(unix)]
+#[path = "../../../fleet/tests/fixtures/steer_agent.rs"]
+mod steer_agent;
+
 const WAIT: Duration = Duration::from_secs(20);
 /// A turn that runs for about two seconds.
 const BUSY: &str = "fake:chunks=8,interval_ms=250";
 
 #[cfg(unix)]
 pub(super) async fn codex_kernel(root: &std::path::Path) -> Arc<Kernel> {
-    use std::os::unix::fs::PermissionsExt as _;
-
     let binary = root.join("codex");
-    std::fs::write(
-        &binary,
-        include_str!("../../../fleet/tests/fixtures/steer-agent.py"),
-    )
-    .expect("scripted app-server");
-    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755))
-        .expect("make app-server executable");
+    steer_agent::install_steering_fixture(&binary);
     let supervisor = Supervisor::new();
     let driver = fleet_harness_codex::CodexDriver::with_supervisor(
         fleet_harness_codex::CodexConfig {

@@ -489,6 +489,7 @@ fn launch_in_mode(
     let (sink, events) = fleet_harness::sink::channel(1);
     let native = conn.agent.antigravity_preset.is_some();
     let launch = Launch {
+        build_check: None,
         cx,
         agent: Arc::clone(&conn.agent),
         conn,

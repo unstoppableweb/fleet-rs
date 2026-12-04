@@ -71,6 +71,7 @@ use parking_lot::Mutex;
 
 use super::env::Env;
 use super::tabs::{RowPatch, ValidatedSettings};
+use crate::config::AgentBuild;
 use crate::error::{ServiceError, ServiceResult};
 
 /// Longest accepted reasoning effort or model id, in bytes.
@@ -404,6 +405,7 @@ pub(super) async fn check_effort(
 /// Native catalog facts cannot authorize a routed endpoint's account.
 pub(super) async fn check_speed(
     driver: &dyn HarnessDriver,
+    build: &AgentBuild,
     harness: &HarnessRef,
     model: Option<&str>,
     routed: bool,
@@ -422,6 +424,7 @@ pub(super) async fn check_speed(
             ));
         };
         let models = driver.models_for_speed(harness.agent.as_deref()).await;
+        build.check_open()?;
         let selected = models.iter().find(|m| m.id == model);
         if !selected.is_some_and(|m| m.speed_levels.contains(&speed)) {
             return Err(ServiceError::invalid(
@@ -591,6 +594,7 @@ impl Env {
             let driver = self.driver_for(row.harness.kind)?;
             check_speed(
                 &*driver,
+                &self.deps.config.agent_build,
                 &row.harness,
                 model_after,
                 row.endpoint.is_some(),

@@ -42,6 +42,9 @@ pub enum StoreError {
         /// Highest version this build can migrate to and read.
         supported: u32,
     },
+    /// The read-only accessor requires the current schema.
+    #[error("database schema requires migration")]
+    SchemaTooOld,
     /// A migration step failed; the database is unchanged by that step.
     #[error("migration to v{version} failed: {reason}")]
     Migration {

@@ -358,6 +358,7 @@ fn rig(opts: RigOptions) -> Rig {
         er,
         ew,
         Params {
+            build_check: None,
             shared: Arc::clone(&shared),
             sink,
             tools: opts.tools,

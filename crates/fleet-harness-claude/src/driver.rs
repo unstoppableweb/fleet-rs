@@ -211,6 +211,7 @@ impl HarnessDriver for ClaudeDriver {
             .cwd(&spec.cwd)
             .env(policy)
             .label(format!("claude:{}", spec.session));
+        spec.ensure_can_open()?;
         let mut child = self
             .gateway_env
             .spawn_session(&self.supervisor, process, &[], &launch.env)
@@ -278,6 +279,7 @@ impl HarnessDriver for ClaudeDriver {
                     live.lock().remove(&key);
                 }),
                 models: self.models.clone(),
+                build_check: spec.check_open,
             },
         );
 

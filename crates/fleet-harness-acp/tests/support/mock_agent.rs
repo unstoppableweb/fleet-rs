@@ -405,15 +405,19 @@ async fn main() -> Result<()> {
         .on_receive_request(
             async move |_req: AuthenticateRequest, responder, _cx| {
                 s_auth.authed.store(true, Ordering::SeqCst);
+                log("authenticate");
                 responder.respond(AuthenticateResponse::new())
             },
             agent_client_protocol::on_receive_request!(),
         )
         .on_receive_request(
             async move |req: NewSessionRequest, responder, cx| {
-                if flag("MOCK_AUTH") && !s_new.authed.load(Ordering::SeqCst) {
-                    return responder
-                        .respond_with_error(agent_client_protocol::Error::auth_required());
+                if flag("MOCK_AUTH") {
+                    log("session/new");
+                    if !s_new.authed.load(Ordering::SeqCst) {
+                        return responder
+                            .respond_with_error(agent_client_protocol::Error::auth_required());
+                    }
                 }
                 log_dirs("new", &req.additional_directories);
                 let n = s_new.next.fetch_add(1, Ordering::SeqCst);

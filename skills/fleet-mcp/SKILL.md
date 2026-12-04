@@ -932,9 +932,13 @@ plus model, effort, context consumption and context capacity. Unknown values
 stay `null`. Check `input_includes_cache` and `output_includes_reasoning`
 before combining categories. Claude and Codex set these flags to false and
 true after normalization. Do not add their reasoning to output again.
-Generic ACP keeps native counts and leaves both flags `null`. Fleet does not
-infer ACP category overlap. A Codex model reroute leaves model
-and effort unknown for that turn. Its measured counters remain available.
+Generic ACP keeps native counts and leaves both flags `null`.
+For the Antigravity preset, Fleet leaves `input_includes_cache` unknown if
+either cache count is missing. Fleet sets the flag to `false` only when input,
+output, and both cache counts sum to the reported total. Otherwise, the flag
+stays unknown. `output_includes_reasoning` stays unknown.
+A Codex model reroute leaves model and effort unknown for that turn.
+Its measured counters remain available.
 ACP model and effort stay unknown
 when a setting acknowledgement is pending at prompt submission.
 After an unsuccessful setting request, including a selection during session

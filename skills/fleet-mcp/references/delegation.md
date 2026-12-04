@@ -354,6 +354,10 @@ reports. Omit `session` to read your own session. Supply a session id to read
 another session in your project or delegation tree. Use `cursor` and `limit`
 for turn pages. The response uses `turns.next` for the next cursor.
 Do not treat `null` as zero. Check report coverage before you compare totals.
-Claude/Codex output includes reasoning. Generic ACP leaves category overlap
-unknown. Check `input_includes_cache` and `output_includes_reasoning` before
+Claude/Codex output includes reasoning. Generic ACP leaves both flags unknown.
+For the Antigravity preset, Fleet leaves `input_includes_cache` unknown if
+either cache count is missing. Fleet sets the flag to `false` only when input,
+output, and both cache counts sum to the reported total. Otherwise, the flag
+stays unknown. `output_includes_reasoning` stays unknown.
+Check `input_includes_cache` and `output_includes_reasoning` before
 combining categories. Forked history is excluded.

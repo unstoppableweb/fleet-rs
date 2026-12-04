@@ -38,9 +38,14 @@ mod mcp_stdio;
 mod remote;
 #[path = "cli/skill_drift.rs"]
 mod skill_drift;
+#[cfg(unix)]
+#[path = "fixtures/steer_agent.rs"]
+mod steer_agent;
 
 use daemon_guard::ChildGuard;
 use fleet::{Fleet, bench, fleetd_bin, metric};
+#[cfg(unix)]
+use steer_agent::install_steering_fixture;
 
 #[test]
 fn dispatch_repair_cli_has_no_confirmation_bypass() {
@@ -8356,21 +8361,10 @@ fn refused_conditional_send_with_wait_is_exit_4_json_and_text_otherwise() {
 
 #[cfg(unix)]
 fn cli_steering_fixture(harness: &str, claude_fixture: &str) {
-    use std::os::unix::fs::PermissionsExt as _;
     let f = Fleet::new();
     let cwd = tempfile::tempdir().unwrap();
     let binary = cwd.path().join(harness);
-    std::fs::write(&binary, include_str!("fixtures/steer-agent.py")).unwrap();
-    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
-    // Pay macOS's first-exec check before the adapter's initialize deadline.
-    assert!(
-        Command::new(&binary)
-            .arg("__warm_up__")
-            .stdin(Stdio::null())
-            .status()
-            .unwrap()
-            .success()
-    );
+    install_steering_fixture(&binary);
     std::fs::write(cwd.path().join("claude.ndjson"), claude_fixture).unwrap();
     let other = if harness == "claude" {
         "codex"
@@ -8380,7 +8374,7 @@ fn cli_steering_fixture(harness: &str, claude_fixture: &str) {
     std::fs::write(
         f.home.path().join("config.toml"),
         format!(
-            "[{harness}]\nbinary = {}\n[{other}]\nenabled = false\n",
+            "[agents.build]\nenabled = false\n[{harness}]\nbinary = {}\n[{other}]\nenabled = false\n",
             serde_json::to_string(&binary).unwrap()
         ),
     )
@@ -8569,17 +8563,14 @@ fn cli_steer_reaches_codex_running_turn_rpc() {
 #[cfg(unix)]
 #[test]
 fn cli_codex_compaction_reports_an_operation_and_waits_for_observation() {
-    use std::os::unix::fs::PermissionsExt as _;
-
     let fleet = Fleet::new();
     let cwd = tempfile::tempdir().unwrap();
     let binary = cwd.path().join("codex");
-    std::fs::write(&binary, include_str!("fixtures/steer-agent.py")).unwrap();
-    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+    install_steering_fixture(&binary);
     std::fs::write(
         fleet.home.path().join("config.toml"),
         format!(
-            "[codex]\nbinary = {}\n[claude]\nenabled = false\n",
+            "[agents.build]\nenabled = false\n[codex]\nbinary = {}\n[claude]\nenabled = false\n",
             serde_json::to_string(&binary).unwrap(),
         ),
     )
@@ -8705,20 +8696,12 @@ fn approval_requested_events<'a>(value: &'a Value, found: &mut Vec<&'a Value>) {
     }
 }
 
+#[cfg(unix)]
 fn steer_wait_shows_existing_approval(as_json: bool) {
-    use std::os::unix::fs::PermissionsExt as _;
     let f = Fleet::new();
     let cwd = tempfile::tempdir().unwrap();
     let binary = cwd.path().join("codex");
-    std::fs::write(&binary, include_str!("fixtures/steer-agent.py")).unwrap();
-    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
-    assert!(
-        Command::new(&binary)
-            .stdin(Stdio::null())
-            .status()
-            .unwrap()
-            .success()
-    );
+    install_steering_fixture(&binary);
     std::fs::write(
         cwd.path().join("approval.json"),
         include_str!("../../fleet-harness-codex/tests/fixtures/command_approval.json"),
@@ -8727,7 +8710,7 @@ fn steer_wait_shows_existing_approval(as_json: bool) {
     std::fs::write(
         f.home.path().join("config.toml"),
         format!(
-            "[codex]\nbinary = {}\n[claude]\nenabled = false\n",
+            "[agents.build]\nenabled = false\n[codex]\nbinary = {}\n[claude]\nenabled = false\n",
             serde_json::to_string(&binary).unwrap()
         ),
     )

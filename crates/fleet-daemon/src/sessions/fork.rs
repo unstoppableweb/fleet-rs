@@ -15,6 +15,7 @@ use fleet_core::model::{HarnessKind, NativeRef, Session, SessionState};
 use fleet_core::order::Place;
 use fleet_core::{OperationId, SessionId};
 use fleet_harness::acp::{ForkCommitCheck, ForkDiscard, ForkDiscardProof};
+use fleet_harness::spi::ForkLaunch;
 use fleet_harness::{CloseMode, HarnessError, HarnessSession};
 use fleet_protocol::request::CreateSession;
 use fleet_store::forks::{self, AcpDiscardChange, CommitFence};
@@ -832,6 +833,8 @@ impl Env {
         let driver = self.driver_for(HarnessKind::Acp)?;
         let prepared =
             super::endpoint::prepare(self, source.endpoint, true, &source.harness, None).await?;
+        let check_open =
+            super::open::recovery_open_check(&self.deps.config.agent_build, prepared.as_ref());
         let endpoint = match prepared {
             Some(prepared) => Some(
                 self.deps
@@ -847,9 +850,12 @@ impl Env {
             .discard_acp_fork(
                 source,
                 native,
-                endpoint.as_ref().map(|route| &route.endpoint),
-                &super::open::agent_launch_env(self),
-                &super::open::agent_env_inheritance(),
+                ForkLaunch {
+                    endpoint: endpoint.as_ref().map(|route| &route.endpoint),
+                    env: &super::open::agent_launch_env(self),
+                    env_inherit: &self.deps.config.agent_build.env_inherit(),
+                    check_open,
+                },
                 ForkDiscard {
                     journal: &journal,
                     target: &target,
@@ -919,6 +925,8 @@ impl Env {
             } else {
                 None
             };
+            let check_open =
+                super::open::recovery_open_check(&self.deps.config.agent_build, prepared.as_ref());
             let launch_env = super::open::agent_launch_env(self);
             let endpoint = match prepared {
                 Some(prepared) => Some(
@@ -933,9 +941,12 @@ impl Env {
                 .discard_fork(
                     source,
                     native,
-                    endpoint.as_ref().map(|route| &route.endpoint),
-                    &launch_env,
-                    &super::open::agent_env_inheritance(),
+                    ForkLaunch {
+                        endpoint: endpoint.as_ref().map(|route| &route.endpoint),
+                        env: &launch_env,
+                        env_inherit: &self.deps.config.agent_build.env_inherit(),
+                        check_open,
+                    },
                 )
                 .await?;
         } else {

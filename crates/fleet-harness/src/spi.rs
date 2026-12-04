@@ -45,6 +45,45 @@ pub type ModelsSaved = Arc<dyn Fn(Option<&str>, &[ModelInfo]) + Send + Sync>;
 /// blocks.
 pub type ProcessHook = Arc<dyn Fn(u32) + Send + Sync>;
 
+/// Checks a daemon prerequisite at an adapter's launch or request boundary.
+/// The callback runs synchronously and must not call back into the driver.
+pub type OpenCheck = Arc<dyn Fn() -> Result<(), HarnessError> + Send + Sync>;
+
+/// Process settings for recovery of a native fork child.
+pub struct ForkLaunch<'a> {
+    /// The route of the child to discard.
+    pub endpoint: Option<&'a ResolvedEndpoint>,
+    /// Edits for a provider process.
+    pub env: &'a [(String, Option<String>)],
+    /// Environment inheritance for the provider process.
+    pub env_inherit: &'a EnvInherit,
+    /// Check this before starting a new provider process, not before reuse.
+    pub check_open: Option<OpenCheck>,
+}
+
+impl std::fmt::Debug for ForkLaunch<'_> {
+    /// Prints names and presence only: environment values may carry secrets.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ForkLaunch")
+            .field("endpoint", &self.endpoint.is_some())
+            .field(
+                "env",
+                &self.env.iter().map(|(name, _)| name).collect::<Vec<_>>(),
+            )
+            .field("env_inherit", &self.env_inherit)
+            .field("check_open", &self.check_open.is_some())
+            .finish()
+    }
+}
+
+/// Runs the configured prerequisite, if any, at the admission point.
+pub fn check_admission(check: Option<&OpenCheck>) -> Result<(), HarnessError> {
+    match check {
+        Some(check) => check(),
+        None => Ok(()),
+    }
+}
+
 /// A guarded adapter's synchronous handoff of its confirmed prompt model.
 #[derive(Debug, Clone, Copy)]
 pub enum TurnModelEvent<'a> {
@@ -123,6 +162,8 @@ pub struct SessionSpec {
     pub credential: Option<fleet_core::session_credential::SessionCredential>,
     /// Called when the process serving this session is known.
     pub on_process: Option<ProcessHook>,
+    /// Rechecks a daemon prerequisite after an adapter waits to open or send.
+    pub check_open: Option<OpenCheck>,
     /// How much of the daemon's own environment the harness process inherits.
     pub env_inherit: EnvInherit,
     /// How `resume` is applied (continue the conversation or fork it).
@@ -200,6 +241,7 @@ impl std::fmt::Debug for SessionSpec {
             .field("env_keys", &env)
             .field("credential_set", &self.credential.is_some())
             .field("on_process_set", &self.on_process.is_some())
+            .field("check_open_set", &self.check_open.is_some())
             .field("env_inherit", &self.env_inherit)
             .field("resume_mode", &self.resume_mode)
             .field("reasoning_effort", &self.reasoning_effort)
@@ -210,6 +252,11 @@ impl std::fmt::Debug for SessionSpec {
 }
 
 impl SessionSpec {
+    /// Rechecks the daemon prerequisite immediately before a launch or open request.
+    pub fn ensure_can_open(&self) -> Result<(), HarnessError> {
+        check_admission(self.check_open.as_ref())
+    }
+
     /// A minimal spec for tests: new session in `cwd`.
     #[must_use]
     pub fn new(session: SessionId, kind: HarnessKind, cwd: PathBuf) -> Self {
@@ -230,6 +277,7 @@ impl SessionSpec {
             env: Vec::new(),
             credential: None,
             on_process: None,
+            check_open: None,
             env_inherit: EnvInherit::default(),
             resume_mode: ResumeMode::default(),
             reasoning_effort: None,
@@ -687,9 +735,7 @@ pub trait HarnessDriver: Send + Sync + 'static {
         &self,
         _source: &fleet_core::model::Session,
         _native: &NativeRef,
-        _endpoint: Option<&ResolvedEndpoint>,
-        _launch_env: &[(String, Option<String>)],
-        _env_inherit: &EnvInherit,
+        _launch: ForkLaunch<'_>,
     ) -> Result<(), HarnessError> {
         Err(HarnessError::Unsupported("recovering a native fork child"))
     }
@@ -699,16 +745,12 @@ pub trait HarnessDriver: Send + Sync + 'static {
         &self,
         source: &fleet_core::model::Session,
         native: &NativeRef,
-        endpoint: Option<&ResolvedEndpoint>,
-        launch_env: &[(String, Option<String>)],
-        env_inherit: &EnvInherit,
+        launch: ForkLaunch<'_>,
         discard: crate::acp::ForkDiscard<'_>,
     ) -> Result<(), HarnessError> {
         use crate::acp::ForkDiscardProof;
         discard.begin().await?;
-        let result = self
-            .discard_fork(source, native, endpoint, launch_env, env_inherit)
-            .await;
+        let result = self.discard_fork(source, native, launch).await;
         match &result {
             Ok(()) => discard.remember(ForkDiscardProof::Confirmed),
             Err(HarnessError::Unsupported(_)) => discard.remember(ForkDiscardProof::Unsupported),

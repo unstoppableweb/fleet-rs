@@ -76,7 +76,7 @@ impl DaemonOpts {
         }
         // No real harnesses: the bench never launches them, and a missing
         // binary would only add startup warnings.
-        toml.push_str("\n[claude]\nenabled = false\n\n[codex]\nenabled = false\n");
+        toml.push_str("\n[agents.build]\nenabled = false\n\n[claude]\nenabled = false\n\n[codex]\nenabled = false\n");
         toml
     }
 }

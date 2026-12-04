@@ -103,7 +103,7 @@ use fleet_protocol::routing::{
     TestFailure,
 };
 use fleet_store::page::Page;
-use fleet_store::{Store, WriteCmd, endpoint_profiles};
+use fleet_store::{Store, StoreError, WriteCmd, endpoint_profiles};
 use parking_lot::{Mutex, RwLock};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -331,6 +331,10 @@ impl Prepared {
         self.profile.id
     }
 
+    pub(crate) fn gateway_credential_env(&self) -> Option<&str> {
+        gateway_credential_env(&self.profile)
+    }
+
     /// The profile's model renaming (requested model -> upstream id).
     #[must_use]
     pub fn model_map(&self) -> &BTreeMap<CompactString, CompactString> {
@@ -340,19 +344,89 @@ impl Prepared {
 
 fn gateway_credential_env(profile: &EndpointProfile) -> Option<&str> {
     if profile.via == EndpointVia::Gateway {
-        credential_env(profile)
+        credential_env(&profile.auth)
     } else {
         None
     }
 }
 
-fn credential_env(profile: &EndpointProfile) -> Option<&str> {
-    match &profile.auth {
+fn credential_env(auth: &EndpointAuth) -> Option<&str> {
+    match auth {
         EndpointAuth::None => None,
         EndpointAuth::Bearer { secret } | EndpointAuth::ApiKey { secret } => {
             secret.0.strip_prefix("env:")
         }
     }
+}
+
+/// Read the startup environment policy under the daemon instance lock.
+/// The second result indicates if the stored policy was read.
+///
+/// # Errors
+/// Returns an error if the database path is unsafe or the schema is too new.
+pub async fn startup_env_names(
+    db: std::path::PathBuf,
+    routing: &RoutingConfig,
+) -> ServiceResult<(BTreeSet<String>, bool)> {
+    let mut names: BTreeSet<_> = routing
+        .endpoints
+        .iter()
+        .filter(|profile| profile.via == EndpointVia::Gateway)
+        .filter_map(|profile| credential_env(&profile.auth))
+        .chain(
+            routing
+                .account_proxies
+                .iter()
+                .flat_map(AccountProxyConfig::keys)
+                .filter_map(|key| key.0.strip_prefix("env:")),
+        )
+        .map(str::to_owned)
+        .collect();
+    let stored = tokio::task::spawn_blocking(move || -> fleet_store::Result<_> {
+        let Some(conn) = Store::open_read_only(db)? else {
+            return Ok(None);
+        };
+        let mut names = BTreeSet::new();
+        let mut page = Page {
+            after: None,
+            limit: fleet_store::page::MAX_PAGE_LIMIT,
+        };
+        loop {
+            let profiles = endpoint_profiles::list(&conn, &page)?;
+            names.extend(
+                profiles
+                    .rows
+                    .iter()
+                    .filter_map(gateway_credential_env)
+                    .map(str::to_owned),
+            );
+            page.after = profiles.next;
+            if page.after.is_none() {
+                break;
+            }
+        }
+        names.extend(account_proxy::stored_env_name(&conn)?);
+        Ok(Some(names))
+    })
+    .await;
+    match stored {
+        Ok(Ok(Some(stored))) => {
+            names.extend(stored);
+            return Ok((names, true));
+        }
+        Ok(Err(StoreError::SchemaTooNew { .. })) => {
+            return Err(ServiceError::unavailable("The store schema is too new"));
+        }
+        Ok(Err(StoreError::Io(error))) if error.kind() == std::io::ErrorKind::InvalidInput => {
+            return Err(ServiceError::unavailable("The store path is unsafe"));
+        }
+        Ok(Ok(None)) => tracing::warn!("The store is missing. Ferric probes use limited settings."),
+        Ok(Err(StoreError::SchemaTooOld)) => {
+            tracing::warn!("The store schema is older. Ferric probes use limited settings.");
+        }
+        _ => tracing::warn!("The store is unreadable. Ferric probes use limited settings."),
+    }
+    Ok((names, false))
 }
 
 fn validate_gateway_env_name(name: Option<&str>) -> ServiceResult<()> {
@@ -2081,7 +2155,7 @@ impl EndpointService {
     /// result, not as an error.
     pub async fn test(&self, id: EndpointId) -> ServiceResult<EndpointTest> {
         let profile = self.get_for_use(id).await?;
-        validate_gateway_env_name(credential_env(&profile))?;
+        validate_gateway_env_name(credential_env(&profile.auth))?;
         let path = probe_path(profile.api, &profile.base_url);
         let mut result = EndpointTest {
             endpoint: profile.id,

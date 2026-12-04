@@ -78,7 +78,7 @@ fn apply_pragmas(conn: &Connection, cfg: &StoreConfig, cache_kib: u32) -> Result
     Ok(())
 }
 
-fn normalize_database_path(path: &Path) -> io::Result<PathBuf> {
+fn normalize_database_path(path: &Path, create_parent: bool) -> io::Result<(PathBuf, bool)> {
     let name = path.file_name().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -89,17 +89,19 @@ fn normalize_database_path(path: &Path) -> io::Result<PathBuf> {
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    std::fs::create_dir_all(parent)?;
+    if create_parent {
+        std::fs::create_dir_all(parent)?;
+    }
     // Resolve directory aliases without following a database-leaf symlink.
     let path = std::fs::canonicalize(parent)?.join(name);
-    reject_database_alias(&path)?;
-    Ok(path)
+    let exists = reject_database_alias(&path)?;
+    Ok((path, exists))
 }
 
-fn reject_database_alias(path: &Path) -> io::Result<()> {
+fn reject_database_alias(path: &Path) -> io::Result<bool> {
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error),
     };
     let refuse = |reason: &str| {
@@ -124,7 +126,7 @@ fn reject_database_alias(path: &Path) -> io::Result<()> {
             return Err(refuse("the database must have exactly one hard link"));
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 impl Store {
@@ -148,6 +150,35 @@ impl Store {
         Self::open_with_steps(path.as_ref(), &config, migrate::STEPS)
     }
 
+    /// Opens an existing database for reads. Returns `None` if it does not exist.
+    /// Uses the same path checks as [`Self::open`]. Does not create or migrate the database.
+    ///
+    /// Blocking: call from `spawn_blocking` inside async code.
+    ///
+    /// # Errors
+    /// Refuses older and newer schemas. Callers can use limited operation until
+    /// [`Self::open`] migrates an older schema. Also returns SQLite and I/O errors.
+    pub fn open_read_only(path: impl AsRef<Path>) -> Result<Option<Connection>> {
+        let path = match normalize_database_path(path.as_ref(), false) {
+            Ok((path, true)) => path,
+            Ok((_, false)) => return Ok(None),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let conn = Connection::open_with_flags(
+            &path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        );
+        if !reject_database_alias(&path)? {
+            return Ok(None);
+        }
+        let conn = conn?;
+        if migrate::check_version(&conn, migrate::STEPS)? < migrate::SCHEMA_VERSION {
+            return Err(StoreError::SchemaTooOld);
+        }
+        Ok(Some(conn))
+    }
+
     /// Opens a store writer and returns the database's exclusive grant issuer.
     /// The broker's writer and issuer keep the issuer lock. Ordinary store opens
     /// do not take this lock.
@@ -161,7 +192,7 @@ impl Store {
         path: impl AsRef<Path>,
         config: &StoreConfig,
     ) -> Result<(Self, ReservationIssuer)> {
-        let path = normalize_database_path(path.as_ref())?;
+        let (path, _) = normalize_database_path(path.as_ref(), true)?;
         let issuer_lock = Arc::new(DatabaseLock::acquire(&path, LockPurpose::Issuer)?);
         let authority = ReservationAuthority::default();
         let store = Self::open_writer(
@@ -178,7 +209,8 @@ impl Store {
         config: &StoreConfig,
         steps: &[migrate::Step],
     ) -> Result<Self> {
-        Self::open_writer(&normalize_database_path(path)?, config, steps, None)
+        let (path, _) = normalize_database_path(path, true)?;
+        Self::open_writer(&path, config, steps, None)
     }
 
     fn open_writer(

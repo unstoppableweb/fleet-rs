@@ -68,7 +68,7 @@ fn write_config(home: &Path, extra_limits: &str) {
     std::fs::write(
         home.join("config.toml"),
         format!(
-            "[daemon.limits]\n{extra_limits}\n[claude]\nenabled = false\n[codex]\nenabled = false\n"
+            "[agents.build]\nenabled = false\n[daemon.limits]\n{extra_limits}\n[claude]\nenabled = false\n[codex]\nenabled = false\n"
         ),
     )
     .unwrap();
@@ -556,7 +556,31 @@ async fn sigkill_mid_turn_then_restart_recovers_everything() {
     // A SIGKILL would have landed long before this wait ends.
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(survivor.running(), "the restart signalled a saved pid");
-    let reported = daemon.client().await.daemon_status().await.unwrap();
+    let client = daemon.client().await;
+    let mut last_unknown_rows = Vec::new();
+    let reported = eventually(
+        "the read-only recheck to clear unknown children",
+        WAIT,
+        async || {
+            let status = client.daemon_status().await.ok()?;
+            if status
+                .earlier_children
+                .iter()
+                .any(|child| child.reason == fleet_protocol::LeftoverReason::Unknown)
+            {
+                if last_unknown_rows != status.earlier_children {
+                    eprintln!(
+                        "earlier children during the recheck: {:?}",
+                        status.earlier_children
+                    );
+                    last_unknown_rows = status.earlier_children;
+                }
+                return None;
+            }
+            Some(status)
+        },
+    )
+    .await;
     let earlier: Vec<&str> = reported
         .earlier_children
         .iter()
@@ -1129,4 +1153,4 @@ async fn a_panicking_or_timed_out_drill_reaps_its_daemon() {
     }
 }
 
-use ::tempfile as test_tempdir;
+use ::fleet_test_tempdir as test_tempdir;

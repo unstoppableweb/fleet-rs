@@ -34,6 +34,7 @@ use fleet_core::event::{
 use fleet_core::model::PermissionMode;
 use fleet_core::question::QuestionDelivery;
 use fleet_core::{ItemId, RequestId, TurnId};
+use fleet_harness::spi::{OpenCheck, check_admission};
 use fleet_harness::tools::FLEET_MCP_SERVER_NAME;
 use fleet_harness::{
     AuthorityEpoch, CompactionStep, EventSink, HarnessError, HarnessEvent, ToolCallCtx, ToolHost,
@@ -268,6 +269,7 @@ impl ProcessControl for NoProcess {
 
 /// Everything [`spawn`] needs besides the I/O halves.
 pub(crate) struct Params {
+    pub(crate) build_check: Option<OpenCheck>,
     pub(crate) shared: Arc<Shared>,
     pub(crate) sink: EventSink,
     pub(crate) tools: Option<Arc<dyn ToolHost>>,
@@ -365,6 +367,7 @@ where
     W: AsyncWrite + Unpin + Send + 'static,
 {
     let Params {
+        build_check,
         shared,
         sink,
         tools,
@@ -391,6 +394,7 @@ where
     });
     let link_sink = sink.clone();
     let actor = Actor {
+        build_check,
         reader: LineReader::new(reader, limits.max_line_bytes),
         shared: Arc::clone(&shared),
         sink,
@@ -527,6 +531,7 @@ struct TaskCtx {
 }
 
 struct Actor<R> {
+    build_check: Option<OpenCheck>,
     reader: LineReader<R>,
     shared: Arc<Shared>,
     sink: EventSink,
@@ -1087,6 +1092,7 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
                         .to_owned(),
                 ));
             }
+            check_admission(self.build_check.as_ref())?;
             AuthorityEpoch::check(epoch)?;
             let answer = reply.take().ok_or(HarnessError::Closed)?;
             if answer.send(Ok(())).is_err() {
@@ -1234,7 +1240,9 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
                 return;
             }
         };
-        if let Err(changed) = AuthorityEpoch::check(epoch) {
+        if let Err(changed) =
+            check_admission(self.build_check.as_ref()).and_then(|()| AuthorityEpoch::check(epoch))
+        {
             let _ = reply.send(Err(changed));
             return;
         }
