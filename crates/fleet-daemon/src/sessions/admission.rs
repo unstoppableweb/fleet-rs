@@ -542,6 +542,7 @@ async fn evict(claim: &EvictionClaim, policy: ClosePolicy) -> Result<(), CallErr
             reply,
             ancestor: false,
             tree_stop: None,
+            check: crate::reach::LifecycleCheck::default(),
         })
         .await
 }

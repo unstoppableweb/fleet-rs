@@ -113,6 +113,7 @@ impl Env {
                             reply,
                             ancestor: false,
                             tree_stop: None,
+                            check: crate::reach::LifecycleCheck::default(),
                         })
                         .await;
                     if let Err(e) = closed {
@@ -204,6 +205,7 @@ impl Env {
                             reply,
                             ancestor: false,
                             tree_stop: None,
+                            check: crate::reach::LifecycleCheck::default(),
                         })
                         .await
                     };

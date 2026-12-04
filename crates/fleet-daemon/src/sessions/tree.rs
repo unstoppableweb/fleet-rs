@@ -27,6 +27,7 @@ use futures::stream::{self, StreamExt as _};
 use super::actor::{CallError, ClosePolicy, Command};
 use super::env::Env;
 use crate::error::{ServiceError, ServiceResult};
+use crate::reach::LifecycleCheck;
 
 /// Largest subtree a tree operation accepts.
 pub(super) const MAX_TREE: usize = 8192;
@@ -50,10 +51,17 @@ impl TreeStop {
         }
     }
 
-    pub(super) fn announce(&self, env: &Env) {
+    pub(super) async fn apply(
+        &self,
+        env: &Env,
+        check: &LifecycleCheck,
+        announce: bool,
+    ) -> ServiceResult<()> {
+        let auth = check.targets(&self.ids).await?;
         if let Some(hooks) = env.hooks() {
-            hooks.tree_stopping(self.tree, &self.ids);
+            hooks.tree_stopping(self.tree, &self.ids, auth.as_ref(), announce)?;
         }
+        Ok(())
     }
 }
 
@@ -81,17 +89,22 @@ impl Env {
     }
 
     /// Stops `root` and every descendant (`scope: Tree`).
-    pub(super) async fn stop_tree(self: &Arc<Self>, root: SessionId) -> ServiceResult<()> {
+    pub(super) async fn stop_tree(
+        self: &Arc<Self>,
+        root: SessionId,
+        check: LifecycleCheck,
+    ) -> ServiceResult<()> {
         self.check_open()?;
         let mut nodes = self.subtree(root).await?;
         let tree = self.get_session(root).await?.root;
         let stopping = Arc::new(TreeStop::new(tree, root, &nodes));
-        self.close_session(
+        self.close_checked(
             root,
             CloseMode::Stop,
             ClosePolicy::Stop,
             false,
             Some(stopping),
+            check.clone(),
         )
         .await?;
         let mut attempted: HashSet<SessionId> = HashSet::new();
@@ -105,19 +118,31 @@ impl Env {
             if victims.is_empty() {
                 break;
             }
-            let env = Arc::clone(self);
             let results: Vec<ServiceResult<()>> = stream::iter(victims)
                 .map(|id| {
-                    let env = Arc::clone(&env);
-                    async move { env.stop_as_descendant(id).await }
+                    self.close_checked(
+                        id,
+                        CloseMode::Stop,
+                        ClosePolicy::Stop,
+                        true,
+                        None,
+                        check.clone(),
+                    )
                 })
                 .buffer_unordered(TREE_CONCURRENCY)
                 .collect()
                 .await;
-            failures.extend(results.into_iter().filter_map(Result::err));
+            for error in results.into_iter().filter_map(Result::err) {
+                if error.code == fleet_protocol::ErrorCode::Unauthorized {
+                    return Err(error);
+                }
+                failures.push(error);
+            }
             // Sessions a still-running descendant created meanwhile.
             nodes = self.subtree(root).await?;
-            TreeStop::new(tree, root, &nodes).announce(self);
+            TreeStop::new(tree, root, &nodes)
+                .apply(self, &check, true)
+                .await?;
         }
         match failures.into_iter().next() {
             None => Ok(()),
@@ -130,17 +155,16 @@ impl Env {
 
     /// Interrupts the running turns of `root` and its descendants
     /// (`scope: Tree`). `Conflict` only if nothing in the tree was running.
-    pub(super) async fn interrupt_tree(self: &Arc<Self>, root: SessionId) -> ServiceResult<()> {
+    pub(super) async fn interrupt_tree(
+        self: &Arc<Self>,
+        root: SessionId,
+        check: LifecycleCheck,
+    ) -> ServiceResult<()> {
         self.check_open()?;
-        let nodes = self.subtree(root).await?;
-        let targets: Vec<(SessionId, bool)> = std::iter::once((root, false))
-            .chain(nodes.iter().map(|n| (n.id, true)))
-            .collect();
-        let results: Vec<ServiceResult<bool>> = stream::iter(targets)
-            .map(|(id, ancestor)| {
-                let env = Arc::clone(self);
-                async move { env.interrupt_if_running(id, ancestor).await }
-            })
+        let selected = TreeStop::new(root, root, &self.subtree(root).await?).ids;
+        check.targets(&selected).await?;
+        let results: Vec<ServiceResult<bool>> = stream::iter(selected)
+            .map(|id| self.interrupt_if_running(id, id != root, check.clone()))
             .buffer_unordered(TREE_CONCURRENCY)
             .collect()
             .await;
@@ -166,12 +190,21 @@ impl Env {
 
     /// Interrupts `id` if it is live and busy; `false` if there was nothing
     /// to interrupt.
-    async fn interrupt_if_running(&self, id: SessionId, ancestor: bool) -> ServiceResult<bool> {
+    async fn interrupt_if_running(
+        &self,
+        id: SessionId,
+        ancestor: bool,
+        check: LifecycleCheck,
+    ) -> ServiceResult<bool> {
         let Some(live) = self.index.live(id) else {
             return Ok(false);
         };
         match live
-            .call(|reply| Command::Interrupt { reply, ancestor })
+            .call(|reply| Command::Interrupt {
+                reply,
+                ancestor,
+                check,
+            })
             .await
         {
             Ok(()) => Ok(true),

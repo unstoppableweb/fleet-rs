@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use crate::attachments::Resolved;
 use crate::ctx::OpenOrigin;
-use crate::reach::SendGuard;
+use crate::reach::{LifecycleCheck, SendGuard};
 use fleet_core::acp_lifecycle::NativeKey;
 use fleet_core::event::{ApprovalRequest, ContentBlock, ItemBody};
 use fleet_core::event::{Decision, EventKind, Notice, Provenance, Severity, TurnInput};
@@ -2360,14 +2360,6 @@ impl Env {
             .await
     }
 
-    /// Stops a session because an ancestor was stopped: it is told so with an
-    /// `ancestor_stopped` notice first, and a session that is still opening
-    /// is waited for instead of refused.
-    pub(super) async fn stop_as_descendant(self: &Arc<Self>, id: SessionId) -> ServiceResult<()> {
-        self.close_session(id, CloseMode::Stop, ClosePolicy::Stop, true, None)
-            .await
-    }
-
     pub(super) async fn close_session(
         self: &Arc<Self>,
         id: SessionId,
@@ -2376,8 +2368,33 @@ impl Env {
         ancestor: bool,
         tree_stop: Option<Arc<super::tree::TreeStop>>,
     ) -> ServiceResult<()> {
+        self.close_checked(
+            id,
+            mode,
+            policy,
+            ancestor,
+            tree_stop,
+            LifecycleCheck::default(),
+        )
+        .await
+    }
+
+    pub(super) async fn close_checked(
+        self: &Arc<Self>,
+        id: SessionId,
+        mode: CloseMode,
+        policy: ClosePolicy,
+        ancestor: bool,
+        tree_stop: Option<Arc<super::tree::TreeStop>>,
+        check: LifecycleCheck,
+    ) -> ServiceResult<()> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(40);
         for _ in 0..MAX_ATTEMPTS {
+            if let Some(stopping) = &tree_stop {
+                stopping.apply(self, &check, false).await?;
+            } else {
+                check.check(id).await?;
+            }
             match self.index.get(id) {
                 Some(Slot::Live(live)) => {
                     let acp = live.row.lock().harness.kind == HarnessKind::Acp;
@@ -2395,6 +2412,7 @@ impl Env {
                             reply,
                             ancestor,
                             tree_stop: tree_stop.clone(),
+                            check: check.clone(),
                         });
                         let closed = if acp {
                             tokio::time::timeout_at(deadline, call).await.map_err(|_| {
@@ -2450,7 +2468,7 @@ impl Env {
                         } else {
                             None
                         };
-                        self.close_cold(claim, id, mode, ancestor, tree_stop.as_deref())
+                        self.close_cold(claim, id, mode, ancestor, tree_stop.as_deref(), &check)
                             .await?;
                         self.supersede_usage_resume(id, usage).await;
                         return Ok(());
@@ -2475,6 +2493,7 @@ impl Env {
         mode: CloseMode,
         ancestor: bool,
         tree_stop: Option<&super::tree::TreeStop>,
+        check: &LifecycleCheck,
     ) -> ServiceResult<()> {
         let mut session = self.load(id).await?;
         if self.model_choice_phase(&session, false)
@@ -2484,7 +2503,9 @@ impl Env {
             return Err(blocked);
         }
         if let Some(stopping) = tree_stop {
-            stopping.announce(self);
+            stopping.apply(self, check, true).await?;
+        } else {
+            check.check(id).await?;
         }
         if mode == CloseMode::Stop
             && session.harness.kind == HarnessKind::Acp
@@ -2501,8 +2522,10 @@ impl Env {
                     })??
             {
                 let env = Arc::clone(self);
+                let check = check.clone();
                 return tokio::spawn(async move {
                     let _claim = claim;
+                    check.check(id).await?;
                     env.retry_cold_acp_close(session, key, record).await
                 })
                 .await
@@ -2515,6 +2538,7 @@ impl Env {
                 .await?;
             self.bus()
                 .publish(EventBody::SessionUpserted(session.clone()));
+            check.check(id).await?;
         }
         let target = match (mode, &session.state) {
             // Already terminal: nothing to do. (A `Failed` session keeps its
@@ -2540,6 +2564,7 @@ impl Env {
         let _history = self.source_uses.invalidate(id).await;
         session.last_active_at = Timestamp::now();
         let mut emitter = Emitter::restored(self.store(), self.bus().clone(), &session).await?;
+        check.check(id).await?;
         if ancestor {
             // Before the stop, like a live descendant's notice.
             emitter.emit(EventKind::Notice {

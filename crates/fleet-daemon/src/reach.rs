@@ -105,6 +105,44 @@ impl QueuedAuthority {
 /// Rechecks authorization immediately before each attempt to start a turn.
 pub type SendGuard = Arc<dyn Fn() -> BoxFuture<'static, ServiceResult<()>> + Send + Sync>;
 
+#[derive(Clone, Default)]
+pub(crate) struct LifecycleCheck(Option<Arc<(Arc<Reach>, Caller)>>);
+
+impl LifecycleCheck {
+    pub(crate) fn new(reach: &Arc<Reach>, caller: &Caller) -> Self {
+        Self((!caller.is_person()).then(|| Arc::new((Arc::clone(reach), caller.clone()))))
+    }
+
+    pub(crate) fn is_restricted(&self) -> bool {
+        self.0.is_some()
+    }
+
+    pub(crate) async fn check(&self, target: SessionId) -> ServiceResult<()> {
+        self.targets(&[target]).await.map(|_| ())
+    }
+
+    pub(crate) async fn targets(
+        &self,
+        ids: &[SessionId],
+    ) -> ServiceResult<Option<CallerAuthority>> {
+        let Some((reach, caller)) = self.0.as_deref() else {
+            return Ok(None);
+        };
+        let checked = parking_lot::Mutex::new(None);
+        reach
+            .settled_check(|| async {
+                let auth = reach.authority(caller).await;
+                for &id in ids {
+                    reach.check_reach(&auth, id).await?;
+                }
+                *checked.lock() = Some(auth);
+                Ok(())
+            })
+            .await?;
+        Ok(checked.into_inner())
+    }
+}
+
 /// Shared authority checks for socket requests and scheduled delivery.
 #[derive(Debug)]
 pub struct Reach {
@@ -306,15 +344,24 @@ impl Reach {
         auth: &CallerAuthority,
         target: SessionId,
     ) -> ServiceResult<()> {
-        let Some(floor) = auth.floor else {
+        if auth.floor.is_none() {
             return Ok(());
-        };
+        }
         let row = self.sessions.get(target).await?;
         let ceiling = self.sessions.autonomy(target, row.permission_mode).ceiling;
-        if ceiling.within(floor) {
-            Ok(())
-        } else {
-            Err(refusal(&format!("act on session {target}"), ceiling, floor))
+        Self::check_target_mode(auth, target, ceiling)
+    }
+
+    pub(crate) fn check_target_mode(
+        auth: &CallerAuthority,
+        target: SessionId,
+        ceiling: PermissionMode,
+    ) -> ServiceResult<()> {
+        match auth.floor {
+            Some(floor) if !ceiling.within(floor) => {
+                Err(refusal(&format!("act on session {target}"), ceiling, floor))
+            }
+            _ => Ok(()),
         }
     }
 

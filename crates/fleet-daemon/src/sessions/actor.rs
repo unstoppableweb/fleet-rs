@@ -132,6 +132,7 @@ use crate::ctx::OpenOrigin;
 use crate::endpoints::RouteEvent;
 use crate::endpoints::quota::{QuotaAccount, QuotaNotices};
 use crate::error::{ServiceError, ServiceResult};
+use crate::reach::LifecycleCheck;
 use crate::scheduled::UsageMark;
 
 /// Capacity of an actor's command channel.
@@ -490,6 +491,7 @@ pub(super) enum Command {
     CloseExpiredWait(Box<CloseExpiredWait>),
     Interrupt {
         reply: Reply<()>,
+        check: LifecycleCheck,
         /// Interrupted because an ancestor was (a tree interrupt): say so.
         ancestor: bool,
     },
@@ -537,6 +539,7 @@ pub(super) enum Command {
         policy: ClosePolicy,
         reply: Reply<()>,
         tree_stop: Option<Arc<super::tree::TreeStop>>,
+        check: LifecycleCheck,
         /// Closed because an ancestor was stopped (a tree stop): say so.
         ancestor: bool,
     },
@@ -2364,8 +2367,15 @@ impl Actor {
                     let _ = reply.send(Ok(()));
                 }
             }
-            Command::Interrupt { reply, ancestor } => {
-                let result = self.interrupt(ancestor).await;
+            Command::Interrupt {
+                reply,
+                ancestor,
+                check,
+            } => {
+                let result = match check.check(self.id).await {
+                    Ok(()) => self.interrupt(ancestor).await,
+                    Err(error) => Err(error.into()),
+                };
                 let _ = reply.send(result);
             }
             Command::Edit(c) => {
@@ -2473,7 +2483,16 @@ impl Actor {
                 reply,
                 ancestor,
                 tree_stop,
+                check,
             } => {
+                let decision = match &tree_stop {
+                    Some(stopping) => stopping.apply(&self.env, &check, false).await,
+                    None => check.check(self.id).await,
+                };
+                if let Err(error) = decision {
+                    let _ = reply.send(Err(error.into()));
+                    return;
+                }
                 let policy = if let ClosePolicy::RequestPark(origin) = policy {
                     if let Err(error) = self
                         .env
@@ -2493,8 +2512,14 @@ impl Actor {
                         "an ancestor session was stopped",
                     );
                 }
-                self.close(mode, policy, reply, tree_stop.as_deref(), None)
-                    .await;
+                self.close(
+                    mode,
+                    policy,
+                    reply,
+                    Some((&check, tree_stop.as_deref())),
+                    None,
+                )
+                .await;
             }
             Command::CloseExpiredWait(command) => {
                 Box::pin(self.close_expired_wait(*command)).await;
@@ -6633,7 +6658,7 @@ impl Actor {
         mode: CloseMode,
         policy: ClosePolicy,
         mut reply: Reply<()>,
-        tree_stop: Option<&super::tree::TreeStop>,
+        request: Option<(&LifecycleCheck, Option<&super::tree::TreeStop>)>,
         guard: Option<&crate::reach::SendGuard>,
     ) {
         let acp = self.live.row.lock().harness.kind == fleet_core::model::HarnessKind::Acp;
@@ -6739,8 +6764,19 @@ impl Actor {
                 return;
             }
         }
-        if let Some(stopping) = tree_stop {
-            stopping.announce(&self.env);
+        let mut history = None;
+        if let Some((check, tree_stop)) = request {
+            if check.is_restricted() {
+                history = Some(self.env.source_uses.invalidate(self.id).await);
+            }
+            let decision = match tree_stop {
+                Some(stopping) => stopping.apply(&self.env, check, true).await,
+                None => check.check(self.id).await,
+            };
+            if let Err(error) = decision {
+                let _ = reply.send(Err(error.into()));
+                return;
+            }
         }
         let usage = if mode == CloseMode::Stop
             && matches!(policy, ClosePolicy::Stop | ClosePolicy::Force)
@@ -6753,7 +6789,10 @@ impl Actor {
             mode,
             policy,
             deadline: None,
-            _history: self.env.source_uses.invalidate(self.id).await,
+            _history: match history {
+                Some(history) => history,
+                None => self.env.source_uses.invalidate(self.id).await,
+            },
         });
         self.live.set_mailbox_close(match (mode, policy) {
             (_, ClosePolicy::Shutdown { .. }) => MailboxClose::Shutdown,

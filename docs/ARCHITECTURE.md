@@ -407,6 +407,8 @@ daemon restart without a persisted counter or deleted-child records.
   returns the error.
 - **Session lifecycle: park, stop, shutdown, resume.** Three ways a live
   session loses its harness process, and one way back.
+  A refused lifecycle request changes nothing. If a later check detects
+  loss of authority, the request stops before the next independent effect.
   - *Park* (idle parking, eviction, `park_session`) releases the process of an
     idle session; the row keeps the native id; the next message resumes it.
     Idle-timeout parks increment `idle_parks` per actor before publishing
@@ -3173,6 +3175,8 @@ that harness is gone or at its usage limit and costs no model call.
     A non-person caller C may act
     on session T only when `ceiling(T)` is within `floor(C)`:
     - `send_turn` and `steer`;
+    - `interrupt`, `stop_session`, and `park_session`, with a check of every
+      selected session before a tree request starts or adds more targets.
     - `resume_interrupted`, for every target it expands to, before any;
     - `schedule_send`;
     - `update_session_settings`, with any new mode also within the floor;

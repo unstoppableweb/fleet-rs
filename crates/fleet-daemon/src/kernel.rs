@@ -46,7 +46,7 @@ use crate::mcp_servers::McpServerService;
 use crate::on_restart::OnRestartService;
 use crate::plugins::{PluginService, SelectionChange};
 use crate::projects::ProjectService;
-use crate::reach::SendGuard;
+use crate::reach::{LifecycleCheck, SendGuard};
 use crate::secrets::SecretStore;
 use crate::secrets::sealed::SealedVault;
 use crate::secrets::vault::FileVault;
@@ -1660,7 +1660,11 @@ impl Kernel {
             }
             R::Interrupt { session, scope } => self
                 .sessions
-                .interrupt_scoped(session, scope)
+                .interrupt_checked(
+                    session,
+                    scope,
+                    LifecycleCheck::new(&self.reach, &ctx.caller),
+                )
                 .await
                 .map(|()| S::Ok),
             R::RespondApproval {
@@ -1682,11 +1686,19 @@ impl Kernel {
                     id,
                     fleet_protocol::StopScope::Session,
                     fleet_harness::CloseMode::Park,
+                    LifecycleCheck::new(&self.reach, &ctx.caller),
                 )
                 .await
                 .map(|()| S::Ok),
             R::StopSession { id, scope } => {
-                Box::pin(self.broker.stop_session_request(ctx, id, scope)).await?;
+                let check = LifecycleCheck::new(&self.reach, &ctx.caller);
+                check.check(id).await?;
+                Box::pin(
+                    self.broker
+                        .stop_session_request(ctx, id, scope, check.clone()),
+                )
+                .await?;
+                check.check(id).await?;
                 // Uploads it never sent will not be sent now.
                 self.attachments.discard_staged(id).await;
                 Ok(S::Ok)

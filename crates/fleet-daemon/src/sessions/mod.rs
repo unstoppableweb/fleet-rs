@@ -115,7 +115,7 @@ use crate::ctx::{Caller, OpenOrigin, RequestCtx};
 use crate::error::ServiceResult;
 use crate::kernel::{Deps, DriverRegistry};
 use crate::plugins::SelectionChange;
-use crate::reach::CallerAuthority;
+use crate::reach::{CallerAuthority, LifecycleCheck};
 use crate::worktrees::WorktreeService;
 use actor::{CallError, Command, ReportSteerCmd, SteerCmd};
 pub(crate) use actor::{REPORT_STEER_BUDGET, ReportSteer, ReportSteerOutcome};
@@ -1389,16 +1389,28 @@ impl SessionManager {
     /// every busy descendant (each hears `ancestor_interrupted` first) and is
     /// a `Conflict` only if no turn in the tree was running.
     pub async fn interrupt_scoped(&self, id: SessionId, scope: StopScope) -> ServiceResult<()> {
+        self.interrupt_checked(id, scope, LifecycleCheck::default())
+            .await
+    }
+
+    pub(crate) async fn interrupt_checked(
+        &self,
+        id: SessionId,
+        scope: StopScope,
+        check: LifecycleCheck,
+    ) -> ServiceResult<()> {
         match scope {
             StopScope::Session => {
+                check.check(id).await?;
                 self.env
                     .live_command(id, "interrupt", |reply| Command::Interrupt {
                         reply,
                         ancestor: false,
+                        check,
                     })
                     .await
             }
-            StopScope::Tree => self.env.interrupt_tree(id).await,
+            StopScope::Tree => self.env.interrupt_tree(id, check).await,
         }
     }
 
@@ -1466,7 +1478,7 @@ impl SessionManager {
     pub async fn stop_scoped(&self, id: SessionId, scope: StopScope) -> ServiceResult<()> {
         match scope {
             StopScope::Session => self.env.stop(id).await,
-            StopScope::Tree => self.env.stop_tree(id).await,
+            StopScope::Tree => self.env.stop_tree(id, LifecycleCheck::default()).await,
         }
     }
 
@@ -1476,25 +1488,35 @@ impl SessionManager {
         id: SessionId,
         scope: StopScope,
         mode: fleet_harness::CloseMode,
+        check: LifecycleCheck,
     ) -> ServiceResult<()> {
         let start = tokio::time::Instant::now();
         let limit =
             std::time::Duration::from_millis(ctx.meta.deadline_ms.unwrap_or(40_000).min(40_000));
         let deadline = start + limit;
         let close = async {
+            check.check(id).await?;
             match mode {
                 fleet_harness::CloseMode::Park => {
                     self.env
-                        .close_session(
+                        .close_checked(
                             id,
                             mode,
                             actor::ClosePolicy::RequestPark(ctx.caller.open_origin()),
                             false,
                             None,
+                            check,
                         )
                         .await
                 }
-                fleet_harness::CloseMode::Stop => self.stop_scoped(id, scope).await,
+                fleet_harness::CloseMode::Stop if scope == StopScope::Tree => {
+                    self.env.stop_tree(id, check).await
+                }
+                fleet_harness::CloseMode::Stop => {
+                    self.env
+                        .close_checked(id, mode, actor::ClosePolicy::Stop, false, None, check)
+                        .await
+                }
             }
         };
         let acp = match self.env.index.live(id) {
