@@ -3397,6 +3397,7 @@ that harness is gone or at its usage limit and costs no model call.
   `SendTurn` and `Steer` return `TurnHeld { turn }` for a hold. The ID identifies
   the held message, not a turn that has started. The daemon omits `SessionDetail.held_count`
   for clients that do not opt in. These clients receive the existing busy or unsupported refusal.
+  The daemon checks a held message's attachments before it starts the turn.
 - Scheduled sends (`feature::SCHEDULED_SENDS`, `scheduled_sends`):
   `schedule_send { session, input, options?, due_at }`,
   `list_scheduled_sends { session?, states?, page }` (soonest due first, keyset

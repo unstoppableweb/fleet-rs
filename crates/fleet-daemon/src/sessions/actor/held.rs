@@ -1,5 +1,4 @@
 use std::collections::VecDeque;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use fleet_core::TurnId;
@@ -9,7 +8,7 @@ use fleet_protocol::request::SendOptions;
 use tokio_util::sync::CancellationToken;
 
 use super::{Actor, CallError, ExplicitSteer, StartTurnOutcome, TurnAdditions};
-use crate::attachments::InitialCopies;
+use crate::attachments::ReferenceScope;
 use crate::ctx::OpenOrigin;
 use crate::error::ServiceError;
 use crate::reach::SendGuard;
@@ -23,7 +22,6 @@ pub(super) struct HeldMessage {
     pub(super) provenance: Provenance,
     pub(super) guard: Option<SendGuard>,
     pub(super) origin: OpenOrigin,
-    pub(super) copies: Option<Arc<InitialCopies>>,
 }
 
 #[derive(Default)]
@@ -61,16 +59,26 @@ impl Actor {
                 provenance: provenance.clone(),
                 guard,
                 origin: explicit.origin,
-                copies: explicit.copies,
             })?;
             return Ok(Some(turn));
         }
-        self.preflight_explicit_steer(&input)?;
-        self.steer(input, provenance, guard).await?;
-        if let Some(copies) = explicit.copies {
-            copies.dispatched(true);
+        let receiver = {
+            let row = self.live.row.lock();
+            ReferenceScope::new(&row, row.harness.kind)
+        };
+        let (input, undo) = self
+            .env
+            .resolve_send(self.id, input, &self.caps, false, receiver)
+            .await?
+            .into_parts();
+        let result = match self.preflight_explicit_steer(&input) {
+            Ok(()) => self.steer(input, provenance, guard).await,
+            Err(error) => Err(error),
+        };
+        if result.is_err() {
+            self.env.attachments.undo(undo).await;
         }
-        Ok(None)
+        result.map(|()| None)
     }
 
     pub(super) fn hold_message(&mut self, message: HeldMessage) -> Result<(), CallError> {
@@ -181,7 +189,6 @@ impl Actor {
             provenance,
             guard,
             origin,
-            copies,
         } = message;
         self.env.check_open().map_err(ServiceError::not_sent)?;
         let person = provenance == Provenance::Human;
@@ -240,12 +247,9 @@ impl Actor {
                 Err(ServiceError::conflict("The session cannot start the held message").not_sent())
             }
         };
-        let possibly_sent = !result.as_ref().is_err_and(|error| error.not_sent);
-        if let Some(copies) = copies {
-            copies.dispatched(possibly_sent);
-            InitialCopies::finish(copies, &self.env.attachments).await;
-        }
-        if !possibly_sent && let Some(admission) = admission {
+        if result.as_ref().is_err_and(|error| error.not_sent)
+            && let Some(admission) = admission
+        {
             admission.refused().await;
         }
         result

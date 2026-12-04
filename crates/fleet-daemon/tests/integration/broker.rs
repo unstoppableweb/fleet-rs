@@ -1630,6 +1630,273 @@ async fn antigravity_held_messages_start_in_order_at_the_current_mode() {
     rig.kernel.shutdown().await;
 }
 
+async fn held_test_rig(ambiguous_implement: u8) -> (Rig, RequestCtx, Events) {
+    let (rig, _, mut person) = antigravity_launch_callers_with_driver(
+        true,
+        FakeDriver::new(FakeConfig {
+            steer: false,
+            ambiguous_implement,
+            ..FakeConfig::default()
+        }),
+    )
+    .await;
+    person.held_turn_replies = true;
+    let events = Events::start(&rig.kernel);
+    (rig, person, events)
+}
+
+async fn held_test_turn(rig: &Rig, person: &RequestCtx, text: &str) -> (SessionId, TurnId) {
+    let mut request = create("antigravity", rig.worktree);
+    request.harness.kind = HarnessKind::Acp;
+    request.permission_mode = Some(PermissionMode::FullAccess);
+    let session = rig
+        .kernel
+        .sessions
+        .create(person, request)
+        .await
+        .unwrap()
+        .id;
+    let turn = rig
+        .kernel
+        .sessions
+        .send_turn(person, session, TurnInput::text(held_prompt(text)))
+        .await
+        .unwrap();
+    assert_eq!(rig.held_question(session).await.turn, turn);
+    (session, turn)
+}
+
+async fn hold_test_input(
+    rig: &Rig,
+    person: &RequestCtx,
+    session: SessionId,
+    input: TurnInput,
+    steer: bool,
+) -> TurnId {
+    use fleet_protocol::{
+        request::{RequestBody, SendOptions, SendTurnIfBusy},
+        response::ResponseBody,
+    };
+
+    let request = if steer {
+        RequestBody::Steer {
+            session,
+            input,
+            source_label: None,
+        }
+    } else {
+        RequestBody::SendTurn {
+            session,
+            input,
+            source_label: None,
+            options: SendOptions::default(),
+            if_busy: SendTurnIfBusy::default(),
+        }
+    };
+    let ResponseBody::TurnHeld { turn } = rig.kernel.handle(person, request).await.unwrap() else {
+        panic!("expected a held reply");
+    };
+    turn
+}
+
+async fn held_test_count(rig: &Rig, person: &RequestCtx, session: SessionId) -> u8 {
+    use fleet_protocol::{request::RequestBody, response::ResponseBody};
+
+    let response = rig
+        .kernel
+        .handle(person, RequestBody::GetSessionDetail { id: session })
+        .await
+        .unwrap();
+    let ResponseBody::SessionDetail(detail) = response else {
+        panic!("expected session detail");
+    };
+    detail.held_count.unwrap()
+}
+
+fn held_test_notices(events: &Events, session: SessionId, code: &str) -> Vec<String> {
+    events
+        .all()
+        .into_iter()
+        .filter_map(|body| match body {
+            EventBody::Session { event, .. } if event.session == session => match event.kind {
+                EventKind::Notice { notice } if notice.code == code => Some(notice.message),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+async fn wait_for_held_test_turn_end(events: &Events, session: SessionId, turn: TurnId) {
+    wait_for("turn end collected", || async {
+        events.all().into_iter().any(|body| {
+            matches!(body, EventBody::Session { event, .. }
+                if event.session == session && matches!(event.kind, EventKind::TurnEnded { turn: ended, .. } if ended == turn))
+        }).then_some(())
+    }).await;
+}
+
+#[tokio::test]
+async fn held_send_and_steer_check_attachments_at_start() {
+    use fleet_core::attachment::AttachmentRequest;
+
+    let (rig, person, events) = held_test_rig(0).await;
+    for steer in [false, true] {
+        let (session, first) = held_test_turn(&rig, &person, "first").await;
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("document.txt");
+        std::fs::write(&path, "attachment data").unwrap();
+        let input = TurnInput::text("held with attachment").with_attachments([AttachmentRequest {
+            path: path.clone(),
+            name: None,
+        }]);
+        hold_test_input(&rig, &person, session, input, steer).await;
+        std::fs::rename(path, folder.path().join("moved.txt")).unwrap();
+        rig.release_turn(session).await;
+        let notices = wait_for("attachment refusal collected", || async {
+            let notices = held_test_notices(&events, session, "held_message_refused");
+            (!notices.is_empty()).then_some(notices)
+        })
+        .await;
+        assert_eq!(notices.len(), 1);
+        assert!(
+            notices[0].starts_with("Queued message did not start: cannot attach "),
+            "{notices:?}"
+        );
+        let sent = crate::send_records::read_sent(&rig.kernel.deps.store, session).await;
+        assert_eq!(
+            sent.iter().map(|entry| entry.turn).collect::<Vec<_>>(),
+            [first]
+        );
+    }
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn held_messages_receive_one_notice_on_cancellation() {
+    use fleet_protocol::request::RequestBody;
+
+    let (rig, person, events) = held_test_rig(0).await;
+    for action in ["interrupt", "close", "stop", "park"] {
+        let (session, first) =
+            held_test_turn(&rig, &person, "first\n!fail turn did not complete").await;
+        for text in ["second", "third"] {
+            hold_test_input(&rig, &person, session, TurnInput::text(text), false).await;
+        }
+        let before = rig.kernel.bus().head();
+        match action {
+            "interrupt" => rig.kernel.sessions.interrupt(session).await.unwrap(),
+            "close" => {
+                rig.kernel
+                    .handle(
+                        &person,
+                        RequestBody::UpdateSession {
+                            id: session,
+                            hidden: Some(true),
+                            title: None,
+                            tab_order: None,
+                            pinned: None,
+                            focus: None,
+                        },
+                    )
+                    .await
+                    .unwrap();
+            }
+            "stop" => rig.kernel.sessions.stop(session).await.unwrap(),
+            "park" => {
+                assert!(rig.kernel.sessions.park(session).await.is_err());
+                assert_eq!(held_test_count(&rig, &person, session).await, 2);
+                assert!(held_test_notices(&events, session, "held_message_cancelled").is_empty());
+                rig.release_turn(session).await;
+                wait_for_held_test_turn_end(&events, session, first).await;
+                rig.kernel.sessions.park(session).await.unwrap();
+                assert_eq!(rig.state(session).await, SessionState::Parked);
+            }
+            _ => unreachable!(),
+        }
+        let mut replay = rig
+            .kernel
+            .bus()
+            .subscribe(SubscriptionFilter::default(), Some(before))
+            .unwrap();
+        let through = replay.head().seq;
+        let notices = tokio::time::timeout(WAIT, async {
+            let mut notices = Vec::new();
+            for _ in before.seq..through {
+                let Some(Delivery::Event(entry)) = replay.next().await else {
+                    panic!("expected a journal entry");
+                };
+                if let EventBody::Session { event, .. } = entry.body.as_ref()
+                    && event.session == session
+                    && let EventKind::Notice { notice } = &event.kind
+                    && notice.code == "held_message_cancelled"
+                {
+                    notices.push(notice.message.clone());
+                }
+            }
+            notices
+        })
+        .await
+        .unwrap();
+        assert_eq!(notices, ["Queued message was not sent."; 2], "{action}");
+        assert_eq!(held_test_count(&rig, &person, session).await, 0);
+    }
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn held_messages_stop_at_an_unknown_delivery() {
+    let (rig, person, events) = held_test_rig(2).await;
+    let (session, first) = held_test_turn(&rig, &person, "first").await;
+    let unknown = hold_test_input(
+        &rig,
+        &person,
+        session,
+        TurnInput::text(fleet_core::plan::IMPLEMENT_PROMPT),
+        false,
+    )
+    .await;
+    let tail = hold_test_input(&rig, &person, session, TurnInput::text("tail"), false).await;
+    rig.release_turn(session).await;
+    wait_for_held_test_turn_end(&events, session, unknown).await;
+    let manual = rig
+        .kernel
+        .sessions
+        .send_turn(&person, session, TurnInput::text("separate turn"))
+        .await
+        .unwrap();
+    wait_for_held_test_turn_end(&events, session, manual).await;
+    assert_eq!(held_test_count(&rig, &person, session).await, 1);
+    rig.kernel.sessions.park(session).await.unwrap();
+    let notices = wait_for("cancellation notice collected", || async {
+        let notices = held_test_notices(&events, session, "held_message_cancelled");
+        (!notices.is_empty()).then_some(notices)
+    })
+    .await;
+    assert_eq!(notices, ["Queued message was not sent."]);
+    assert_eq!(
+        held_test_notices(&events, session, "held_message_unknown"),
+        ["Delivery unknown. Check the transcript before sending again."]
+    );
+    let ends: Vec<_> = events
+        .all()
+        .into_iter()
+        .filter_map(|body| match body {
+            EventBody::Session { event, .. } if event.session == session => match event.kind {
+                EventKind::TurnStarted { turn, .. } => {
+                    assert_ne!(turn, tail);
+                    None
+                }
+                EventKind::TurnEnded { turn, .. } => Some(turn),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ends, [first, unknown, manual]);
+    rig.kernel.shutdown().await;
+}
+
 #[tokio::test]
 async fn antigravity_opt_out_blocks_agent_create_only() {
     use fleet_protocol::{request::RequestBody, response::ResponseBody};

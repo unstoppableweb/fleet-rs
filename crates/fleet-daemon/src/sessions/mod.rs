@@ -1314,11 +1314,7 @@ impl SessionManager {
         input: TurnInput,
         provenance: Provenance,
         guard: Option<crate::reach::SendGuard>,
-        (origin, may_hold, copies): (
-            OpenOrigin,
-            bool,
-            Option<Arc<crate::attachments::InitialCopies>>,
-        ),
+        (origin, may_hold): (OpenOrigin, bool),
     ) -> ServiceResult<Option<TurnId>> {
         self.steer_with_guard(
             id,
@@ -1326,11 +1322,7 @@ impl SessionManager {
             provenance,
             None,
             guard,
-            Some(actor::ExplicitSteer {
-                origin,
-                may_hold,
-                copies,
-            }),
+            Some(actor::ExplicitSteer { origin, may_hold }),
         )
         .await
     }

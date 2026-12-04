@@ -404,7 +404,6 @@ pub(super) struct SteerCmd {
 pub(super) struct ExplicitSteer {
     pub(super) origin: OpenOrigin,
     pub(super) may_hold: bool,
-    pub(super) copies: Option<Arc<crate::attachments::InitialCopies>>,
 }
 
 pub(crate) struct ReportSteer {
@@ -3107,7 +3106,6 @@ impl Actor {
                 provenance,
                 guard,
                 origin,
-                copies: None,
             })?;
             return Ok(StartTurnOutcome::Held(turn));
         }
