@@ -32,20 +32,47 @@ impl Inner {
             child,
             generation: number,
         };
+        #[cfg(test)]
+        let fail_read = self.gates.restored_generation_read.take(child);
         let record = self
             .deps
             .store
             .read(move |conn| {
-                if cutover::disposition(conn, id)? == Some(cutover::Disposition::StorageError) {
+                #[cfg(test)]
+                if fail_read {
+                    return Err(StoreError::ReadTask("test generation read".into()));
+                }
+                let snapshot = conn.unchecked_transaction()?;
+                if owner_snapshot(&snapshot, child)? != Some(owner)
+                    || cutover::disposition(&snapshot, id)?
+                        == Some(cutover::Disposition::StorageError)
+                {
                     return Ok(None);
                 }
-                Ok(generation(conn, id)?
+                Ok(generation(&snapshot, id)?
                     .filter(|row| row.state == GenerationState::Active)
                     .map(|row| row.record))
             })
             .await?;
         if let Some(record) = record {
-            self.reconcile_restart_wait(record, owner).await?;
+            let installed = self
+                .state
+                .lock()
+                .runs
+                .get(&child)
+                .and_then(|run| run.owned_wait)
+                .is_some_and(|proof| {
+                    proof.key == owner.key
+                        && Some(proof.turn) == owner.turn
+                        && owner
+                            .wait
+                            .is_some_and(|wait| proof.evidence == EndEvidence::Waiting(wait))
+                });
+            if installed {
+                self.seed_cutover_parent(child).await?;
+            } else {
+                self.reconcile_restart_wait(record, owner).await?;
+            }
         }
         Ok(())
     }
@@ -114,16 +141,21 @@ impl Inner {
         self.ensure_tree(record.root)
             .await
             .map_err(|error| ServiceError::unavailable(error.message))?;
+        #[cfg(test)]
+        self.gates.restart_wait_read.pause(id.child).await;
+        let cold = self.sessions.claim_cold_wait(id.child)?;
+        let writer = self.sessions.writer_life(id.child);
         let row = self
             .deps
             .store
             .read(move |conn| {
-                if owner_snapshot(conn, id.child)? == Some(owner)
-                    && owner_snapshot(conn, id.parent)?.is_some_and(|parent| {
+                let snapshot = conn.unchecked_transaction()?;
+                if owner_snapshot(&snapshot, id.child)? == Some(owner)
+                    && owner_snapshot(&snapshot, id.parent)?.is_some_and(|parent| {
                         Some(parent.key.incarnation) == owner.key.parent_incarnation
                     })
                 {
-                    fleet_store::sessions::get(conn, id.child)
+                    fleet_store::sessions::get(&snapshot, id.child)
                 } else {
                     Ok(None)
                 }
@@ -140,21 +172,32 @@ impl Inner {
             evidence: EndEvidence::Waiting(wait),
         };
         // Settles the exact wait of a terminal receiver that cannot resume.
-        let live = self.sessions.is_live(id.child);
+        let live = cold.is_none();
         let resumable = self.sessions.restart_resumable(&row);
         if !live
-            && matches!(
-                row.state,
-                SessionState::Stopped | SessionState::Failed { .. }
-            )
-            && resumable == Some(false)
-            && row.interrupted.is_none()
-            && row.handoff.is_none()
+            && (row.state == SessionState::Stopped
+                || (matches!(row.state, SessionState::Failed { .. })
+                    && !resumable
+                    && row.interrupted.is_none()
+                    && row.handoff.is_none()))
         {
-            return self.settle_restart_wait(record, proof).await;
+            let stopped = {
+                let state = self.state.lock();
+                if state.runs.contains_key(&id.child)
+                    || state.recovered_charges.contains_key(&id.child)
+                {
+                    return Ok(());
+                }
+                state
+                    .ends
+                    .get(&id.child)
+                    .filter(|end| end.proof.is_none_or(|owned| owned == proof))
+                    .cloned()
+            };
+            return self.settle_restart_wait(record, proof, stopped, cold).await;
         }
         let can_open = row.state == SessionState::Parked
-            && (resumable == Some(true)
+            && (resumable
                 || row
                     .handoff
                     .as_ref()
@@ -164,6 +207,14 @@ impl Inner {
         }
         {
             let mut state = self.state.lock();
+            if live
+                && (writer.is_none()
+                    || self.sessions.writer_life(id.child) != writer
+                    || self.sessions.activity(id.child) == crate::sessions::Activity::Settling
+                    || state.ends.contains_key(&id.child))
+            {
+                return Err(ServiceError::unavailable("the receiver is changing"));
+            }
             if state.runs.contains_key(&id.child) {
                 return Ok(());
             }
@@ -186,6 +237,7 @@ impl Inner {
             state.settlement_epoch += 1;
             self.deps.bus.publish(EventBody::DelegationUpserted(record));
         }
+        drop(cold);
         self.repin(id.parent);
         self.repin(id.child);
         self.seed_cutover_parent(id.child).await?;
@@ -196,14 +248,29 @@ impl Inner {
         self: &Arc<Self>,
         mut record: Delegation,
         proof: OwnedEnd,
+        stopped: Option<super::state::Ended>,
+        claim: impl Send,
     ) -> ServiceResult<()> {
         let id = GenerationId::from(&record);
-        record.status = DelegationStatus::Stopped;
+        record.status = stopped
+            .as_ref()
+            .map_or(DelegationStatus::Stopped, |end| end.status);
         record.phase = DelegationPhase::Idle;
         record.waiting_on = None;
         record.updated_at = Timestamp::now();
-        record.notified = false;
-        record.reason = Some("daemon_restarted".into());
+        let report = stopped.as_ref().is_none_or(|end| {
+            !end.silent || {
+                let state = self.state.lock();
+                end.reason != "ancestor_stopped"
+                    && state.kids_of(id.parent) == 0
+                    && state
+                        .runs
+                        .get(&id.parent)
+                        .is_some_and(|run| run.rec.phase == DelegationPhase::Idle && !run.settling)
+            }
+        });
+        record.notified = !report;
+        record.reason = Some(stopped.map_or_else(|| "daemon_restarted".into(), |end| end.reason));
         record.push_result(DelegationResult {
             generation: id.generation,
             status: record.status,
@@ -221,7 +288,7 @@ impl Inner {
             evidence: proof.evidence,
             disposition: EndDisposition::Settle {
                 record: Box::new(record),
-                report: true,
+                report,
             },
         };
         let result = self
@@ -231,6 +298,7 @@ impl Inner {
                 Box::new(end),
             ))))
             .await;
+        drop(claim);
         match result {
             Err(StoreError::Refused(reason))
                 if matches!(
@@ -248,18 +316,9 @@ impl Inner {
                 other?;
             }
         }
-        self.deps
-            .store
-            .write(WriteCmd::BrokerDelivery(Box::new(
-                Write::ProjectSettlement {
-                    operation,
-                    generation: id,
-                },
-            )))
-            .await?;
-        super::persist::publish_projection(&self.deps.store, &self.deps.bus, id).await?;
         self.state.lock().hold_startup_wake(id.parent);
-        self.reconcile_settlement_report(id, true).await;
+        super::persist::project_owner_release(&self.deps, operation, id);
+        self.reconcile_settlement_report(id, report).await;
         Ok(())
     }
 }

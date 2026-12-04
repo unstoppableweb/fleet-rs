@@ -254,6 +254,8 @@ pub(crate) struct Inner {
 #[cfg(test)]
 #[derive(Default)]
 pub(crate) struct Gates {
+    pub(crate) restart_wait_read: crate::test_gate::Gate,
+    pub(crate) restored_generation_read: crate::test_gate::FailOnce,
     /// A reopen, right after it marked the parent and before it loads.
     pub(crate) load: crate::test_gate::Gate,
     /// A reopen, after reading an unread page but before applying it.

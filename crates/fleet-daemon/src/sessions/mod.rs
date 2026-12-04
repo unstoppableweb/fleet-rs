@@ -256,7 +256,20 @@ pub struct SessionManager {
 }
 
 impl SessionManager {
-    pub(crate) fn restart_resumable(&self, session: &Session) -> Option<bool> {
+    pub(crate) fn claim_cold_wait(
+        &self,
+        id: SessionId,
+    ) -> ServiceResult<Option<impl Send + use<>>> {
+        match self.env.claim(id) {
+            Ok(claim) => Ok(Some(claim)),
+            Err(index::Slot::Live(_)) => Ok(None),
+            Err(index::Slot::Opening) => {
+                Err(crate::ServiceError::unavailable("the receiver is changing"))
+            }
+        }
+    }
+
+    pub(crate) fn restart_resumable(&self, session: &Session) -> bool {
         self.env.restart_resumable(session)
     }
 

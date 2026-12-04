@@ -595,10 +595,17 @@ impl Inner {
         let Some(run) = st.runs.get_mut(&parent) else {
             return;
         };
-        if let Some((_, Some(outcome))) =
-            run.wait_completion.take_if(|(_, result)| result.is_some())
+        if let Some((_, outcome)) = run
+            .wait_completion
+            .take_if(|(_, result)| result.is_some() || !run.failed_reports.is_empty())
         {
-            self.begin_durable_settlement(st, parent, outcome);
+            self.begin_durable_settlement(
+                st,
+                parent,
+                outcome.unwrap_or_else(|| {
+                    Outcome::new(DelegationStatus::Failed, Some("storage_error".into()))
+                }),
+            );
         }
     }
 

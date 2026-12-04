@@ -239,11 +239,66 @@ async fn person_stop_end(
 }
 
 impl Broker {
+    async fn apply_fence_wait(
+        &self,
+        clear: ProviderFence,
+        owner: OwnerSnapshot,
+    ) -> ServiceResult<()> {
+        match self
+            .inner
+            .deps
+            .store
+            .write(WriteCmd::BrokerDelivery(Box::new(Write::ProviderFence(
+                Box::new(clear),
+            ))))
+            .await
+        {
+            Ok(_) => {
+                self.inner
+                    .reconcile_cleared_wait(clear.session, owner)
+                    .await?;
+                let mut state = self.inner.state.lock();
+                state.hold_startup_wake(clear.session);
+                self.inner.arm_notice_locked(&mut state, clear.session);
+            }
+            Err(StoreError::Refused(reason))
+                if matches!(
+                    reason.as_str(),
+                    "provider_cessation_mismatch"
+                        | "turn_owner_mismatch"
+                        | "reservation_stale"
+                        | "reopen_revision_changed"
+                        | "receiver_deleted"
+                ) => {}
+            Err(error) => return Err(error.into()),
+        }
+        self.inner
+            .state
+            .lock()
+            .pending_fence_waits
+            .remove(&clear.operation);
+        Ok(())
+    }
+
     pub(crate) async fn reconcile_process_recovery(
         &self,
         gone: HashSet<TransportProcess>,
     ) -> ServiceResult<()> {
-        if gone.is_empty() || self.inner.delivery.get().is_none() {
+        if self.inner.delivery.get().is_none() {
+            return Ok(());
+        }
+        let pending: Vec<_> = self
+            .inner
+            .state
+            .lock()
+            .pending_fence_waits
+            .values()
+            .copied()
+            .collect();
+        for (clear, owner) in pending {
+            self.apply_fence_wait(clear, owner).await?;
+        }
+        if gone.is_empty() {
             return Ok(());
         }
         let gone = Arc::new(gone);
@@ -285,6 +340,15 @@ impl Broker {
                     let Some((write, cleared_wait)) = candidate else {
                         break;
                     };
+                    if let (Write::ProviderFence(clear), Some(owner)) = (&write, cleared_wait) {
+                        self.inner
+                            .state
+                            .lock()
+                            .pending_fence_waits
+                            .insert(clear.operation, (**clear, owner));
+                        self.apply_fence_wait(**clear, owner).await?;
+                        continue;
+                    }
                     store
                         .write(WriteCmd::BrokerDelivery(Box::new(write.clone())))
                         .await?;
@@ -312,9 +376,6 @@ impl Broker {
                             _ => {}
                         },
                         Write::ProviderFence(_) => {
-                            if let Some(owner) = cleared_wait {
-                                self.inner.reconcile_cleared_wait(session, owner).await?;
-                            }
                             let mut state = self.inner.state.lock();
                             state.hold_startup_wake(session);
                             self.inner.arm_notice_locked(&mut state, session);

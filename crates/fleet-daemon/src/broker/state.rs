@@ -32,7 +32,7 @@ use compact_str::CompactString;
 use fleet_core::model::{Delegation, DelegationStatus, DelegationWait, HarnessRef, PermissionMode};
 use fleet_core::{EndpointId, ProjectId, ReservationId, SessionId, Timestamp, TurnId, WorktreeId};
 use fleet_harness::LaunchCancellation;
-use fleet_store::broker_delivery::GenerationId;
+use fleet_store::broker_delivery::{GenerationId, OwnerSnapshot, ProviderFence};
 use fleet_store::slot_reservation::{ReservationIssuer, SlotReservation, SlotReservationProof};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -1072,6 +1072,7 @@ pub(crate) struct State {
     pub(crate) runs: HashMap<SessionId, Run>,
     pub(super) uncharged_turns: HashMap<SessionId, TurnId>,
     pub(super) recovered_charges: HashMap<SessionId, fleet_store::broker_delivery::RecoveredCharge>,
+    pub(super) pending_fence_waits: HashMap<Uuid, (ProviderFence, OwnerSnapshot)>,
     pub(super) person_receipts:
         HashMap<(SessionId, CompactString), std::sync::Arc<super::person_send::PersonSendReceipt>>,
     pub(super) settlement_epoch: u64,

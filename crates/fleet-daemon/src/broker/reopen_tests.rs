@@ -3006,6 +3006,14 @@ mod restart_wait {
         count
     }
 
+    async fn wait_for_restart_event(rig: &Rig, child: SessionId) {
+        wait_for("the restart publishes its settlement", || async {
+            (settlement_events(rig, child) != 0).then_some(())
+        })
+        .await;
+        assert_eq!(settlement_events(rig, child), 1);
+    }
+
     #[tokio::test]
     async fn nonresumable_wait_reports_the_interruption_once() {
         use fleet_store::broker_delivery::{GenerationId, generation};
@@ -3043,7 +3051,7 @@ mod restart_wait {
             assert_eq!(first.record.status, DelegationStatus::Stopped);
             assert!(first.report && first.accepted_by.is_none());
             rig.inner().reconcile_restart_waits().await.unwrap();
-            assert_eq!(settlement_events(&rig, child), 1);
+            wait_for_restart_event(&rig, child).await;
             rig.restart().await;
             assert_eq!(load(rig.kernel.deps.store.clone()).await, first);
             assert_eq!(settlement_events(&rig, child), 0);
@@ -3165,6 +3173,7 @@ mod restart_wait {
                 matches!(recovered.state, SessionState::Failed { .. })
                     && recovered.native.id.is_some()
             );
+            wait_for_restart_event(&rig, child).await;
             let end = record(&rig, root, child).await;
             assert_eq!(end.reason.as_deref(), Some("daemon_restarted"));
             assert_eq!(end.status, DelegationStatus::Stopped);
@@ -3175,8 +3184,10 @@ mod restart_wait {
         .unwrap();
     }
 
-    #[tokio::test]
-    async fn a_wait_accepts_its_first_send_after_provider_recovery() {
+    async fn fence_wait(
+        rig: &Rig,
+        child: SessionId,
+    ) -> fleet_store::broker_delivery::TransportProcess {
         use fleet_store::{
             WriteCmd,
             broker_delivery::{
@@ -3184,35 +3195,323 @@ mod restart_wait {
                 owner_snapshot,
             },
         };
+        let store = &rig.kernel.deps.store;
+        let owner = store
+            .read(move |conn| owner_snapshot(conn, child))
+            .await
+            .unwrap()
+            .unwrap();
+        let process = TransportProcess {
+            pid: 111,
+            start_time: 222,
+        };
+        store
+            .write(WriteCmd::BrokerDelivery(Box::new(Write::ProviderFence(
+                Box::new(ProviderFence {
+                    operation: uuid::Uuid::now_v7(),
+                    session: child,
+                    owner: owner.key,
+                    turn: TurnId::new(),
+                    update: ProviderFenceUpdate::Start(Some(DispatchTransport::Process(process))),
+                }),
+            ))))
+            .await
+            .unwrap();
+        process
+    }
+
+    #[tokio::test]
+    async fn stop_and_restore_end_the_same_wait_once() {
+        Box::pin(tokio::time::timeout(WAIT, async {
+            for (stop_first, restart_again) in [(true, false), (false, false), (true, true)] {
+                let mut rig = Rig::new().await;
+                enable_cutover(&rig).await;
+                let root = rig.root().await;
+                let child = start_background(&rig, root).await;
+                let process = fence_wait(&rig, child).await;
+                rig.restart().await;
+                if rig.kernel.sessions.is_live(child) {
+                    rig.kernel.sessions.park(child).await.unwrap();
+                }
+                assert_eq!(rig.state(child).await, SessionState::Parked);
+                let (read, release) = rig.inner().gates.restart_wait_read.arm(child);
+                let kernel = Arc::clone(&rig.kernel);
+                let mut repair = Box::pin(async move {
+                    kernel
+                        .broker
+                        .reconcile_process_recovery([process].into_iter().collect())
+                        .await
+                });
+                tokio::select! {
+                    reached = read => reached.unwrap(),
+                    result = &mut repair => panic!("repair returned before the read: {result:?}"),
+                }
+                if stop_first {
+                    rig.kernel.sessions.stop(child).await.unwrap();
+                    assert_eq!(rig.state(child).await, SessionState::Stopped);
+                    assert!(rig.inner().state.lock().ends.contains_key(&child));
+                }
+                if restart_again {
+                    drop(repair);
+                    rig.restart().await;
+                    rig.inner().reconcile_restart_waits().await.unwrap();
+                    wait_for_restart_event(&rig, child).await;
+                    let end = record(&rig, root, child).await;
+                    assert_eq!(
+                        (
+                            end.status,
+                            end.reason.as_deref(),
+                            end.results.len(),
+                            rig.queued(root)
+                        ),
+                        (
+                            DelegationStatus::Stopped,
+                            Some("daemon_restarted"),
+                            1,
+                            vec![child]
+                        )
+                    );
+                    rig.kernel.shutdown().await;
+                    continue;
+                }
+                release.send(()).unwrap();
+                repair.await.unwrap();
+                if stop_first {
+                    assert!(!rig.inner().state.lock().runs.contains_key(&child));
+                } else {
+                    assert!(rig.inner().state.lock().runs.contains_key(&child));
+                    rig.kernel.sessions.stop(child).await.unwrap();
+                }
+                wait_for("the stop settles the wait", || async {
+                    (record(&rig, root, child).await.status == DelegationStatus::Stopped)
+                        .then_some(())
+                })
+                .await;
+                rig.kernel
+                    .broker
+                    .reconcile_process_recovery([process].into_iter().collect())
+                    .await
+                    .unwrap();
+                let settled = record(&rig, root, child).await;
+                assert_eq!(settled.reason.as_deref(), Some("stopped"));
+                assert_eq!(settled.results.len(), 1);
+                assert_eq!(rig.inner().state.lock().kids_of(root), 0);
+                assert_eq!(wake_claims(&rig, child).await, 0);
+                rig.kernel.shutdown().await;
+            }
+        }))
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_unfenced_wait_retries_its_receiver_lookup() {
         Box::pin(tokio::time::timeout(WAIT, async {
             let mut rig = Rig::new().await;
             enable_cutover(&rig).await;
             let root = rig.root().await;
             let child = start_background(&rig, root).await;
-            let store = &rig.kernel.deps.store;
-            let owner = store
-                .read(move |conn| owner_snapshot(conn, child))
+            let process = fence_wait(&rig, child).await;
+            rig.restart().await;
+            let retry = || {
+                rig.kernel
+                    .broker
+                    .reconcile_process_recovery([process].into_iter().collect())
+            };
+            rig.inner().gates.restored_generation_read.arm(child);
+            assert!(retry().await.is_err());
+            let owner = rig
+                .kernel
+                .deps
+                .store
+                .read(move |conn| fleet_store::broker_delivery::owner_snapshot(conn, child))
                 .await
                 .unwrap()
                 .unwrap();
-            let process = TransportProcess {
-                pid: 111,
-                start_time: 222,
+            assert!(owner.provider_fence.is_none());
+            assert_eq!(
+                owner.phase,
+                fleet_store::broker_delivery::OwnerPhase::Waiting
+            );
+            assert!(!rig.inner().state.lock().runs.contains_key(&child));
+            retry().await.unwrap();
+            assert!(rig.inner().state.lock().runs.contains_key(&child));
+            let turn = first_send(&rig, child, "continue").await;
+            rig.turn_ended(child, turn).await;
+            retry().await.unwrap();
+            assert_eq!(wake_claims(&rig, child).await, 1);
+            rig.kernel.shutdown().await;
+        }))
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_terminal_wait_ends_when_its_driver_is_absent() {
+        Box::pin(tokio::time::timeout(WAIT, async {
+            let mut rig = Rig::new().await;
+            enable_cutover(&rig).await;
+            let root = rig.root().await;
+            let child = rig.idle_waiting_delegate(root).await;
+            rig.kernel.sessions.park(child).await.unwrap();
+            let mut row = rig.kernel.sessions.get(child).await.unwrap();
+            assert!(row.native.id.is_some());
+            row.harness = HarnessRef {
+                kind: HarnessKind::Acp,
+                agent: Some("test-driver".into()),
             };
-            store
-                .write(WriteCmd::BrokerDelivery(Box::new(Write::ProviderFence(
-                    Box::new(ProviderFence {
-                        operation: uuid::Uuid::now_v7(),
-                        session: child,
-                        owner: owner.key,
-                        turn: TurnId::new(),
-                        update: ProviderFenceUpdate::Start(Some(DispatchTransport::Process(
-                            process,
-                        ))),
-                    }),
-                ))))
+            row.state = SessionState::Idle;
+            rig.kernel
+                .deps
+                .store
+                .write(fleet_store::WriteCmd::UpsertSession(row))
                 .await
                 .unwrap();
+            rig.restart().await;
+            assert!(matches!(
+                rig.state(child).await,
+                SessionState::Failed { .. }
+            ));
+            rig.inner().reconcile_restart_waits().await.unwrap();
+            wait_for_restart_event(&rig, child).await;
+            let end = record(&rig, root, child).await;
+            assert_eq!(
+                (end.status, end.reason.as_deref()),
+                (DelegationStatus::Stopped, Some("daemon_restarted"))
+            );
+            assert_eq!(rig.queued(root), [child]);
+            assert_eq!(end.results.len(), 1);
+            rig.kernel.shutdown().await;
+        }))
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_restored_wait_reports_its_last_childs_storage_outcome() {
+        use fleet_store::broker_delivery::{GenerationId, GenerationState, generation};
+
+        Box::pin(tokio::time::timeout(WAIT, async {
+            let mut rig = Rig::new().await;
+            enable_cutover(&rig).await;
+            let root = rig.root().await;
+            let parent = rig.delegate(root, "fake:chunks=1,steer=1", "!wait").await;
+            let child = start_background(&rig, parent).await;
+            rig.end_person_send_wait(parent).await;
+            let empty = start_background(&rig, root).await;
+            rig.restart().await;
+            let inner = rig.inner();
+            let id = GenerationId {
+                parent,
+                child,
+                generation: 1,
+            };
+            let db = rusqlite::Connection::open(Paths::new(&rig.home).db).unwrap();
+            db.execute_batch(
+                "CREATE TABLE rejected_child (child_id BLOB PRIMARY KEY);
+                CREATE TRIGGER reject_child BEFORE UPDATE OF state ON broker_delivery_generations
+                WHEN NEW.state = 'settled' AND NEW.child_id IN (SELECT child_id FROM rejected_child)
+                BEGIN SELECT RAISE(ABORT, 'test settlement refusal'); END;",
+            )
+            .unwrap();
+            db.execute("INSERT INTO rejected_child VALUES (?1)", [child.as_bytes()])
+                .unwrap();
+            let (published, release) = inner.gates.settlement_published.arm(child);
+            rig.kernel.sessions.stop(child).await.unwrap();
+            published.await.unwrap();
+            let failed = inner
+                .deps
+                .store
+                .read(move |conn| generation(conn, id))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(failed.state, GenerationState::Quarantined);
+            assert!(!failed.report);
+            {
+                let state = inner.state.lock();
+                assert_eq!(state.kids_of(parent), 0);
+                assert!(
+                    state
+                        .runs
+                        .get(&parent)
+                        .is_none_or(|run| run.wait_completion.is_none())
+                );
+                assert!(state.runs[&empty].wait_completion.is_some());
+            }
+            release.send(()).unwrap();
+            let end = wait_for("the parent reports the storage outcome", || async {
+                let end = record(&rig, root, parent).await;
+                (end.status == DelegationStatus::Failed).then_some(end)
+            })
+            .await;
+            assert_eq!(end.reason.as_deref(), Some("storage_error"));
+            rig.inner().reconcile_restart_waits().await.unwrap();
+            assert_eq!(rig.queued(root), [parent]);
+            assert_eq!(end.results.len(), 1);
+            rig.kernel.shutdown().await;
+        }))
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_committed_restart_report_is_reported_at_once() {
+        Box::pin(tokio::time::timeout(WAIT, async {
+            for fail_read in [false, true] {
+                let mut rig = Rig::new().await;
+                enable_cutover(&rig).await;
+                let root = rig.root().await;
+                let other = start_background(&rig, root).await;
+                let child = rig.idle_waiting_delegate(root).await;
+                rig.kernel.sessions.park(child).await.unwrap();
+                let mut row = rig.kernel.sessions.get(child).await.unwrap();
+                row.native = fleet_core::model::NativeRef::default();
+                row.state = SessionState::Stopped;
+                rig.kernel.deps.store.write(fleet_store::WriteCmd::UpsertSession(row)).await.unwrap();
+                let db = rusqlite::Connection::open(Paths::new(&rig.home).db).unwrap();
+                db.execute_batch("CREATE TABLE projection_fault (child_id BLOB PRIMARY KEY, saved TEXT)").unwrap();
+                db.execute("INSERT INTO projection_fault(child_id) VALUES (?1)", [child.as_bytes()]).unwrap();
+                let fault = if fail_read {
+                    "AFTER UPDATE OF data ON delegations WHEN NEW.status = 'stopped' AND NEW.child_id IN (SELECT child_id FROM projection_fault) AND NEW.data != '{}'
+                     BEGIN UPDATE projection_fault SET saved=NEW.data WHERE child_id=NEW.child_id; UPDATE delegations SET data='{}' WHERE child_id=NEW.child_id; END"
+                } else {
+                    "BEFORE UPDATE OF projected ON broker_delivery_generations WHEN NEW.projected = 1 AND NEW.child_id IN (SELECT child_id FROM projection_fault) BEGIN SELECT RAISE(ABORT, 'test projection refusal'); END"
+                };
+                db.execute_batch(&format!("CREATE TRIGGER hold_projection {fault}")).unwrap();
+                rig.restart().await;
+                wait_for("the restart report is available", || async {
+                    rig.queued(root).contains(&child).then_some(())
+                }).await;
+                let turn = first_send(&rig, other, "continue").await;
+                rig.turn_ended(other, turn).await;
+                if fail_read {
+                    wait_for("the store writes the test projection", || async {
+                        db.query_row("SELECT saved IS NOT NULL FROM projection_fault", [], |row| row.get::<_, bool>(0)).unwrap().then_some(())
+                    }).await;
+                }
+                assert_eq!(settlement_events(&rig, child), 0);
+                db.execute_batch("DROP TRIGGER hold_projection").unwrap();
+                if fail_read {
+                    db.execute("UPDATE delegations SET data=(SELECT saved FROM projection_fault WHERE child_id=?1) WHERE child_id=?1", [child.as_bytes()]).unwrap();
+                }
+                wait_for_restart_event(&rig, child).await;
+                rig.inner().reconcile_restart_waits().await.unwrap();
+                assert_eq!(record(&rig, root, child).await.results.len(), 1);
+                assert_eq!(rig.queued(root).iter().filter(|entry| **entry == child).count(), 1);
+                rig.kernel.shutdown().await;
+            }
+        })).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_wait_accepts_its_first_send_after_provider_recovery() {
+        Box::pin(tokio::time::timeout(WAIT, async {
+            let mut rig = Rig::new().await;
+            enable_cutover(&rig).await;
+            let root = rig.root().await;
+            let child = start_background(&rig, root).await;
+            let process = fence_wait(&rig, child).await;
             rig.restart().await;
             assert!(!rig.inner().state.lock().runs.contains_key(&child));
             let recheck = || {
