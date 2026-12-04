@@ -46,6 +46,7 @@ use fleet_protocol::response::ResponseBody;
 use fleet_store::{Store, StoreConfig, WriteCmd};
 use tempfile::TempDir;
 use tokio::process::{Child, Command};
+use tokio::sync::oneshot;
 
 const T0: Timestamp = Timestamp(1_800_000_000_000);
 const MINUTE: Duration = Duration::from_secs(60);
@@ -2712,12 +2713,19 @@ async fn known_rate_retries_without_a_reset_share_a_probe_after_restart() {
     kernel.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_probe_rehit_moves_the_endpoint_group_to_the_new_retry_due_time() {
+struct ProbeRehit {
+    kernel: Arc<Kernel>,
+    _dirs: [TempDir; 2],
+    sessions: [SessionId; 3],
+    sends: Vec<ScheduledSend>,
+    next_probe: (oneshot::Receiver<()>, oneshot::Sender<()>),
+}
+
+async fn rehit_endpoint_probe(immediate: bool) -> ProbeRehit {
     let (home, cwd) = (TempDir::new().unwrap(), TempDir::new().unwrap());
     let clock = ManualClock::new(T0);
     let kernel = open_endpoint_routing_fake(home.path(), Arc::clone(&clock)).await;
-    let sessions = vec![
+    let mut sessions = [
         session(&kernel, cwd.path()).await,
         session(&kernel, cwd.path()).await,
         session(&kernel, cwd.path()).await,
@@ -2728,7 +2736,7 @@ async fn a_probe_rehit_moves_the_endpoint_group_to_the_new_retry_due_time() {
         set_endpoint(&kernel, *id, endpoint).await;
     }
     let stop_at = Timestamp(T0.0 - 3_600_000);
-    let rows = futures::future::join_all(sessions.iter().map(|id| async {
+    let mut rows = futures::future::join_all(sessions.iter().map(|id| async {
         with_usage_stop(
             kernel.sessions.get(*id).await.unwrap(),
             stop_at,
@@ -2737,6 +2745,12 @@ async fn a_probe_rehit_moves_the_endpoint_group_to_the_new_retry_due_time() {
         )
     }))
     .await;
+    let first = if immediate { 0x20ef } else { 0x40f7 };
+    for (index, suffix) in [(1, first), (2, 0x60ff)] {
+        let uuid = uuid::Uuid::from_u128(0x0192_5000_0000_7000_8000_0000_0000_0000 | suffix);
+        sessions[index] = SessionId::from_uuid(uuid);
+        rows[index].id = sessions[index];
+    }
     let sends: Vec<_> = rows
         .iter()
         .enumerate()
@@ -2758,6 +2772,12 @@ async fn a_probe_rehit_moves_the_endpoint_group_to_the_new_retry_due_time() {
     seed_scheduled_rows(home.path(), rows, sends.clone()).await;
 
     let kernel = open_unstarted_endpoint_routing_fake(home.path(), Arc::clone(&clock)).await;
+    for id in sessions {
+        let row = kernel.sessions.get(id).await.unwrap();
+        let stop = row.interrupted.unwrap();
+        assert_eq!(stop.cause, InterruptionCause::UsageLimit);
+        assert_eq!(stop.limit.unwrap().endpoint, Some(endpoint));
+    }
     let (reached, release) = kernel.scheduled.delivery_gate().arm();
     kernel.start_scheduled_sends();
     tokio::time::timeout(Duration::from_secs(20), reached)
@@ -2765,11 +2785,11 @@ async fn a_probe_rehit_moves_the_endpoint_group_to_the_new_retry_due_time() {
         .expect("the usage probe reaches the delivery gate")
         .expect("the gate reports its arrival");
     set_endpoint(&kernel, sessions[0], current_endpoint).await;
+    let next_probe = kernel.scheduled.delivery_gate().arm();
     release.send(()).expect("release the probe delivery");
     let probe = final_record(&kernel, sends[0].id).await;
     assert_eq!(probe.state, ScheduledState::Sent);
     crate::wait::turn_ended(&kernel, sessions[0], probe.turn.unwrap()).await;
-    let handoff_at = clock.now();
     let retry = wait_for("the probe's second usage retry", || async {
         usage_resumes(&kernel, sessions[0])
             .await
@@ -2802,6 +2822,24 @@ async fn a_probe_rehit_moves_the_endpoint_group_to_the_new_retry_due_time() {
         Some(current_endpoint),
         "the retry's usage hit records the endpoint the turn used"
     );
+    ProbeRehit {
+        kernel,
+        _dirs: [home, cwd],
+        sessions,
+        sends,
+        next_probe,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_probe_rehit_moves_the_endpoint_group_to_the_new_retry_due_time() {
+    let fixture = rehit_endpoint_probe(false).await;
+    let kernel = fixture.kernel;
+    let sessions = fixture.sessions;
+    let sends = fixture.sends;
+    let handoff_at = T0;
+    assert!(usage_stagger(sessions[1], 30_000) > 0);
+    assert!(usage_stagger(sessions[2], 30_000) > 0);
     let first_session = if (usage_stagger(sessions[1], 30_000), sends[1].id)
         < (usage_stagger(sessions[2], 30_000), sends[2].id)
     {
@@ -2862,6 +2900,26 @@ async fn a_probe_rehit_moves_the_endpoint_group_to_the_new_retry_due_time() {
     );
     assert_eq!(turns_started(&kernel, sessions[1]).await.len(), 0);
     assert_eq!(turns_started(&kernel, sessions[2]).await.len(), 0);
+    kernel.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_zero_stagger_retry_probes_immediately_after_handoff() {
+    let fixture = rehit_endpoint_probe(true).await;
+    let kernel = fixture.kernel;
+    let (reached, release) = fixture.next_probe;
+    tokio::time::timeout(Duration::from_secs(20), reached)
+        .await
+        .expect("the promoted retry reaches the delivery gate without advancing the clock")
+        .expect("the gate reports its arrival");
+    let promoted = kernel.scheduled.get(fixture.sends[1].id).await.unwrap();
+    assert_eq!(promoted.state, ScheduledState::Sending);
+    assert_eq!(promoted.due_at, T0);
+    let held = kernel.scheduled.get(fixture.sends[2].id).await.unwrap();
+    assert_eq!(held.state, ScheduledState::Pending);
+    let held_stagger = usage_stagger(fixture.sessions[2], 30_000);
+    assert_eq!(held.due_at, Timestamp(T0.0 + 30 * 60_000 + held_stagger));
+    release.send(()).expect("release the promoted retry");
     kernel.shutdown().await;
 }
 
