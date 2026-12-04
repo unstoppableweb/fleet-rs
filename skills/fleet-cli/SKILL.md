@@ -1543,6 +1543,8 @@ fleet daemon limits set --notice-quiet reset           # forget the stored value
   values are the short names `tree_concurrency` and `live_sessions` for those two
   limits. Stopping it, or its tree,
   cancels it; a daemon restart settles it `stopped` / `daemon_restarted`.
+- After a daemon restart, a delegate that can resume keeps its wait. Restoring the wait accepts no report.
+  A terminal delegate that cannot resume reports `stopped` with reason `daemon_restarted` once.
 - Only each value's range is checked; no combination is refused. A concurrency above a
   quarter of `--max-live-sessions` is allowed and comes with a `note:` that a few busy
   trees can then use every live session, so other trees' delegations wait queued until

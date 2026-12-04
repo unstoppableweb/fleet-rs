@@ -263,15 +263,28 @@ impl Broker {
                     let candidate = store
                         .read(move |conn| {
                             let snapshot = conn.unchecked_transaction()?;
-                            cutover::process_recovery_write(
+                            let write = cutover::process_recovery_write(
                                 &snapshot,
                                 session,
                                 &gone,
                                 Timestamp::now(),
-                            )
+                            )?;
+                            let cleared_wait = if matches!(write, Some(Write::ProviderFence(_))) {
+                                owner_snapshot(&snapshot, session)?
+                                    .filter(|owner| owner.phase == OwnerPhase::Waiting)
+                                    .map(|owner| OwnerSnapshot {
+                                        provider_fence: None,
+                                        ..owner
+                                    })
+                            } else {
+                                None
+                            };
+                            Ok(write.map(|write| (write, cleared_wait)))
                         })
                         .await?;
-                    let Some(write) = candidate else { break };
+                    let Some((write, cleared_wait)) = candidate else {
+                        break;
+                    };
                     store
                         .write(WriteCmd::BrokerDelivery(Box::new(write.clone())))
                         .await?;
@@ -299,6 +312,9 @@ impl Broker {
                             _ => {}
                         },
                         Write::ProviderFence(_) => {
+                            if let Some(owner) = cleared_wait {
+                                self.inner.reconcile_cleared_wait(session, owner).await?;
+                            }
                             let mut state = self.inner.state.lock();
                             state.hold_startup_wake(session);
                             self.inner.arm_notice_locked(&mut state, session);

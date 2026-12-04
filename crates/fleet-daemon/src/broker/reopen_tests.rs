@@ -3054,6 +3054,187 @@ mod restart_wait {
     }
 
     #[tokio::test]
+    async fn a_parked_delegate_accepts_child_reports_after_startup_release() {
+        use fleet_store::broker_delivery::{GenerationId, unread_generation};
+
+        Box::pin(tokio::time::timeout(WAIT, async {
+            let mut rig = Rig::new().await;
+            enable_cutover(&rig).await;
+            let root = rig.root().await;
+            let parent = rig.delegate(root, "fake:chunks=1,steer=1", "!wait").await;
+            let earlier = rig.delegate(parent, "fake:chunks=1,steer=1", "!wait").await;
+            let later = rig.idle_waiting_delegate(parent).await;
+            rig.end_person_send_wait(parent).await;
+            rig.kernel.sessions.park(parent).await.unwrap();
+            rig.kernel.sessions.park(later).await.unwrap();
+            let mut row = rig.kernel.sessions.get(later).await.unwrap();
+            row.state = SessionState::Stopped;
+            row.native = fleet_core::model::NativeRef::default();
+            rig.kernel
+                .deps
+                .store
+                .write(fleet_store::WriteCmd::UpsertSession(row))
+                .await
+                .unwrap();
+            let SessionState::Running { turn } = rig.state(earlier).await else {
+                panic!("expected a running child")
+            };
+            rig.end_person_send_turn(earlier, turn).await;
+            let report = |child| GenerationId {
+                parent,
+                child,
+                generation: 1,
+            };
+            let first = report(earlier);
+            wait_for("the first child report commits", || async {
+                rig.kernel
+                    .deps
+                    .store
+                    .read(move |conn| unread_generation(conn, first))
+                    .await
+                    .unwrap()
+            })
+            .await;
+
+            rig.restart().await;
+            let store = &rig.kernel.deps.store;
+            let second = report(later);
+            for id in [first, second] {
+                assert!(
+                    store
+                        .read(move |conn| unread_generation(conn, id))
+                        .await
+                        .unwrap()
+                        .is_some()
+                );
+            }
+            let mut queued = rig.queued(parent);
+            queued.sort();
+            let mut expected = [earlier, later];
+            expected.sort();
+            assert_eq!(queued, expected);
+            assert_eq!(wake_claims(&rig, parent).await, 0);
+            rig.set_notice_quiet(0).await;
+            rig.kernel.release_startup_wakes().await;
+            rig.kernel.release_startup_wakes().await;
+            let receipt = wait_for("the delegate accepts its reports", || {
+                accepted_test_report(store, first)
+            })
+            .await;
+            assert_eq!(receipt.reports.len(), 2);
+            assert!(receipt.reports.contains(&second));
+            assert_eq!(
+                accepted_test_report(store, second).await,
+                Some(receipt.clone())
+            );
+            rig.turn_ended(parent, receipt.target.turn).await;
+            assert_eq!(wake_claims(&rig, parent).await, 1);
+            rig.kernel.shutdown().await;
+        }))
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_native_id_keeps_a_wait_only_when_the_driver_can_resume() {
+        Box::pin(tokio::time::timeout(WAIT, async {
+            let mut rig = Rig::new().await;
+            enable_cutover(&rig).await;
+            let root = rig.root().await;
+            let child = rig.idle_waiting_delegate(root).await;
+            rig.kernel.sessions.park(child).await.unwrap();
+            let mut row = rig.kernel.sessions.get(child).await.unwrap();
+            assert!(row.native.id.is_some());
+            row.harness = HarnessRef {
+                kind: HarnessKind::Acp,
+                agent: Some("fake:resume=0".into()),
+            };
+            row.state = SessionState::Idle;
+            rig.kernel
+                .deps
+                .store
+                .write(fleet_store::WriteCmd::UpsertSession(row))
+                .await
+                .unwrap();
+            rig.kernel.shutdown().await;
+            rig.kernel =
+                open_kernel_with_policy(&rig.home, rig.limits, Arc::clone(&rig.probe), None, false)
+                    .await;
+            let recovered = rig.kernel.sessions.get(child).await.unwrap();
+            assert!(
+                matches!(recovered.state, SessionState::Failed { .. })
+                    && recovered.native.id.is_some()
+            );
+            let end = record(&rig, root, child).await;
+            assert_eq!(end.reason.as_deref(), Some("daemon_restarted"));
+            assert_eq!(end.status, DelegationStatus::Stopped);
+            assert_eq!(settlement_events(&rig, child), 1);
+            rig.kernel.shutdown().await;
+        }))
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_wait_accepts_its_first_send_after_provider_recovery() {
+        use fleet_store::{
+            WriteCmd,
+            broker_delivery::{
+                DispatchTransport, ProviderFence, ProviderFenceUpdate, TransportProcess, Write,
+                owner_snapshot,
+            },
+        };
+        Box::pin(tokio::time::timeout(WAIT, async {
+            let mut rig = Rig::new().await;
+            enable_cutover(&rig).await;
+            let root = rig.root().await;
+            let child = start_background(&rig, root).await;
+            let store = &rig.kernel.deps.store;
+            let owner = store
+                .read(move |conn| owner_snapshot(conn, child))
+                .await
+                .unwrap()
+                .unwrap();
+            let process = TransportProcess {
+                pid: 111,
+                start_time: 222,
+            };
+            store
+                .write(WriteCmd::BrokerDelivery(Box::new(Write::ProviderFence(
+                    Box::new(ProviderFence {
+                        operation: uuid::Uuid::now_v7(),
+                        session: child,
+                        owner: owner.key,
+                        turn: TurnId::new(),
+                        update: ProviderFenceUpdate::Start(Some(DispatchTransport::Process(
+                            process,
+                        ))),
+                    }),
+                ))))
+                .await
+                .unwrap();
+            rig.restart().await;
+            assert!(!rig.inner().state.lock().runs.contains_key(&child));
+            let recheck = || {
+                rig.kernel
+                    .broker
+                    .reconcile_process_recovery([process].into_iter().collect())
+            };
+            recheck().await.unwrap();
+            recheck().await.unwrap();
+            assert!(rig.inner().state.lock().runs.contains_key(&child));
+            let turn = first_send(&rig, child, "continue after recovery").await;
+            rig.turn_ended(child, turn).await;
+            assert_eq!(wake_claims(&rig, child).await, 1);
+            recheck().await.unwrap();
+            assert_eq!(wake_claims(&rig, child).await, 1);
+            rig.kernel.shutdown().await;
+        }))
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
     async fn a_parked_report_wait_survives_a_restart() {
         use fleet_store::broker_delivery::{
             GenerationId, OwnerPhase, owner_snapshot, unread_generation,

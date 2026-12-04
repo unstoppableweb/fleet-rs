@@ -52,6 +52,18 @@ async fn retry_startup_proof<T, F: Future<Output = ServiceResult<T>>>(
 }
 
 impl Env {
+    pub(super) fn restart_resumable(&self, session: &Session) -> Option<bool> {
+        if session.native.id.is_none() {
+            return Some(false);
+        }
+        if self.check_recovery_harness(session, None).is_err() {
+            return Some(true);
+        }
+        self.drivers
+            .get(session.harness.kind)
+            .map(|driver| driver.capabilities(session.harness.agent.as_deref()).resume)
+    }
+
     /// Loads the session count and recovers orphaned sessions: open turns end
     /// as `Failed{retryable}`, and each session becomes `Parked` when it can be
     /// resumed (driver registered, `resume` capability, native id known) or
@@ -390,12 +402,7 @@ impl Env {
                     session.last_turn = Some(LastTurn::new(turn, ended, outcome));
                 }
             }
-            let resumable = session.native.id.is_some()
-                && (self
-                    .drivers
-                    .get(session.harness.kind)
-                    .is_some_and(|d| d.capabilities(session.harness.agent.as_deref()).resume)
-                    || self.check_recovery_harness(&session, None).is_err());
+            let resumable = self.restart_resumable(&session).unwrap_or(false);
             let interruption_owner = (resumable && mid_turn).then_some(interrupted_turn);
             if resumable {
                 session.interrupted = Some(Box::new(merge_interruption(

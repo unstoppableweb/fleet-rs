@@ -256,6 +256,10 @@ pub struct SessionManager {
 }
 
 impl SessionManager {
+    pub(crate) fn restart_resumable(&self, session: &Session) -> Option<bool> {
+        self.env.restart_resumable(session)
+    }
+
     pub(crate) fn attachment_store(&self) -> &crate::attachments::Attachments {
         &self.env.attachments
     }

@@ -56,7 +56,8 @@ the scopes below.
    3, ...) starts at once and ends with a new notice; if it is working the message waits
    and starts the next run when the current one ends. After a daemon restart the notice
    says which delegates were interrupted (`status: stopped`, `reason: daemon_restarted`):
-   their sessions are kept, so `fleet_delegate_message` continues them where they stopped.
+   their sessions are kept. A delegate that can resume keeps its wait. Restoring the wait accepts no report.
+   A terminal delegate that cannot resume reports `stopped` with reason `daemon_restarted` once.
 5. `fleet_delegate_stop {delegate}` when you no longer need it.
 
 Real output, for orientation:
