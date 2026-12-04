@@ -7568,6 +7568,17 @@ impl Actor {
                 response.usage.as_ref().map(|u| {
                     let mut report = usage_of(u, self.last_context);
                     if let Some(tokens) = &mut report.tokens {
+                        if self.shared.agent.antigravity_preset.is_some()
+                            && let (Some(read), Some(write)) =
+                                (u.cached_read_tokens, u.cached_write_tokens)
+                            && u.input_tokens
+                                .checked_add(u.output_tokens)
+                                .and_then(|sum| sum.checked_add(read))
+                                .and_then(|sum| sum.checked_add(write))
+                                == Some(u.total_tokens)
+                        {
+                            tokens.input_includes_cache = Some(false);
+                        }
                         tokens.context_window = self.last_context_window;
                         tokens.model.clone_from(&self.usage_attribution.0);
                         tokens.effort.clone_from(&self.usage_attribution.1);
