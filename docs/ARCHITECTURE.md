@@ -1635,12 +1635,10 @@ daemon restart without a persisted counter or deleted-child records.
       inspection or the next successful load. The writer validates claim life
       and exact report IDs with turn acceptance; neither stop nor a stale
       load can change an accepted report's turn.
-  - *A message to a busy session* is refused with `Conflict` ("a turn is
-    already running; interrupt it, or steer it if the harness supports that")
-    and is **never queued**: the daemon has no per-session inbox for people, and
-    the held reports it claimed are handed back. Clients keep the message:
-    the GUI steers where the harness reports `steer_mid_turn` (Codex, Claude,
-    and ACP agents that opt in, such as Antigravity). Otherwise it leaves the
+  - *A message to a busy session* uses native steering if the request selects it
+    and the harness supports it. The daemon can hold a message for Antigravity
+    under the held-message protocol rules. Other busy sends return `Conflict`.
+    The GUI steers where the harness reports `steer_mid_turn`. Otherwise it leaves the
     text in the composer as a draft with Send disabled until the turn ends or is
     interrupted; it clears the box only once the daemon has accepted the
     message, and a refusal leaves the text and shows the reason.
@@ -2215,8 +2213,8 @@ answered with `Decision::Answers { answers }`. Research and probes:
   an answer: the session actor sends `question::render_answers` (question, then
   answer, per question) as the person's message, steered into a running turn,
   else starting one (with held delegate reports, as for any person's message);
-  a running turn whose agent cannot steer refuses it with the reason (the daemon
-  never queues). Dismissing or skipping everything sends nothing.
+  a running turn whose agent cannot steer refuses the answer with the reason.
+  The daemon does not hold approval answers. Dismissing or skipping everything sends nothing.
 - **Secrets.** A secret answer goes to the harness in clear and nowhere else:
   the actor redacts it (`question::redact`, `[hidden]`) in the
   `ApprovalResolved` event it publishes (so in the journal, the store and every
@@ -3397,7 +3395,8 @@ that harness is gone or at its usage limit and costs no model call.
   `SendTurn` and `Steer` return `TurnHeld { turn }` for a hold. The ID identifies
   the held message, not a turn that has started. The daemon omits `SessionDetail.held_count`
   for clients that do not opt in. These clients receive the existing busy or unsupported refusal.
-  The daemon checks a held message's attachments before it starts the turn.
+  A held message is kept in memory and is lost if fleetd restarts.
+  The held count lists messages that still wait for delivery. It excludes a message with unknown delivery.
 - Scheduled sends (`feature::SCHEDULED_SENDS`, `scheduled_sends`):
   `schedule_send { session, input, options?, due_at }`,
   `list_scheduled_sends { session?, states?, page }` (soonest due first, keyset
@@ -7622,7 +7621,14 @@ A process-free daemon config test checks that omitting `telemetry` adds
     create check, a model reply without an effort selector means no effort
     applies. The row clears its effort. This includes later model changes,
     forks and restores.
-  - A held message is kept in memory and is lost if fleetd restarts. `fleet session show` lists the held count.
+  - *Held messages.* A negotiated send or steer can enter the hold only while the session is busy and native steering is unavailable.
+    A send or steer with an idempotency key is not held.
+    The hold accepts up to 8 messages and 1 MiB of encoded input per session.
+    After a turn completes normally, the daemon admits held messages in order, one at a time.
+    At start, the daemon checks state, reach, permissions and attachments for the receiver.
+    If delivery is unknown, the daemon does not send the message again or advance the hold.
+    Interrupt, stop, tab close and accepted park cancel messages that still wait for delivery.
+    A held message is kept in memory and is lost if fleetd restarts. `fleet session show` lists the held count.
   - *Compaction.* Before a guarded compaction the daemon applies the row's
     current choice in place, so the compaction confirms it; a choice that
     needs a restart, or an effort reset the harness cannot make in place,

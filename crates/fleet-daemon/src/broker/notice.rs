@@ -1284,7 +1284,7 @@ impl Inner {
         }
     }
 
-    fn owns_wake(st: &State, parent: SessionId, id: ReservationId) -> bool {
+    pub(super) fn owns_wake(st: &State, parent: SessionId, id: ReservationId) -> bool {
         st.runs
             .get(&parent)
             .and_then(|run| run.reservation.as_ref())

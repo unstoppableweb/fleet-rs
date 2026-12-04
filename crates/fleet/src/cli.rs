@@ -2014,6 +2014,7 @@ pub(crate) enum SessionCommand {
     /// Send a prompt to a session. A parked session is resumed by it, and so
     /// is a stopped one that can resume (it runs the prompt as its turn, with
     /// any delegate reports it missed in front).
+    /// A busy Antigravity session can hold an unkeyed send if native steering is unavailable.
     Send {
         /// Session id.
         session: String,
@@ -2031,7 +2032,7 @@ pub(crate) enum SessionCommand {
         /// Use native steering when the running turn supports it.
         #[arg(long)]
         steer: bool,
-        /// Reuse this key to retry the same queued send. Generated if omitted.
+        /// Reuse this key to retry the same send in the delegate slot queue.
         #[arg(long)]
         idempotency_key: Option<String>,
         /// Queue when a waiting delegate needs a slot, or reject without queueing.
@@ -2054,6 +2055,7 @@ pub(crate) enum SessionCommand {
     /// and `--steer` are checked then too.
     Schedule(ScheduleArgs),
     /// Send guidance to a session with a running turn.
+    /// A busy Antigravity session can hold the message if native steering is unavailable.
     Steer {
         /// Session id.
         session: String,

@@ -796,6 +796,13 @@ impl SessionManager {
         }
     }
 
+    pub(crate) fn has_held_messages(&self, id: SessionId) -> bool {
+        self.env
+            .index
+            .live(id)
+            .is_some_and(|live| live.held_count.load(Ordering::Relaxed) != 0)
+    }
+
     /// Wire send: checks its predicate and copies attachments under session
     /// ownership. `guard`, when present, is re-evaluated immediately before
     /// each start attempt.
@@ -850,7 +857,7 @@ impl SessionManager {
         guard: Option<crate::reach::SendGuard>,
     ) -> ServiceResult<TurnId> {
         match self
-            .submit_turn_with_options(ctx, id, input, options, guard, false)
+            .submit_turn_with_options(ctx, id, input, options, guard, None)
             .await?
         {
             TurnAdmission::Started(turn) => Ok(turn),
@@ -865,7 +872,7 @@ impl SessionManager {
         input: TurnInput,
         options: fleet_protocol::request::SendOptions,
         guard: Option<crate::reach::SendGuard>,
-        may_hold: bool,
+        hold_usage: Option<crate::scheduled::UsageMark>,
     ) -> ServiceResult<TurnAdmission> {
         options
             .validate()
@@ -883,7 +890,7 @@ impl SessionManager {
                 ops::TurnPlan {
                     guard,
                     explicit: true,
-                    may_hold,
+                    hold_usage,
                     interactive_person: matches!(ctx.caller, crate::ctx::Caller::Person),
                     ..ops::TurnPlan::default()
                 },
@@ -974,6 +981,7 @@ impl SessionManager {
                 ops::TurnPlan {
                     guard,
                     dispatch_fence: None,
+                    held_transfer: None,
                     usage_stop,
                     riders: Vec::new(),
                     delivery: None,
@@ -984,9 +992,9 @@ impl SessionManager {
                     scheduled: true,
                     explicit: false,
                     interactive_person: false,
+                    hold_usage: None,
                     hand_off: false,
                     handoff_deferred: false,
-                    may_hold: false,
                 },
             )
             .await
@@ -1314,7 +1322,7 @@ impl SessionManager {
         input: TurnInput,
         provenance: Provenance,
         guard: Option<crate::reach::SendGuard>,
-        (origin, may_hold): (OpenOrigin, bool),
+        (origin, hold_usage): (OpenOrigin, Option<crate::scheduled::UsageMark>),
     ) -> ServiceResult<Option<TurnId>> {
         self.steer_with_guard(
             id,
@@ -1322,7 +1330,7 @@ impl SessionManager {
             provenance,
             None,
             guard,
-            Some(actor::ExplicitSteer { origin, may_hold }),
+            Some(actor::ExplicitSteer { origin, hold_usage }),
         )
         .await
     }

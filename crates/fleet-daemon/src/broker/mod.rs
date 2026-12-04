@@ -121,8 +121,8 @@ mod legacy_recovery;
 mod notice;
 mod persist;
 mod person_send;
-pub use person_send::HeldContinuation;
 pub(crate) use person_send::PersonSendResponse;
+pub use person_send::{HeldContinuation, HeldSlot};
 mod read;
 #[cfg(test)]
 mod reopen_tests;
@@ -230,6 +230,7 @@ pub(crate) struct Inner {
     reservation_issuer: RwLock<Option<ReservationIssuer>>,
     pub(crate) persist: Persister,
     delivery: OnceLock<uuid::Uuid>,
+    held_slot_changed: tokio::sync::watch::Sender<()>,
     /// Tokens of the per-session HTTP MCP route.
     pub(crate) routes: Arc<ToolRoutes>,
     // Unbounded on purpose: a few small events per turn / session end of a
@@ -382,6 +383,7 @@ impl Inner {
     /// (`State::waits_changed`). Call under the same lock, after them: the
     /// persister keeps the order of record changes.
     pub(crate) fn publish_waits(&self, st: &mut State) {
+        let _ = self.held_slot_changed.send(());
         if st.waits_changed.is_empty() {
             return;
         }
@@ -663,8 +665,8 @@ impl SessionHooks for Hooks {
                 && run.submitting.is_some_and(|stamp| stamp.turn == turn)
             {
                 run.submitting = None;
-                inner.reconcile_parent_wait_locked(&mut st, session);
             }
+            inner.reconcile_parent_wait_locked(&mut st, session);
         }
     }
 
@@ -759,10 +761,13 @@ impl SessionHooks for Hooks {
         &self,
         session: SessionId,
         person: bool,
-    ) -> BoxFuture<'_, ServiceResult<Option<HeldContinuation>>> {
+        expected: Option<fleet_store::broker_delivery::GenerationId>,
+    ) -> BoxFuture<'_, ServiceResult<HeldSlot>> {
         Box::pin(async move {
             let inner = self.0.upgrade().ok_or_else(ServiceError::shutting_down)?;
-            inner.admit_held_continuation(session, person).await
+            inner
+                .admit_held_continuation(session, person, expected)
+                .await
         })
     }
 
@@ -862,6 +867,7 @@ impl Broker {
             reservation_issuer: RwLock::new(Some(reservation_issuer)),
             persist,
             delivery: delivery.map_or_else(OnceLock::new, OnceLock::from),
+            held_slot_changed: tokio::sync::watch::Sender::new(()),
             routes: Arc::new(ToolRoutes::default()),
             events,
             interest: Interest::default(),

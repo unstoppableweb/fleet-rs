@@ -332,6 +332,7 @@ impl Env {
     async fn stop_before_hide(self: &Arc<Self>, id: SessionId) -> ServiceResult<()> {
         let deadline = Instant::now() + EDIT_WAIT;
         loop {
+            self.cancel_held_open(id);
             let changed = self.index.slot_changed();
             tokio::pin!(changed);
             changed.as_mut().enable();

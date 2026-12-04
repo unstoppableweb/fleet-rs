@@ -484,8 +484,9 @@ pub trait SessionHooks: Send + Sync + 'static {
         &self,
         _session: SessionId,
         _person: bool,
-    ) -> BoxFuture<'_, crate::error::ServiceResult<Option<crate::broker::HeldContinuation>>> {
-        Box::pin(std::future::ready(Ok(None)))
+        _expected: Option<fleet_store::broker_delivery::GenerationId>,
+    ) -> BoxFuture<'_, crate::error::ServiceResult<crate::broker::HeldSlot>> {
+        Box::pin(std::future::ready(Ok(crate::broker::HeldSlot::Ready(None))))
     }
 }
 

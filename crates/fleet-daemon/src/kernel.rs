@@ -1583,7 +1583,12 @@ impl Kernel {
                 }
                 let auth = self.reach.authority(&ctx.caller).await;
                 self.reach.check_reach(&auth, session).await?;
-                let guard = request_send_guard(&self.reach, &ctx.caller, session);
+                let guard = request_send_guard(
+                    &self.reach,
+                    &ctx.caller,
+                    session,
+                    auth.floor.filter(|_| ctx.may_hold_turn()),
+                );
                 let before = self.scheduled.usage_mark(session);
                 let continuation = Box::pin(
                     self.broker
@@ -1607,7 +1612,7 @@ impl Kernel {
                         input,
                         options,
                         guard,
-                        ctx.held_turn_replies,
+                        ctx.may_hold_turn().then_some(before),
                     ))
                     .await?
                     {
@@ -1615,7 +1620,9 @@ impl Kernel {
                         crate::sessions::TurnAdmission::Held(turn) => S::TurnHeld { turn },
                     },
                 };
-                self.scheduled.supersede_usage_resume(session, before).await;
+                if !matches!(response, S::TurnHeld { .. }) {
+                    self.scheduled.supersede_usage_resume(session, before).await;
+                }
                 Ok(response)
             }
             R::Steer {
@@ -1628,7 +1635,12 @@ impl Kernel {
                 }
                 let auth = self.reach.authority(&ctx.caller).await;
                 self.reach.check_reach(&auth, session).await?;
-                let guard = request_send_guard(&self.reach, &ctx.caller, session);
+                let guard = request_send_guard(
+                    &self.reach,
+                    &ctx.caller,
+                    session,
+                    auth.floor.filter(|_| ctx.may_hold_turn()),
+                );
                 #[cfg(feature = "test-support")]
                 let test_gate = self
                     .steer_test_gate
@@ -1648,10 +1660,13 @@ impl Kernel {
                         input,
                         provenance,
                         guard,
-                        (ctx.caller.open_origin(), ctx.held_turn_replies),
+                        (
+                            ctx.caller.open_origin(),
+                            ctx.may_hold_turn().then_some(before),
+                        ),
                     )
                     .await;
-                if steered.is_ok() {
+                if matches!(steered, Ok(None)) {
                     self.scheduled.supersede_usage_resume(session, before).await;
                 }
                 steered.map(|held| held.map_or(S::Ok, |turn| S::TurnHeld { turn }))
@@ -1755,7 +1770,7 @@ impl Kernel {
                     instructions,
                     confirm,
                     provenance: ctx.caller.provenance(),
-                    guard: request_send_guard(&self.reach, &ctx.caller, id),
+                    guard: request_send_guard(&self.reach, &ctx.caller, id, None),
                 };
                 let own = ctx.caller.session() == Some(&id);
                 self.sessions
@@ -2625,6 +2640,7 @@ fn request_send_guard(
     reach: &Arc<crate::reach::Reach>,
     caller: &Caller,
     target: SessionId,
+    cap: Option<fleet_core::model::PermissionMode>,
 ) -> Option<SendGuard> {
     if caller.is_person() {
         return None;
@@ -2635,7 +2651,11 @@ fn request_send_guard(
         let reach = Arc::clone(&reach);
         let caller = caller.clone();
         Box::pin(async move {
-            let auth = reach.authority(&caller).await;
+            let mut auth = reach.authority(&caller).await;
+            auth.floor = auth
+                .floor
+                .filter(|floor| cap.is_none_or(|cap| floor.within(cap)))
+                .or(cap);
             reach.check_reach(&auth, target).await
         })
     }))
@@ -2676,7 +2696,7 @@ impl Kernel {
                 model,
                 reasoning_effort,
                 // Reach again where the row changes, after any wait.
-                request_send_guard(&self.reach, &ctx.caller, id),
+                request_send_guard(&self.reach, &ctx.caller, id, None),
             )
             .await
             .map(ResponseBody::Session)

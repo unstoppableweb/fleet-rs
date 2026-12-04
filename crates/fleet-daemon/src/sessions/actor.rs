@@ -116,6 +116,7 @@ use tokio::time::Instant;
 
 mod held;
 mod owned_dispatch;
+pub(super) use held::HeldTransfer;
 use held::{HeldMessage, HeldMessages};
 use owned_dispatch::OwnedTurn;
 
@@ -297,7 +298,7 @@ pub(super) struct StartTurnCmd {
     pub(super) scheduled: bool,
     pub(super) dequeued: Option<Arc<std::sync::atomic::AtomicBool>>,
     pub(super) interactive_person: bool,
-    pub(super) may_hold: bool,
+    pub(super) hold_usage: Option<crate::scheduled::UsageMark>,
     pub(super) handoff_deferred: bool,
     /// Checked again here, right before the turn starts: a command can wait
     /// in the queue behind others, and its creator may be narrowed meanwhile.
@@ -403,7 +404,7 @@ pub(super) struct SteerCmd {
 
 pub(super) struct ExplicitSteer {
     pub(super) origin: OpenOrigin,
-    pub(super) may_hold: bool,
+    pub(super) hold_usage: Option<crate::scheduled::UsageMark>,
 }
 
 pub(crate) struct ReportSteer {
@@ -807,6 +808,7 @@ struct KeptError {
 /// between it becoming idle and its first turn starting).
 #[derive(Clone)]
 pub(super) struct FirstTurn {
+    pub(super) held_transfer: Option<Arc<HeldTransfer>>,
     pub(super) initial_copies: Option<Arc<crate::attachments::InitialCopies>>,
     pub(super) turn: TurnId,
     pub(super) input: TurnInput,
@@ -1426,6 +1428,7 @@ pub(super) struct Actor {
     /// session is idle again, before the next command is taken.
     queued_compact: Option<QueuedCompact>,
     held_messages: Option<Box<HeldMessages>>,
+    held_parking: bool,
     /// The running (or starting) compaction's turn and its hold on this
     /// session, so no fork copies it meanwhile (see `source_use`). Released
     /// when that turn ends, its start fails, or the actor goes.
@@ -1672,6 +1675,7 @@ impl Actor {
             answer_by_person: true,
             queued_compact: None,
             held_messages: None,
+            held_parking: false,
             compact_hold: None,
             dispatch_hold: None,
             history_checkpoint: None,
@@ -1800,6 +1804,7 @@ impl Actor {
                     Some(cmd) => Box::pin(self.on_command(cmd)).await,
                     None => Box::pin(self.on_exited(Some("command channel closed".into()), false)).await,
                 },
+                () = held::wait_for_held_slot(&mut self.held_messages) => {},
                 notice = next_route_notice(&mut self.route_notices) => match notice {
                     Some(RouteEvent::Transition(change)) => Box::pin(self.account_transition(change)).await,
                     Some(RouteEvent::Notice(notice)) => Box::pin(self.on_notice(notice)).await,
@@ -2093,6 +2098,7 @@ impl Actor {
         }
         let first = match first_turn {
             Some(f) => {
+                let held = self.take_held_transfer(&f);
                 let announce = f.announce_failure;
                 let retry = f.clone();
                 if let Some(copies) = &retry.initial_copies {
@@ -2112,7 +2118,10 @@ impl Actor {
                     })
                 );
                 let result = started.map_err(|error| {
-                    if retry.scheduled || (announce && self.live.row.lock().parent.is_none()) {
+                    if held.is_some()
+                        || retry.scheduled
+                        || (announce && self.live.row.lock().parent.is_none())
+                    {
                         error.delivery_error(self.id)
                     } else {
                         CallError::from(error).into_service(self.id)
@@ -2135,7 +2144,19 @@ impl Actor {
                         notice: initial_prompt_failed(e),
                     });
                 }
-                if reopen {
+                if let Some((turn, usage)) = held {
+                    if result.as_ref().is_err_and(|error| error.not_sent)
+                        && retry
+                            .held_transfer
+                            .as_ref()
+                            .is_some_and(|transfer| transfer.cancel.is_cancelled())
+                    {
+                        self.cancel_held_messages();
+                    } else {
+                        self.finish_held_message(turn, usage, result.clone()).await;
+                    }
+                }
+                if reopen && held.is_none() {
                     Err(FirstTurnFailed::Reopen(retry))
                 } else {
                     result.map_err(FirstTurnFailed::Error)
@@ -2149,6 +2170,7 @@ impl Actor {
     /// Final bookkeeping. Order matters: leave the index, then give the permit
     /// back, then answer whoever waits for the close.
     async fn end(&mut self) {
+        self.cancel_held_messages();
         self.reg.release().await;
         drop(self.admitted.take());
         if let Some((reply, usage)) = self.close_reply.take() {
@@ -2278,7 +2300,7 @@ impl Actor {
                     scheduled,
                     dequeued,
                     interactive_person,
-                    may_hold,
+                    hold_usage,
                     handoff_deferred,
                     guard,
                     dispatch_fence,
@@ -2315,7 +2337,7 @@ impl Actor {
                                 held_dispatch: false,
                             },
                             cancel,
-                            may_hold,
+                            hold_usage,
                         ),
                     )
                     .await;
@@ -3055,21 +3077,20 @@ impl Actor {
             bool,
             OpenOrigin,
         ),
-        (guard, mut additions, cancel, may_hold): (
+        (guard, mut additions, cancel, hold_usage): (
             Option<crate::reach::SendGuard>,
             TurnAdditions,
             tokio_util::sync::CancellationToken,
-            bool,
+            Option<crate::scheduled::UsageMark>,
         ),
     ) -> Result<StartTurnOutcome, CallError> {
         let held_dispatch = additions.held_dispatch;
-        let hands_off = !held_dispatch
-            && super::handoff::may_hand_off(
-                &provenance,
-                options.is_some_and(|o| o.if_state.is_some()),
-                restart_continuation.is_some() || usage_stop.is_some() || held_first,
-                scheduled,
-            );
+        let hands_off = super::handoff::may_hand_off(
+            &provenance,
+            options.is_some_and(|o| o.if_state.is_some()),
+            restart_continuation.is_some() || usage_stop.is_some() || held_first,
+            scheduled,
+        );
         let (hidden, top_level, mut actual) = {
             let row = self.live.row.lock();
             if let Some(guard) = usage_stop {
@@ -3099,14 +3120,20 @@ impl Actor {
             return Err(CallError::Busy(self.busy_send()));
         }
         let continuation = options.is_some() && additions.dispatch_fence.is_some();
-        if may_hold && !continuation && self.can_hold_message() {
+        if let Some(usage) = hold_usage
+            && !continuation
+            && self.can_hold_message()
+        {
             self.hold_message(HeldMessage {
                 turn,
                 input,
                 provenance,
                 guard,
                 origin,
-            })?;
+                options: options.cloned().unwrap_or_default(),
+                usage,
+            })
+            .await?;
             return Ok(StartTurnOutcome::Held(turn));
         }
         let steering = !continuation && self.is_busy() && options.is_some_and(|o| o.steer);
@@ -3251,7 +3278,7 @@ impl Actor {
                 .await
                 .map_err(|failed| {
                     ended_unsent = failed.outcome == StartOutcome::EndedUnsent;
-                    if held_dispatch
+                    if (held_dispatch && !matches!(failed.error, CallError::Reopen))
                         || (scheduled
                             && !matches!(failed.error, CallError::Busy(_) | CallError::Reopen))
                     {
@@ -3560,7 +3587,7 @@ impl Actor {
                 riders: first.riders,
                 delivery: first.delivery,
                 dispatch_fence: first.dispatch_fence,
-                held_dispatch: false,
+                held_dispatch: first.held_transfer.is_some(),
             },
             Dispatch::Turn {
                 interactive_person: first.interactive_person,
@@ -4523,7 +4550,8 @@ impl Actor {
             };
             self.record_owned_dispatch(turn, verdict).await?;
             if uncharged_unknown {
-                self.emitter.emit(EventKind::Notice {
+                if !held_dispatch {
+                    self.emitter.emit(EventKind::Notice {
                     notice: Notice {
                         severity: Severity::Warning,
                         code: "delivery_unknown".into(),
@@ -4531,7 +4559,8 @@ impl Actor {
                         limit: None,
                         compaction: None,
                     },
-                });
+                    });
+                }
                 self.restore_failed_start();
                 return Err(StartFailed {
                     error: error.into(),
@@ -4671,7 +4700,9 @@ impl Actor {
         };
         let writer_owned = self.owns_committed_turn(turn);
         let outcome = TurnOutcome::Failed {
-            message: error.message,
+            message: self
+                .held_refusal_reason(turn, error.code)
+                .map_or(error.message, str::to_owned),
             retryable: false,
         };
         Box::pin(self.on_turn_ended(turn, outcome, None, TurnEndSource::DefinitelyUnsent)).await;
@@ -6874,7 +6905,9 @@ impl Actor {
                 return;
             }
         }
-        self.cancel_held_messages();
+        if !self.held_parking {
+            self.cancel_held_messages();
+        }
         // Answered by `end()`, once the session is fully gone: the index
         // entry removed and the permit released.
         self.close_reply = Some((reply, usage));
@@ -10630,7 +10663,9 @@ impl Actor {
         // a running one ends with the session: a fork of the closed session
         // is not refused as "compacting".
         self.drop_queued_compact(&format!("the session {why} before it could start"));
-        self.cancel_held_messages();
+        if !self.held_parking {
+            self.cancel_held_messages();
+        }
         self.compact_hold = None;
         self.publish_deferred_offers();
         // One rule for a proposed plan: kept whenever the session can come

@@ -799,6 +799,12 @@ For one-shot start-or-steer delivery use
 `fleet_session_send {session, text, steer: true, if_state: ["idle", "parked", "running", "awaiting_approval"]}`.
 `running` and `awaiting_approval` require `steer: true`; this does not answer approvals.
 A held message is kept in memory and is lost if fleetd restarts. `fleet session show` lists the held count.
+A busy Antigravity session can hold a send or steer without an `idempotency_key` if native steering is unavailable.
+The hold accepts up to 8 messages and 1 MiB of encoded input per session.
+The daemon starts held messages in order after a normal turn end. It checks reach, permissions, state and attachments at start.
+A tool returns `status: "held"` and the reserved turn ID immediately, even with `wait: true`.
+If delivery is unknown, the daemon does not send the message again or advance the hold.
+Interrupt, stop, tab close and accepted park cancel messages that still wait for delivery.
 For Antigravity ACP, a raw `/compact` prompt or steer is refused with
 `Unsupported` after earlier session, capability, attachment (when present),
 and compaction checks pass. A locally refused prompt sends nothing and does

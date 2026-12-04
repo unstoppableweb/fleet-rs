@@ -161,6 +161,17 @@ impl Inner {
         &self,
         attempt: ResumeAttempt,
     ) -> ServiceResult<Option<WakeReservation>> {
+        let Some((wake, command)) = self.prepare_continuation(attempt)? else {
+            return Ok(None);
+        };
+        self.write_continuation(command).await?;
+        Ok(Some(wake))
+    }
+
+    pub(super) fn prepare_continuation(
+        &self,
+        attempt: ResumeAttempt,
+    ) -> ServiceResult<Option<(WakeReservation, Write)>> {
         let child = attempt.key.child;
         let (proof, end) = {
             let state = self.state.lock();
@@ -188,9 +199,7 @@ impl Inner {
             },
             reservation: attempt.reservation,
         };
-        self.write_continuation(Write::ClaimWake { wake, proof })
-            .await?;
-        Ok(Some(wake))
+        Ok(Some((wake, Write::ClaimWake { wake, proof })))
     }
 
     pub(super) async fn restore_continuation(&self, wake: &WakeReservation) -> ServiceResult<()> {
@@ -207,16 +216,29 @@ impl Inner {
             reservation: Some(wake.reservation),
             ..wake.predecessor
         };
-        if current.key != owner {
+        let restored = InputOwner {
+            reservation: wake.predecessor.reservation,
+            ..owner
+        };
+        let revision = if current.key == owner {
+            let revision = next_revision(owner)?;
+            self.write_continuation(Write::UndoWake {
+                operation: Uuid::now_v7(),
+                wake: *wake,
+                owner,
+            })
+            .await?;
+            revision
+        } else if current.key == restored
+            && current.phase == OwnerPhase::Waiting
+            && !current.slot_held
+            && current.turn == Some(wake.waiting.stamp)
+            && current.wait == Some(wake.waiting.wait)
+        {
+            current.key.revision
+        } else {
             return Err(stale());
-        }
-        let revision = next_revision(owner)?;
-        self.write_continuation(Write::UndoWake {
-            operation: Uuid::now_v7(),
-            wake: *wake,
-            owner,
-        })
-        .await?;
+        };
         let mut state = self.state.lock();
         if let Some(run) = state.runs.get_mut(&session)
             && run.matches_owner(owner)
@@ -232,7 +254,7 @@ impl Inner {
         Ok(())
     }
 
-    async fn write_continuation(&self, command: Write) -> ServiceResult<()> {
+    pub(super) async fn write_continuation(&self, command: Write) -> ServiceResult<()> {
         self.deps
             .store
             .write(WriteCmd::BrokerDelivery(Box::new(command)))

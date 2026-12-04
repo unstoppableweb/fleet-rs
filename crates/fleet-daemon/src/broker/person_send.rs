@@ -27,16 +27,21 @@ pub(crate) enum PersonSendResponse {
 #[derive(Debug)]
 pub struct HeldContinuation {
     pub(crate) fence: Arc<FollowupDispatch>,
-    claim: Option<WakeReservation>,
+    claim: Option<Box<WakeReservation>>,
+}
+
+#[derive(Debug)]
+pub enum HeldSlot {
+    Ready(Option<HeldContinuation>),
+    Wait(GenerationId, watch::Receiver<()>),
 }
 
 impl HeldContinuation {
     pub(crate) async fn refused(self) {
         if let Some(inner) = self.fence.owner.upgrade() {
             inner
-                .release_person_slot(self.fence.attempt, self.claim.as_ref())
-                .await
-                .ok();
+                .release_held_slot(self.fence.attempt, self.claim)
+                .await;
         }
     }
 }
@@ -111,6 +116,10 @@ impl Broker {
         }
         if let Some(key) = &ctx.meta.idempotency_key {
             self.send_keyed_continuation(ctx, child, input, options, if_busy, key)
+                .await
+        } else if ctx.may_hold_turn() {
+            let key = TurnId::new().to_string().into();
+            self.send_keyed_continuation(ctx, child, input, options, if_busy, &key)
                 .await
         } else {
             self.send_unkeyed_continuation(ctx, child, input, options, if_busy)
@@ -270,7 +279,9 @@ impl Broker {
             return Ok(None);
         }
         options.validate().map_err(ServiceError::invalid)?;
-        let Some(attempt) = inner.reserve_person_slot(child, if_busy, false)? else {
+        let Some(attempt) =
+            inner.reserve_person_slot(&mut inner.state.lock(), child, if_busy, false)?
+        else {
             return Ok(None);
         };
         inner
@@ -325,19 +336,19 @@ pub(super) fn matches_generation(run: &super::state::Run, send: &PersonSend) -> 
 impl Inner {
     fn reserve_person_slot(
         &self,
+        state: &mut State,
         child: SessionId,
         if_busy: SendTurnIfBusy,
         held: bool,
     ) -> ServiceResult<Option<ResumeAttempt>> {
-        let mut state = self.state.lock();
-        let Some(record) = waiting(&state, child) else {
+        let Some(record) = waiting(state, child) else {
             if held && state.runs.contains_key(&child) {
                 return Err(slot_busy(if_busy));
             }
             return Ok(None);
         };
         let root = record.root;
-        if needs_slot_queue(&state, root, child, self.limits().tree_concurrency_cap()) {
+        if needs_slot_queue(state, root, child, self.limits().tree_concurrency_cap()) {
             return Err(slot_busy(if_busy));
         }
         let issuer = self.reservation_issuer.read();
@@ -360,24 +371,44 @@ impl Inner {
         self: &Arc<Self>,
         child: SessionId,
         person: bool,
-    ) -> ServiceResult<Option<HeldContinuation>> {
+        expected: Option<GenerationId>,
+    ) -> ServiceResult<HeldSlot> {
         if self.delivery.get().is_none() {
-            return Ok(None);
+            return Ok(HeldSlot::Ready(None));
         }
-        if !person && self.state.lock().runs.contains_key(&child) {
-            return Err(ServiceError::conflict(
-                "The delegate requires a person to continue its turn",
-            )
-            .not_sent());
-        }
-        let Some(attempt) = self
-            .reserve_person_slot(child, SendTurnIfBusy::Reject, true)
-            .map_err(ServiceError::not_sent)?
-        else {
-            return Ok(None);
+        let attempt = {
+            let mut state = self.state.lock();
+            let wake = self.held_slot_changed.subscribe();
+            let generation = state.runs.get(&child).map(|run| (&run.rec).into());
+            if expected.is_some() && generation != expected {
+                return Err(ServiceError::conflict("the delegate changed").not_sent());
+            }
+            let Some(generation) = generation else {
+                return Ok(HeldSlot::Ready(None));
+            };
+            if !person {
+                return Err(ServiceError::conflict(
+                    "The delegate requires a person to continue its turn",
+                )
+                .not_sent());
+            }
+            match self.reserve_person_slot(&mut state, child, SendTurnIfBusy::Reject, true) {
+                Ok(Some(attempt)) => attempt,
+                Ok(None) => return Ok(HeldSlot::Ready(None)),
+                Err(error) if error.code == fleet_protocol::error::ErrorCode::ResourceExhausted => {
+                    return Ok(HeldSlot::Wait(generation, wake));
+                }
+                Err(error) => return Err(error.not_sent()),
+            }
         };
-        match self.claim_continuation(attempt).await {
-            Ok(claim) => Ok(Some(HeldContinuation {
+        let (claim, result) = match self.prepare_continuation(attempt) {
+            Ok(Some((wake, command))) => (Some(wake), self.write_continuation(command).await),
+            Ok(None) => (None, Ok(())),
+            Err(error) => (None, Err(error)),
+        };
+        let claim = claim.map(Box::new);
+        match result {
+            Ok(()) => Ok(HeldSlot::Ready(Some(HeldContinuation {
                 fence: Arc::new(FollowupDispatch {
                     owner: Arc::downgrade(self),
                     attempt,
@@ -385,14 +416,45 @@ impl Inner {
                     followups: Arc::default(),
                 }),
                 claim,
-            })),
+            }))),
             Err(error) => {
-                if error.not_sent {
-                    self.release_person_slot(attempt, None).await?;
-                }
-                Err(error)
+                self.release_held_slot(attempt, claim).await;
+                Err(error.not_sent())
             }
         }
+    }
+
+    async fn release_held_slot(
+        self: &Arc<Self>,
+        attempt: ResumeAttempt,
+        claim: Option<Box<WakeReservation>>,
+    ) {
+        if self
+            .release_person_slot(attempt, claim.as_deref())
+            .await
+            .is_ok()
+        {
+            return;
+        }
+        let inner = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut delay = Duration::from_millis(50);
+            loop {
+                tokio::select! {
+                    () = inner.deps.shutdown.cancelled() => return,
+                    () = tokio::time::sleep(delay) => {}
+                }
+                if !Self::owns_wake(&inner.state.lock(), attempt.key.child, attempt.reservation)
+                    || inner
+                        .release_person_slot(attempt, claim.as_deref())
+                        .await
+                        .is_ok()
+                {
+                    return;
+                }
+                delay = (delay * 2).min(Duration::from_secs(2));
+            }
+        });
     }
 
     async fn release_person_slot(

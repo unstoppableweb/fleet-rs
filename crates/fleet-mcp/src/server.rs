@@ -883,7 +883,7 @@ impl FleetMcp {
 
     #[tool(
         name = "fleet_session_send",
-        description = "Send a message to a session. List files to attach by absolute path. A send resumes a parked session or a stopped session that can resume. Missed delegate reports lead the same turn. if_state checks the listed states before resume or file copy. A mismatch returns state_mismatch and actual_state. Running and awaiting_approval in if_state require steer=true. Native steering uses steer=true. A person's send to an idle waiting delegate can queue for a slot. That reply gives status queued, turn, and queue_position, even with wait=true. Reuse the idempotency_key to retry the same send that is queued for a slot. For a turn that starts or accepts a native steer, wait=true returns the outcome and final assistant message, or pending_approvals. It waits up to timeout_s. Without wait it returns the turn ID.",
+        description = "Send a message to a session. List files to attach by absolute path. A send resumes a parked session or a stopped session that can resume. Missed delegate reports lead the same turn. if_state checks the listed states before resume or file copy. A mismatch returns state_mismatch and actual_state. Running and awaiting_approval in if_state require steer=true. Native steering uses steer=true. A busy Antigravity session can hold a send without an idempotency_key if native steering is unavailable. A held reply gives status held and the reserved turn ID, even with wait=true. A person's send to an idle waiting delegate can queue for a slot. That reply gives status queued, turn, and queue_position, even with wait=true. Reuse the idempotency_key to retry the same send that is queued for a slot. For a turn that starts or accepts a native steer, wait=true returns the outcome and final assistant message, or pending_approvals. It waits up to timeout_s. Without wait it returns the turn ID.",
         annotations(
             title = "Send message to session",
             read_only_hint = false,
@@ -900,7 +900,7 @@ impl FleetMcp {
 
     #[tool(
         name = "fleet_session_steer",
-        description = "Send guidance to a session with a running turn.",
+        description = "Send guidance to a session with a running turn. A busy Antigravity session can hold a steer without an idempotency_key if native steering is unavailable.",
         annotations(
             title = "Steer running turn",
             read_only_hint = false,
@@ -1910,13 +1910,17 @@ impl FleetMcp {
         } else {
             args.text
         };
-        let meta = meta(Some(
-            args.idempotency_key
-                .unwrap_or_else(|| fleet_core::TurnId::new().to_string()),
-        ))?;
+        let mut meta = meta(args.idempotency_key)?;
         let wait = args.wait.unwrap_or(false);
         let budget = wait_budget(args.timeout_s, self.limits());
         let (client, _lease) = self.watching(wait, budget).await?;
+        if !client
+            .manifest()
+            .has_feature(fleet_protocol::handshake::feature::HELD_TURN_REPLIES)
+        {
+            meta.idempotency_key
+                .get_or_insert_with(|| fleet_core::TurnId::new().to_string().into());
+        }
         // Subscribe before sending: the turn's first events must not be missed.
         let sub = if wait {
             Some(client.subscribe(session_filter(session), None).await?)

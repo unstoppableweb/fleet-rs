@@ -465,6 +465,12 @@ is invalid. A pending accepted turn counts as running even before its first even
 `fleet session steer <ses> <text|-> [--attach PATH] [--json]` injects guidance into
 a running turn when the harness supports steering. `fleet session steer --json` reports `outcome: "steered"` only for a native steer.
 A held message is kept in memory and is lost if fleetd restarts. `fleet session show` lists the held count.
+A busy Antigravity session can hold an unkeyed send or steer if native steering is unavailable.
+The hold accepts up to 8 messages and 1 MiB of encoded input per session.
+The daemon starts held messages in order after a normal turn end. It checks reach, permissions, state and attachments at start.
+`--wait` returns immediately for a hold. JSON reports `status: "held"` and the reserved turn ID.
+If delivery is unknown, the daemon does not send the message again or advance the hold.
+Interrupt, stop, tab close and accepted park cancel messages that still wait for delivery.
 For Antigravity ACP, a raw `/compact` prompt or steer is refused with
 `Unsupported` after earlier session, capability, attachment (when present),
 and compaction checks pass. A locally refused prompt sends nothing and does

@@ -45,6 +45,10 @@ pub struct RequestCtx {
 }
 
 impl RequestCtx {
+    pub(crate) fn may_hold_turn(&self) -> bool {
+        self.held_turn_replies && self.meta.idempotency_key.is_none()
+    }
+
     /// A context for in-process callers (tests, internal automation).
     #[must_use]
     pub fn internal() -> Self {

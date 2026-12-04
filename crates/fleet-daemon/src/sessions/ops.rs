@@ -28,8 +28,8 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use super::actor::{
-    CallError, ClosePolicy, Command, Emitter, FirstTurn, HandoffParkCmd, RespondCmd, StartTurnCmd,
-    StartTurnOutcome, initial_prompt_failed,
+    CallError, ClosePolicy, Command, Emitter, FirstTurn, HandoffParkCmd, HeldTransfer, RespondCmd,
+    StartTurnCmd, StartTurnOutcome, initial_prompt_failed,
 };
 use super::admission::Wait;
 use super::endpoint;
@@ -55,6 +55,7 @@ const BUSY_POLL: Duration = Duration::from_millis(250);
 
 /// The turn an opening session starts as its first act.
 pub(super) struct FirstTurnSpec {
+    held_transfer: Option<Arc<HeldTransfer>>,
     initial_copies: Option<Arc<crate::attachments::InitialCopies>>,
     pub(super) turn: TurnId,
     pub(super) input: TurnInput,
@@ -88,6 +89,7 @@ pub(super) struct FirstTurnSpec {
 impl From<FirstTurn> for FirstTurnSpec {
     fn from(turn: FirstTurn) -> Self {
         Self {
+            held_transfer: turn.held_transfer,
             initial_copies: turn.initial_copies,
             turn: turn.turn,
             input: turn.input,
@@ -347,8 +349,9 @@ pub(super) fn check_state(
 /// How [`Env::send_turn_inner`] starts its turn, beyond the input and options.
 #[derive(Default)]
 pub(super) struct TurnPlan {
+    pub(super) held_transfer: Option<Arc<HeldTransfer>>,
     pub(super) interactive_person: bool,
-    pub(super) may_hold: bool,
+    pub(super) hold_usage: Option<crate::scheduled::UsageMark>,
     /// Re-evaluated before every attempt, including a cold resume's first turn.
     pub(super) guard: Option<SendGuard>,
     pub(super) dispatch_fence: Option<Arc<crate::broker::FollowupDispatch>>,
@@ -482,7 +485,7 @@ impl Env {
                                         scheduled: plan.scheduled,
                                         dequeued: dequeued.clone(),
                                         interactive_person: plan.interactive_person,
-                                        may_hold: plan.may_hold,
+                                        hold_usage: plan.hold_usage,
                                         handoff_deferred: plan.handoff_deferred,
                                         guard: plan.guard.clone(),
                                         dispatch_fence: plan.dispatch_fence.clone(),
@@ -821,7 +824,7 @@ impl Env {
 
     /// Cold path of `send_turn`: reopen a parked (or, for a person, stopped)
     /// session with the turn as its first act.
-    async fn resume_and_start(
+    pub(super) async fn resume_and_start(
         self: &Arc<Self>,
         claim: Claim,
         id: SessionId,
@@ -869,6 +872,9 @@ impl Env {
         if let Some(guard) = plan.usage_stop {
             guard.check(&session)?;
         }
+        if plan.held_transfer.is_some() && session.state != SessionState::Parked {
+            return Err(ServiceError::conflict("the session is not parked").not_sent());
+        }
         check_state(id, SessionStateKind::from(&session.state), options)
             .map_err(ServiceError::not_sent)?;
         if session.hidden {
@@ -877,6 +883,14 @@ impl Env {
         let handoff_deferred =
             plan.hand_off && (plan.handoff_deferred || self.handoff_checkpoint_pending(id).await);
         plan.hand_off &= !handoff_deferred;
+        if let Some(expected) = plan
+            .held_transfer
+            .as_ref()
+            .and_then(|transfer| transfer.handoff)
+            && (!plan.hand_off || pending.is_none_or(|pending| pending.id != expected))
+        {
+            return Err(ServiceError::conflict("the pending handoff changed").not_sent());
+        }
         let applying = plan.hand_off || returning;
         // Attachments are checked against the harness that takes the turn.
         let takes = pending
@@ -917,6 +931,7 @@ impl Env {
             }
             (input, None)
         };
+        let held = plan.held_transfer.is_some();
         let sent = self
             .resume_and_start_inner(
                 claim,
@@ -927,7 +942,7 @@ impl Env {
                 plan,
             )
             .await;
-        if sent.is_err()
+        if sent.as_ref().is_err_and(|error| !held || error.not_sent)
             && let Some(undo) = undo
         {
             self.attachments.undo(undo).await;
@@ -1067,6 +1082,8 @@ impl Env {
         plan.riders.extend(prepared.riders);
         let turn = plan.turn.unwrap_or_default();
         let first = FirstTurnSpec {
+            launch_cancel: plan.held_transfer.as_ref().map(|held| held.cancel.clone()),
+            held_transfer: plan.held_transfer,
             initial_copies: None,
             turn,
             input: prepared.input,
@@ -1074,7 +1091,6 @@ impl Env {
             provenance,
             guard: plan.guard,
             dispatch_fence: plan.dispatch_fence,
-            launch_cancel: None,
             choice_authority: None,
             usage_stop: plan.usage_stop,
             riders: plan.riders,
@@ -1655,6 +1671,7 @@ impl Env {
             caps,
             notices: open_notices,
             first_turn: first.map(|f| FirstTurn {
+                held_transfer: f.held_transfer,
                 initial_copies: f.initial_copies,
                 turn: f.turn,
                 input: f.input,
@@ -2403,7 +2420,9 @@ impl Env {
         tree_stop: Option<Arc<super::tree::TreeStop>>,
     ) -> ServiceResult<()> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(40);
+        let mut cancelling_held_open = false;
         for _ in 0..MAX_ATTEMPTS {
+            cancelling_held_open |= mode == CloseMode::Stop && self.cancel_held_open(id);
             match self.index.get(id) {
                 Some(Slot::Live(live)) => {
                     let acp = live.row.lock().harness.kind == HarnessKind::Acp;
@@ -2465,7 +2484,7 @@ impl Env {
                 // (Only a stop: a park leaves the start in line and is
                 // refused like any park of a session that is starting.)
                 Some(Slot::Opening) if mode == CloseMode::Stop && self.cancel_queued_open(id) => {}
-                Some(Slot::Opening) if !ancestor => {
+                Some(Slot::Opening) if !ancestor && !cancelling_held_open => {
                     return Err(ServiceError::conflict(format!("session {id} is starting")));
                 }
                 Some(Slot::Opening) => {}

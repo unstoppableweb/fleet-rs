@@ -454,6 +454,7 @@ impl Inner {
             && (ev.background
                 || st.kids_of(child) > 0
                 || Self::report_work(&st, child)
+                || self.sessions.has_held_messages(child)
                 || st.has_waiting_person_send(root, child));
         if !waiting {
             self.begin_durable_settlement_with(&mut st, child, outcome, Some(proof));
@@ -568,6 +569,7 @@ impl Inner {
             || Self::report_work(st, parent)
             || st.intents.contains_key(&parent)
             || st.away.contains_key(&parent)
+            || self.sessions.has_held_messages(parent)
         {
             return;
         }

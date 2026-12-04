@@ -1568,8 +1568,13 @@ impl Client {
         source_label: Option<CompactString>,
     ) -> Result<TurnSubmission> {
         self.check_attachments(&input, "send_turn")?;
-        meta.idempotency_key
-            .get_or_insert_with(|| TurnId::new().to_string().into());
+        if !self
+            .manifest()
+            .has_feature(fleet_protocol::handshake::feature::HELD_TURN_REPLIES)
+        {
+            meta.idempotency_key
+                .get_or_insert_with(|| TurnId::new().to_string().into());
+        }
         let body = RequestBody::SendTurn {
             session,
             input,
