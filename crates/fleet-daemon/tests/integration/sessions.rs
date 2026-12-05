@@ -3611,6 +3611,7 @@ async fn memory_of_1000_live_idle_sessions() {
 #[derive(Debug, Default)]
 struct Probe {
     held_settings_reads: AtomicU64,
+    antigravity_preset: bool,
     attachments: bool,
     mcp_http: bool,
     opened_forks: std::sync::Mutex<Vec<(SessionId, NativeRef, fleet_harness::ResumeMode)>>,
@@ -3797,6 +3798,18 @@ fn probe_registry(probe: &Arc<Probe>, resume: bool) -> DriverRegistry {
 
 #[async_trait]
 impl HarnessDriver for ProbeDriver {
+    fn agents(&self) -> Vec<fleet_harness::AgentInfo> {
+        if !self.probe.antigravity_preset {
+            return Vec::new();
+        }
+        vec![fleet_harness::AgentInfo {
+            id: fleet_harness_acp::ANTIGRAVITY_ID.into(),
+            display_name: fleet_harness_acp::ANTIGRAVITY_ID.into(),
+            unavailable_reason: None,
+            antigravity_preset: Some(fleet_core::endpoint::AntigravityPreset::Explicit),
+        }]
+    }
+
     fn preallocate_fork(&self, child: SessionId) -> Option<NativeRef> {
         self.probe.fork_launch_refusal.then(|| NativeRef {
             id: Some(format!("probe-{child}")),
@@ -4636,7 +4649,11 @@ async fn hold_rig_configured(
     delegation: bool,
     probe: Probe,
 ) -> (Rig, Arc<Probe>, SessionId, TurnId) {
-    let probe = Arc::new(Probe { acp: true, ..probe });
+    let probe = Arc::new(Probe {
+        acp: true,
+        antigravity_preset: true,
+        ..probe
+    });
     let drivers = probe_registry(&probe, true).with(Arc::new(FakeDriver::default()));
     let home = TempDir::new().unwrap();
     let cwd = TempDir::new().unwrap();
@@ -5534,12 +5551,19 @@ async fn held_input_checks_config_publication() {
 }
 
 #[cfg(unix)]
+#[tokio::test]
+async fn custom_antigravity_agent_cannot_hold_input() {
+    held_mode_edit(HeldModeChange::CustomAgent).await;
+}
+
+#[cfg(unix)]
 enum HeldModeChange {
     Queued,
     Applied,
     Provider,
     ConfigPublication,
     Withdrawal { config_option: bool },
+    CustomAgent,
 }
 
 #[cfg(unix)]
@@ -5548,6 +5572,7 @@ async fn held_mode_edit(change: HeldModeChange) {
     use fleet_harness_acp::{AcpAgentConfig, AcpDriver, AcpDriverConfig};
 
     let files = TempDir::new().unwrap();
+    let custom_agent = matches!(change, HeldModeChange::CustomAgent);
     let withdrawal = matches!(change, HeldModeChange::Withdrawal { .. });
     let split_config = matches!(change, HeldModeChange::ConfigPublication);
     let provider = withdrawal || split_config || matches!(change, HeldModeChange::Provider);
@@ -5623,7 +5648,11 @@ async fn held_mode_edit(change: HeldModeChange) {
         .mode_override(PermissionMode::FullAccess, "full-access")
         .mode_override(PermissionMode::AcceptEdits, "accept-edits")
         .mode_override(PermissionMode::Plan, "plan");
-    config.require_model = true;
+    if !custom_agent {
+        config.require_model = true;
+        config =
+            config.with_antigravity_registration(fleet_core::endpoint::AntigravityPreset::Explicit);
+    }
     let (published, mode_published) = tokio::sync::oneshot::channel();
     let (resume_report, resume) = std::sync::mpsc::channel();
     let (confirmed, prompt_confirmed) = tokio::sync::oneshot::channel();
@@ -5691,6 +5720,19 @@ async fn held_mode_edit(change: HeldModeChange) {
         files.path().join("first").exists().then_some(())
     })
     .await;
+    if custom_agent {
+        let request = hold_request(session, TurnInput::text("second"));
+        let busy = hold_send(&rig, hold_person(), request.clone(), false).await;
+        assert_eq!(busy.as_ref().unwrap_err().0.code, ErrorCode::Conflict);
+        assert_eq!(hold_send(&rig, hold_person(), request, true).await, busy);
+        std::fs::write(files.path().join("finish"), []).unwrap();
+        rig.wait_state(session, "idle", |state| matches!(state, SessionState::Idle))
+            .await;
+        assert!(!files.path().join("second").exists());
+        assert_eq!(held_refusals(&rig, session).await, Vec::<TurnId>::new());
+        rig.kernel.shutdown().await;
+        return;
+    }
     let turn = hold_turn(&rig, session, TurnInput::text("second")).await;
     let mut events = rig.subscribe();
     let sessions = &rig.kernel.sessions;

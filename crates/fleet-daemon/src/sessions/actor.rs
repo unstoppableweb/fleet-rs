@@ -2202,6 +2202,17 @@ impl Actor {
         self.turn.is_some() || self.pending_turn.is_some() || self.state.is_busy()
     }
 
+    fn held_receiver(&self, row: &Session) -> bool {
+        row.parent.is_none()
+            && crate::endpoints::is_antigravity(&row.harness)
+            && self.env.driver_for(row.harness.kind).is_ok_and(|driver| {
+                driver.agents().iter().any(|agent| {
+                    agent.antigravity_preset.is_some()
+                        && row.harness.agent.as_deref() == Some(agent.id.as_str())
+                })
+            })
+    }
+
     fn can_receive_held_input(&self, checkpoint: bool) -> bool {
         let plugins = &self.live.plugins;
         if self.finished
@@ -2223,12 +2234,11 @@ impl Actor {
         }
         let row = self.live.row.lock();
         !row.hidden
-            && row.parent.is_none()
             && row.model_hold.as_ref().is_none_or(|hold| {
                 checkpoint && self.model_check_pending && hold.reason == MODEL_CHECK_UNRECORDED
             })
             && row.model_choice_attempt().is_none()
-            && crate::endpoints::is_antigravity(&row.harness)
+            && self.held_receiver(&row)
             && row
                 .handoff
                 .as_ref()
@@ -3127,9 +3137,7 @@ impl Actor {
                 row.hidden,
                 row.parent.is_none(),
                 fleet_protocol::SessionStateKind::from(&row.state),
-                hold_if_busy
-                    && row.parent.is_none()
-                    && crate::endpoints::is_antigravity(&row.harness),
+                hold_if_busy && self.is_busy() && self.held_receiver(&row),
             )
         };
         // Accepted by the harness, but TurnStarted has not arrived yet.
