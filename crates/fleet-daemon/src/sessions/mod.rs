@@ -115,7 +115,7 @@ use crate::ctx::{Caller, OpenOrigin, RequestCtx};
 use crate::error::ServiceResult;
 use crate::kernel::{Deps, DriverRegistry};
 use crate::plugins::SelectionChange;
-use crate::reach::CallerAuthority;
+use crate::reach::{CallerAuthority, Reach};
 use crate::worktrees::WorktreeService;
 use actor::{CallError, Command, ReportSteerCmd, SteerCmd};
 pub(crate) use actor::{REPORT_STEER_BUDGET, ReportSteer, ReportSteerOutcome};
@@ -1316,7 +1316,7 @@ impl SessionManager {
         request: ReportSteer,
     ) -> ServiceResult<ReportSteerOutcome> {
         self.env
-            .live_command(id, "steer delegate reports", |reply| {
+            .live_command(id, "steer delegate reports", None, |reply| {
                 Command::ReportSteer(Box::new(ReportSteerCmd { request, reply }))
             })
             .await
@@ -1329,7 +1329,7 @@ impl SessionManager {
         claim: Arc<dyn Fn() -> bool + Send + Sync>,
     ) -> ServiceResult<()> {
         self.env
-            .live_command(id, "end unresolved report wait", |reply| {
+            .live_command(id, "end unresolved report wait", None, |reply| {
                 Command::EndReportWait { turn, claim, reply }
             })
             .await
@@ -1343,7 +1343,7 @@ impl SessionManager {
         committed: impl FnOnce() + Send + 'static,
     ) -> ServiceResult<()> {
         self.env
-            .live_command(id, "end expired background wait", |reply| {
+            .live_command(id, "end expired background wait", None, |reply| {
                 Command::CloseExpiredWait(Box::new(actor::CloseExpiredWait {
                     proof,
                     operation,
@@ -1367,7 +1367,7 @@ impl SessionManager {
             return Err(tabs::hidden_conflict(id));
         }
         self.env
-            .live_command(id, "steer", |reply| {
+            .live_command(id, "steer", None, |reply| {
                 Command::Steer(Box::new(SteerCmd {
                     input,
                     explicit,
@@ -1389,10 +1389,19 @@ impl SessionManager {
     /// every busy descendant (each hears `ancestor_interrupted` first) and is
     /// a `Conflict` only if no turn in the tree was running.
     pub async fn interrupt_scoped(&self, id: SessionId, scope: StopScope) -> ServiceResult<()> {
+        self.interrupt_from_request(id, scope, None).await
+    }
+
+    pub(super) async fn interrupt_from_request(
+        &self,
+        id: SessionId,
+        scope: StopScope,
+        admission: Option<(&Reach, &Caller)>,
+    ) -> ServiceResult<()> {
         match scope {
             StopScope::Session => {
                 self.env
-                    .live_command(id, "interrupt", |reply| Command::Interrupt {
+                    .live_command(id, "interrupt", admission, |reply| Command::Interrupt {
                         reply,
                         ancestor: false,
                     })
@@ -1476,6 +1485,7 @@ impl SessionManager {
         id: SessionId,
         scope: StopScope,
         mode: fleet_harness::CloseMode,
+        admission: Option<(&Reach, &Caller)>,
     ) -> ServiceResult<()> {
         let start = tokio::time::Instant::now();
         let limit =
@@ -1491,10 +1501,14 @@ impl SessionManager {
                             actor::ClosePolicy::RequestPark(ctx.caller.open_origin()),
                             false,
                             None,
+                            admission,
                         )
                         .await
                 }
-                fleet_harness::CloseMode::Stop => self.stop_scoped(id, scope).await,
+                fleet_harness::CloseMode::Stop => match scope {
+                    StopScope::Session => self.env.stop_with_admission(id, admission).await,
+                    StopScope::Tree => self.env.stop_tree(id).await,
+                },
             }
         };
         let acp = match self.env.index.live(id) {

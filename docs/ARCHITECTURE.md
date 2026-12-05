@@ -8612,6 +8612,13 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   steer (`fleet_delegate_message`, a peer message to a busy target) is
   labelled `Provenance::Agent { from }`, not as the person: the target's
   open questions and plan stay for the person.
+
+  The daemon checks an agent's authority when it admits a direct socket
+  interrupt, stop, or park request for one live session. The target ceiling
+  must be within the caller floor. The check uses applied state.
+  Other lifecycle routes (tree requests, cold requests, delegate tools, mode
+  reports) keep their existing rules.
+
   Queued spawns, follow-ups and mail retain the accepted floor and captured
   identities. All use `Reach::queued_sender_floor`: start at that recorded
   cap, lower by the sender's current row/autonomy floor (including cold

@@ -1274,7 +1274,7 @@ impl Kernel {
     /// shutdown, subscribe, unsubscribe) are handled by the server and are
     /// rejected here.
     pub async fn handle(&self, ctx: &RequestCtx, body: RequestBody) -> ServiceResult<ResponseBody> {
-        Box::pin(self.handle_with_create_id(ctx, body, None)).await
+        Box::pin(self.handle_with_create_id(ctx, body, None, false)).await
     }
 
     pub(crate) async fn handle_with_create_id(
@@ -1282,6 +1282,7 @@ impl Kernel {
         ctx: &RequestCtx,
         body: RequestBody,
         create_id: Option<SessionId>,
+        direct_socket: bool,
     ) -> ServiceResult<ResponseBody> {
         use RequestBody as R;
         use ResponseBody as S;
@@ -1300,6 +1301,8 @@ impl Kernel {
         )?;
         let create_and_subscribe = matches!(&body, R::CreateSessionWithTurnAndSubscribe(_));
         let create_with_turn = create_and_subscribe || matches!(&body, R::CreateSessionWithTurn(_));
+        let admission = (direct_socket && matches!(ctx.caller, Caller::Session(_)))
+            .then_some((self.reach.as_ref(), &ctx.caller));
         match body {
             body @ (R::GetRemoteControl
             | R::SetRemoteControl { .. }
@@ -1677,7 +1680,7 @@ impl Kernel {
             }
             R::Interrupt { session, scope } => self
                 .sessions
-                .interrupt_scoped(session, scope)
+                .interrupt_from_request(session, scope, admission)
                 .await
                 .map(|()| S::Ok),
             R::RespondApproval {
@@ -1699,11 +1702,12 @@ impl Kernel {
                     id,
                     fleet_protocol::StopScope::Session,
                     fleet_harness::CloseMode::Park,
+                    admission,
                 )
                 .await
                 .map(|()| S::Ok),
             R::StopSession { id, scope } => {
-                Box::pin(self.broker.stop_session_request(ctx, id, scope)).await?;
+                Box::pin(self.broker.stop_session_request(ctx, id, scope, admission)).await?;
                 // Uploads it never sent will not be sent now.
                 self.attachments.discard_staged(id).await;
                 Ok(S::Ok)

@@ -846,7 +846,8 @@ async fn run_request(
         None => None,
     };
     let create_id = subscribed_create.as_ref().map(|(ready, _)| ready.session);
-    let work = AssertUnwindSafe(kernel.handle_with_create_id(&ctx, body, create_id)).catch_unwind();
+    let work =
+        AssertUnwindSafe(kernel.handle_with_create_id(&ctx, body, create_id, true)).catch_unwind();
     tokio::pin!(work);
 
     let outcome = match deadline {

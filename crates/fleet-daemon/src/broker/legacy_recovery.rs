@@ -315,6 +315,7 @@ impl Broker {
         ctx: &RequestCtx,
         session: SessionId,
         scope: StopScope,
+        admission: Option<(&crate::reach::Reach, &Caller)>,
     ) -> ServiceResult<()> {
         let recovered = self
             .inner
@@ -348,7 +349,13 @@ impl Broker {
         }
         self.inner
             .sessions
-            .close_from_request(ctx, session, scope, fleet_harness::CloseMode::Stop)
+            .close_from_request(
+                ctx,
+                session,
+                scope,
+                fleet_harness::CloseMode::Stop,
+                admission,
+            )
             .await?;
         let Some(owner) = stale else { return Ok(()) };
         self.tasks

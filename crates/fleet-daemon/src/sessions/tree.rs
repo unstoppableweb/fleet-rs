@@ -92,6 +92,7 @@ impl Env {
             ClosePolicy::Stop,
             false,
             Some(stopping),
+            None,
         )
         .await?;
         let mut attempted: HashSet<SessionId> = HashSet::new();

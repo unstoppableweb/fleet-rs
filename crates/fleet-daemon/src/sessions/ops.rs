@@ -11,8 +11,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::attachments::Resolved;
-use crate::ctx::OpenOrigin;
-use crate::reach::SendGuard;
+use crate::ctx::{Caller, OpenOrigin};
+use crate::reach::{Reach, SendGuard};
 use fleet_core::acp_lifecycle::NativeKey;
 use fleet_core::event::{ApprovalRequest, ContentBlock, ItemBody};
 use fleet_core::event::{Decision, EventKind, Notice, Provenance, Severity, TurnInput};
@@ -391,6 +391,11 @@ impl TurnPlan {
     }
 }
 
+async fn check_live_admission(reach: &Reach, caller: &Caller, live: &Live) -> ServiceResult<()> {
+    let auth = reach.authority(caller).await;
+    Reach::check_target_mode(&auth, live.id, live.autonomy().ceiling)
+}
+
 impl Env {
     /// Starts a turn, resuming the session first if it is parked, or stopped
     /// and able to resume (a message from a person reopens it).
@@ -609,6 +614,7 @@ impl Env {
                                         CloseMode::Park,
                                         ClosePolicy::RequestPark(request.origin),
                                         false,
+                                        None,
                                         None,
                                     )
                                     .await
@@ -1180,6 +1186,7 @@ impl Env {
                 ClosePolicy::RequestPark(request.origin),
                 false,
                 None,
+                None,
             )
             .await
         {
@@ -1695,10 +1702,16 @@ impl Env {
         &self,
         id: SessionId,
         what: &str,
+        admission: Option<(&Reach, &Caller)>,
         make: impl FnOnce(tokio::sync::oneshot::Sender<Result<T, CallError>>) -> Command,
     ) -> ServiceResult<T> {
         match self.index.get(id) {
-            Some(Slot::Live(live)) => live.call(make).await.map_err(|e| e.into_service(id)),
+            Some(Slot::Live(live)) => {
+                if let Some((reach, caller)) = admission {
+                    check_live_admission(reach, caller, &live).await?;
+                }
+                live.call(make).await.map_err(|e| e.into_service(id))
+            }
             Some(Slot::Opening) => Err(ServiceError::conflict(format!(
                 "session {id} is starting; cannot {what} yet"
             ))),
@@ -1785,7 +1798,7 @@ impl Env {
         (by_person, origin): (bool, OpenOrigin),
     ) -> ServiceResult<()> {
         let recorded = self
-            .live_command(id, "respond to an approval", |reply| {
+            .live_command(id, "respond to an approval", None, |reply| {
                 Command::Respond(Box::new(RespondCmd {
                     request,
                     decision,
@@ -2349,22 +2362,44 @@ impl Env {
     /// Parks a session. Live: must be idle, parkable and resumable. Already
     /// parked: a no-op.
     pub(super) async fn park(self: &Arc<Self>, id: SessionId) -> ServiceResult<()> {
-        self.close_session(id, CloseMode::Park, ClosePolicy::IdleOnly, false, None)
-            .await
+        self.close_session(
+            id,
+            CloseMode::Park,
+            ClosePolicy::IdleOnly,
+            false,
+            None,
+            None,
+        )
+        .await
     }
 
     /// Stops a session from any state. Only this session: its children (if
     /// any) are untouched (see `tree` for the explicit tree stop).
     pub(super) async fn stop(self: &Arc<Self>, id: SessionId) -> ServiceResult<()> {
-        self.close_session(id, CloseMode::Stop, ClosePolicy::Stop, false, None)
-            .await
+        self.stop_with_admission(id, None).await
+    }
+
+    pub(super) async fn stop_with_admission(
+        self: &Arc<Self>,
+        id: SessionId,
+        admission: Option<(&Reach, &Caller)>,
+    ) -> ServiceResult<()> {
+        self.close_session(
+            id,
+            CloseMode::Stop,
+            ClosePolicy::Stop,
+            false,
+            None,
+            admission,
+        )
+        .await
     }
 
     /// Stops a session because an ancestor was stopped: it is told so with an
     /// `ancestor_stopped` notice first, and a session that is still opening
     /// is waited for instead of refused.
     pub(super) async fn stop_as_descendant(self: &Arc<Self>, id: SessionId) -> ServiceResult<()> {
-        self.close_session(id, CloseMode::Stop, ClosePolicy::Stop, true, None)
+        self.close_session(id, CloseMode::Stop, ClosePolicy::Stop, true, None, None)
             .await
     }
 
@@ -2375,11 +2410,17 @@ impl Env {
         policy: ClosePolicy,
         ancestor: bool,
         tree_stop: Option<Arc<super::tree::TreeStop>>,
+        admission: Option<(&Reach, &Caller)>,
     ) -> ServiceResult<()> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(40);
-        for _ in 0..MAX_ATTEMPTS {
+        for attempt in 0..MAX_ATTEMPTS {
             match self.index.get(id) {
                 Some(Slot::Live(live)) => {
+                    if attempt == 0
+                        && let Some((reach, caller)) = admission
+                    {
+                        check_live_admission(reach, caller, &live).await?;
+                    }
                     let acp = live.row.lock().harness.kind == HarnessKind::Acp;
                     let in_progress = || {
                         live.acp_close

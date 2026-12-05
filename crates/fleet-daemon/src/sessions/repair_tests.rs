@@ -586,7 +586,14 @@ async fn send_after_parked_mailbox_close(policy: super::super::actor::ClosePolic
             rig.kernel
                 .sessions
                 .env
-                .close_session(session, fleet_harness::CloseMode::Park, policy, false, None)
+                .close_session(
+                    session,
+                    fleet_harness::CloseMode::Park,
+                    policy,
+                    false,
+                    None,
+                    None,
+                )
                 .await
         }
     });

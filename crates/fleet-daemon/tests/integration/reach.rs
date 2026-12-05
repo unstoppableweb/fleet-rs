@@ -26,6 +26,9 @@ use fleet_protocol::error::ErrorCode;
 use fleet_protocol::request::CreateSession;
 use tokio::process::{Child, Command};
 
+#[path = "reach/lifecycle_admission.rs"]
+mod lifecycle_admission;
+
 struct Rig {
     kernel: Arc<Kernel>,
     reach: Arc<Reach>,
@@ -241,6 +244,25 @@ async fn wait_for_running(kernel: &Kernel, id: SessionId) -> Session {
 
 #[test]
 fn caller_child_helper() {
+    if let (Some(relay), Some(socket)) = (
+        std::env::var_os("FLEET_TEST_REACH_RELAY"),
+        std::env::var_os("FLEET_TEST_REACH_SOCKET"),
+    ) {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+            .block_on(async {
+                let mut relay = tokio::net::UnixStream::connect(relay).await.expect("relay");
+                let mut socket = tokio::net::UnixStream::connect(socket)
+                    .await
+                    .expect("socket");
+                tokio::io::copy_bidirectional(&mut relay, &mut socket)
+                    .await
+                    .expect("relay ends");
+            });
+        return;
+    }
     if std::env::var_os("FLEET_TEST_REACH_CHILD").is_some() {
         let mut line = String::new();
         std::io::stdin()
