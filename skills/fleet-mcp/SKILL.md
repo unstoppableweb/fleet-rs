@@ -417,8 +417,8 @@ Create and change things:
 
 The daemon checks the caller authority for an interrupt, stop, or park request of one live session.
 A caller that the daemon authenticates as a session is checked, whether or not the daemon knows its harness.
-If this check refuses the request, the request starts no lifecycle work.
-Check the session state before you retry.
+If this check refuses the request, no interrupt or close is sent.
+After a refused request, check the session state, and request a queued reopen again if it is gone.
 
 Destructive (confirm with the user first):
 

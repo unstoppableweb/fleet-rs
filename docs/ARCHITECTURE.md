@@ -2981,8 +2981,7 @@ that harness is gone or at its usage limit and costs no model call.
     - **InProcess:** the daemon itself. Tests are the person; the external
       HTTP MCP bridge is `Unverified`.
 
-    Any `McpHttp` client is `Unverified`, wherever it runs: fleetd's
-    `[daemon.mcp_http]` bridge, or a `fleet mcp --http` the person started.
+    An HTTP client that presents no session credential is unverified.
     Each serves whoever holds its bearer, a file any same-uid process can
     read. The kind is self-reported, but claiming it only lowers authority.
     - **Agent:** fleetd is an ancestor, or the peer is in **fleetd's own Unix
