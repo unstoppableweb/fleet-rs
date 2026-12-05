@@ -1689,13 +1689,15 @@ impl Inner {
             let mut state = self.state.lock();
             if let (Some(auth), Some(tree)) = (auth, state.trees.get(&tree)) {
                 let spawns = tree.queue.iter().filter_map(|job| match job {
-                    Job::Spawn(job) => Some((job.child, job.parent)),
+                    Job::Spawn(job) => {
+                        Some((job.child, job.parent, Some(job.plan.permission_mode)))
+                    }
                     _ => None,
                 });
-                for (child, parent) in spawns.chain(
+                for (child, parent, queued_mode) in spawns.chain(
                     tree.spawning
                         .iter()
-                        .map(|(&child, spawn)| (child, spawn.parent)),
+                        .map(|(&child, spawn)| (child, spawn.parent, None)),
                 ) {
                     if !in_tree.contains(&parent) && !in_tree.contains(&child) {
                         continue;
@@ -1705,9 +1707,14 @@ impl Inner {
                         .get(&child)
                         .and_then(|run| run.planned_mode)
                         .ok_or_else(crate::reach::tree_refusal)?;
-                    let ceiling = self.sessions.autonomy(child, mode).ceiling;
-                    crate::reach::Reach::check_target_mode(auth, child, ceiling)
-                        .map_err(|_| crate::reach::tree_refusal())?;
+                    let mode = queued_mode.unwrap_or(mode);
+                    if self.sessions.live_mode_pending(child) {
+                        return Err(crate::reach::tree_refusal());
+                    }
+                    for ceiling in [mode, self.sessions.autonomy(child, mode).ceiling] {
+                        crate::reach::Reach::check_target_mode(auth, child, ceiling)
+                            .map_err(|_| crate::reach::tree_refusal())?;
+                    }
                 }
             }
             admit()?;

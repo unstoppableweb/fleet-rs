@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use fleet_core::SessionId;
 use fleet_core::model::PermissionMode;
+use fleet_harness::AuthorityEpoch;
 use fleet_protocol::error::ErrorCode;
 use futures::future::BoxFuture;
 
@@ -114,7 +115,7 @@ impl LifecycleCheck {
     }
 
     pub(crate) async fn check(&self, target: SessionId) -> ServiceResult<()> {
-        self.targets(&[target]).await.map(|_| ())
+        self.targets(&[target], false).await.map(|_| ())
     }
 
     pub(crate) fn checks_authority(&self) -> bool {
@@ -124,15 +125,19 @@ impl LifecycleCheck {
     pub(crate) async fn targets(
         &self,
         ids: &[SessionId],
-    ) -> ServiceResult<Option<CallerAuthority>> {
+        tree: bool,
+    ) -> ServiceResult<Option<(CallerAuthority, AuthorityEpoch)>> {
         let Some((reach, caller, named)) = self.0.as_deref() else {
             return Ok(None);
         };
         let checked = parking_lot::Mutex::new(None);
-        reach
+        let generation = reach
             .settled_check(|| async {
                 let auth = reach.authority(caller).await;
                 for &id in ids {
+                    if tree && auth.floor.is_some() && reach.sessions.live_mode_pending(id) {
+                        return Err(tree_refusal());
+                    }
                     reach.check_reach(&auth, id).await.map_err(|error| {
                         if id != *named
                             && matches!(error.code, ErrorCode::Unauthorized | ErrorCode::NotFound)
@@ -147,7 +152,9 @@ impl LifecycleCheck {
                 Ok(())
             })
             .await?;
-        Ok(checked.into_inner())
+        Ok(checked
+            .into_inner()
+            .map(|auth| (auth, reach.credentials.authority_epoch(generation))))
     }
 }
 

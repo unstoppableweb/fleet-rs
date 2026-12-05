@@ -7326,6 +7326,9 @@ impl Actor {
             HarnessEvent::PermissionMode(mode) => {
                 self.mode_reports_handled += 1;
                 Box::pin(self.on_permission_mode(mode)).await;
+                self.live
+                    .mode_reports_applied
+                    .store(self.mode_reports_handled, Ordering::SeqCst);
                 // Only a report of the mode an unconfirmed edit asked for
                 // settles it; an unrelated report does not.
                 if self

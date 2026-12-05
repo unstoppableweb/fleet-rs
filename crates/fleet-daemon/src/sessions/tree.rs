@@ -18,6 +18,7 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use fleet_core::SessionId;
 use fleet_harness::CloseMode;
@@ -27,7 +28,7 @@ use futures::stream::{self, StreamExt as _};
 use super::actor::{CallError, ClosePolicy, Command};
 use super::env::Env;
 use crate::error::{ServiceError, ServiceResult};
-use crate::reach::LifecycleCheck;
+use crate::reach::{LifecycleCheck, tree_refusal};
 
 /// Largest subtree a tree operation accepts.
 pub(super) const MAX_TREE: usize = 8192;
@@ -37,14 +38,14 @@ pub(super) const TREE_CONCURRENCY: usize = 16;
 const MAX_ROUNDS: usize = 4;
 
 pub(super) struct TreeStop {
-    tree: SessionId,
+    tree: Option<SessionId>,
     ids: Vec<SessionId>,
 }
 
 impl TreeStop {
     fn new(tree: SessionId, root: SessionId, nodes: &[TreeNode]) -> Self {
         Self {
-            tree,
+            tree: Some(tree),
             ids: std::iter::once(root)
                 .chain(nodes.iter().map(|node| node.id))
                 .collect(),
@@ -58,13 +59,46 @@ impl TreeStop {
         announce: bool,
         admit: &(dyn Fn() -> ServiceResult<()> + Sync),
     ) -> ServiceResult<()> {
-        let auth = check.targets(&self.ids).await?;
-        match env.hooks() {
-            Some(hooks) => {
-                hooks.tree_stopping(self.tree, &self.ids, auth.as_ref(), announce, admit)
-            }
-            None => admit(),
+        let root = self.ids[0];
+        let revision = env.store().session_revision();
+        let modes = env.index.mode_revision.load(Ordering::SeqCst);
+        let auth = check.targets(&self.ids, true).await?;
+        if auth.is_some()
+            && (revision.is_none()
+                || !env
+                    .subtree(root)
+                    .await?
+                    .iter()
+                    .map(|node| node.id)
+                    .eq(self.ids[1..].iter().copied()))
+        {
+            return Err(tree_refusal());
         }
+        #[cfg(any(test, feature = "test-support"))]
+        if announce || self.tree.is_none() {
+            env.lifecycle_admission_pause.pause(root).await;
+        }
+        let validate = || {
+            admit()?;
+            if let Some((_, epoch)) = &auth
+                && (env.store().session_revision() != revision
+                    || env.index.mode_revision.load(Ordering::SeqCst) != modes
+                    || !epoch.is_current())
+            {
+                return Err(tree_refusal());
+            }
+            Ok(())
+        };
+        if let (Some(hooks), Some(tree)) = (env.hooks(), self.tree) {
+            hooks.tree_stopping(
+                tree,
+                &self.ids,
+                auth.as_ref().map(|(auth, _)| auth),
+                announce,
+                &validate,
+            )?;
+        }
+        validate()
     }
 }
 
@@ -165,9 +199,10 @@ impl Env {
     ) -> ServiceResult<()> {
         self.check_open()?;
         check.check(root).await?;
-        let selected = TreeStop::new(root, root, &self.subtree(root).await?).ids;
-        check.targets(&selected).await?;
-        let results: Vec<ServiceResult<bool>> = stream::iter(selected)
+        let mut selected = TreeStop::new(root, root, &self.subtree(root).await?);
+        selected.tree = None;
+        selected.apply(self, &check, false, &|| Ok(())).await?;
+        let results: Vec<ServiceResult<bool>> = stream::iter(selected.ids)
             .map(|id| self.interrupt_if_running(id, id != root, check.clone()))
             .buffer_unordered(TREE_CONCURRENCY)
             .collect()

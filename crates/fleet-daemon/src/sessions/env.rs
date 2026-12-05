@@ -488,6 +488,9 @@ impl Env {
     /// row lock, right after the change, so no reader sees the lower mode
     /// before the generation moved.
     pub(super) fn mode_changed(&self, before: PermissionMode, after: PermissionMode) {
+        if before != after {
+            self.index.mode_revision.fetch_add(1, Ordering::SeqCst);
+        }
         if lowers(before, after) {
             self.deps.credentials.floor_lowered();
         }

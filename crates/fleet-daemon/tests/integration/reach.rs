@@ -1614,6 +1614,168 @@ mod request_contracts {
         kernel.shutdown().await;
     }
 
+    async fn tree_for_admission(
+        mode: PermissionMode,
+    ) -> (Rig, Arc<RecordingDriver>, SessionId, SessionId) {
+        let driver = lifecycle_driver();
+        let rig = Rig::with_driver(
+            DaemonConfig {
+                limits: fleet_daemon::config::Limits {
+                    max_tree_concurrency: 1,
+                    ..Default::default()
+                }
+                .into(),
+                ..Default::default()
+            },
+            driver.clone(),
+        )
+        .await;
+        let root = rig.session(mode).await.id;
+        let running = delegate_for_stop(&rig.kernel, root, HELD_TURN, "plan", "running").await;
+        let queued = delegate_for_stop(&rig.kernel, root, "Record a turn.", "plan", "queued").await;
+        let store = &rig.kernel.deps.store;
+        tokio::time::timeout(CALL_TIMEOUT, async {
+            loop {
+                let child = store
+                    .read(move |conn| fleet_store::sessions::get(conn, running))
+                    .await
+                    .expect("read child");
+                if child.is_some_and(|child| {
+                    matches!(child.state, SessionState::AwaitingApproval { .. })
+                }) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("save child state");
+        store.flush().await.expect("commit pending rows");
+        (rig, driver, root, queued)
+    }
+
+    fn stop_tree_request(id: SessionId) -> RequestBody {
+        RequestBody::StopSession {
+            id,
+            scope: StopScope::Tree,
+        }
+    }
+
+    async fn accept_tree_stop(
+        kernel: &Kernel,
+        driver: &RecordingDriver,
+        ctx: &RequestCtx,
+        root: SessionId,
+    ) {
+        let (entered, release) = kernel.sessions.lifecycle_admission_pause().arm(root);
+        let closes = driver.lifecycle.closes.load(Ordering::SeqCst);
+        driver.lifecycle.pause_close.store(true, Ordering::SeqCst);
+        let (result, ()) = tokio::join!(call(kernel, ctx, stop_tree_request(root)), async {
+            wait_gate(entered).await;
+            release.send(()).expect("continue request");
+            tokio::time::timeout(CALL_TIMEOUT, driver.lifecycle.close_gate.entered.notified())
+                .await
+                .expect("root starts closing");
+            assert_eq!(kernel.broker.tree_stats(root).queued, 0);
+            assert_eq!(driver.lifecycle.closes.load(Ordering::SeqCst), closes + 1);
+            driver.lifecycle.close_gate.release.notify_one();
+        });
+        result.expect("stop the tree");
+    }
+
+    #[tokio::test]
+    async fn tree_commit_requires_current_floor() {
+        let (rig, driver, root, queued) = tree_for_admission(PermissionMode::Ask).await;
+        let kernel = &rig.kernel;
+        let credentials = &kernel.deps.credentials;
+        let pid = std::process::id();
+        let start_time = fleet_proc::process_start_time(pid).expect("process start time");
+        let _binding = credentials.bind_process(pid, start_time, root, PermissionMode::Ask);
+        let identity = ProcessIdentity { pid, start_time };
+        let ctx = request_caller(super::caller(identity, Some(root)));
+        let (entered, release) = kernel.sessions.lifecycle_admission_pause().arm(root);
+        let mut events = watch_lifecycle(kernel);
+        let read_queue = || {
+            kernel
+                .broker
+                .list_queued(&PageRequest::default())
+                .expect("queue")
+        };
+        let (error, before) = tokio::join!(denied(kernel, &ctx, stop_tree_request(root)), async {
+            wait_gate(entered).await;
+            credentials.lower_floor(identity, PermissionMode::Plan);
+            let before = (kernel.sessions.get(root).await.expect("root"), read_queue());
+            release.send(()).expect("continue request");
+            before
+        });
+        assert_public_refusal(&error, queued, rig.home.path());
+        assert_eq!(
+            (kernel.sessions.get(root).await.expect("root"), read_queue()),
+            before
+        );
+        assert_eq!(driver.lifecycle.closes.load(Ordering::SeqCst), 0);
+        assert_no_ancestor_notices(&mut events);
+        accept_tree_stop(kernel, &driver, &request_caller(Caller::Person), root).await;
+        kernel.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn tree_admission_requires_stable_selection() {
+        let (rig, driver, root, queued) = tree_for_admission(PermissionMode::Plan).await;
+        let kernel = &rig.kernel;
+        let ctx = request_caller(Caller::Unverified);
+        let person = request_caller(Caller::Person);
+        let child = rig.child(root, PermissionMode::Plan).await.id;
+        call(kernel, &person, RequestBody::ParkSession { id: child })
+            .await
+            .expect("park child");
+        let child = kernel.sessions.get(child).await.expect("child");
+        let store = &kernel.deps.store;
+        let read_queue = || {
+            kernel
+                .broker
+                .list_queued(&PageRequest::default())
+                .expect("queue")
+        };
+        let closes = driver.lifecycle.closes.load(Ordering::SeqCst);
+        for change_member in [true, false] {
+            let (entered, release) = kernel.sessions.lifecycle_admission_pause().arm(root);
+            let mut events = watch_lifecycle(kernel);
+            let (error, (changed, before, queue)) =
+                tokio::join!(denied(kernel, &ctx, stop_tree_request(root)), async {
+                    wait_gate(entered).await;
+                    let mut changed = child.clone();
+                    if change_member {
+                        changed.parent = None;
+                        changed.root = child.id;
+                        changed.depth = 0;
+                    } else {
+                        changed.set_permission_mode(PermissionMode::Ask);
+                    }
+                    store
+                        .write(WriteCmd::UpsertSession(changed.clone()))
+                        .await
+                        .expect("save tree rows");
+                    let before = kernel.sessions.get(root).await.expect("root");
+                    let queue = read_queue();
+                    release.send(()).expect("continue request");
+                    (changed, before, queue)
+                });
+            assert_public_refusal(&error, queued, rig.home.path());
+            assert_eq!(kernel.sessions.get(root).await.expect("root"), before);
+            assert_eq!(kernel.sessions.get(child.id).await.expect("child"), changed);
+            assert_eq!(read_queue(), queue);
+            assert_eq!(driver.lifecycle.closes.load(Ordering::SeqCst), closes);
+            assert_no_ancestor_notices(&mut events);
+            store
+                .write(WriteCmd::UpsertSession(child.clone()))
+                .await
+                .expect("save tree rows");
+        }
+        accept_tree_stop(kernel, &driver, &ctx, root).await;
+        kernel.shutdown().await;
+    }
+
     #[tokio::test]
     async fn interrupt_checks_every_target_before_any_notice() {
         let driver = lifecycle_driver();

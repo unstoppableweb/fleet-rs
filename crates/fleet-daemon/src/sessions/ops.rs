@@ -2492,11 +2492,11 @@ impl Env {
         tree_stop: Option<&super::tree::TreeStop>,
         admit: &(dyn Fn() -> ServiceResult<()> + Sync),
     ) -> ServiceResult<()> {
-        #[cfg(any(test, feature = "test-support"))]
-        self.lifecycle_admission_pause.pause(id).await;
         if let Some(stopping) = tree_stop {
             stopping.apply(self, check, true, admit).await
         } else {
+            #[cfg(any(test, feature = "test-support"))]
+            self.lifecycle_admission_pause.pause(id).await;
             check.check(id).await?;
             admit()
         }

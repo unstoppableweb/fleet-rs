@@ -319,6 +319,9 @@ pub(super) struct Live {
     /// Permission mode edits received for this session and not yet applied
     /// by its actor ([`ModeEditPending`]).
     pub(super) mode_edits: Arc<AtomicUsize>,
+    pub(super) mode_reports: Arc<AtomicU64>,
+    pub(super) mode_reports_applied: AtomicU64,
+    pub(super) mode_revision: Arc<AtomicU64>,
 }
 
 pub(super) struct AcpClose {
@@ -385,6 +388,7 @@ impl Live {
         mode: fleet_core::model::PermissionMode,
     ) -> ModeEditPending {
         self.mode_edits.fetch_add(1, Ordering::SeqCst);
+        self.mode_revision.fetch_add(1, Ordering::SeqCst);
         ModeEditPending {
             count: Arc::clone(&self.mode_edits),
             harness: Arc::clone(&self.handle),
@@ -446,12 +450,21 @@ impl Live {
     /// Updates the harness's applied settings and synchronizes any narrower
     /// mode before another callback or request can observe the session.
     pub(super) fn set_applied_mode(&self, mode: PermissionMode) {
-        self.settings.lock().mode = mode;
-        self.sync_process_floor();
+        self.change_applied(|settings| settings.mode = mode);
     }
 
     pub(super) fn set_applied_settings(&self, settings: super::settings::Applied) {
-        *self.settings.lock() = settings;
+        self.change_applied(|applied| *applied = settings);
+    }
+
+    fn change_applied(&self, change: impl FnOnce(&mut super::settings::Applied)) {
+        let mut applied = self.settings.lock();
+        let before = applied.mode;
+        change(&mut applied);
+        if before != applied.mode {
+            self.mode_revision.fetch_add(1, Ordering::SeqCst);
+        }
+        drop(applied);
         self.sync_process_floor();
     }
 
@@ -489,6 +502,9 @@ impl Live {
             resumable: AtomicBool::new(resumable),
             evicting: AtomicBool::new(false),
             mode_edits: Arc::default(),
+            mode_reports: Arc::default(),
+            mode_reports_applied: AtomicU64::new(0),
+            mode_revision: Arc::default(),
             background: AtomicBool::new(false),
             background_truncated: AtomicBool::new(false),
             native_wait: AtomicBool::new(false),
@@ -662,6 +678,7 @@ struct HoldInfo {
 #[derive(Default)]
 pub(super) struct Index {
     map: RwLock<HashMap<SessionId, Slot>>,
+    pub(super) mode_revision: Arc<AtomicU64>,
     holds: Mutex<HashMap<u64, HoldInfo>>,
     next_hold: AtomicU64,
     /// Pulsed whenever a hold is released.
@@ -706,7 +723,10 @@ impl Index {
     }
 
     pub(super) fn promote(&self, id: SessionId, live: Arc<Live>) {
-        self.map.write().insert(id, Slot::Live(live));
+        let mut map = self.map.write();
+        map.insert(id, Slot::Live(live));
+        self.mode_revision.fetch_add(1, Ordering::SeqCst);
+        drop(map);
         self.slot_changed.notify_waiters();
     }
 
@@ -715,6 +735,7 @@ impl Index {
         let mut map = self.map.write();
         if matches!(map.get(&live.id), Some(Slot::Live(l)) if Arc::ptr_eq(l, live)) {
             map.remove(&live.id);
+            self.mode_revision.fetch_add(1, Ordering::SeqCst);
         }
         drop(map);
         self.slot_changed.notify_waiters();

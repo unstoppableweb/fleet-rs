@@ -38,6 +38,7 @@ struct Inner {
     tx: Option<mpsc::Sender<Msg>>,
     writer: Mutex<Option<JoinHandle<()>>>,
     readers: Arc<ReadPool>,
+    write_txn: Arc<WriteTxn>,
     counters: Arc<Counters>,
     gauge: Arc<LoadGauge>,
     path: PathBuf,
@@ -260,6 +261,12 @@ impl Store {
         ckpt_conn.pragma_update(None, "wal_autocheckpoint", 0)?;
         ckpt_conn.pragma_update(None, "cache_size", -64)?;
         let write_txn = Arc::new(WriteTxn::default());
+        let session_writes = Arc::clone(&write_txn);
+        conn.update_hook(Some(move |_, _: &str, table: &str, _| {
+            if table == "sessions" {
+                session_writes.session_changed();
+            }
+        }))?;
         let counters = Arc::new(Counters::default());
         let checkpointer = Checkpointer::spawn(
             ckpt_conn,
@@ -303,7 +310,7 @@ impl Store {
             max_batch_time: config.max_batch_time,
             gauge: Arc::clone(&gauge),
             utilization: Utilization::new(std::time::Instant::now()),
-            write_txn,
+            write_txn: Arc::clone(&write_txn),
             checkpointer,
             reservation_authority,
             _issuer_lock: issuer_lock,
@@ -317,6 +324,7 @@ impl Store {
                 tx: Some(tx),
                 writer: Mutex::new(Some(handle)),
                 readers: ReadPool::new(readers),
+                write_txn,
                 counters,
                 gauge,
                 path: path.to_path_buf(),
@@ -503,6 +511,12 @@ impl Store {
     }
 
     // ---- reads -----------------------------------------------------------
+
+    /// Returns the session revision.
+    #[must_use]
+    pub fn session_revision(&self) -> Option<u64> {
+        self.inner.write_txn.session_revision()
+    }
 
     /// Runs `f` on a pooled read-only connection via `spawn_blocking`.
     ///

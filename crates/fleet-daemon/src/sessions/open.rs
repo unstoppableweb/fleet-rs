@@ -548,6 +548,7 @@ async fn open_session_inner(
     }
     // 2. Open the harness. The starting permit is only for this step.
     let (mut sink, stream) = channel(DEFAULT_SINK_CAPACITY);
+    stream.track_mode_revision(Arc::clone(&env.index.mode_revision));
     if let Some(fork) = &fork_history {
         let child = fork.attempt.child;
         let attempt = Arc::downgrade(&fork.attempt);
@@ -1245,6 +1246,8 @@ async fn open_session_inner(
         plugin_state,
         endpoint_models,
     );
+    live.mode_reports = stream.mode_reports();
+    live.mode_revision = Arc::clone(&env.index.mode_revision);
     live.writer_life = actor_owner.and_then(|owner| Some((owner.incarnation, owner.life?)));
     live.fleet_tools = fleet_tools;
     // Cwd-only sessions protect their checkout without changing their row.

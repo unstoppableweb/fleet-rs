@@ -1743,6 +1743,14 @@ impl SessionManager {
         self.env.index.live(id).map(|live| live.autonomy().floor)
     }
 
+    pub(crate) fn live_mode_pending(&self, id: SessionId) -> bool {
+        self.env.index.live(id).is_some_and(|live| {
+            live.mode_edits_pending()
+                || live.mode_reports.load(Ordering::SeqCst)
+                    != live.mode_reports_applied.load(Ordering::SeqCst)
+        })
+    }
+
     /// Changes a session's model, reasoning effort (`Reset` = back to the
     /// default) and/or permission mode. Stored at once; the harness takes a
     /// model or effort before the next turn, a permission mode at once when
