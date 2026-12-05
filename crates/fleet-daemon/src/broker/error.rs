@@ -19,6 +19,7 @@ pub(crate) struct ToolError {
     pub(crate) code: &'static str,
     pub(crate) message: String,
     pub(crate) retryable: bool,
+    pub(crate) unsent_cause: Option<crate::error::UnsentCause>,
 }
 
 impl ToolError {
@@ -27,6 +28,7 @@ impl ToolError {
             code,
             message: message.into(),
             retryable: false,
+            unsent_cause: None,
         }
     }
 
@@ -98,6 +100,7 @@ impl From<ServiceError> for ToolError {
             code,
             message: e.message,
             retryable,
+            unsent_cause: e.unsent_cause,
         }
     }
 }

@@ -293,6 +293,7 @@ pub(crate) struct Gates {
     /// delegate's session row.
     pub(crate) message: crate::test_gate::Gate,
     pub(crate) peer_sending: crate::test_gate::Gate,
+    pub(crate) person_wake_claimed: crate::test_gate::Gate,
     pub(crate) peer_conflict_read: crate::test_gate::Gate,
     /// A follow-up that observed a reopen, while it waits for that reopen.
     pub(crate) reopening: crate::test_gate::Gate,
@@ -944,7 +945,11 @@ impl Broker {
                 }),
             )
             .await
-            .map_err(|e| crate::error::ServiceError::conflict(e.message))?;
+            .map_err(|e| crate::error::ServiceError {
+                not_sent: e.unsent_cause.is_some(),
+                unsent_cause: e.unsent_cause,
+                ..crate::error::ServiceError::conflict(e.message)
+            })?;
         accepted.await.map_err(|_| {
             crate::error::ServiceError::unavailable("restart continuation was cancelled")
         })?

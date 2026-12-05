@@ -13303,7 +13303,7 @@ async fn background_clear_before_native_followup_does_not_settle() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cutover_background_expiry_commits_the_exact_timeout_before_close() {
-    use fleet_store::broker_delivery::owner_snapshot;
+    use fleet_store::broker_delivery::{OwnerPhase, owner_snapshot};
 
     tokio::time::timeout(WAIT, async {
         let rig = Rig::new().await;
@@ -13326,7 +13326,8 @@ async fn cutover_background_expiry_commits_the_exact_timeout_before_close() {
             .unwrap()
             .unwrap();
         let (closing, continue_close) = inner.gates.end.arm(child);
-        let (_settling, commit_settlement) = inner.persist.before_settle.arm(child);
+        let (settling, commit_settlement) = inner.persist.before_settle.arm(child);
+        let (projecting, finish_projection) = inner.persist.receipt.before_projection.arm(child);
         inner.background_expired(child, generation, epoch);
         closing.await.unwrap();
         let (owner, decisions) = store
@@ -13349,7 +13350,44 @@ async fn cutover_background_expiry_commits_the_exact_timeout_before_close() {
         assert_eq!(owner.wait, previous.wait);
         assert_eq!(owner.key.revision, previous.key.revision + 1);
         continue_close.send(()).unwrap();
+        settling.await.unwrap();
+        let closed = store
+            .read(move |conn| owner_snapshot(conn, child))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(closed.phase, OwnerPhase::WaitClosed);
+        let mut ctx = RequestCtx::internal();
+        ctx.caller = crate::ctx::Caller::Person;
+        let resume = || async {
+            rig.kernel
+                .sessions
+                .resume(&ctx, child, StopScope::Session)
+                .await
+                .map(|_| ())
+                .unwrap_err()
+                .message
+        };
+        assert_eq!(resume().await, EXPIRED_ANSWER, "close is committed");
         commit_settlement.send(()).unwrap();
+        projecting.await.unwrap();
+        let settled_owner = store
+            .read(move |conn| owner_snapshot(conn, child))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!matches!(
+            settled_owner.phase,
+            OwnerPhase::WaitClosed | OwnerPhase::WaitExpiring
+        ));
+        let legacy = store
+            .read(move |conn| fleet_store::delegations::get(conn, child))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(legacy.reason.as_deref(), Some("background_wait_timeout"));
+        assert_eq!(resume().await, EXPIRED_ANSWER, "settlement is committed");
+        finish_projection.send(()).unwrap();
         wait_for("exact background timeout settled", || async {
             rig.delegation_settled(root, child).await.then_some(())
         })
@@ -13372,6 +13410,840 @@ async fn cutover_background_expiry_commits_the_exact_timeout_before_close() {
     })
     .await
     .unwrap();
+}
+
+const EXPIRED_ANSWER: &str = "the wait expired; start a new delegate";
+
+fn expire_background(rig: &Rig, child: SessionId) {
+    let inner = rig.inner();
+    let (generation, epoch) = {
+        let state = inner.state.lock();
+        let run = &state.runs[&child];
+        (
+            run.rec.generation,
+            run.background_wait.as_ref().unwrap().epoch,
+        )
+    };
+    inner.background_expired(child, generation, epoch);
+}
+
+async fn expiry_follow_up(
+    rig: &Rig,
+    root: SessionId,
+    child: SessionId,
+) -> Result<Value, super::error::ToolError> {
+    rig.inner()
+        .message(
+            root,
+            serde_json::from_value(json!({"delegate": child, "message": "continue"})).unwrap(),
+            None,
+        )
+        .await
+}
+
+#[tokio::test]
+async fn expiry_answers_ordinary_failure_text_does_not_refuse_live_child() {
+    let rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let root = rig.root().await;
+    let response = rig
+        .tool(
+            root,
+            "fleet_delegate",
+            json!({"prompt": "!fail background_wait_timeout", "agent": "fake:chunks=1"}),
+        )
+        .await;
+    let child = response["delegate"].as_str().unwrap().parse().unwrap();
+    wait_for("ordinary failure settles and the child is idle", || async {
+        (rig.delegation_settled(root, child).await && rig.state(child).await == SessionState::Idle)
+            .then_some(())
+    })
+    .await;
+    let stored = rig
+        .inner()
+        .deps
+        .store
+        .read(move |conn| fleet_store::delegations::get(conn, child))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.reason.as_deref(), Some("background_wait_timeout"));
+    assert!(rig.kernel.sessions.is_live(child));
+    let mut ctx = RequestCtx::internal();
+    ctx.caller = crate::ctx::Caller::Person;
+    let resume = rig
+        .kernel
+        .sessions
+        .resume(&ctx, child, StopScope::Session)
+        .await;
+    let followup = expiry_follow_up(&rig, root, child).await;
+    assert!(
+        resume.is_ok() && followup.is_ok(),
+        "resume: {resume:?}, follow-up: {followup:?}"
+    );
+    rig.kernel.shutdown().await;
+}
+
+async fn assert_live_expiry_answer(resume: bool) {
+    let rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let root = rig.root().await;
+    let child = start_background(&rig, root).await;
+    let sessions = &rig.kernel.sessions;
+    let (committed, close) = sessions.background_expiry_commit_gate().arm(child);
+    expire_background(&rig, child);
+    tokio::time::timeout(WAIT, committed)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(sessions.is_live(child));
+    let mut ctx = RequestCtx::internal();
+    ctx.caller = crate::ctx::Caller::Person;
+    let response = tokio::time::timeout(Duration::from_secs(3), async {
+        if resume {
+            sessions
+                .resume(&ctx, child, StopScope::Session)
+                .await
+                .map(|_| ())
+        } else {
+            sessions
+                .send_turn(&ctx, child, TurnInput::text("continue"))
+                .await
+                .map(|_| ())
+        }
+    })
+    .await;
+    close.send(()).unwrap();
+    assert_eq!(
+        response.expect("reply before close").unwrap_err().message,
+        EXPIRED_ANSWER
+    );
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn expiry_answers_live_resume_refuses_before_close() {
+    assert_live_expiry_answer(true).await;
+}
+
+#[tokio::test]
+async fn expiry_answers_live_send_refuses_before_close() {
+    assert_live_expiry_answer(false).await;
+}
+
+#[tokio::test]
+async fn expiry_answers_parent_refuses_before_projection() {
+    use fleet_store::broker_delivery::{OwnerPhase, owner_snapshot};
+
+    let rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let root = rig.root().await;
+    let child = start_background(&rig, root).await;
+    let (committed, project) = rig
+        .kernel
+        .sessions
+        .before_expiry_projection_gate()
+        .arm(child);
+    expire_background(&rig, child);
+    tokio::time::timeout(WAIT, committed)
+        .await
+        .unwrap()
+        .unwrap();
+    let store = &rig.inner().deps.store;
+    let owner = store
+        .read(move |conn| owner_snapshot(conn, child))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(owner.phase, OwnerPhase::WaitExpiring);
+    assert!(!rig.inner().state.lock().runs[&child].settling);
+    let reply = tokio::time::timeout(WAIT, expiry_follow_up(&rig, root, child))
+        .await
+        .unwrap();
+    let writes = store
+        .read(move |conn| {
+            Ok(conn.query_row(
+                "SELECT count(*) FROM broker_delivery_owner_operations
+             WHERE followup_target = ?1 AND kind = 'held_followup'",
+                [child.as_uuid()],
+                |row| row.get::<_, u32>(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    project.send(()).unwrap();
+    assert_eq!(reply.unwrap_err().message, EXPIRED_ANSWER);
+    assert_eq!(writes, 0);
+    rig.kernel.shutdown().await;
+}
+
+fn expiry_write(rig: &Rig, child: SessionId, stale: bool) -> fleet_store::WriteCmd {
+    use fleet_store::broker_delivery::{DispatchTransport, EndDisposition, EndOwner, Write};
+
+    let mut proof = rig.inner().state.lock().runs[&child].owned_wait.unwrap();
+    proof.key.revision += i64::from(stale);
+    fleet_store::WriteCmd::BrokerDelivery(Box::new(Write::EndOwner(Box::new(EndOwner {
+        operation: uuid::Uuid::now_v7(),
+        session: child,
+        owner: proof.key,
+        turn: proof.turn,
+        evidence: proof.evidence,
+        disposition: EndDisposition::ExpireWait(Some(DispatchTransport::InProcess)),
+    }))))
+}
+
+#[tokio::test]
+async fn expiry_answers_person_continuation_refuses_before_projection() {
+    use fleet_protocol::{
+        RequestBody,
+        request::{SendOptions, SendTurnIfBusy},
+    };
+
+    let rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let root = rig.root().await;
+    let child = start_background(&rig, root).await;
+    clear_background(&rig, child).await;
+    let (committed, project) = rig
+        .kernel
+        .sessions
+        .before_expiry_projection_gate()
+        .arm(child);
+    expire_background(&rig, child);
+    tokio::time::timeout(WAIT, committed)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        rig.inner().state.lock().runs[&child]
+            .wait_completion
+            .is_some()
+    );
+    let mut ctx = RequestCtx::internal();
+    ctx.caller = crate::ctx::Caller::Person;
+    let reply = tokio::time::timeout(
+        Duration::from_secs(3),
+        rig.kernel.handle(
+            &ctx,
+            RequestBody::SendTurn {
+                session: child,
+                input: TurnInput::text("continue"),
+                options: SendOptions::default(),
+                if_busy: SendTurnIfBusy::Queue,
+                source_label: None,
+            },
+        ),
+    )
+    .await;
+    project.send(()).unwrap();
+    assert_eq!(
+        reply.expect("reply before projection").unwrap_err().message,
+        EXPIRED_ANSWER
+    );
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn expiry_answers_parent_refuses_without_a_writer_reply() {
+    use fleet_store::broker_delivery::{OwnerPhase, owner_snapshot};
+
+    let rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let root = rig.root().await;
+    let child = start_background(&rig, root).await;
+    let store = &rig.inner().deps.store;
+    store
+        .write_nowait(expiry_write(&rig, child, false))
+        .await
+        .unwrap();
+    wait_for("expiry with no reply channel", || async {
+        let owner = store
+            .read(move |conn| owner_snapshot(conn, child))
+            .await
+            .unwrap();
+        owner.filter(|owner| owner.phase == OwnerPhase::WaitExpiring)
+    })
+    .await;
+    assert!(!rig.inner().state.lock().runs[&child].settling);
+    assert_eq!(
+        expiry_follow_up(&rig, root, child)
+            .await
+            .unwrap_err()
+            .message,
+        EXPIRED_ANSWER
+    );
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn expiry_answers_refused_write_does_not_close_the_wait() {
+    use fleet_store::broker_delivery::{OwnerPhase, owner_snapshot};
+
+    let rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let root = rig.root().await;
+    let child = start_background(&rig, root).await;
+    let store = &rig.inner().deps.store;
+    let error = store
+        .write(expiry_write(&rig, child, true))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, fleet_store::StoreError::Refused(_)));
+    let owner = store
+        .read(move |conn| owner_snapshot(conn, child))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(owner.phase, OwnerPhase::Waiting);
+    rig.resume(child).await;
+    assert!(expiry_follow_up(&rig, root, child).await.is_ok());
+    rig.kernel.shutdown().await;
+}
+
+async fn seed_stopped_wait(rig: &Rig, root: SessionId, expired: bool) -> SessionId {
+    let child = start_background(rig, root).await;
+    if expired {
+        expire_background(rig, child);
+    } else {
+        rig.kernel.sessions.stop(child).await.unwrap();
+    }
+    wait_for("the old Stopped row and its settlement", || async {
+        (!rig.kernel.sessions.has_slot(child) && rig.delegation_settled(root, child).await)
+            .then_some(())
+    })
+    .await;
+    assert_eq!(rig.state(child).await, SessionState::Stopped);
+    let stored = rig
+        .inner()
+        .deps
+        .store
+        .read(move |conn| fleet_store::delegations::get(conn, child))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stored.reason.as_deref(),
+        Some(if expired {
+            "background_wait_timeout"
+        } else {
+            "stopped"
+        })
+    );
+    child
+}
+
+#[tokio::test]
+async fn expiry_answers_legacy_stopped_keeps_parent_refusal() {
+    let rig = Rig::new().await;
+    let root = rig.root().await;
+    let child = seed_stopped_wait(&rig, root, true).await;
+    assert_eq!(
+        expiry_follow_up(&rig, root, child)
+            .await
+            .unwrap_err()
+            .message,
+        "that delegate was stopped and cannot take messages; start a new one with fleet_delegate"
+    );
+    rig.kernel.shutdown().await;
+}
+
+async fn assert_stopped_person_answer(resume: bool, expired: bool) {
+    let rig = Rig::new().await;
+    let root = rig.root().await;
+    let child = seed_stopped_wait(&rig, root, expired).await;
+    let sessions = &rig.kernel.sessions;
+    let mut ctx = RequestCtx::internal();
+    ctx.caller = crate::ctx::Caller::Person;
+    let result = if resume {
+        sessions
+            .resume(&ctx, child, StopScope::Session)
+            .await
+            .map(|_| ())
+    } else {
+        sessions
+            .send_turn(&ctx, child, TurnInput::text("continue"))
+            .await
+            .map(|_| ())
+    };
+    result.unwrap();
+    assert!(sessions.is_live(child));
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn expiry_answers_legacy_stopped_person_can_resume() {
+    assert_stopped_person_answer(true, true).await;
+}
+
+#[tokio::test]
+async fn expiry_answers_legacy_stopped_person_can_send() {
+    assert_stopped_person_answer(false, true).await;
+}
+
+#[tokio::test]
+async fn expiry_answers_plain_stop_stays_reopenable() {
+    assert_stopped_person_answer(true, false).await;
+    assert_stopped_person_answer(false, false).await;
+}
+
+async fn seed_receipt_matched_stopped_wait(rig: &Rig, root: SessionId) -> SessionId {
+    let child = start_background(rig, root).await;
+    expire_background(rig, child);
+    let sessions = &rig.kernel.sessions;
+    wait_for("owned timeout settles and the child closes", || async {
+        (!sessions.has_slot(child) && rig.delegation_settled(root, child).await).then_some(())
+    })
+    .await;
+    assert_eq!(rig.state(child).await, SessionState::Stopped);
+    child
+}
+
+#[tokio::test]
+async fn expiry_answers_receipt_matched_stopped_refuses_parent_and_person() {
+    use fleet_protocol::{
+        RequestBody,
+        request::{SendOptions, SendTurnIfBusy},
+    };
+
+    let rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let root = rig.root().await;
+    let child = seed_receipt_matched_stopped_wait(&rig, root).await;
+    let sessions = &rig.kernel.sessions;
+    assert_eq!(
+        expiry_follow_up(&rig, root, child)
+            .await
+            .unwrap_err()
+            .message,
+        EXPIRED_ANSWER
+    );
+    let mut ctx = RequestCtx::internal();
+    ctx.caller = crate::ctx::Caller::Person;
+    assert_eq!(
+        sessions
+            .resume(&ctx, child, StopScope::Session)
+            .await
+            .unwrap_err()
+            .message,
+        EXPIRED_ANSWER
+    );
+    let error = rig
+        .kernel
+        .handle(
+            &ctx,
+            RequestBody::SendTurn {
+                session: child,
+                input: TurnInput::text("continue"),
+                options: SendOptions::default(),
+                if_busy: SendTurnIfBusy::Queue,
+                source_label: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.message, EXPIRED_ANSWER);
+    assert_eq!(rig.state(child).await, SessionState::Stopped);
+    assert!(!sessions.has_slot(child));
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn expiry_answers_requires_exact_current_settlement_receipts() {
+    use fleet_store::broker_delivery::wait_expired;
+
+    let rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let root = rig.root().await;
+    let child = seed_receipt_matched_stopped_wait(&rig, root).await;
+    let mut db = rusqlite::Connection::open(Paths::new(&rig.home).db).unwrap();
+    let args = [child.as_uuid()];
+    assert!(wait_expired(&db, child).unwrap());
+    {
+        let tx = db.transaction().unwrap();
+        tx.execute(
+            "UPDATE delegations SET child_id = randomblob(16) WHERE child_id = ?1",
+            args,
+        )
+        .unwrap();
+        assert!(fleet_store::delegations::get(&tx, child).unwrap().is_none());
+        assert!(wait_expired(&tx, child).unwrap());
+    }
+    for (label, sql) in [
+        ("latest generation", "INSERT INTO broker_delivery_generations (parent_id, child_id, generation, state, data)
+            SELECT parent_id, child_id, generation + 1, 'active', data FROM broker_delivery_generations WHERE child_id = ?1"),
+        ("settled state", "UPDATE broker_delivery_generations SET state = 'quarantined', report = 0, accepted_by = NULL WHERE child_id = ?1"),
+        ("timeout result", "UPDATE broker_delivery_generations SET data = json_remove(data, '$.reason') WHERE child_id = ?1"),
+        ("settlement kind", "UPDATE broker_delivery_owner_operations SET kind = 'other' WHERE session_id = ?1 AND kind = 'end_owner' AND outcome = 'settled'"),
+        ("settlement child", "UPDATE broker_delivery_owner_operations SET session_id = zeroblob(16) WHERE session_id = ?1 AND kind IN ('end_owner', 'confirm_expired_wait_close')"),
+        ("current incarnation", "UPDATE broker_delivery_owner_operations SET session_incarnation = session_incarnation + 1 WHERE session_id = ?1 AND kind IN ('end_owner', 'confirm_expired_wait_close')"),
+        ("close child", "UPDATE broker_delivery_owner_operations SET session_id = randomblob(16) WHERE session_id = ?1 AND kind = 'confirm_expired_wait_close'"),
+        ("close incarnation", "UPDATE broker_delivery_owner_operations SET session_incarnation = session_incarnation + 1 WHERE session_id = ?1 AND kind = 'confirm_expired_wait_close'"),
+        ("close reservation", "UPDATE broker_delivery_owner_operations SET reservation_id = randomblob(16) WHERE session_id = ?1 AND kind = 'confirm_expired_wait_close'"),
+        ("close kind", "UPDATE broker_delivery_owner_operations SET kind = 'other' WHERE session_id = ?1 AND kind = 'confirm_expired_wait_close'"),
+        ("receipt order", "UPDATE broker_delivery_owner_operations SET sequence = (SELECT max(sequence) + 1 FROM broker_delivery_owner_operations)
+            WHERE session_id = ?1 AND kind = 'confirm_expired_wait_close'"),
+    ] {
+        let tx = db.transaction().unwrap();
+        assert!(tx.execute(sql, args).unwrap() > 0, "{label}");
+        assert!(!wait_expired(&tx, child).unwrap(), "{label}");
+    }
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn expiry_answers_saturated_reader_times_out_without_admission() {
+    use fleet_store::{Store, StoreConfig};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(
+        tmp.path().join("store.sqlite"),
+        StoreConfig {
+            read_pool_size: 1,
+            ..StoreConfig::default()
+        },
+    )
+    .unwrap();
+    let (leased, ready) = tokio::sync::oneshot::channel();
+    let (release, hold) = std::sync::mpsc::channel();
+    let occupied = store.clone();
+    let reader = tokio::spawn(async move {
+        occupied
+            .read(move |_| {
+                leased.send(()).unwrap();
+                hold.recv_timeout(WAIT).unwrap();
+                Ok(())
+            })
+            .await
+            .unwrap();
+    });
+    tokio::time::timeout(WAIT, ready).await.unwrap().unwrap();
+    tokio::time::pause();
+    let child = SessionId::new();
+    {
+        let request = crate::sessions::check_wait_expiry(&store, child);
+        tokio::pin!(request);
+        assert!(futures::poll!(request.as_mut()).is_pending());
+        tokio::time::advance(Duration::from_millis(4_999)).await;
+        assert!(futures::poll!(request.as_mut()).is_pending());
+        tokio::time::advance(Duration::from_millis(2)).await;
+        let std::task::Poll::Ready(Err(error)) = futures::poll!(request.as_mut()) else {
+            panic!("the request must refuse after five seconds");
+        };
+        assert_eq!(error.code, fleet_protocol::error::ErrorCode::Unavailable);
+        assert!(error.not_sent);
+        let error = super::error::ToolError::from(error);
+        assert!(error.retryable);
+        assert_eq!(
+            error.message,
+            "could not check whether the wait expired. Retry the request."
+        );
+    }
+    tokio::time::resume();
+    release.send(()).unwrap();
+    tokio::time::timeout(WAIT, async {
+        reader.await.unwrap();
+        crate::sessions::check_wait_expiry(&store, child)
+            .await
+            .unwrap();
+        store.close().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn expiry_gate_person_send_returns_before_readers_release_and_undoes_wake() {
+    use fleet_protocol::{
+        RequestBody,
+        error::ErrorCode,
+        request::{SendOptions, SendTurnIfBusy},
+    };
+    use fleet_store::broker_delivery::owner_snapshot;
+    use tokio::sync::oneshot;
+
+    let rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let root = rig.root().await;
+    let child = start_background(&rig, root).await;
+    let inner = rig.inner();
+    let store = &inner.deps.store;
+    let predecessor = store
+        .read(move |conn| owner_snapshot(conn, child))
+        .await
+        .unwrap()
+        .unwrap();
+    let (claimed, proceed) = inner.gates.person_wake_claimed.arm(child);
+    let mut ctx = RequestCtx::internal();
+    ctx.caller = crate::ctx::Caller::Person;
+    let request = rig.kernel.handle(
+        &ctx,
+        RequestBody::SendTurn {
+            session: child,
+            input: TurnInput::text("continue while the readers are busy"),
+            options: SendOptions::default(),
+            if_busy: SendTurnIfBusy::Queue,
+            source_label: None,
+        },
+    );
+    tokio::pin!(request);
+    tokio::select! {
+        claimed = tokio::time::timeout(WAIT, claimed) => claimed.unwrap().unwrap(),
+        result = &mut request => panic!("send finished before its wake claim: {result:?}"),
+    }
+    let current = store
+        .read(move |conn| owner_snapshot(conn, child))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(current.key.reservation, predecessor.key.reservation);
+    assert!(current.key.reservation.is_some());
+
+    let mut readers = Vec::new();
+    for _ in 0..fleet_store::StoreConfig::default().read_pool_size {
+        let (leased, ready) = oneshot::channel();
+        let (release, hold) = std::sync::mpsc::channel();
+        let store = store.clone();
+        let reader = tokio::spawn(async move {
+            store
+                .read(move |_| {
+                    leased.send(()).unwrap();
+                    let _ = hold.recv_timeout(WAIT);
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        });
+        readers.push((release, reader));
+        tokio::time::timeout(WAIT, ready).await.unwrap().unwrap();
+    }
+
+    tokio::time::pause();
+    proceed.send(()).unwrap();
+    assert!(futures::poll!(request.as_mut()).is_pending());
+    tokio::time::advance(Duration::from_millis(4_999)).await;
+    assert!(futures::poll!(request.as_mut()).is_pending());
+    tokio::time::advance(Duration::from_millis(2)).await;
+    let std::task::Poll::Ready(Err(error)) = futures::poll!(request.as_mut()) else {
+        panic!("the send must return after the five-second proof check while readers stay held");
+    };
+    tokio::time::resume();
+    assert_eq!(error.code, ErrorCode::Unavailable);
+    assert!(error.not_sent);
+    assert_eq!(
+        error.message,
+        "could not check whether the wait expired. Retry the request."
+    );
+    assert!(inner.state.lock().runs[&child].reservation.is_some());
+    for (release, reader) in readers {
+        release.send(()).unwrap();
+        reader.await.unwrap();
+    }
+    wait_for("the wake slot is released", || async {
+        inner.state.lock().runs[&child]
+            .reservation
+            .is_none()
+            .then_some(())
+    })
+    .await;
+    let restored = store
+        .read(move |conn| owner_snapshot(conn, child))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(restored.key.reservation, predecessor.key.reservation);
+    assert_eq!(restored.phase, predecessor.phase);
+    assert_eq!(
+        inner.state.lock().runs[&child].owned_wait.unwrap().key,
+        restored.key
+    );
+    assert!(
+        !rig.user_texts(child)
+            .await
+            .iter()
+            .any(|text| text == "continue while the readers are busy")
+    );
+    rig.kernel.shutdown().await;
+}
+
+async fn mark_expiry_gate_interruption(
+    rig: &Rig,
+    child: SessionId,
+) -> Box<fleet_core::model::Interruption> {
+    use fleet_core::model::{Interruption, InterruptionCause};
+
+    let mut row = rig.kernel.sessions.get(child).await.unwrap();
+    let interruption = Box::new(Interruption {
+        at: Timestamp::now(),
+        cause: InterruptionCause::Crash,
+        mid_turn: true,
+        cancelled_approvals: 0,
+        continued: false,
+        resume_error: None,
+        limit: None,
+    });
+    row.interrupted = Some(interruption.clone());
+    rig.inner()
+        .deps
+        .store
+        .write(fleet_store::WriteCmd::UpsertSession(row))
+        .await
+        .unwrap();
+    interruption
+}
+
+#[tokio::test]
+async fn expiry_gate_resume_interrupted_refusal_preserves_the_record() {
+    use fleet_protocol::{RequestBody, ResponseBody};
+
+    let rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let root = rig.root().await;
+    let child = seed_receipt_matched_stopped_wait(&rig, root).await;
+    let interruption = mark_expiry_gate_interruption(&rig, child).await;
+    let mut ctx = RequestCtx::internal();
+    ctx.caller = crate::ctx::Caller::Person;
+    for continue_turns in [false, true] {
+        let response = rig
+            .kernel
+            .handle(
+                &ctx,
+                RequestBody::ResumeInterrupted {
+                    sessions: vec![child],
+                    all: false,
+                    continue_turns,
+                    cause: None,
+                },
+            )
+            .await
+            .unwrap();
+        let ResponseBody::InterruptedOutcome(outcome) = response else {
+            panic!("expected an interruption recovery result: {response:?}");
+        };
+        assert_eq!(outcome.failed.len(), 1);
+        assert_eq!(outcome.failed[0].session, child);
+        assert_eq!(outcome.failed[0].reason, EXPIRED_ANSWER);
+        assert_eq!(
+            rig.kernel
+                .sessions
+                .get(child)
+                .await
+                .unwrap()
+                .interrupted
+                .as_ref(),
+            Some(&interruption)
+        );
+    }
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn expiry_gate_resume_interrupted_broker_read_failure_preserves_the_record() {
+    expiry_gate_restart_proof_read_failure(false).await;
+}
+
+#[tokio::test]
+async fn expiry_gate_resume_interrupted_dispatch_read_failure_preserves_the_record() {
+    expiry_gate_restart_proof_read_failure(true).await;
+}
+
+async fn expiry_gate_restart_proof_read_failure(dispatch: bool) {
+    use fleet_protocol::{RequestBody, ResponseBody};
+
+    let rig = Rig::new().await;
+    let root = rig.root().await;
+    let child = seed_stopped_wait(&rig, root, false).await;
+    let interruption = mark_expiry_gate_interruption(&rig, child).await;
+    let mut ctx = RequestCtx::internal();
+    ctx.caller = crate::ctx::Caller::Person;
+    let inner = rig.inner();
+    let gate = if dispatch {
+        &inner.gates.resume_sending
+    } else {
+        &inner.gates.message
+    };
+    let (reached, proceed) = gate.arm(child);
+    let request = rig.kernel.handle(
+        &ctx,
+        RequestBody::ResumeInterrupted {
+            sessions: vec![child],
+            all: false,
+            continue_turns: true,
+            cause: None,
+        },
+    );
+    tokio::pin!(request);
+    tokio::select! {
+        reached = tokio::time::timeout(WAIT, reached) => reached.unwrap().unwrap(),
+        result = &mut request => panic!("recovery finished before its proof check: {result:?}"),
+    }
+    crate::sessions::FAIL_WAIT_EXPIRY_READ.arm(child);
+    proceed.send(()).unwrap();
+    let response = tokio::time::timeout(WAIT, request).await.unwrap().unwrap();
+    let ResponseBody::InterruptedOutcome(outcome) = response else {
+        panic!("expected an interruption recovery result: {response:?}");
+    };
+    assert_eq!(outcome.failed.len(), 1);
+    assert_eq!(outcome.failed[0].session, child);
+    assert_eq!(
+        outcome.failed[0].reason,
+        "could not check whether the wait expired. Retry the request."
+    );
+    assert_eq!(
+        rig.kernel.sessions.get(child).await.unwrap().interrupted,
+        Some(interruption)
+    );
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn expiry_answers_refusal_preserves_root_and_descendant_interruptions() {
+    use fleet_core::model::{Interruption, InterruptionCause};
+
+    let rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let root = rig.root().await;
+    let child = seed_receipt_matched_stopped_wait(&rig, root).await;
+    let sessions = &rig.kernel.sessions;
+    let mut row = sessions.get(child).await.unwrap();
+    let interruption = Box::new(Interruption {
+        at: Timestamp::now(),
+        cause: InterruptionCause::Crash,
+        mid_turn: false,
+        cancelled_approvals: 0,
+        continued: false,
+        resume_error: None,
+        limit: None,
+    });
+    row.interrupted = Some(interruption.clone());
+    rig.inner()
+        .deps
+        .store
+        .write(fleet_store::WriteCmd::UpsertSession(row))
+        .await
+        .unwrap();
+    let mut ctx = RequestCtx::internal();
+    ctx.caller = crate::ctx::Caller::Person;
+    assert_eq!(
+        sessions
+            .resume(&ctx, child, StopScope::Session)
+            .await
+            .unwrap_err()
+            .message,
+        EXPIRED_ANSWER
+    );
+    assert_eq!(
+        sessions.get(child).await.unwrap().interrupted,
+        Some(interruption.clone())
+    );
+    let outcome = sessions.resume(&ctx, root, StopScope::Tree).await.unwrap();
+    assert_eq!(outcome.refused.len(), 1);
+    assert_eq!(outcome.refused[0].session, child);
+    assert_eq!(outcome.refused[0].reason, EXPIRED_ANSWER);
+    assert_eq!(
+        sessions.get(child).await.unwrap().interrupted,
+        Some(interruption)
+    );
+    rig.kernel.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

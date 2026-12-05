@@ -140,7 +140,11 @@ impl Inner {
             .map_err(|_| ToolError::read_unavailable("the delegate's session state"))?;
         #[cfg(test)]
         self.gates.message.pause(child).await;
+        if restart.is_none() {
+            self.check_message_reach(caller, &processes, child).await?;
+        }
         if let Some(row) = &row {
+            crate::sessions::check_wait_expiry(&self.deps.store, child).await?;
             match &row.state {
                 SessionState::Stopped => {
                     return Err(ToolError::conflict(STOPPED_DELEGATE));
@@ -152,13 +156,6 @@ impl Inner {
                 }
                 _ => {}
             }
-        }
-        // Restart continuations are daemon automation, not a session caller's
-        // message. Only tool-originated messages are bounded by caller reach.
-        if restart.is_none() {
-            self.check_message_reach(caller, &processes, child)
-                .await
-                .map_err(ToolError::from)?;
         }
         // A new model or effort is checked and stored before the message is
         // accepted, so the turn that message starts (now, or when a slot

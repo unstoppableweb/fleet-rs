@@ -1078,7 +1078,10 @@ impl SessionManager {
                             })
                         }
                         .await;
-                        if let Err(error) = &result {
+                        if let Err(error) = &result
+                            && error.unsent_cause
+                                != Some(crate::error::UnsentCause::WaitExpiryCheck)
+                        {
                             let _ = env
                                 .edit_row(
                                     id,

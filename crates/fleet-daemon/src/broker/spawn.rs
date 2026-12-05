@@ -1677,6 +1677,7 @@ impl Inner {
         if let Some(restart) = restart {
             if let Err(error) = &sent
                 && error.message != crate::sessions::USAGE_STOP_SUPERSEDED
+                && error.unsent_cause != Some(crate::error::UnsentCause::WaitExpiryCheck)
             {
                 let _ = self
                     .sessions

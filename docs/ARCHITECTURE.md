@@ -8865,6 +8865,11 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     the next turn start or session close; the row still reports only live tasks.
     Expiry stops the session and fails the generation with
     `background_wait_timeout`, through the same exactly-once settlement path.
+    A committed live expiry or a settled timeout with a matching close receipt
+    prevents resume, send, and parent follow-up. The request tells the caller to
+    start a new delegate. If the check fails, the request tells the caller to retry.
+    A proof refusal does not change the interruption record. If the proof check
+    refuses a person send, the send does not wait for wake restoration.
     Timers are cancelled on settlement and reject stale generation/wait epochs.
     Stopping the delegate can end it sooner; interrupt still applies to a running
     follow-up turn. Only Claude currently reports background tasks (§7); Codex
