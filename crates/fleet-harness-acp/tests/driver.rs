@@ -4646,6 +4646,114 @@ async fn ask_is_refused_when_the_agent_is_stuck_in_a_permissive_mode() {
     driver.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn held_enqueue_checks_withdrawal_alone() {
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let mut agent = log_agent("mock", &log)
+        .env("MOCK_MODES", "1")
+        .env("MOCK_MODELS", "1");
+    agent.require_model = true;
+    let (driver, _sup) = driver(vec![agent]);
+    let mut spec = resuming_fast("mock");
+    spec.permission_mode = PermissionMode::FullAccess;
+    let (session, mut stream) = open_spec(&driver, spec).await.unwrap();
+    while !matches!(recv(&mut stream).await, HarnessEvent::Capabilities(_)) {}
+    let admitted = session.held_settings().unwrap();
+    assert_eq!(admitted.withdrawal, None);
+    let edit = session.begin_mode_edit(PermissionMode::Plan).unwrap();
+    session.end_mode_edit(edit);
+    let live = session.held_settings().unwrap();
+    assert_eq!(
+        live,
+        fleet_core::handoff::HeldSettings {
+            withdrawal: Some(false),
+            ..admitted.clone()
+        }
+    );
+    let mut input = TurnInput::text("withdrawal");
+    input.meta.set_held_settings(admitted);
+    assert!(matches!(
+        session.start_turn(TurnId::new(), input.clone()).await,
+        Err(HarnessError::AuthorityChanged)
+    ));
+    assert!(!log_text(&log).contains("prompt "));
+    input.meta.set_held_settings(live);
+    session.start_turn(TurnId::new(), input).await.unwrap();
+    until_turn_end(&mut stream).await;
+    wait_for_log(&log, "withdrawal").await;
+    driver.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn applied_mode_change_keeps_edit_ids_consecutive() {
+    let (driver, _sup) = driver(vec![mock("mock").env("MOCK_MODES", "1")]);
+    let (session, mut stream) = open(&driver, "mock").await;
+    let before = session.begin_mode_edit(PermissionMode::Plan).unwrap();
+    session
+        .set_permission_mode_for(PermissionMode::Plan, Some(before))
+        .await
+        .unwrap();
+    while recv(&mut stream).await != HarnessEvent::PermissionMode(PermissionMode::Plan) {}
+    let after = session.begin_mode_edit(PermissionMode::Plan).unwrap();
+    assert_eq!(after.0, before.0 + 1);
+    session.end_mode_edit(after);
+    driver.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reported_mode_needs_no_second_native_request() {
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let mut agent = log_agent("mock", &log)
+        .env("MOCK_MODES", "1")
+        .env("MOCK_START_MODE", "plan")
+        .env("MOCK_SWITCH_TO", "acceptEdits");
+    let (reported, report) = tokio::sync::oneshot::channel();
+    let (resume, paused) = std::sync::mpsc::channel();
+    let barrier = std::sync::Mutex::new(Some((reported, paused)));
+    agent.mode_report_gate = Some(Arc::new(move || {
+        if let Some((reported, paused)) = barrier.lock().unwrap().take() {
+            reported.send(()).unwrap();
+            let _ = tokio::task::block_in_place(|| paused.recv_timeout(WAIT));
+        }
+    }));
+    let (planned, plan) = tokio::sync::oneshot::channel();
+    let planned = std::sync::Mutex::new(Some(planned));
+    agent.mode_edit_planned_gate = Some(Arc::new(move || {
+        if let Some(planned) = planned.lock().unwrap().take() {
+            planned.send(()).unwrap();
+        }
+    }));
+    let (driver, _sup) = driver(vec![agent]);
+    let mut spec = spec("mock");
+    spec.permission_mode = PermissionMode::Plan;
+    let (session, mut stream) = open_spec(&driver, spec).await.unwrap();
+    let requests = || {
+        log_text(&log)
+            .lines()
+            .filter(|line| line.starts_with("set_mode "))
+            .count()
+    };
+    let before = requests();
+    session
+        .start_turn(TurnId::new(), TurnInput::text("modeswitch"))
+        .await
+        .unwrap();
+    tokio::time::timeout(WAIT, report).await.unwrap().unwrap();
+    let edit = session.set_permission_mode(PermissionMode::AcceptEdits);
+    let release = async {
+        tokio::time::timeout(WAIT, plan).await.unwrap().unwrap();
+        resume.send(()).unwrap();
+    };
+    tokio::join!(edit, release).0.unwrap();
+    until_turn_end(&mut stream).await;
+    assert_eq!(
+        requests() - before,
+        0,
+        "native mode requests after the report"
+    );
+    driver.shutdown().await;
+}
+
 /// SPI: no escalation to `FullAccess` unless created with it; mode changes
 /// are reported through `HarnessEvent::PermissionMode`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -151,6 +151,7 @@ async fn serve_inner(shared: Arc<Shared>, stream: UnixStream, id: u64, _guard: C
     let understands = Understands {
         shapes: accepted.hello.approval_shapes(),
         queued_turn_replies: accepted.hello.understands(feature::QUEUED_TURN_REPLIES),
+        held_turn_replies: accepted.hello.understands(feature::HELD_TURN_REPLIES),
         compact_thread_reply: accepted.hello.understands(feature::SESSION_COMPACT_THREAD),
         turn_outcomes: accepted.hello.understands(feature::TURN_OUTCOMES),
         lifecycle: accepted.hello.understands(feature::SESSION_LIFECYCLE),
@@ -471,6 +472,7 @@ impl Conn {
             conn: self.id,
             client: self.client.clone(),
             queued_turn_replies: self.understands.queued_turn_replies,
+            held_turn_replies: self.understands.held_turn_replies,
             compact_thread_reply: self.understands.compact_thread_reply,
             meta,
             cancel: self.cancel.child_token(),

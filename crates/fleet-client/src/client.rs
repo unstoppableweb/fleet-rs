@@ -8,7 +8,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use fleet_core::SessionId;
 use fleet_core::build_id::BuildMatch;
-use fleet_protocol::handshake::RemoteProof;
+use fleet_protocol::handshake::{RemoteProof, feature};
 use fleet_protocol::response::SessionCreateReceipt;
 use fleet_protocol::{
     Auth, ClientCodec, ClientMessage, Codec, CreateSession, Cursor, DaemonInfo, Epoch,
@@ -135,6 +135,7 @@ struct Core {
     shared: Arc<Shared>,
     out: mpsc::Sender<Bytes>,
     welcome: Welcome,
+    held_turn_replies: bool,
     build_id: compact_str::CompactString,
     codec: Codec,
     subscription_queue: usize,
@@ -269,10 +270,13 @@ impl Client {
             codec = ?options.codec,
             "connected to fleetd"
         );
+        let held_reply = feature::HELD_TURN_REPLIES;
         Ok(Self {
             core: Arc::new(Core {
                 shared,
                 out,
+                held_turn_replies: welcome.manifest.has_feature(held_reply)
+                    && options.features.iter().any(|name| name == held_reply),
                 welcome,
                 build_id: options.build_id.clone(),
                 codec: options.codec,
@@ -382,9 +386,21 @@ impl Client {
 
     /// [`Client::request`] with metadata (idempotency key, deadline, trace
     /// id).
-    pub async fn request_with(&self, meta: RequestMeta, body: RequestBody) -> Result<ResponseBody> {
+    pub async fn request_with(
+        &self,
+        mut meta: RequestMeta,
+        body: RequestBody,
+    ) -> Result<ResponseBody> {
         self.check_request(&body)?;
         meta.validate().map_err(ClientError::Daemon)?;
+        if matches!(&body, RequestBody::SendTurn { .. })
+            && meta.hold_if_busy
+            && !self.core.held_turn_replies
+        {
+            meta.hold_if_busy = false;
+            let fallback = meta.delegate_fallback_key.take();
+            meta.idempotency_key = meta.idempotency_key.or(fallback);
+        }
         self.limited(body.method(), self.call(meta, body)).await
     }
 

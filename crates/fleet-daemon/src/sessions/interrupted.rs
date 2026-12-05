@@ -272,7 +272,7 @@ impl Env {
             .reopen_interrupted(id, at, false, (ctx, origin), guard.as_ref())
             .await?;
         self.check_recovery_harness(&reopened.session, Some(reopened.live))?;
-        let turn = self
+        let (turn, _) = self
             .send_turn_inner(
                 id,
                 TurnInput::generated_text(

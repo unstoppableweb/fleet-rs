@@ -244,6 +244,8 @@ pub(crate) struct Inner {
     pub(crate) gates: Gates,
     #[cfg(feature = "test-support")]
     reopen_load_pause: crate::sessions::TestPause,
+    #[cfg(feature = "test-support")]
+    notice_claim_gate: tokio::sync::RwLock<()>,
     #[cfg(test)]
     background_wait_limit: Mutex<std::time::Duration>,
 }
@@ -819,6 +821,21 @@ impl Broker {
         &self.inner.reopen_load_pause
     }
 
+    #[cfg(feature = "test-support")]
+    pub async fn pause_notice_claim_for_test(&self) -> tokio::sync::RwLockWriteGuard<'_, ()> {
+        self.inner.notice_claim_gate.write().await
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn has_pending_report_for_test(&self, parent: SessionId) -> bool {
+        self.inner
+            .state
+            .lock()
+            .notices
+            .get(&parent)
+            .is_some_and(|batch| !batch.is_empty() && !batch.delivering)
+    }
+
     /// Creates the broker and, if delegation is enabled, registers its hooks
     /// with `sessions`. Call [`Broker::start`] once afterwards.
     #[must_use]
@@ -857,6 +874,8 @@ impl Broker {
             gates: Gates::default(),
             #[cfg(feature = "test-support")]
             reopen_load_pause: crate::sessions::TestPause::default(),
+            #[cfg(feature = "test-support")]
+            notice_claim_gate: tokio::sync::RwLock::default(),
             #[cfg(test)]
             background_wait_limit: Mutex::new(settle::BACKGROUND_WAIT_LIMIT),
         });

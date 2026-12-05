@@ -111,6 +111,7 @@ pub(super) struct Understands {
     /// `feature::APPROVAL_PLAN`).
     pub(super) shapes: ApprovalShapes,
     pub(super) queued_turn_replies: bool,
+    pub(super) held_turn_replies: bool,
     pub(super) compact_thread_reply: bool,
     /// Turn-end and notice transcript rows (`feature::TURN_OUTCOMES`).
     pub(super) turn_outcomes: bool,

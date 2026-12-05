@@ -157,6 +157,7 @@ pub enum CompactResult {
 pub enum TurnSubmission {
     /// The adapter accepted the turn or steer.
     Started(TurnId),
+    Held(TurnId),
     /// The request is in the tree's slot queue and has not started a turn.
     Queued {
         /// The turn ID reserved for this send.
@@ -1565,8 +1566,14 @@ impl Client {
         source_label: Option<CompactString>,
     ) -> Result<TurnSubmission> {
         self.check_attachments(&input, "send_turn")?;
-        meta.idempotency_key
-            .get_or_insert_with(|| TurnId::new().to_string().into());
+        let hold = meta.hold_if_busy && meta.idempotency_key.is_none();
+        if hold {
+            meta.delegate_fallback_key
+                .get_or_insert_with(|| TurnId::new().to_string().into());
+        } else {
+            meta.idempotency_key
+                .get_or_insert_with(|| TurnId::new().to_string().into());
+        }
         let body = RequestBody::SendTurn {
             session,
             input,
@@ -1576,6 +1583,7 @@ impl Client {
         };
         match self.request_with(meta, body).await? {
             ResponseBody::TurnStarted { turn } => Ok(TurnSubmission::Started(turn)),
+            ResponseBody::TurnHeld { turn, .. } if hold => Ok(TurnSubmission::Held(turn)),
             ResponseBody::TurnQueued {
                 turn,
                 queue_position,

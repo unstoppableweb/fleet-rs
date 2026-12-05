@@ -232,6 +232,7 @@ pub struct Reopen {
 pub enum TurnFrom {
     /// A person's message (`Provenance::Human`).
     Person,
+    HeldPerson,
     /// Another agent's message (`Provenance::Agent`): a peer's
     /// `fleet_send_message`, or a delegate's follow-up from its parent.
     Agent {
@@ -259,6 +260,7 @@ impl std::fmt::Debug for TurnRider {
 
 /// A turn input ready to send.
 pub struct PreparedTurn {
+    pub refused_for_reports: bool,
     /// The input, with held input prepended.
     pub input: TurnInput,
     /// Present when held input was prepended.
@@ -273,7 +275,7 @@ impl std::fmt::Debug for PreparedTurn {
             .field("input", &self.input)
             .field("claimed", &self.claim.is_some())
             .field("riders", &self.riders.len())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -283,6 +285,7 @@ impl PreparedTurn {
     pub fn unchanged(input: TurnInput) -> Self {
         Self {
             input,
+            refused_for_reports: false,
             claim: None,
             riders: Vec::new(),
         }

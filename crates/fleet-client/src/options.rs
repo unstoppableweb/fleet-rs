@@ -162,6 +162,16 @@ impl ConnectOptions {
         self
     }
 
+    /// Opts in to held replies when an individual send requests one.
+    #[must_use]
+    pub fn held_turn_replies(mut self) -> Self {
+        let held_reply = feature::HELD_TURN_REPLIES;
+        if !self.features.iter().any(|name| name == held_reply) {
+            self.features.push(held_reply.into());
+        }
+        self
+    }
+
     /// Sets the codec this client sends with.
     #[must_use]
     pub const fn codec(mut self, codec: Codec) -> Self {

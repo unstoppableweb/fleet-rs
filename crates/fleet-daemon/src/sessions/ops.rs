@@ -347,6 +347,7 @@ pub(super) fn check_state(
 /// How [`Env::send_turn_inner`] starts its turn, beyond the input and options.
 #[derive(Default)]
 pub(super) struct TurnPlan {
+    pub(super) hold_if_busy: bool,
     pub(super) interactive_person: bool,
     /// Re-evaluated before every attempt, including a cold resume's first turn.
     pub(super) guard: Option<SendGuard>,
@@ -422,7 +423,7 @@ impl Env {
         request: OpenRequest<'_>,
         options: Option<&SendOptions>,
         mut plan: TurnPlan,
-    ) -> ServiceResult<TurnId> {
+    ) -> ServiceResult<(TurnId, bool)> {
         let restart_continuation = plan.restart_continuation;
         let continuation = options.is_some() && plan.dispatch_fence.is_some();
         self.check_open().map_err(ServiceError::not_sent)?;
@@ -465,6 +466,7 @@ impl Env {
                                     Command::StartTurn(Box::new(StartTurnCmd {
                                         turn,
                                         input: input.clone(),
+                                        hold_if_busy: plan.hold_if_busy,
                                         provenance: provenance.clone(),
                                         origin: request.origin,
                                         options: options.cloned(),
@@ -553,7 +555,8 @@ impl Env {
                         continue;
                     }
                     match sent {
-                        Ok(StartTurnOutcome::Started(turn)) => return Ok(turn),
+                        Ok(StartTurnOutcome::Started(turn)) => return Ok((turn, false)),
+                        Ok(StartTurnOutcome::Held(turn)) => return Ok((turn, true)),
                         Err(CallError::Rejected(e)) => return Err(e),
                         Err(CallError::Busy(e)) | Ok(StartTurnOutcome::RetryAfterUnsentEnd(e)) => {
                             return Err(e.not_sent());
@@ -691,7 +694,8 @@ impl Env {
                             request,
                             (options, plan),
                         ))
-                        .await;
+                        .await
+                        .map(|turn| (turn, false));
                     }
                     // Someone claimed it between the lookup and the claim.
                 }
@@ -793,10 +797,11 @@ impl Env {
         id: SessionId,
         input: TurnInput,
         provenance: &Provenance,
-        top_level: bool,
+        (top_level, held_dispatch): (bool, bool),
         ceiling: PermissionMode,
     ) -> PreparedTurn {
         let from = match provenance {
+            Provenance::Human if held_dispatch => TurnFrom::HeldPerson,
             Provenance::Human => TurnFrom::Person,
             Provenance::Agent { .. } => TurnFrom::Agent { top_level },
             _ => return PreparedTurn::unchanged(input),
@@ -1052,7 +1057,8 @@ impl Env {
         let prepared = if plan.held_first() {
             self.prepare_restart_turn(id, input, ceiling)
         } else {
-            self.prepare_turn(id, input, &provenance, session.parent.is_none(), ceiling)
+            let receiver = (session.parent.is_none(), false);
+            self.prepare_turn(id, input, &provenance, receiver, ceiling)
         };
         plan.riders.extend(prepared.riders);
         let turn = plan.turn.unwrap_or_default();

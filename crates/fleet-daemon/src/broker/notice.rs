@@ -230,6 +230,8 @@ impl Inner {
                 let busy_codex =
                     inner.delivery.get().is_some() && inner.sessions.in_busy_codex(parent);
                 let (deadline, fallback_only) = {
+                    #[cfg(feature = "test-support")]
+                    let _notice_claim = inner.notice_claim_gate.read().await;
                     let mut st = inner.state.lock();
                     let limits = inner.limits();
                     let eligible = inner.notice_wake_eligible(&st, parent);
@@ -329,6 +331,8 @@ impl Inner {
     pub(super) async fn try_deliver(self: &Arc<Self>, parent: SessionId) {
         let limits = self.limits();
         let life = {
+            #[cfg(feature = "test-support")]
+            let _notice_claim = self.notice_claim_gate.read().await;
             let mut st = self.state.lock();
             if st.report_scan_held(parent) {
                 return;
@@ -1355,6 +1359,12 @@ impl Inner {
             let limits = self.limits();
             let (entries, life) = match st.notices.get_mut(&session) {
                 Some(n) if takes_notices && !n.is_empty() && !n.delivering => {
+                    if matches!(from, TurnFrom::HeldPerson) && self.delivery.get().is_some() {
+                        return PreparedTurn {
+                            refused_for_reports: true,
+                            ..PreparedTurn::unchanged(input)
+                        };
+                    }
                     n.delivering = true;
                     (n.take_for_delivery(limits.notice_quiet), Some(n.life))
                 }
@@ -1432,7 +1442,7 @@ impl Inner {
             })
             .collect();
         let own = match from {
-            TurnFrom::Person => InputOrigin::Person,
+            TurnFrom::Person | TurnFrom::HeldPerson => InputOrigin::Person,
             TurnFrom::Agent { .. } => InputOrigin::Fleet,
         };
         let mut own_origins = input.meta.origins().to_vec();
@@ -1445,6 +1455,7 @@ impl Inner {
         prepared.meta.prepend_authorship(starts.into_iter());
         prepared.meta.set_origins(origins);
         PreparedTurn {
+            refused_for_reports: false,
             input: prepared,
             riders,
             claim: Some(Box::new(Claim {

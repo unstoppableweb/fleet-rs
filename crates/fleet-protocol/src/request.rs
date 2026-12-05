@@ -63,13 +63,23 @@ pub struct RequestMeta {
     /// At most [`MAX_TRACE_ID_LEN`] bytes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trace_id: Option<CompactString>,
+    /// Accept a held reply for this send.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub hold_if_busy: bool,
+    /// Use this key only on the delegate send path.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delegate_fallback_key: Option<CompactString>,
 }
 
 impl RequestMeta {
     /// Whether no metadata is set (such metadata is not serialized).
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.idempotency_key.is_none() && self.deadline_ms.is_none() && self.trace_id.is_none()
+        self.idempotency_key.is_none()
+            && self.deadline_ms.is_none()
+            && self.trace_id.is_none()
+            && !self.hold_if_busy
+            && self.delegate_fallback_key.is_none()
     }
 
     /// Metadata carrying only an idempotency key.
@@ -92,6 +102,11 @@ impl RequestMeta {
             (
                 "idempotency_key",
                 &self.idempotency_key,
+                MAX_IDEMPOTENCY_KEY_LEN,
+            ),
+            (
+                "delegate_fallback_key",
+                &self.delegate_fallback_key,
                 MAX_IDEMPOTENCY_KEY_LEN,
             ),
             ("trace_id", &self.trace_id, MAX_TRACE_ID_LEN),
@@ -133,6 +148,8 @@ impl Request {
                 idempotency_key: None,
                 deadline_ms: None,
                 trace_id: None,
+                hold_if_busy: false,
+                delegate_fallback_key: None,
             },
         }
     }
