@@ -7,7 +7,7 @@
 //! it (resume, park, stop) first *claim* the index slot so they cannot race
 //! each other or an actor start.
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use crate::attachments::{InitialCopies, Resolved};
@@ -393,9 +393,11 @@ impl TurnPlan {
 
 async fn check_live_admission(reach: &Reach, caller: &Caller, live: &Live) -> ServiceResult<()> {
     let auth = reach.authority(caller).await;
-    let applied = live.settings.lock().mode;
-    let turn = *live.turn_mode.lock();
-    let ceiling = super::settings::Autonomy::of(applied, applied, turn).ceiling;
+    let ceiling = {
+        let settings = live.settings.lock();
+        let turn = *live.turn_mode.lock();
+        super::settings::Autonomy::of(settings.mode, settings.mode, turn).ceiling
+    };
     Reach::check_target_mode(&auth, live.id, ceiling)
 }
 
@@ -2414,14 +2416,18 @@ impl Env {
         policy: ClosePolicy,
         ancestor: bool,
         tree_stop: Option<Arc<super::tree::TreeStop>>,
-        mut admission: Option<(&Reach, &Caller)>,
+        admission: Option<(&Reach, &Caller)>,
     ) -> ServiceResult<()> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(40);
+        let mut admitted = Weak::<Live>::new();
         for _ in 0..MAX_ATTEMPTS {
             match self.index.get(id) {
                 Some(Slot::Live(live)) => {
-                    if let Some((reach, caller)) = admission.take() {
+                    if let Some((reach, caller)) = admission
+                        && !std::ptr::eq(admitted.as_ptr(), Arc::as_ptr(&live))
+                    {
                         check_live_admission(reach, caller, &live).await?;
+                        admitted = Arc::downgrade(&live);
                     }
                     let acp = live.row.lock().harness.kind == HarnessKind::Acp;
                     let in_progress = || {
