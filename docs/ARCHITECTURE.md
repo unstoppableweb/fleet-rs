@@ -1578,6 +1578,7 @@ daemon restart without a persisted counter or deleted-child records.
     If the send cannot start, Fleet posts a notice. If pending delegate reports
     prevent the send, Fleet refuses the message without changing when those
     reports can run.
+    If Fleet refuses the oldest held message, it refuses all messages held behind it and posts one notice for each message.
   - *Missed delegate reports.* A reopening call loads a bounded page of
     committed unread reports before it returns (the `session_resumed` hook
     is awaited on the request's task) and holds it for the session's next turn

@@ -897,6 +897,8 @@ preset: its model guard refuses a steer). For the others, interrupt or wait.
 Without `--wait`, a held send to a top-level Antigravity session prints an acceptance message, or `status: "held"` and the turn ID in JSON.
 Fleet sends a held message when its turn can start. If the turn cannot start,
 Fleet posts a notice.
+If Fleet refuses the oldest held message, it refuses all messages held behind it
+and posts one notice for each message. To send a refused message, send it again.
 A key, `--attach`, `--if-state`, `--if-busy reject`, non-text input, a deadline,
 an agent caller, or MCP prevents holding.
 
@@ -1985,7 +1987,7 @@ Always stop the daemon you started.
 - `session set --model/--effort/--speed` and plugin changes are for the *next* turn, not the
   running one; `--mode` applies at once where the agent can switch in place.
 - A stopped session that can resume is resumed by a `send`; one that cannot is refused with
-  the reason. A running one refuses a `send` (not queued). `close` hides,
+  the reason. A running session refuses a `send` unless the send qualifies for a hold. `close` hides,
   `stop` ends the agent.
 - `stop` without `--tree` leaves delegates running; `session tree` shows them.
 - `--home` is a global flag (anywhere on the line). A child process that inherits

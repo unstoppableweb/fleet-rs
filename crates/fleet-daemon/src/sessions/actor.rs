@@ -1369,7 +1369,7 @@ pub(super) struct Actor {
     pending_turn: Option<(TurnId, Provenance)>,
     held_input: Option<Box<held_input::Queue>>,
     held_start: Option<(held_input::Charge, super::settings::Applied)>,
-    held_active: Option<TurnId>,
+    accepted_start: Option<(TurnId, bool)>,
     prior_last_turn: Option<LastTurn>,
     dispatch_hold: Option<(TurnId, super::source_use::SourceHold)>,
     history_checkpoint: Option<TurnId>,
@@ -1651,7 +1651,7 @@ impl Actor {
             pending_turn: None,
             held_input: None,
             held_start: None,
-            held_active: None,
+            accepted_start: None,
             prior_last_turn: None,
             installed_reservation: actor_owner
                 .filter(|owner| owner.reservation.is_some())
@@ -2236,12 +2236,16 @@ impl Actor {
             && super::settings::Applied::wanted(&row) == *self.live.settings.lock()
     }
 
+    fn started_turn_for_hold(&self) -> Option<TurnId> {
+        self.turn.as_ref().map(|turn| turn.id).or_else(|| {
+            self.accepted_start
+                .map(|(turn, _)| turn)
+                .filter(|turn| self.has_turn(*turn))
+        })
+    }
+
     fn hold_predecessor(&self, input: &TurnInput) -> Option<TurnId> {
-        let turn = self
-            .turn
-            .as_ref()
-            .map(|turn| turn.id)
-            .or_else(|| self.pending_turn.as_ref().map(|(turn, _)| *turn))?;
+        let turn = self.started_turn_for_hold()?;
         (self.provider_turn.is_none_or(|provider| provider == turn)
             && !self.env.is_closing()
             && self.can_receive_held_input(false)
@@ -3282,9 +3286,6 @@ impl Actor {
                 )
             };
             if prepared.refused_for_reports {
-                if let Some(queue) = &mut self.held_input {
-                    queue.predecessor = None;
-                }
                 return Err(CallError::Busy(self.busy_send()));
             }
             additions.riders.extend(prepared.riders);
@@ -3656,6 +3657,30 @@ impl Actor {
     /// same way, and the adapter checks the authority epoch again where it
     /// commits either.
     async fn start_turn_as(
+        &mut self,
+        turn: TurnId,
+        input: TurnInput,
+        provenance: Provenance,
+        gates: (Option<Timestamp>, Option<crate::reach::SendGuard>),
+        additions: TurnAdditions,
+        dispatch: Dispatch,
+    ) -> Result<(), StartFailed> {
+        let result = self
+            .start_turn_decision(turn, input, provenance, gates, additions, dispatch)
+            .await;
+        if self.held_start.is_none()
+            && self
+                .held_input
+                .as_ref()
+                .is_some_and(|queue| queue.waits_for(turn))
+            && self.started_turn_for_hold() != Some(turn)
+        {
+            Box::pin(self.finish_held_input(false, None)).await;
+        }
+        result
+    }
+
+    async fn start_turn_decision(
         &mut self,
         turn: TurnId,
         mut input: TurnInput,
@@ -4399,6 +4424,7 @@ impl Actor {
                 self.prior_last_turn = self.live.row.lock().last_turn.take();
             }
             self.pending_turn = Some((turn, provenance.clone()));
+            self.accepted_start = None;
             #[cfg(feature = "test-support")]
             self.env.dispatch_pause.pause(self.id).await;
             // Fleet's own record of this input, under the id the harness's
@@ -4530,9 +4556,7 @@ impl Actor {
             };
             let error = match result {
                 Ok(()) => {
-                    if self.held_start.take().is_some() {
-                        self.held_active = Some(turn);
-                    }
+                    self.accepted_start = Some((turn, self.held_start.take().is_some()));
                     if matches!(dispatch, Dispatch::Compact { .. }) && self.held_input.is_some() {
                         Box::pin(self.finish_held_input(false, None)).await;
                     }
@@ -4609,13 +4633,6 @@ impl Actor {
                     },
                 });
                 self.restore_failed_start();
-                if reports_committed
-                    && matches!(provenance, Provenance::DelegateNotice { .. })
-                    && let Some(queue) = &self.held_input
-                    && queue.predecessor.is_none()
-                {
-                    Box::pin(self.finish_held_input(false, None)).await;
-                }
                 return Err(StartFailed {
                     error: error.into(),
                     outcome,
@@ -9224,7 +9241,7 @@ impl Actor {
         if self.owned_turn.is_some() && !self.owns_committed_turn(turn)
             || (self.held_input.is_some()
                 || self.held_start.is_some()
-                || self.held_active.is_some())
+                || self.accepted_start.is_some_and(|(_, held)| held))
                 && self.is_busy()
                 && !self.has_turn(turn)
                 && self.history_checkpoint != Some(turn)
@@ -9498,8 +9515,11 @@ impl Actor {
             outcome
         };
         if known && !compacting {
-            if self.held_active == Some(turn) {
-                self.held_active = None;
+            if self
+                .accepted_start
+                .is_some_and(|(started, _)| started == turn)
+            {
+                self.accepted_start = None;
             }
             self.note_held_input_end(
                 turn,

@@ -63,9 +63,15 @@ struct Entry {
 }
 
 pub(super) struct Queue {
-    pub(super) predecessor: Option<TurnId>,
+    predecessor: TurnId,
     completed: Option<bool>,
     entries: VecDeque<Entry>,
+}
+
+impl Queue {
+    pub(super) fn waits_for(&self, turn: TurnId) -> bool {
+        self.predecessor == turn && self.completed.is_none()
+    }
 }
 
 impl Actor {
@@ -83,7 +89,7 @@ impl Actor {
         self.held_input
             .get_or_insert_with(|| {
                 Box::new(Queue {
-                    predecessor: Some(predecessor),
+                    predecessor,
                     completed: None,
                     entries: VecDeque::new(),
                 })
@@ -100,9 +106,7 @@ impl Actor {
 
     pub(super) fn note_held_input_end(&mut self, turn: TurnId, completed: bool) {
         if let Some(queue) = &mut self.held_input
-            && queue
-                .predecessor
-                .is_none_or(|predecessor| predecessor == turn)
+            && queue.waits_for(turn)
         {
             queue.completed.get_or_insert(completed);
         }
@@ -124,7 +128,7 @@ impl Actor {
             return;
         };
         let turn = entry.turn;
-        queue.predecessor = Some(turn);
+        queue.predecessor = turn;
         queue.completed = None;
         self.held_input = (!queue.entries.is_empty()).then_some(queue);
         self.held_start = Some((entry.charge, entry.applied));
@@ -152,9 +156,7 @@ impl Actor {
     }
 
     pub(super) async fn finish_held_input(&mut self, canceled: bool, first: Option<TurnId>) {
-        let queue = self
-            .held_input
-            .take_if(|queue| first.is_none() || queue.predecessor.is_some());
+        let queue = self.held_input.take();
         if queue.is_none() && first.is_none() {
             return;
         }

@@ -2013,6 +2013,9 @@ pub(crate) enum SessionCommand {
     /// prompt unless you use --steer or the send qualifies for holding.
     /// Without --wait, Fleet can hold a person's plain-text send to a busy
     /// top-level Antigravity session.
+    /// If Fleet refuses the oldest held message, it refuses all messages held
+    /// behind it and posts one notice for each message. To send a refused
+    /// message, send it again.
     Send {
         /// Session id.
         session: String,

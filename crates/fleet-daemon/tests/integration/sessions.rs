@@ -4622,11 +4622,21 @@ async fn hold_rig() -> (Rig, Arc<Probe>, SessionId, TurnId) {
 }
 
 async fn hold_rig_with(delegation: bool, probe: Probe) -> (Rig, Arc<Probe>, SessionId, TurnId) {
-    let probe = Arc::new(Probe {
-        acp: true,
-        guarded_settings: true,
-        ..probe
-    });
+    Box::pin(hold_rig_configured(
+        delegation,
+        Probe {
+            guarded_settings: true,
+            ..probe
+        },
+    ))
+    .await
+}
+
+async fn hold_rig_configured(
+    delegation: bool,
+    probe: Probe,
+) -> (Rig, Arc<Probe>, SessionId, TurnId) {
+    let probe = Arc::new(Probe { acp: true, ..probe });
     let drivers = probe_registry(&probe, true).with(Arc::new(FakeDriver::default()));
     let home = TempDir::new().unwrap();
     let cwd = TempDir::new().unwrap();
@@ -4951,17 +4961,35 @@ async fn hold_notice(sub: &mut Subscription, turn: TurnId) -> fleet_core::event:
 }
 
 #[tokio::test]
-async fn pending_report_refuses_only_the_dispatch() {
-    report_before_held_dispatch(false).await;
-}
+async fn pending_report_refuses_the_held_queue_and_still_runs() {
+    use fleet_core::model::DelegationDeliveryState::ReportAccepted;
 
-#[tokio::test]
-async fn report_start_timeout_refuses_waiting_input() {
     let (rig, probe, session, predecessor) = hold_rig().await;
     let mut events = rig.subscribe();
     let refused = hold_turn(&rig, session, TurnInput::text("first")).await;
     let waiting = hold_turn(&rig, session, TurnInput::text("second")).await;
     let notice_claim = rig.kernel.broker.pause_notice_claim_for_test().await;
+    queue_held_test_report(&rig, session).await;
+    hold_end(&probe, session, predecessor, TurnOutcome::Completed).await;
+    hold_notice(&mut events, refused).await;
+    hold_notice(&mut events, waiting).await;
+    drop(notice_claim);
+    let report = wait_for("automatic report turn", || async {
+        (held_test_report_state(&rig, session).await == ReportAccepted
+            && probe.starts.load(Ordering::Relaxed) == 2)
+            .then(|| probe.last_start.lock().unwrap().unwrap())
+    })
+    .await;
+    assert!(![predecessor, refused, waiting].contains(&report));
+    hold_start_event(&probe, session, report).await;
+    hold_end(&probe, session, report, TurnOutcome::Completed).await;
+    rig.wait_state(session, "idle", |state| matches!(state, SessionState::Idle))
+        .await;
+    assert_eq!(probe.starts.load(Ordering::Relaxed), 2);
+    assert_eq!(held_refusals(&rig, session).await, [refused, waiting]);
+}
+
+async fn queue_held_test_report(rig: &Rig, session: SessionId) -> SessionId {
     let child = rig
         .kernel
         .broker
@@ -4980,6 +5008,53 @@ async fn report_start_timeout_refuses_waiting_input() {
             .then_some(())
     })
     .await;
+    let child: serde_json::Value = serde_json::from_str(&child.text).unwrap();
+    serde_json::from_value(child["delegate"].clone()).unwrap()
+}
+
+async fn held_test_report_state(
+    rig: &Rig,
+    session: SessionId,
+) -> fleet_core::model::DelegationDeliveryState {
+    let request = RequestBody::ListDelegationDelivery {
+        parent: session,
+        page: PageRequest::default(),
+    };
+    let ResponseBody::DelegationDelivery(page) =
+        rig.kernel.handle(&hold_person(), request).await.unwrap()
+    else {
+        panic!()
+    };
+    let [report] = page.items.as_slice() else {
+        panic!()
+    };
+    report.outcome
+}
+
+async fn held_refusals(rig: &Rig, session: SessionId) -> Vec<TurnId> {
+    let page = rig
+        .kernel
+        .sessions
+        .transcript(session, PageRequest::default())
+        .await
+        .unwrap();
+    page.items
+        .into_iter()
+        .filter_map(|item| match item.body {
+            ItemBody::Notice(notice) if notice.code == "held_turn_not_sent" => item.turn,
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn report_start_timeout_refuses_waiting_input() {
+    let (rig, probe, session, predecessor) = hold_rig().await;
+    let mut events = rig.subscribe();
+    let refused = hold_turn(&rig, session, TurnInput::text("first")).await;
+    let waiting = hold_turn(&rig, session, TurnInput::text("second")).await;
+    let notice_claim = rig.kernel.broker.pause_notice_claim_for_test().await;
+    queue_held_test_report(&rig, session).await;
     probe.ambiguous_start.store(true, Ordering::Relaxed);
     hold_end(&probe, session, predecessor, TurnOutcome::Completed).await;
     hold_notice(&mut events, refused).await;
@@ -4992,20 +5067,7 @@ async fn report_start_timeout_refuses_waiting_input() {
     assert_eq!(probe.starts.load(Ordering::Relaxed), 2);
 
     let notices = wait_for("refusal for waiting input", || async {
-        let page = rig
-            .kernel
-            .sessions
-            .transcript(session, PageRequest::default())
-            .await
-            .unwrap();
-        let notices = page
-            .items
-            .into_iter()
-            .filter_map(|item| match item.body {
-                ItemBody::Notice(notice) if notice.code == "held_turn_not_sent" => item.turn,
-                _ => None,
-            })
-            .collect::<Vec<_>>();
+        let notices = held_refusals(&rig, session).await;
         notices.contains(&waiting).then_some(notices)
     })
     .await;
@@ -5014,124 +5076,176 @@ async fn report_start_timeout_refuses_waiting_input() {
 }
 
 #[tokio::test]
-async fn compaction_refuses_waiting_input() {
-    report_before_held_dispatch(true).await;
-}
-
-async fn report_before_held_dispatch(compact: bool) {
-    use fleet_core::model::DelegationDeliveryState::{ReportAccepted, ReportUnread};
-    use fleet_protocol::LimitChange;
-    use serde_json::json;
+async fn report_tail_refuses_with_person_held_reports() {
+    use fleet_core::model::DelegationDeliveryState::ReportUnread;
 
     let (rig, probe, session, predecessor) = hold_rig().await;
-    if compact {
-        rig.kernel
-            .handle(
-                &hold_person(),
-                RequestBody::SetLimits {
-                    changes: ["notice_quiet", "notice_cap"]
-                        .into_iter()
-                        .map(|key| LimitChange {
-                            key: key.into(),
-                            value: Some(60_000),
-                        })
-                        .collect(),
-                },
-            )
-            .await
-            .unwrap();
-    }
+    let notice_claim = rig.kernel.broker.pause_notice_claim_for_test().await;
+    let child = queue_held_test_report(&rig, session).await;
+    hold_end(&probe, session, predecessor, TurnOutcome::Completed).await;
+    rig.wait_state(session, "idle", |state| matches!(state, SessionState::Idle))
+        .await;
+    rig.kernel.sessions.park(session).await.unwrap();
+    rig.kernel
+        .sessions
+        .resume(&hold_person(), session, StopScope::Session)
+        .await
+        .unwrap();
+    let peer = rig
+        .kernel
+        .sessions
+        .send_turn_as_guarded(
+            &RequestCtx::internal(),
+            session,
+            TurnInput::text("go"),
+            Provenance::Agent { from: child },
+            None,
+        )
+        .await
+        .unwrap();
+    hold_start_event(&probe, session, peer).await;
+    assert_eq!(held_test_report_state(&rig, session).await, ReportUnread);
     let refused = hold_turn(&rig, session, TurnInput::text("first")).await;
     let waiting = hold_turn(&rig, session, TurnInput::text("second")).await;
-    let host = rig.kernel.broker.tool_host(session);
-    let child = host
-        .call(
-            fleet_harness::ToolCallCtx::default(),
-            "fleet_delegate",
-            json!({"harness": "fake", "worktree": "none", "prompt": "go"}),
-        )
-        .await;
-    assert!(!child.is_error, "{}", child.text);
-    wait_for("pending report", || async {
-        rig.kernel
-            .broker
-            .has_pending_report_for_test(session)
-            .then_some(())
+    let mut events = rig.subscribe();
+    hold_end(&probe, session, peer, TurnOutcome::Completed).await;
+    hold_notice(&mut events, refused).await;
+    drop(notice_claim);
+    assert_eq!(held_test_report_state(&rig, session).await, ReportUnread);
+    assert_eq!(probe.starts.load(Ordering::Relaxed), 2);
+    hold_notice(&mut events, waiting).await;
+    let notices = wait_for("refusal for waiting input", || async {
+        let notices = held_refusals(&rig, session).await;
+        notices.contains(&waiting).then_some(notices)
     })
     .await;
-    let report_state = || async {
-        let request = RequestBody::ListDelegationDelivery {
-            parent: session,
-            page: PageRequest::default(),
-        };
-        let ResponseBody::DelegationDelivery(page) =
-            rig.kernel.handle(&hold_person(), request).await.unwrap()
-        else {
-            panic!()
-        };
-        let [report] = page.items.as_slice() else {
-            panic!()
-        };
-        report.outcome
-    };
-    assert_eq!(report_state().await, ReportUnread);
+    assert_eq!(notices, [refused, waiting]);
+}
+
+#[tokio::test]
+async fn report_tail_refuses_when_the_verdict_write_fails() {
+    use fleet_core::model::DelegationDeliveryState::ReportAccepted;
+
+    let (rig, probe, session, predecessor) = hold_rig_configured(true, Probe::default()).await;
+    let mut events = rig.subscribe();
+    let refused = hold_turn(&rig, session, TurnInput::text("first")).await;
+    let waiting = hold_turn(&rig, session, TurnInput::text("second")).await;
+    let notice_claim = rig.kernel.broker.pause_notice_claim_for_test().await;
+    queue_held_test_report(&rig, session).await;
     hold_end(&probe, session, predecessor, TurnOutcome::Completed).await;
-    let notices = || async {
-        let page = rig
-            .kernel
-            .sessions
-            .transcript(session, PageRequest::default())
-            .await
-            .unwrap();
-        page.items.into_iter().filter_map(|item| {
-            matches!(&item.body, ItemBody::Notice(notice) if notice.code == "held_turn_not_sent")
-                .then_some(item.turn)
-        }).collect::<Vec<_>>()
-    };
-    wait_for("dispatch result", || async {
-        (probe.starts.load(Ordering::Relaxed) != 1 || !notices().await.is_empty()).then_some(())
-    })
-    .await;
-    assert_eq!(notices().await, [Some(refused)]);
-
-    if compact {
-        assert_eq!(probe.starts.load(Ordering::Relaxed), 1);
-        assert!(rig.kernel.broker.has_pending_report_for_test(session));
-        assert_eq!(report_state().await, ReportUnread);
-        let (turn, queued) = rig
-            .kernel
-            .sessions
-            .compact(session, hold_compact())
-            .await
-            .unwrap();
-        assert!(!queued);
-        hold_start_event(&probe, session, turn).await;
-        hold_end(&probe, session, turn, TurnOutcome::Completed).await;
-        assert_eq!(notices().await, [Some(refused), Some(waiting)]);
-        assert_eq!(probe.starts.load(Ordering::Relaxed), 1);
-        return;
-    }
-
+    hold_notice(&mut events, refused).await;
+    rusqlite::Connection::open(Paths::new(rig.home.path()).db)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER reject_verdict BEFORE UPDATE ON broker_delivery_turn_owners
+         WHEN OLD.phase = 'submitting' AND NEW.phase = 'idle'
+         BEGIN SELECT RAISE(FAIL, 'verdict write refused'); END;",
+        )
+        .unwrap();
+    probe.ambiguous_start.store(true, Ordering::Relaxed);
+    drop(notice_claim);
     let report = wait_for("automatic report turn", || async {
-        (report_state().await == ReportAccepted && probe.starts.load(Ordering::Relaxed) >= 2)
+        (held_test_report_state(&rig, session).await == ReportAccepted
+            && probe.starts.load(Ordering::Relaxed) == 2)
             .then(|| probe.last_start.lock().unwrap().unwrap())
     })
     .await;
-    assert_eq!(probe.starts.load(Ordering::Relaxed), 2);
-    assert_ne!(report, refused);
-    assert_ne!(report, waiting);
-    hold_start_event(&probe, session, report).await;
-    hold_end(&probe, session, report, TurnOutcome::Completed).await;
-    wait_for("second dispatch", || async {
-        (probe.starts.load(Ordering::Relaxed) == 3).then_some(())
-    })
+    assert!(![predecessor, refused, waiting].contains(&report));
+    let result = hold_send(
+        &rig,
+        hold_person(),
+        hold_request(session, TurnInput::text("go")),
+        true,
+    )
     .await;
-    assert_eq!(*probe.last_start.lock().unwrap(), Some(waiting));
-    hold_start_event(&probe, session, waiting).await;
-    hold_end(&probe, session, waiting, TurnOutcome::Completed).await;
+    let phase: String = rig
+        .kernel
+        .deps
+        .store
+        .read(move |conn| {
+            Ok(conn.query_row(
+                "SELECT phase FROM broker_delivery_turn_owners WHERE session_id = ?1",
+                [session.as_bytes()],
+                |row| row.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(phase, "submitting");
+    assert_eq!(probe.starts.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        (
+            held_refusals(&rig, session).await,
+            result.map_err(|(error, _)| error.code)
+        ),
+        (vec![refused, waiting], Err(ErrorCode::Conflict)),
+    );
+}
+
+#[tokio::test]
+async fn report_tail_refuses_when_the_person_start_is_unknown() {
+    use fleet_core::model::DelegationDeliveryState::ReportAccepted;
+
+    let (rig, probe, session, predecessor) = hold_rig().await;
+    let mut events = rig.subscribe();
+    let refused = hold_turn(&rig, session, TurnInput::text("first")).await;
+    let waiting = hold_turn(&rig, session, TurnInput::text("second")).await;
+    let notice_claim = rig.kernel.broker.pause_notice_claim_for_test().await;
+    queue_held_test_report(&rig, session).await;
+    hold_end(&probe, session, predecessor, TurnOutcome::Completed).await;
+    hold_notice(&mut events, refused).await;
+    probe.ambiguous_start.store(true, Ordering::Relaxed);
+    let error = rig
+        .kernel
+        .sessions
+        .send_turn(&hold_person(), session, TurnInput::text("go"))
+        .await
+        .unwrap_err();
+    assert!(!error.not_sent);
+    drop(notice_claim);
+    assert_eq!(held_test_report_state(&rig, session).await, ReportAccepted);
     rig.wait_state(session, "idle", |state| matches!(state, SessionState::Idle))
         .await;
-    assert_eq!(notices().await, [Some(refused)]);
+    let person = probe.last_start.lock().unwrap().unwrap();
+    assert!(![predecessor, refused, waiting].contains(&person));
+    assert_eq!(probe.starts.load(Ordering::Relaxed), 2);
+    assert_eq!(held_refusals(&rig, session).await, [refused, waiting]);
+}
+
+#[tokio::test]
+async fn compaction_refuses_waiting_input() {
+    let (rig, probe, session, predecessor) = hold_rig().await;
+    let mut events = rig.subscribe();
+    let waiting = hold_turn(&rig, session, TurnInput::text("go")).await;
+    let (_, queued) = rig
+        .kernel
+        .sessions
+        .compact(session, hold_compact())
+        .await
+        .unwrap();
+    assert!(queued);
+    hold_end(&probe, session, predecessor, TurnOutcome::Completed).await;
+    hold_notice(&mut events, waiting).await;
+    assert_eq!(probe.compact_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(probe.starts.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn held_queue_advances_without_reports() {
+    let (rig, probe, session, predecessor) = hold_rig().await;
+    let first = hold_turn(&rig, session, TurnInput::text("first")).await;
+    let second = hold_turn(&rig, session, TurnInput::text("second")).await;
+    hold_end(&probe, session, predecessor, TurnOutcome::Completed).await;
+    for (turn, count) in [(first, 2), (second, 3)] {
+        wait_for("dispatch", || async {
+            (probe.starts.load(Ordering::Relaxed) == count).then_some(())
+        })
+        .await;
+        assert_eq!(*probe.last_start.lock().unwrap(), Some(turn));
+        hold_start_event(&probe, session, turn).await;
+        hold_end(&probe, session, turn, TurnOutcome::Completed).await;
+    }
+    assert_eq!(held_refusals(&rig, session).await, Vec::<TurnId>::new());
 }
 
 fn hold_compact() -> CompactRequest {
