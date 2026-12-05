@@ -765,6 +765,201 @@ async fn a_refused_turn_undoes_its_copies_and_keeps_its_uploads() {
     assert!(staged.path.exists());
 }
 
+fn mark_old(path: &Path) {
+    std::fs::File::open(path)
+        .unwrap()
+        .set_modified(std::time::SystemTime::UNIX_EPOCH)
+        .unwrap();
+}
+
+async fn staged_file(
+    store: &fleet_daemon::attachments::Attachments,
+    id: SessionId,
+    name: &str,
+    byte: u8,
+) -> PathBuf {
+    store.stage(id, name.into(), vec![byte]).await.unwrap().path
+}
+
+#[tokio::test]
+async fn cleanup_keeps_the_later_entry() {
+    let root = TempDir::new().unwrap();
+    let mut store = fleet_daemon::attachments::Attachments::new(&Paths::new(root.path()));
+    let id = SessionId::new();
+    let note = store.stage(id, "note".into(), vec![1]).await.unwrap().path;
+    mark_old(&note);
+    store.set_claim_hook(|path, checked| {
+        if checked && path.is_file() {
+            std::fs::rename(path, path.with_file_name("prior")).unwrap();
+            std::fs::write(path, [2]).unwrap();
+        }
+    });
+    store.sweep_for_test(None, |_| true).await;
+    assert_eq!(
+        std::fs::read(store.session_dir(id).parent().unwrap().join("prior")).unwrap(),
+        [1]
+    );
+    assert_eq!(std::fs::read(note).unwrap(), [2]);
+}
+
+#[tokio::test]
+async fn cleanup_keeps_other_names() {
+    let root = TempDir::new().unwrap();
+    let store = fleet_daemon::attachments::Attachments::new(&Paths::new(root.path()));
+    for route in ["stop", "expiry", "orphan"] {
+        let id = SessionId::new();
+        let label = format!(
+            "{}-abc",
+            "a".repeat(fleet_core::attachment::MAX_NAME_BYTES - 5)
+        );
+        let file = staged_file(&store, id, &label, 1).await;
+        let numbered = staged_file(&store, id, &label, 1).await;
+        let dir = store.session_dir(id);
+        let kept = [file.with_file_name("other name"), dir.join("other name")];
+        for path in &kept {
+            std::fs::write(path, [2]).unwrap();
+        }
+        let sent = dir.join("note");
+        std::fs::write(&sent, [3]).unwrap();
+        for path in [&file, &numbered, &kept[0]] {
+            mark_old(path);
+        }
+        if route == "stop" {
+            store.discard_staged(id).await;
+        } else {
+            store
+                .sweep_for_test(None, move |candidate| candidate != id || route == "expiry")
+                .await;
+        }
+        for path in kept {
+            assert_eq!(std::fs::read(path).unwrap(), [2]);
+        }
+        assert!(!file.exists() && !numbered.exists());
+        assert_eq!(sent.exists(), route != "orphan");
+    }
+}
+
+#[tokio::test]
+async fn cleanup_keeps_the_redirected_session() {
+    let root = TempDir::new().unwrap();
+    let store = fleet_daemon::attachments::Attachments::new(&Paths::new(root.path()));
+    let outside = TempDir::new().unwrap();
+    let id = SessionId::new();
+    store.stage(id, "note".into(), vec![1]).await.unwrap();
+    let session = store.session_dir(id);
+    let saved = session.with_file_name("previous");
+    std::fs::rename(&session, &saved).unwrap();
+    let staged = outside.path().join("staged");
+    std::fs::create_dir(&staged).unwrap();
+    std::fs::write(staged.join("note"), [2]).unwrap();
+    std::os::unix::fs::symlink(outside.path(), &session).unwrap();
+    store.discard_staged(id).await;
+    assert_eq!(std::fs::read(saved.join("staged/note")).unwrap(), [1]);
+    assert_eq!(std::fs::read(staged.join("note")).unwrap(), [2]);
+}
+
+#[tokio::test]
+async fn cleanup_contract_stop() {
+    let root = TempDir::new().unwrap();
+    let store = fleet_daemon::attachments::Attachments::new(&Paths::new(root.path()));
+    let id = SessionId::new();
+    store.discard_staged(id).await;
+    assert!(!store.session_dir(id).exists());
+    let staged = store.stage(id, "note".into(), vec![1]).await.unwrap();
+    store.discard_staged(id).await;
+    assert!(!staged.path.exists());
+    let staged = store.stage(id, "note".into(), vec![2]).await.unwrap();
+    let extra = staged.path.with_file_name("other");
+    std::fs::create_dir(&extra).unwrap();
+    std::fs::write(extra.join("sample"), [3]).unwrap();
+    store.discard_staged(id).await;
+    assert_eq!(std::fs::read(extra.join("sample")).unwrap(), [3]);
+}
+
+#[tokio::test]
+async fn cleanup_contract_expiry() {
+    let root = TempDir::new().unwrap();
+    let store = fleet_daemon::attachments::Attachments::new(&Paths::new(root.path()));
+    let regular = SessionId::new();
+    let changed = SessionId::new();
+    let old = staged_file(&store, regular, "old", 1).await;
+    let fresh = staged_file(&store, regular, "new", 2).await;
+    let selected = staged_file(&store, changed, "old", 3).await;
+    let replacement = store.session_dir(changed).join("other");
+    std::fs::create_dir(&replacement).unwrap();
+    std::fs::write(replacement.join("old"), [4]).unwrap();
+    for path in [&old, &selected, &replacement.join("old")] {
+        mark_old(path);
+    }
+    let staged = selected.parent().unwrap().to_owned();
+    store
+        .sweep_for_test(None, move |id| {
+            if id == changed {
+                std::fs::rename(&staged, staged.with_file_name("previous")).unwrap();
+                std::fs::rename(&replacement, &staged).unwrap();
+            }
+            true
+        })
+        .await;
+    assert!(!old.exists());
+    assert_eq!(std::fs::read(fresh).unwrap(), [2]);
+    assert_eq!(std::fs::read(selected).unwrap(), [4]);
+    assert_eq!(
+        std::fs::read(store.session_dir(changed).join("previous/old")).unwrap(),
+        [3]
+    );
+}
+
+#[tokio::test]
+async fn cleanup_contract_session_snapshot() {
+    check_cleanup_snapshot(false).await;
+}
+
+#[tokio::test]
+async fn cleanup_contract_root_snapshot() {
+    check_cleanup_snapshot(true).await;
+}
+
+async fn check_cleanup_snapshot(replace_root: bool) {
+    let root = TempDir::new().unwrap();
+    let store = fleet_daemon::attachments::Attachments::new(&Paths::new(root.path()));
+    let held = SessionId::new();
+    let id = SessionId::new();
+    let waiting = staged_file(&store, held, "open", 1).await;
+    let note = store.stage(id, "note".into(), vec![2]).await.unwrap().path;
+    let session = store.session_dir(id).canonicalize().unwrap();
+    let observed = if replace_root {
+        session.parent().unwrap().to_owned()
+    } else {
+        session
+    };
+    let saved = observed.with_file_name("previous");
+    let original = saved.join(note.strip_prefix(&observed).unwrap());
+    let waiting = if replace_root {
+        saved.join(waiting.strip_prefix(&observed).unwrap())
+    } else {
+        waiting
+    };
+    let replacement = note.clone();
+    let count = store
+        .sweep_for_test(Some(held), move |candidate| {
+            assert_eq!(candidate, id);
+            std::fs::rename(&observed, &saved).unwrap();
+            std::fs::create_dir_all(replacement.parent().unwrap()).unwrap();
+            std::fs::write(&replacement, [3]).unwrap();
+            false
+        })
+        .await;
+    assert_eq!(count, 0);
+    assert_eq!(std::fs::read(&note).unwrap(), [3]);
+    assert_eq!(std::fs::read(original).unwrap(), [2]);
+    assert_eq!(std::fs::read(waiting).unwrap(), [1]);
+    if !replace_root {
+        assert_eq!(store.sweep_for_test(Some(held), |_| false).await, 1);
+        assert!(!note.exists());
+    }
+}
+
 #[tokio::test]
 async fn stopping_discards_unsent_uploads_but_keeps_sent_files() {
     let r = rig().await;

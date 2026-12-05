@@ -1669,9 +1669,12 @@ daemon restart without a persisted counter or deleted-child records.
   reference checks as a later turn, before the provider opens. Fleet checks
   the Linux filesystem of the open descriptor before reading attachment bytes.
   Fleet prepares stored files relative to the receiving session’s open attachment
-  directory. Claude and ACP read inline images from the descriptor carried with
-  the turn. They refuse the send if the session or the stored file no longer
-  matches. Only a verified copy can use path delivery instead of inline delivery.
+  directory. Claude and ACP sessions read an inline image from the bytes that Fleet prepared.
+  They use the descriptor carried with the turn and refuse the send if the session
+  or the stored file no longer matches. Only a verified copy can use path delivery
+  instead of inline delivery. Codex has no byte input, so a Codex session receives
+  an image attachment by file path. A file that is swapped after the check can be read.
+  This is a known limit. Revisit it when Codex accepts image bytes.
   Fleet accepts known data filesystems. It refuses process, device, kernel
   and unidentified filesystems. Supported data filesystems include eCryptfs,
   vboxsf, virtiofs and 9p. A refused filesystem type is reported without a path.
@@ -1718,8 +1721,8 @@ daemon restart without a persisted counter or deleted-child records.
   Canopy's safe name (lower-cased stem, runs of other characters as `-`,
   extension kept, `-2`, `-3` on a clash, exclusive create), then appends it to
   `content` as a `Resource{uri: file://<copy>, attachment: {name, kind,
-  mime, size}}` and empties the list. The agent reads fleet's stable copy,
-  never the person's file. Refused with `InvalidRequest` and the reason,
+  mime, size}}` and empties the list. Fleet gives the agent the prepared copy
+  or its path, not the person's source path. Refused with `InvalidRequest` and the reason,
   nothing left behind: a relative path, a folder or other non-regular file
   (links are followed once, like Canopy's `copyFile`), a file over 32 MiB,
   more than 10 files or 64 MiB in one message, anything inside `$FLEET_HOME`
