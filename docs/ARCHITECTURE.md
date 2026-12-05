@@ -8623,6 +8623,7 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   The daemon checks an agent's authority when it admits an interrupt, stop,
   or park request for one live session. The target ceiling must be within the
   caller floor. The check uses applied state.
+  The check reads the caller that the daemon authenticates for the connection.
   A caller with conflicting session evidence is checked with the plan floor.
   A caller that the daemon authenticates as a session is checked, whether or
   not the daemon knows its harness.

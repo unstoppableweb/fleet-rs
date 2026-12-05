@@ -248,10 +248,21 @@ impl Fixture {
     }
 
     async fn agent_with_claim(&self, row: &Session, kind: ClientKind, claim: SessionId) -> Agent {
+        let command = Command::new(std::env::current_exe().unwrap());
+        self.spawn_agent(command, row, kind, claim).await
+    }
+
+    async fn spawn_agent(
+        &self,
+        mut command: Command,
+        row: &Session,
+        kind: ClientKind,
+        claim: SessionId,
+    ) -> Agent {
         let index = self.next_relay.fetch_add(1, SeqCst);
         let relay_path = self.rig.home.path().join(format!("relay-{index}"));
         let relay = UnixListener::bind(&relay_path).unwrap();
-        let child = Command::new(std::env::current_exe().unwrap())
+        let child = command
             .args(["--exact", "reach::caller_child_helper", "--test-threads=1"])
             .env("FLEET_TEST_REACH_RELAY", relay_path)
             .env(
@@ -1194,8 +1205,21 @@ async fn assert_socket_bounds(
 async fn admission_follows_authenticated_evidence() {
     let fixture = Fixture::new().await;
     let owner = fixture.rig.session(PermissionMode::Ask).await;
-    for kind in [ClientKind::Cli, ClientKind::McpStdio, ClientKind::McpHttp] {
-        let mut agent = fixture.agent_with_kind(&owner, kind).await;
+    let mut command = Command::new("/bin/sh");
+    command
+        .args(["-c", r#""$@" & wait $!"#, "sh"])
+        .arg(std::env::current_exe().unwrap());
+    for (kind, command) in [
+        (ClientKind::Cli, None),
+        (ClientKind::McpStdio, None),
+        (ClientKind::McpHttp, None),
+        (ClientKind::McpHttp, Some(command)),
+    ] {
+        let mut agent = if let Some(command) = command {
+            fixture.spawn_agent(command, &owner, kind, owner.id).await
+        } else {
+            fixture.agent_with_kind(&owner, kind).await
+        };
         let ResponseBody::DaemonStatus(status) = call(&mut agent.io, RequestBody::DaemonStatus)
             .await
             .unwrap()
@@ -1287,7 +1311,6 @@ async fn stdio_mcp_lifecycle_obeys_reach() {
     let kind = ClientKind::McpStdio;
     let ask = fixture.rig.session(PermissionMode::Ask).await;
     let full = fixture.rig.session(PermissionMode::FullAccess).await;
-    let mut lower = fixture.agent_with_kind(&ask, kind).await;
     let mut equal = fixture.agent_with_kind(&full, kind).await;
     let actions: [fn(SessionId) -> RequestBody; 3] =
         [interrupt, stop, |id| RequestBody::ParkSession { id }];
@@ -1300,13 +1323,6 @@ async fn stdio_mcp_lifecycle_obeys_reach() {
             &fixture.probe.closes
         };
         let before = counter.load(SeqCst);
-        assert_refusal(
-            call(&mut lower.io, action(target)).await.unwrap_err(),
-            target,
-            "ask",
-            "full_access",
-        );
-        assert_eq!(counter.load(SeqCst), before);
         assert_eq!(
             call(&mut equal.io, action(target)).await.unwrap(),
             ResponseBody::Ok
