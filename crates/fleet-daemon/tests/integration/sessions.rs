@@ -5613,7 +5613,12 @@ async fn held_mode_edit(change: HeldModeChange) {
                     fi ;;
                 *'"session/prompt"'*'"first"'*)
                     : > "$1/first"
-                    (wait_file "$1/finish"; respond "$id" '{"stopReason":"end_turn"}') & ;;
+                    (
+                        tries=0
+                        while [ ! -f "$1/finish" ] && [ "$tries" -lt 3000 ]; do /bin/sleep 0.01; tries=$((tries + 1)); done
+                        [ "$tries" -lt 3000 ] || exit 0
+                        respond "$id" '{"stopReason":"end_turn"}'
+                    ) & ;;
                 *'"session/prompt"'*)
                     printf '%s' "$mode" > "$1/second"
                     respond "$id" '{"stopReason":"end_turn"}' ;;
