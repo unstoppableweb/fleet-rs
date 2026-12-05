@@ -65,7 +65,7 @@ had to reopen. The session posts a `handoff_checkpoint_pending` notice.
 After confirmed exit, a failed transcript write does not postpone the handoff.
 The session posts `handoff_transcript_gap` if the stored transcript may be incomplete.
 
-The daemon checks the caller authority for a direct interrupt, stop, or park request of one live session.
+The daemon checks the caller authority for an interrupt, stop, or park request of one live session, from the direct socket or from the stdio MCP server.
 If this check refuses the request, the request starts no lifecycle work.
 Check the session state before you retry.
 

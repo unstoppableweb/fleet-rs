@@ -411,7 +411,7 @@ Create and change things:
   `confirm: true`.
 - `fleet_import_apply` - import named items from Canopy.
 
-The daemon checks the caller authority for a direct interrupt, stop, or park request of one live session.
+The daemon checks the caller authority for an interrupt, stop, or park request of one live session, from the direct socket or from the stdio MCP server.
 If this check refuses the request, the request starts no lifecycle work.
 Check the session state before you retry.
 

@@ -8613,9 +8613,10 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   labelled `Provenance::Agent { from }`, not as the person: the target's
   open questions and plan stay for the person.
 
-  The daemon checks an agent's authority when it admits a direct socket
-  interrupt, stop, or park request for one live session. The target ceiling
-  must be within the caller floor. The check uses applied state.
+  The daemon checks an agent's authority when it admits an interrupt, stop,
+  or park request for one live session, from a direct socket request or from
+  a bound stdio MCP request. The target ceiling must be within the caller
+  floor. The check uses applied state.
   Other lifecycle routes (tree requests, cold requests, delegate tools, mode
   reports) keep their existing rules.
 

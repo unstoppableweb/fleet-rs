@@ -1301,8 +1301,11 @@ impl Kernel {
         )?;
         let create_and_subscribe = matches!(&body, R::CreateSessionWithTurnAndSubscribe(_));
         let create_with_turn = create_and_subscribe || matches!(&body, R::CreateSessionWithTurn(_));
-        let admission = (direct_socket && matches!(ctx.caller, Caller::Session(_)))
-            .then_some((self.reach.as_ref(), &ctx.caller));
+        let admission = (direct_socket
+            && matches!(&ctx.caller, Caller::Session(caller)
+                if ctx.client.kind != fleet_protocol::ClientKind::McpStdio
+                    || (caller.harness.is_some() && caller.session.is_some())))
+        .then_some((self.reach.as_ref(), &ctx.caller));
         match body {
             body @ (R::GetRemoteControl
             | R::SetRemoteControl { .. }

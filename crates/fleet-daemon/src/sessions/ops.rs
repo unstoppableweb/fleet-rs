@@ -393,7 +393,10 @@ impl TurnPlan {
 
 async fn check_live_admission(reach: &Reach, caller: &Caller, live: &Live) -> ServiceResult<()> {
     let auth = reach.authority(caller).await;
-    Reach::check_target_mode(&auth, live.id, live.autonomy().ceiling)
+    let applied = live.settings.lock().mode;
+    let turn = *live.turn_mode.lock();
+    let ceiling = super::settings::Autonomy::of(applied, applied, turn).ceiling;
+    Reach::check_target_mode(&auth, live.id, ceiling)
 }
 
 impl Env {

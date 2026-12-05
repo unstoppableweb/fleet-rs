@@ -131,6 +131,10 @@ impl HarnessSession for Handle {
         self.inner.interrupt().await
     }
 
+    async fn set_permission_mode(&self, mode: PermissionMode) -> Result<(), HarnessError> {
+        self.inner.set_permission_mode(mode).await
+    }
+
     async fn respond(
         &self,
         request: fleet_core::RequestId,
@@ -234,6 +238,10 @@ impl Fixture {
     }
 
     async fn agent(&self, row: &Session) -> Agent {
+        self.agent_with_kind(row, ClientKind::Cli).await
+    }
+
+    async fn agent_with_kind(&self, row: &Session, kind: ClientKind) -> Agent {
         let index = self.next_relay.fetch_add(1, SeqCst);
         let relay_path = self.rig.home.path().join(format!("relay-{index}"));
         let relay = UnixListener::bind(&relay_path).unwrap();
@@ -262,7 +270,7 @@ impl Fixture {
             .unwrap()
             .unwrap();
         Agent {
-            io: self.authenticate(stream, row.id, ClientKind::Cli).await,
+            io: self.authenticate(stream, row.id, kind).await,
             identity: ProcessIdentity { pid, start_time },
             _binding: binding,
             _child: child,
@@ -585,6 +593,38 @@ async fn direct_entry_uses_applied_bounds() {
         ResponseBody::Ok
     );
     assert_eq!(fixture.probe.interrupts.load(SeqCst), 1);
+
+    let deferred = fixture.rig.session(PermissionMode::Ask).await.id;
+    let row = sessions
+        .update_settings(
+            deferred,
+            fleet_core::Change::Keep,
+            fleet_core::Change::Keep,
+            Some(PermissionMode::FullAccess),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(row.permission_mode, PermissionMode::FullAccess);
+    assert_eq!(
+        sessions.autonomy(deferred, row.permission_mode).floor,
+        PermissionMode::Ask
+    );
+    let lower = fixture.rig.session(PermissionMode::Plan).await;
+    let closes = fixture.probe.closes.load(SeqCst);
+    assert_eq!(
+        call(&mut fixture.agent(&lower).await.io, stop(deferred))
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Unauthorized
+    );
+    assert_eq!(fixture.probe.closes.load(SeqCst), closes);
+    assert_eq!(
+        call(&mut agent.io, stop(deferred)).await.unwrap(),
+        ResponseBody::Ok
+    );
+    assert_eq!(fixture.probe.closes.load(SeqCst), closes + 1);
     fixture.finish().await;
 }
 
@@ -712,7 +752,7 @@ async fn cold_retry(fixture: &Fixture, io: &mut Socket) {
     fixture.probe.journal.store(false, SeqCst);
 }
 
-async fn delegate_stop(fixture: &Fixture, owner: SessionId) {
+async fn delegate_stop(fixture: &Fixture, owner: SessionId, direct: &mut Socket) {
     let host = fixture.rig.kernel.broker.tool_host(owner);
     let spawn = host
         .call(
@@ -724,21 +764,47 @@ async fn delegate_stop(fixture: &Fixture, owner: SessionId) {
     assert!(!spawn.is_error, "{}", spawn.text);
     let reply: serde_json::Value = serde_json::from_str(&spawn.text).unwrap();
     let delegate: SessionId = serde_json::from_value(reply["delegate"].clone()).unwrap();
-    tokio::time::timeout(WAIT, async {
-        while !fixture
-            .rig
-            .kernel
-            .sessions
-            .get(delegate)
-            .await
-            .is_ok_and(|row| row.state == SessionState::Idle)
-        {
+    let sessions = &fixture.rig.kernel.sessions;
+    let child = tokio::time::timeout(WAIT, async {
+        loop {
+            if let Ok(row) = sessions.get(delegate).await
+                && row.state == SessionState::Idle
+            {
+                break row;
+            }
             tokio::task::yield_now().await;
         }
     })
     .await
     .unwrap();
+    sessions
+        .update_settings(
+            owner,
+            fleet_core::Change::Keep,
+            fleet_core::Change::Keep,
+            Some(PermissionMode::Ask),
+            None,
+        )
+        .await
+        .unwrap();
+    let floor = fixture
+        .rig
+        .reach
+        .session_authority(owner)
+        .await
+        .floor
+        .unwrap();
+    let ceiling = sessions.autonomy(delegate, child.permission_mode).ceiling;
+    assert_eq!(floor, PermissionMode::Ask);
+    assert_eq!(ceiling, PermissionMode::FullAccess);
     let closes = fixture.probe.closes.load(SeqCst);
+    assert_refusal(
+        call(direct, stop(delegate)).await.unwrap_err(),
+        delegate,
+        "ask",
+        "full_access",
+    );
+    assert_eq!(fixture.probe.closes.load(SeqCst), closes);
     let out = host
         .call(
             fleet_harness::tools::ToolCallCtx::default(),
@@ -842,12 +908,19 @@ async fn acp_close_controls(fixture: &Fixture, owner: &Session) {
     tokio::time::timeout(WAIT, fixture.probe.close_gate.entered.notified())
         .await
         .unwrap();
+    let sessions = &fixture.rig.kernel.sessions;
+    let waiters = sessions.acp_close_waiters(target).unwrap();
     send(&mut second, stop(target)).await;
-    assert!(
-        tokio::time::timeout(Duration::from_millis(100), result(&mut second))
-            .await
-            .is_err()
-    );
+    tokio::time::timeout(WAIT, async {
+        while sessions
+            .acp_close_waiters(target)
+            .is_none_or(|count| count <= waiters)
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
     fixture.probe.close_gate.release.notify_one();
     let first_error = result(&mut control.io).await.unwrap_err();
     assert_eq!(first_error.code, ErrorCode::Unavailable);
@@ -977,8 +1050,51 @@ async fn excluded_lifecycle_paths_match_main() {
         assert_eq!(fixture.probe.closes.load(SeqCst), closes + 1);
     }
 
-    delegate_stop(&fixture, higher.id).await;
     acp_close_controls(&fixture, &higher).await;
+    delegate_stop(&fixture, higher.id, &mut higher_agent.io).await;
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn stdio_mcp_lifecycle_obeys_reach() {
+    let fixture = Fixture::new().await;
+    let kind = ClientKind::McpStdio;
+    let ask = fixture.rig.session(PermissionMode::Ask).await;
+    let full = fixture.rig.session(PermissionMode::FullAccess).await;
+    let mut lower = fixture.agent_with_kind(&ask, kind).await;
+    let mut equal = fixture.agent_with_kind(&full, kind).await;
+    let actions: [fn(SessionId) -> RequestBody; 3] =
+        [interrupt, stop, |id| RequestBody::ParkSession { id }];
+    for action in actions {
+        let target = fixture.rig.session(PermissionMode::FullAccess).await.id;
+        let counter = if matches!(action(target), RequestBody::Interrupt { .. }) {
+            fixture.run_turn(target).await;
+            &fixture.probe.interrupts
+        } else {
+            &fixture.probe.closes
+        };
+        let before = counter.load(SeqCst);
+        assert_refusal(
+            call(&mut lower.io, action(target)).await.unwrap_err(),
+            target,
+            "ask",
+            "full_access",
+        );
+        assert_eq!(counter.load(SeqCst), before);
+        assert_eq!(
+            call(&mut equal.io, action(target)).await.unwrap(),
+            ResponseBody::Ok
+        );
+        assert_eq!(counter.load(SeqCst), before + 1);
+    }
+    let mut person = fixture.local(ask.id, kind).await;
+    let target = fixture.rig.session(PermissionMode::FullAccess).await.id;
+    let closes = fixture.probe.closes.load(SeqCst);
+    assert_eq!(
+        call(&mut person, stop(target)).await.unwrap(),
+        ResponseBody::Ok
+    );
+    assert_eq!(fixture.probe.closes.load(SeqCst), closes + 1);
     fixture.finish().await;
 }
 

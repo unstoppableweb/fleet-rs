@@ -354,6 +354,16 @@ impl SessionManager {
         &acp::ACP_RETRY_INTENT_COMMITTED
     }
 
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn acp_close_waiters(&self, id: SessionId) -> Option<usize> {
+        let live = self.env.index.live(id)?;
+        live.acp_close
+            .lock()
+            .as_ref()
+            .map(|close| close.result.receiver_count())
+    }
+
     /// Run the same sweep used by the lifecycle supervisor without its timer.
     #[cfg(feature = "test-support")]
     pub async fn sweep_abandoned_acp_for_test(&self) {
