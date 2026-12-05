@@ -12109,6 +12109,9 @@ async fn an_acp_start_keeps_its_reservation_until_delivery_is_known() {
     assert_eq!(error.code, ErrorCode::Timeout);
     assert!(error.not_sent);
     control.person_send(session, "second").await.unwrap();
+    let busy = control.person_send(session, "third").await.unwrap_err();
+    assert_eq!(busy.code, ErrorCode::Conflict);
+    assert!(busy.message.contains("fleet session interrupt"), "{busy}");
     assert_eq!(probe.starts.load(Ordering::Relaxed), 2);
 
     let (rig, probe, session) = acp_delivery_probe(Probe::default()).await;
@@ -12127,7 +12130,9 @@ async fn an_acp_start_keeps_its_reservation_until_delivery_is_known() {
         (Some(ErrorCode::Conflict), 1),
         "new start: {next:?}"
     );
-    assert!(next.unwrap_err().not_sent);
+    let busy = next.unwrap_err();
+    assert!(busy.not_sent);
+    assert_eq!(busy.message, error.message);
 }
 
 #[tokio::test]
@@ -12378,6 +12383,7 @@ async fn an_acp_start_waits_for_its_provider_end() {
     probe.ambiguous_start.store(false, Ordering::Relaxed);
     let error = rig.person_send(session, "second").await.unwrap_err();
     assert_eq!(error.code, ErrorCode::Conflict);
+    assert!(error.message.contains("fleet session interrupt"), "{error}");
     assert_eq!(probe.starts.load(Ordering::Relaxed), 1);
 
     sink.emit_turn_end(turn, TurnOutcome::Completed, None, false)

@@ -252,7 +252,7 @@ Read-only (safe to call freely):
   session whose last turn did not complete it returns that outcome (`failed`, `interrupted`,
   `limit_reached`, with `detail`), not a bare `idle`. A session that is starting with
   nothing to run returns `idle` once it is.
-  After unknown ACP delivery, check the transcript for the turn end before you send again.
+  After unknown ACP delivery, check the transcript for the reply to that prompt before you send again.
 - `fleet_import_scan` - what Canopy holds and what fleet already has (read-only).
 
 PR results come from one daemon-wide poller and are cached for Ready, branched worktrees

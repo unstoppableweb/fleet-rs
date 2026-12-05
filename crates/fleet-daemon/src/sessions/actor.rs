@@ -108,6 +108,7 @@ use fleet_harness::{
     AuthorityEpoch, CloseMode, EventStream, HANDLE_CALL_BUDGET, HarnessError, HarnessEvent,
     LaunchCancellation, ModelReportOrigin, TurnModelEvent,
 };
+use fleet_protocol::error::ACP_PROMPT_DELIVERY_UNKNOWN;
 use fleet_protocol::event::EventBody;
 use fleet_store::broker_delivery::{self, Acceptance, GenerationId, InputTarget, steer};
 use fleet_store::{HistoryMarkerOwner, HistoryWriteFailure, TurnRecord, WriteCmd};
@@ -843,9 +844,6 @@ pub(super) struct Startup {
 }
 
 /// The notice of a create's initial prompt that did not start.
-const ACP_PROMPT_DELIVERY_UNKNOWN: &str =
-    "The provider may have received the prompt. Wait for the turn to end or stop the session.";
-
 pub(super) fn initial_prompt_failed(error: &ServiceError) -> Notice {
     Notice {
         severity: Severity::Warning,
@@ -3491,6 +3489,14 @@ impl Actor {
             return ServiceError::conflict(format!(
                 "receiver_busy: the previous turn's delivery is unknown; stop session {id} or wait for its confirmed end"
             ));
+        }
+        if self.charged_turn().is_none()
+            && let Some((turn, AcpDelivery::Unknown)) = &self.acp_delivery
+            && self.turn.as_ref().is_none_or(|active| {
+                active.id != *turn || !self.live.handle.history_turn_started(*turn)
+            })
+        {
+            return ServiceError::conflict(ACP_PROMPT_DELIVERY_UNKNOWN);
         }
         let hint = if self.caps.steer_mid_turn {
             format!(

@@ -6,6 +6,7 @@ use std::net::SocketAddr;
 
 use fleet_client::ClientError;
 use fleet_protocol::ErrorCode;
+use fleet_protocol::error::ACP_PROMPT_DELIVERY_UNKNOWN;
 
 /// Failures of the MCP servers themselves (not of a single tool call).
 #[derive(Debug, thiserror::Error)]
@@ -76,6 +77,11 @@ fn client_message(error: &ClientError) -> String {
              check that `fleetd` is installed (set FLEETD_BIN) and FLEET_HOME points at the right data root, then retry."
         ),
         ClientError::Daemon(e) => {
+            if matches!(e.code, ErrorCode::Unavailable | ErrorCode::Timeout)
+                && e.message == ACP_PROMPT_DELIVERY_UNKNOWN
+            {
+                return e.to_string();
+            }
             let hint = match e.code {
                 ErrorCode::NotFound => {
                     "Check the id: list valid ones with fleet_projects, fleet_worktrees, fleet_worktree_groups or fleet_sessions."
@@ -166,6 +172,24 @@ mod tests {
             "slow",
         )));
         assert!(e.message().contains("may still have been applied"));
+    }
+
+    #[test]
+    fn an_unknown_prompt_delivery_error_has_no_retry_hint() {
+        let message = "The provider may have received the prompt. Wait for the turn to end or stop the session.";
+        let codes = [ErrorCode::Unavailable, ErrorCode::Timeout];
+        let render = |code, message| {
+            ToolError::from(ClientError::Daemon(ProtoError::new(code, message))).message()
+        };
+        assert!(
+            render(ErrorCode::Unavailable, "temporarily unavailable")
+                .contains("Transient: retry shortly")
+        );
+        assert!(render(ErrorCode::Timeout, "slow").contains("Check state before retrying"));
+        assert_eq!(
+            codes.map(|code| render(code, message)),
+            codes.map(|code| format!("{code:?}: {message}")),
+        );
     }
 
     #[test]

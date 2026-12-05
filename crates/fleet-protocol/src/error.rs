@@ -4,6 +4,9 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+pub const ACP_PROMPT_DELIVERY_UNKNOWN: &str =
+    "The provider may have received the prompt. Wait for the turn to end or stop the session.";
+
 /// Machine-readable error class.
 ///
 /// Forward-compatible: a code this build does not know decodes as
