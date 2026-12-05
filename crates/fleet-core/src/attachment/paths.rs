@@ -67,8 +67,12 @@ pub fn checked_reference(
     fleet_home: &Path,
     checkout: Option<&Path>,
 ) -> io::Result<PathBuf> {
-    let home = std::env::home_dir().ok_or_else(|| io::Error::other("user home unavailable"))?;
-    let real = check_in_home(path, fleet_home, &home, checkout)?;
+    SourceLocation::resolve(path)?
+        .reference(fleet_home, checkout)?
+        .ok_or_else(|| io::ErrorKind::NotFound.into())
+}
+
+fn reference_mount(real: &Path) -> io::Result<()> {
     #[cfg(unix)]
     if ["/dev", "/proc", "/sys"]
         .iter()
@@ -78,7 +82,7 @@ pub fn checked_reference(
     }
     #[cfg(target_os = "macos")]
     {
-        let name = rustix::fs::statfs(&real)?
+        let name = rustix::fs::statfs(real)?
             .f_fstypename
             .map(|byte| byte.to_ne_bytes()[0]);
         if matches!(
@@ -91,13 +95,13 @@ pub fn checked_reference(
     #[cfg(target_os = "linux")]
     {
         use rustix::fs::OFlags;
-        let file = open_without_links(&real, OFlags::PATH)?;
+        let file = open_without_links(real, OFlags::PATH)?;
         if file.metadata()?.file_type().is_symlink() {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         check_filesystem(&file)?;
     }
-    Ok(real)
+    Ok(())
 }
 
 fn check_in_home(
@@ -106,30 +110,109 @@ fn check_in_home(
     home: &Path,
     checkout: Option<&Path>,
 ) -> io::Result<PathBuf> {
-    if !path.is_absolute() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "the path must be absolute",
-        ));
-    }
-    let fleet_home = fleet_home.canonicalize().map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "protected store unavailable",
-        )
-    })?;
-    let (real, missing) = match path.canonicalize() {
-        Ok(real) => (real, None),
-        Err(error) if absent(&error) => {
-            let (base, name) = missing_location(path)?;
-            (name, Some((base, error)))
+    let location = SourceLocation::resolve(path)?;
+    source_policy(&location, fleet_home, home, checkout, None)?;
+    let real = location.existing()?;
+    #[cfg(unix)]
+    check_link_count(&fs::metadata(&real)?)?;
+    Ok(real)
+}
+
+/// A candidate location for attachment source policy.
+#[derive(Debug)]
+pub struct SourceLocation<'a> {
+    original: &'a Path,
+    real: PathBuf,
+    missing: Option<(PathBuf, io::Error)>,
+}
+
+impl<'a> SourceLocation<'a> {
+    /// Resolves a name or its existing prefix.
+    ///
+    /// # Errors
+    /// Returns an error if the location is uncertain.
+    pub fn resolve(path: &'a Path) -> io::Result<Self> {
+        if !path.is_absolute() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the path must be absolute",
+            ));
         }
-        Err(error) => return Err(error),
-    };
+        let (real, missing) = match path.canonicalize() {
+            Ok(real) => (real, None),
+            Err(error) if unresolved(&error) => {
+                let (base, name) =
+                    missing_location(path, is_loop(&error)).map_err(|_| protected())?;
+                (name, Some((base, error)))
+            }
+            Err(error) => return Err(error),
+        };
+        Ok(Self {
+            original: path,
+            real,
+            missing,
+        })
+    }
+
+    /// The candidate for receiving-checkout selection.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.real
+    }
+
+    fn existing(self) -> io::Result<PathBuf> {
+        self.missing.map_or(Ok(self.real), |(_, error)| Err(error))
+    }
+
+    /// Applies source policy for an attachment request.
+    ///
+    /// # Errors
+    /// Returns an error if the source cannot be admitted.
+    pub fn attachment(self, fleet_home: &Path, session: crate::SessionId) -> io::Result<PathBuf> {
+        let home = std::env::home_dir().ok_or_else(protected)?;
+        source_policy(&self, fleet_home, &home, None, Some(session)).map_err(|_| protected())?;
+        self.existing()
+    }
+
+    /// Returns the admitted reference or none for an authorized literal.
+    ///
+    /// # Errors
+    /// Returns an error when source policy refuses the location.
+    pub fn reference(
+        self,
+        fleet_home: &Path,
+        checkout: Option<&Path>,
+    ) -> io::Result<Option<PathBuf>> {
+        let home = std::env::home_dir().ok_or_else(protected)?;
+        source_policy(&self, fleet_home, &home, checkout, None)?;
+        if let Some((base, _)) = &self.missing {
+            reference_mount(base)?;
+            return Ok(None);
+        }
+        #[cfg(unix)]
+        check_link_count(&fs::metadata(&self.real)?)?;
+        reference_mount(&self.real)?;
+        Ok(Some(self.real))
+    }
+}
+
+fn source_policy(
+    location: &SourceLocation<'_>,
+    fleet_home: &Path,
+    home: &Path,
+    checkout: Option<&Path>,
+    session: Option<crate::SessionId>,
+) -> io::Result<()> {
+    let real = &location.real;
+    let fleet_home = fleet_home.canonicalize().map_err(|_| protected())?;
     let own = checkout.is_some_and(|root| {
         root.strip_prefix(fleet_home.join("worktrees"))
             .is_ok_and(|suffix| suffix.components().count() == 2)
             && real.starts_with(root)
+    }) || session.is_some_and(|id| {
+        let dir = fleet_home.join("attachments").join(id.to_string());
+        real.parent()
+            .is_some_and(|parent| parent == dir || parent == dir.join("staged"))
     });
     let default_home = home.join(".fleet");
     let inside_default = own
@@ -187,17 +270,27 @@ fn check_in_home(
         PathBuf::from("/System/Library/Keychains"),
     ]);
     check_against(
-        path,
-        &real,
-        missing.as_ref().map(|(base, _)| base.as_path()),
+        location.original,
+        real,
+        location.missing.as_ref().map(|(base, _)| base.as_path()),
         roots,
-    )?;
-    if let Some((_, error)) = missing {
-        return Err(error);
-    }
+    )
+}
+
+fn unresolved(error: &io::Error) -> bool {
+    absent(error) || error.kind() == io::ErrorKind::InvalidFilename || is_loop(error)
+}
+
+fn is_loop(error: &io::Error) -> bool {
     #[cfg(unix)]
-    check_link_count(&fs::metadata(&real)?)?;
-    Ok(real)
+    {
+        error.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = error;
+        false
+    }
 }
 
 fn absent(error: &io::Error) -> bool {
@@ -214,7 +307,7 @@ fn protected() -> io::Error {
     )
 }
 
-fn missing_location(path: &Path) -> io::Result<(PathBuf, PathBuf)> {
+fn missing_location(path: &Path, self_link: bool) -> io::Result<(PathBuf, PathBuf)> {
     for ancestor in path.ancestors().skip(1) {
         let base = match ancestor.canonicalize() {
             Ok(base) => base,
@@ -228,12 +321,48 @@ fn missing_location(path: &Path) -> io::Result<(PathBuf, PathBuf)> {
         {
             return Err(protected());
         }
-        let first = suffix.components().next().ok_or_else(protected)?;
-        if fs::symlink_metadata(base.join(first)).is_ok_and(|meta| meta.is_symlink()) {
+        let first = suffix
+            .components()
+            .next()
+            .ok_or_else(protected)?
+            .as_os_str();
+        #[cfg(unix)]
+        {
+            use rustix::fs::{AtFlags, FileType, OFlags, readlinkat, statat};
+            match open_without_links(&base, search_flags() | OFlags::DIRECTORY) {
+                Ok(parent) => match statat(&parent, first, AtFlags::SYMLINK_NOFOLLOW) {
+                    Err(rustix::io::Errno::NOENT | rustix::io::Errno::NAMETOOLONG) => (),
+                    Ok(stat)
+                        if self_link
+                            && FileType::from_raw_mode(stat.st_mode) == FileType::Symlink
+                            && readlinkat(&parent, first, Vec::new())?.to_bytes()
+                                == first.as_encoded_bytes() => {}
+                    _ => return Err(protected()),
+                },
+                Err(error) if error.kind() == io::ErrorKind::NotADirectory => {
+                    let parent = open_without_links(
+                        base.parent().ok_or_else(protected)?,
+                        search_flags() | OFlags::DIRECTORY,
+                    )?;
+                    let entry = statat(
+                        parent,
+                        base.file_name().ok_or_else(protected)?,
+                        AtFlags::SYMLINK_NOFOLLOW,
+                    )?;
+                    if FileType::from_raw_mode(entry.st_mode) != FileType::RegularFile {
+                        return Err(protected());
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+            let name = base.join(suffix);
+            return Ok((base, name));
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (first, self_link);
             return Err(protected());
         }
-        let name = base.join(suffix);
-        return Ok((base, name));
     }
     Err(protected())
 }
@@ -263,7 +392,7 @@ fn check_against(
         let protected_root = match fs::canonicalize(&root) {
             Ok(protected) => protected,
             Err(error) if absent(&error) => {
-                if existing.is_some() && real.starts_with(missing_location(&root)?.1) {
+                if existing.is_some() && real.starts_with(missing_location(&root, false)?.1) {
                     return Err(protected());
                 }
                 continue;
@@ -298,17 +427,23 @@ fn identity(meta: &fs::Metadata) -> (u64, u64) {
     (meta.dev(), meta.ino())
 }
 #[cfg(unix)]
-fn open_without_links(path: &Path, leaf: rustix::fs::OFlags) -> io::Result<fs::File> {
-    use rustix::fs::{Mode, OFlags, open, openat};
-    use std::path::Component;
-    let flags = OFlags::NOFOLLOW | OFlags::CLOEXEC;
+fn search_flags() -> rustix::fs::OFlags {
+    use rustix::fs::OFlags;
     #[cfg(target_os = "linux")]
     let search = OFlags::PATH;
     #[cfg(target_os = "macos")]
     let search = OFlags::from_bits_retain(libc::O_SEARCH.cast_unsigned());
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     let search = OFlags::RDONLY;
-    let directory = flags | search | OFlags::DIRECTORY;
+    search
+}
+
+#[cfg(unix)]
+fn open_without_links(path: &Path, leaf: rustix::fs::OFlags) -> io::Result<fs::File> {
+    use rustix::fs::{Mode, OFlags, open, openat};
+    use std::path::Component;
+    let flags = OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let directory = flags | search_flags() | OFlags::DIRECTORY;
     let mut fd = open("/", directory, Mode::empty())?;
     let mut parts = path.components().peekable();
     while let Some(part) = parts.next() {
@@ -491,14 +626,8 @@ pub fn open_regular(path: &Path) -> io::Result<fs::File> {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     let expected = fs::symlink_metadata(path)?;
-    if expected.is_dir() {
-        return Err(io::Error::from(io::ErrorKind::IsADirectory));
-    }
-    if !expected.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "not a regular file",
-        ));
+    if !expected.is_dir() && !expected.is_file() {
+        return Err(protected());
     }
     #[cfg(unix)]
     {
@@ -508,6 +637,12 @@ pub fn open_regular(path: &Path) -> io::Result<fs::File> {
         check_link_count(&opened)?;
         if identity(&opened) != identity(&expected) {
             return Err(io::Error::other("attachment changed before it was opened"));
+        }
+        if opened.is_dir() {
+            return Err(io::ErrorKind::IsADirectory.into());
+        }
+        if !opened.is_file() {
+            return Err(protected());
         }
         #[cfg(target_os = "linux")]
         check_filesystem(&file)?;
