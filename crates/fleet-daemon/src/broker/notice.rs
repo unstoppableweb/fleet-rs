@@ -1356,7 +1356,6 @@ impl Inner {
             let (entries, life) = match st.notices.get_mut(&session) {
                 Some(n) if takes_notices && !n.is_empty() && !n.delivering => {
                     if matches!(from, TurnFrom::HeldPerson) && self.delivery.get().is_some() {
-                        n.hold_all();
                         return PreparedTurn {
                             refused_for_reports: true,
                             ..PreparedTurn::unchanged(input)

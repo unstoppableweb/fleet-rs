@@ -7,7 +7,7 @@ use fleet_core::SessionId;
 use fleet_core::event::Provenance;
 use fleet_core::source::{MessageSource, SentSource, clean_label};
 use fleet_proc::StartTime;
-use fleet_protocol::handshake::{ClientInfo, RemoteController};
+use fleet_protocol::handshake::{ClientInfo, ClientKind, RemoteController};
 use fleet_protocol::request::RequestMeta;
 use fleet_protocol::{CallerKind, CallerView};
 use tokio_util::sync::CancellationToken;
@@ -75,6 +75,7 @@ impl RequestCtx {
 
     pub(crate) fn allows_hold(&self) -> bool {
         matches!(self.caller, Caller::Person)
+            && !matches!(self.client.kind, ClientKind::McpStdio | ClientKind::McpHttp)
             && self.held_turn_replies
             && self.meta.hold_if_busy
             && self.meta.idempotency_key.is_none()

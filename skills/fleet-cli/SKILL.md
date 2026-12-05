@@ -895,9 +895,10 @@ Claude, Codex and ACP agents with steering can steer (not the Antigravity
 preset: its model guard refuses a steer). For the others, interrupt or wait.
 
 Without `--wait`, a held send to a top-level Antigravity session prints an acceptance message, or `status: "held"` and the turn ID in JSON.
-Fleet sends a held message when the next turn starts. If the turn cannot start,
+Fleet sends a held message when its turn can start. If the turn cannot start,
 Fleet posts a notice.
-A send with a deadline is not held.
+A key, `--attach`, `--if-state`, `--if-busy reject`, non-text input, a deadline,
+an agent caller, or MCP prevents holding.
 
 If you send to an idle delegate that is waiting and its tree has no free slot,
 Fleet queues the send instead of starting a turn. It prints `queued`, the turn

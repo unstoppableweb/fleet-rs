@@ -2998,9 +2998,30 @@ async fn session_send_held_json_and_wait() {
             let value: Value = serde_json::from_slice(&output.stdout).unwrap();
             assert_eq!(value["status"], "held");
             assert_eq!(value["turn"], turn.to_string());
-            assert_eq!(value["message"], HELD_TURN_MESSAGE);
+            let message = value["message"].as_str().unwrap();
+            assert_eq!(message, HELD_TURN_MESSAGE);
+            assert!(
+                message.contains("Fleet did not send the message")
+                    && message.contains("check the session")
+                    && !message.contains("if it is not there")
+                    && !message.contains("for the next turn"),
+                "{message}"
+            );
         }
     }
+}
+
+#[test]
+fn session_send_help_explains_holding() {
+    let help = Command::new(env!("CARGO_BIN_EXE_fleet"))
+        .args(["session", "send", "--help"])
+        .output()
+        .unwrap();
+    assert!(help.status.success());
+    let output = String::from_utf8(help.stdout).unwrap();
+    let help = output.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(help.contains("top-level Antigravity session"), "{help}");
+    assert!(help.contains("A key prevents holding."), "{help}");
 }
 
 #[cfg(unix)]

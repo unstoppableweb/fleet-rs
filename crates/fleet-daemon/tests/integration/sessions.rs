@@ -4816,6 +4816,7 @@ async fn mcp_person_send_is_unchanged() {
     use super::session_tools::{messages, post};
     use fleet_mcp::McpOptions;
     use fleet_protocol::handshake::feature::HELD_TURN_REPLIES;
+    use fleet_protocol::{ErrorCode, RequestMeta};
     use serde_json::json;
 
     let (rig, probe, session, predecessor) = hold_rig().await;
@@ -4890,6 +4891,27 @@ async fn mcp_person_send_is_unchanged() {
             oracle.message.trim_end_matches('.')
         )
     );
+    let mut consenting = stdio.connect.clone();
+    consenting.features.push(HELD_TURN_REPLIES.into());
+    let socket =
+        fleet_daemon::server::held_input_test_socket(Arc::clone(&rig.kernel), &proof_key).unwrap();
+    let client = fleet_client::Client::handshake_over(socket, &proof_key, &consenting)
+        .await
+        .unwrap();
+    let reply = client
+        .request_with(
+            RequestMeta {
+                hold_if_busy: true,
+                ..RequestMeta::default()
+            },
+            hold_request(session, TurnInput::text("go")),
+        )
+        .await;
+    let Err(fleet_client::ClientError::Daemon(error)) = reply else {
+        panic!("{reply:?}")
+    };
+    assert_eq!(error.code, ErrorCode::Conflict);
+    assert_eq!(error, oracle);
     hold_end(&probe, session, predecessor, TurnOutcome::Completed).await;
     rig.wait_state(session, "idle", |state| matches!(state, SessionState::Idle))
         .await;
@@ -4944,21 +4966,23 @@ async fn report_before_held_dispatch(compact: bool) {
     use serde_json::json;
 
     let (rig, probe, session, predecessor) = hold_rig().await;
-    rig.kernel
-        .handle(
-            &hold_person(),
-            RequestBody::SetLimits {
-                changes: ["notice_quiet", "notice_cap"]
-                    .into_iter()
-                    .map(|key| LimitChange {
-                        key: key.into(),
-                        value: Some(60_000),
-                    })
-                    .collect(),
-            },
-        )
-        .await
-        .unwrap();
+    if compact {
+        rig.kernel
+            .handle(
+                &hold_person(),
+                RequestBody::SetLimits {
+                    changes: ["notice_quiet", "notice_cap"]
+                        .into_iter()
+                        .map(|key| LimitChange {
+                            key: key.into(),
+                            value: Some(60_000),
+                        })
+                        .collect(),
+                },
+            )
+            .await
+            .unwrap();
+    }
     let refused = hold_turn(&rig, session, TurnInput::text("first")).await;
     let waiting = hold_turn(&rig, session, TurnInput::text("second")).await;
     let host = rig.kernel.broker.tool_host(session);
@@ -5010,12 +5034,12 @@ async fn report_before_held_dispatch(compact: bool) {
         (probe.starts.load(Ordering::Relaxed) != 1 || !notices().await.is_empty()).then_some(())
     })
     .await;
-    assert_eq!(probe.starts.load(Ordering::Relaxed), 1);
     assert_eq!(notices().await, [Some(refused)]);
-    assert!(rig.kernel.broker.has_pending_report_for_test(session));
-    assert_eq!(report_state().await, ReportUnread);
 
     if compact {
+        assert_eq!(probe.starts.load(Ordering::Relaxed), 1);
+        assert!(rig.kernel.broker.has_pending_report_for_test(session));
+        assert_eq!(report_state().await, ReportUnread);
         let (turn, queued) = rig
             .kernel
             .sessions
@@ -5030,10 +5054,16 @@ async fn report_before_held_dispatch(compact: bool) {
         return;
     }
 
-    let ordinary = rig.probe_turn(&probe, session).await;
-    assert_eq!(report_state().await, ReportAccepted);
+    let report = wait_for("automatic report turn", || async {
+        (report_state().await == ReportAccepted && probe.starts.load(Ordering::Relaxed) >= 2)
+            .then(|| probe.last_start.lock().unwrap().unwrap())
+    })
+    .await;
     assert_eq!(probe.starts.load(Ordering::Relaxed), 2);
-    hold_end(&probe, session, ordinary, TurnOutcome::Completed).await;
+    assert_ne!(report, refused);
+    assert_ne!(report, waiting);
+    hold_start_event(&probe, session, report).await;
+    hold_end(&probe, session, report, TurnOutcome::Completed).await;
     wait_for("second dispatch", || async {
         (probe.starts.load(Ordering::Relaxed) == 3).then_some(())
     })

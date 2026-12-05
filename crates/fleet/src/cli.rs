@@ -2009,8 +2009,10 @@ pub(crate) enum SessionCommand {
     },
     /// Send a prompt to a session. A parked session is resumed by it, and so
     /// is a stopped one that can resume (it runs the prompt as its turn, with
-    /// any delegate reports it missed in front). A session whose turn is
-    /// running refuses the prompt unless --steer is set (it is never queued).
+    /// any delegate reports it missed in front). A busy session refuses the
+    /// prompt unless you use --steer or the send qualifies for holding.
+    /// Without --wait, Fleet can hold a person's plain-text send to a busy
+    /// top-level Antigravity session.
     Send {
         /// Session id.
         session: String,
@@ -2028,7 +2030,8 @@ pub(crate) enum SessionCommand {
         /// Steer an active turn; otherwise start a turn (opt-in).
         #[arg(long)]
         steer: bool,
-        /// Reuse this key to retry the same queued send. Generated if omitted.
+        /// Reuse this key to retry the same queued send. A key prevents holding.
+        /// Fleet generates a key for delegate queueing if you omit it.
         #[arg(long)]
         idempotency_key: Option<String>,
         /// Queue when a waiting delegate needs a slot, or reject without queueing.

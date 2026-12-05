@@ -1567,8 +1567,17 @@ daemon restart without a persisted counter or deleted-child records.
     the stored observation per watched root. The limits of D5 and D8 are
     constants there (`WatchRowLimits`, `MAX_*`). Nothing in the daemon uses
     these types yet (phase 01 of the plan).
-  - Fleet sends a held message when the next turn starts. If the turn cannot start,
-    Fleet posts a notice.
+  - *Held person sends.* A client that negotiates held replies can request
+    a hold for a plain-text send from a person to a busy top-level Antigravity
+    session. MCP sends do not qualify. The send must allow queueing.
+    A primary key, deadline, state condition, attachment, or steer request
+    prevents a hold. A pending handoff or settings change also prevents a hold.
+    Fleet holds no more than 1 MiB of encoded input and 64 messages per daemon
+    in a separate pool. After a matching normal turn end, Fleet checks the
+    receiver and settings again before it sends the oldest held message.
+    If the send cannot start, Fleet posts a notice. If pending delegate reports
+    prevent the send, Fleet refuses the message without changing when those
+    reports can run.
   - *Missed delegate reports.* A reopening call loads a bounded page of
     committed unread reports before it returns (the `session_resumed` hook
     is awaited on the request's task) and holds it for the session's next turn
@@ -1637,12 +1646,12 @@ daemon restart without a persisted counter or deleted-child records.
       inspection or the next successful load. The writer validates claim life
       and exact report IDs with turn acceptance; neither stop nor a stale
       load can change an accepted report's turn.
-  - *A message to a busy session* is refused with `Conflict` ("a turn is
-    already running; interrupt it, or steer it if the harness supports that")
-    and is **never queued**: the daemon has no per-session inbox for people, and
-    the held reports it claimed are handed back. Clients keep the message:
+  - *A message to a busy session* that does not qualify for a hold or a steer
+    returns `Conflict` ("a turn is already running; interrupt it, or steer it
+    if the harness supports that"). The daemon hands back any delegate reports
+    that it claimed for a refused send. Clients keep the message:
     the GUI steers where the harness reports `steer_mid_turn` (Codex, Claude,
-    and ACP agents that opt in, such as Antigravity). Otherwise it leaves the
+    and ACP agents that opt in). Otherwise it leaves the
     text in the composer as a draft with Send disabled until the turn ends or is
     interrupted; it clears the box only once the daemon has accepted the
     message, and a refusal leaves the text and shows the reason.
@@ -3397,8 +3406,9 @@ that harness is gone or at its usage limit and costs no model call.
   `StateMismatch` (`state_mismatch`) carries optional `actual_state` on `ProtoError`
   and has no delivery side effects. `running`/`awaiting_approval` predicates require
   `steer: true`. A steer returns the existing `TurnStarted { turn }` shape with
-  the active turn id; no new response variant or protocol bump. Plain send still
-  returns `Conflict` for busy sessions, with capability-aware CLI/MCP hints.
+  the active turn id; no new response variant or protocol bump. A busy plain
+  send returns `Conflict` unless it qualifies for a hold. If Fleet holds it,
+  the client receives `TurnHeld`.
   Unsupported delivery options/capabilities carry optional `unsupported_feature`
   (`send_turn.options` or `steer_mid_turn`) on `ProtoError`, so CLI exit 5 does
   not classify unrelated `Unsupported` errors such as an unresumable session.
