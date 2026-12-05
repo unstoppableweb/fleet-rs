@@ -2413,15 +2413,13 @@ impl Env {
         policy: ClosePolicy,
         ancestor: bool,
         tree_stop: Option<Arc<super::tree::TreeStop>>,
-        admission: Option<(&Reach, &Caller)>,
+        mut admission: Option<(&Reach, &Caller)>,
     ) -> ServiceResult<()> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(40);
-        for attempt in 0..MAX_ATTEMPTS {
+        for _ in 0..MAX_ATTEMPTS {
             match self.index.get(id) {
                 Some(Slot::Live(live)) => {
-                    if attempt == 0
-                        && let Some((reach, caller)) = admission
-                    {
+                    if let Some((reach, caller)) = admission.take() {
                         check_live_admission(reach, caller, &live).await?;
                     }
                     let acp = live.row.lock().harness.kind == HarnessKind::Acp;

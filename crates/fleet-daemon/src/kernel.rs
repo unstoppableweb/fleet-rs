@@ -1274,7 +1274,7 @@ impl Kernel {
     /// shutdown, subscribe, unsubscribe) are handled by the server and are
     /// rejected here.
     pub async fn handle(&self, ctx: &RequestCtx, body: RequestBody) -> ServiceResult<ResponseBody> {
-        Box::pin(self.handle_with_create_id(ctx, body, None, false)).await
+        Box::pin(self.handle_with_create_id(ctx, body, None, None)).await
     }
 
     pub(crate) async fn handle_with_create_id(
@@ -1282,7 +1282,7 @@ impl Kernel {
         ctx: &RequestCtx,
         body: RequestBody,
         create_id: Option<SessionId>,
-        direct_socket: bool,
+        lifecycle_caller: Option<&Caller>,
     ) -> ServiceResult<ResponseBody> {
         use RequestBody as R;
         use ResponseBody as S;
@@ -1301,18 +1301,15 @@ impl Kernel {
         )?;
         let create_and_subscribe = matches!(&body, R::CreateSessionWithTurnAndSubscribe(_));
         let create_with_turn = create_and_subscribe || matches!(&body, R::CreateSessionWithTurn(_));
-        let admission = (direct_socket
-            && match &ctx.caller {
-                Caller::Session(caller) => {
-                    ctx.client.kind != fleet_protocol::ClientKind::McpStdio
-                        || (caller.harness.is_some() && caller.session.is_some())
-                }
+        let admission = lifecycle_caller
+            .filter(|caller| match caller {
+                Caller::Session(_) => true,
                 Caller::Unverified {
                     conflicting_session_evidence,
                 } => *conflicting_session_evidence,
                 _ => false,
             })
-        .then_some((self.reach.as_ref(), &ctx.caller));
+            .map(|caller| (self.reach.as_ref(), caller));
         match body {
             body @ (R::GetRemoteControl
             | R::SetRemoteControl { .. }

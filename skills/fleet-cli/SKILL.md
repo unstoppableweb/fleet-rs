@@ -1471,7 +1471,8 @@ fleet session interrupt <ses> --tree   # interrupt the whole subtree
 fleet session stop <ses> --tree        # stop the whole subtree
 ```
 
-The daemon checks the caller authority for an interrupt, stop, or park request of one live session, from the direct socket or from the stdio MCP server.
+The daemon checks the caller authority for an interrupt, stop, or park request of one live session.
+A caller that the daemon authenticates as a session is checked, whether or not the daemon knows its harness.
 If this check refuses the request, the request starts no lifecycle work.
 Check the session state before you retry.
 

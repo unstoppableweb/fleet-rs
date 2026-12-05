@@ -8614,10 +8614,11 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   open questions and plan stay for the person.
 
   The daemon checks an agent's authority when it admits an interrupt, stop,
-  or park request for one live session, from a direct socket request or from
-  a bound stdio MCP request. The target ceiling must be within the caller
-  floor. The check uses applied state.
-  A caller whose session proof is not valid is checked with the plan floor.
+  or park request for one live session. The target ceiling must be within the
+  caller floor. The check uses applied state.
+  A caller with conflicting session evidence is checked with the plan floor.
+  A caller that the daemon authenticates as a session is checked, whether or
+  not the daemon knows its harness.
   Other lifecycle routes (tree requests, cold requests, delegate tools, mode
   reports) keep their existing rules.
 

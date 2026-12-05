@@ -35,6 +35,7 @@ pub(super) struct Accepted {
     pub(super) codec: Codec,
     /// Who the peer is (its process tree and any session proof).
     pub(super) caller: Caller,
+    pub(super) lifecycle_caller: Caller,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -180,7 +181,7 @@ async fn exchange(
     // this process and any session credential. A failed claim, or a remote
     // client with no claim, is refused here: even `Unverified` could change
     // state.
-    let caller = match remote {
+    let lifecycle_caller = match remote {
         Some(remote) if remote_proof => Caller::Remote(RemoteCaller {
             controller: remote.controller,
         }),
@@ -198,7 +199,7 @@ async fn exchange(
                 codec,
             ));
         }
-        None => caller_of(peer, session_check, hello.client.kind, |identity| {
+        None => caller_of(peer, session_check, |identity| {
             shared.kernel.deps.credentials.process_authority(identity)
         }),
     };
@@ -211,10 +212,11 @@ async fn exchange(
     });
     write_message(writer, codec, &welcome, write_timeout).await?;
     Ok(Accepted {
+        caller: policy_caller(&lifecycle_caller, hello.client.kind),
         hello,
         protocol,
         codec,
-        caller,
+        lifecycle_caller,
     })
 }
 
@@ -224,6 +226,14 @@ const UNVERIFIED_OTHER: Caller = Caller::Unverified {
 const UNVERIFIED_CONFLICT: Caller = Caller::Unverified {
     conflicting_session_evidence: true,
 };
+
+fn policy_caller(caller: &Caller, kind: fleet_protocol::ClientKind) -> Caller {
+    if !matches!(caller, Caller::Remote(_)) && kind == fleet_protocol::ClientKind::McpHttp {
+        UNVERIFIED_OTHER
+    } else {
+        caller.clone()
+    }
+}
 
 /// Combines where the peer runs with what its session proof turned out to be
 /// (ARCHITECTURE §4, "Callers"). Authority comes from the tree: a credential
@@ -235,26 +245,11 @@ const UNVERIFIED_CONFLICT: Caller = Caller::Unverified {
 pub(super) fn caller_of(
     peer: PeerClass,
     proof: Option<ProofCheck>,
-    kind: fleet_protocol::ClientKind,
     process_authority: impl FnOnce(
         ProcessIdentity,
     ) -> Option<(Served, fleet_core::model::PermissionMode)>,
 ) -> Caller {
     match peer {
-        // Only code inside this process connects from its pid: the external
-        // HTTP MCP bridge, whose bearer any same-uid process can read, and
-        // tests.
-        // An HTTP MCP bridge, in fleetd or a `fleet mcp --http` the person
-        // started, serves whoever holds its bearer, a file any same-uid
-        // process can read: never the person. (The kind is self-reported, but
-        // claiming it only ever lowers authority.)
-        _ if matches!(
-            kind,
-            fleet_protocol::ClientKind::McpHttp | fleet_protocol::ClientKind::Remote
-        ) =>
-        {
-            UNVERIFIED_OTHER
-        }
         PeerClass::InProcess => Caller::Person,
         PeerClass::Uncertain => UNVERIFIED_OTHER,
         // In the session a daemon only shares (one an agent started, or a
@@ -318,9 +313,18 @@ mod tests {
     use fleet_core::model::PermissionMode;
     use fleet_protocol::ClientKind;
 
-    use super::{PeerClass, ProofCheck, UNVERIFIED_CONFLICT, UNVERIFIED_OTHER, caller_of};
+    use super::{PeerClass, ProofCheck, UNVERIFIED_CONFLICT, UNVERIFIED_OTHER, policy_caller};
     use crate::credentials::Served;
     use crate::ctx::{Caller, Evidence, ProcessIdentity, SessionCaller};
+
+    fn caller_of(
+        peer: PeerClass,
+        proof: Option<ProofCheck>,
+        kind: ClientKind,
+        process_authority: impl FnOnce(ProcessIdentity) -> Option<(Served, PermissionMode)>,
+    ) -> Caller {
+        policy_caller(&super::caller_of(peer, proof, process_authority), kind)
+    }
 
     fn s(n: u8) -> SessionId {
         format!("ses_{n:0<26}")
