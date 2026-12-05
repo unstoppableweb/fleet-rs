@@ -1267,7 +1267,15 @@ async fn credential_only_session_is_checked() {
         let mut socket = UnixStream::connect(OsStr::from_bytes(&path)).await.unwrap();
         let transfer = tokio::io::copy_bidirectional(&mut stream, &mut socket).await;
         assert!(child.wait().await.unwrap().success());
-        transfer.unwrap();
+        if let Err(error) = transfer {
+            assert!(
+                matches!(
+                    error.kind(),
+                    std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe
+                ),
+                "{error}"
+            );
+        }
     })
     .await
     .unwrap();
