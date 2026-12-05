@@ -547,7 +547,7 @@ fn check_mount(file: &fs::File, modern_id: impl FnOnce() -> Option<u64>) -> io::
     };
     let magic = fstatfs(file)?.f_type;
     if magic == PROC_SUPER_MAGIC {
-        return Err(refused());
+        return check_mount_type(b"proc");
     }
     let bytes = magic.to_le_bytes();
     let mut word = [0; 8];
