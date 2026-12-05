@@ -218,6 +218,13 @@ async fn exchange(
     })
 }
 
+const UNVERIFIED_OTHER: Caller = Caller::Unverified {
+    conflicting_session_evidence: false,
+};
+const UNVERIFIED_CONFLICT: Caller = Caller::Unverified {
+    conflicting_session_evidence: true,
+};
+
 /// Combines where the peer runs with what its session proof turned out to be
 /// (ARCHITECTURE §4, "Callers"). Authority comes from the tree: a credential
 /// that disagrees with it, or that this daemon does not know, makes the caller
@@ -246,16 +253,16 @@ pub(super) fn caller_of(
             fleet_protocol::ClientKind::McpHttp | fleet_protocol::ClientKind::Remote
         ) =>
         {
-            Caller::Unverified
+            UNVERIFIED_OTHER
         }
         PeerClass::InProcess => Caller::Person,
-        PeerClass::Uncertain => Caller::Unverified,
+        PeerClass::Uncertain => UNVERIFIED_OTHER,
         // In the session a daemon only shares (one an agent started, or a
         // shell job): its creator, proving the credential it inherited, is
         // its person; anyone else there is unverifiable.
         PeerClass::SharedSession => match proof {
             Some(ProofCheck::Inherited) => Caller::Person,
-            _ => Caller::Unverified,
+            _ => UNVERIFIED_OTHER,
         },
         PeerClass::Agent { root } => {
             let served = root
@@ -270,7 +277,7 @@ pub(super) fn caller_of(
                 Some(ProofCheck::Valid(claimed)) if served.contains(&claimed) => Some(claimed),
                 // A credential this tree does not serve, an unknown one, or
                 // the inherited one leaking into an agent of this daemon.
-                Some(_) => return Caller::Unverified,
+                Some(_) => return UNVERIFIED_CONFLICT,
             };
             Caller::Session(SessionCaller {
                 evidence: if proof.is_some() {
@@ -289,7 +296,7 @@ pub(super) fn caller_of(
                 harness: None,
                 evidence: Evidence::Credential,
             }),
-            Some(ProofCheck::Unknown) => Caller::Unverified,
+            Some(ProofCheck::Unknown) => UNVERIFIED_CONFLICT,
         },
     }
 }
@@ -311,7 +318,7 @@ mod tests {
     use fleet_core::model::PermissionMode;
     use fleet_protocol::ClientKind;
 
-    use super::{PeerClass, ProofCheck, caller_of};
+    use super::{PeerClass, ProofCheck, UNVERIFIED_CONFLICT, UNVERIFIED_OTHER, caller_of};
     use crate::credentials::Served;
     use crate::ctx::{Caller, Evidence, ProcessIdentity, SessionCaller};
 
@@ -350,13 +357,13 @@ mod tests {
         );
         assert_eq!(
             caller_of(PeerClass::InProcess, None, ClientKind::McpHttp, served(&[])),
-            Caller::Unverified
+            UNVERIFIED_OTHER
         );
         // A `fleet mcp --http` bridge the person started serves anyone with
         // its bearer file.
         assert_eq!(
             caller_of(PeerClass::Outside, None, ClientKind::McpHttp, served(&[])),
-            Caller::Unverified
+            UNVERIFIED_OTHER
         );
     }
 
@@ -370,17 +377,14 @@ mod tests {
             caller_of(shared, Some(ProofCheck::Inherited), CLI, served(&[])),
             Caller::Person
         );
-        assert_eq!(
-            caller_of(shared, None, CLI, served(&[])),
-            Caller::Unverified
-        );
+        assert_eq!(caller_of(shared, None, CLI, served(&[])), UNVERIFIED_OTHER);
         assert_eq!(
             caller_of(shared, Some(ProofCheck::Valid(s(1))), CLI, served(&[])),
-            Caller::Unverified
+            UNVERIFIED_OTHER
         );
         assert_eq!(
             caller_of(shared, Some(ProofCheck::Unknown), CLI, served(&[])),
-            Caller::Unverified
+            UNVERIFIED_OTHER
         );
     }
 
@@ -390,10 +394,11 @@ mod tests {
             None,
             Some(ProofCheck::Inherited),
             Some(ProofCheck::Valid(s(1))),
+            Some(ProofCheck::Unknown),
         ] {
             assert_eq!(
                 caller_of(PeerClass::Uncertain, proof, CLI, served(&[])),
-                Caller::Unverified
+                UNVERIFIED_OTHER
             );
         }
     }
@@ -438,7 +443,7 @@ mod tests {
         ));
         assert_eq!(
             caller_of(orphan, Some(ProofCheck::Valid(s(1))), CLI, |_| None),
-            Caller::Unverified
+            UNVERIFIED_CONFLICT
         );
     }
 
@@ -447,19 +452,23 @@ mod tests {
         // Borrowed from another session's environment.
         assert_eq!(
             caller_of(ROOT, Some(ProofCheck::Valid(s(9))), CLI, served(&[s(1)])),
-            Caller::Unverified
+            UNVERIFIED_CONFLICT
         );
         assert_eq!(
             caller_of(ROOT, Some(ProofCheck::Unknown), CLI, served(&[s(1)])),
-            Caller::Unverified
+            UNVERIFIED_CONFLICT
         );
         assert_eq!(
             caller_of(ROOT, Some(ProofCheck::Inherited), CLI, served(&[s(1)])),
-            Caller::Unverified
+            UNVERIFIED_CONFLICT
         );
         assert_eq!(
             caller_of(ROOT, Some(ProofCheck::Valid(s(1))), CLI, |_| None),
-            Caller::Unverified
+            UNVERIFIED_CONFLICT
+        );
+        assert_eq!(
+            UNVERIFIED_CONFLICT.view().kind,
+            fleet_protocol::response::CallerKind::Unverified
         );
     }
 
@@ -485,7 +494,7 @@ mod tests {
                 CLI,
                 served(&[])
             ),
-            Caller::Unverified
+            UNVERIFIED_CONFLICT
         );
         assert_eq!(
             caller_of(

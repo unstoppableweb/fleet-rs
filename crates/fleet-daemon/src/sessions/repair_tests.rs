@@ -1683,7 +1683,13 @@ async fn every_repair_surface_requires_verified_local_person() {
         .await;
     for (caller, kind, verified_socket) in [
         (Caller::Internal, ClientKind::Cli, true),
-        (Caller::Unverified, ClientKind::Cli, true),
+        (
+            Caller::Unverified {
+                conflicting_session_evidence: false,
+            },
+            ClientKind::Cli,
+            true,
+        ),
         (
             Caller::Remote(RemoteCaller { controller: None }),
             ClientKind::Cli,

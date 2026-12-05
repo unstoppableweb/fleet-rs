@@ -132,7 +132,7 @@ impl Reach {
         };
         match caller {
             Caller::Person | Caller::Internal => auth.floor = None,
-            Caller::Unverified => {}
+            Caller::Unverified { .. } => {}
             Caller::Remote(_) => auth.floor = Some(REMOTE_FLOOR),
             Caller::Session(caller) => {
                 auth.process = caller.harness;

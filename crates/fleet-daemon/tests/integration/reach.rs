@@ -344,7 +344,12 @@ async fn unknown_child_and_credential_only_callers_are_plan() {
         harness: None,
         evidence: Evidence::Credential,
     });
-    for caller in [borrowed, Caller::Unverified] {
+    for caller in [
+        borrowed,
+        Caller::Unverified {
+            conflicting_session_evidence: false,
+        },
+    ] {
         let auth = rig.reach.authority(&caller).await;
         assert_eq!(auth.floor, Some(PermissionMode::Plan));
         assert_eq!(auth.tree, Vec::<SessionId>::new());
@@ -2289,7 +2294,9 @@ mod request_contracts {
         let process =
             BoundProcess::new(&rig.kernel.deps.credentials, owner.id, PermissionMode::Ask);
         let mut ctx = process.ctx(Some(owner.id));
-        ctx.caller = Caller::Unverified;
+        ctx.caller = Caller::Unverified {
+            conflicting_session_evidence: false,
+        };
         let before = rows(&rig.kernel).await;
 
         denied(

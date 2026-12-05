@@ -1703,7 +1703,12 @@ mod origin_tests {
                 OpenOrigin::Unknown,
             ),
             (
-                OpenOrigin::from_turn(&Caller::Unverified, &Provenance::Human),
+                OpenOrigin::from_turn(
+                    &Caller::Unverified {
+                        conflicting_session_evidence: false,
+                    },
+                    &Provenance::Human,
+                ),
                 OpenOrigin::Unknown,
             ),
         ];

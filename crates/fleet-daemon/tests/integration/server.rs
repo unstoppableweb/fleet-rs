@@ -1391,7 +1391,12 @@ async fn person_only_methods_refuse_agents_and_unverified_callers_but_not_the_pe
     };
     for body in every_person_only_request() {
         let method = body.method();
-        for caller in [agent.clone(), Caller::Unverified] {
+        for caller in [
+            agent.clone(),
+            Caller::Unverified {
+                conflicting_session_evidence: false,
+            },
+        ] {
             let mut ctx = fleet_daemon::ctx::RequestCtx::internal();
             ctx.caller = caller.clone();
             let refused = d

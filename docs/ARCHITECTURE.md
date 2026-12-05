@@ -8617,6 +8617,7 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   or park request for one live session, from a direct socket request or from
   a bound stdio MCP request. The target ceiling must be within the caller
   floor. The check uses applied state.
+  A caller whose session proof is not valid is checked with the plan floor.
   Other lifecycle routes (tree requests, cold requests, delegate tools, mode
   reports) keep their existing rules.
 

@@ -242,6 +242,10 @@ impl Fixture {
     }
 
     async fn agent_with_kind(&self, row: &Session, kind: ClientKind) -> Agent {
+        self.agent_with_claim(row, kind, row.id).await
+    }
+
+    async fn agent_with_claim(&self, row: &Session, kind: ClientKind, claim: SessionId) -> Agent {
         let index = self.next_relay.fetch_add(1, SeqCst);
         let relay_path = self.rig.home.path().join(format!("relay-{index}"));
         let relay = UnixListener::bind(&relay_path).unwrap();
@@ -270,7 +274,7 @@ impl Fixture {
             .unwrap()
             .unwrap();
         Agent {
-            io: self.authenticate(stream, row.id, kind).await,
+            io: self.authenticate(stream, claim, kind).await,
             identity: ProcessIdentity { pid, start_time },
             _binding: binding,
             _child: child,
@@ -1036,6 +1040,26 @@ async fn excluded_lifecycle_paths_match_main() {
             );
         }
         assert_eq!(fixture.probe.closes.load(SeqCst), closes + 1);
+        if kind == ClientKind::McpHttp {
+            let target = fixture.rig.session(PermissionMode::FullAccess).await.id;
+            fixture.run_turn(target).await;
+            let interrupts = fixture.probe.interrupts.load(SeqCst);
+            assert_eq!(
+                call(&mut socket, interrupt(target)).await.unwrap(),
+                ResponseBody::Ok
+            );
+            assert_eq!(fixture.probe.interrupts.load(SeqCst), interrupts + 1);
+
+            let target = fixture.rig.session(PermissionMode::FullAccess).await.id;
+            let closes = fixture.probe.closes.load(SeqCst);
+            assert_eq!(
+                call(&mut socket, RequestBody::ParkSession { id: target })
+                    .await
+                    .unwrap(),
+                ResponseBody::Ok
+            );
+            assert_eq!(fixture.probe.closes.load(SeqCst), closes + 1);
+        }
     }
 
     for caller in [Caller::Internal, caller(lower.identity, None)] {
@@ -1052,6 +1076,47 @@ async fn excluded_lifecycle_paths_match_main() {
 
     acp_close_controls(&fixture, &higher).await;
     delegate_stop(&fixture, higher.id, &mut higher_agent.io).await;
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn invalid_session_proof_obeys_reach() {
+    let fixture = Fixture::new().await;
+    let owner = fixture.rig.session(PermissionMode::Ask).await;
+    let other = fixture.rig.session(PermissionMode::Ask).await;
+    let mut conflicting = fixture
+        .agent_with_claim(&owner, ClientKind::Cli, other.id)
+        .await;
+    let mut control = fixture.agent(&owner).await;
+    let actions: [fn(SessionId) -> RequestBody; 3] =
+        [interrupt, stop, |id| RequestBody::ParkSession { id }];
+    for action in actions {
+        let target = fixture.rig.session(PermissionMode::Ask).await.id;
+        let counter = if matches!(action(target), RequestBody::Interrupt { .. }) {
+            fixture.run_turn(target).await;
+            &fixture.probe.interrupts
+        } else {
+            &fixture.probe.closes
+        };
+        let sessions = &fixture.rig.kernel.sessions;
+        let before = sessions.get(target).await.unwrap();
+        let staged = fixture.stage(target).await;
+        let calls = counter.load(SeqCst);
+        assert_refusal(
+            call(&mut conflicting.io, action(target)).await.unwrap_err(),
+            target,
+            "plan",
+            "ask",
+        );
+        assert_eq!(sessions.get(target).await.unwrap().state, before.state);
+        assert!(staged.exists());
+        assert_eq!(counter.load(SeqCst), calls);
+        assert_eq!(
+            call(&mut control.io, action(target)).await.unwrap(),
+            ResponseBody::Ok
+        );
+        assert_eq!(counter.load(SeqCst), calls + 1);
+    }
     fixture.finish().await;
 }
 
