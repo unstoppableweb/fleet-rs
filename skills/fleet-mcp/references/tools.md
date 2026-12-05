@@ -65,8 +65,9 @@ had to reopen. The session posts a `handoff_checkpoint_pending` notice.
 After confirmed exit, a failed transcript write does not postpone the handoff.
 The session posts `handoff_transcript_gap` if the stored transcript may be incomplete.
 
-Interrupt, stop, and park check the caller's authority for each target.
-A refused lifecycle request is not applied.
+The daemon checks the caller authority for each target of an interrupt, stop, or park request.
+A request that the daemon refuses before it admits any work changes nothing.
+Check the session states before you retry.
 
 | Tool | Arguments | Notes |
 |---|---|---|

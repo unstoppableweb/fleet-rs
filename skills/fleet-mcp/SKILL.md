@@ -411,8 +411,9 @@ Create and change things:
   `confirm: true`.
 - `fleet_import_apply` - import named items from Canopy.
 
-Interrupt, stop, and park check the caller's authority for each target.
-A refused lifecycle request is not applied.
+The daemon checks the caller authority for each target of an interrupt, stop, or park request.
+A request that the daemon refuses before it admits any work changes nothing.
+Check the session states before you retry.
 
 Destructive (confirm with the user first):
 
