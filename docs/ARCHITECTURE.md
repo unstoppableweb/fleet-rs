@@ -2981,7 +2981,9 @@ that harness is gone or at its usage limit and costs no model call.
     - **InProcess:** the daemon itself. Tests are the person; the external
       HTTP MCP bridge is `Unverified`.
 
-    An HTTP client that presents no session credential is unverified.
+    An HTTP client that presents no session credential is unverified for
+    ordinary request policy. The lifecycle check reads the caller that the
+    daemon authenticates for the connection.
     Each serves whoever holds its bearer, a file any same-uid process can
     read. The kind is self-reported, but claiming it only lowers authority.
     - **Agent:** fleetd is an ancestor, or the peer is in **fleetd's own Unix
@@ -8624,6 +8626,8 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   caller floor. The check uses applied state.
   The check reads the caller that the daemon authenticates for the connection.
   A caller with conflicting session evidence is checked with the plan floor.
+  A refused request sends no interrupt or close to the actor that failed
+  admission. A refused stop may already have cancelled a queued reopen.
   A caller that the daemon authenticates as a session is checked, whether or
   not the daemon knows its harness.
   Other lifecycle routes (tree requests, cold requests, delegate tools, mode
