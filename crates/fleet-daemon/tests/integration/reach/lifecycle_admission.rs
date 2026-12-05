@@ -1,0 +1,1383 @@
+#![expect(clippy::unwrap_used, reason = "test assertions")]
+
+use super::{HarnessGate, Rig, caller};
+use fleet_core::acp_lifecycle::NativeKey;
+use fleet_core::event::TurnInput;
+use fleet_core::model::{HarnessKind, NativeRef, PermissionMode, Session, SessionState};
+use fleet_core::{OperationId, SessionId, Timestamp, TurnId};
+use fleet_daemon::ctx::{Caller, ProcessIdentity, RequestCtx};
+use fleet_daemon::server::{Server, ServerOptions};
+use fleet_daemon::{DaemonConfig, DriverRegistry, Paths};
+use fleet_harness::fake::{FakeConfig, FakeDriver};
+use fleet_harness::{
+    CloseMode, EventSink, HarnessDriver, HarnessError, HarnessEvent, HarnessSession, SessionSpec,
+};
+use fleet_proc::Supervisor;
+use fleet_protocol::error::ErrorCode;
+use fleet_protocol::{
+    Auth, CallerKind, ClientCodec, ClientInfo, ClientKind, ClientMessage, Codec, GoodbyeReason,
+    Hello, Nonce, Proof, ProtoError, ProtocolRange, Request, RequestBody, ResponseBody,
+    ServerMessage, SessionProof, StopScope,
+};
+use futures::{SinkExt as _, StreamExt as _};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+use std::time::Duration;
+use std::{collections::HashMap, ffi::OsStr, os::unix::ffi::OsStrExt};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::process::{Child, Command};
+use tokio_util::codec::Framed;
+
+const WAIT: Duration = Duration::from_secs(10);
+type Socket = Framed<UnixStream, ClientCodec>;
+
+#[derive(Debug, Default)]
+struct Probe {
+    sinks: std::sync::Mutex<HashMap<SessionId, EventSink>>,
+    interrupts: AtomicUsize,
+    closes: AtomicUsize,
+    completed_closes: AtomicUsize,
+    retries: AtomicUsize,
+    journal: AtomicBool,
+    gate_acp: AtomicBool,
+    close_gate: HarnessGate,
+    close_left: tokio::sync::Notify,
+    reject_close: AtomicBool,
+}
+
+impl Probe {
+    fn sink(&self, id: SessionId) -> EventSink {
+        self.sinks.lock().unwrap()[&id].clone()
+    }
+}
+
+#[derive(Debug)]
+struct Driver {
+    fake: FakeDriver,
+    kind: HarnessKind,
+    probe: Arc<Probe>,
+}
+
+#[async_trait::async_trait]
+impl HarnessDriver for Driver {
+    fn kind(&self) -> HarnessKind {
+        self.kind
+    }
+
+    fn capabilities(&self, agent: Option<&str>) -> fleet_core::Capabilities {
+        self.fake.capabilities(agent)
+    }
+
+    fn uses_acp_journal(&self) -> bool {
+        self.kind == HarnessKind::Acp && self.probe.journal.load(SeqCst)
+    }
+
+    async fn open(
+        &self,
+        spec: SessionSpec,
+        sink: EventSink,
+    ) -> Result<Arc<dyn HarnessSession>, HarnessError> {
+        let id = spec.session;
+        let inner = self.fake.open(spec, sink.clone()).await?;
+        self.probe.sinks.lock().unwrap().insert(id, sink);
+        Ok(Arc::new(Handle {
+            inner,
+            kind: self.kind,
+            probe: Arc::clone(&self.probe),
+        }))
+    }
+
+    async fn retry_acp_close(
+        &self,
+        spec: SessionSpec,
+        key: NativeKey,
+        previous: OperationId,
+    ) -> Result<(), HarnessError> {
+        let journal = spec.acp_journal.unwrap();
+        let attempt = OperationId::new();
+        journal
+            .begin_retry(&key, previous, attempt, Timestamp(i64::MAX))
+            .await?;
+        self.probe.retries.fetch_add(1, SeqCst);
+        journal
+            .finish_retry(&key, attempt, Ok(()), std::time::Instant::now() + WAIT)
+            .await?;
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct Handle {
+    inner: Arc<dyn HarnessSession>,
+    kind: HarnessKind,
+    probe: Arc<Probe>,
+}
+
+#[async_trait::async_trait]
+impl HarnessSession for Handle {
+    fn native_ref(&self) -> NativeRef {
+        self.inner.native_ref()
+    }
+
+    fn history_fork_point(&self, turn: TurnId) -> Option<String> {
+        self.inner.history_fork_point(turn)
+    }
+
+    async fn start_turn(&self, turn: TurnId, input: TurnInput) -> Result<(), HarnessError> {
+        self.inner.start_turn(turn, input).await
+    }
+
+    async fn interrupt(&self) -> Result<(), HarnessError> {
+        self.probe.interrupts.fetch_add(1, SeqCst);
+        self.inner.interrupt().await
+    }
+
+    async fn set_permission_mode(&self, mode: PermissionMode) -> Result<(), HarnessError> {
+        self.inner.set_permission_mode(mode).await
+    }
+
+    async fn respond(
+        &self,
+        request: fleet_core::RequestId,
+        decision: fleet_core::event::Decision,
+    ) -> Result<(), HarnessError> {
+        self.inner.respond(request, decision).await
+    }
+
+    fn parkable(&self) -> bool {
+        self.inner.parkable()
+    }
+
+    async fn close(&self, mode: CloseMode) -> Result<NativeRef, HarnessError> {
+        self.probe.closes.fetch_add(1, SeqCst);
+        if self.kind == HarnessKind::Acp && self.probe.gate_acp.load(SeqCst) {
+            let _left = NotifyOnDrop(&self.probe.close_left);
+            self.probe.close_gate.entered.notify_one();
+            self.probe.close_gate.release.notified().await;
+            if self.probe.reject_close.load(SeqCst) {
+                return Err(HarnessError::Unavailable("close not accepted".into()));
+            }
+        }
+        let native = self.inner.close(mode).await?;
+        self.probe.completed_closes.fetch_add(1, SeqCst);
+        Ok(native)
+    }
+}
+
+struct NotifyOnDrop<'a>(&'a tokio::sync::Notify);
+
+impl Drop for NotifyOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.notify_one();
+    }
+}
+
+struct Fixture {
+    rig: Rig,
+    probe: Arc<Probe>,
+    stop: tokio_util::sync::CancellationToken,
+    server: tokio::task::JoinHandle<fleet_daemon::server::Result<()>>,
+    next_relay: AtomicUsize,
+}
+
+struct Agent {
+    io: Socket,
+    identity: ProcessIdentity,
+    _binding: fleet_daemon::credentials::ProcessGuard,
+    _child: Child,
+}
+
+impl Fixture {
+    async fn new() -> Self {
+        let probe = Arc::new(Probe::default());
+        let driver = |kind| {
+            Arc::new(Driver {
+                fake: FakeDriver::new(FakeConfig {
+                    plan: true,
+                    ..FakeConfig::default()
+                }),
+                kind,
+                probe: Arc::clone(&probe),
+            })
+        };
+        let home = crate::test_tempdir::tempdir().unwrap();
+        let kernel = fleet_daemon::test_support::open(
+            Paths::new(home.path()),
+            DaemonConfig::default(),
+            DriverRegistry::new()
+                .with(driver(HarnessKind::Fake))
+                .with(driver(HarnessKind::Acp)),
+            Supervisor::new(),
+        )
+        .await
+        .unwrap();
+        let rig = Rig {
+            reach: Arc::clone(&kernel.reach),
+            kernel,
+            home,
+        };
+        let server = Server::bind(Arc::clone(&rig.kernel), ServerOptions::default())
+            .await
+            .unwrap();
+        let stop = server.stop_token();
+        Self {
+            rig,
+            probe,
+            stop,
+            server: tokio::spawn(server.run()),
+            next_relay: AtomicUsize::new(0),
+        }
+    }
+
+    async fn finish(self) {
+        self.stop.cancel();
+        tokio::time::timeout(WAIT, self.server)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+
+    async fn agent(&self, row: &Session) -> Agent {
+        self.agent_with_kind(row, ClientKind::Cli).await
+    }
+
+    async fn agent_with_kind(&self, row: &Session, kind: ClientKind) -> Agent {
+        self.agent_with_claim(row, kind, row.id).await
+    }
+
+    async fn agent_with_claim(&self, row: &Session, kind: ClientKind, claim: SessionId) -> Agent {
+        let command = Command::new(std::env::current_exe().unwrap());
+        self.spawn_agent(command, row, kind, claim).await
+    }
+
+    async fn spawn_agent(
+        &self,
+        mut command: Command,
+        row: &Session,
+        kind: ClientKind,
+        claim: SessionId,
+    ) -> Agent {
+        let index = self.next_relay.fetch_add(1, SeqCst);
+        let relay_path = self.rig.home.path().join(format!("relay-{index}"));
+        let relay = UnixListener::bind(&relay_path).unwrap();
+        let child = command
+            .args(["--exact", "reach::caller_child_helper", "--test-threads=1"])
+            .env("FLEET_TEST_REACH_RELAY", relay_path)
+            .env(
+                "FLEET_TEST_REACH_SOCKET",
+                &self.rig.kernel.deps.paths.socket,
+            )
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap();
+        let start_time = fleet_proc::process_start_time(pid).unwrap();
+        let binding = self.rig.kernel.deps.credentials.bind_process(
+            pid,
+            start_time,
+            row.id,
+            row.permission_mode,
+        );
+        let (stream, _) = tokio::time::timeout(WAIT, relay.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        Agent {
+            io: self.authenticate(stream, claim, kind).await,
+            identity: ProcessIdentity { pid, start_time },
+            _binding: binding,
+            _child: child,
+        }
+    }
+
+    async fn authenticate(
+        &self,
+        stream: UnixStream,
+        session: SessionId,
+        kind: ClientKind,
+    ) -> Socket {
+        let (mut io, nonce) = challenge(stream, kind).await;
+        let (credential, _guard) = self.rig.kernel.deps.credentials.issue(session);
+        let remote = (kind == ClientKind::Remote).then(|| fleet_protocol::handshake::RemoteProof {
+            controller: None,
+            proof: self.rig.kernel.remote_secret().proof(&nonce),
+        });
+        io.send(ClientMessage::Auth(Auth {
+            proof: Proof::ZERO,
+            session: Some(SessionProof {
+                session,
+                proof: Proof::compute(credential.secret(), &nonce),
+            }),
+            remote,
+        }))
+        .await
+        .unwrap();
+        assert!(matches!(receive(&mut io).await, ServerMessage::Welcome(_)));
+        io
+    }
+
+    async fn local(&self, session: SessionId, kind: ClientKind) -> Socket {
+        let stream = UnixStream::connect(&self.rig.kernel.deps.paths.socket)
+            .await
+            .unwrap();
+        self.authenticate(stream, session, kind).await
+    }
+
+    async fn acp(&self, mode: PermissionMode) -> Session {
+        let mut req = self.rig.request(mode);
+        req.harness.kind = HarnessKind::Acp;
+        req.harness.agent = Some("synthetic".into());
+        self.rig
+            .kernel
+            .sessions
+            .create(&RequestCtx::internal(), req)
+            .await
+            .unwrap()
+    }
+
+    async fn run_turn(&self, target: SessionId) {
+        self.rig.kernel.sessions.send_turn(&RequestCtx::internal(), target, TurnInput::text("test\n!ask [{\"id\":\"check\",\"prompt\":\"Continue?\",\"input\":{\"kind\":\"text\"}}]")).await.unwrap();
+        tokio::time::timeout(WAIT, async {
+            while !matches!(
+                self.rig.kernel.sessions.get(target).await.unwrap().state,
+                SessionState::AwaitingApproval { .. }
+            ) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    async fn mode(&self, target: SessionId, want: PermissionMode) {
+        tokio::time::timeout(WAIT, async {
+            while self
+                .rig
+                .kernel
+                .sessions
+                .get(target)
+                .await
+                .unwrap()
+                .permission_mode
+                != want
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    async fn stage(&self, target: SessionId) -> std::path::PathBuf {
+        self.rig
+            .kernel
+            .attachments
+            .stage(target, "test.txt".to_owned(), vec![1])
+            .await
+            .unwrap()
+            .path
+    }
+}
+
+async fn challenge(stream: UnixStream, kind: ClientKind) -> (Socket, Nonce) {
+    let mut io = Framed::new(stream, ClientCodec::new(Codec::MessagePack));
+    io.send(ClientMessage::Hello(Hello {
+        protocol: ProtocolRange::CURRENT,
+        codec: Codec::MessagePack,
+        client: ClientInfo {
+            kind,
+            name: "test".into(),
+            version: "0".into(),
+        },
+        features: Vec::new(),
+    }))
+    .await
+    .unwrap();
+    let ServerMessage::Challenge(challenge) = receive(&mut io).await else {
+        panic!()
+    };
+    (io, challenge.nonce)
+}
+
+async fn receive(io: &mut Socket) -> ServerMessage {
+    tokio::time::timeout(WAIT, io.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .unwrap()
+}
+
+async fn send(io: &mut Socket, body: RequestBody) {
+    io.send(ClientMessage::Request(Request::new(1, body)))
+        .await
+        .unwrap();
+}
+
+async fn result(io: &mut Socket) -> Result<ResponseBody, ProtoError> {
+    let ServerMessage::Response(response) = receive(io).await else {
+        panic!()
+    };
+    assert_eq!(response.id, 1);
+    response.result
+}
+
+async fn call(io: &mut Socket, body: RequestBody) -> Result<ResponseBody, ProtoError> {
+    send(io, body).await;
+    result(io).await
+}
+
+fn stop(id: SessionId) -> RequestBody {
+    RequestBody::StopSession {
+        id,
+        scope: StopScope::Session,
+    }
+}
+
+fn interrupt(session: SessionId) -> RequestBody {
+    RequestBody::Interrupt {
+        session,
+        scope: StopScope::Session,
+    }
+}
+
+fn assert_refusal(error: ProtoError, session: SessionId, floor: &str, ceiling: &str) {
+    let ProtoError { code, message, .. } = error;
+    assert_eq!(code, ErrorCode::Unauthorized);
+    assert_eq!(
+        message,
+        format!(
+            "Refused to act on session {session} (target mode {ceiling}, caller floor {floor}): this would act with more autonomy than this caller has. Ask the person to do it themselves (in their own terminal or in the fleet app); do not try to work around this."
+        )
+    );
+}
+
+#[tokio::test]
+async fn direct_live_request_obeys_reach() {
+    let fixture = Fixture::new().await;
+    let lower = fixture.rig.session(PermissionMode::Ask).await;
+    let higher = fixture.rig.session(PermissionMode::FullAccess).await;
+    let mut lower = fixture.agent(&lower).await;
+    let mut higher = fixture.agent(&higher).await;
+    let actions: [fn(SessionId) -> RequestBody; 3] =
+        [interrupt, stop, |id| RequestBody::ParkSession { id }];
+    for action in actions {
+        let session = fixture.rig.session(PermissionMode::FullAccess).await.id;
+        if matches!(action(session), RequestBody::Interrupt { .. }) {
+            fixture.run_turn(session).await;
+        }
+        let staged = fixture.stage(session).await;
+        let before = fixture.rig.kernel.sessions.get(session).await.unwrap();
+        let interrupts = fixture.probe.interrupts.load(SeqCst);
+        let closes = fixture.probe.closes.load(SeqCst);
+        assert_refusal(
+            call(&mut lower.io, action(session)).await.unwrap_err(),
+            session,
+            "ask",
+            "full_access",
+        );
+        assert_eq!(
+            fixture
+                .rig
+                .kernel
+                .sessions
+                .get(session)
+                .await
+                .unwrap()
+                .state,
+            before.state
+        );
+        assert!(staged.exists());
+        assert_eq!(fixture.probe.interrupts.load(SeqCst), interrupts);
+        assert_eq!(fixture.probe.closes.load(SeqCst), closes);
+        assert_eq!(
+            call(&mut higher.io, action(session)).await.unwrap(),
+            ResponseBody::Ok
+        );
+        match action(session) {
+            RequestBody::Interrupt { .. } => {
+                assert_eq!(fixture.probe.interrupts.load(SeqCst), interrupts + 1);
+            }
+            RequestBody::StopSession { .. } => {
+                assert_eq!(fixture.probe.closes.load(SeqCst), closes + 1);
+                assert!(!staged.exists());
+            }
+            _ => {
+                assert_eq!(fixture.probe.closes.load(SeqCst), closes + 1);
+                assert!(staged.exists());
+            }
+        }
+    }
+    let sessions = &fixture.rig.kernel.sessions;
+    let source = fixture.rig.session(PermissionMode::FullAccess).await.id;
+    let (settled, resume) = sessions.turn_idle_pause().arm(source);
+    let last = sessions
+        .send_turn(&RequestCtx::internal(), source, TurnInput::text("test"))
+        .await
+        .unwrap();
+    tokio::time::timeout(WAIT, settled).await.unwrap().unwrap();
+    resume.send(()).unwrap();
+    let (held, release) = sessions.fork_copy_pause().arm(source);
+    let kernel = Arc::clone(&fixture.rig.kernel);
+    let mut fork =
+        tokio::spawn(async move { kernel.sessions.fork(&RequestCtx::internal(), source).await });
+    tokio::select! {
+        reached = tokio::time::timeout(WAIT, held) => reached.unwrap().unwrap(),
+        outcome = &mut fork => panic!("{outcome:?}"),
+    }
+    let closes = fixture.probe.closes.load(SeqCst);
+    assert_refusal(
+        call(&mut lower.io, stop(source)).await.unwrap_err(),
+        source,
+        "ask",
+        "full_access",
+    );
+    assert_eq!(fixture.probe.closes.load(SeqCst), closes);
+    release.send(()).unwrap();
+    let fork = tokio::time::timeout(WAIT, fork)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(fork.last_turn.unwrap().turn, last);
+    assert_eq!(
+        call(&mut higher.io, stop(source)).await.unwrap(),
+        ResponseBody::Ok
+    );
+    assert_eq!(fixture.probe.closes.load(SeqCst), closes + 1);
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn direct_entry_uses_applied_bounds() {
+    let fixture = Fixture::new().await;
+    let sessions = &fixture.rig.kernel.sessions;
+    let caller_row = fixture.rig.session(PermissionMode::FullAccess).await;
+    let mut agent = fixture.agent(&caller_row).await;
+    let (paused, release) = sessions.turn_end_pause().arm(caller_row.id);
+    sessions
+        .send_turn(
+            &RequestCtx::internal(),
+            caller_row.id,
+            TurnInput::text("test"),
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(WAIT, paused).await.unwrap().unwrap();
+    fixture
+        .probe
+        .sink(caller_row.id)
+        .send(HarnessEvent::PermissionMode(PermissionMode::Ask))
+        .await
+        .unwrap();
+    let first = fixture.rig.session(PermissionMode::FullAccess).await.id;
+    assert_eq!(
+        sessions.get(caller_row.id).await.unwrap().permission_mode,
+        PermissionMode::FullAccess
+    );
+    assert_eq!(
+        call(&mut agent.io, stop(first)).await.unwrap(),
+        ResponseBody::Ok
+    );
+    assert_eq!(fixture.probe.closes.load(SeqCst), 1);
+    release.send(()).unwrap();
+    fixture.mode(caller_row.id, PermissionMode::Ask).await;
+
+    let target = fixture.rig.session(PermissionMode::FullAccess).await.id;
+    fixture.run_turn(target).await;
+    fixture
+        .probe
+        .sink(target)
+        .send(HarnessEvent::PermissionMode(PermissionMode::Ask))
+        .await
+        .unwrap();
+    fixture.mode(target, PermissionMode::Ask).await;
+    assert_eq!(
+        sessions.autonomy(target, PermissionMode::Ask).ceiling,
+        PermissionMode::FullAccess
+    );
+    assert_refusal(
+        call(&mut agent.io, interrupt(target)).await.unwrap_err(),
+        target,
+        "ask",
+        "full_access",
+    );
+    assert_eq!(fixture.probe.interrupts.load(SeqCst), 0);
+    let control = fixture.rig.session(PermissionMode::FullAccess).await;
+    assert_eq!(
+        call(&mut fixture.agent(&control).await.io, interrupt(target))
+            .await
+            .unwrap(),
+        ResponseBody::Ok
+    );
+    assert_eq!(fixture.probe.interrupts.load(SeqCst), 1);
+
+    let deferred = fixture.rig.session(PermissionMode::Ask).await.id;
+    let row = sessions
+        .update_settings(
+            deferred,
+            fleet_core::Change::Keep,
+            fleet_core::Change::Keep,
+            Some(PermissionMode::FullAccess),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(row.permission_mode, PermissionMode::FullAccess);
+    assert_eq!(
+        sessions.autonomy(deferred, row.permission_mode).floor,
+        PermissionMode::Ask
+    );
+    let lower = fixture.rig.session(PermissionMode::Plan).await;
+    let closes = fixture.probe.closes.load(SeqCst);
+    assert_eq!(
+        call(&mut fixture.agent(&lower).await.io, stop(deferred))
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Unauthorized
+    );
+    assert_eq!(fixture.probe.closes.load(SeqCst), closes);
+    assert_eq!(
+        call(&mut agent.io, stop(deferred)).await.unwrap(),
+        ResponseBody::Ok
+    );
+    assert_eq!(fixture.probe.closes.load(SeqCst), closes + 1);
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn direct_entry_keeps_original_process() {
+    let fixture = Fixture::new().await;
+    let owner = fixture.rig.session(PermissionMode::FullAccess).await;
+    let mut original = fixture.agent(&owner).await;
+    let mut replacement = fixture.agent(&owner).await;
+    let credentials = &fixture.rig.kernel.deps.credentials;
+    let other = fixture.rig.session(PermissionMode::Ask).await;
+    let binding = credentials.bind_process(
+        original.identity.pid,
+        original.identity.start_time,
+        other.id,
+        other.permission_mode,
+    );
+    drop(binding);
+    let target = fixture.rig.session(PermissionMode::FullAccess).await.id;
+    let (result, _) = tokio::join!(
+        call(&mut original.io, stop(target)),
+        fixture.rig.session(PermissionMode::Ask)
+    );
+    assert_refusal(result.unwrap_err(), target, "ask", "full_access");
+    assert_eq!(fixture.probe.closes.load(SeqCst), 0);
+    assert_eq!(
+        call(&mut replacement.io, stop(target)).await.unwrap(),
+        ResponseBody::Ok
+    );
+    assert_eq!(fixture.probe.closes.load(SeqCst), 1);
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn direct_close_keeps_main_order() {
+    let fixture = Fixture::new().await;
+    let higher = fixture.rig.session(PermissionMode::FullAccess).await;
+    let lower = fixture.rig.session(PermissionMode::Ask).await;
+    let mut higher = fixture.agent(&higher).await;
+    let mut lower = fixture.agent(&lower).await;
+    let target = fixture.acp(PermissionMode::FullAccess).await.id;
+    let staged = fixture.stage(target).await;
+    fixture.probe.gate_acp.store(true, SeqCst);
+    send(&mut higher.io, stop(target)).await;
+    tokio::time::timeout(WAIT, fixture.probe.close_gate.entered.notified())
+        .await
+        .unwrap();
+    assert_refusal(
+        call(&mut lower.io, stop(target)).await.unwrap_err(),
+        target,
+        "ask",
+        "full_access",
+    );
+    assert_eq!(fixture.probe.closes.load(SeqCst), 1);
+    assert!(staged.exists());
+    fixture
+        .rig
+        .kernel
+        .deps
+        .credentials
+        .lower_floor(higher.identity, PermissionMode::Ask);
+    fixture.probe.close_gate.release.notify_one();
+    assert_eq!(result(&mut higher.io).await.unwrap(), ResponseBody::Ok);
+    assert_eq!(fixture.probe.completed_closes.load(SeqCst), 1);
+    assert_eq!(
+        fixture.rig.kernel.sessions.get(target).await.unwrap().state,
+        SessionState::Stopped
+    );
+    assert!(!staged.exists());
+    fixture.finish().await;
+}
+
+async fn cold_retry(fixture: &Fixture, io: &mut Socket) {
+    use fleet_core::acp_lifecycle::{Namespace, NativeStore};
+    use fleet_store::{
+        WriteCmd,
+        acp_lifecycle::{OperationChange, OperationFailure, OperationKind},
+    };
+
+    let mut row = fixture.acp(PermissionMode::FullAccess).await;
+    fixture.rig.kernel.sessions.park(row.id).await.unwrap();
+    row.state = SessionState::Parked;
+    let key = NativeKey {
+        namespace: Namespace {
+            agent: "synthetic".into(),
+            store: NativeStore::Primary,
+        },
+        native_id: row.native.id.clone().unwrap(),
+    };
+    let attempt = OperationId::new();
+    let store = &fixture.rig.kernel.deps.store;
+    store
+        .write(WriteCmd::ChangeAcpOperation {
+            key: key.clone(),
+            change: OperationChange::Begin {
+                session: row.id,
+                generation: None,
+                attempt,
+                kind: OperationKind::Close,
+                reply_deadline: Some(Timestamp(i64::MAX)),
+            },
+        })
+        .await
+        .unwrap();
+    let id = row.id;
+    store
+        .write(WriteCmd::FinishAcpClose {
+            key,
+            attempt,
+            row,
+            outcome: Err(OperationFailure {
+                reason: "close not accepted".into(),
+                settled: true,
+            }),
+        })
+        .await
+        .unwrap();
+    fixture.probe.journal.store(true, SeqCst);
+    assert_eq!(call(io, stop(id)).await.unwrap(), ResponseBody::Ok);
+    assert_eq!(fixture.probe.retries.load(SeqCst), 1);
+    assert_eq!(
+        fixture.rig.kernel.sessions.get(id).await.unwrap().state,
+        SessionState::Stopped
+    );
+    fixture.probe.journal.store(false, SeqCst);
+}
+
+async fn delegate_stop(fixture: &Fixture, owner: SessionId, direct: &mut Socket) {
+    let host = fixture.rig.kernel.broker.tool_host(owner);
+    let spawn = host
+        .call(
+            fleet_harness::tools::ToolCallCtx::default(),
+            "fleet_delegate",
+            serde_json::json!({"prompt":"test", "description":"test"}),
+        )
+        .await;
+    assert!(!spawn.is_error, "{}", spawn.text);
+    let reply: serde_json::Value = serde_json::from_str(&spawn.text).unwrap();
+    let delegate: SessionId = serde_json::from_value(reply["delegate"].clone()).unwrap();
+    let sessions = &fixture.rig.kernel.sessions;
+    let child = tokio::time::timeout(WAIT, async {
+        loop {
+            if let Ok(row) = sessions.get(delegate).await
+                && row.state == SessionState::Idle
+            {
+                break row;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    sessions
+        .update_settings(
+            owner,
+            fleet_core::Change::Keep,
+            fleet_core::Change::Keep,
+            Some(PermissionMode::Ask),
+            None,
+        )
+        .await
+        .unwrap();
+    let floor = fixture
+        .rig
+        .reach
+        .session_authority(owner)
+        .await
+        .floor
+        .unwrap();
+    let ceiling = sessions.autonomy(delegate, child.permission_mode).ceiling;
+    assert_eq!(floor, PermissionMode::Ask);
+    assert_eq!(ceiling, PermissionMode::FullAccess);
+    let closes = fixture.probe.closes.load(SeqCst);
+    assert_refusal(
+        call(direct, stop(delegate)).await.unwrap_err(),
+        delegate,
+        "ask",
+        "full_access",
+    );
+    assert_eq!(fixture.probe.closes.load(SeqCst), closes);
+    let out = host
+        .call(
+            fleet_harness::tools::ToolCallCtx::default(),
+            "fleet_delegate_stop",
+            serde_json::json!({"delegate": delegate}),
+        )
+        .await;
+    assert!(!out.is_error, "{}", out.text);
+    assert_eq!(fixture.probe.closes.load(SeqCst), closes + 1);
+    assert_eq!(
+        fixture
+            .rig
+            .kernel
+            .sessions
+            .get(delegate)
+            .await
+            .unwrap()
+            .state,
+        SessionState::Stopped
+    );
+}
+
+async fn usage_retry(fixture: &Fixture, lower: &mut Socket, higher: &mut Socket) {
+    use fleet_core::{model::UsageLimitKind, scheduled::ScheduledState};
+    use fleet_daemon::sessions::UsageLimitHit;
+
+    let target = fixture.rig.session(PermissionMode::FullAccess).await.id;
+    let scheduled = &fixture.rig.kernel.scheduled;
+    let now = Timestamp::now();
+    let hit = UsageLimitHit {
+        session: target,
+        turn: TurnId::new(),
+        resets_at: Some(now.0 / 1000 + 600),
+        limit_kind: UsageLimitKind::Account,
+        endpoint: None,
+        stop_at: now,
+        short_retry_after: false,
+    };
+    scheduled.mark_usage_limit(hit);
+    scheduled.usage_limited(hit);
+    let retry = tokio::time::timeout(WAIT, async {
+        loop {
+            if let Some(item) = scheduled
+                .list(
+                    Some(target),
+                    Vec::new(),
+                    fleet_protocol::PageRequest::default(),
+                )
+                .await
+                .unwrap()
+                .items
+                .first()
+            {
+                break item.id;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_refusal(
+        call(lower, stop(target)).await.unwrap_err(),
+        target,
+        "ask",
+        "full_access",
+    );
+    assert_eq!(
+        scheduled.get(retry).await.unwrap().state,
+        ScheduledState::Pending
+    );
+    assert_eq!(call(higher, stop(target)).await.unwrap(), ResponseBody::Ok);
+    assert_eq!(
+        scheduled.get(retry).await.unwrap().state,
+        ScheduledState::Cancelled
+    );
+}
+
+async fn acp_close_controls(fixture: &Fixture, owner: &Session) {
+    let target = fixture.acp(PermissionMode::FullAccess).await.id;
+    let staged = fixture.stage(target).await;
+    let mut control = fixture.agent(owner).await;
+    let mut second = fixture.local(owner.id, ClientKind::Cli).await;
+    let closes = fixture.probe.closes.load(SeqCst);
+    let completed = fixture.probe.completed_closes.load(SeqCst);
+    fixture.probe.gate_acp.store(true, SeqCst);
+    let mut leaving = fixture.agent(owner).await;
+    send(&mut leaving.io, stop(target)).await;
+    tokio::time::timeout(WAIT, fixture.probe.close_gate.entered.notified())
+        .await
+        .unwrap();
+    drop(leaving.io);
+    tokio::time::timeout(WAIT, fixture.probe.close_left.notified())
+        .await
+        .unwrap();
+    assert_eq!(fixture.probe.closes.load(SeqCst), closes + 1);
+    assert_eq!(fixture.probe.completed_closes.load(SeqCst), completed);
+    assert!(staged.exists());
+
+    fixture.probe.reject_close.store(true, SeqCst);
+    send(&mut control.io, stop(target)).await;
+    tokio::time::timeout(WAIT, fixture.probe.close_gate.entered.notified())
+        .await
+        .unwrap();
+    let sessions = &fixture.rig.kernel.sessions;
+    let waiters = sessions.acp_close_waiters(target).unwrap();
+    send(&mut second, stop(target)).await;
+    tokio::time::timeout(WAIT, async {
+        while sessions
+            .acp_close_waiters(target)
+            .is_none_or(|count| count <= waiters)
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    fixture.probe.close_gate.release.notify_one();
+    let first_error = result(&mut control.io).await.unwrap_err();
+    assert_eq!(first_error.code, ErrorCode::Unavailable);
+    assert!(first_error.message.contains("close not accepted"));
+    assert_eq!(result(&mut second).await.unwrap_err(), first_error);
+    assert_eq!(fixture.probe.closes.load(SeqCst), closes + 2);
+    assert!(staged.exists());
+    fixture.probe.gate_acp.store(false, SeqCst);
+    assert_eq!(
+        call(&mut control.io, stop(target)).await.unwrap(),
+        ResponseBody::Ok
+    );
+    assert!(!staged.exists());
+    assert_eq!(fixture.probe.completed_closes.load(SeqCst), completed + 1);
+}
+
+#[tokio::test]
+async fn excluded_lifecycle_paths_match_main() {
+    let fixture = Fixture::new().await;
+    let lower = fixture.rig.session(PermissionMode::Ask).await;
+    let higher = fixture.rig.session(PermissionMode::FullAccess).await;
+    let mut lower = fixture.agent(&lower).await;
+    let mut higher_agent = fixture.agent(&higher).await;
+    let sessions = &fixture.rig.kernel.sessions;
+    let root = fixture.rig.session(PermissionMode::FullAccess).await.id;
+    let child = fixture.rig.child(root, PermissionMode::FullAccess).await.id;
+    for target in [root, child] {
+        fixture.run_turn(target).await;
+    }
+    assert_eq!(
+        call(
+            &mut lower.io,
+            RequestBody::Interrupt {
+                session: root,
+                scope: StopScope::Tree
+            }
+        )
+        .await
+        .unwrap(),
+        ResponseBody::Ok
+    );
+    assert_eq!(fixture.probe.interrupts.load(SeqCst), 2);
+    assert_eq!(
+        call(
+            &mut lower.io,
+            RequestBody::StopSession {
+                id: root,
+                scope: StopScope::Tree
+            }
+        )
+        .await
+        .unwrap(),
+        ResponseBody::Ok
+    );
+    assert_eq!(fixture.probe.closes.load(SeqCst), 2);
+    for target in [root, child] {
+        assert_eq!(
+            sessions.get(target).await.unwrap().state,
+            SessionState::Stopped
+        );
+    }
+
+    let cold = fixture.rig.session(PermissionMode::FullAccess).await.id;
+    sessions.park(cold).await.unwrap();
+    let closes = fixture.probe.closes.load(SeqCst);
+    assert_eq!(
+        call(&mut lower.io, RequestBody::ParkSession { id: cold })
+            .await
+            .unwrap(),
+        ResponseBody::Ok
+    );
+    assert_eq!(
+        sessions.get(cold).await.unwrap().state,
+        SessionState::Parked
+    );
+    assert_eq!(
+        call(&mut lower.io, stop(cold)).await.unwrap(),
+        ResponseBody::Ok
+    );
+    assert_eq!(
+        sessions.get(cold).await.unwrap().state,
+        SessionState::Stopped
+    );
+    assert_eq!(fixture.probe.closes.load(SeqCst), closes);
+    cold_retry(&fixture, &mut lower.io).await;
+    usage_retry(&fixture, &mut lower.io, &mut higher_agent.io).await;
+
+    for kind in [
+        ClientKind::Cli,
+        ClientKind::McpStdio,
+        ClientKind::McpHttp,
+        ClientKind::Remote,
+    ] {
+        let mut socket = fixture.local(higher.id, kind).await;
+        let target = fixture.rig.session(PermissionMode::FullAccess).await.id;
+        let closes = fixture.probe.closes.load(SeqCst);
+        if kind == ClientKind::Remote {
+            let mut ctx = RequestCtx::internal();
+            ctx.caller = Caller::Remote(fleet_daemon::ctx::RemoteCaller { controller: None });
+            let expected = fixture
+                .rig
+                .kernel
+                .handle(&ctx, stop(target))
+                .await
+                .unwrap_err();
+            let actual = call(&mut socket, stop(target)).await.unwrap_err();
+            assert_eq!(actual.code, expected.code);
+            assert_eq!(actual.message, expected.message);
+            assert_eq!(fixture.probe.closes.load(SeqCst), closes);
+            assert_eq!(
+                call(&mut higher_agent.io, stop(target)).await.unwrap(),
+                ResponseBody::Ok
+            );
+        } else {
+            assert_eq!(
+                call(&mut socket, stop(target)).await.unwrap(),
+                ResponseBody::Ok
+            );
+        }
+        assert_eq!(fixture.probe.closes.load(SeqCst), closes + 1);
+        if kind == ClientKind::McpHttp {
+            let target = fixture.rig.session(PermissionMode::FullAccess).await.id;
+            fixture.run_turn(target).await;
+            let interrupts = fixture.probe.interrupts.load(SeqCst);
+            assert_eq!(
+                call(&mut socket, interrupt(target)).await.unwrap(),
+                ResponseBody::Ok
+            );
+            assert_eq!(fixture.probe.interrupts.load(SeqCst), interrupts + 1);
+
+            let target = fixture.rig.session(PermissionMode::FullAccess).await.id;
+            let closes = fixture.probe.closes.load(SeqCst);
+            assert_eq!(
+                call(&mut socket, RequestBody::ParkSession { id: target })
+                    .await
+                    .unwrap(),
+                ResponseBody::Ok
+            );
+            assert_eq!(fixture.probe.closes.load(SeqCst), closes + 1);
+        }
+    }
+
+    for caller in [Caller::Internal, caller(lower.identity, None)] {
+        let mut ctx = RequestCtx::internal();
+        ctx.caller = caller;
+        let target = fixture.rig.session(PermissionMode::FullAccess).await.id;
+        let closes = fixture.probe.closes.load(SeqCst);
+        assert_eq!(
+            fixture.rig.kernel.handle(&ctx, stop(target)).await.unwrap(),
+            ResponseBody::Ok
+        );
+        assert_eq!(fixture.probe.closes.load(SeqCst), closes + 1);
+    }
+
+    acp_close_controls(&fixture, &higher).await;
+    delegate_stop(&fixture, higher.id, &mut higher_agent.io).await;
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn conflicting_session_evidence_is_checked() {
+    let fixture = Fixture::new().await;
+    let owner = fixture.rig.session(PermissionMode::Ask).await;
+    let other = fixture.rig.session(PermissionMode::Ask).await;
+    let stream = UnixStream::connect(&fixture.rig.kernel.deps.paths.socket)
+        .await
+        .unwrap();
+    let (mut invalid, _) = challenge(stream, ClientKind::Cli).await;
+    invalid
+        .send(ClientMessage::Auth(Auth {
+            proof: Proof::ZERO,
+            session: Some(SessionProof {
+                session: other.id,
+                proof: Proof::ZERO,
+            }),
+            remote: None,
+        }))
+        .await
+        .unwrap();
+    assert!(matches!(
+        receive(&mut invalid).await,
+        ServerMessage::Goodbye {
+            reason: GoodbyeReason::Unauthorized
+        }
+    ));
+    let mut callers = Vec::new();
+    for kind in [ClientKind::Cli, ClientKind::McpStdio, ClientKind::McpHttp] {
+        callers.push(fixture.agent_with_claim(&owner, kind, other.id).await);
+    }
+    let mut control = fixture.agent(&owner).await;
+    let actions: [fn(SessionId) -> RequestBody; 3] =
+        [interrupt, stop, |id| RequestBody::ParkSession { id }];
+    for action in actions {
+        let target = fixture.rig.session(PermissionMode::Ask).await.id;
+        let counter = if matches!(action(target), RequestBody::Interrupt { .. }) {
+            fixture.run_turn(target).await;
+            &fixture.probe.interrupts
+        } else {
+            &fixture.probe.closes
+        };
+        let sessions = &fixture.rig.kernel.sessions;
+        let before = sessions.get(target).await.unwrap();
+        let staged = fixture.stage(target).await;
+        let calls = counter.load(SeqCst);
+        for caller in &mut callers {
+            assert_refusal(
+                call(&mut caller.io, action(target)).await.unwrap_err(),
+                target,
+                "plan",
+                "ask",
+            );
+            assert_eq!(sessions.get(target).await.unwrap().state, before.state);
+            assert!(staged.exists());
+            assert_eq!(counter.load(SeqCst), calls);
+        }
+        assert_eq!(
+            call(&mut control.io, action(target)).await.unwrap(),
+            ResponseBody::Ok
+        );
+        assert_eq!(counter.load(SeqCst), calls + 1);
+    }
+    fixture.finish().await;
+}
+
+async fn assert_socket_bounds(
+    fixture: &Fixture,
+    io: &mut Socket,
+    mode: PermissionMode,
+    floor: &str,
+) {
+    let actions: [fn(SessionId) -> RequestBody; 3] =
+        [interrupt, stop, |id| RequestBody::ParkSession { id }];
+    for action in actions {
+        let higher = fixture.rig.session(PermissionMode::FullAccess).await.id;
+        let equal = fixture.rig.session(mode).await.id;
+        let counter = if matches!(action(higher), RequestBody::Interrupt { .. }) {
+            fixture.run_turn(higher).await;
+            fixture.run_turn(equal).await;
+            &fixture.probe.interrupts
+        } else {
+            &fixture.probe.closes
+        };
+        let sessions = &fixture.rig.kernel.sessions;
+        let state = sessions.get(higher).await.unwrap().state;
+        let calls = counter.load(SeqCst);
+        assert_refusal(
+            call(io, action(higher)).await.unwrap_err(),
+            higher,
+            floor,
+            "full_access",
+        );
+        assert_eq!(sessions.get(higher).await.unwrap().state, state);
+        assert_eq!(counter.load(SeqCst), calls);
+        assert_eq!(call(io, action(equal)).await.unwrap(), ResponseBody::Ok);
+        assert_eq!(counter.load(SeqCst), calls + 1);
+    }
+}
+
+#[tokio::test]
+async fn admission_follows_authenticated_evidence() {
+    let fixture = Fixture::new().await;
+    let owner = fixture.rig.session(PermissionMode::Ask).await;
+    let mut command = Command::new("/bin/sh");
+    command
+        .args(["-c", r#""$@" & wait $!"#, "sh"])
+        .arg(std::env::current_exe().unwrap());
+    for (kind, command) in [
+        (ClientKind::Cli, None),
+        (ClientKind::McpStdio, None),
+        (ClientKind::McpHttp, None),
+        (ClientKind::McpHttp, Some(command)),
+    ] {
+        let mut agent = if let Some(command) = command {
+            fixture.spawn_agent(command, &owner, kind, owner.id).await
+        } else {
+            fixture.agent_with_kind(&owner, kind).await
+        };
+        let ResponseBody::DaemonStatus(status) = call(&mut agent.io, RequestBody::DaemonStatus)
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        let expected = if kind == ClientKind::McpHttp {
+            CallerKind::Unverified
+        } else {
+            CallerKind::Session
+        };
+        assert_eq!(status.caller.unwrap().kind, expected);
+        assert_socket_bounds(&fixture, &mut agent.io, PermissionMode::Ask, "ask").await;
+    }
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn credential_only_session_is_checked() {
+    const RELAY: &str = "FLEET_TEST_ADMISSION_RELAY";
+    if let Some(relay) = std::env::var_os(RELAY) {
+        rustix::process::setsid().unwrap();
+        let fixture = Fixture::new().await;
+        let owner = fixture.rig.session(PermissionMode::Ask).await;
+        let mut stream = UnixStream::connect(relay).await.unwrap();
+        let path = fixture.rig.kernel.deps.paths.socket.as_os_str().as_bytes();
+        stream
+            .write_u16(path.len().try_into().unwrap())
+            .await
+            .unwrap();
+        stream.write_all(path).await.unwrap();
+        let mut io = fixture
+            .authenticate(stream, owner.id, ClientKind::McpStdio)
+            .await;
+        let ResponseBody::DaemonStatus(status) =
+            call(&mut io, RequestBody::DaemonStatus).await.unwrap()
+        else {
+            panic!()
+        };
+        let caller = status.caller.unwrap();
+        assert_eq!(caller.kind, CallerKind::Session);
+        assert_eq!(caller.session, Some(owner.id));
+        assert_socket_bounds(&fixture, &mut io, PermissionMode::Plan, "plan").await;
+        fixture.finish().await;
+        return;
+    }
+
+    let home = crate::test_tempdir::tempdir().unwrap();
+    let relay_path = home.path().join("relay");
+    let relay = UnixListener::bind(&relay_path).unwrap();
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            concat!(module_path!(), "::credential_only_session_is_checked")
+                .split_once("::")
+                .unwrap()
+                .1,
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(RELAY, &relay_path)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    tokio::time::timeout(WAIT, async {
+        let (mut stream, _) = relay.accept().await.unwrap();
+        let mut path = vec![0; usize::from(stream.read_u16().await.unwrap())];
+        stream.read_exact(&mut path).await.unwrap();
+        let mut socket = UnixStream::connect(OsStr::from_bytes(&path)).await.unwrap();
+        let transfer = tokio::io::copy_bidirectional(&mut stream, &mut socket).await;
+        assert!(child.wait().await.unwrap().success());
+        if let Err(error) = transfer {
+            assert!(
+                matches!(
+                    error.kind(),
+                    std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe
+                ),
+                "{error}"
+            );
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn stdio_mcp_lifecycle_obeys_reach() {
+    let fixture = Fixture::new().await;
+    let kind = ClientKind::McpStdio;
+    let ask = fixture.rig.session(PermissionMode::Ask).await;
+    let full = fixture.rig.session(PermissionMode::FullAccess).await;
+    let mut equal = fixture.agent_with_kind(&full, kind).await;
+    let actions: [fn(SessionId) -> RequestBody; 3] =
+        [interrupt, stop, |id| RequestBody::ParkSession { id }];
+    for action in actions {
+        let target = fixture.rig.session(PermissionMode::FullAccess).await.id;
+        let counter = if matches!(action(target), RequestBody::Interrupt { .. }) {
+            fixture.run_turn(target).await;
+            &fixture.probe.interrupts
+        } else {
+            &fixture.probe.closes
+        };
+        let before = counter.load(SeqCst);
+        assert_eq!(
+            call(&mut equal.io, action(target)).await.unwrap(),
+            ResponseBody::Ok
+        );
+        assert_eq!(counter.load(SeqCst), before + 1);
+    }
+    let mut person = fixture.local(ask.id, kind).await;
+    let target = fixture.rig.session(PermissionMode::FullAccess).await.id;
+    let closes = fixture.probe.closes.load(SeqCst);
+    assert_eq!(
+        call(&mut person, stop(target)).await.unwrap(),
+        ResponseBody::Ok
+    );
+    assert_eq!(fixture.probe.closes.load(SeqCst), closes + 1);
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn report_delivery_matches_main() {
+    let fixture = Fixture::new().await;
+    let owner = fixture.rig.session(PermissionMode::Ask).await;
+    let mut agent = fixture.agent(&owner).await;
+    for durable in [false, true] {
+        let target = fixture.rig.session(PermissionMode::FullAccess).await.id;
+        let sink = fixture.probe.sink(target);
+        let (paused, release) = fixture.rig.kernel.sessions.turn_end_pause().arm(target);
+        fixture
+            .rig
+            .kernel
+            .sessions
+            .send_turn(&RequestCtx::internal(), target, TurnInput::text("test"))
+            .await
+            .unwrap();
+        tokio::time::timeout(WAIT, paused).await.unwrap().unwrap();
+        let report = || HarnessEvent::PermissionMode(PermissionMode::Ask);
+        if durable {
+            sink.send_durable_with(|| Some(report())).await.unwrap();
+        } else {
+            sink.send(report()).await.unwrap();
+        }
+        let closes = fixture.probe.closes.load(SeqCst);
+        assert_refusal(
+            call(&mut agent.io, stop(target)).await.unwrap_err(),
+            target,
+            "ask",
+            "full_access",
+        );
+        assert_eq!(fixture.probe.closes.load(SeqCst), closes);
+        release.send(()).unwrap();
+        fixture.mode(target, PermissionMode::Ask).await;
+        assert_eq!(
+            call(&mut agent.io, stop(target)).await.unwrap(),
+            ResponseBody::Ok
+        );
+        assert_eq!(fixture.probe.closes.load(SeqCst), closes + 1);
+    }
+    fixture.finish().await;
+}

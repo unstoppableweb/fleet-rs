@@ -13375,7 +13375,9 @@ async fn acp_binding_repair_requires_the_person_even_for_a_cli_peer() {
     ctx.client.kind = fleet_protocol::handshake::ClientKind::Cli;
     for caller in [
         Caller::Internal,
-        Caller::Unverified,
+        Caller::Unverified {
+            conflicting_session_evidence: false,
+        },
         Caller::Session(SessionCaller {
             session: Some(id),
             harness: None,
@@ -14470,7 +14472,10 @@ for line in sys.stdin:
 #[cfg(unix)]
 #[tokio::test]
 async fn unverified_initial_text_must_not_be_treated_as_generated_prose() {
-    caller_initial_text(Caller::Unverified).await;
+    caller_initial_text(Caller::Unverified {
+        conflicting_session_evidence: false,
+    })
+    .await;
 }
 
 #[cfg(unix)]

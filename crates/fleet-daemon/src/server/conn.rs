@@ -202,6 +202,7 @@ async fn serve_inner(shared: Arc<Shared>, stream: UnixStream, id: u64, _guard: C
         next_sub: 1,
         requests: 0,
         caller: accepted.caller.clone(),
+        lifecycle_caller: accepted.lifecycle_caller,
         local_repair: matches!(accepted.caller, crate::ctx::Caller::Person)
             .then(|| Arc::new(crate::ctx::LocalRepair::new(uid))),
         earlier_run_hint,
@@ -304,6 +305,7 @@ struct Conn {
     requests: u64,
     /// Who the peer is, fixed at accept (never promoted later).
     caller: crate::ctx::Caller,
+    lifecycle_caller: crate::ctx::Caller,
     local_repair: Option<Arc<crate::ctx::LocalRepair>>,
     /// Set when the earlier-run limit made this peer unverified (it would
     /// otherwise have been a would-be person): what its refusals add, the
@@ -479,6 +481,7 @@ impl Conn {
         let task = run_request(
             Arc::clone(&self.shared.kernel),
             ctx,
+            self.lifecycle_caller.clone(),
             id,
             body,
             self.out.clone(),
@@ -826,6 +829,7 @@ impl CreateSubscription {
 async fn run_request(
     kernel: Arc<Kernel>,
     ctx: RequestCtx,
+    lifecycle_caller: crate::ctx::Caller,
     id: u64,
     body: RequestBody,
     out: mpsc::Sender<Outbound>,
@@ -846,7 +850,13 @@ async fn run_request(
         None => None,
     };
     let create_id = subscribed_create.as_ref().map(|(ready, _)| ready.session);
-    let work = AssertUnwindSafe(kernel.handle_with_create_id(&ctx, body, create_id)).catch_unwind();
+    let work = AssertUnwindSafe(kernel.handle_with_create_id(
+        &ctx,
+        body,
+        create_id,
+        Some(&lifecycle_caller),
+    ))
+    .catch_unwind();
     tokio::pin!(work);
 
     let outcome = match deadline {

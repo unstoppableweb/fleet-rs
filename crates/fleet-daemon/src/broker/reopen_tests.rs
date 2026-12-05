@@ -3529,7 +3529,9 @@ async fn delivery_inspection_keeps_retired_queue_out_of_parent_waits() {
             page: PageRequest::default(),
         };
         let mut ctx = RequestCtx::internal();
-        ctx.caller = crate::ctx::Caller::Unverified;
+        ctx.caller = crate::ctx::Caller::Unverified {
+            conflicting_session_evidence: false,
+        };
         assert_eq!(
             rig.kernel
                 .sessions

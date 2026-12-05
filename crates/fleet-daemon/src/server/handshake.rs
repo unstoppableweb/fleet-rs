@@ -35,6 +35,7 @@ pub(super) struct Accepted {
     pub(super) codec: Codec,
     /// Who the peer is (its process tree and any session proof).
     pub(super) caller: Caller,
+    pub(super) lifecycle_caller: Caller,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -180,7 +181,7 @@ async fn exchange(
     // this process and any session credential. A failed claim, or a remote
     // client with no claim, is refused here: even `Unverified` could change
     // state.
-    let caller = match remote {
+    let lifecycle_caller = match remote {
         Some(remote) if remote_proof => Caller::Remote(RemoteCaller {
             controller: remote.controller,
         }),
@@ -198,7 +199,7 @@ async fn exchange(
                 codec,
             ));
         }
-        None => caller_of(peer, session_check, hello.client.kind, |identity| {
+        None => caller_of(peer, session_check, |identity| {
             shared.kernel.deps.credentials.process_authority(identity)
         }),
     };
@@ -211,11 +212,27 @@ async fn exchange(
     });
     write_message(writer, codec, &welcome, write_timeout).await?;
     Ok(Accepted {
+        caller: policy_caller(&lifecycle_caller, hello.client.kind),
         hello,
         protocol,
         codec,
-        caller,
+        lifecycle_caller,
     })
+}
+
+const UNVERIFIED_OTHER: Caller = Caller::Unverified {
+    conflicting_session_evidence: false,
+};
+const UNVERIFIED_CONFLICT: Caller = Caller::Unverified {
+    conflicting_session_evidence: true,
+};
+
+fn policy_caller(caller: &Caller, kind: fleet_protocol::ClientKind) -> Caller {
+    if !matches!(caller, Caller::Remote(_)) && kind == fleet_protocol::ClientKind::McpHttp {
+        UNVERIFIED_OTHER
+    } else {
+        caller.clone()
+    }
 }
 
 /// Combines where the peer runs with what its session proof turned out to be
@@ -228,34 +245,19 @@ async fn exchange(
 pub(super) fn caller_of(
     peer: PeerClass,
     proof: Option<ProofCheck>,
-    kind: fleet_protocol::ClientKind,
     process_authority: impl FnOnce(
         ProcessIdentity,
     ) -> Option<(Served, fleet_core::model::PermissionMode)>,
 ) -> Caller {
     match peer {
-        // Only code inside this process connects from its pid: the external
-        // HTTP MCP bridge, whose bearer any same-uid process can read, and
-        // tests.
-        // An HTTP MCP bridge, in fleetd or a `fleet mcp --http` the person
-        // started, serves whoever holds its bearer, a file any same-uid
-        // process can read: never the person. (The kind is self-reported, but
-        // claiming it only ever lowers authority.)
-        _ if matches!(
-            kind,
-            fleet_protocol::ClientKind::McpHttp | fleet_protocol::ClientKind::Remote
-        ) =>
-        {
-            Caller::Unverified
-        }
         PeerClass::InProcess => Caller::Person,
-        PeerClass::Uncertain => Caller::Unverified,
+        PeerClass::Uncertain => UNVERIFIED_OTHER,
         // In the session a daemon only shares (one an agent started, or a
         // shell job): its creator, proving the credential it inherited, is
         // its person; anyone else there is unverifiable.
         PeerClass::SharedSession => match proof {
             Some(ProofCheck::Inherited) => Caller::Person,
-            _ => Caller::Unverified,
+            _ => UNVERIFIED_OTHER,
         },
         PeerClass::Agent { root } => {
             let served = root
@@ -270,7 +272,7 @@ pub(super) fn caller_of(
                 Some(ProofCheck::Valid(claimed)) if served.contains(&claimed) => Some(claimed),
                 // A credential this tree does not serve, an unknown one, or
                 // the inherited one leaking into an agent of this daemon.
-                Some(_) => return Caller::Unverified,
+                Some(_) => return UNVERIFIED_CONFLICT,
             };
             Caller::Session(SessionCaller {
                 evidence: if proof.is_some() {
@@ -289,7 +291,7 @@ pub(super) fn caller_of(
                 harness: None,
                 evidence: Evidence::Credential,
             }),
-            Some(ProofCheck::Unknown) => Caller::Unverified,
+            Some(ProofCheck::Unknown) => UNVERIFIED_CONFLICT,
         },
     }
 }
@@ -311,9 +313,18 @@ mod tests {
     use fleet_core::model::PermissionMode;
     use fleet_protocol::ClientKind;
 
-    use super::{PeerClass, ProofCheck, caller_of};
+    use super::{PeerClass, ProofCheck, UNVERIFIED_CONFLICT, UNVERIFIED_OTHER, policy_caller};
     use crate::credentials::Served;
     use crate::ctx::{Caller, Evidence, ProcessIdentity, SessionCaller};
+
+    fn caller_of(
+        peer: PeerClass,
+        proof: Option<ProofCheck>,
+        kind: ClientKind,
+        process_authority: impl FnOnce(ProcessIdentity) -> Option<(Served, PermissionMode)>,
+    ) -> Caller {
+        policy_caller(&super::caller_of(peer, proof, process_authority), kind)
+    }
 
     fn s(n: u8) -> SessionId {
         format!("ses_{n:0<26}")
@@ -350,13 +361,13 @@ mod tests {
         );
         assert_eq!(
             caller_of(PeerClass::InProcess, None, ClientKind::McpHttp, served(&[])),
-            Caller::Unverified
+            UNVERIFIED_OTHER
         );
         // A `fleet mcp --http` bridge the person started serves anyone with
         // its bearer file.
         assert_eq!(
             caller_of(PeerClass::Outside, None, ClientKind::McpHttp, served(&[])),
-            Caller::Unverified
+            UNVERIFIED_OTHER
         );
     }
 
@@ -370,17 +381,14 @@ mod tests {
             caller_of(shared, Some(ProofCheck::Inherited), CLI, served(&[])),
             Caller::Person
         );
-        assert_eq!(
-            caller_of(shared, None, CLI, served(&[])),
-            Caller::Unverified
-        );
+        assert_eq!(caller_of(shared, None, CLI, served(&[])), UNVERIFIED_OTHER);
         assert_eq!(
             caller_of(shared, Some(ProofCheck::Valid(s(1))), CLI, served(&[])),
-            Caller::Unverified
+            UNVERIFIED_OTHER
         );
         assert_eq!(
             caller_of(shared, Some(ProofCheck::Unknown), CLI, served(&[])),
-            Caller::Unverified
+            UNVERIFIED_OTHER
         );
     }
 
@@ -390,10 +398,11 @@ mod tests {
             None,
             Some(ProofCheck::Inherited),
             Some(ProofCheck::Valid(s(1))),
+            Some(ProofCheck::Unknown),
         ] {
             assert_eq!(
                 caller_of(PeerClass::Uncertain, proof, CLI, served(&[])),
-                Caller::Unverified
+                UNVERIFIED_OTHER
             );
         }
     }
@@ -438,7 +447,7 @@ mod tests {
         ));
         assert_eq!(
             caller_of(orphan, Some(ProofCheck::Valid(s(1))), CLI, |_| None),
-            Caller::Unverified
+            UNVERIFIED_CONFLICT
         );
     }
 
@@ -447,19 +456,23 @@ mod tests {
         // Borrowed from another session's environment.
         assert_eq!(
             caller_of(ROOT, Some(ProofCheck::Valid(s(9))), CLI, served(&[s(1)])),
-            Caller::Unverified
+            UNVERIFIED_CONFLICT
         );
         assert_eq!(
             caller_of(ROOT, Some(ProofCheck::Unknown), CLI, served(&[s(1)])),
-            Caller::Unverified
+            UNVERIFIED_CONFLICT
         );
         assert_eq!(
             caller_of(ROOT, Some(ProofCheck::Inherited), CLI, served(&[s(1)])),
-            Caller::Unverified
+            UNVERIFIED_CONFLICT
         );
         assert_eq!(
             caller_of(ROOT, Some(ProofCheck::Valid(s(1))), CLI, |_| None),
-            Caller::Unverified
+            UNVERIFIED_CONFLICT
+        );
+        assert_eq!(
+            UNVERIFIED_CONFLICT.view().kind,
+            fleet_protocol::response::CallerKind::Unverified
         );
     }
 
@@ -485,7 +498,7 @@ mod tests {
                 CLI,
                 served(&[])
             ),
-            Caller::Unverified
+            UNVERIFIED_CONFLICT
         );
         assert_eq!(
             caller_of(

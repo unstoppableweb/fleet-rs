@@ -526,7 +526,9 @@ async fn checked_fork_retry_terminal_unavailable_is_person_only_and_settles() {
         retry: Some(attempt),
     };
     let mut ctx = RequestCtx::internal();
-    ctx.caller = crate::ctx::Caller::Unverified;
+    ctx.caller = crate::ctx::Caller::Unverified {
+        conflicting_session_evidence: false,
+    };
     assert_eq!(
         kernel.handle(&ctx, retry()).await.unwrap_err().code,
         ErrorCode::Unauthorized

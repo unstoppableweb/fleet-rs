@@ -312,7 +312,12 @@ async fn an_agent_may_tighten_limits_but_only_the_person_may_loosen_them() {
     assert_eq!(rig.entry(LimitKey::MaxLiveSessions).await.value, 100);
 
     // Loosening, every way, by an agent or a caller fleetd cannot verify.
-    for caller in [agent(), Caller::Unverified] {
+    for caller in [
+        agent(),
+        Caller::Unverified {
+            conflicting_session_evidence: false,
+        },
+    ] {
         let message = refused(
             rig.set_as(caller.clone(), vec![change("max_live_sessions", Some(200))])
                 .await,

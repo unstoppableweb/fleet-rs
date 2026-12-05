@@ -3870,7 +3870,13 @@ async fn set_source_accepts_related_url_moves_and_backfills_an_empty_local_repo(
     };
     let mirror = env.paths.mirror(project.id);
     let before = repo_fingerprint(&mirror)?;
-    for caller in [Caller::Internal, Caller::Unverified, session] {
+    for caller in [
+        Caller::Internal,
+        Caller::Unverified {
+            conflicting_session_evidence: false,
+        },
+        session,
+    ] {
         ctx.caller = caller;
         let error = env.kernel.handle(&ctx, update.clone()).await.unwrap_err();
         assert_eq!(error.code, ErrorCode::Unauthorized);

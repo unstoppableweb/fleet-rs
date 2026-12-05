@@ -114,7 +114,9 @@ pub(crate) fn creation_origin(ctx: &RequestCtx, kind: CreationKind) -> WorktreeC
         .then(|| CompactString::from(format!("{} {}", ctx.client.name, ctx.client.version)));
     let (session, agent) = match &ctx.caller {
         Caller::Session(caller) => (caller.session, caller.session.is_none()),
-        Caller::Internal | Caller::Person | Caller::Remote(_) | Caller::Unverified => (None, false),
+        Caller::Internal | Caller::Person | Caller::Remote(_) | Caller::Unverified { .. } => {
+            (None, false)
+        }
     };
     WorktreeCreation {
         via,

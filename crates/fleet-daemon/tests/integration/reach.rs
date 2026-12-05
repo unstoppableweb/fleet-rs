@@ -26,6 +26,9 @@ use fleet_protocol::error::ErrorCode;
 use fleet_protocol::request::CreateSession;
 use tokio::process::{Child, Command};
 
+#[path = "reach/lifecycle_admission.rs"]
+mod lifecycle_admission;
+
 struct Rig {
     kernel: Arc<Kernel>,
     reach: Arc<Reach>,
@@ -241,6 +244,25 @@ async fn wait_for_running(kernel: &Kernel, id: SessionId) -> Session {
 
 #[test]
 fn caller_child_helper() {
+    if let (Some(relay), Some(socket)) = (
+        std::env::var_os("FLEET_TEST_REACH_RELAY"),
+        std::env::var_os("FLEET_TEST_REACH_SOCKET"),
+    ) {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+            .block_on(async {
+                let mut relay = tokio::net::UnixStream::connect(relay).await.expect("relay");
+                let mut socket = tokio::net::UnixStream::connect(socket)
+                    .await
+                    .expect("socket");
+                tokio::io::copy_bidirectional(&mut relay, &mut socket)
+                    .await
+                    .expect("relay ends");
+            });
+        return;
+    }
     if std::env::var_os("FLEET_TEST_REACH_CHILD").is_some() {
         let mut line = String::new();
         std::io::stdin()
@@ -322,7 +344,12 @@ async fn unknown_child_and_credential_only_callers_are_plan() {
         harness: None,
         evidence: Evidence::Credential,
     });
-    for caller in [borrowed, Caller::Unverified] {
+    for caller in [
+        borrowed,
+        Caller::Unverified {
+            conflicting_session_evidence: false,
+        },
+    ] {
         let auth = rig.reach.authority(&caller).await;
         assert_eq!(auth.floor, Some(PermissionMode::Plan));
         assert_eq!(auth.tree, Vec::<SessionId>::new());
@@ -2267,7 +2294,9 @@ mod request_contracts {
         let process =
             BoundProcess::new(&rig.kernel.deps.credentials, owner.id, PermissionMode::Ask);
         let mut ctx = process.ctx(Some(owner.id));
-        ctx.caller = Caller::Unverified;
+        ctx.caller = Caller::Unverified {
+            conflicting_session_evidence: false,
+        };
         let before = rows(&rig.kernel).await;
 
         denied(

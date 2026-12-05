@@ -194,7 +194,7 @@ impl Env {
                     let policy = ClosePolicy::Shutdown { mid_turn };
                     let acp = live.row.lock().harness.kind == HarnessKind::Acp;
                     let closed = if acp {
-                        self.close_session(live.id, mode, policy, false, None)
+                        self.close_session(live.id, mode, policy, false, None, None)
                             .await
                             .map_err(CallError::from)
                     } else {

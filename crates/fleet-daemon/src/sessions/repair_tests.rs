@@ -586,7 +586,14 @@ async fn send_after_parked_mailbox_close(policy: super::super::actor::ClosePolic
             rig.kernel
                 .sessions
                 .env
-                .close_session(session, fleet_harness::CloseMode::Park, policy, false, None)
+                .close_session(
+                    session,
+                    fleet_harness::CloseMode::Park,
+                    policy,
+                    false,
+                    None,
+                    None,
+                )
                 .await
         }
     });
@@ -1676,7 +1683,13 @@ async fn every_repair_surface_requires_verified_local_person() {
         .await;
     for (caller, kind, verified_socket) in [
         (Caller::Internal, ClientKind::Cli, true),
-        (Caller::Unverified, ClientKind::Cli, true),
+        (
+            Caller::Unverified {
+                conflicting_session_evidence: false,
+            },
+            ClientKind::Cli,
+            true,
+        ),
         (
             Caller::Remote(RemoteCaller { controller: None }),
             ClientKind::Cli,

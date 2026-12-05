@@ -415,6 +415,12 @@ Create and change things:
   `confirm: true`.
 - `fleet_import_apply` - import named items from Canopy.
 
+The daemon checks the caller authority for an interrupt, stop, or park request of one live session.
+A caller that the daemon authenticates as a session is checked, whether or not the daemon knows its harness.
+No interrupt or close is sent to the actor that failed admission.
+A refused stop may already have cancelled a queued reopen.
+Check the session state and request the reopen again if needed.
+
 Destructive (confirm with the user first):
 
 - `fleet_session_stop` - end a session's agent (transcript kept). `scope: tree` also

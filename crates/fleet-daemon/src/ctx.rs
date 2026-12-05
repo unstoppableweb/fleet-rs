@@ -113,7 +113,7 @@ impl RequestCtx {
                 MessageSource::Agent { from: None }
             }
             Caller::Remote(_) => MessageSource::Remote,
-            Caller::Unverified => MessageSource::Unknown,
+            Caller::Unverified { .. } => MessageSource::Unknown,
         };
         Some(SentSource::of(source))
     }
@@ -168,7 +168,7 @@ pub enum Caller {
     /// unknown or disagreeing session proof, or the external HTTP MCP bridge
     /// (whose bearer any same-uid process can read). Never treated as the
     /// person.
-    Unverified,
+    Unverified { conflicting_session_evidence: bool },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -215,7 +215,7 @@ impl Caller {
                 .map_or(Provenance::System, |from| Provenance::Agent { from }),
             // Later phases decide remote provenance. Hosted controllers must
             // never gain Human provenance from their in-process host.
-            Self::Remote(_) | Self::Unverified => Provenance::System,
+            Self::Remote(_) | Self::Unverified { .. } => Provenance::System,
         }
     }
 }
@@ -239,7 +239,7 @@ impl Caller {
             Self::Person => (CallerKind::Person, None),
             Self::Session(caller) => (CallerKind::Session, caller.session),
             Self::Remote(_) => (CallerKind::Remote, None),
-            Self::Unverified => (CallerKind::Unverified, None),
+            Self::Unverified { .. } => (CallerKind::Unverified, None),
         };
         CallerView { kind, session }
     }
@@ -269,7 +269,7 @@ impl Caller {
             Self::Person => "person",
             Self::Session(_) => "session",
             Self::Remote(_) => "remote",
-            Self::Unverified => "unverified",
+            Self::Unverified { .. } => "unverified",
         }
     }
 }
@@ -393,7 +393,15 @@ mod tests {
             of(MessageSource::Mcp { session: Some(id) })
         );
         for kind in [ClientKind::Gui, ClientKind::Cli, ClientKind::McpStdio] {
-            assert_eq!(source(Caller::Unverified, kind), of(MessageSource::Unknown));
+            assert_eq!(
+                source(
+                    Caller::Unverified {
+                        conflicting_session_evidence: false
+                    },
+                    kind
+                ),
+                of(MessageSource::Unknown)
+            );
         }
         assert_eq!(
             source(
@@ -429,7 +437,9 @@ mod tests {
         let others = [
             session(Some(id)),
             session(None),
-            Caller::Unverified,
+            Caller::Unverified {
+                conflicting_session_evidence: false,
+            },
             Caller::Remote(RemoteCaller { controller: None }),
         ];
         for caller in others {

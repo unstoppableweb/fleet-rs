@@ -132,7 +132,7 @@ impl Reach {
         };
         match caller {
             Caller::Person | Caller::Internal => auth.floor = None,
-            Caller::Unverified => {}
+            Caller::Unverified { .. } => {}
             Caller::Remote(_) => auth.floor = Some(REMOTE_FLOOR),
             Caller::Session(caller) => {
                 auth.process = caller.harness;
@@ -306,15 +306,24 @@ impl Reach {
         auth: &CallerAuthority,
         target: SessionId,
     ) -> ServiceResult<()> {
-        let Some(floor) = auth.floor else {
+        if auth.floor.is_none() {
             return Ok(());
-        };
+        }
         let row = self.sessions.get(target).await?;
         let ceiling = self.sessions.autonomy(target, row.permission_mode).ceiling;
-        if ceiling.within(floor) {
-            Ok(())
-        } else {
-            Err(refusal(&format!("act on session {target}"), ceiling, floor))
+        Self::check_target_mode(auth, target, ceiling)
+    }
+
+    pub(super) fn check_target_mode(
+        auth: &CallerAuthority,
+        target: SessionId,
+        ceiling: PermissionMode,
+    ) -> ServiceResult<()> {
+        match auth.floor {
+            Some(floor) if !ceiling.within(floor) => {
+                Err(refusal(&format!("act on session {target}"), ceiling, floor))
+            }
+            _ => Ok(()),
         }
     }
 

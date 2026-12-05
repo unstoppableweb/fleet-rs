@@ -51,7 +51,7 @@ fn create_binding(caller: &Caller, method: &str, request: &CreateSession) -> Opt
             ])
         }
         Caller::Remote(caller) => serde_json::json!(["remote", caller.controller]),
-        Caller::Session(_) | Caller::Unverified => return None,
+        Caller::Session(_) | Caller::Unverified { .. } => return None,
     };
     let bytes = serde_json::to_vec(&("fleet.create.v2", principal, method, request)).ok()?;
     Some(data_encoding::HEXLOWER.encode(&Sha256::digest(bytes)))
@@ -1085,7 +1085,7 @@ impl Env {
                     fleet_core::handoff::InputOrigin::Person
                 }
                 crate::ctx::Caller::Session(_) => fleet_core::handoff::InputOrigin::Requester,
-                crate::ctx::Caller::Remote(_) | crate::ctx::Caller::Unverified => {
+                crate::ctx::Caller::Remote(_) | crate::ctx::Caller::Unverified { .. } => {
                     fleet_core::handoff::InputOrigin::Fleet
                 }
             };
