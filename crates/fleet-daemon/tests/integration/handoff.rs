@@ -3185,6 +3185,44 @@ async fn history_with_literal_at_text_rides_the_first_turn() {
     rig.kernel.shutdown().await;
 }
 
+#[tokio::test]
+async fn first_caller_turn_at_handoff_checks_the_reference_before_dispatch() {
+    let rig = rig().await;
+    let id = rig.create().await.id;
+    rig.turn(id, "first question").await.unwrap();
+    rig.queue(id, CLAUDE, None, false).await.unwrap();
+    let before = rig.log.inputs.lock().len();
+    let ctx = RequestCtx::internal();
+    let send = |location: &Path| {
+        let resource = format!("file://{}", location.display());
+        rig.kernel.sessions.send_turn_with_options(
+            &ctx,
+            id,
+            TurnInput::blocks(vec![ContentBlock::resource(resource)]),
+            fleet_protocol::request::SendOptions::default(),
+            None,
+        )
+    };
+    let private = rig.home.path().join("private-note");
+    std::fs::write(&private, b"fixture").unwrap();
+    let refused = send(&private).await.expect_err("private reference");
+    assert!(
+        refused.not_sent && refused.message.contains("protected store"),
+        "{refused:?}"
+    );
+    assert_eq!(rig.log.inputs.lock().len(), before);
+    let ordinary = rig.cwd.path().join("note");
+    std::fs::write(&ordinary, b"fixture").unwrap();
+    send(&ordinary).await.expect("ordinary reference");
+    assert_eq!(rig.log.inputs.lock().len(), before + 1);
+    let input = rig.last_input(HarnessKind::Claude);
+    assert!(input.content.contains(&ContentBlock::resource(format!(
+        "file://{}",
+        ordinary.canonicalize().unwrap().display()
+    ))));
+    rig.kernel.shutdown().await;
+}
+
 /// Apply table, step 7: when `due_sent` cannot be stored, the context is
 /// not dispatched (a crash after it could send it twice); it stays owed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

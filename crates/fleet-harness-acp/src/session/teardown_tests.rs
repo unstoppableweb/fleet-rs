@@ -349,6 +349,7 @@ fn launch_in_mode(
 ) -> (Launch, EventStream) {
     let (sink, events) = fleet_harness::sink::channel(1);
     let launch = Launch {
+        owner: fleet_core::SessionId::new(),
         build_check: None,
         cx,
         agent: Arc::clone(&conn.agent),

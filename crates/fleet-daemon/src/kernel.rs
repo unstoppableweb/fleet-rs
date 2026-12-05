@@ -2372,40 +2372,39 @@ impl Kernel {
     /// Resolves what `input` attaches for `session` (copies made; see
     /// [`Attachments::resolve`]). Input without attachments costs nothing.
     async fn attach(&self, session: SessionId, input: TurnInput) -> ServiceResult<Resolved> {
-        if !input.attachments.is_empty() {
-            self.attachable(session).await?;
-        }
-        if input
+        let row = if !input.attachments.is_empty() {
+            self.attachable(session).await?
+        } else if input
             .content
             .iter()
             .any(crate::attachments::is_local_reference)
         {
-            let row = self.sessions.get(session).await?;
-            self.attachments
-                .resolve_with_privacy(
-                    session,
-                    input,
-                    false,
-                    Some((
-                        self.worktrees.clone(),
-                        crate::attachments::ReferenceScope::new(&row, row.harness.kind),
-                    )),
-                )
-                .await
+            self.sessions.get(session).await?
         } else {
-            self.attachments.resolve(session, input).await
-        }
+            return self.attachments.resolve(session, input).await;
+        };
+        self.attachments
+            .resolve_with_privacy(
+                session,
+                input,
+                false,
+                Some((
+                    self.worktrees.clone(),
+                    crate::attachments::ReferenceScope::new(&row, row.harness.kind),
+                )),
+            )
+            .await
     }
 
     /// Fails unless `session` exists and its harness takes attachments.
-    async fn attachable(&self, session: SessionId) -> ServiceResult<()> {
+    async fn attachable(&self, session: SessionId) -> ServiceResult<fleet_core::model::Session> {
         let row = self.sessions.get(session).await?;
         let takes = self
             .drivers
             .get(row.harness.kind)
             .is_some_and(|d| d.capabilities(row.harness.agent.as_deref()).attachments);
         if takes {
-            Ok(())
+            Ok(row)
         } else {
             Err(ServiceError::unsupported(
                 "this session's agent cannot take attached files",

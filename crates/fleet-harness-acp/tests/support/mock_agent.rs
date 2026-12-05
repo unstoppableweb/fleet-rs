@@ -374,6 +374,10 @@ async fn main() -> Result<()> {
                         .additional_directories(SessionAdditionalDirectoriesCapabilities::new());
                 }
                 let mut caps = AgentCapabilities::new()
+                    .prompt_capabilities(
+                        agent_client_protocol::v1::schema::PromptCapabilities::new()
+                            .image(flag("MOCK_IMAGE_INPUT")),
+                    )
                     .load_session(!flag("MOCK_NO_RESUME"))
                     .mcp_capabilities(McpCapabilities::new().http(!flag("MOCK_NO_HTTP_MCP")))
                     .session_capabilities(sessions);
@@ -712,6 +716,18 @@ async fn main() -> Result<()> {
                 let task_cx = cx.clone();
                 cx.spawn(async move {
                     let id = req.session_id.clone();
+                    if let Some(path) = std::env::var_os("MOCK_ATTACHMENT_FRAME")
+                        && std::fs::File::create(path)
+                            .and_then(|file| {
+                                serde_json::to_writer(file, &req.prompt).map_err(Into::into)
+                            })
+                            .is_err()
+                    {
+                        return responder.respond_with_error(agent_client_protocol::Error::new(
+                            -32603,
+                            "could not record mock prompt",
+                        ));
+                    }
                     let text = req
                         .prompt
                         .iter()
