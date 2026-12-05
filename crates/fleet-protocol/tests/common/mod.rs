@@ -2011,6 +2011,7 @@ pub(crate) fn all_client_messages() -> Vec<ClientMessage> {
                 idempotency_key: Some(format!("key-{i}").into()),
                 deadline_ms: Some(5_000),
                 trace_id: Some("trace-1".into()),
+                ..RequestMeta::default()
             })
         })
     }));

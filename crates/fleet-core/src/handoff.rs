@@ -417,6 +417,14 @@ impl InputOrigin {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldSettings {
+    pub mode: Option<CompactString>,
+    pub withdrawal: Option<bool>,
+    pub model: Option<CompactString>,
+    pub effort: Option<CompactString>,
+}
+
 /// What the daemon keeps with a turn's input while it sends it
 /// ([`TurnInput::meta`](crate::event::TurnInput::meta)): one origin per block
 /// (none, or one for each block in order), and the id the harness gives its
@@ -433,9 +441,19 @@ struct MetaFields {
     copies: Vec<crate::attachment::paths::PreparedAttachment>,
     authored_starts: Vec<Option<usize>>,
     source: Option<crate::source::SentSource>,
+    held_settings: Option<HeldSettings>,
 }
 
 impl InputMeta {
+    #[must_use]
+    pub fn held_settings(&self) -> Option<&HeldSettings> {
+        self.0.as_deref()?.held_settings.as_ref()
+    }
+
+    pub fn set_held_settings(&mut self, settings: HeldSettings) {
+        self.fields().held_settings = Some(settings);
+    }
+
     /// Keeps the daemon's descriptor for delivery; never serialized with a turn.
     pub fn add_copy(&mut self, copy: crate::attachment::paths::PreparedAttachment) {
         self.fields().copies.push(copy);

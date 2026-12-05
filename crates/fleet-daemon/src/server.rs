@@ -252,6 +252,36 @@ pub(crate) struct Shared {
     pub(crate) sessions: peer::Sessions,
 }
 
+#[cfg(all(unix, feature = "test-support"))]
+pub fn held_input_test_socket(
+    kernel: Arc<Kernel>,
+    proof_key: &[u8],
+) -> std::io::Result<tokio::net::UnixStream> {
+    let (client, server) = tokio::net::UnixStream::pair()?;
+    let opts = ServerOptions::default();
+    let slots = opts.max_requests;
+    let shared = Arc::new(Shared {
+        kernel,
+        opts,
+        token: proof_key.into(),
+        stop: CancellationToken::new(),
+        conns: TaskTracker::new(),
+        requests: TaskTracker::new(),
+        request_slots: Arc::new(tokio::sync::Semaphore::new(slots)),
+        compaction_observers: Arc::new(tokio::sync::Semaphore::new(slots)),
+        metrics: Arc::new(Metrics::default()),
+        next_conn: AtomicU64::new(2),
+        sessions: peer::Sessions {
+            daemon: peer::daemon_session(std::process::id()),
+            shared_before: Vec::new(),
+            shared_unknown: false,
+        },
+    });
+    let guard = ConnGuard::new(&shared.metrics);
+    tokio::spawn(conn::serve(shared, server, 1, guard));
+    Ok(client)
+}
+
 impl fmt::Debug for Shared {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Shared")

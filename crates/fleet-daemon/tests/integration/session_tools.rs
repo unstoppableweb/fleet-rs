@@ -207,13 +207,13 @@ impl Rig {
 
 // ---- raw HTTP ---------------------------------------------------------------
 
-struct Reply {
-    status: StatusCode,
-    headers: hyper::HeaderMap,
-    body: String,
+pub(super) struct Reply {
+    pub(super) status: StatusCode,
+    pub(super) headers: hyper::HeaderMap,
+    pub(super) body: String,
 }
 
-async fn post(
+pub(super) async fn post(
     url: &str,
     bearer: &str,
     session: Option<&str>,
@@ -261,7 +261,7 @@ async fn post(
     }
 }
 
-fn messages(body: &str) -> Vec<Value> {
+pub(super) fn messages(body: &str) -> Vec<Value> {
     let mut found: Vec<Value> = body
         .lines()
         .filter_map(|l| l.strip_prefix("data:"))

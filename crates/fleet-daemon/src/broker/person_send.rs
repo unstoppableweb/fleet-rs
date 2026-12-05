@@ -91,7 +91,15 @@ impl Broker {
         if self.inner.delivery.get().is_none() || !ctx.caller.is_person() {
             return Ok(None);
         }
-        if let Some(key) = &ctx.meta.idempotency_key {
+        let key = ctx.meta.idempotency_key.as_ref().or_else(|| {
+            if !ctx.allows_hold() {
+                return None;
+            }
+            ctx.meta.delegate_fallback_key.as_ref().filter(|key| {
+                !key.is_empty() && key.len() <= fleet_protocol::request::MAX_IDEMPOTENCY_KEY_LEN
+            })
+        });
+        if let Some(key) = key {
             self.send_keyed_continuation(ctx, child, input, options, if_busy, key)
                 .await
         } else {

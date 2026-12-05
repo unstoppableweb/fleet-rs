@@ -1355,6 +1355,13 @@ impl Inner {
             let limits = self.limits();
             let (entries, life) = match st.notices.get_mut(&session) {
                 Some(n) if takes_notices && !n.is_empty() && !n.delivering => {
+                    if matches!(from, TurnFrom::HeldPerson) && self.delivery.get().is_some() {
+                        n.hold_all();
+                        return PreparedTurn {
+                            refused_for_reports: true,
+                            ..PreparedTurn::unchanged(input)
+                        };
+                    }
                     n.delivering = true;
                     (n.take_for_delivery(limits.notice_quiet), Some(n.life))
                 }
@@ -1432,7 +1439,7 @@ impl Inner {
             })
             .collect();
         let own = match from {
-            TurnFrom::Person => InputOrigin::Person,
+            TurnFrom::Person | TurnFrom::HeldPerson => InputOrigin::Person,
             TurnFrom::Agent { .. } => InputOrigin::Fleet,
         };
         let mut own_origins = input.meta.origins().to_vec();
@@ -1445,6 +1452,7 @@ impl Inner {
         prepared.meta.prepend_authorship(starts.into_iter());
         prepared.meta.set_origins(origins);
         PreparedTurn {
+            refused_for_reports: false,
             input: prepared,
             riders,
             claim: Some(Box::new(Claim {

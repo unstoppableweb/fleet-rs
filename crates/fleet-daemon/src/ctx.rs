@@ -21,6 +21,8 @@ pub struct RequestCtx {
     pub client: ClientInfo,
     /// The connection announced `send_turn.queued_reply` in `Hello`.
     pub queued_turn_replies: bool,
+    /// The connection accepts held replies.
+    pub held_turn_replies: bool,
     /// The connection opted in to a thread-scoped compaction receipt.
     pub compact_thread_reply: bool,
     /// Idempotency key, deadline, trace id.
@@ -54,6 +56,7 @@ impl RequestCtx {
                 version: env!("CARGO_PKG_VERSION").into(),
             },
             queued_turn_replies: false,
+            held_turn_replies: false,
             compact_thread_reply: true,
             meta: RequestMeta::default(),
             cancel: CancellationToken::new(),
@@ -68,6 +71,32 @@ impl RequestCtx {
     #[must_use]
     pub fn is_internal(&self) -> bool {
         matches!(self.caller, Caller::Internal)
+    }
+
+    pub(crate) fn allows_hold(&self) -> bool {
+        matches!(self.caller, Caller::Person)
+            && self.held_turn_replies
+            && self.meta.hold_if_busy
+            && self.meta.idempotency_key.is_none()
+    }
+
+    pub(crate) fn can_hold_input(
+        &self,
+        input: &fleet_core::event::TurnInput,
+        options: &fleet_protocol::request::SendOptions,
+        if_busy: fleet_protocol::request::SendTurnIfBusy,
+    ) -> bool {
+        self.allows_hold()
+            && self.meta.deadline_ms.is_none()
+            && if_busy.is_queue()
+            && options.if_state.is_none()
+            && !options.steer
+            && input.attachments.is_empty()
+            && !input.content.is_empty()
+            && input
+                .content
+                .iter()
+                .all(|block| matches!(block, fleet_core::event::ContentBlock::Text { .. }))
     }
 
     /// Who a send or steer on this request comes from

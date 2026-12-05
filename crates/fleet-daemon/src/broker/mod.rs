@@ -819,6 +819,16 @@ impl Broker {
         &self.inner.reopen_load_pause
     }
 
+    #[cfg(feature = "test-support")]
+    pub fn has_pending_report_for_test(&self, parent: SessionId) -> bool {
+        self.inner
+            .state
+            .lock()
+            .notices
+            .get(&parent)
+            .is_some_and(|batch| !batch.is_empty() && !batch.delivering)
+    }
+
     /// Creates the broker and, if delegation is enabled, registers its hooks
     /// with `sessions`. Call [`Broker::start`] once afterwards.
     #[must_use]

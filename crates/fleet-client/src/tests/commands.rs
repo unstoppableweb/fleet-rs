@@ -363,3 +363,197 @@ async fn queued_turn_submission_preserves_or_generates_the_send_key() {
         );
     }
 }
+
+#[tokio::test]
+async fn held_reply_requires_both_peers_and_request_consent() {
+    use fleet_core::{TurnId, event::TurnInput};
+    use fleet_protocol::RequestMeta;
+    use fleet_protocol::handshake::feature::HELD_TURN_REPLIES;
+    use fleet_protocol::request::{SendOptions, SendTurnIfBusy};
+    use fleet_protocol::response::HELD_TURN_MESSAGE;
+
+    for (hello, manifest, consent) in [
+        (false, true, true),
+        (true, false, true),
+        (true, true, false),
+        (true, true, true),
+    ] {
+        let mut script = Script::default();
+        if !manifest {
+            script
+                .manifest
+                .features
+                .retain(|name| name != HELD_TURN_REPLIES);
+        }
+        let mut options = ConnectOptions::default();
+        if hello {
+            options = options.held_turn_replies();
+        }
+        let (client, mut fake) = pair_with_options(script, &options).await;
+        assert_eq!(fake.hello.understands(HELD_TURN_REPLIES), hello);
+        let key = TurnId::new().to_string();
+        let mut meta = RequestMeta::idempotent(key.as_str());
+        if consent {
+            meta.hold_if_busy = true;
+            meta.delegate_fallback_key = meta.idempotency_key.take();
+        }
+        let send = tokio::spawn(async move {
+            client
+                .request_with(
+                    meta,
+                    RequestBody::SendTurn {
+                        session: SessionId::new(),
+                        input: TurnInput::text("go"),
+                        options: SendOptions::default(),
+                        if_busy: SendTurnIfBusy::Queue,
+                        source_label: None,
+                    },
+                )
+                .await
+        });
+        let request = fake.request().await;
+        let hold = hello && manifest && consent;
+        assert_eq!(request.meta.hold_if_busy, hold);
+        assert_eq!(
+            request.meta.idempotency_key.as_deref(),
+            (!hold).then_some(key.as_str())
+        );
+        assert_eq!(
+            request.meta.delegate_fallback_key.as_deref(),
+            hold.then_some(key.as_str())
+        );
+        let turn = TurnId::new();
+        let reply = if hold {
+            ResponseBody::TurnHeld {
+                turn,
+                message: HELD_TURN_MESSAGE.into(),
+            }
+        } else {
+            ResponseBody::TurnStarted { turn }
+        };
+        fake.respond(request.id, reply.clone()).await;
+        assert_eq!(send.await.unwrap().unwrap(), reply);
+    }
+}
+
+#[tokio::test]
+async fn delegate_keys_and_wait_are_unchanged() {
+    use fleet_core::{TurnId, event::TurnInput};
+    use fleet_protocol::RequestMeta;
+    use fleet_protocol::request::{SendOptions, SendTurnIfBusy};
+
+    let options = ConnectOptions::default()
+        .queued_turn_replies()
+        .held_turn_replies();
+    let (client, mut fake) = pair_with_options(Script::default(), &options).await;
+    for (consent, key) in [(false, None), (false, Some("caller-key")), (true, None)] {
+        let client = client.clone();
+        let call = tokio::spawn(async move {
+            let mut meta = key.map_or_else(RequestMeta::default, RequestMeta::idempotent);
+            meta.hold_if_busy = consent;
+            client
+                .submit_turn(
+                    SessionId::new(),
+                    TurnInput::text("go"),
+                    SendOptions::default(),
+                    SendTurnIfBusy::Queue,
+                    meta,
+                    None,
+                )
+                .await
+        });
+        let request = fake.request().await;
+        assert_eq!(request.meta.hold_if_busy, consent);
+        assert_eq!(request.meta.delegate_fallback_key.is_some(), consent);
+        assert_eq!(request.meta.idempotency_key.is_some(), !consent);
+        if let Some(key) = key {
+            assert_eq!(request.meta.idempotency_key.as_deref(), Some(key));
+        }
+        let turn = TurnId::new();
+        let queue_position = 2;
+        fake.respond(
+            request.id,
+            ResponseBody::TurnQueued {
+                turn,
+                queue_position,
+            },
+        )
+        .await;
+        assert_eq!(
+            call.await.unwrap().unwrap(),
+            crate::TurnSubmission::Queued {
+                turn,
+                queue_position,
+            }
+        );
+    }
+}
+
+#[tokio::test]
+async fn fallback_key_bounds_are_the_same_for_both_peers() {
+    use fleet_core::{TurnId, event::TurnInput};
+    use fleet_protocol::error::ErrorCode;
+    use fleet_protocol::request::{
+        MAX_IDEMPOTENCY_KEY_LEN, RequestMeta, SendOptions, SendTurnIfBusy,
+    };
+
+    for aware in [false, true] {
+        let mut script = Script::default();
+        if !aware {
+            script
+                .manifest
+                .features
+                .retain(|feature| feature != fleet_protocol::handshake::feature::HELD_TURN_REPLIES);
+        }
+        let (client, mut fake) =
+            pair_with_options(script, &ConnectOptions::default().held_turn_replies()).await;
+        for (primary, key, valid) in [
+            (None, String::new(), false),
+            (None, "x".repeat(MAX_IDEMPOTENCY_KEY_LEN + 1), false),
+            (None, "x".repeat(MAX_IDEMPOTENCY_KEY_LEN), true),
+            (Some("caller-key"), String::new(), false),
+            (
+                Some("caller-key"),
+                "x".repeat(MAX_IDEMPOTENCY_KEY_LEN + 1),
+                false,
+            ),
+            (
+                Some("caller-key"),
+                "x".repeat(MAX_IDEMPOTENCY_KEY_LEN),
+                true,
+            ),
+        ] {
+            let turn = TurnId::new();
+            let mut send = std::pin::pin!(client.request_with(
+                RequestMeta {
+                    hold_if_busy: true,
+                    delegate_fallback_key: Some(key.into()),
+                    idempotency_key: primary.map(Into::into),
+                    ..RequestMeta::default()
+                },
+                RequestBody::SendTurn {
+                    session: SessionId::new(),
+                    input: TurnInput::text("go"),
+                    options: SendOptions::default(),
+                    if_busy: SendTurnIfBusy::default(),
+                    source_label: None
+                },
+            ));
+            let result = tokio::select! {
+                result = &mut send => result,
+                request = fake.request() => {
+                    assert!(valid, "invalid fallback reached the peer: {:?}", request.meta);
+                    if let Some(primary) = primary {
+                        assert_eq!(request.meta.idempotency_key.as_deref(), Some(primary));
+                    }
+                    fake.respond(request.id, ResponseBody::TurnStarted { turn }).await;
+                    send.await
+                }
+            };
+            assert_eq!(result.is_ok(), valid, "{result:?}");
+            if let Err(ClientError::Daemon(error)) = result {
+                assert_eq!(error.code, ErrorCode::InvalidRequest);
+            }
+        }
+    }
+}

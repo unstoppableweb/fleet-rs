@@ -1117,6 +1117,10 @@ pub trait HarnessSession: Send + Sync + std::fmt::Debug {
         None
     }
 
+    fn held_settings(&self) -> Option<fleet_core::handoff::HeldSettings> {
+        None
+    }
+
     /// `Some(at_open)` once a harness that answers permission requests
     /// itself withdrew its automatic authority for this connection (the
     /// same fact as `HarnessEvent::AutomaticWithdrawn`, read now: the daemon

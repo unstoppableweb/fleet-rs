@@ -888,11 +888,16 @@ fleet session new --harness claude --worktree app/fix-x \
 `fleet session send <ses> "text"` starts a turn on an idle or parked session (parked
 resumes, and so does a **stopped** one that can resume: the prompt runs as its turn, with any
 delegate reports it missed in front, marked `[delegate update]`; one that cannot resume is
-refused with the reason). Without `--wait` it prints the accepted turn id. On a **running**
-session it fails with a Conflict (never queued), with a hint to use
+refused with the reason). On a **running**
+session it normally fails with a Conflict, with a hint to use
 `fleet session steer <ses> -` or `fleet session send <ses> - --steer`.
 Claude, Codex and ACP agents with steering can steer (not the Antigravity
 preset: its model guard refuses a steer). For the others, interrupt or wait.
+
+Without `--wait`, a held send to a top-level Antigravity session prints an acceptance message, or `status: "held"` and the turn ID in JSON.
+Fleet sends a held message when the next turn starts. If the turn cannot start,
+Fleet posts a notice.
+A send with a deadline is not held.
 
 If you send to an idle delegate that is waiting and its tree has no free slot,
 Fleet queues the send instead of starting a turn. It prints `queued`, the turn

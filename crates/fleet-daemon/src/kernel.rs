@@ -1605,6 +1605,7 @@ impl Kernel {
                 if_busy,
                 source_label,
             } => {
+                let hold_if_busy = ctx.can_hold_input(&input, &options, if_busy);
                 if let Some(source) = ctx.sent_source(source_label.as_deref()) {
                     input.meta.set_source(source);
                 }
@@ -1628,13 +1629,24 @@ impl Kernel {
                         turn,
                         queue_position,
                     },
-                    None => S::TurnStarted {
-                        turn: Box::pin(
-                            self.sessions
-                                .send_turn_with_options(ctx, session, input, options, guard),
-                        )
-                        .await?,
-                    },
+                    None => {
+                        let (turn, held) = Box::pin(self.sessions.submit_send(
+                            ctx,
+                            session,
+                            input,
+                            options,
+                            guard,
+                            hold_if_busy,
+                        ))
+                        .await?;
+                        if held {
+                            return Ok(S::TurnHeld {
+                                turn,
+                                message: fleet_protocol::response::HELD_TURN_MESSAGE.into(),
+                            });
+                        }
+                        S::TurnStarted { turn }
+                    }
                 };
                 self.scheduled.supersede_usage_resume(session, before).await;
                 Ok(response)

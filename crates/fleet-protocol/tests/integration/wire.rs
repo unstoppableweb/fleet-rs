@@ -2206,6 +2206,7 @@ fn golden_json_deltas_and_meta() {
             idempotency_key: Some("k-1".into()),
             deadline_ms: Some(2_500),
             trace_id: None,
+            ..RequestMeta::default()
         }),
     );
     insta::assert_snapshot!("request_meta", json(&create));

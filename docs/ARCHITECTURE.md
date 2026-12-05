@@ -1567,6 +1567,8 @@ daemon restart without a persisted counter or deleted-child records.
     the stored observation per watched root. The limits of D5 and D8 are
     constants there (`WatchRowLimits`, `MAX_*`). Nothing in the daemon uses
     these types yet (phase 01 of the plan).
+  - Fleet sends a held message when the next turn starts. If the turn cannot start,
+    Fleet posts a notice.
   - *Missed delegate reports.* A reopening call loads a bounded page of
     committed unread reports before it returns (the `session_resumed` hook
     is awaited on the request's task) and holds it for the session's next turn

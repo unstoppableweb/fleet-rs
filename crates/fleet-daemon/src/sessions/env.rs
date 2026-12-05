@@ -84,6 +84,7 @@ pub(super) struct Env {
     pub(super) attachments: crate::attachments::Attachments,
     pub(super) worktrees: Arc<WorktreeService>,
     pub(super) index: Index,
+    pub(super) held_input_pool: Arc<std::sync::atomic::AtomicU64>,
     pub(super) admission: Admission,
     pub(super) counters: Counters,
     /// Shared best-effort tap for human turn starts.
@@ -597,6 +598,7 @@ impl Env {
             resets: super::settings::ResetHints::default(),
             implement_attempts: Mutex::new(HashMap::new()),
             source_uses: super::source_use::SourceUses::default(),
+            held_input_pool: Arc::default(),
             restart_dispatches: Mutex::default(),
             repair_attempts: super::repair::Attempts::default(),
             #[cfg(test)]

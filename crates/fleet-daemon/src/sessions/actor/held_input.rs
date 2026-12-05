@@ -1,0 +1,192 @@
+use std::collections::VecDeque;
+use std::io::{Result as IoResult, Write};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use fleet_core::event::{Item, ItemBody, Notice, Provenance, Severity, TurnInput};
+use fleet_core::{ItemId, TurnId};
+use fleet_protocol::request::SendOptions;
+use tokio_util::sync::CancellationToken;
+
+use super::{Actor, TurnAdditions};
+use crate::ctx::OpenOrigin;
+use crate::sessions::settings::Applied;
+
+const BYTES: u64 = 1024 * 1024;
+const COUNT: u64 = 64;
+const ONE_ENTRY: u64 = 1 << 32;
+
+#[derive(Default)]
+struct EncodedBytes(u64);
+
+impl Write for EncodedBytes {
+    fn write(&mut self, buf: &[u8]) -> IoResult<usize> {
+        self.0 += buf.len() as u64;
+        if self.0 > BYTES {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> IoResult<()> {
+        Ok(())
+    }
+}
+
+pub(super) struct Charge(Arc<AtomicU64>, u64);
+
+impl Charge {
+    fn reserve(pool: &Arc<AtomicU64>, input: &TurnInput) -> Option<Self> {
+        let mut bytes = EncodedBytes::default();
+        serde_json::to_writer(&mut bytes, input).ok()?;
+        let charge = ONE_ENTRY + bytes.0;
+        pool.try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+            (used / ONE_ENTRY < COUNT && used % ONE_ENTRY + bytes.0 <= BYTES)
+                .then_some(used + charge)
+        })
+        .ok()?;
+        Some(Self(Arc::clone(pool), charge))
+    }
+}
+
+impl Drop for Charge {
+    fn drop(&mut self) {
+        self.0.fetch_sub(self.1, Ordering::Relaxed);
+    }
+}
+
+struct Entry {
+    turn: TurnId,
+    input: TurnInput,
+    charge: Charge,
+    applied: Applied,
+}
+
+pub(super) struct Queue {
+    pub(super) predecessor: Option<TurnId>,
+    completed: Option<bool>,
+    entries: VecDeque<Entry>,
+}
+
+impl Actor {
+    pub(super) fn hold_input(&mut self, turn: TurnId, mut input: TurnInput) -> bool {
+        if let Some(settings) = self.live.handle.held_settings() {
+            input.meta.set_held_settings(settings);
+        }
+        let applied = self.live.settings.lock().clone();
+        let Some(predecessor) = self.hold_predecessor(&input) else {
+            return false;
+        };
+        let Some(charge) = Charge::reserve(&self.env.held_input_pool, &input) else {
+            return false;
+        };
+        self.held_input
+            .get_or_insert_with(|| {
+                Box::new(Queue {
+                    predecessor: Some(predecessor),
+                    completed: None,
+                    entries: VecDeque::new(),
+                })
+            })
+            .entries
+            .push_back(Entry {
+                turn,
+                input,
+                charge,
+                applied,
+            });
+        true
+    }
+
+    pub(super) fn note_held_input_end(&mut self, turn: TurnId, completed: bool) {
+        if let Some(queue) = &mut self.held_input
+            && queue
+                .predecessor
+                .is_none_or(|predecessor| predecessor == turn)
+        {
+            queue.completed.get_or_insert(completed);
+        }
+    }
+
+    pub(super) fn held_input_end(&self) -> Option<bool> {
+        self.held_input.as_ref()?.completed
+    }
+
+    pub(super) async fn start_held_input(&mut self, completed: bool) {
+        if !completed || self.is_busy() || !self.can_receive_held_input(false) {
+            self.finish_held_input(false, None).await;
+            return;
+        }
+        let Some(mut queue) = self.held_input.take() else {
+            return;
+        };
+        let Some(entry) = queue.entries.pop_front() else {
+            return;
+        };
+        let turn = entry.turn;
+        queue.predecessor = Some(turn);
+        queue.completed = None;
+        self.held_input = (!queue.entries.is_empty()).then_some(queue);
+        self.held_start = Some((entry.charge, entry.applied));
+        let usage = self.env.usage_mark(self.id);
+        let _ = self
+            .send_turn(
+                turn,
+                entry.input,
+                Provenance::Human,
+                Some(&SendOptions::default()),
+                (None, None, false, false, true, false, OpenOrigin::Person),
+                (
+                    None,
+                    TurnAdditions::default(),
+                    CancellationToken::new(),
+                    false,
+                ),
+            )
+            .await;
+        if self.held_start.take().is_some() {
+            self.finish_held_input(false, Some(turn)).await;
+        } else {
+            self.env.supersede_usage_resume(self.id, usage).await;
+        }
+    }
+
+    pub(super) async fn finish_held_input(&mut self, canceled: bool, first: Option<TurnId>) {
+        let queue = self
+            .held_input
+            .take_if(|queue| first.is_none() || queue.predecessor.is_some());
+        if queue.is_none() && first.is_none() {
+            return;
+        }
+        let rest = queue.into_iter().flat_map(|queue| queue.entries);
+        for turn in first.into_iter().chain(rest.map(|entry| entry.turn)) {
+            self.held_input_notice(turn, canceled).await;
+        }
+        self.flush_items().await;
+    }
+
+    async fn held_input_notice(&mut self, turn: TurnId, canceled: bool) {
+        self.on_item(Item {
+            id: ItemId::from_uuid(turn.as_uuid()),
+            turn: Some(turn),
+            body: ItemBody::Notice(Notice {
+                severity: Severity::Warning,
+                code: "held_turn_not_sent".into(),
+                message: if canceled {
+                    "Fleet canceled the message before the next turn started."
+                } else {
+                    "The next turn did not start. Fleet did not send the message."
+                }
+                .into(),
+                limit: None,
+                compaction: None,
+            }),
+            native_id: None,
+            parent: None,
+            order: None,
+            created_at: None,
+            source: None,
+        })
+        .await;
+    }
+}

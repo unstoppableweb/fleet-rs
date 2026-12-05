@@ -810,7 +810,8 @@ impl SessionManager {
                     ..ops::TurnPlan::default()
                 },
             )
-            .await;
+            .await
+            .map(|(turn, _)| turn);
         (sent, delivery.may_run())
     }
 
@@ -873,6 +874,7 @@ impl SessionManager {
                 },
             )
             .await
+            .map(|(turn, _)| turn)
     }
 
     pub async fn send_turn_with_options(
@@ -883,6 +885,20 @@ impl SessionManager {
         options: fleet_protocol::request::SendOptions,
         guard: Option<crate::reach::SendGuard>,
     ) -> ServiceResult<TurnId> {
+        self.submit_send(ctx, id, input, options, guard, false)
+            .await
+            .map(|(turn, _)| turn)
+    }
+
+    pub(crate) async fn submit_send(
+        &self,
+        ctx: &RequestCtx,
+        id: SessionId,
+        input: TurnInput,
+        options: fleet_protocol::request::SendOptions,
+        guard: Option<crate::reach::SendGuard>,
+        hold_if_busy: bool,
+    ) -> ServiceResult<(TurnId, bool)> {
         options
             .validate()
             .map_err(crate::error::ServiceError::invalid)?;
@@ -898,6 +914,7 @@ impl SessionManager {
                 Some(&options),
                 ops::TurnPlan {
                     guard,
+                    hold_if_busy,
                     explicit: true,
                     interactive_person: matches!(ctx.caller, crate::ctx::Caller::Person),
                     ..ops::TurnPlan::default()
@@ -931,6 +948,7 @@ impl SessionManager {
                 },
             )
             .await
+            .map(|(turn, _)| turn)
     }
 
     /// A scheduled send firing: [`SessionManager::send_turn_with_options`]
@@ -1001,9 +1019,11 @@ impl SessionManager {
                     interactive_person: false,
                     hand_off: false,
                     handoff_deferred: false,
+                    hold_if_busy: false,
                 },
             )
             .await
+            .map(|(turn, _)| turn)
     }
 
     /// Pauses a session's next turn start right before its last checks (the

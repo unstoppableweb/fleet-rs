@@ -798,6 +798,12 @@ pub enum ResponseBody {
         /// One-based place in the tree's slot queue at admission.
         queue_position: u32,
     },
+    /// The daemon accepts a message for the next turn.
+    TurnHeld {
+        /// The turn reserved for this message.
+        turn: TurnId,
+        message: CompactString,
+    },
     /// Answer to `compact_session`.
     CompactStarted {
         /// The compaction's turn: started now, or when the running turn ends.
@@ -928,6 +934,8 @@ pub enum ResponseBody {
     /// Answer to managed MCP server read and mutation requests.
     McpServer(McpServerEntry),
 }
+
+pub const HELD_TURN_MESSAGE: &str = "Message accepted for the next turn. After a daemon restart, check the transcript, and send the message again if it is not there.";
 
 impl ResponseBody {
     /// Leaves only endpoint APIs understood by clients without endpoint API extensions.

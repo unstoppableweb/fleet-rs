@@ -36,6 +36,7 @@ pub enum GoodbyeReason {
 /// Wire shape: `{"type": "request", "data": {..}}`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant, reason = "boxing allocates per request")]
 pub enum ClientMessage {
     /// Opens the handshake.
     Hello(Hello),

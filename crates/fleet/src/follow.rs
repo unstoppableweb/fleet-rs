@@ -150,6 +150,7 @@ async fn follow_submission(
             sent = &mut send, if turn.is_none() => {
                 let accepted = match sent? {
                     TurnSubmission::Started(turn) => turn,
+                    TurnSubmission::Held(_) => unreachable!(),
                     TurnSubmission::Queued { turn, queue_position } => {
                         queued(session, turn, queue_position, as_json)?;
                         return Ok(ExitCode::SUCCESS);

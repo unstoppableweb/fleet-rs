@@ -80,6 +80,7 @@ use fleet_core::event::{
     Decision, DecisionEffect, EventKind, Item, ItemBody, Notice, Provenance, Role, Severity,
     TurnInput, TurnOutcome, Usage,
 };
+use fleet_core::handoff::HeldSettings;
 use fleet_core::model::{NativeRef, PermissionMode};
 use fleet_core::question::QuestionDelivery;
 use fleet_core::{ItemId, OperationId, RequestId, TurnId};
@@ -4299,6 +4300,10 @@ impl AcpSession {
             }
         };
         let (reply, mut applied) = oneshot::channel();
+        #[cfg(feature = "test-support")]
+        if let Some(gate) = &shared.agent.mode_edit_planned_gate {
+            gate();
+        }
         let edit_id;
         {
             // One step under the turn lock: the edit is marked sent (it holds
@@ -5129,6 +5134,10 @@ impl AcpSession {
         // A guarded session's model and effort are applied and confirmed under
         // the config lock, held until the prompt is sent.
         let config = self.guard_prompt(deadline, Some(turn)).await?;
+        #[cfg(feature = "test-support")]
+        if let Some(gate) = &shared.agent.prompt_confirmed_gate {
+            gate();
+        }
         let mut turns = shared.turns.lock();
         shared.check_open()?;
         AuthorityEpoch::check(epoch.as_ref())?;
@@ -5149,6 +5158,17 @@ impl AcpSession {
             let dispatch = cancel.map(LaunchCancellation::enter_dispatch).transpose()?;
             check_admission(shared.build_check.as_ref())?;
             AuthorityEpoch::check(epoch.as_ref())?;
+            let held = input.meta.held_settings();
+            let modes = held.map(|_| shared.modes.lock());
+            if let (Some(held), Some(modes)) = (held, &modes)
+                && (!turns.mode_edits.is_empty()
+                    || held.mode.as_deref() != modes.confirmed.as_deref()
+                    || held.withdrawal != turns.withdrawn_at_open
+                    || held.model.as_deref() != options.want_model.as_deref()
+                    || held.effort.as_deref() != options.want_effort.as_deref())
+            {
+                return Err(HarnessError::AuthorityChanged);
+            }
             shared.turn_reserved.store(true, Ordering::Release);
             let sequence = turns.begin(false);
             shared.reopen_permission_scope();
@@ -5515,6 +5535,18 @@ impl HarnessSession for AcpSession {
             turns.withdraw();
         }
         Some(ModeEditId(turns.register_mode_edit()))
+    }
+
+    fn held_settings(&self) -> Option<HeldSettings> {
+        let turns = self.shared.turns.lock();
+        let options = self.shared.options.lock();
+        let modes = self.shared.modes.lock();
+        Some(HeldSettings {
+            mode: modes.confirmed.as_deref().map(Into::into),
+            withdrawal: turns.withdrawn_at_open,
+            model: options.want_model.as_deref().map(Into::into),
+            effort: options.want_effort.as_deref().map(Into::into),
+        })
     }
 
     fn automatic_withdrawal(&self) -> Option<bool> {
@@ -6280,6 +6312,10 @@ impl Actor {
     fn note_mode(&mut self, mode: PermissionMode) {
         if mode != PermissionMode::FullAccess {
             self.shared.turns.lock().withdraw();
+            #[cfg(feature = "test-support")]
+            if let Some(gate) = &self.shared.agent.mode_withdrawn_gate {
+                gate();
+            }
         }
         self.report_mode(mode);
     }
@@ -6294,6 +6330,10 @@ impl Actor {
         // The agent may switch itself lower (the daemon then lowers the
         // process's floor): drain the process as for a switch fleet asked for.
         self.shared.record_mode(mode);
+        #[cfg(feature = "test-support")]
+        if let Some(gate) = &self.shared.agent.mode_report_gate {
+            gate();
+        }
         if mode == PermissionMode::FullAccess
             && self.shared.created_mode != PermissionMode::FullAccess
         {
@@ -6357,15 +6397,17 @@ impl Actor {
                     }
                     SessionUpdate::ConfigOptionUpdate(u) => {
                         // The cache follows; a guarded prompt still asks.
-                        self.shared
-                            .options
-                            .lock()
-                            .values
-                            .clone_from(&u.config_options);
+                        let mut options = self.shared.options.lock();
+                        options.values.clone_from(&u.config_options);
+                        #[cfg(feature = "test-support")]
+                        if let Some(gate) = &self.shared.agent.config_values_gate {
+                            gate(self.shared.options.is_locked());
+                        }
                         let surface = derive_mode_surface(None, Some(&u.config_options));
                         if !matches!(surface.kind, ModeKind::None) {
                             let current = surface.current.clone();
                             *self.shared.modes.lock() = surface;
+                            drop(options);
                             if let Some(id) = current {
                                 self.note_mode_id(&id);
                             }
@@ -6589,16 +6631,22 @@ impl Actor {
                 // answered in the same step (`settle_mode_edit`). A stale or
                 // late completion changes nothing else (no report, no
                 // rollback, no notice); none turns authority on.
-                let settled = self.shared.turns.lock().settle_mode_edit(
-                    edit,
-                    self.shared.closing.load(Ordering::Acquire),
-                    result,
-                    reply,
-                );
+                let settled = {
+                    let mut turns = self.shared.turns.lock();
+                    let settled = turns.settle_mode_edit(
+                        edit,
+                        self.shared.closing.load(Ordering::Acquire),
+                        result,
+                        reply,
+                    );
+                    if matches!(settled, ModeSettled::Applied { .. }) {
+                        self.shared.modes.lock().confirmed = Some(id);
+                    }
+                    settled
+                };
                 match settled {
                     ModeSettled::Stale => return self.then_flush().await,
                     ModeSettled::Applied { waited } => {
-                        self.shared.modes.lock().confirmed = Some(id);
                         self.report_mode(mode);
                         if !waited {
                             // Its caller gave up waiting: report the mode now

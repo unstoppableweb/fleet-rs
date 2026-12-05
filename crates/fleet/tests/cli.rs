@@ -2916,6 +2916,95 @@ async fn session_send_during_model_confirmation_exits_without_started_turn_json(
 
 #[cfg(unix)]
 #[tokio::test]
+async fn session_send_held_json_and_wait() {
+    use fleet_core::{SessionId, TurnId, event::TurnInput};
+    use fleet_protocol::response::HELD_TURN_MESSAGE;
+    use fleet_protocol::{
+        ClientMessage, Cursor, Epoch, ProtoError, RequestBody, Response, ResponseBody,
+        ServerMessage, SubscriptionId,
+    };
+    use futures::{SinkExt as _, StreamExt as _};
+
+    let session = SessionId::new();
+    let session_arg = session.to_string();
+    let turn = TurnId::new();
+    let text = "Continue.";
+    let busy = "session is busy";
+    for wait in [false, true] {
+        let mut args = vec!["--json", "session", "send", &session_arg, text];
+        if wait {
+            args.push("--wait");
+        }
+        let output = run_with_scripted_daemon(
+            &args,
+            fleet_protocol::Manifest::current(),
+            async |mut command| command.output().await.unwrap(),
+            async move |mut peer, _| {
+                if wait {
+                    let ClientMessage::Request(watch) =
+                        peer.next().await.unwrap().unwrap().unwrap()
+                    else {
+                        panic!("expected a subscription");
+                    };
+                    assert!(matches!(watch.body, RequestBody::Subscribe { filter, .. }
+                        if filter.sessions == [session]));
+                    peer.send(ServerMessage::Response(Response::ok(
+                        watch.id,
+                        ResponseBody::Subscribed {
+                            sub: SubscriptionId(1),
+                            cursor: Cursor {
+                                epoch: Epoch(1),
+                                seq: 0,
+                            },
+                        },
+                    )))
+                    .await
+                    .unwrap();
+                }
+                let ClientMessage::Request(send) = peer.next().await.unwrap().unwrap().unwrap()
+                else {
+                    panic!("expected a send");
+                };
+                assert!(
+                    matches!(send.body, RequestBody::SendTurn { session: id, input, .. }
+                    if id == session && input == TurnInput::text(text))
+                );
+                assert_eq!(send.meta.hold_if_busy, !wait);
+                let reply = if wait {
+                    Response::err(send.id, ProtoError::conflict(busy))
+                } else {
+                    Response::ok(
+                        send.id,
+                        ResponseBody::TurnHeld {
+                            turn,
+                            message: HELD_TURN_MESSAGE.into(),
+                        },
+                    )
+                };
+                peer.send(ServerMessage::Response(reply)).await.unwrap();
+                while let Some(Ok(Ok(ClientMessage::Request(request)))) = peer.next().await {
+                    assert!(matches!(request.body, RequestBody::Unsubscribe { .. }));
+                }
+            },
+        )
+        .await;
+        if wait {
+            assert_eq!(output.status.code(), Some(1));
+            assert_eq!(output.stdout, b"");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.contains(busy), "{stderr}");
+        } else {
+            assert_eq!(output.status.code(), Some(0), "{:?}", output.stderr);
+            let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(value["status"], "held");
+            assert_eq!(value["turn"], turn.to_string());
+            assert_eq!(value["message"], HELD_TURN_MESSAGE);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn session_send_priority_conflict_is_discoverable_without_a_notice() {
     use fleet_core::{SessionId, TurnId, event::TurnInput};
     use fleet_protocol::{RequestBody, ResponseBody, request::SendOptions};
