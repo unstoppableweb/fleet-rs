@@ -507,7 +507,7 @@ impl PreparedAttachment {
         home: &Path,
         session: crate::SessionId,
         path: &Path,
-        file: fs::File,
+        file: impl Into<Arc<fs::File>>,
     ) -> io::Result<Self> {
         if !path.is_absolute()
             || path.parent()
@@ -520,12 +520,13 @@ impl PreparedAttachment {
         {
             return Err(invalid_copy());
         }
+        let file = file.into();
         #[cfg(target_os = "linux")]
         check_filesystem(&file)?;
         let copy = Self {
             session,
             path: path.to_owned(),
-            file: Arc::new(file),
+            file,
             #[cfg(feature = "test-support")]
             before_read: None,
         };

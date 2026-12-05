@@ -1364,7 +1364,7 @@ impl SessionManager {
         explicit: bool,
     ) -> ServiceResult<()> {
         if self.env.index.live(id).is_some_and(|l| l.row.lock().hidden) {
-            return Err(tabs::hidden_conflict(id));
+            return Err(tabs::hidden_conflict(id).not_sent());
         }
         self.env
             .live_command(id, "steer", |reply| {

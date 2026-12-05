@@ -267,8 +267,22 @@ async fn agy_startup_effort_refusal_rolls_back_initial_attachments() {
         .path()
         .join("attachments")
         .join(session.to_string());
+    let mut copies = std::fs::read_dir(folder).expect("read the session attachment folder");
+    let first = copies.next().transpose().expect("read the first entry");
+    let extra = copies.next().transpose().expect("read the next entry");
     assert!(
-        std::fs::read_dir(&folder).map_or(true, |mut copies| copies.next().is_none()),
+        extra.is_none()
+            && first.is_none_or(|entry| {
+                let file_type = entry.file_type().expect("read the attachment entry type");
+                entry.file_name() == ".operations"
+                    && file_type.is_dir()
+                    && std::fs::read_dir(entry.path())
+                        .expect("read the attachment workspace")
+                        .next()
+                        .transpose()
+                        .expect("read the attachment workspace entry")
+                        .is_none()
+            }),
         "initial attachment copy was kept; notices: {notices:?}"
     );
     assert!(

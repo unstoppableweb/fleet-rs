@@ -1657,9 +1657,9 @@ impl Kernel {
                     .sessions
                     .steer_explicit_guarded(session, input, provenance, guard)
                     .await;
-                if steered.is_err() {
-                    self.attachments.undo(undo).await;
-                } else {
+                if steered.as_ref().is_err_and(|error| error.not_sent) {
+                    self.attachments.undo(undo).await?;
+                } else if steered.is_ok() {
                     self.scheduled.supersede_usage_resume(session, before).await;
                 }
                 steered.map(|()| S::Ok)
