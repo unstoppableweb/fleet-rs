@@ -3810,6 +3810,867 @@ async fn confirmed_owned_end_releases_charge_and_retains_exact_wait_for_settleme
     close(store).await;
 }
 
+mod parked_timeout {
+    use super::*;
+    use fleet_core::model::{DelegationWait, SessionState};
+
+    const TIMEOUT: &str = "background_wait_timeout";
+    const PARKED_DATA: &str = r#"{"state":{"state":"parked"},"unrelated":{"keep":17}}"#;
+
+    struct ParkedWait {
+        store: Store,
+        issuer: ReservationIssuer,
+        db: Connection,
+        end: EndOwner,
+        witness: Uuid,
+        wait: Uuid,
+        id: GenerationId,
+    }
+
+    impl ParkedWait {
+        async fn new(path: &Path) -> Self {
+            let (store, issuer, running, before) = charged_input_fixture(path).await;
+            let session = running.child;
+            let turn = before.turn.unwrap();
+            let wait = Uuid::now_v7();
+            write(
+                &store,
+                Write::DispatchOwner(Box::new(DispatchOwner {
+                    operation: Uuid::now_v7(),
+                    session,
+                    owner: before.key,
+                    turn,
+                    attempt: DispatchAttempt::First,
+                    update: DispatchUpdate::Submit,
+                })),
+            )
+            .await
+            .unwrap();
+            write(
+                &store,
+                Write::EndOwner(Box::new(EndOwner {
+                    operation: Uuid::now_v7(),
+                    session,
+                    owner: before.key,
+                    turn,
+                    evidence: EndEvidence::Confirmed(DispatchAttempt::First),
+                    disposition: EndDisposition::Wait(wait),
+                })),
+            )
+            .await
+            .unwrap();
+            let db = Connection::open(path).unwrap();
+            db.execute_batch("PRAGMA foreign_keys = ON").unwrap();
+            db.execute(
+                "UPDATE sessions SET state = 'parked', data = ?2 WHERE id = ?1",
+                params![session.as_uuid(), PARKED_DATA],
+            )
+            .unwrap();
+            let id = GenerationId::from(&running);
+            let mut prior = record(id.parent, id.child, 0, DelegationStatus::Completed)
+                .results
+                .remove(0);
+            prior.item = Some(fleet_core::ItemId::new());
+            let mut running = running;
+            running.results.push(prior.clone());
+            db.execute(
+                "UPDATE broker_delivery_generations SET data = ?2 WHERE child_id = ?1",
+                params![session.as_uuid(), serde_json::to_string(&running).unwrap()],
+            )
+            .unwrap();
+            let mut result = record(id.parent, id.child, id.generation, DelegationStatus::Failed);
+            result.reason = Some(TIMEOUT.into());
+            result.results[0].reason = result.reason.clone();
+            result.results[0].excerpt.clear();
+            result.results.insert(0, prior);
+            let owner = owner_snapshot(&db, session).unwrap().unwrap().key;
+            let witness = Uuid::now_v7();
+            let parked = Self {
+                store,
+                issuer,
+                db,
+                witness,
+                wait,
+                id,
+                end: EndOwner {
+                    operation: Uuid::now_v7(),
+                    session,
+                    owner,
+                    turn,
+                    evidence: EndEvidence::ConfirmedIdlePark { wait, witness },
+                    disposition: EndDisposition::Settle {
+                        record: Box::new(result),
+                        report: false,
+                    },
+                },
+            };
+            parked.save_witness(owner, turn, wait);
+            parked
+        }
+
+        fn save_witness(&self, owner: InputOwner, turn: TurnStamp, wait: Uuid) {
+            let fingerprint =
+                ownership::fingerprint((owner, WaitingTurn { stamp: turn, wait })).unwrap();
+            self.db
+                .execute(
+                    "INSERT OR REPLACE INTO broker_delivery_owner_operations
+                 (operation_id, session_id, session_incarnation, reservation_id, root_id,
+                  root_incarnation, kind, request_fingerprint)
+                 SELECT ?1, session_id, session_incarnation, reservation_id, root_id,
+                        root_incarnation, 'confirmed_idle_park', ?2
+                 FROM broker_delivery_turn_owners WHERE session_id = ?3",
+                    params![
+                        self.witness,
+                        fingerprint.as_slice(),
+                        self.id.child.as_uuid()
+                    ],
+                )
+                .unwrap();
+        }
+
+        fn owner_sql(&self, change: &str) {
+            self.db
+                .execute(
+                    &format!(
+                        "UPDATE broker_delivery_turn_owners SET {change} WHERE session_id = ?1"
+                    ),
+                    [self.id.child.as_uuid()],
+                )
+                .unwrap();
+        }
+
+        fn current(&self) -> OwnerSnapshot {
+            owner_snapshot(&self.db, self.id.child).unwrap().unwrap()
+        }
+
+        fn reopen_stamp(&self) -> Uuid {
+            self.db
+                .query_row(
+                    "SELECT reopen_generation FROM sessions WHERE id = ?1",
+                    [self.id.child.as_uuid()],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        }
+
+        fn row(&self) -> (String, serde_json::Value, i64) {
+            self.db
+                .query_row(
+                    "SELECT state, data, last_active_at FROM sessions WHERE id = ?1",
+                    [self.id.child.as_uuid()],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            serde_json::from_str(&row.get::<_, String>(1)?).unwrap(),
+                            row.get(2)?,
+                        ))
+                    },
+                )
+                .unwrap()
+        }
+
+        fn receipt(&self) -> Option<Generation> {
+            settlement_receipt(&self.db, self.end.operation).unwrap()
+        }
+
+        fn effect(&self) -> Option<i64> {
+            self.db.query_row("SELECT pending_effects FROM broker_delivery_owner_operations WHERE operation_id = ?1",
+                [self.end.operation], |row| row.get(0)).optional().unwrap()
+        }
+
+        async fn submit(&self, end: EndOwner) -> Result<u64> {
+            tokio::time::timeout(
+                WAIT,
+                self.store
+                    .write(WriteCmd::BrokerDelivery(Box::new(Write::EndOwner(
+                        Box::new(end),
+                    )))),
+            )
+            .await
+            .unwrap()
+            .map(|outcome| outcome.rows)
+        }
+
+        async fn commit(&self, report: bool) -> Generation {
+            let stamp = self.reopen_stamp();
+            assert_eq!(self.submit(self.end.clone()).await.unwrap(), 1);
+            assert_ne!(
+                self.reopen_stamp(),
+                stamp,
+                "timeout kept the old reopen stamp"
+            );
+            let receipt = self.receipt().unwrap();
+            let EndDisposition::Settle { record, .. } = &self.end.disposition else {
+                unreachable!()
+            };
+            assert_eq!(&receipt.record, record.as_ref());
+            assert_eq!(receipt.state, GenerationState::Settled);
+            assert_eq!(receipt.report, report);
+            assert_eq!(
+                generation(&self.db, self.id).unwrap(),
+                Some(receipt.clone())
+            );
+            assert_eq!(
+                unread(&self.db, self.id.parent, None, 10).unwrap().len(),
+                usize::from(report)
+            );
+            let owner = self.current();
+            assert_eq!(owner.phase, OwnerPhase::Idle);
+            assert_eq!(owner.key.revision, self.end.owner.revision + 1);
+            assert_eq!(owner.wait, None);
+            assert_eq!(owner.turn, None);
+            assert!(!owner.slot_held);
+            assert_eq!(
+                self.row(),
+                (
+                    "failed".into(),
+                    serde_json::json!({
+                        "state": SessionState::Failed { reason: TIMEOUT.into() }, "unrelated": { "keep": 17 }
+                    }),
+                    1
+                )
+            );
+            assert_eq!(self.effect(), Some(legacy::EFFECT_PROJECT_SETTLEMENT));
+            receipt
+        }
+
+        async fn refuse(&self, case: &str) -> bool {
+            let stamp = self.reopen_stamp();
+            let before = (
+                self.current(),
+                self.row(),
+                generation(&self.db, self.id).unwrap(),
+            );
+            match self.submit(self.end.clone()).await {
+                Err(StoreError::Refused(_)) => {}
+                Ok(1) => return false,
+                other => panic!("{case}: unexpected result: {other:?}"),
+            }
+            assert_eq!(
+                (
+                    self.current(),
+                    self.row(),
+                    generation(&self.db, self.id).unwrap()
+                ),
+                before,
+                "{case}"
+            );
+            assert_eq!(self.receipt(), None, "{case}");
+            assert_eq!(self.effect(), None, "{case}");
+            assert_eq!(self.reopen_stamp(), stamp, "{case}");
+            true
+        }
+
+        async fn refuse_consumed_wait(&self) {
+            let outcome = self.submit(self.end.clone()).await;
+            assert!(
+                matches!(&outcome, Err(StoreError::Refused(reason)) if reason == "reservation_stale"),
+                "expected reservation_stale, got {outcome:?}"
+            );
+            assert_eq!(self.receipt(), None);
+            assert_eq!(self.effect(), None);
+            assert_eq!(unread(&self.db, self.id.parent, None, 10).unwrap(), []);
+        }
+    }
+
+    #[tokio::test]
+    async fn exact_wait_commits_once_and_replays_the_original_receipt() {
+        let directory = tempfile::tempdir().unwrap();
+        let parked = ParkedWait::new(&directory.path().join("fleet.db")).await;
+        let receipt = parked.commit(true).await;
+        parked
+            .db
+            .execute(
+                "DELETE FROM sessions WHERE id = ?1",
+                [parked.id.parent.as_uuid()],
+            )
+            .unwrap();
+        assert_eq!(parked.submit(parked.end.clone()).await.unwrap(), 0);
+        assert_eq!(parked.receipt(), Some(receipt));
+        let mut changed = parked.end.clone();
+        let EndDisposition::Settle { report, .. } = &mut changed.disposition else {
+            unreachable!()
+        };
+        *report = true;
+        assert!(
+            matches!(parked.submit(changed).await, Err(StoreError::Refused(reason)) if reason == "operation_mismatch")
+        );
+        let late = EndOwner {
+            operation: Uuid::now_v7(),
+            ..parked.end.clone()
+        };
+        assert!(matches!(
+            parked.submit(late).await,
+            Err(StoreError::Refused(_))
+        ));
+        assert_eq!(parked.current().key.revision, parked.end.owner.revision + 1);
+        close(parked.store).await;
+    }
+
+    #[tokio::test]
+    async fn mismatched_park_witness_refuses() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut failures = Vec::new();
+        for case in [
+            "life",
+            "revision",
+            "reservation",
+            "generation",
+            "turn",
+            "turn life",
+            "turn revision",
+            "wait",
+            "session incarnation",
+            "indexed session incarnation",
+            "indexed reservation",
+            "parent",
+            "parent incarnation",
+            "root",
+            "root incarnation",
+            "session",
+            "kind",
+            "operation",
+            "missing",
+        ] {
+            let mut parked = ParkedWait::new(&directory.path().join(format!("{case}.db"))).await;
+            let (mut owner, mut turn, mut wait) = (parked.end.owner, parked.end.turn, parked.wait);
+            let journal = match case {
+                "life" => {
+                    owner.life = owner.life.map(|life| life + 1);
+                    None
+                }
+                "revision" => {
+                    owner.revision += 1;
+                    None
+                }
+                "reservation" => {
+                    owner.reservation = None;
+                    None
+                }
+                "generation" => {
+                    owner.generation = Some(2);
+                    None
+                }
+                "turn" => {
+                    turn.turn = TurnId::new();
+                    None
+                }
+                "turn life" => {
+                    turn.life += 1;
+                    None
+                }
+                "turn revision" => {
+                    turn.revision += 1;
+                    None
+                }
+                "wait" => {
+                    wait = Uuid::now_v7();
+                    None
+                }
+                "session incarnation" => {
+                    owner.incarnation += 1;
+                    None
+                }
+                "indexed session incarnation" => {
+                    Some("session_incarnation = session_incarnation + 1")
+                }
+                "indexed reservation" => Some("reservation_id = randomblob(16)"),
+                "parent" => {
+                    owner.parent = Some(SessionId::new());
+                    None
+                }
+                "parent incarnation" => {
+                    owner.parent_incarnation = owner.parent_incarnation.map(|value| value + 1);
+                    None
+                }
+                "root" => Some("root_id = randomblob(16)"),
+                "root incarnation" => Some("root_incarnation = root_incarnation + 1"),
+                "session" => Some("session_id = randomblob(16)"),
+                "kind" => Some("kind = 'unconfirmed_park'"),
+                "operation" => {
+                    parked.end.evidence = EndEvidence::ConfirmedIdlePark {
+                        wait: parked.wait,
+                        witness: Uuid::now_v7(),
+                    };
+                    None
+                }
+                "missing" => {
+                    parked
+                        .db
+                        .execute(
+                            "DELETE FROM broker_delivery_owner_operations WHERE operation_id = ?1",
+                            [parked.witness],
+                        )
+                        .unwrap();
+                    None
+                }
+                _ => unreachable!(),
+            };
+            if let Some(journal) = journal {
+                parked.db.execute(&format!("UPDATE broker_delivery_owner_operations SET {journal} WHERE operation_id = ?1"), [parked.witness]).unwrap();
+            } else if case != "missing" {
+                parked.save_witness(owner, turn, wait);
+            }
+            if !parked.refuse(case).await {
+                failures.push(case);
+            }
+            close(parked.store).await;
+        }
+        assert_eq!(
+            failures,
+            Vec::<&str>::new(),
+            "witness mismatches did not refuse"
+        );
+    }
+
+    #[tokio::test]
+    async fn changed_owner_or_row_refuses_parked_timeout() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut failures = Vec::new();
+        for (case, change) in [
+            ("reopening", "reopening = 1"),
+            ("successor revision", "revision = revision + 1"),
+            ("provider fence", "provider_fence_id = randomblob(16)"),
+            ("dispatch attempt", "dispatch_attempt = 1"),
+            ("slot", "slot_held = 1"),
+            ("phase", "phase = 'wait_closed'"),
+            ("successor turn", "turn_id = randomblob(16)"),
+            ("successor wait", "wait_id = randomblob(16)"),
+            ("missing life", "life_id = NULL"),
+            ("zero life", "life_id = 0, turn_life_id = 0"),
+            ("missing reservation", "reservation_id = NULL"),
+            ("missing parent incarnation", "parent_incarnation = NULL"),
+            ("missing generation", ""),
+            ("inactive generation", ""),
+            ("indexed state", ""),
+            ("json state", ""),
+        ] {
+            let mut parked = ParkedWait::new(&directory.path().join(format!("{case}.db"))).await;
+            match case {
+                "missing generation" => {
+                    parked
+                        .db
+                        .execute(
+                            "DELETE FROM broker_delivery_generations WHERE child_id = ?1",
+                            [parked.id.child.as_uuid()],
+                        )
+                        .unwrap();
+                }
+                "inactive generation" => {
+                    parked.db.execute("UPDATE broker_delivery_generations SET state = 'settled' WHERE child_id = ?1",
+                        [parked.id.child.as_uuid()]).unwrap();
+                }
+                "indexed state" => {
+                    parked
+                        .db
+                        .execute(
+                            "UPDATE sessions SET state = 'idle' WHERE id = ?1",
+                            [parked.id.child.as_uuid()],
+                        )
+                        .unwrap();
+                }
+                "json state" => {
+                    parked.db.execute("UPDATE sessions SET data = json_set(data, '$.state.state', 'idle') WHERE id = ?1", [parked.id.child.as_uuid()]).unwrap();
+                }
+                _ => parked.owner_sql(change),
+            }
+            if matches!(
+                case,
+                "missing life" | "zero life" | "missing reservation" | "missing parent incarnation"
+            ) {
+                let current = parked.current();
+                parked.end.owner = current.key;
+                parked.end.turn = current.turn.unwrap();
+                parked.save_witness(parked.end.owner, parked.end.turn, parked.wait);
+            }
+            if !parked.refuse(case).await {
+                failures.push(case);
+            }
+            close(parked.store).await;
+        }
+        assert_eq!(
+            failures,
+            Vec::<&str>::new(),
+            "changed owners or rows did not refuse"
+        );
+    }
+
+    #[tokio::test]
+    async fn other_dispositions_and_results_refuse_parked_timeout() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut failures = Vec::new();
+        for case in [
+            "quarantine",
+            "live expiry",
+            "live close",
+            "ordinary waiting",
+            "status",
+            "reason",
+            "result status",
+            "result reason",
+            "saved item",
+            "saved excerpt",
+            "duplicate result",
+            "saved current result",
+            "no result",
+            "wrong result generation",
+            "older history",
+            "other child",
+            "other parent",
+            "other generation",
+            "other root",
+            "other depth",
+            "other project",
+            "other description",
+            "other creation time",
+            "other tool item",
+            "running phase",
+            "queued limit",
+            "already notified",
+            "other update time",
+        ] {
+            let mut parked = ParkedWait::new(&directory.path().join(format!("{case}.db"))).await;
+            let EndDisposition::Settle { record, .. } = &mut parked.end.disposition else {
+                unreachable!()
+            };
+            match case {
+                "quarantine" => parked.end.disposition = EndDisposition::Quarantine,
+                "live expiry" => parked.end.disposition = EndDisposition::ExpireWait(None),
+                "live close" => {
+                    parked.owner_sql("phase = 'wait_expiring'");
+                    parked.end.disposition = EndDisposition::ConfirmExpiredWaitClose;
+                }
+                "ordinary waiting" => parked.end.evidence = EndEvidence::Waiting(parked.wait),
+                "status" => {
+                    record.status = DelegationStatus::Completed;
+                    record.results[1].status = record.status;
+                }
+                "reason" => {
+                    record.reason = Some("stopped_by_parent".into());
+                    record.results[1].reason = record.reason.clone();
+                }
+                "result status" => record.results[1].status = DelegationStatus::Completed,
+                "result reason" => record.results[1].reason = None,
+                "saved item" => record.results[1].item = Some(fleet_core::ItemId::new()),
+                "saved excerpt" => record.results[1].excerpt = "saved success".into(),
+                "duplicate result" => record.results.insert(1, record.results[1].clone()),
+                "saved current result" => {
+                    let mut active = generation(&parked.db, parked.id).unwrap().unwrap().record;
+                    active.results.push(record.results[1].clone());
+                    parked
+                        .db
+                        .execute(
+                            "UPDATE broker_delivery_generations SET data = ?2 WHERE child_id = ?1",
+                            params![
+                                parked.id.child.as_uuid(),
+                                serde_json::to_string(&active).unwrap()
+                            ],
+                        )
+                        .unwrap();
+                    record.results.insert(1, record.results[1].clone());
+                }
+                "no result" => {
+                    record.results.clear();
+                }
+                "wrong result generation" => record.results[1].generation += 1,
+                "older history" => {
+                    record.results.remove(0);
+                }
+                "other child" => record.child = SessionId::new(),
+                "other parent" => record.parent = SessionId::new(),
+                "other generation" => record.generation += 1,
+                "other root" => record.root = SessionId::new(),
+                "other depth" => record.depth += 1,
+                "other project" => record.project = Some(fleet_core::ProjectId::new()),
+                "other description" => record.description = "other task".into(),
+                "other creation time" => record.created_at = Timestamp(2),
+                "other tool item" => record.tool_item = Some(fleet_core::ItemId::new()),
+                "running phase" => record.phase = DelegationPhase::Running,
+                "queued limit" => record.waiting_on = Some(DelegationWait::TreeConcurrency),
+                "already notified" => record.notified = true,
+                "other update time" => record.updated_at = Timestamp(30),
+                _ => unreachable!(),
+            }
+            if !parked.refuse(case).await {
+                failures.push(case);
+            }
+            close(parked.store).await;
+        }
+        assert_eq!(
+            failures,
+            Vec::<&str>::new(),
+            "other dispositions or results did not refuse"
+        );
+    }
+
+    #[tokio::test]
+    async fn reopen_and_parked_timeout_use_one_wait() {
+        let directory = tempfile::tempdir().unwrap();
+        for expiry_first in [false, true] {
+            let parked =
+                ParkedWait::new(&directory.path().join(format!("{expiry_first}.db"))).await;
+            let reopen = Write::ReopenOwner(Box::new(ReopenOwner {
+                operation: Uuid::now_v7(),
+                session: parked.id.child,
+                expected: parked.current(),
+                update: ReopenUpdate::Begin,
+            }));
+            if expiry_first {
+                let receipt = parked.commit(true).await;
+                refused_write(&parked.store, reopen).await;
+                assert_eq!(parked.receipt(), Some(receipt));
+            } else {
+                write(&parked.store, reopen).await.unwrap();
+                assert!(parked.current().reopening);
+                assert!(parked.refuse("reopen first").await);
+            }
+            close(parked.store).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn parked_timeout_preserves_the_owned_storage_error() {
+        let directory = tempfile::tempdir().unwrap();
+        let parked = ParkedWait::new(&directory.path().join("fleet.db")).await;
+        write(
+            &parked.store,
+            Write::RecordOwnedSettlementError {
+                generation: parked.id,
+                owner: parked.end.owner,
+                turn: parked.end.turn,
+            },
+        )
+        .await
+        .unwrap();
+        let marker = || cutover::disposition(&parked.db, parked.id).unwrap();
+        assert_eq!(marker(), Some(cutover::Disposition::StorageError));
+        assert_eq!(parked.current().wait, Some(parked.wait));
+        assert_eq!(
+            generation(&parked.db, parked.id).unwrap().unwrap().state,
+            GenerationState::Active
+        );
+        assert!(
+            parked.refuse("owned storage error").await,
+            "timeout cleared the storage error"
+        );
+        assert_eq!(marker(), Some(cutover::Disposition::StorageError));
+        close(parked.store).await;
+    }
+
+    #[tokio::test]
+    async fn parked_timeout_preserves_a_dispatch_failure() {
+        let directory = tempfile::tempdir().unwrap();
+        let parked = ParkedWait::new(&directory.path().join("fleet.db")).await;
+        let failure = (TurnId::new(), Uuid::now_v7());
+        parked
+            .db
+            .execute(
+                "INSERT INTO session_dispatch_failure VALUES (?1, ?2, ?3)",
+                params![parked.id.child.as_uuid(), failure.0.as_uuid(), failure.1],
+            )
+            .unwrap();
+        assert!(
+            parked.refuse("dispatch failure").await,
+            "timeout deleted the dispatch failure"
+        );
+        let retained = parked
+            .db
+            .query_row(
+                "SELECT turn_id, transition FROM session_dispatch_failure WHERE session_id = ?1",
+                [parked.id.child.as_uuid()],
+                |row| Ok((row.get::<_, Uuid>(0)?, row.get::<_, Uuid>(1)?)),
+            )
+            .unwrap();
+        assert_eq!(retained, (failure.0.as_uuid(), failure.1));
+        close(parked.store).await;
+    }
+
+    #[tokio::test]
+    async fn parent_stop_keeps_its_result_before_parked_timeout() {
+        let directory = tempfile::tempdir().unwrap();
+        let parked = ParkedWait::new(&directory.path().join("fleet.db")).await;
+        let mut stopped = generation(&parked.db, parked.id).unwrap().unwrap().record;
+        stopped.status = DelegationStatus::Stopped;
+        stopped.phase = DelegationPhase::Idle;
+        stopped.reason = Some("stopped_by_parent".into());
+        stopped.notified = true;
+        stopped.push_result(DelegationResult {
+            generation: parked.id.generation,
+            status: stopped.status,
+            reason: stopped.reason.clone(),
+            item: None,
+            excerpt: String::new(),
+            finished_at: Timestamp(20),
+        });
+        let operation = Uuid::now_v7();
+        assert_eq!(
+            parked
+                .submit(EndOwner {
+                    operation,
+                    evidence: EndEvidence::Waiting(parked.wait),
+                    disposition: EndDisposition::Settle {
+                        record: Box::new(stopped.clone()),
+                        report: false
+                    },
+                    ..parked.end.clone()
+                })
+                .await
+                .unwrap(),
+            1
+        );
+        let receipt = settlement_receipt(&parked.db, operation).unwrap().unwrap();
+        assert_eq!(receipt.record, stopped);
+        assert!(!receipt.report);
+        let before = (parked.current(), parked.row(), parked.reopen_stamp());
+        parked.refuse_consumed_wait().await;
+        assert_eq!(
+            settlement_receipt(&parked.db, operation).unwrap(),
+            Some(receipt.clone())
+        );
+        assert_eq!(generation(&parked.db, parked.id).unwrap(), Some(receipt));
+        assert_eq!(
+            (parked.current(), parked.row(), parked.reopen_stamp()),
+            before
+        );
+        close(parked.store).await;
+    }
+
+    #[tokio::test]
+    async fn continuation_keeps_its_turn_before_parked_timeout() {
+        let directory = tempfile::tempdir().unwrap();
+        let parked = ParkedWait::new(&directory.path().join("fleet.db")).await;
+        let active = generation(&parked.db, parked.id).unwrap().unwrap();
+        let grant = parked.issuer.grant(&active.record);
+        let waiting = WaitingTurn {
+            stamp: parked.end.turn,
+            wait: parked.wait,
+        };
+        write(
+            &parked.store,
+            Write::ClaimWake {
+                wake: WakeReservation {
+                    operation: Uuid::now_v7(),
+                    receiver: parked.id.child,
+                    predecessor: parked.end.owner,
+                    waiting,
+                    reservation: grant.id(),
+                },
+                proof: grant.proof(),
+            },
+        )
+        .await
+        .unwrap();
+        let owner = parked.current().key;
+        let operation = Uuid::now_v7();
+        let turn = TurnId::new();
+        let acceptance = Acceptance {
+            parent: parked.id.child,
+            target: InputTarget { turn, steer: None },
+            input: TurnInput::text("continue the wait"),
+            reports: Vec::new(),
+        };
+        write(
+            &parked.store,
+            Write::AcceptOwned {
+                operation,
+                acceptance: acceptance.clone(),
+                owner,
+                conditions: InputConditions {
+                    waiting: Some(waiting),
+                    ..InputConditions::default()
+                },
+            },
+        )
+        .await
+        .unwrap();
+        let successor = parked.current();
+        assert_eq!(successor.phase, OwnerPhase::InputCommitted);
+        assert_eq!(successor.key.reservation, Some(grant.id()));
+        assert_eq!(successor.key.generation, Some(parked.id.generation));
+        assert_eq!(successor.turn.unwrap().turn, turn);
+        assert_eq!(successor.wait, None);
+        assert!(successor.slot_held);
+        let before = (parked.row(), parked.reopen_stamp());
+        parked.refuse_consumed_wait().await;
+        assert_eq!(parked.current(), successor);
+        assert_eq!(generation(&parked.db, parked.id).unwrap(), Some(active));
+        assert_eq!(
+            acceptance_receipt(&parked.db, operation).unwrap(),
+            Some(acceptance)
+        );
+        assert_eq!((parked.row(), parked.reopen_stamp()), before);
+        close(parked.store).await;
+    }
+
+    #[tokio::test]
+    async fn absent_and_replaced_parent_get_no_parked_timeout_report() {
+        let directory = tempfile::tempdir().unwrap();
+        for replace in [false, true] {
+            let parked = ParkedWait::new(&directory.path().join(format!("{replace}.db"))).await;
+            parked
+                .db
+                .execute(
+                    "DELETE FROM sessions WHERE id = ?1",
+                    [parked.id.parent.as_uuid()],
+                )
+                .unwrap();
+            if replace {
+                insert_session(&parked.db, parked.id.parent);
+            }
+            parked.commit(false).await;
+            close(parked.store).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn parked_timeout_write_failure_rolls_back() {
+        let directory = tempfile::tempdir().unwrap();
+        let parked = ParkedWait::new(&directory.path().join("fleet.db")).await;
+        let stamp = parked.reopen_stamp();
+        let before = (
+            parked.current(),
+            parked.row(),
+            generation(&parked.db, parked.id).unwrap(),
+        );
+        parked.db.execute_batch(
+            "CREATE TABLE parked_timeout_fault (enabled INTEGER, old_stamp BLOB);
+             INSERT INTO parked_timeout_fault SELECT 1, reopen_generation FROM sessions WHERE state = 'parked';
+             CREATE TRIGGER refuse_parked_timeout_receipt AFTER INSERT ON broker_delivery_owner_operations
+             WHEN NEW.kind = 'end_owner' AND NEW.pending_effects = 1
+                  AND EXISTS (SELECT 1 FROM parked_timeout_fault WHERE enabled = 1)
+                  AND EXISTS (SELECT 1 FROM sessions WHERE id = NEW.session_id AND state = 'failed'
+                              AND reopen_generation IS NOT (SELECT old_stamp FROM parked_timeout_fault))
+                  AND EXISTS (SELECT 1 FROM broker_delivery_turn_owners WHERE session_id = NEW.session_id AND phase = 'idle')
+                  AND EXISTS (SELECT 1 FROM broker_delivery_generations WHERE child_id = NEW.session_id AND state = 'settled')
+             BEGIN SELECT RAISE(FAIL, 'scripted receipt failure'); END;",
+        ).unwrap();
+        assert!(matches!(parked.submit(parked.end.clone()).await,
+            Err(StoreError::Constraint(reason)) if reason == "scripted receipt failure"));
+        assert_eq!(
+            parked.reopen_stamp(),
+            stamp,
+            "rollback changed the reopen stamp"
+        );
+        assert_eq!(
+            (
+                parked.current(),
+                parked.row(),
+                generation(&parked.db, parked.id).unwrap()
+            ),
+            before
+        );
+        assert_eq!(parked.receipt(), None);
+        assert_eq!(parked.effect(), None);
+        assert_eq!(unread(&parked.db, parked.id.parent, None, 10).unwrap(), []);
+        parked
+            .db
+            .execute("UPDATE parked_timeout_fault SET enabled = 0", [])
+            .unwrap();
+        parked.commit(true).await;
+        close(parked.store).await;
+    }
+}
+
 async fn accepted_dispatch_fixture(path: &Path) -> (Store, DispatchOwner) {
     let session = SessionId::new();
     let conn = fixture(path, 28, &[session]);
