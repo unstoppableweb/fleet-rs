@@ -115,6 +115,8 @@ impl Actor {
             let _ = reply.send(Err(error.into()));
             return;
         }
+        #[cfg(test)]
+        self.env.before_expiry_projection.pause(self.id).await;
         proof.key.revision = revision;
         self.expired_wait = Some(Box::new(proof));
         committed();

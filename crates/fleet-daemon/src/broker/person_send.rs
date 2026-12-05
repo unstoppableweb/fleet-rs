@@ -327,6 +327,7 @@ pub(super) fn matches_generation(run: &super::state::Run, send: &PersonSend) -> 
 
 impl Inner {
     async fn person_receiver_reachable(&self, child: SessionId) -> ServiceResult<bool> {
+        crate::sessions::check_wait_expiry(&self.deps.store, child).await?;
         Ok(self.sessions.is_live(child)
             || self.sessions.get(child).await?.state == fleet_core::model::SessionState::Parked)
     }

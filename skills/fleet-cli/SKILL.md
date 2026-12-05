@@ -1499,8 +1499,11 @@ follow-up turn ends without background work (or other delegates) left. A backgro
 wait is bounded to one hour; stopping the delegate can end it sooner. Only Claude
 reports background work; Codex and ACP keep settling at turn end. The hour covers
 each idle gap before a follow-up starts; expiry stops the session and fails the
-run with `background_wait_timeout`. The delegate cannot be parked between its
-background tasks clearing and the follow-up starting.
+run with `background_wait_timeout`. If a request says
+`the wait expired; start a new delegate`, do not resume or send to that delegate.
+If the expiry check is unavailable, retry the request.
+The delegate cannot be parked between its background tasks clearing and the
+follow-up starting.
 PHASE `queued on max_tree_concurrency` or `queued on max_live_sessions` says which
 limit a queued one waits for (it starts by itself). Delegates appear in `session list`
 too once they have a session (a delegate queued for its first run has none yet).

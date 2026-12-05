@@ -71,6 +71,7 @@ mod fork;
 mod handoff;
 pub use handoff::may_force;
 mod hooks;
+pub(crate) const EXPIRED_WAIT_REFUSAL: &str = "the wait expired; start a new delegate";
 #[cfg(test)]
 mod implement_restart_tests;
 mod index;
@@ -110,9 +111,10 @@ use fleet_core::{
 };
 use fleet_protocol::page::{Page, PageRequest};
 use fleet_protocol::request::{CreateSession, SessionFilter, StopScope};
+use fleet_store::Store;
 
 use crate::ctx::{Caller, OpenOrigin, RequestCtx};
-use crate::error::ServiceResult;
+use crate::error::{ServiceError, ServiceResult, UnsentCause};
 use crate::kernel::{Deps, DriverRegistry};
 use crate::plugins::SelectionChange;
 use crate::reach::{CallerAuthority, Reach};
@@ -133,6 +135,23 @@ pub use turn_signal::{
     EndedTurn, INGEST_CLAUDE_ACP_ID, INGEST_CODEX_ACP_ID, IngestProvider, IngestStatus, IngestTap,
     TurnSignalTap,
 };
+
+pub(crate) async fn check_wait_expiry(store: &Store, id: SessionId) -> ServiceResult<()> {
+    let read = store.read(move |conn| fleet_store::broker_delivery::wait_expired(conn, id));
+    let Ok(Ok(expired)) = tokio::time::timeout(std::time::Duration::from_secs(5), read).await
+    else {
+        return Err(ServiceError::unavailable(
+            "could not check whether the wait expired. Retry the request.",
+        )
+        .unsent(UnsentCause::WaitExpiryCheck));
+    };
+    if expired {
+        return Err(
+            ServiceError::conflict(EXPIRED_WAIT_REFUSAL).unsent(UnsentCause::WaitExpiryCheck)
+        );
+    }
+    Ok(())
+}
 
 /// Counters for status reporting.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -2040,6 +2059,11 @@ impl SessionManager {
     #[cfg(test)]
     pub(crate) fn background_expiry_commit_gate(&self) -> &crate::test_gate::Gate {
         &self.env.background_expiry_committed
+    }
+
+    #[cfg(test)]
+    pub(crate) fn before_expiry_projection_gate(&self) -> &crate::test_gate::Gate {
+        &self.env.before_expiry_projection
     }
 
     #[cfg(test)]

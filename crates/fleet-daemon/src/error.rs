@@ -12,6 +12,7 @@ pub(crate) enum UnsentCause {
     AutomaticResumeDisabled,
     AntigravityLaunchDisabled,
     StartupEffortRefused,
+    WaitExpiryCheck,
 }
 
 /// An error a service returns to a request.

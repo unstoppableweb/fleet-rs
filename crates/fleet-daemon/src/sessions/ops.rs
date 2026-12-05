@@ -452,6 +452,9 @@ impl Env {
                         if let Some(guard) = &plan.guard {
                             guard().await.map_err(ServiceError::not_sent)?;
                         }
+                        if live.row.lock().parent.is_some() {
+                            super::check_wait_expiry(self.store(), id).await?;
+                        }
                         let mut queued = false;
                         let dequeued = plan
                             .scheduled
@@ -827,6 +830,9 @@ impl Env {
                 error.not_sent()
             })?
             .ok_or_else(|| ServiceError::not_found(id).not_sent())?;
+        if session.parent.is_some() {
+            super::check_wait_expiry(self.store(), id).await?;
+        }
         let mut plan = plan;
         let pending = session.handoff.as_ref().and_then(|h| h.pending.as_ref());
         plan.hand_off = pending.is_some()

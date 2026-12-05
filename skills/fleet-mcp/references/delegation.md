@@ -169,10 +169,12 @@ An empty task set alone does not settle it: the follow-up may be about to start.
 The session stays non-parkable through this gap so eviction cannot lose that turn.
 The background wait is bounded to one hour, including a missing follow-up; stopping the
 delegate can end it sooner. The timer ends when the next turn starts; expiry stops
-the session and fails the run with `background_wait_timeout`. The delegate cannot be parked between its
-background tasks clearing and the follow-up starting. Only Claude reports
-this work. Codex app-server and ACP have no live-task set, so their turn-end
-settlement stays unchanged.
+the session and fails the run with `background_wait_timeout`. If a request says
+`the wait expired; start a new delegate`, do not resume or send to that delegate.
+If the expiry check is unavailable, retry the request.
+The delegate cannot be parked between its background tasks clearing and the
+follow-up starting. Only Claude reports this work. Codex app-server and ACP
+have no live-task set, so their turn-end settlement stays unchanged.
 
 `fleet_delegate_message`: `delegate`*, `message`* (aliases `prompt`, `text`), `operation`
 (`follow_up` default, or `steer` to inject into the run in progress where the agent supports

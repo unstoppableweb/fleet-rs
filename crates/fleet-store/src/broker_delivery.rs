@@ -33,6 +33,26 @@ pub use ownership::legacy_recovery::{
 };
 pub use ownership::start_owner;
 
+pub fn wait_expired(conn: &Connection, child: SessionId) -> Result<bool> {
+    Ok(conn.prepare_cached(
+        "SELECT EXISTS (
+           SELECT 1 FROM broker_delivery_turn_owners AS owner
+           JOIN sessions AS child ON child.id = owner.session_id
+           WHERE owner.session_id = ?1 AND (owner.phase IN ('wait_expiring', 'wait_closed') OR EXISTS (
+               SELECT 1 FROM broker_delivery_generations AS gen
+               JOIN broker_delivery_owner_operations AS ended ON ended.operation_id = gen.operation
+               JOIN broker_delivery_owner_operations AS closed ON closed.reservation_id = ended.reservation_id
+               WHERE gen.child_id = child.id AND gen.parent_id = child.parent_id
+                 AND gen.generation = (SELECT max(generation) FROM broker_delivery_generations
+                     WHERE child_id = child.id AND parent_id = child.parent_id)
+                 AND gen.state = 'settled' AND json_extract(gen.data, '$.reason') = 'background_wait_timeout'
+                 AND ended.kind = 'end_owner' AND ended.session_id = owner.session_id
+                 AND ended.session_incarnation = owner.session_incarnation
+                 AND closed.session_id = ended.session_id AND closed.session_incarnation = ended.session_incarnation
+                 AND closed.kind = 'confirm_expired_wait_close' AND closed.sequence < ended.sequence)))",
+    )?.query_row([child.as_uuid()], |row| row.get(0))?)
+}
+
 /// The exact launch request used to issue and transfer a rowless grant.
 #[derive(Debug, Clone)]
 pub struct LaunchAdmission {

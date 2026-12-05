@@ -178,6 +178,8 @@ pub(super) struct Env {
     #[cfg(test)]
     pub(crate) background_expiry_committed: crate::test_gate::Gate,
     #[cfg(test)]
+    pub(crate) before_expiry_projection: crate::test_gate::Gate,
+    #[cfg(test)]
     pub(crate) handoff_echo_write: crate::test_gate::Gate,
     /// Pauses a turn start right before its last checks (the turn's own
     /// guard and its riders'), after every preparation wait
@@ -630,6 +632,8 @@ impl Env {
             turn_settlement_gate: crate::test_gate::Gate::default(),
             #[cfg(test)]
             background_expiry_committed: crate::test_gate::Gate::default(),
+            #[cfg(test)]
+            before_expiry_projection: crate::test_gate::Gate::default(),
             #[cfg(test)]
             handoff_echo_write: crate::test_gate::Gate::default(),
             #[cfg(feature = "test-support")]
