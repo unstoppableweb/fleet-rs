@@ -495,6 +495,8 @@ are a `type: "pending_approvals"` line containing `session`, `turn`, and
 `pending_approvals`; new requests still arrive as subscription events.
 An older daemon refuses either new option (exit 5); restart fleetd to upgrade.
 All send options also work with `--attach` and `--json`.
+Claude and ACP sessions read the image bytes that Fleet checked.
+A Codex session gets an image by file path, so an image that is swapped after the check can be read.
 A conditional send that needs a plugin/model restart refuses with `Conflict`
 instead of changing its own predicate by parking; resume/restart explicitly first.
 

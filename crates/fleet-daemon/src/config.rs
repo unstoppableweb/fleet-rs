@@ -118,6 +118,7 @@ impl Paths {
         for dir in self.private_dirs() {
             create_private_dir(dir)?;
         }
+        crate::attachments::Directory::prepare_root(&self.home)?;
         Ok(())
     }
 

@@ -1,33 +1,42 @@
 //! Operations relative to a pinned attachment directory.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io;
+use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, mkdirat, openat, statat, unlinkat};
 
 #[derive(Debug, Clone)]
-pub(super) struct Directory {
+pub(crate) struct Directory {
     pub(super) path: PathBuf,
-    fd: Arc<File>,
+    pub(super) fd: Arc<File>,
     #[cfg(feature = "test-support")]
     pub(super) claim_hook: Option<fn(&Path, bool)>,
 }
 
 impl Directory {
     pub(super) fn session(home: &Path, owner: fleet_core::SessionId) -> io::Result<Self> {
+        Self::prepare_root(home)?.child(&owner.to_string())
+    }
+
+    pub(crate) fn prepare_root(home: &Path) -> io::Result<Self> {
+        let root = Self::home(home)?.child("attachments")?;
+        root.child(".operations")?;
+        Ok(root)
+    }
+
+    pub(super) fn home(home: &Path) -> io::Result<Self> {
         let path = home.canonicalize()?;
         let fd = fleet_core::attachment::paths::open_directory(&path)?.into();
-        Self {
+        Ok(Self {
             path,
             fd,
             #[cfg(feature = "test-support")]
             claim_hook: None,
-        }
-        .child("attachments")?
-        .child(&owner.to_string())
+        })
     }
 
     pub(super) fn child(&self, name: &str) -> io::Result<Self> {
@@ -35,6 +44,10 @@ impl Directory {
             Ok(()) | Err(rustix::io::Errno::EXIST) => {}
             Err(error) => return Err(error.into()),
         }
+        self.existing(name.as_ref())
+    }
+
+    pub(super) fn existing(&self, name: &OsStr) -> io::Result<Self> {
         let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         let fd = File::from(openat(&*self.fd, name, flags, Mode::empty())?).into();
         Ok(Self {
@@ -43,6 +56,31 @@ impl Directory {
             #[cfg(feature = "test-support")]
             claim_hook: None,
         })
+    }
+
+    pub(super) fn entries(&self) -> io::Result<Vec<(OsString, u64)>> {
+        let mut entries = Vec::new();
+        for entry in Dir::read_from(&*self.fd)? {
+            let entry = entry?;
+            let name = entry.file_name().to_bytes();
+            if !matches!(name, b"." | b"..") {
+                entries.push((OsStr::from_bytes(name).to_owned(), entry.ino()));
+            }
+        }
+        Ok(entries)
+    }
+
+    pub(super) fn verify_child(&self, name: &OsStr, child: &Self) -> io::Result<()> {
+        let named = statat(&*self.fd, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        let pinned = rustix::fs::fstat(&*child.fd)?;
+        if named.st_dev == pinned.st_dev
+            && named.st_ino == pinned.st_ino
+            && named.st_dev == rustix::fs::fstat(&*self.fd)?.st_dev
+        {
+            Ok(())
+        } else {
+            Err(io::Error::other("attachment directory changed"))
+        }
     }
 
     pub(super) fn count(&self) -> io::Result<usize> {
@@ -135,16 +173,19 @@ impl Directory {
         if let Some(hook) = self.claim_hook {
             hook(&self.path.join(name), true);
         }
-        let entry = statat(
-            &*claim.private.fd,
-            claim.key.as_str(),
-            AtFlags::SYMLINK_NOFOLLOW,
-        );
-        let result = if entry.is_ok_and(|entry| {
-            entry.st_dev == opened.st_dev
-                && entry.st_ino == opened.st_ino
-                && entry.st_nlink == 1
-                && FileType::from_raw_mode(entry.st_mode) == FileType::RegularFile
+        let key = claim.key.as_ref();
+        let entry = match FileType::from_raw_mode(opened.st_mode) {
+            FileType::Directory => claim.private.existing(key).map(|dir| dir.fd),
+            FileType::RegularFile => claim.private.entry(key).map(Arc::new),
+            _ => Err(io::ErrorKind::InvalidInput.into()),
+        };
+        let result = if entry.is_ok_and(|fd| {
+            rustix::fs::fstat(&*fd).is_ok_and(|entry| {
+                entry.st_dev == opened.st_dev
+                    && entry.st_ino == opened.st_ino
+                    && (FileType::from_raw_mode(entry.st_mode) == FileType::Directory
+                        || entry.st_nlink == 1)
+            })
         }) {
             action(&claim)
         } else {
@@ -194,7 +235,7 @@ impl Claim {
     fn new(private: Directory) -> Self {
         Self {
             private,
-            key: uuid::Uuid::now_v7().to_string(),
+            key: format!(".claim-{}", uuid::Uuid::now_v7()),
         }
     }
 
@@ -216,5 +257,26 @@ impl Claim {
 
     pub(super) fn discard(&self) -> io::Result<()> {
         self.private.discard(self.key.as_ref())
+    }
+
+    pub(super) fn dispose(&self, expected: &File) -> io::Result<()> {
+        let private = self.private.existing(".operations".as_ref())?;
+        let flags = if expected.metadata()?.is_dir() {
+            AtFlags::REMOVEDIR
+        } else {
+            AtFlags::empty()
+        };
+        #[cfg(feature = "test-support")]
+        if let Some(hook) = self.private.claim_hook {
+            hook(&self.private.path.join(&self.key), true);
+        }
+        self.private
+            .claim_in(self.key.as_ref(), expected, private, |isolated| {
+                Ok(unlinkat(
+                    &*isolated.private.fd,
+                    isolated.key.as_str(),
+                    flags,
+                )?)
+            })
     }
 }

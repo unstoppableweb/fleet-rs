@@ -24,12 +24,14 @@
 //!
 //! Every filesystem step runs on tokio's blocking pool.
 
+mod cleanup;
 mod directory;
 
-use directory::Directory;
+pub(crate) use directory::Directory;
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, Read as _, Write as _};
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -91,6 +93,8 @@ pub struct Attachments {
     #[cfg(feature = "test-support")]
     claim_hook: Option<fn(&Path, bool)>,
 }
+
+type SweepSnapshot = Vec<(SessionId, (KeyGuard, cleanup::Folder))>;
 
 /// Input whose attachments were copied, and how to take the copies back if
 /// the turn is refused after all.
@@ -199,10 +203,6 @@ impl Attachments {
     #[must_use]
     pub fn session_dir(&self, session: SessionId) -> PathBuf {
         self.root.join(session.to_string())
-    }
-
-    fn staged_dir(&self, session: SessionId) -> PathBuf {
-        self.session_dir(session).join(STAGED)
     }
 
     pub(crate) async fn hold_create(&self, session: SessionId) -> KeyGuard {
@@ -647,27 +647,69 @@ impl Attachments {
 
     /// Removes `session`'s uploads that were never sent (it stopped).
     pub async fn discard_staged(&self, session: SessionId) {
-        let dir = self.staged_dir(session);
-        let _ = tokio::task::spawn_blocking(move || remove_dir(&dir)).await;
+        let store = self.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            cleanup_ok(
+                store
+                    .cleanup_root()
+                    .and_then(|root| root.folder(session)?.stop()),
+            )
+        })
+        .await;
+    }
+
+    fn cleanup_root(&self) -> io::Result<Arc<cleanup::Root>> {
+        let root = cleanup::Root::open(&self.home)?;
+        #[cfg(feature = "test-support")]
+        let root = {
+            let mut root = root;
+            root.dir.claim_hook = self.claim_hook;
+            root
+        };
+        Ok(Arc::new(root))
     }
 
     /// Pins listed folders not in use by a create until the sweep finishes.
-    pub(crate) async fn sweep_snapshot(&self) -> Vec<(SessionId, KeyGuard)> {
-        let root = self.root.clone();
+    pub(crate) async fn sweep_snapshot(&self) -> SweepSnapshot {
+        let store = self.clone();
         let creates = self.creates.clone();
         tokio::task::spawn_blocking(move || {
-            fs::read_dir(&root)
-                .map(|entries| {
-                    entries
-                        .flatten()
-                        .filter_map(|e| e.file_name().to_string_lossy().parse().ok())
-                        .filter_map(|id: SessionId| Some((id, creates.try_lock(id.to_string())?)))
-                        .collect()
-                })
+            let Ok(root) = store.cleanup_root() else {
+                return Vec::new();
+            };
+            root.dir
+                .entries()
                 .unwrap_or_default()
+                .into_iter()
+                .filter_map(|(name, ino)| {
+                    let id: SessionId = name.to_str()?.parse().ok()?;
+                    let key = id.to_string();
+                    if name != key.as_str() {
+                        return None;
+                    }
+                    let reservation = creates.try_lock(key)?;
+                    let folder = root.folder(id).ok()?;
+                    (folder.dir.fd.metadata().ok()?.ino() == ino)
+                        .then_some((id, (reservation, folder)))
+                })
+                .collect()
         })
         .await
         .unwrap_or_default()
+    }
+
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub async fn sweep_for_test(
+        &self,
+        creating: Option<SessionId>,
+        keep: impl Fn(SessionId) -> bool + Send + 'static,
+    ) -> usize {
+        let _reservation = match creating {
+            Some(id) => Some(self.hold_create(id).await),
+            None => None,
+        };
+        self.sweep(self.sweep_snapshot().await, keep).await
     }
 
     /// Removes the folders of sessions `keep` says are gone (the session row
@@ -675,48 +717,27 @@ impl Attachments {
     /// [`STAGED_MAX_AGE`] everywhere. Returns how many folders went.
     ///
     /// `keep` is asked once per session folder, on a blocking thread.
-    pub(crate) async fn sweep<F>(&self, folders: Vec<(SessionId, KeyGuard)>, keep: F) -> usize
+    pub(crate) async fn sweep<F>(&self, folders: SweepSnapshot, keep: F) -> usize
     where
         F: Fn(SessionId) -> bool + Send + 'static,
     {
-        let root = self.root.clone();
-        tokio::task::spawn_blocking(move || sweep_blocking(&root, folders, &keep))
-            .await
-            .unwrap_or(0)
-    }
-}
-
-fn sweep_blocking(
-    root: &Path,
-    folders: Vec<(SessionId, KeyGuard)>,
-    keep: &dyn Fn(SessionId) -> bool,
-) -> usize {
-    let now = SystemTime::now();
-    let mut removed = 0;
-    for (session, _reservation) in folders {
-        let dir = root.join(session.to_string());
-        if !keep(session) {
-            if remove_dir(&dir) {
-                removed += 1;
+        tokio::task::spawn_blocking(move || {
+            let cutoff = SystemTime::now().checked_sub(STAGED_MAX_AGE);
+            let mut removed = 0;
+            for (id, (_reservation, folder)) in folders {
+                if keep(id) {
+                    if let Some(before) = cutoff {
+                        cleanup_ok(folder.expire(before));
+                    }
+                } else if cleanup_ok(folder.discard()) {
+                    removed += 1;
+                }
             }
-            continue;
-        }
-        let Ok(staged) = fs::read_dir(dir.join(STAGED)) else {
-            continue;
-        };
-        for upload in staged.flatten() {
-            let old = upload
-                .metadata()
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|t| now.duration_since(t).ok())
-                .is_some_and(|age| age > STAGED_MAX_AGE);
-            if old {
-                let _ = fs::remove_file(upload.path());
-            }
-        }
+            removed
+        })
+        .await
+        .unwrap_or(0)
     }
-    removed
 }
 
 impl Undo {
@@ -891,9 +912,8 @@ fn internal(what: &str, e: &io::Error) -> ServiceError {
     ServiceError::internal(format!("could not {what}: {e}"))
 }
 
-/// Removes a folder and everything in it; whether it is gone.
-fn remove_dir(dir: &Path) -> bool {
-    match fs::remove_dir_all(dir) {
+fn cleanup_ok(result: io::Result<()>) -> bool {
+    match result {
         Ok(()) => true,
         Err(e) if e.kind() == io::ErrorKind::NotFound => false,
         Err(e) => {
@@ -1018,7 +1038,8 @@ mod tests {
         let path = base.path().join(name);
         fs::write(&path, b"sample").unwrap();
         let logs = crate::secrets::log_capture::logs();
-        assert!(!remove_dir(&path));
+        let parent = Directory::home(base.path()).unwrap();
+        assert!(!cleanup_ok(parent.existing(name.as_ref()).map(|_| ())));
         let text = logs.text();
         assert!(text.contains("could not remove attachments"));
         assert!(!text.contains(name));
@@ -1077,8 +1098,8 @@ mod tests {
         let first = SessionId::new();
         let orphan = SessionId::new();
         let _first = store.hold_create(first).await;
-        fs::create_dir_all(store.session_dir(first)).unwrap();
-        fs::create_dir_all(store.session_dir(orphan)).unwrap();
+        Directory::session(base.path(), first).unwrap();
+        Directory::session(base.path(), orphan).unwrap();
         let snapshot = store.sweep_snapshot().await;
         assert_eq!(
             snapshot.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
@@ -1109,7 +1130,7 @@ mod tests {
         let session = SessionId::new();
         let writing = store.hold_create(session).await;
         let folder = store.session_dir(session);
-        fs::create_dir_all(&folder).unwrap();
+        Directory::session(base.path(), session).unwrap();
         let copy = folder.join("note");
         fs::write(&copy, b"fixture").unwrap();
         let snapshot = store.sweep_snapshot().await;
