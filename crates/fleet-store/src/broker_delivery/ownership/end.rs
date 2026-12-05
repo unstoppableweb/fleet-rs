@@ -1,5 +1,5 @@
 use fleet_core::SessionId;
-use fleet_core::model::{Delegation, DelegationStatus};
+use fleet_core::model::{Delegation, DelegationPhase, DelegationStatus};
 use rusqlite::{Connection, OptionalExtension, named_params, params};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -7,9 +7,11 @@ use uuid::Uuid;
 use crate::Result;
 use crate::broker_delivery::{
     DeliveryTransaction, DispatchAttempt, DispatchTransport, GenerationId, InputOwner, OwnerPhase,
-    OwnerSnapshot, TurnStamp, guard_children, legacy::EFFECT_PROJECT_SETTLEMENT, owner_snapshot,
-    refused, settle,
+    OwnerSnapshot, TurnStamp, WaitingTurn, generation, guard_children,
+    legacy::EFFECT_PROJECT_SETTLEMENT, owner_snapshot, refused, settle,
 };
+
+const BACKGROUND_WAIT_TIMEOUT: &str = "background_wait_timeout";
 
 /// Direct transport evidence. A stopped row or adapter-local end is not proof.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -19,6 +21,11 @@ pub enum EndEvidence {
     DefinitelyUnsent(Option<DispatchAttempt>),
     /// The exact wait retained when a confirmed end released the charge.
     Waiting(Uuid),
+    /// The operation that recorded confirmed idle Park for this exact wait.
+    ConfirmedIdlePark {
+        wait: Uuid,
+        witness: Uuid,
+    },
     /// Explicit override of a stale dispatch by the authenticated person.
     PersonStop {
         connection: u64,
@@ -199,12 +206,17 @@ pub(in crate::broker_delivery) fn apply(
     {
         return Err(refused("end_unconfirmed"));
     }
+    let cold = matches!(end.evidence, EndEvidence::ConfirmedIdlePark { .. });
     let (is_confirmed, attempt, previous_wait) = match end.evidence {
         EndEvidence::Confirmed(attempt) | EndEvidence::RestartCessation(attempt) => {
             (true, Some(attempt), None)
         }
         EndEvidence::DefinitelyUnsent(attempt) => (false, attempt, None),
         EndEvidence::Waiting(wait) => (false, None, Some(wait)),
+        EndEvidence::ConfirmedIdlePark { wait, witness } => {
+            check_parked_timeout(conn, end, current, wait, witness)?;
+            (false, None, Some(wait))
+        }
         EndEvidence::PersonStop { attempt, .. }
             if current.has_dispatch_fence()
                 && ((!current.slot_held && matches!(end.disposition, EndDisposition::Idle))
@@ -252,7 +264,7 @@ pub(in crate::broker_delivery) fn apply(
         _ => return Err(refused("turn_owner_mismatch")),
     };
     let timeout = matches!(&end.disposition, EndDisposition::Settle { record, .. }
-        if record.reason.as_deref() == Some("background_wait_timeout"));
+        if record.reason.as_deref() == Some(BACKGROUND_WAIT_TIMEOUT));
     let revision = owner
         .revision
         .checked_add(1)
@@ -289,8 +301,8 @@ pub(in crate::broker_delivery) fn apply(
            AND ((:confirmed = 1 AND phase IN ('submitting', 'running', 'unresolved'))
                 OR (:confirmed = 0 AND :previous_wait IS NULL AND phase = 'input_committed')
                 OR (:previous_wait IS NOT NULL AND provider_fence_id IS NULL
-                    AND ((:timeout = 0 AND phase = 'waiting')
-                         OR (:timeout = 1 AND phase = 'wait_closed')
+                    AND (phase = CASE WHEN :timeout = 1 AND :cold = 0
+                                      THEN 'wait_closed' ELSE 'waiting' END
                          OR (:restarting = 1 AND phase = 'wait_expiring'))))
            AND (:next_wait IS NULL OR EXISTS (
                 SELECT 1 FROM broker_delivery_generations AS delivery
@@ -315,6 +327,7 @@ pub(in crate::broker_delivery) fn apply(
             ":confirmed": is_confirmed,
             ":previous_wait": previous_wait,
             ":timeout": timeout,
+            ":cold": cold,
             ":next_wait": next_wait,
             ":restarting": restarting,
         })?;
@@ -329,24 +342,30 @@ pub(in crate::broker_delivery) fn apply(
         .execute(params![end.session.as_bytes(), end.turn.turn.as_bytes()])?;
     }
     if let EndDisposition::Settle { record, report } = &end.disposition {
+        if cold {
+            if !crate::sessions::fail_parked(conn, end.session, BACKGROUND_WAIT_TIMEOUT)? {
+                return Err(refused("parked_session_mismatch"));
+            }
+        } else {
+            conn.prepare_cached(
+                "DELETE FROM broker_delivery_cutover_dispositions
+                 WHERE child_id = ?1 AND parent_id = ?2 AND generation = ?3
+                   AND disposition = 'storage_error'",
+            )?
+            .execute(params![
+                record.child.as_bytes(),
+                record.parent.as_bytes(),
+                record.generation
+            ])?;
+        }
         let same_parent = owner_snapshot(conn, record.parent)?
             .is_some_and(|parent| Some(parent.key.incarnation) == owner.parent_incarnation);
-        conn.prepare_cached(
-            "DELETE FROM broker_delivery_cutover_dispositions
-             WHERE child_id = ?1 AND parent_id = ?2 AND generation = ?3
-               AND disposition = 'storage_error'",
-        )?
-        .execute(params![
-            record.child.as_bytes(),
-            record.parent.as_bytes(),
-            record.generation
-        ])?;
         if !settle(
             &guard_children(conn, [end.session])?,
             end.operation,
             record,
             data,
-            *report && same_parent,
+            (cold || *report) && same_parent,
             false,
         )? {
             return Err(refused("operation_mismatch"));
@@ -405,6 +424,80 @@ pub(in crate::broker_delivery) fn apply(
         pending
     ])?;
     Ok(1)
+}
+
+fn check_parked_timeout(
+    conn: &Connection,
+    end: &EndOwner,
+    current: OwnerSnapshot,
+    wait: Uuid,
+    witness: Uuid,
+) -> Result<()> {
+    let EndDisposition::Settle { record, .. } = &end.disposition else {
+        return Err(refused("end_unconfirmed"));
+    };
+    let owner = end.owner;
+    if current.reopening
+        || owner.life != Some(end.turn.life)
+        || end.turn.life <= 0
+        || owner.reservation.is_none()
+        || owner.parent_incarnation.is_none()
+    {
+        return Err(refused("end_unconfirmed"));
+    }
+    let fingerprint = super::fingerprint((
+        owner,
+        WaitingTurn {
+            stamp: end.turn,
+            wait,
+        },
+    ))?;
+    let confirmed = conn
+        .prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM broker_delivery_owner_operations AS park
+         JOIN broker_delivery_turn_owners AS owning ON owning.session_id = ?2
+         WHERE park.operation_id = ?1 AND park.kind = 'confirmed_idle_park'
+           AND park.session_id = owning.session_id AND park.request_fingerprint = ?3
+           AND park.session_incarnation = owning.session_incarnation
+           AND park.reservation_id = owning.reservation_id
+           AND park.root_id = owning.root_id AND park.root_incarnation = owning.root_incarnation)",
+        )?
+        .query_row(
+            params![witness, end.session.as_uuid(), fingerprint.as_slice()],
+            |row| row.get::<_, bool>(0),
+        )?;
+    if !confirmed {
+        return Err(refused("park_witness_mismatch"));
+    }
+    let Some((result, earlier)) = record.results.split_last() else {
+        return Err(refused("parked_timeout_result_mismatch"));
+    };
+    if record.status != DelegationStatus::Failed
+        || record.reason.as_deref() != Some(BACKGROUND_WAIT_TIMEOUT)
+        || result.reason != record.reason
+        || result.item.is_some()
+        || !result.excerpt.is_empty()
+        || earlier
+            .iter()
+            .any(|entry| entry.generation >= record.generation)
+    {
+        return Err(refused("parked_timeout_result_mismatch"));
+    }
+    let Some(mut previous) = generation(conn, GenerationId::from(record.as_ref()))? else {
+        return Err(refused("parked_timeout_result_mismatch"));
+    };
+    let expected = &mut previous.record;
+    expected.status = DelegationStatus::Failed;
+    expected.phase = DelegationPhase::Idle;
+    expected.reason.clone_from(&record.reason);
+    expected.updated_at = result.finished_at;
+    expected.waiting_on = None;
+    expected.notified = false;
+    expected.push_result(result.clone());
+    if expected != record.as_ref() {
+        return Err(refused("parked_timeout_result_mismatch"));
+    }
+    Ok(())
 }
 
 #[derive(Serialize, Deserialize)]

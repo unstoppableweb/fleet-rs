@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::fmt::Write as _;
 
-use fleet_core::model::Session;
+use fleet_core::model::{Session, SessionState};
 use fleet_core::{ProjectId, SessionId, TurnId, WorktreeId};
 use rusqlite::Connection;
 use rusqlite::types::Value;
@@ -64,6 +64,20 @@ pub fn get(conn: &Connection, id: SessionId) -> Result<Option<Session>> {
         vec![blob(id.as_bytes())],
         |row| json_col(row, 0),
     )
+}
+
+pub(super) fn fail_parked(conn: &Connection, id: SessionId, reason: &str) -> Result<bool> {
+    let failed = serde_json::to_string(&SessionState::Failed {
+        reason: reason.into(),
+    })?;
+    Ok(conn
+        .prepare_cached(
+            "UPDATE sessions SET state = 'failed', data = json_set(data, '$.state', json(?2))
+         WHERE id = ?1 AND state = 'parked' AND json_extract(data, '$.state.state') = 'parked'
+           AND NOT EXISTS (SELECT 1 FROM session_dispatch_failure WHERE session_id = ?1)",
+        )?
+        .execute(rusqlite::params![id.as_uuid(), failed])?
+        == 1)
 }
 
 /// The number a new event emitter for `id` must stay above: the larger of the
