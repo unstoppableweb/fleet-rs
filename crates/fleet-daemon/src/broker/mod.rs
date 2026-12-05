@@ -107,8 +107,7 @@
 //! [`persist`] channel, and actors are never called under the mutex. A slot
 //! release can wait for the SQLite commit of a reserved start for that slot;
 //! the writer does not take the broker mutex.
-//! The hooks the actors call only enqueue an event, so no actor ever waits
-//! for the broker.
+//! Actor hooks do bounded bookkeeping or enqueue events. They never await the broker.
 
 mod args;
 mod catalog;
@@ -752,6 +751,35 @@ impl SessionHooks for Hooks {
         self.0
             .upgrade()
             .is_some_and(|inner| inner.state.lock().runs.contains_key(&session))
+    }
+
+    fn protect_idle_wait(
+        &self,
+        session: SessionId,
+        (incarnation, life): (i64, i64),
+    ) -> Option<bool> {
+        let inner = self.0.upgrade()?;
+        let state = &mut *inner.state.lock();
+        let wait = state.runs.get(&session)?.installed_timed_wait()?;
+        if (wait.0.key.incarnation, wait.0.key.life) != (incarnation, Some(life)) {
+            return None;
+        }
+        let grants = &mut state.idle_wait_grants;
+        let runs = &state.runs;
+        grants.retain(|child, grant| {
+            runs.get(child).and_then(state::Run::installed_timed_wait) == Some(*grant)
+        });
+        if !grants.contains_key(&session) && grants.len() == 8 {
+            return Some(false);
+        }
+        grants.insert(session, wait);
+        Some(true)
+    }
+
+    fn actor_unregistered(&self, session: SessionId, life: (i64, i64)) {
+        if let Some(inner) = self.0.upgrade() {
+            inner.release_idle_grant(session, life);
+        }
     }
 
     fn session_resumed(&self, session: SessionId, reopen: Reopen) -> BoxFuture<'_, ()> {

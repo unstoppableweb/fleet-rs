@@ -166,14 +166,16 @@ the delegation record that the CLI's `--json` and the app see says
 stays `running` in the same generation after a completed turn. No finished notice
 is sent until a follow-up turn ends without background work or active delegates.
 An empty task set alone does not settle it: the follow-up may be about to start.
-The session stays non-parkable through this gap so eviction cannot lose that turn.
 The background wait is bounded to one hour, including a missing follow-up; stopping the
-delegate can end it sooner. The timer ends when the next turn starts; expiry stops
-the session and fails the run with `background_wait_timeout`. If a request says
+delegate can end it sooner. An owned follow-up cancels the timer. A native turn can leave
+the timer in place. The periodic idle scan protects up to eight timed waits across the
+daemon. Capacity eviction and explicit Park can still close the session. A person send
+without steering returns `Conflict` while a protected delegate runs a native turn,
+until the turn ends or the one-hour timer expires. A confirmed
+timeout fails the run with `background_wait_timeout`. If a request says
 `the wait expired; start a new delegate`, do not resume or send to that delegate.
 If the expiry check is unavailable, retry the request.
-The delegate cannot be parked between its background tasks clearing and the
-follow-up starting. Only Claude reports this work. Codex app-server and ACP
+Only Claude reports this work. Codex app-server and ACP
 have no live-task set, so their turn-end settlement stays unchanged.
 
 `fleet_delegate_message`: `delegate`*, `message`* (aliases `prompt`, `text`), `operation`

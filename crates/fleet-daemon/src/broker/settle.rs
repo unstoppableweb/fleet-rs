@@ -626,6 +626,7 @@ impl Inner {
             epoch,
             timer: timer.abort_handle(),
             expiry_requested: false,
+            proof: run.owned_wait,
         });
     }
 
@@ -813,7 +814,19 @@ impl Inner {
     /// stopping call's), before the session can be reopened. A stop
     /// processed later could otherwise clear what a reopen in between has
     /// just loaded.
+    pub(super) fn release_idle_grant(&self, session: SessionId, life: (i64, i64)) {
+        let mut state = self.state.lock();
+        state.idle_wait_grants.retain(|child, (proof, _)| {
+            (*child, proof.key.incarnation, proof.key.life) != (session, life.0, Some(life.1))
+        });
+    }
+
     pub(super) fn left(&self, ev: &SessionEnd, shutting_down: bool) -> EndScope {
+        if ev.state == SessionState::Parked
+            && let Some(life) = ev.writer_life
+        {
+            self.release_idle_grant(ev.session, life);
+        }
         let ended = matches!(
             ev.state,
             SessionState::Stopped | SessionState::Failed { .. }

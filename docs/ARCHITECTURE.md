@@ -8857,8 +8857,8 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     does not settle the run: the harness may be about to start its follow-up
     turn, whose end settles it only when no background work or delegates remain.
     Each idle wait for a background follow-up is bounded to one hour, even if
-    the task set clears but no follow-up starts. Starting the next turn cancels
-    that wait; if it ends with background tasks again, a new wait begins.
+    the task set clears but no follow-up starts. An owned follow-up cancels the
+    timer. A native turn can leave the timer in place.
     The session actor keeps a delegate awaiting this follow-up non-parkable
     even after its live task set clears, so eviction cannot lose the wake-up.
     This guard is set at turn end before broker processing and released by
@@ -8871,6 +8871,12 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     A proof refusal does not change the interruption record. If the proof check
     refuses a person send, the send does not wait for wake restoration.
     Timers are cancelled on settlement and reject stale generation/wait epochs.
+    The periodic idle scan protects up to eight timed waits across the daemon.
+    The protection applies only to the exact wait and its live session actor.
+    The expiry attempt uses the original one-hour deadline.
+    The protection does not apply to capacity eviction or explicit Park.
+    A person send without steering returns `Conflict` while a protected delegate
+    runs a native turn, until the turn ends or the one-hour timer expires.
     Stopping the delegate can end it sooner; interrupt still applies to a running
     follow-up turn. Only Claude currently reports background tasks (§7); Codex
     and ACP keep their existing turn-end behavior.

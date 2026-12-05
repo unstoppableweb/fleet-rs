@@ -111,6 +111,7 @@ pub struct SessionEnd {
     pub turn_cut: bool,
     pub(crate) owned: Option<OwnedEnd>,
     pub(crate) unused: Option<Box<fleet_store::broker_delivery::InputOwner>>,
+    pub(crate) writer_life: Option<(i64, i64)>,
 }
 
 /// Input held back for a session, claimed by [`SessionHooks::prepare_turn`]
@@ -470,6 +471,14 @@ pub trait SessionHooks: Send + Sync + 'static {
     fn user_echoed(&self, session: SessionId, text: &str) {
         let _ = (session, text);
     }
+
+    /// For a periodic Park, return None for no exact timed wait, Some(false)
+    /// for an unprotected wait, or Some(true) to refuse Park.
+    fn protect_idle_wait(&self, _session: SessionId, _writer_life: (i64, i64)) -> Option<bool> {
+        None
+    }
+
+    fn actor_unregistered(&self, _session: SessionId, _writer_life: (i64, i64)) {}
 
     /// Whether `session` is a delegate with an active delegation run: a
     /// turn of it that fails is reported to the parent, so the session gets
