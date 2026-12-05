@@ -4961,6 +4961,7 @@ async fn report_start_timeout_refuses_waiting_input() {
     let mut events = rig.subscribe();
     let refused = hold_turn(&rig, session, TurnInput::text("first")).await;
     let waiting = hold_turn(&rig, session, TurnInput::text("second")).await;
+    let notice_claim = rig.kernel.broker.pause_notice_claim_for_test().await;
     let child = rig
         .kernel
         .broker
@@ -4981,6 +4982,8 @@ async fn report_start_timeout_refuses_waiting_input() {
     .await;
     probe.ambiguous_start.store(true, Ordering::Relaxed);
     hold_end(&probe, session, predecessor, TurnOutcome::Completed).await;
+    hold_notice(&mut events, refused).await;
+    drop(notice_claim);
     collect_until(&mut events, |label| label == "notice:delivery_unknown").await;
     rig.wait_state(session, "idle", |state| matches!(state, SessionState::Idle))
         .await;

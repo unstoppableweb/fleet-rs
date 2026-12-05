@@ -230,6 +230,8 @@ impl Inner {
                 let busy_codex =
                     inner.delivery.get().is_some() && inner.sessions.in_busy_codex(parent);
                 let (deadline, fallback_only) = {
+                    #[cfg(feature = "test-support")]
+                    let _notice_claim = inner.notice_claim_gate.read().await;
                     let mut st = inner.state.lock();
                     let limits = inner.limits();
                     let eligible = inner.notice_wake_eligible(&st, parent);
@@ -329,6 +331,8 @@ impl Inner {
     pub(super) async fn try_deliver(self: &Arc<Self>, parent: SessionId) {
         let limits = self.limits();
         let life = {
+            #[cfg(feature = "test-support")]
+            let _notice_claim = self.notice_claim_gate.read().await;
             let mut st = self.state.lock();
             if st.report_scan_held(parent) {
                 return;
