@@ -39,6 +39,62 @@ use fleet_proc::{ShutdownLadder, Supervisor};
 #[path = "support/questions.rs"]
 mod questions;
 
+#[path = "../../../tests/support/inline_attachment.rs"]
+mod inline_attachment;
+
+async fn attachment_frame(name: &str, inline: bool, swap: bool) -> (PathBuf, serde_json::Value) {
+    let home = tempfile::tempdir().unwrap();
+    let capture = home.path().join("frame.json");
+    let mut spec = spec("fixture");
+    spec.env.push((
+        "MOCK_ATTACHMENT_FRAME".into(),
+        Some(capture.to_str().unwrap().into()),
+    ));
+    if inline {
+        spec.env.push(("MOCK_IMAGE_INPUT".into(), Some("1".into())));
+    }
+    let (path, input) = inline_attachment::prepared(home.path(), spec.session, name, swap);
+    let (driver, _) = driver(vec![mock("fixture")]);
+    let (session, mut stream) = open_spec(&driver, spec).await.unwrap();
+    let sent = session.start_turn(TurnId::new(), input).await;
+    if swap {
+        assert!(
+            path.with_extension("original").exists(),
+            "read boundary was not reached"
+        );
+    }
+    sent.unwrap();
+    assert_eq!(
+        outcome(&until_turn_end(&mut stream).await),
+        &TurnOutcome::Completed
+    );
+    let frame: Vec<serde_json::Value> =
+        serde_json::from_slice(&std::fs::read(capture).unwrap()).unwrap();
+    session.close(CloseMode::Park).await.unwrap();
+    assert_eq!(frame.len(), 1);
+    (path, frame.into_iter().next().unwrap())
+}
+
+#[tokio::test]
+async fn inline_attachment_delivers_prepared_bytes() {
+    let (_, block) = attachment_frame("colors.gif", true, true).await;
+    assert_eq!(block["type"], "image");
+    assert_eq!(block["data"], inline_attachment::ENCODED);
+}
+
+#[tokio::test]
+async fn attachment_uri_preserves_the_native_filename() {
+    for inline in [false, true] {
+        let (path, block) = attachment_frame("colors #?%20.gif", inline, false).await;
+        let uri = block["uri"].as_str().unwrap();
+        assert!(
+            uri.ends_with("/colors%20%23%3F%2520.gif"),
+            "encoded filename: {uri}"
+        );
+        assert_eq!(url::Url::parse(uri).unwrap().to_file_path().unwrap(), path);
+    }
+}
+
 const MOCK: &str = env!("CARGO_BIN_EXE_fleet-acp-mock-agent");
 const WAIT: Duration = Duration::from_secs(20);
 

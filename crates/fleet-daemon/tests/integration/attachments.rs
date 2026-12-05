@@ -666,6 +666,13 @@ async fn a_cwd_session_can_reference_its_attached_checkout_only() {
         .await
         .expect("own attached checkout");
     rig.wait_idle(session.id).await;
+    let attach = |root: &Path| [AttachmentRequest::new(root.join("note"))];
+    let error = rig
+        .send(session.id, "note", attach(&other_checkout))
+        .await
+        .expect_err("another checkout is not an attachment source");
+    assert!(error.message.contains("another worktree"), "{error:?}");
+    assert_eq!(rig.stored(session.id), Vec::<String>::new());
     assert!(
         rig.kernel
             .sessions
@@ -673,6 +680,10 @@ async fn a_cwd_session_can_reference_its_attached_checkout_only() {
             .await
             .is_err()
     );
+    rig.send(session.id, "note", attach(repo))
+        .await
+        .expect("own checkout attachment");
+    assert_eq!(rig.stored(session.id), ["note"]);
 
     let inner = repo.join("inner");
     git(

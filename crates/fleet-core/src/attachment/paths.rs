@@ -3,6 +3,7 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// The literal path used by adapters that convert a file part to a mention.
 #[must_use]
@@ -23,18 +24,30 @@ const PROTECTED_HOME_PATHS: &[&str] = &[
     ".claude.json",
     ".codex",
     ".gemini",
-    ".config/agy",
     "Library/Keychains",
     ".local/share/keyrings",
     ".fleet",
     ".fleet-board",
     ".ssh",
     ".aws",
-    ".config/gh",
+    ".gnupg",
+    ".git-credentials",
+    ".azure",
+    ".cargo/credentials",
+    ".cargo/credentials.toml",
+    ".npmrc",
     ".netrc",
     ".docker/config.json",
     ".kube",
 ];
+
+const CONFIG_STORES: &[&str] = &["agy", "gh", "gcloud", "git/credentials"];
+
+fn configured(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
 
 /// Validates an absolute attachment or reference path without reading file contents.
 ///
@@ -105,7 +118,14 @@ fn check_in_home(
             "protected store unavailable",
         )
     })?;
-    let real = path.canonicalize()?;
+    let (real, missing) = match path.canonicalize() {
+        Ok(real) => (real, None),
+        Err(error) if absent(&error) => {
+            let (base, name) = missing_location(path)?;
+            (name, Some((base, error)))
+        }
+        Err(error) => return Err(error),
+    };
     let own = checkout.is_some_and(|root| {
         root.strip_prefix(fleet_home.join("worktrees"))
             .is_ok_and(|suffix| suffix.components().count() == 2)
@@ -121,14 +141,30 @@ fn check_in_home(
         "CLAUDE_CONFIG_DIR",
         "AGY_CONFIG_DIR",
         "GH_CONFIG_DIR",
+        "GNUPGHOME",
+        "CLOUDSDK_CONFIG",
+        "AZURE_CONFIG_DIR",
+        "AWS_SHARED_CREDENTIALS_FILE",
+        "AWS_CONFIG_FILE",
+        "AWS_WEB_IDENTITY_TOKEN_FILE",
+        "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
+        "AWS_CREDENTIAL_FILE",
+        "NPM_CONFIG_USERCONFIG",
+        "npm_config_userconfig",
     ]
     .into_iter()
-    .filter_map(std::env::var_os)
-    .filter(|value| !value.is_empty())
-    .map(PathBuf::from);
-    let keyrings = std::env::var_os("XDG_DATA_HOME")
-        .filter(|value| !value.is_empty())
-        .map(|dir| PathBuf::from(dir).join("keyrings"));
+    .filter_map(configured);
+    let config = std::iter::once(home.join(".config"))
+        .chain(configured("XDG_CONFIG_HOME"))
+        .flat_map(|base| CONFIG_STORES.iter().map(move |name| base.join(name)));
+    let cargo = configured("CARGO_HOME")
+        .into_iter()
+        .flat_map(|base| [base.join("credentials"), base.join("credentials.toml")]);
+    let kube = std::env::var_os("KUBECONFIG").map(|value| {
+        std::env::split_paths(&value)
+            .filter(|path| !path.as_os_str().is_empty())
+            .collect::<Vec<_>>()
+    });
     let roots = (!own)
         .then_some(fleet_home)
         .into_iter()
@@ -140,18 +176,77 @@ fn check_in_home(
                 .map(|name| home.join(name)),
         )
         .chain(overrides)
-        .chain(keyrings);
+        .chain(config)
+        .chain(cargo)
+        .chain(kube.into_iter().flatten())
+        .chain(configured("DOCKER_CONFIG").map(|dir| dir.join("config.json")))
+        .chain(configured("XDG_DATA_HOME").map(|dir| dir.join("keyrings")));
     #[cfg(target_os = "macos")]
     let roots = roots.chain([
         PathBuf::from("/Library/Keychains"),
         PathBuf::from("/System/Library/Keychains"),
     ]);
-    check_against(real, roots)
+    check_against(
+        path,
+        &real,
+        missing.as_ref().map(|(base, _)| base.as_path()),
+        roots,
+    )?;
+    if let Some((_, error)) = missing {
+        return Err(error);
+    }
+    #[cfg(unix)]
+    check_link_count(&fs::metadata(&real)?)?;
+    Ok(real)
 }
 
-fn check_against(real: PathBuf, roots: impl Iterator<Item = PathBuf>) -> io::Result<PathBuf> {
+fn absent(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+    )
+}
+
+fn protected() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "the path is in a protected store",
+    )
+}
+
+fn missing_location(path: &Path) -> io::Result<(PathBuf, PathBuf)> {
+    for ancestor in path.ancestors().skip(1) {
+        let base = match ancestor.canonicalize() {
+            Ok(base) => base,
+            Err(error) if absent(&error) => continue,
+            Err(error) => return Err(error),
+        };
+        let suffix = path.strip_prefix(ancestor).map_err(io::Error::other)?;
+        if suffix
+            .components()
+            .any(|part| !matches!(part, std::path::Component::Normal(_)))
+        {
+            return Err(protected());
+        }
+        let first = suffix.components().next().ok_or_else(protected)?;
+        if fs::symlink_metadata(base.join(first)).is_ok_and(|meta| meta.is_symlink()) {
+            return Err(protected());
+        }
+        let name = base.join(suffix);
+        return Ok((base, name));
+    }
+    Err(protected())
+}
+
+fn check_against(
+    path: &Path,
+    real: &Path,
+    existing: Option<&Path>,
+    roots: impl Iterator<Item = PathBuf>,
+) -> io::Result<()> {
     #[cfg(unix)]
-    let ancestors: Vec<_> = real
+    let ancestors: Vec<_> = existing
+        .unwrap_or(real)
         .ancestors()
         .map(|ancestor| fs::metadata(ancestor).map(|meta| identity(&meta)))
         .collect::<io::Result<_>>()?;
@@ -162,22 +257,39 @@ fn check_against(real: PathBuf, roots: impl Iterator<Item = PathBuf>) -> io::Res
                 "protected store location is not absolute",
             ));
         }
-        let protected = match fs::canonicalize(root) {
+        if path.starts_with(&root) || real.starts_with(&root) {
+            return Err(protected());
+        }
+        let protected_root = match fs::canonicalize(&root) {
             Ok(protected) => protected,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) if absent(&error) => {
+                if existing.is_some() && real.starts_with(missing_location(&root)?.1) {
+                    return Err(protected());
+                }
+                continue;
+            }
             Err(error) => return Err(error),
         };
-        let inside = real.starts_with(&protected);
+        let inside = real.starts_with(&protected_root);
         #[cfg(unix)]
-        let inside = inside || ancestors.contains(&identity(&fs::metadata(protected)?));
+        let inside = inside || ancestors.contains(&identity(&fs::metadata(protected_root)?));
         if inside {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "the path is in a protected store",
-            ));
+            return Err(protected());
         }
     }
-    Ok(real)
+    Ok(())
+}
+
+#[cfg(unix)]
+fn check_link_count(metadata: &fs::Metadata) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt as _;
+    if metadata.is_file() && metadata.nlink() != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "a file source must have one link",
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -211,12 +323,162 @@ fn open_without_links(path: &Path, leaf: rustix::fs::OFlags) -> io::Result<fs::F
     }
     Ok(fs::File::from(fd))
 }
-/// Opens a file for attachment without following replacement links.
+
+/// Opens a canonical absolute directory without following links in its ancestry.
+///
+/// # Errors
+/// Refuses a missing directory or a non-canonical component.
+#[cfg(unix)]
+pub fn open_directory(path: &Path) -> io::Result<fs::File> {
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|part| matches!(part, std::path::Component::ParentDir))
+    {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    open_without_links(
+        path,
+        rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::RDONLY,
+    )
+}
+
+/// An open sent file, held from daemon preparation through adapter delivery.
+#[derive(Clone, Debug)]
+pub struct PreparedAttachment {
+    session: crate::SessionId,
+    path: PathBuf,
+    file: Arc<fs::File>,
+    #[cfg(feature = "test-support")]
+    before_read: Option<fn(&Path) -> io::Result<()>>,
+}
+
+impl PartialEq for PreparedAttachment {
+    fn eq(&self, other: &Self) -> bool {
+        self.session == other.session
+            && self.path == other.path
+            && Arc::ptr_eq(&self.file, &other.file)
+    }
+}
+
+impl Eq for PreparedAttachment {}
+
+impl PreparedAttachment {
+    /// Pins the descriptor that Fleet wrote or moved from this session's staging area.
+    ///
+    /// # Errors
+    /// The named file must still be that descriptor in the owning session's directory.
+    pub fn bind(
+        home: &Path,
+        session: crate::SessionId,
+        path: &Path,
+        file: fs::File,
+    ) -> io::Result<Self> {
+        if !path.is_absolute()
+            || path.parent()
+                != Some(
+                    home.canonicalize()?
+                        .join("attachments")
+                        .join(session.to_string())
+                        .as_path(),
+                )
+        {
+            return Err(invalid_copy());
+        }
+        #[cfg(target_os = "linux")]
+        check_filesystem(&file)?;
+        let copy = Self {
+            session,
+            path: path.to_owned(),
+            file: Arc::new(file),
+            #[cfg(feature = "test-support")]
+            before_read: None,
+        };
+        copy.verified_size()?;
+        Ok(copy)
+    }
+
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn set_before_read(&mut self, hook: fn(&Path) -> io::Result<()>) {
+        self.before_read = Some(hook);
+    }
+
+    /// Whether this delivery names exactly this copy and its owning session.
+    #[must_use]
+    pub fn matches(&self, session: crate::SessionId, path: &Path) -> bool {
+        self.session == session && self.path == path
+    }
+
+    /// Checks the name against the pinned descriptor without opening the file again.
+    ///
+    /// # Errors
+    /// A missing, replaced, linked, or non-regular file is not a delivery.
+    pub fn verified_size(&self) -> io::Result<u64> {
+        #[cfg(unix)]
+        {
+            use rustix::fs::{AtFlags, FileType, fstat, statat};
+            let parent = open_directory(self.path.parent().ok_or_else(invalid_copy)?)?;
+            let entry = statat(
+                parent,
+                self.path.file_name().ok_or_else(invalid_copy)?,
+                AtFlags::SYMLINK_NOFOLLOW,
+            )?;
+            let pinned = fstat(self.file.as_ref())?;
+            if FileType::from_raw_mode(pinned.st_mode) != FileType::RegularFile
+                || pinned.st_nlink != 1
+                || entry.st_ino != pinned.st_ino
+                || entry.st_dev != pinned.st_dev
+            {
+                return Err(invalid_copy());
+            }
+            u64::try_from(pinned.st_size).map_err(|_| invalid_copy())
+        }
+        #[cfg(not(unix))]
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    /// Reads at most `limit` bytes at offset zero without sharing a seek position.
+    ///
+    /// # Errors
+    /// The copy must remain verified and readable.
+    pub fn prefix(&self, limit: usize) -> io::Result<(u64, Vec<u8>)> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt as _;
+            let size = self.verified_size()?;
+            let mut bytes = vec![0; usize::try_from(size).unwrap_or(usize::MAX).min(limit)];
+            #[cfg(feature = "test-support")]
+            if let Some(hook) = self.before_read {
+                hook(&self.path)?;
+            }
+            self.file.read_exact_at(&mut bytes, 0)?;
+            if self.file.metadata()?.len() != size {
+                return Err(invalid_copy());
+            }
+            Ok((size, bytes))
+        }
+        #[cfg(not(unix))]
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
+fn invalid_copy() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "attachment is not this session's stored copy",
+    )
+}
+
+/// Opens a canonical attachment source without following replacement links.
 ///
 /// # Errors
 /// Refuses unresolved paths, protected stores and non-regular files.
 pub fn open_attachment(path: &Path, fleet_home: &Path) -> io::Result<fs::File> {
     let real = checked_path(path, fleet_home)?;
+    if real != path {
+        return Err(io::Error::other("attachment changed before it was opened"));
+    }
     open_regular(&real)
 }
 
@@ -242,7 +504,9 @@ pub fn open_regular(path: &Path) -> io::Result<fs::File> {
     {
         use rustix::fs::OFlags;
         let file = open_without_links(path, OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY)?;
-        if identity(&file.metadata()?) != identity(&expected) {
+        let opened = file.metadata()?;
+        check_link_count(&opened)?;
+        if identity(&opened) != identity(&expected) {
             return Err(io::Error::other("attachment changed before it was opened"));
         }
         #[cfg(target_os = "linux")]
@@ -595,6 +859,85 @@ mod tests {
             requests,
             ["/proc/thread-self/mountinfo", "/proc/self/mountinfo"]
         );
+    }
+
+    #[test]
+    fn file_sources_require_a_single_link() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let home = tempfile::tempdir()?;
+        let file = dir.path().canonicalize()?.join("sample");
+        fs::write(&file, b"sample")?;
+        open_attachment(&file, home.path())?;
+        checked_reference(&file, home.path(), None)?;
+        fs::hard_link(&file, dir.path().join("second-name"))?;
+        assert!(
+            open_regular(&file).is_err_and(|error| error.kind() == io::ErrorKind::PermissionDenied)
+        );
+        assert!(
+            checked_reference(&file, home.path(), None)
+                .is_err_and(|error| error.kind() == io::ErrorKind::PermissionDenied)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn credential_stores_are_not_attachment_or_reference_sources() -> io::Result<()> {
+        const CASE: &str = "FLEET_TEST_ATTACHMENT_STORE_LAYOUT";
+        let files = [
+            ".gnupg/key",
+            ".git-credentials",
+            ".config/git/credentials",
+            ".config/gcloud/profile",
+            ".azure/profile",
+            ".cargo/credentials.toml",
+            ".cargo/credentials",
+            ".npmrc",
+            "xdg/gh/config",
+            "xdg/git/credentials",
+            "xdg/gcloud/profile",
+            "docker/config.json",
+            "kube-one",
+            "kube-two",
+            "aws-credentials",
+            "aws-config",
+            "web-token",
+        ];
+        if let Some(root) = std::env::var_os(CASE) {
+            let root = PathBuf::from(root);
+            let fleet = root.join("fleet");
+            for name in files {
+                let file = root.join(name);
+                assert!(
+                    checked_path(&file, &fleet)
+                        .is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied),
+                    "{name}"
+                );
+                assert!(
+                    checked_reference(&file, &fleet, None)
+                        .is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied),
+                    "{name}"
+                );
+            }
+            checked_path(&root.join("xdg/ordinary"), &fleet)?;
+            return Ok(());
+        }
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        fs::create_dir(root.join("fleet"))?;
+        for name in files.into_iter().chain(["xdg/ordinary"]) {
+            let file = root.join(name);
+            fs::create_dir_all(file.parent().unwrap())?;
+            fs::write(file, b"fixture")?;
+        }
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", "attachment::paths::tests::credential_stores_are_not_attachment_or_reference_sources"])
+            .env(CASE, &root).env("HOME", &root)
+            .env("XDG_CONFIG_HOME", root.join("xdg")).env("DOCKER_CONFIG", root.join("docker"))
+            .env("KUBECONFIG", std::env::join_paths([root.join("kube-one"),root.join("kube-two")]).unwrap())
+            .env("AWS_SHARED_CREDENTIALS_FILE", root.join("aws-credentials")).env("AWS_CONFIG_FILE", root.join("aws-config")).env("AWS_WEB_IDENTITY_TOKEN_FILE", root.join("web-token"))
+            .status()?;
+        assert!(status.success());
+        Ok(())
     }
 
     #[test]

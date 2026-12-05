@@ -762,6 +762,7 @@ impl ConfirmationError {
 }
 
 struct Shared {
+    owner: fleet_core::SessionId,
     build_check: Option<OpenCheck>,
     acp_id: acp::SessionId,
     cx: Cx,
@@ -2070,6 +2071,7 @@ async fn rpc_with_variants<R: serde::de::DeserializeOwned>(
 
 /// Everything that is the same however the session is created.
 struct Launch {
+    owner: fleet_core::SessionId,
     build_check: Option<OpenCheck>,
     conn: Arc<Connection>,
     cx: Cx,
@@ -2140,6 +2142,7 @@ impl Launch {
                 serde_json::json!(&claim.key().namespace);
         }
         let shared = Arc::new(Shared {
+            owner: self.owner,
             build_check: self.build_check.clone(),
             acp_id: id.clone(),
             cx: self.cx.clone(),
@@ -2385,6 +2388,7 @@ pub(crate) async fn open(
     let up = conn.wait_ready().await?;
     let cwd = std::path::absolute(&spec.cwd)?;
     let launch = Launch {
+        owner: spec.session,
         build_check: spec.check_open.clone(),
         cx: up.cx.clone(),
         caps: up.caps.clone(),
@@ -4978,24 +4982,23 @@ impl AcpSession {
 /// Reads the attached images of `input` that go inline: all of them when the
 /// agent advertised `promptCapabilities.image`, none otherwise. Keyed by the
 /// block's index; an image that cannot go inline is sent as a link.
-async fn inline_images(input: &TurnInput, takes_images: bool) -> HashMap<usize, InlineImage> {
+async fn inline_images(
+    session: fleet_core::SessionId,
+    input: &TurnInput,
+    takes_images: bool,
+) -> Result<HashMap<usize, InlineImage>, HarnessError> {
     let mut out = HashMap::new();
-    if !takes_images {
-        return out;
-    }
     for (index, block) in input.content.iter().enumerate() {
         let Some((path, meta)) = block.as_attachment() else {
             continue;
         };
-        match attachments::read_inline_image(path, meta).await {
-            Ok(Some(image)) => {
-                out.insert(index, image);
-            }
-            Ok(None) => {}
-            Err(error) => tracing::warn!(%error, "attached image unreadable; sending a link"),
+        if let Some(image) =
+            attachments::read_inline_image(session, input, path, meta, takes_images).await?
+        {
+            out.insert(index, image);
         }
     }
-    out
+    Ok(out)
 }
 
 /// The ACP prompt for `input`: text blocks, a `resource_link` per reference
@@ -5005,7 +5008,7 @@ async fn inline_images(input: &TurnInput, takes_images: bool) -> HashMap<usize, 
 fn to_prompt(
     input: &TurnInput,
     images: &HashMap<usize, InlineImage>,
-) -> (Vec<acp::ContentBlock>, String, usize) {
+) -> Result<(Vec<acp::ContentBlock>, String, usize), HarnessError> {
     let mut blocks = Vec::with_capacity(input.content.len());
     let mut echo = String::new();
     let mut skipped = 0;
@@ -5020,13 +5023,31 @@ fn to_prompt(
                     .rsplit('/')
                     .find(|s| !s.is_empty())
                     .unwrap_or(uri.as_str());
+                let encoded;
+                let uri = if attachment.is_some() {
+                    let refused = || {
+                        HarnessError::Unsupported("cannot represent the attachment location")
+                            .not_dispatched()
+                    };
+                    let (native, _) = block.as_attachment().ok_or_else(refused)?;
+                    let native = std::path::Path::new(native);
+                    encoded = url::Url::from_file_path(native).map_err(|()| refused())?;
+                    if encoded.to_file_path().map_err(|()| refused())?.as_os_str()
+                        != native.as_os_str()
+                    {
+                        return Err(refused());
+                    }
+                    encoded.as_str()
+                } else {
+                    uri.as_str()
+                };
                 if let Some(image) = images.get(&index) {
                     blocks.push(acp::ContentBlock::Image(
-                        acp::ImageContent::new(image.data.as_str(), image.mime).uri(uri.clone()),
+                        acp::ImageContent::new(image.data.as_str(), image.mime).uri(uri.to_owned()),
                     ));
                     continue;
                 }
-                let link = acp::ResourceLink::new(name, uri.as_str());
+                let link = acp::ResourceLink::new(name, uri);
                 let link = match attachment {
                     Some(meta) => link
                         .title(meta.name.to_string())
@@ -5041,7 +5062,7 @@ fn to_prompt(
             ContentBlock::Image { .. } => skipped += 1,
         }
     }
-    (blocks, echo, skipped)
+    Ok((blocks, echo, skipped))
 }
 
 impl AcpSession {
@@ -5049,8 +5070,8 @@ impl AcpSession {
         &self,
         input: &TurnInput,
     ) -> Result<(Vec<acp::ContentBlock>, String), HarnessError> {
-        let images = inline_images(input, self.shared.caps.image).await;
-        let (prompt, echo, skipped) = to_prompt(input, &images);
+        let images = inline_images(self.shared.owner, input, self.shared.caps.image).await?;
+        let (prompt, echo, skipped) = to_prompt(input, &images)?;
         if prompt.is_empty() {
             return Err(HarnessError::Unsupported(if skipped > 0 {
                 "image-only input"
@@ -6691,8 +6712,9 @@ impl Actor {
         epoch: Option<&AuthorityEpoch>,
         reply: oneshot::Sender<Result<(), HarnessError>>,
     ) -> Flow {
-        let input = TurnInput::text("/compact");
-        let (prompt, echo, _) = to_prompt(&input, &HashMap::new());
+        let echo = String::from("/compact");
+        let input = TurnInput::text(echo.as_str());
+        let prompt = vec![acp::ContentBlock::from(echo.as_str())];
         let attribution = {
             let mut turns = self.shared.turns.lock();
             let mut options = self.shared.options.lock();
@@ -8888,10 +8910,33 @@ mod tests {
                 blob: "sha256:00".into(),
             },
         ]);
-        let (blocks, echo, skipped) = to_prompt(&input, &HashMap::new());
+        let (blocks, echo, skipped) = to_prompt(&input, &HashMap::new()).unwrap();
         assert_eq!(blocks.len(), 2);
         assert_eq!(echo, "hi");
         assert_eq!(skipped, 1);
+    }
+
+    #[tokio::test]
+    async fn foreign_attachment_is_not_prepared_for_delivery() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("synthetic-foreign.png");
+        std::fs::write(&file, b"\x89PNG\r\n\x1a\nsynthetic").unwrap();
+        let input = TurnInput::blocks(vec![ContentBlock::attached(
+            file.to_str().unwrap(),
+            fleet_core::attachment::Attachment {
+                name: "synthetic-foreign.png".into(),
+                kind: fleet_core::attachment::AttachmentKind::Image,
+                mime: "image/png".into(),
+                size: 17,
+            },
+        )]);
+        for capable in [false, true] {
+            assert!(
+                inline_images(fleet_core::SessionId::new(), &input, capable)
+                    .await
+                    .is_err()
+            );
+        }
     }
 
     /// An attached image goes as an `image` block when the agent takes
@@ -8902,10 +8947,17 @@ mod tests {
         use fleet_core::attachment::{Attachment, AttachmentKind};
 
         let dir = tempfile::tempdir().unwrap();
-        let png = dir.path().join("shot.png");
+        let owner = fleet_core::SessionId::new();
+        let home = dir.path().canonicalize().unwrap();
+        let folder = home.join("attachments").join(owner.to_string());
+        std::fs::create_dir_all(&folder).unwrap();
+        let notes = folder.join("notes.md");
+        std::fs::write(&notes, b"synthetic notes").unwrap();
+        let notes = notes.to_str().unwrap();
+        let png = folder.join("shot.png");
         std::fs::write(&png, [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 9]).unwrap();
         let png = png.to_str().unwrap();
-        let input = TurnInput::blocks(vec![
+        let mut input = TurnInput::blocks(vec![
             ContentBlock::Text { text: "see".into() },
             ContentBlock::attached(
                 png,
@@ -8917,7 +8969,7 @@ mod tests {
                 },
             ),
             ContentBlock::attached(
-                "/fleet/attachments/s/notes.md",
+                notes,
                 Attachment {
                     name: "Notes.md".into(),
                     kind: AttachmentKind::File,
@@ -8926,32 +8978,54 @@ mod tests {
                 },
             ),
         ]);
+        for path in [png, notes] {
+            input.meta.add_copy(
+                fleet_core::attachment::paths::PreparedAttachment::bind(
+                    &home,
+                    owner,
+                    path.as_ref(),
+                    std::fs::File::open(path).unwrap(),
+                )
+                .unwrap(),
+            );
+        }
+        assert!(
+            inline_images(fleet_core::SessionId::new(), &input, true)
+                .await
+                .is_err()
+        );
         let wire = |blocks: Vec<acp::ContentBlock>| serde_json::to_value(blocks).unwrap();
+        let file_uri = |path: &str| url::Url::from_file_path(path).unwrap().to_string();
         let note = serde_json::json!({"type": "resource_link", "name": "notes.md",
-            "uri": "file:///fleet/attachments/s/notes.md", "title": "Notes.md",
+            "uri": file_uri(notes), "title": "Notes.md",
             "mimeType": "text/markdown", "size": 120});
 
-        let images = inline_images(&input, true).await;
-        let (blocks, echo, _) = to_prompt(&input, &images);
+        let images = inline_images(owner, &input, true).await.unwrap();
+        let (blocks, echo, _) = to_prompt(&input, &images).unwrap();
         assert_eq!(echo, "see");
         assert_eq!(
             wire(blocks),
             serde_json::json!([
                 {"type": "text", "text": "see"},
                 {"type": "image", "data": "iVBORw0KGgoJ", "mimeType": "image/png",
-                 "uri": format!("file://{png}")},
+                 "uri": file_uri(png)},
                 note,
             ])
         );
 
-        let images = inline_images(&input, false).await;
+        let images = inline_images(owner, &input, false).await.unwrap();
         assert!(images.is_empty());
-        let (blocks, _, _) = to_prompt(&input, &images);
+        std::fs::rename(png, folder.join("original")).unwrap();
+        std::fs::write(png, b"synthetic replacement").unwrap();
+        for capable in [true, false] {
+            assert!(inline_images(owner, &input, capable).await.is_err());
+        }
+        let (blocks, _, _) = to_prompt(&input, &images).unwrap();
         assert_eq!(
             wire(blocks),
             serde_json::json!([
                 {"type": "text", "text": "see"},
-                {"type": "resource_link", "name": "shot.png", "uri": format!("file://{png}"),
+                {"type": "resource_link", "name": "shot.png", "uri": file_uri(png),
                  "title": "Shot.png", "mimeType": "image/png", "size": 9},
                 note,
             ])
