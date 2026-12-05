@@ -140,7 +140,6 @@ impl Inner {
             .map_err(|_| ToolError::read_unavailable("the delegate's session state"))?;
         #[cfg(test)]
         self.gates.message.pause(child).await;
-        // Restart continuations are daemon automation.
         if restart.is_none() {
             self.check_message_reach(caller, &processes, child).await?;
         }

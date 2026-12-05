@@ -276,7 +276,7 @@ impl Broker {
             state.trees.entry(root).or_default().running += 1;
             attempt
         };
-        inner
+        Arc::clone(inner)
             .send_person(
                 (ctx, ctx.caller.open_origin()),
                 attempt,
@@ -366,7 +366,7 @@ impl Inner {
     }
 
     async fn send_person(
-        self: &Arc<Self>,
+        self: Arc<Self>,
         request: (&RequestCtx, OpenOrigin),
         attempt: ResumeAttempt,
         turn: TurnId,
@@ -376,6 +376,8 @@ impl Inner {
         let child = attempt.key.child;
         let (claim, sent) = match self.claim_continuation(attempt).await {
             Ok(claim) => {
+                #[cfg(test)]
+                self.gates.person_wake_claimed.pause(child).await;
                 let sent = self
                     .sessions
                     .send_person_continuation(
@@ -385,7 +387,7 @@ impl Inner {
                         input,
                         options,
                         Arc::new(FollowupDispatch {
-                            owner: Arc::downgrade(self),
+                            owner: Arc::downgrade(&self),
                             attempt,
                             deadline: None,
                             followups: Arc::default(),
@@ -396,13 +398,26 @@ impl Inner {
             }
             Err(error) => (None, Err(error)),
         };
-        if sent.as_ref().is_err_and(|error| error.not_sent) {
+        let Some(error) = sent.as_ref().err().filter(|error| error.not_sent) else {
+            return sent;
+        };
+        let restore = async move {
             if let Some(claim) = claim.as_ref() {
                 self.restore_continuation(claim).await?;
             }
             let launched =
                 self.undo_wake_locked(&mut self.state.lock(), child, attempt.reservation);
             self.launch(launched);
+            Ok::<_, ServiceError>(())
+        };
+        if error.unsent_cause == Some(crate::error::UnsentCause::WaitExpiryCheck) {
+            tokio::spawn(async move {
+                if let Err(error) = restore.await {
+                    tracing::warn!(session = %child, %error, "could not restore delegate wait");
+                }
+            });
+        } else {
+            restore.await?;
         }
         sent
     }

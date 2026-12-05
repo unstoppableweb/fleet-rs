@@ -45,11 +45,10 @@ pub(crate) fn classify_scheduled_send(evidence: DeliveryEvidence<'_>) -> Deliver
             Some(UnsentCause::Shutdown) => DeliveryOutcome::Shutdown,
             Some(UnsentCause::Superseded) => DeliveryOutcome::Superseded,
             Some(UnsentCause::AutomaticResumeDisabled) => DeliveryOutcome::AutomaticResumeDisabled,
-            Some(
-                UnsentCause::AntigravityLaunchDisabled
-                | UnsentCause::StartupEffortRefused
-                | UnsentCause::WaitExpiryCheck,
-            ) => DeliveryOutcome::Rejected,
+            Some(UnsentCause::AntigravityLaunchDisabled | UnsentCause::StartupEffortRefused) => {
+                DeliveryOutcome::Rejected
+            }
+            Some(UnsentCause::WaitExpiryCheck) => DeliveryOutcome::Rejected,
             None if error.not_sent => DeliveryOutcome::Rejected,
             None => DeliveryOutcome::Unknown,
         },

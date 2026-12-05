@@ -136,21 +136,27 @@ pub use turn_signal::{
     TurnSignalTap,
 };
 
+#[cfg(test)]
+pub(crate) static FAIL_WAIT_EXPIRY_READ: std::sync::LazyLock<crate::test_gate::FailOnce> =
+    std::sync::LazyLock::new(crate::test_gate::FailOnce::default);
+
 pub(crate) async fn check_wait_expiry(store: &Store, id: SessionId) -> ServiceResult<()> {
     let read = store.read(move |conn| fleet_store::broker_delivery::wait_expired(conn, id));
-    let Ok(Ok(expired)) = tokio::time::timeout(std::time::Duration::from_secs(5), read).await
-    else {
-        return Err(ServiceError::unavailable(
-            "could not check whether the wait expired. Retry the request.",
-        )
-        .unsent(UnsentCause::WaitExpiryCheck));
+    #[cfg(test)]
+    let read = async {
+        if FAIL_WAIT_EXPIRY_READ.take(id) {
+            return Err(fleet_store::StoreError::Closed);
+        }
+        read.await
     };
-    if expired {
-        return Err(
-            ServiceError::conflict(EXPIRED_WAIT_REFUSAL).unsent(UnsentCause::WaitExpiryCheck)
-        );
+    match tokio::time::timeout(std::time::Duration::from_secs(5), read).await {
+        Ok(Ok(false)) => Ok(()),
+        Ok(Ok(true)) => Err(ServiceError::conflict(EXPIRED_WAIT_REFUSAL)),
+        _ => Err(ServiceError::unavailable(
+            "could not check whether the wait expired. Retry the request.",
+        )),
     }
-    Ok(())
+    .map_err(|error| error.unsent(UnsentCause::WaitExpiryCheck))
 }
 
 /// Counters for status reporting.

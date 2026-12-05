@@ -13890,7 +13890,7 @@ async fn expiry_answers_requires_exact_current_settlement_receipts() {
     rig.kernel.shutdown().await;
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn expiry_answers_saturated_reader_times_out_without_admission() {
     use fleet_store::{Store, StoreConfig};
 
@@ -13904,19 +13904,20 @@ async fn expiry_answers_saturated_reader_times_out_without_admission() {
     )
     .unwrap();
     let (leased, ready) = tokio::sync::oneshot::channel();
-    let (release, hold) = tokio::sync::oneshot::channel();
+    let (release, hold) = std::sync::mpsc::channel();
     let occupied = store.clone();
     let reader = tokio::spawn(async move {
         occupied
             .read(move |_| {
                 leased.send(()).unwrap();
-                let _ = hold.blocking_recv();
+                hold.recv_timeout(WAIT).unwrap();
                 Ok(())
             })
             .await
             .unwrap();
     });
-    ready.await.unwrap();
+    tokio::time::timeout(WAIT, ready).await.unwrap().unwrap();
+    tokio::time::pause();
     let child = SessionId::new();
     {
         let request = crate::sessions::check_wait_expiry(&store, child);
@@ -13937,12 +13938,261 @@ async fn expiry_answers_saturated_reader_times_out_without_admission() {
             "could not check whether the wait expired. Retry the request."
         );
     }
+    tokio::time::resume();
     release.send(()).unwrap();
-    reader.await.unwrap();
-    crate::sessions::check_wait_expiry(&store, child)
+    tokio::time::timeout(WAIT, async {
+        reader.await.unwrap();
+        crate::sessions::check_wait_expiry(&store, child)
+            .await
+            .unwrap();
+        store.close().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn expiry_gate_person_send_returns_before_readers_release_and_undoes_wake() {
+    use fleet_protocol::{
+        RequestBody,
+        error::ErrorCode,
+        request::{SendOptions, SendTurnIfBusy},
+    };
+    use fleet_store::broker_delivery::owner_snapshot;
+    use tokio::sync::oneshot;
+
+    let rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let root = rig.root().await;
+    let child = start_background(&rig, root).await;
+    let inner = rig.inner();
+    let store = &inner.deps.store;
+    let predecessor = store
+        .read(move |conn| owner_snapshot(conn, child))
+        .await
+        .unwrap()
+        .unwrap();
+    let (claimed, proceed) = inner.gates.person_wake_claimed.arm(child);
+    let mut ctx = RequestCtx::internal();
+    ctx.caller = crate::ctx::Caller::Person;
+    let request = rig.kernel.handle(
+        &ctx,
+        RequestBody::SendTurn {
+            session: child,
+            input: TurnInput::text("continue while the readers are busy"),
+            options: SendOptions::default(),
+            if_busy: SendTurnIfBusy::Queue,
+            source_label: None,
+        },
+    );
+    tokio::pin!(request);
+    tokio::select! {
+        claimed = tokio::time::timeout(WAIT, claimed) => claimed.unwrap().unwrap(),
+        result = &mut request => panic!("send finished before its wake claim: {result:?}"),
+    }
+    let current = store
+        .read(move |conn| owner_snapshot(conn, child))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(current.key.reservation, predecessor.key.reservation);
+    assert!(current.key.reservation.is_some());
+
+    let mut readers = Vec::new();
+    for _ in 0..fleet_store::StoreConfig::default().read_pool_size {
+        let (leased, ready) = oneshot::channel();
+        let (release, hold) = std::sync::mpsc::channel();
+        let store = store.clone();
+        let reader = tokio::spawn(async move {
+            store
+                .read(move |_| {
+                    leased.send(()).unwrap();
+                    let _ = hold.recv_timeout(WAIT);
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        });
+        readers.push((release, reader));
+        tokio::time::timeout(WAIT, ready).await.unwrap().unwrap();
+    }
+
+    tokio::time::pause();
+    proceed.send(()).unwrap();
+    assert!(futures::poll!(request.as_mut()).is_pending());
+    tokio::time::advance(Duration::from_millis(4_999)).await;
+    assert!(futures::poll!(request.as_mut()).is_pending());
+    tokio::time::advance(Duration::from_millis(2)).await;
+    let std::task::Poll::Ready(Err(error)) = futures::poll!(request.as_mut()) else {
+        panic!("the send must return after the five-second proof check while readers stay held");
+    };
+    tokio::time::resume();
+    assert_eq!(error.code, ErrorCode::Unavailable);
+    assert!(error.not_sent);
+    assert_eq!(
+        error.message,
+        "could not check whether the wait expired. Retry the request."
+    );
+    assert!(inner.state.lock().runs[&child].reservation.is_some());
+    for (release, reader) in readers {
+        release.send(()).unwrap();
+        reader.await.unwrap();
+    }
+    wait_for("the wake slot is released", || async {
+        inner.state.lock().runs[&child]
+            .reservation
+            .is_none()
+            .then_some(())
+    })
+    .await;
+    let restored = store
+        .read(move |conn| owner_snapshot(conn, child))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(restored.key.reservation, predecessor.key.reservation);
+    assert_eq!(restored.phase, predecessor.phase);
+    assert_eq!(
+        inner.state.lock().runs[&child].owned_wait.unwrap().key,
+        restored.key
+    );
+    assert!(
+        !rig.user_texts(child)
+            .await
+            .iter()
+            .any(|text| text == "continue while the readers are busy")
+    );
+    rig.kernel.shutdown().await;
+}
+
+async fn mark_expiry_gate_interruption(
+    rig: &Rig,
+    child: SessionId,
+) -> Box<fleet_core::model::Interruption> {
+    use fleet_core::model::{Interruption, InterruptionCause};
+
+    let mut row = rig.kernel.sessions.get(child).await.unwrap();
+    let interruption = Box::new(Interruption {
+        at: Timestamp::now(),
+        cause: InterruptionCause::Crash,
+        mid_turn: true,
+        cancelled_approvals: 0,
+        continued: false,
+        resume_error: None,
+        limit: None,
+    });
+    row.interrupted = Some(interruption.clone());
+    rig.inner()
+        .deps
+        .store
+        .write(fleet_store::WriteCmd::UpsertSession(row))
         .await
         .unwrap();
-    store.close().await.unwrap();
+    interruption
+}
+
+#[tokio::test]
+async fn expiry_gate_resume_interrupted_refusal_preserves_the_record() {
+    use fleet_protocol::{RequestBody, ResponseBody};
+
+    let rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let root = rig.root().await;
+    let child = seed_receipt_matched_stopped_wait(&rig, root).await;
+    let interruption = mark_expiry_gate_interruption(&rig, child).await;
+    let mut ctx = RequestCtx::internal();
+    ctx.caller = crate::ctx::Caller::Person;
+    for continue_turns in [false, true] {
+        let response = rig
+            .kernel
+            .handle(
+                &ctx,
+                RequestBody::ResumeInterrupted {
+                    sessions: vec![child],
+                    all: false,
+                    continue_turns,
+                    cause: None,
+                },
+            )
+            .await
+            .unwrap();
+        let ResponseBody::InterruptedOutcome(outcome) = response else {
+            panic!("expected an interruption recovery result: {response:?}");
+        };
+        assert_eq!(outcome.failed.len(), 1);
+        assert_eq!(outcome.failed[0].session, child);
+        assert_eq!(outcome.failed[0].reason, EXPIRED_ANSWER);
+        assert_eq!(
+            rig.kernel
+                .sessions
+                .get(child)
+                .await
+                .unwrap()
+                .interrupted
+                .as_ref(),
+            Some(&interruption)
+        );
+    }
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn expiry_gate_resume_interrupted_broker_read_failure_preserves_the_record() {
+    expiry_gate_restart_proof_read_failure(false).await;
+}
+
+#[tokio::test]
+async fn expiry_gate_resume_interrupted_dispatch_read_failure_preserves_the_record() {
+    expiry_gate_restart_proof_read_failure(true).await;
+}
+
+async fn expiry_gate_restart_proof_read_failure(dispatch: bool) {
+    use fleet_protocol::{RequestBody, ResponseBody};
+
+    let rig = Rig::new().await;
+    let root = rig.root().await;
+    let child = seed_stopped_wait(&rig, root, false).await;
+    let interruption = mark_expiry_gate_interruption(&rig, child).await;
+    let mut ctx = RequestCtx::internal();
+    ctx.caller = crate::ctx::Caller::Person;
+    let inner = rig.inner();
+    let gate = if dispatch {
+        &inner.gates.resume_sending
+    } else {
+        &inner.gates.message
+    };
+    let (reached, proceed) = gate.arm(child);
+    let request = rig.kernel.handle(
+        &ctx,
+        RequestBody::ResumeInterrupted {
+            sessions: vec![child],
+            all: false,
+            continue_turns: true,
+            cause: None,
+        },
+    );
+    tokio::pin!(request);
+    tokio::select! {
+        reached = tokio::time::timeout(WAIT, reached) => reached.unwrap().unwrap(),
+        result = &mut request => panic!("recovery finished before its proof check: {result:?}"),
+    }
+    crate::sessions::FAIL_WAIT_EXPIRY_READ.arm(child);
+    proceed.send(()).unwrap();
+    let response = tokio::time::timeout(WAIT, request).await.unwrap().unwrap();
+    let ResponseBody::InterruptedOutcome(outcome) = response else {
+        panic!("expected an interruption recovery result: {response:?}");
+    };
+    assert_eq!(outcome.failed.len(), 1);
+    assert_eq!(outcome.failed[0].session, child);
+    assert_eq!(
+        outcome.failed[0].reason,
+        "could not check whether the wait expired. Retry the request."
+    );
+    assert_eq!(
+        rig.kernel.sessions.get(child).await.unwrap().interrupted,
+        Some(interruption)
+    );
+    rig.kernel.shutdown().await;
 }
 
 #[tokio::test]
