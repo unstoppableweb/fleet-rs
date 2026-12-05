@@ -472,8 +472,7 @@ pub trait SessionHooks: Send + Sync + 'static {
         let _ = (session, text);
     }
 
-    /// For a periodic Park, return None for no exact timed wait, Some(false)
-    /// for an unprotected wait, or Some(true) to refuse Park.
+    /// Periodic Park: `None` for no exact wait, `Some(false)` to allow, `Some(true)` to refuse.
     fn protect_idle_wait(&self, _session: SessionId, _writer_life: (i64, i64)) -> Option<bool> {
         None
     }

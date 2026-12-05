@@ -14066,6 +14066,29 @@ async fn cutover_idle_wait_park_releases_an_exact_grant_without_a_reader() {
                 false,
             );
             assert_eq!(inner.state.lock().idle_wait_grants.len(), 8);
+            inner.left(
+                &SessionEnd {
+                    state: SessionState::Parked,
+                    writer_life: Some((incarnation, life)),
+                    ..stopped(oldest)
+                },
+                false,
+            );
+            assert_eq!(sessions.writer_life(oldest), Some((incarnation, life)));
+            assert!(
+                inner.state.lock().runs[&oldest]
+                    .installed_timed_wait()
+                    .is_some()
+            );
+            assert_eq!(
+                inner.state.lock().idle_wait_grants.len(),
+                7,
+                "the Park end hook must release the grant before the actor unregisters"
+            );
+            assert_eq!(
+                super::Hooks(Arc::downgrade(inner)).protect_idle_wait(oldest, (incarnation, life)),
+                Some(true)
+            );
             if !capacity {
                 sessions.park(oldest).await.unwrap();
             }

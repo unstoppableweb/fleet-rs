@@ -809,11 +809,7 @@ impl Inner {
 
     // ---- session ends ----------------------------------------------------------
 
-    /// The part of a session end that cannot wait for the event task:
-    /// called by the hook itself, on the ending actor's task (or the
-    /// stopping call's), before the session can be reopened. A stop
-    /// processed later could otherwise clear what a reopen in between has
-    /// just loaded.
+    /// Release the idle scan grant for this exact actor life.
     pub(super) fn release_idle_grant(&self, session: SessionId, life: (i64, i64)) {
         let mut state = self.state.lock();
         state.idle_wait_grants.retain(|child, (proof, _)| {
@@ -821,10 +817,9 @@ impl Inner {
         });
     }
 
+    /// Apply session-end changes that must precede a reopen.
     pub(super) fn left(&self, ev: &SessionEnd, shutting_down: bool) -> EndScope {
-        if ev.state == SessionState::Parked
-            && let Some(life) = ev.writer_life
-        {
+        if let Some(life) = ev.writer_life.filter(|_| ev.state == SessionState::Parked) {
             self.release_idle_grant(ev.session, life);
         }
         let ended = matches!(
