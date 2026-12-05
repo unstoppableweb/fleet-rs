@@ -31,6 +31,7 @@ use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use compact_str::CompactString;
@@ -87,6 +88,8 @@ pub struct Attachments {
     /// `$FLEET_HOME`, to refuse fleet's own files.
     home: PathBuf,
     creates: std::sync::Arc<KeyedLocks>,
+    #[cfg(feature = "test-support")]
+    claim_hook: Option<fn(&Path, bool)>,
 }
 
 /// Input whose attachments were copied, and how to take the copies back if
@@ -131,12 +134,16 @@ impl InitialCopies {
             .flatten()
     }
 
-    pub(crate) async fn finish(this: std::sync::Arc<Self>, store: &Attachments) {
+    pub(crate) async fn finish(
+        this: std::sync::Arc<Self>,
+        store: &Attachments,
+    ) -> ServiceResult<()> {
         if let Ok(mut last) = std::sync::Arc::try_unwrap(this)
             && let Some(undo) = last.take_unsent()
         {
-            store.undo(undo).await;
+            store.undo(undo).await?;
         }
+        Ok(())
     }
 }
 
@@ -151,13 +158,14 @@ impl Drop for InitialCopies {
 #[derive(Debug)]
 enum Step {
     /// A copy made for the message.
-    Remove(Directory, OsString),
+    Remove(Directory, OsString, Arc<File>, Directory),
     /// An upload moved out of `staged/`: put it back.
     Restore {
         dir: Directory,
         now: OsString,
         staged: Directory,
         was: OsString,
+        expected: Arc<File>,
     },
 }
 
@@ -176,7 +184,15 @@ impl Attachments {
             root: paths.attachments.clone(),
             home: paths.home.clone(),
             creates: std::sync::Arc::default(),
+            #[cfg(feature = "test-support")]
+            claim_hook: None,
         }
+    }
+
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn set_claim_hook(&mut self, hook: fn(&Path, bool)) {
+        self.claim_hook = Some(hook);
     }
 
     /// The folder of `session`'s attachments.
@@ -373,7 +389,7 @@ impl Attachments {
             ) {
                 Ok(blocks) => Ok((input, blocks, undo)),
                 Err(e) => {
-                    undo.apply();
+                    undo.apply()?;
                     Err(e)
                 }
             }
@@ -392,11 +408,16 @@ impl Attachments {
 
     /// Reverses a [`Resolved`] whose turn was refused: copies are removed and
     /// uploads go back to `staged/`, so the person can send again.
-    pub async fn undo(&self, undo: Undo) {
+    ///
+    /// # Errors
+    /// Reports a conflict if an entry could not be returned to its prior state.
+    pub async fn undo(&self, undo: Undo) -> ServiceResult<()> {
         if undo.0.is_empty() {
-            return;
+            return Ok(());
         }
-        let _ = tokio::task::spawn_blocking(move || undo.apply()).await;
+        tokio::task::spawn_blocking(move || undo.apply())
+            .await
+            .map_err(|_| ServiceError::internal("could not finish attachment rollback"))?
     }
 
     fn copy_in(
@@ -434,6 +455,8 @@ impl Attachments {
             let read_failure = |error: std::io::Error| {
                 if let Some(reason) = filesystem_refusal(&error) {
                     reason
+                } else if error.kind() == io::ErrorKind::ResourceBusy {
+                    ServiceError::conflict(error.to_string())
                 } else if error.kind() == io::ErrorKind::PermissionDenied {
                     ServiceError::invalid(
                         "cannot attach: files in fleet's data folder or a protected store cannot be attached",
@@ -499,22 +522,42 @@ impl Attachments {
             let (stored, file) = if let Some(staged) = staging {
                 // An upload: move it beside the sent ones.
                 let was = leaf.ok_or_else(refused_reference)?;
-                let (to, ()) =
-                    with_free_name(&file_name, |name| staged.move_to(was, &dir, name.as_ref()))
-                        .map_err(read_failure)?;
+                #[cfg(feature = "test-support")]
+                let staged = {
+                    let mut staged = staged;
+                    staged.claim_hook = self.claim_hook;
+                    staged
+                };
+                let source = Arc::new(source);
+                let (to, ()) = staged
+                    .with_claim(was, &source, &dir, |entry| {
+                        with_free_name(&file_name, |name| entry.move_to(&dir, name.as_ref()))
+                    })
+                    .map_err(|error| match error.kind() {
+                        io::ErrorKind::AlreadyExists => ServiceError::conflict(error.to_string()),
+                        _ => read_failure(error),
+                    })?;
                 undo.0.push(Step::Restore {
                     dir: dir.clone(),
                     now: to.clone(),
                     staged,
                     was: was.into(),
+                    expected: Arc::clone(&source),
                 });
                 (dir.path.join(to), source)
             } else if real.parent() == Some(dir.path.as_path()) {
                 // Already this session's (sent before): attach it again.
-                (real, source)
+                (real, Arc::new(source))
             } else {
-                let (to, file) = copy_file(source, &dir, &file_name).map_err(read_failure)?;
-                undo.0.push(Step::Remove(dir.clone(), to.clone()));
+                let (to, file, workspace) =
+                    copy_file(source, &dir, &file_name).map_err(read_failure)?;
+                let file = Arc::new(file);
+                undo.0.push(Step::Remove(
+                    dir.clone(),
+                    to.clone(),
+                    Arc::clone(&file),
+                    workspace,
+                ));
                 (dir.path.join(to), file)
             };
             let name = match &request.name {
@@ -572,7 +615,8 @@ impl Attachments {
         }
         let home = self.home.clone();
         tokio::task::spawn_blocking(move || {
-            let dir = Directory::session(&home, session).and_then(|dir| dir.child(STAGED)).map_err(|e| internal("create the uploads folder", &e))?;
+            let parent = Directory::session(&home, session).map_err(|e| internal("create the uploads folder", &e))?;
+            let dir = parent.child(STAGED).map_err(|e| internal("create the uploads folder", &e))?;
             let waiting = dir.count().map_err(|e| internal("list the uploads folder", &e))?;
             if waiting >= MAX_STAGED_PER_SESSION {
                 return Err(ServiceError::conflict(format!(
@@ -582,7 +626,8 @@ impl Attachments {
             let (leaf, mut file) = with_free_name(&name, |name| dir.create(name))
                 .map_err(|e| internal("store an upload", &e))?;
             if let Err(e) = file.write_all(&data).and_then(|()| file.sync_all()) {
-                let _ = dir.discard(&leaf);
+                dir.with_claim(&leaf, &file, &parent, directory::Claim::discard)
+                    .map_err(|_| rollback_conflict())?;
                 return Err(internal("store an upload", &e));
             }
             let (kind, mime) = classify(&name, &data[..data.len().min(SNIFF_BYTES)]);
@@ -675,23 +720,32 @@ fn sweep_blocking(
 }
 
 impl Undo {
-    fn apply(self) {
+    fn apply(self) -> ServiceResult<()> {
+        let mut result = Ok(());
         for step in self.0.into_iter().rev() {
-            match step {
-                Step::Remove(dir, name) => {
-                    let _ = dir.discard(&name);
+            let applied = match step {
+                Step::Remove(dir, name, file, workspace) => {
+                    dir.claim_in(&name, &file, workspace, directory::Claim::discard)
                 }
                 Step::Restore {
                     dir,
                     now,
                     staged,
                     was,
-                } => {
-                    let _ = dir.move_to(&now, &staged, &was);
-                }
+                    expected,
+                } => dir.with_claim(&now, &expected, &dir, |entry| entry.move_to(&staged, &was)),
+            };
+            if let Err(error) = applied {
+                tracing::warn!(kind = ?error.kind(), "attachment rollback did not finish");
+                result = Err(rollback_conflict());
             }
         }
+        result
     }
+}
+
+fn rollback_conflict() -> ServiceError {
+    ServiceError::conflict("attachment rollback could not finish; check the files before retrying")
 }
 
 /// Refuses input whose content already carries attachment metadata: only
@@ -882,24 +936,29 @@ fn with_free_name<T>(
 /// Copies the open source (already checked to be a regular file within the limit)
 /// into `dir` under a safe free name. At most [`MAX_FILE_BYTES`] are copied:
 /// a file that grew past it meanwhile is refused.
-fn copy_file(mut source: File, dir: &Directory, name: &str) -> io::Result<(OsString, File)> {
-    let (leaf, mut dest) = with_free_name(name, |name| dir.create(name))?;
+fn copy_file(
+    mut source: File,
+    dir: &Directory,
+    name: &str,
+) -> io::Result<(OsString, File, Directory)> {
+    let (entry, mut dest) = directory::Claim::create(dir)?;
     let copied = io::copy(&mut (&mut source).take(MAX_FILE_BYTES + 1), &mut dest)
         .and_then(|n| dest.sync_all().map(|()| n));
-    match copied {
-        Ok(n) if n <= MAX_FILE_BYTES => Ok((leaf, dest)),
-        Ok(_) => {
-            let _ = dir.discard(&leaf);
-            Err(io::Error::other(format!(
-                "it grew past {} while it was copied",
-                Size(MAX_FILE_BYTES)
-            )))
+    let error = match copied {
+        Ok(n) if n <= MAX_FILE_BYTES => {
+            match with_free_name(name, |name| entry.move_to(dir, name.as_ref())) {
+                Ok((leaf, ())) => return Ok((leaf, dest, entry.into_workspace())),
+                Err(error) => error,
+            }
         }
-        Err(e) => {
-            let _ = dir.discard(&leaf);
-            Err(e)
-        }
-    }
+        Ok(_) => io::Error::other(format!(
+            "it grew past {} while it was copied",
+            Size(MAX_FILE_BYTES)
+        )),
+        Err(e) => e,
+    };
+    entry.discard()?;
+    Err(error)
 }
 
 #[cfg(test)]

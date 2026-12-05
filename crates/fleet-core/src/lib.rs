@@ -19,6 +19,8 @@ pub mod ids;
 pub mod import;
 pub mod label;
 pub mod limits;
+#[cfg(target_os = "macos")]
+pub mod macos_acl;
 pub mod mcp_servers;
 pub mod model;
 pub mod order;

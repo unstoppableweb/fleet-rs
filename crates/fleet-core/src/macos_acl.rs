@@ -1,4 +1,4 @@
-//! Read-only ACL validation for pinned macOS backup namespace descriptors.
+//! Read-only ACL inspection for open macOS descriptors.
 //!
 //! Darwin ACL grants can exceed mode 0700/0600. Inspect the descriptor rather
 //! than a path: `/dev/fd` ACL lookup does not inspect the referenced object's ACL.
@@ -19,9 +19,11 @@ unsafe extern "C" {
     fn acl_free(acl: *mut c_void) -> c_int;
 }
 
-/// Refuse any extended ACL, including deny-only ACLs, rather than interpret
-/// principal membership or inheritance and accidentally widen the trust boundary.
-pub(super) fn require_no_acl(file: &File) -> io::Result<()> {
+/// Returns whether the open file has an extended ACL.
+///
+/// # Errors
+/// Returns an error if the ACL cannot be inspected.
+pub fn has_extended_acl(file: &File) -> io::Result<bool> {
     // ACL_TYPE_EXTENDED from Darwin <sys/acl.h>.
     const ACL_TYPE_EXTENDED: c_int = 0x100;
     // SAFETY: File keeps its descriptor valid for the call. The constant is
@@ -33,7 +35,7 @@ pub(super) fn require_no_acl(file: &File) -> io::Result<()> {
         // A valid fd with no FILESEC_ACL reports ENOENT. Every other native
         // failure is refused; unsupported filesystems are never assumed private.
         return if error.raw_os_error() == Some(rustix::io::Errno::NOENT.raw_os_error()) {
-            Ok(())
+            Ok(false)
         } else {
             Err(error)
         };
@@ -43,8 +45,5 @@ pub(super) fn require_no_acl(file: &File) -> io::Result<()> {
     if unsafe { acl_free(acl) } != 0 {
         return Err(io::Error::last_os_error());
     }
-    Err(io::Error::new(
-        io::ErrorKind::PermissionDenied,
-        "extended ACL present on private backup state; owner-only mode bits are insufficient",
-    ))
+    Ok(true)
 }
