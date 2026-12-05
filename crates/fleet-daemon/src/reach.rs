@@ -2,6 +2,7 @@
 //! and lifetime session history.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use fleet_core::SessionId;
 use fleet_core::model::PermissionMode;
@@ -107,15 +108,41 @@ impl QueuedAuthority {
 pub type SendGuard = Arc<dyn Fn() -> BoxFuture<'static, ServiceResult<()>> + Send + Sync>;
 
 #[derive(Clone, Default)]
-pub(crate) struct LifecycleCheck(Option<Arc<(Arc<Reach>, Caller, SessionId)>>);
+pub(crate) struct LifecycleCheck(
+    Option<Arc<(Arc<Reach>, Caller, SessionId)>>,
+    Option<Arc<AtomicBool>>,
+);
 
 impl LifecycleCheck {
     pub(crate) fn new(reach: &Arc<Reach>, caller: &Caller, named: SessionId) -> Self {
-        Self((!caller.is_person()).then(|| Arc::new((Arc::clone(reach), caller.clone(), named))))
+        Self(
+            (!caller.is_person()).then(|| Arc::new((Arc::clone(reach), caller.clone(), named))),
+            None,
+        )
     }
 
     pub(crate) async fn check(&self, target: SessionId) -> ServiceResult<()> {
-        self.targets(&[target], false).await.map(|_| ())
+        self.targets(&[target], false).await?;
+        if self.tree_refused() {
+            return Err(tree_refusal());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn track_tree_refusal(&mut self) {
+        self.1 = Some(Arc::default());
+    }
+
+    pub(crate) fn tree_refused(&self) -> bool {
+        self.1
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::SeqCst))
+    }
+
+    pub(crate) fn refuse_tree(&self) {
+        if let Some(flag) = &self.1 {
+            flag.store(true, Ordering::SeqCst);
+        }
     }
 
     pub(crate) fn checks_authority(&self) -> bool {

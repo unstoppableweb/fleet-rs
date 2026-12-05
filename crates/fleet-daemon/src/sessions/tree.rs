@@ -22,6 +22,7 @@ use std::sync::atomic::Ordering;
 
 use fleet_core::SessionId;
 use fleet_harness::CloseMode;
+use fleet_protocol::ErrorCode;
 use fleet_store::sessions::{self, TreeNode};
 use futures::stream::{self, StreamExt as _};
 
@@ -129,7 +130,7 @@ impl Env {
     pub(super) async fn stop_tree(
         self: &Arc<Self>,
         root: SessionId,
-        check: LifecycleCheck,
+        mut check: LifecycleCheck,
     ) -> ServiceResult<()> {
         self.check_open()?;
         let mut nodes = self.subtree(root).await?;
@@ -144,6 +145,7 @@ impl Env {
             check.clone(),
         )
         .await?;
+        check.track_tree_refusal();
         let mut attempted: HashSet<SessionId> = HashSet::new();
         let mut failures: Vec<ServiceError> = Vec::new();
         for _ in 0..MAX_ROUNDS {
@@ -155,26 +157,22 @@ impl Env {
             if victims.is_empty() {
                 break;
             }
-            let results: Vec<ServiceResult<()>> = stream::iter(victims)
-                .map(|id| {
-                    self.close_checked(
-                        id,
-                        CloseMode::Stop,
-                        ClosePolicy::Stop,
-                        true,
-                        None,
-                        check.clone(),
-                    )
-                })
-                .buffer_unordered(TREE_CONCURRENCY)
-                .collect()
-                .await;
-            for error in results.into_iter().filter_map(Result::err) {
-                if error.code == fleet_protocol::ErrorCode::Unauthorized {
-                    return Err(error);
+            let close = |id| {
+                self.close_checked(
+                    id,
+                    CloseMode::Stop,
+                    ClosePolicy::Stop,
+                    true,
+                    None,
+                    check.clone(),
+                )
+            };
+            self.finish_tree(root, &check, victims.into_iter(), close, |result| {
+                if let Err(error) = result {
+                    failures.push(error);
                 }
-                failures.push(error);
-            }
+            })
+            .await?;
             // Sessions a still-running descendant created meanwhile.
             nodes = self.subtree(root).await?;
             TreeStop::new(tree, root, &nodes)
@@ -195,27 +193,31 @@ impl Env {
     pub(super) async fn interrupt_tree(
         self: &Arc<Self>,
         root: SessionId,
-        check: LifecycleCheck,
+        mut check: LifecycleCheck,
     ) -> ServiceResult<()> {
         self.check_open()?;
         check.check(root).await?;
         let mut selected = TreeStop::new(root, root, &self.subtree(root).await?);
         selected.tree = None;
         selected.apply(self, &check, false, &|| Ok(())).await?;
-        let results: Vec<ServiceResult<bool>> = stream::iter(selected.ids)
-            .map(|id| self.interrupt_if_running(id, id != root, check.clone()))
-            .buffer_unordered(TREE_CONCURRENCY)
-            .collect()
-            .await;
+        check.track_tree_refusal();
+        let interrupt = |id| self.interrupt_if_running(id, id != root, check.clone());
         let mut interrupted = 0usize;
         let mut first_error = None;
-        for result in results {
-            match result {
+        self.finish_tree(
+            root,
+            &check,
+            selected.ids.into_iter(),
+            interrupt,
+            |result| match result {
                 Ok(true) => interrupted += 1,
                 Ok(false) => {}
-                Err(e) => first_error = first_error.or(Some(e)),
-            }
-        }
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            },
+        )
+        .await?;
         if let Some(e) = first_error {
             return Err(e);
         }
@@ -225,6 +227,35 @@ impl Env {
             ));
         }
         Ok(())
+    }
+
+    async fn finish_tree<T, Task: Future<Output = ServiceResult<T>>>(
+        &self,
+        root: SessionId,
+        check: &LifecycleCheck,
+        ids: impl Iterator<Item = SessionId>,
+        task: impl FnMut(SessionId) -> Task,
+        mut record: impl FnMut(ServiceResult<T>),
+    ) -> ServiceResult<()> {
+        #[cfg(not(feature = "test-support"))]
+        let _ = (self, root);
+        let tasks = ids.take_while(|_| !check.tree_refused()).map(task);
+        let mut pending = stream::iter(tasks).buffer_unordered(TREE_CONCURRENCY);
+        let mut refusal = None;
+        while let Some(result) = pending.next().await {
+            match result {
+                Err(error) if error.code == ErrorCode::Unauthorized => {
+                    if refusal.is_none() {
+                        check.refuse_tree();
+                        refusal = Some(error);
+                        #[cfg(feature = "test-support")]
+                        self.lifecycle_admission_pause.pause(root).await;
+                    }
+                }
+                result => record(result),
+            }
+        }
+        refusal.map_or(Ok(()), Err)
     }
 
     /// Interrupts `id` if it is live and busy; `false` if there was nothing
@@ -250,9 +281,7 @@ impl Env {
             // `Reopen` is only ever the answer to `StartTurn`.
             Err(CallError::Gone | CallError::Reopen) => Ok(false),
             // "no turn is running": it finished first. Fine.
-            Err(CallError::Rejected(e) | CallError::Busy(e))
-                if e.code == fleet_protocol::ErrorCode::Conflict =>
-            {
+            Err(CallError::Rejected(e) | CallError::Busy(e)) if e.code == ErrorCode::Conflict => {
                 Ok(false)
             }
             Err(CallError::Rejected(e) | CallError::Busy(e)) => Err(e),
