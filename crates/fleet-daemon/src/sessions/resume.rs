@@ -49,7 +49,7 @@ use super::tabs::{InterruptionEdit, RowPatch, hidden_conflict};
 use super::tree::TREE_CONCURRENCY;
 use super::{Reopen, ReopenId, SharedHooks};
 use crate::ctx::{Caller, OpenOrigin, RequestCtx};
-use crate::error::{ServiceError, ServiceResult};
+use crate::error::{ServiceError, ServiceResult, UnsentCause};
 use crate::reach::{CallerAuthority, Reach as CallerReach, SendGuard};
 use crate::scheduled::UsageMark;
 
@@ -158,8 +158,10 @@ impl Env {
             }) {
             Ok(first) => first,
             Err(error) => {
-                if error.unsent_cause != Some(crate::error::UnsentCause::AntigravityLaunchDisabled)
-                    && let Some(record) = &interruption
+                if !matches!(
+                    error.unsent_cause,
+                    Some(UnsentCause::AntigravityLaunchDisabled | UnsentCause::WaitExpiryCheck)
+                ) && let Some(record) = &interruption
                 {
                     self.edit_row(
                         id,
@@ -283,7 +285,9 @@ impl Env {
                         }
                     }
                     Err(e) => {
-                        if let Some(at) = at {
+                        if e.unsent_cause != Some(UnsentCause::WaitExpiryCheck)
+                            && let Some(at) = at
+                        {
                             let _ = self
                                 .edit_row(
                                     session,
@@ -483,6 +487,9 @@ impl Env {
             match self.index.get(id) {
                 Some(Slot::Live(live)) => {
                     let reopened = Reopened::live(&live, false);
+                    if reopened.session.parent.is_some() {
+                        super::check_wait_expiry(self.store(), id).await?;
+                    }
                     if reopened.session.harness.kind != HarnessKind::Acp
                         || (matches!(live.phase(), Phase::Idle | Phase::Busy)
                             && live.handle.ready_for_reuse())
@@ -574,6 +581,9 @@ impl Env {
                 .as_ref()
                 .is_some_and(|handoff| handoff.applying.is_some());
         let refuse = |error| super::ops::cold_open_refusal(id, applying, error);
+        if session.parent.is_some() {
+            super::check_wait_expiry(self.store(), id).await?;
+        }
         check_interruption(session.interrupted.as_deref(), interrupted_at)?;
         let stopped = match &session.state {
             SessionState::Parked => false,
