@@ -32,8 +32,8 @@ use uuid::Uuid;
 use super::persist::{SETTLEMENT_ACK_BUDGET, SettlementProof};
 use super::read::{message_text, truncate_bytes};
 use super::state::{
-    Away, BackgroundWait, GrantedJob, Hold, Life, NoticeEntry, ReportTiming, ResumeAttempt, State,
-    TurnStamp,
+    Away, BackgroundWait, GrantedJob, Hold, Job, Life, NoticeEntry, ReportTiming, ResumeAttempt,
+    State, TurnStamp,
 };
 use super::{HookEvent, Inner};
 use crate::error::{ServiceError, ServiceResult};
@@ -1673,9 +1673,56 @@ impl Inner {
     /// still waiting in the queue, and the spawns that are starting a session
     /// under them right now (they would otherwise start under a stopped
     /// ancestor, past the stop's walk). Only that tree's state is touched.
-    pub(super) fn tree_stopping(self: &Arc<Self>, tree: SessionId, ids: &[SessionId]) {
+    pub(super) fn tree_stopping(
+        self: &Arc<Self>,
+        tree: SessionId,
+        ids: &[SessionId],
+        auth: Option<&crate::reach::CallerAuthority>,
+        announce: bool,
+        admit: &(dyn Fn() -> ServiceResult<()> + Sync),
+    ) -> ServiceResult<()> {
+        if auth.is_none() && !announce {
+            return admit();
+        }
         let in_tree: HashSet<SessionId> = ids.iter().copied().collect();
-        let doomed = self.state.lock().cancel_in(tree, &in_tree);
+        let doomed = {
+            let mut state = self.state.lock();
+            if let (Some(auth), Some(tree)) = (auth, state.trees.get(&tree)) {
+                let spawns = tree.queue.iter().filter_map(|job| match job {
+                    Job::Spawn(job) => {
+                        Some((job.child, job.parent, Some(job.plan.permission_mode)))
+                    }
+                    _ => None,
+                });
+                for (child, parent, queued_mode) in spawns.chain(
+                    tree.spawning
+                        .iter()
+                        .map(|(&child, spawn)| (child, spawn.parent, None)),
+                ) {
+                    if !in_tree.contains(&parent) && !in_tree.contains(&child) {
+                        continue;
+                    }
+                    let mode = state
+                        .runs
+                        .get(&child)
+                        .and_then(|run| run.planned_mode)
+                        .ok_or_else(crate::reach::tree_refusal)?;
+                    let mode = queued_mode.unwrap_or(mode);
+                    if self.sessions.live_mode_pending(child) {
+                        return Err(crate::reach::tree_refusal());
+                    }
+                    for ceiling in [mode, self.sessions.autonomy(child, mode).ceiling] {
+                        crate::reach::Reach::check_target_mode(auth, child, ceiling)
+                            .map_err(|_| crate::reach::tree_refusal())?;
+                    }
+                }
+            }
+            admit()?;
+            if !announce {
+                return Ok(());
+            }
+            state.cancel_in(tree, &in_tree)
+        };
         for child in doomed {
             self.settle_and_follow(
                 child,
@@ -1683,6 +1730,7 @@ impl Inner {
                     .silent(true),
             );
         }
+        Ok(())
     }
 
     // ---- startup ---------------------------------------------------------------

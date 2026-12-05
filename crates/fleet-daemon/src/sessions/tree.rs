@@ -18,15 +18,18 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use fleet_core::SessionId;
 use fleet_harness::CloseMode;
+use fleet_protocol::ErrorCode;
 use fleet_store::sessions::{self, TreeNode};
 use futures::stream::{self, StreamExt as _};
 
 use super::actor::{CallError, ClosePolicy, Command};
 use super::env::Env;
 use crate::error::{ServiceError, ServiceResult};
+use crate::reach::{LifecycleCheck, tree_refusal};
 
 /// Largest subtree a tree operation accepts.
 pub(super) const MAX_TREE: usize = 8192;
@@ -36,24 +39,67 @@ pub(super) const TREE_CONCURRENCY: usize = 16;
 const MAX_ROUNDS: usize = 4;
 
 pub(super) struct TreeStop {
-    tree: SessionId,
+    tree: Option<SessionId>,
     ids: Vec<SessionId>,
 }
 
 impl TreeStop {
     fn new(tree: SessionId, root: SessionId, nodes: &[TreeNode]) -> Self {
         Self {
-            tree,
+            tree: Some(tree),
             ids: std::iter::once(root)
                 .chain(nodes.iter().map(|node| node.id))
                 .collect(),
         }
     }
 
-    pub(super) fn announce(&self, env: &Env) {
-        if let Some(hooks) = env.hooks() {
-            hooks.tree_stopping(self.tree, &self.ids);
+    pub(super) async fn apply(
+        &self,
+        env: &Env,
+        check: &LifecycleCheck,
+        announce: bool,
+        admit: &(dyn Fn() -> ServiceResult<()> + Sync),
+    ) -> ServiceResult<()> {
+        let root = self.ids[0];
+        let revision = env.store().session_revision();
+        let modes = env.index.mode_revision.load(Ordering::SeqCst);
+        let auth = check.targets(&self.ids, true).await?;
+        if auth.is_some()
+            && (revision.is_none()
+                || !env
+                    .subtree(root)
+                    .await?
+                    .iter()
+                    .map(|node| node.id)
+                    .eq(self.ids[1..].iter().copied()))
+        {
+            return Err(tree_refusal());
         }
+        #[cfg(any(test, feature = "test-support"))]
+        if announce || self.tree.is_none() {
+            env.lifecycle_admission_pause.pause(root).await;
+        }
+        let validate = || {
+            admit()?;
+            if let Some((_, epoch)) = &auth
+                && (env.store().session_revision() != revision
+                    || env.index.mode_revision.load(Ordering::SeqCst) != modes
+                    || !epoch.is_current())
+            {
+                return Err(tree_refusal());
+            }
+            Ok(())
+        };
+        if let (Some(hooks), Some(tree)) = (env.hooks(), self.tree) {
+            hooks.tree_stopping(
+                tree,
+                &self.ids,
+                auth.as_ref().map(|(auth, _)| auth),
+                announce,
+                &validate,
+            )?;
+        }
+        validate()
     }
 }
 
@@ -81,19 +127,25 @@ impl Env {
     }
 
     /// Stops `root` and every descendant (`scope: Tree`).
-    pub(super) async fn stop_tree(self: &Arc<Self>, root: SessionId) -> ServiceResult<()> {
+    pub(super) async fn stop_tree(
+        self: &Arc<Self>,
+        root: SessionId,
+        mut check: LifecycleCheck,
+    ) -> ServiceResult<()> {
         self.check_open()?;
         let mut nodes = self.subtree(root).await?;
         let tree = self.get_session(root).await?.root;
         let stopping = Arc::new(TreeStop::new(tree, root, &nodes));
-        self.close_session(
+        self.close_checked(
             root,
             CloseMode::Stop,
             ClosePolicy::Stop,
             false,
             Some(stopping),
+            check.clone(),
         )
         .await?;
+        check.track_tree_refusal();
         let mut attempted: HashSet<SessionId> = HashSet::new();
         let mut failures: Vec<ServiceError> = Vec::new();
         for _ in 0..MAX_ROUNDS {
@@ -105,19 +157,27 @@ impl Env {
             if victims.is_empty() {
                 break;
             }
-            let env = Arc::clone(self);
-            let results: Vec<ServiceResult<()>> = stream::iter(victims)
-                .map(|id| {
-                    let env = Arc::clone(&env);
-                    async move { env.stop_as_descendant(id).await }
-                })
-                .buffer_unordered(TREE_CONCURRENCY)
-                .collect()
-                .await;
-            failures.extend(results.into_iter().filter_map(Result::err));
+            let close = |id| {
+                self.close_checked(
+                    id,
+                    CloseMode::Stop,
+                    ClosePolicy::Stop,
+                    true,
+                    None,
+                    check.clone(),
+                )
+            };
+            self.finish_tree(root, &check, victims.into_iter(), close, |result| {
+                if let Err(error) = result {
+                    failures.push(error);
+                }
+            })
+            .await?;
             // Sessions a still-running descendant created meanwhile.
             nodes = self.subtree(root).await?;
-            TreeStop::new(tree, root, &nodes).announce(self);
+            TreeStop::new(tree, root, &nodes)
+                .apply(self, &check, true, &|| Ok(()))
+                .await?;
         }
         match failures.into_iter().next() {
             None => Ok(()),
@@ -130,29 +190,34 @@ impl Env {
 
     /// Interrupts the running turns of `root` and its descendants
     /// (`scope: Tree`). `Conflict` only if nothing in the tree was running.
-    pub(super) async fn interrupt_tree(self: &Arc<Self>, root: SessionId) -> ServiceResult<()> {
+    pub(super) async fn interrupt_tree(
+        self: &Arc<Self>,
+        root: SessionId,
+        mut check: LifecycleCheck,
+    ) -> ServiceResult<()> {
         self.check_open()?;
-        let nodes = self.subtree(root).await?;
-        let targets: Vec<(SessionId, bool)> = std::iter::once((root, false))
-            .chain(nodes.iter().map(|n| (n.id, true)))
-            .collect();
-        let results: Vec<ServiceResult<bool>> = stream::iter(targets)
-            .map(|(id, ancestor)| {
-                let env = Arc::clone(self);
-                async move { env.interrupt_if_running(id, ancestor).await }
-            })
-            .buffer_unordered(TREE_CONCURRENCY)
-            .collect()
-            .await;
+        check.check(root).await?;
+        let mut selected = TreeStop::new(root, root, &self.subtree(root).await?);
+        selected.tree = None;
+        selected.apply(self, &check, false, &|| Ok(())).await?;
+        check.track_tree_refusal();
+        let interrupt = |id| self.interrupt_if_running(id, id != root, check.clone());
         let mut interrupted = 0usize;
         let mut first_error = None;
-        for result in results {
-            match result {
+        self.finish_tree(
+            root,
+            &check,
+            selected.ids.into_iter(),
+            interrupt,
+            |result| match result {
                 Ok(true) => interrupted += 1,
                 Ok(false) => {}
-                Err(e) => first_error = first_error.or(Some(e)),
-            }
-        }
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            },
+        )
+        .await?;
         if let Some(e) = first_error {
             return Err(e);
         }
@@ -164,23 +229,59 @@ impl Env {
         Ok(())
     }
 
+    async fn finish_tree<T, Task: Future<Output = ServiceResult<T>>>(
+        &self,
+        root: SessionId,
+        check: &LifecycleCheck,
+        ids: impl Iterator<Item = SessionId>,
+        task: impl FnMut(SessionId) -> Task,
+        mut record: impl FnMut(ServiceResult<T>),
+    ) -> ServiceResult<()> {
+        #[cfg(not(feature = "test-support"))]
+        let _ = (self, root);
+        let tasks = ids.take_while(|_| !check.tree_refused()).map(task);
+        let mut pending = stream::iter(tasks).buffer_unordered(TREE_CONCURRENCY);
+        let mut refusal = None;
+        while let Some(result) = pending.next().await {
+            match result {
+                Err(error) if error.code == ErrorCode::Unauthorized => {
+                    if refusal.is_none() {
+                        check.refuse_tree();
+                        refusal = Some(error);
+                        #[cfg(feature = "test-support")]
+                        self.lifecycle_admission_pause.pause(root).await;
+                    }
+                }
+                result => record(result),
+            }
+        }
+        refusal.map_or(Ok(()), Err)
+    }
+
     /// Interrupts `id` if it is live and busy; `false` if there was nothing
     /// to interrupt.
-    async fn interrupt_if_running(&self, id: SessionId, ancestor: bool) -> ServiceResult<bool> {
+    async fn interrupt_if_running(
+        &self,
+        id: SessionId,
+        ancestor: bool,
+        check: LifecycleCheck,
+    ) -> ServiceResult<bool> {
         let Some(live) = self.index.live(id) else {
             return Ok(false);
         };
         match live
-            .call(|reply| Command::Interrupt { reply, ancestor })
+            .call(|reply| Command::Interrupt {
+                reply,
+                ancestor,
+                check,
+            })
             .await
         {
             Ok(()) => Ok(true),
             // `Reopen` is only ever the answer to `StartTurn`.
             Err(CallError::Gone | CallError::Reopen) => Ok(false),
             // "no turn is running": it finished first. Fine.
-            Err(CallError::Rejected(e) | CallError::Busy(e))
-                if e.code == fleet_protocol::ErrorCode::Conflict =>
-            {
+            Err(CallError::Rejected(e) | CallError::Busy(e)) if e.code == ErrorCode::Conflict => {
                 Ok(false)
             }
             Err(CallError::Rejected(e) | CallError::Busy(e)) => Err(e),

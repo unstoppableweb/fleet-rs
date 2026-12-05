@@ -320,6 +320,7 @@ struct Shared {
     /// `PermissionMode` reports handed to the sink: moved before the report
     /// is queued (see [`EventStream::mode_reports`]).
     mode_reports: Arc<AtomicU64>,
+    mode_revision: OnceLock<Arc<AtomicU64>>,
     model_revision: AtomicU64,
     open_model_choice_fence: OnceLock<ModelChoiceFence>,
     turn_enqueue: OnceLock<Mutex<TurnEnqueue>>,
@@ -399,6 +400,7 @@ pub fn channel_with_delta_cap(capacity: usize, delta_cap: usize) -> (EventSink, 
         delta_cap,
         dropped_bytes: AtomicU64::new(0),
         mode_reports: Arc::default(),
+        mode_revision: OnceLock::new(),
         model_revision: AtomicU64::new(0),
         open_model_choice_fence: OnceLock::new(),
         turn_enqueue: OnceLock::new(),
@@ -629,6 +631,9 @@ impl EventSink {
         let mode = matches!(event, HarnessEvent::PermissionMode(_));
         if mode {
             self.shared.mode_reports.fetch_add(1, Ordering::SeqCst);
+            if let Some(revision) = self.shared.mode_revision.get() {
+                revision.fetch_add(1, Ordering::SeqCst);
+            }
         }
         mode
     }
@@ -836,6 +841,11 @@ fn cap_tool_output(item: &mut Item) {
 }
 
 impl EventStream {
+    /// Registers a revision of the session.
+    pub fn track_mode_revision(&self, revision: Arc<AtomicU64>) {
+        let _ = self.shared.mode_revision.set(revision);
+    }
+
     /// Enables the enqueue fence before the adapter opens.
     pub fn fence_turn_enqueues(&self) {
         self.shared.turn_enqueue.get_or_init(Mutex::default);

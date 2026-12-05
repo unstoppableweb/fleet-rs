@@ -132,6 +132,7 @@ use crate::ctx::OpenOrigin;
 use crate::endpoints::RouteEvent;
 use crate::endpoints::quota::{QuotaAccount, QuotaNotices};
 use crate::error::{ServiceError, ServiceResult};
+use crate::reach::LifecycleCheck;
 use crate::scheduled::UsageMark;
 
 /// Capacity of an actor's command channel.
@@ -478,6 +479,8 @@ pub(super) struct CloseExpiredWait {
 pub(super) enum Command {
     #[cfg(test)]
     ReadActiveTurn(oneshot::Sender<Option<TurnId>>),
+    #[cfg(test)]
+    ReadLifecycleState(oneshot::Sender<(Option<TurnId>, bool)>),
     StartTurn(Box<StartTurnCmd>),
     Compact(Box<CompactCmd>),
     Steer(Box<SteerCmd>),
@@ -490,6 +493,7 @@ pub(super) enum Command {
     CloseExpiredWait(Box<CloseExpiredWait>),
     Interrupt {
         reply: Reply<()>,
+        check: LifecycleCheck,
         /// Interrupted because an ancestor was (a tree interrupt): say so.
         ancestor: bool,
     },
@@ -537,6 +541,7 @@ pub(super) enum Command {
         policy: ClosePolicy,
         reply: Reply<()>,
         tree_stop: Option<Arc<super::tree::TreeStop>>,
+        check: LifecycleCheck,
         /// Closed because an ancestor was stopped (a tree stop): say so.
         ancestor: bool,
     },
@@ -2195,6 +2200,10 @@ impl Actor {
                 Command::ReadActiveTurn(reply) => {
                     let _ = reply.send(self.turn.as_ref().map(|turn| turn.id));
                 }
+                #[cfg(test)]
+                Command::ReadLifecycleState(reply) => {
+                    let _ = reply.send((self.interrupted_turn, self.closing_ancestor));
+                }
                 Command::Flush { reply, scope } => self.flush_command(reply, scope).await,
                 // Nobody reads a link announced while the session is ending.
                 Command::LinkChild { .. } | Command::NoteDelegation { .. } => {}
@@ -2252,6 +2261,10 @@ impl Actor {
             #[cfg(test)]
             Command::ReadActiveTurn(reply) => {
                 let _ = reply.send(self.turn.as_ref().map(|turn| turn.id));
+            }
+            #[cfg(test)]
+            Command::ReadLifecycleState(reply) => {
+                let _ = reply.send((self.interrupted_turn, self.closing_ancestor));
             }
             Command::StartTurn(c) => {
                 let StartTurnCmd {
@@ -2368,8 +2381,12 @@ impl Actor {
                     let _ = reply.send(Ok(()));
                 }
             }
-            Command::Interrupt { reply, ancestor } => {
-                let result = self.interrupt(ancestor).await;
+            Command::Interrupt {
+                reply,
+                ancestor,
+                check,
+            } => {
+                let result = self.interrupt(ancestor, &check).await;
                 let _ = reply.send(result);
             }
             Command::Edit(c) => {
@@ -2477,7 +2494,16 @@ impl Actor {
                 reply,
                 ancestor,
                 tree_stop,
+                check,
             } => {
+                let decision = match &tree_stop {
+                    Some(stopping) => stopping.apply(&self.env, &check, false, &|| Ok(())).await,
+                    None => check.check(self.id).await,
+                };
+                if let Err(error) = decision {
+                    let _ = reply.send(Err(error.into()));
+                    return;
+                }
                 let policy = if let ClosePolicy::RequestPark(origin) = policy {
                     if let Err(error) = self
                         .env
@@ -2490,15 +2516,14 @@ impl Actor {
                 } else {
                     policy
                 };
-                if ancestor {
-                    self.closing_ancestor = true;
-                    self.emit_ancestor_notice(
-                        "ancestor_stopped",
-                        "an ancestor session was stopped",
-                    );
-                }
-                self.close(mode, policy, reply, tree_stop.as_deref(), None)
-                    .await;
+                self.close(
+                    mode,
+                    policy,
+                    reply,
+                    Some((&check, tree_stop.as_deref(), ancestor)),
+                    None,
+                )
+                .await;
             }
             Command::CloseExpiredWait(command) => {
                 Box::pin(self.close_expired_wait(*command)).await;
@@ -5726,10 +5751,33 @@ impl Actor {
         Ok(())
     }
 
-    async fn interrupt(&mut self, ancestor: bool) -> Result<(), CallError> {
+    fn lifecycle_mode_check(
+        &self,
+        check: &LifecycleCheck,
+    ) -> impl Fn() -> ServiceResult<()> + use<> {
+        let epoch = check
+            .checks_authority()
+            .then(|| AuthorityEpoch::at(self.stream.mode_reports(), self.mode_reports_handled));
+        move || {
+            if epoch.as_ref().is_some_and(|epoch| !epoch.is_current()) {
+                return Err(ServiceError::new(
+                    fleet_protocol::ErrorCode::Unauthorized,
+                    "The session mode is not settled.",
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    async fn interrupt(&mut self, ancestor: bool, check: &LifecycleCheck) -> Result<(), CallError> {
         if !self.is_busy() {
+            check.check(self.id).await?;
             return Err(ServiceError::conflict("no turn is running").into());
         }
+        let history = self
+            .env
+            .admit_lifecycle(self.id, check, None, &self.lifecycle_mode_check(check))
+            .await?;
         if ancestor {
             self.emit_ancestor_notice(
                 "ancestor_interrupted",
@@ -5748,6 +5796,7 @@ impl Actor {
             .drive_history(
                 async move { handle.interrupt().await },
                 Some(Instant::now() + CALL_TIMEOUT),
+                history,
             )
             .await;
         if result.is_err() && self.interrupted_turn == turn {
@@ -6638,7 +6687,7 @@ impl Actor {
         mode: CloseMode,
         policy: ClosePolicy,
         mut reply: Reply<()>,
-        tree_stop: Option<&super::tree::TreeStop>,
+        request: Option<(&LifecycleCheck, Option<&super::tree::TreeStop>, bool)>,
         guard: Option<&crate::reach::SendGuard>,
     ) {
         let acp = self.live.row.lock().harness.kind == fleet_core::model::HarnessKind::Acp;
@@ -6744,9 +6793,39 @@ impl Actor {
                 return;
             }
         }
-        if let Some(stopping) = tree_stop {
-            stopping.announce(&self.env);
-        }
+        let history = if let Some((check, tree_stop, ancestor)) = request {
+            let mode_check = self.lifecycle_mode_check(check);
+            let admit = || {
+                if acp && reply.is_closed() {
+                    return Err(ServiceError::unavailable(
+                        "ACP close requester left before acceptance",
+                    ));
+                }
+                mode_check()
+            };
+            match self
+                .env
+                .admit_lifecycle(self.id, check, tree_stop, &admit)
+                .await
+            {
+                Ok(history) => {
+                    if ancestor {
+                        self.closing_ancestor = true;
+                        self.emit_ancestor_notice(
+                            "ancestor_stopped",
+                            "an ancestor session was stopped",
+                        );
+                    }
+                    history
+                }
+                Err(error) => {
+                    let _ = reply.send(Err(error.into()));
+                    return;
+                }
+            }
+        } else {
+            self.env.source_uses.invalidate(self.id).await
+        };
         let usage = if mode == CloseMode::Stop
             && matches!(policy, ClosePolicy::Stop | ClosePolicy::Force)
         {
@@ -6758,7 +6837,7 @@ impl Actor {
             mode,
             policy,
             deadline: None,
-            _history: self.env.source_uses.invalidate(self.id).await,
+            _history: history,
         });
         self.live.set_mailbox_close(match (mode, policy) {
             (_, ClosePolicy::Shutdown { .. }) => MailboxClose::Shutdown,
@@ -7030,20 +7109,21 @@ impl Actor {
     ) -> Result<T, HarnessError> {
         let deadline =
             (!self.live.handle.approval_has_own_deadline()).then(|| Instant::now() + CALL_TIMEOUT);
-        Box::pin(self.drive_history(fut, deadline)).await
+        let history = self.env.source_uses.invalidate(self.id).await;
+        Box::pin(self.drive_history(fut, deadline, history)).await
     }
 
     async fn drive_history<T>(
         &mut self,
         fut: impl Future<Output = Result<T, HarnessError>>,
         deadline: Option<Instant>,
+        _history: super::source_use::SourceHold,
     ) -> Result<T, HarnessError> {
         let turn = self
             .turn
             .as_ref()
             .map(|active| active.id)
             .or_else(|| self.pending_turn.as_ref().map(|(turn, _)| *turn));
-        let _history = self.env.source_uses.invalidate(self.id).await;
         let was_inflight = std::mem::replace(&mut self.native_write_inflight, true);
         let result = self.drive_until(fut, deadline).await;
         self.native_write_inflight = was_inflight;
@@ -7246,6 +7326,9 @@ impl Actor {
             HarnessEvent::PermissionMode(mode) => {
                 self.mode_reports_handled += 1;
                 Box::pin(self.on_permission_mode(mode)).await;
+                self.live
+                    .mode_reports_applied
+                    .store(self.mode_reports_handled, Ordering::SeqCst);
                 // Only a report of the mode an unconfirmed edit asked for
                 // settles it; an unrelated report does not.
                 if self

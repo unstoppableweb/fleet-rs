@@ -206,6 +206,10 @@ pub(super) struct Env {
     /// (`SessionManager::fork_held_pause`).
     #[cfg(feature = "test-support")]
     pub(crate) fork_held_pause: TestPause,
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) lifecycle_admission_pause: TestPause,
+    #[cfg(test)]
+    pub(super) lifecycle_fork_pause: TestPause<Arc<fleet_store::forks::CommitFence>>,
     #[cfg(feature = "test-support")]
     pub(crate) fork_copy_pause: TestPause,
     #[cfg(feature = "test-support")]
@@ -484,6 +488,9 @@ impl Env {
     /// row lock, right after the change, so no reader sees the lower mode
     /// before the generation moved.
     pub(super) fn mode_changed(&self, before: PermissionMode, after: PermissionMode) {
+        if before != after {
+            self.index.mode_revision.fetch_add(1, Ordering::SeqCst);
+        }
         if lowers(before, after) {
             self.deps.credentials.floor_lowered();
         }
@@ -648,6 +655,10 @@ impl Env {
             fork_admitted_pause: TestPause::default(),
             #[cfg(feature = "test-support")]
             fork_held_pause: TestPause::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            lifecycle_admission_pause: TestPause::default(),
+            #[cfg(test)]
+            lifecycle_fork_pause: TestPause::default(),
             #[cfg(feature = "test-support")]
             fork_copy_pause: TestPause::default(),
             #[cfg(feature = "test-support")]

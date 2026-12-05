@@ -16,7 +16,7 @@ fleet-core.workspace = true
 futures.workspace = true
 parking_lot.workspace = true
 rmp-serde.workspace = true
-rusqlite = { workspace = true, features = ["backup", "uuid"] }
+rusqlite = { workspace = true, features = ["backup", "hooks", "uuid"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -31,7 +31,6 @@ rustix = { workspace = true, features = ["time"] }
 
 [dev-dependencies]
 criterion.workspace = true
-rusqlite = { workspace = true, features = ["hooks"] }
 tempfile = { package = "fleet-test-tempdir", path = "../../tests/support" }
 
 [[bench]]

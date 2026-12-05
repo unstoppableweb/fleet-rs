@@ -411,6 +411,10 @@ Create and change things:
   `confirm: true`.
 - `fleet_import_apply` - import named items from Canopy.
 
+The daemon checks the caller authority for each target of an interrupt, stop, or park request.
+A request that the daemon refuses before it admits any work changes nothing.
+Check the session states before you retry.
+
 Destructive (confirm with the user first):
 
 - `fleet_session_stop` - end a session's agent (transcript kept). `scope: tree` also

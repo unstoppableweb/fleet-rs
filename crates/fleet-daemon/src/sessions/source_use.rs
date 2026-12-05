@@ -32,6 +32,7 @@ enum Use {
     Validation,
     History,
     Dispatch,
+    Invalidation,
     GuardedDispatch,
     Compaction,
     Repair,
@@ -53,6 +54,7 @@ struct Uses {
     validation: usize,
     history: usize,
     dispatch: usize,
+    invalidations: usize,
     guarded: usize,
     compacting: usize,
     repairing: usize,
@@ -82,6 +84,7 @@ impl Uses {
     fn idle(&self) -> bool {
         self.fork_count() == 0
             && self.dispatch == 0
+            && self.invalidations == 0
             && self.guarded == 0
             && self.compacting == 0
             && self.repairing == 0
@@ -178,6 +181,10 @@ impl SourceUses {
     }
 
     pub(super) async fn invalidate(&self, id: SessionId) -> SourceHold {
+        self.reserve_invalidation(id).await.invalidate()
+    }
+
+    pub(super) async fn reserve_invalidation(&self, id: SessionId) -> SourceHold {
         loop {
             let changed = self.1.notified();
             tokio::pin!(changed);
@@ -186,16 +193,8 @@ impl SourceUses {
                 let mut sessions = self.0.lock();
                 let uses = sessions.entry(id).or_default();
                 if !uses.repair_ready {
-                    uses.dispatch += 1;
-                    uses.forks.retain(|fork| {
-                        if let Some(fork) = fork.upgrade() {
-                            fork.abort();
-                            true
-                        } else {
-                            false
-                        }
-                    });
-                    return self.hold(id, Use::Dispatch);
+                    uses.invalidations += 1;
+                    return self.hold(id, Use::Invalidation);
                 }
             }
             changed.await;
@@ -223,7 +222,13 @@ impl SourceUses {
             {
                 let mut sessions = self.0.lock();
                 let uses = sessions.entry(id).or_default();
-                if uses.fork_count() + uses.dispatch + uses.guarded + uses.compacting == 0 {
+                if uses.fork_count()
+                    + uses.dispatch
+                    + uses.invalidations
+                    + uses.guarded
+                    + uses.compacting
+                    == 0
+                {
                     uses.repair_ready = true;
                     return Ok(hold);
                 }
@@ -592,6 +597,7 @@ impl Uses {
             Use::Validation => &mut self.validation,
             Use::History => &mut self.history,
             Use::Dispatch => &mut self.dispatch,
+            Use::Invalidation => &mut self.invalidations,
             Use::GuardedDispatch => &mut self.guarded,
             Use::Repair => &mut self.repairing,
             Use::Compaction | Use::ThreadCompaction => &mut self.compacting,
@@ -623,6 +629,23 @@ pub(super) struct SourceHold {
 }
 
 impl SourceHold {
+    pub(super) fn invalidate(mut self) -> Self {
+        {
+            let mut sessions = self.uses.0.lock();
+            let uses = sessions.entry(self.id).or_default();
+            uses.invalidations -= 1;
+            uses.dispatch += 1;
+            uses.forks.retain(|fork| {
+                fork.upgrade().is_some_and(|fence| {
+                    fence.abort();
+                    true
+                })
+            });
+        }
+        self.kind = Use::Dispatch;
+        self
+    }
+
     pub(super) fn arm_repair_commit(&self, fence: &Arc<CommitFence>) -> bool {
         let mut sessions = self.uses.0.lock();
         let Some(uses) = sessions.get_mut(&self.id) else {

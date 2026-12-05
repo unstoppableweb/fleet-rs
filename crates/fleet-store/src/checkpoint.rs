@@ -69,7 +69,7 @@
 //! seconds. The writer thread still does a `TRUNCATE` checkpoint at shutdown.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -139,7 +139,7 @@ impl Policy {
 /// `BEGIN` returns and cleared just after `COMMIT` returns) only misfiles one
 /// pass.
 #[derive(Debug, Default)]
-pub(crate) struct WriteTxn(AtomicBool);
+pub(crate) struct WriteTxn(AtomicBool, AtomicU64);
 
 impl WriteTxn {
     /// Marks a write transaction open until the returned guard is dropped.
@@ -151,6 +151,15 @@ impl WriteTxn {
     fn is_open(&self) -> bool {
         self.0.load(Ordering::Relaxed)
     }
+
+    pub(crate) fn session_changed(&self) {
+        self.1.fetch_or(1, Ordering::SeqCst);
+    }
+
+    pub(crate) fn session_revision(&self) -> Option<u64> {
+        let revision = self.1.load(Ordering::SeqCst);
+        revision.is_multiple_of(2).then_some(revision)
+    }
 }
 
 /// Clears [`WriteTxn`] when dropped, so every way out of the transaction does.
@@ -159,6 +168,9 @@ pub(crate) struct OpenTxn<'a>(&'a WriteTxn);
 
 impl Drop for OpenTxn<'_> {
     fn drop(&mut self) {
+        if self.0.session_revision().is_none() {
+            self.0.1.fetch_add(1, Ordering::SeqCst);
+        }
         self.0.0.store(false, Ordering::Relaxed);
     }
 }

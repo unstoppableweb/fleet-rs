@@ -1471,6 +1471,10 @@ fleet session interrupt <ses> --tree   # interrupt the whole subtree
 fleet session stop <ses> --tree        # stop the whole subtree
 ```
 
+The daemon checks the caller authority for each target of an interrupt, stop, or park request.
+A request that the daemon refuses before it admits any work changes nothing.
+Check the session states before you retry.
+
 `REPORTED` is whether the parent received the completion notice (`yes`, `pending`,
 `unknown`, `-`). The person can use `--delivery` to inspect exact child and generation pairs,
 including older reports omitted from notices. Outcomes include `report_unread`, `report_accepted`,

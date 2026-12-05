@@ -2,9 +2,11 @@
 //! and lifetime session history.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use fleet_core::SessionId;
 use fleet_core::model::PermissionMode;
+use fleet_harness::AuthorityEpoch;
 use fleet_protocol::error::ErrorCode;
 use futures::future::BoxFuture;
 
@@ -104,6 +106,91 @@ impl QueuedAuthority {
 
 /// Rechecks authorization immediately before each attempt to start a turn.
 pub type SendGuard = Arc<dyn Fn() -> BoxFuture<'static, ServiceResult<()>> + Send + Sync>;
+
+#[derive(Clone, Default)]
+pub(crate) struct LifecycleCheck(
+    Option<Arc<(Arc<Reach>, Caller, SessionId)>>,
+    Option<Arc<AtomicBool>>,
+);
+
+impl LifecycleCheck {
+    pub(crate) fn new(reach: &Arc<Reach>, caller: &Caller, named: SessionId) -> Self {
+        Self(
+            (!caller.is_person()).then(|| Arc::new((Arc::clone(reach), caller.clone(), named))),
+            None,
+        )
+    }
+
+    pub(crate) async fn check(&self, target: SessionId) -> ServiceResult<()> {
+        self.targets(&[target], false).await?;
+        if self.tree_refused() {
+            return Err(tree_refusal());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn track_tree_refusal(&mut self) {
+        self.1 = Some(Arc::default());
+    }
+
+    pub(crate) fn tree_refused(&self) -> bool {
+        self.1
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::SeqCst))
+    }
+
+    pub(crate) fn refuse_tree(&self) {
+        if let Some(flag) = &self.1 {
+            flag.store(true, Ordering::SeqCst);
+        }
+    }
+
+    pub(crate) fn checks_authority(&self) -> bool {
+        self.0.is_some()
+    }
+
+    pub(crate) async fn targets(
+        &self,
+        ids: &[SessionId],
+        tree: bool,
+    ) -> ServiceResult<Option<(CallerAuthority, AuthorityEpoch)>> {
+        let Some((reach, caller, named)) = self.0.as_deref() else {
+            return Ok(None);
+        };
+        let checked = parking_lot::Mutex::new(None);
+        let generation = reach
+            .settled_check(|| async {
+                let auth = reach.authority(caller).await;
+                for &id in ids {
+                    if tree && auth.floor.is_some() && reach.sessions.live_mode_pending(id) {
+                        return Err(tree_refusal());
+                    }
+                    reach.check_reach(&auth, id).await.map_err(|error| {
+                        if id != *named
+                            && matches!(error.code, ErrorCode::Unauthorized | ErrorCode::NotFound)
+                        {
+                            tree_refusal()
+                        } else {
+                            error
+                        }
+                    })?;
+                }
+                *checked.lock() = Some(auth);
+                Ok(())
+            })
+            .await?;
+        Ok(checked
+            .into_inner()
+            .map(|auth| (auth, reach.credentials.authority_epoch(generation))))
+    }
+}
+
+pub(crate) fn tree_refusal() -> ServiceError {
+    ServiceError::new(
+        ErrorCode::Unauthorized,
+        "The caller does not have authority for the full session tree.",
+    )
+}
 
 /// Shared authority checks for socket requests and scheduled delivery.
 #[derive(Debug)]
@@ -306,15 +393,24 @@ impl Reach {
         auth: &CallerAuthority,
         target: SessionId,
     ) -> ServiceResult<()> {
-        let Some(floor) = auth.floor else {
+        if auth.floor.is_none() {
             return Ok(());
-        };
+        }
         let row = self.sessions.get(target).await?;
         let ceiling = self.sessions.autonomy(target, row.permission_mode).ceiling;
-        if ceiling.within(floor) {
-            Ok(())
-        } else {
-            Err(refusal(&format!("act on session {target}"), ceiling, floor))
+        Self::check_target_mode(auth, target, ceiling)
+    }
+
+    pub(crate) fn check_target_mode(
+        auth: &CallerAuthority,
+        target: SessionId,
+        ceiling: PermissionMode,
+    ) -> ServiceResult<()> {
+        match auth.floor {
+            Some(floor) if !ceiling.within(floor) => {
+                Err(refusal(&format!("act on session {target}"), ceiling, floor))
+            }
+            _ => Ok(()),
         }
     }
 

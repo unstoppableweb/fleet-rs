@@ -791,9 +791,17 @@ impl SessionHooks for Hooks {
         }
     }
 
-    fn tree_stopping(&self, tree: SessionId, sessions: &[SessionId]) {
-        if let Some(inner) = self.0.upgrade() {
-            inner.tree_stopping(tree, sessions);
+    fn tree_stopping(
+        &self,
+        tree: SessionId,
+        sessions: &[SessionId],
+        auth: Option<&crate::reach::CallerAuthority>,
+        announce: bool,
+        admit: &(dyn Fn() -> ServiceResult<()> + Sync),
+    ) -> ServiceResult<()> {
+        match self.0.upgrade() {
+            Some(inner) => inner.tree_stopping(tree, sessions, auth, announce, admit),
+            None => admit(),
         }
     }
 }

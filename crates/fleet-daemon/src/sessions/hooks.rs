@@ -453,8 +453,16 @@ pub trait SessionHooks: Send + Sync + 'static {
     /// A tree stop is about to stop `sessions` (the named session and all its
     /// descendants known so far), all of them in the session tree rooted at
     /// `tree`. Called again for the sessions found by each re-walk.
-    fn tree_stopping(&self, tree: SessionId, sessions: &[SessionId]) {
-        let _ = (tree, sessions);
+    fn tree_stopping(
+        &self,
+        tree: SessionId,
+        sessions: &[SessionId],
+        auth: Option<&crate::reach::CallerAuthority>,
+        announce: bool,
+        admit: &(dyn Fn() -> crate::error::ServiceResult<()> + Sync),
+    ) -> crate::error::ServiceResult<()> {
+        let _ = (tree, sessions, auth, announce);
+        admit()
     }
 
     /// `session`'s running turn entered its harness's native wait for its
