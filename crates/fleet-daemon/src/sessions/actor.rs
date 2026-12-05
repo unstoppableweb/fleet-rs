@@ -2218,7 +2218,8 @@ impl Actor {
                     let _ = c.reply.send(Err(CallError::Gone));
                 }
                 Command::Steer(c) => {
-                    let _ = c.reply.send(Err(CallError::Gone));
+                    let error = CallError::Gone.into_service(self.id).not_sent();
+                    let _ = c.reply.send(Err(error.into()));
                 }
                 Command::ReportSteer(c) => {
                     let _ = c.reply.send(Ok(ReportSteerOutcome::Resolved(
@@ -3168,16 +3169,28 @@ impl Actor {
             Ok(())
         };
         let mut ended_unsent = false;
+        let mut known_unsent = true;
         let result = if let Err(error) = explicit_steer_preflight {
             Err(error)
         } else if steering {
-            let active = self
+            if let Some(active) = self
                 .turn
                 .as_ref()
                 .map(|t| t.id)
                 .or_else(|| self.pending_turn.as_ref().map(|(id, _)| *id))
-                .ok_or_else(|| ServiceError::conflict("no turn is running to steer").not_sent())?;
-            self.steer(input, &provenance, guard).await.map(|()| active)
+            {
+                self.steer(input, &provenance, guard)
+                    .await
+                    .inspect_err(|error| {
+                        known_unsent = matches!(error, CallError::Rejected(e) if e.not_sent)
+                            || matches!(error, CallError::Busy(_));
+                    })
+                    .map(|()| active)
+            } else {
+                Err(ServiceError::conflict("no turn is running to steer")
+                    .not_sent()
+                    .into())
+            }
         } else if let Err(error) = self.live.handle.preflight_turn(&input) {
             Err(if continuation || scheduled {
                 ServiceError::from(error).not_sent().into()
@@ -3216,6 +3229,7 @@ impl Actor {
                 .await
                 .map_err(|failed| {
                     ended_unsent = failed.outcome == StartOutcome::EndedUnsent;
+                    known_unsent = failed.outcome != StartOutcome::Ambiguous;
                     if scheduled && !matches!(failed.error, CallError::Busy(_) | CallError::Reopen)
                     {
                         failed.delivery_error(self.id).into()
@@ -3228,9 +3242,10 @@ impl Actor {
             started.map(|()| turn)
         };
         if result.is_err()
+            && known_unsent
             && let Some(undo) = undo
         {
-            self.env.attachments.undo(undo).await;
+            self.env.attachments.undo(undo).await?;
         }
         if result.is_ok() && matches!(provenance, Provenance::Human) && !scheduled {
             self.live.seen_by_person();
@@ -5588,18 +5603,19 @@ impl Actor {
         self.live
             .handle
             .preflight_compact_command(input)
-            .map_err(CallError::from)?;
+            .map_err(|error| ServiceError::from(error).not_sent())?;
         if !self.caps.steer_mid_turn {
             return Err(
                 ServiceError::unsupported("harness cannot steer a running turn")
                     .with_unsupported_feature("steer_mid_turn")
+                    .not_sent()
                     .into(),
             );
         }
         self.live
             .handle
             .preflight_turn(input)
-            .map_err(CallError::from)
+            .map_err(|error| ServiceError::from(error).not_sent().into())
     }
 
     async fn steer(
@@ -5609,11 +5625,14 @@ impl Actor {
         guard: Option<crate::reach::SendGuard>,
     ) -> Result<(), CallError> {
         self.check_steer_available()?;
-        self.check_input_references(&mut input).await?;
+        self.check_input_references(&mut input)
+            .await
+            .map_err(ServiceError::not_sent)?;
         if !self.caps.steer_mid_turn {
             return Err(
                 ServiceError::unsupported("harness cannot steer a running turn")
                     .with_unsupported_feature("steer_mid_turn")
+                    .not_sent()
                     .into(),
             );
         }

@@ -472,6 +472,213 @@ async fn files_that_cannot_be_attached_are_refused_and_nothing_is_left() {
 }
 
 #[tokio::test]
+async fn promotion_uses_the_selected_entry() {
+    let root = TempDir::new().unwrap();
+    let mut store = fleet_daemon::attachments::Attachments::new(&Paths::new(root.path()));
+    let session = SessionId::new();
+    store.set_claim_hook(|path, isolated| {
+        if !isolated {
+            std::fs::rename(path, path.with_extension("saved")).unwrap();
+            std::fs::write(path, b"other").unwrap();
+        } else if path.ends_with("occupied") {
+            std::fs::write(path, b"later").unwrap();
+        }
+    });
+    let dir = store.session_dir(session);
+    for (name, expected) in [("note", b"other"), ("occupied", b"later")] {
+        let upload = store
+            .stage(session, name.into(), b"first".to_vec())
+            .await
+            .unwrap();
+        let request =
+            TurnInput::text("note").with_attachments([AttachmentRequest::new(&upload.path)]);
+        let error = store.resolve(session, request).await.unwrap_err();
+        assert_eq!(
+            std::fs::read(upload.path.with_extension("saved")).unwrap(),
+            b"first"
+        );
+        assert_eq!(std::fs::read(&upload.path).unwrap(), expected);
+        assert!(!dir.join(name).exists());
+        assert_eq!(error.code, ErrorCode::Conflict);
+    }
+    let retained: Vec<_> = std::fs::read_dir(dir.join(".operations"))
+        .unwrap()
+        .map(|entry| std::fs::read(entry.unwrap().path()).unwrap())
+        .collect();
+    assert_eq!(retained, [b"other"]);
+}
+
+#[tokio::test]
+async fn promotion_preserves_occupied_entries() {
+    let root = TempDir::new().unwrap();
+    let store = fleet_daemon::attachments::Attachments::new(&Paths::new(root.path()));
+    let session = SessionId::new();
+    let upload = store
+        .stage(session, "note".into(), b"first".to_vec())
+        .await
+        .unwrap();
+    let dir = store.session_dir(session);
+    std::fs::write(dir.join("note"), b"existing").unwrap();
+    let request = TurnInput::text("note").with_attachments([AttachmentRequest::new(&upload.path)]);
+    let (input, undo) = store.resolve(session, request).await.unwrap().into_parts();
+    let sent = input.content.last().unwrap().as_attachment().unwrap().0;
+    std::fs::write(&upload.path, b"later").unwrap();
+    let result = store.undo(undo).await;
+    assert_eq!(std::fs::read(dir.join("note")).unwrap(), b"existing");
+    assert_eq!(std::fs::read(sent).unwrap(), b"first");
+    assert_eq!(std::fs::read(&upload.path).unwrap(), b"later");
+    assert_eq!(result.unwrap_err().code, ErrorCode::Conflict);
+}
+
+#[tokio::test]
+async fn promotion_needs_a_private_workspace() {
+    let root = TempDir::new().unwrap();
+    let store = fleet_daemon::attachments::Attachments::new(&Paths::new(root.path()));
+    let session = SessionId::new();
+    let upload = store
+        .stage(session, "note".into(), b"first".to_vec())
+        .await
+        .unwrap();
+    std::fs::write(store.session_dir(session).join(".operations"), b"occupied").unwrap();
+    let request = TurnInput::text("note").with_attachments([AttachmentRequest::new(&upload.path)]);
+    store.resolve(session, request).await.unwrap_err();
+    assert_eq!(std::fs::read(&upload.path).unwrap(), b"first");
+}
+
+#[tokio::test]
+#[cfg(target_os = "macos")]
+async fn promotion_contract_directory_access() {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    let rig = rig().await;
+    let id = rig.create(None).await.id;
+    let staged = rig.stage(id, "note", b"original".to_vec()).await.unwrap();
+    let directory = rig.dir(id).join(".operations");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&directory)
+        .unwrap();
+    assert!(
+        Command::new("chmod")
+            .args(["+a", "everyone allow readattr"])
+            .arg(&directory)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(
+        directory.metadata().unwrap().permissions().mode() & 0o077,
+        0
+    );
+    let result = rig
+        .send(id, "note", [AttachmentRequest::new(&staged.path)])
+        .await;
+    assert!(result.is_err());
+    assert_eq!(std::fs::read(staged.path).unwrap(), b"original");
+}
+
+#[tokio::test]
+async fn promotion_contract_batch_refusal() {
+    let rig = rig().await;
+    let id = rig.create(None).await.id;
+    let source = rig.file("sample", b"original");
+    let dir = rig.dir(id);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(".operations"), b"occupied").unwrap();
+    let result = rig
+        .send(
+            id,
+            "note",
+            [
+                AttachmentRequest::new(&source),
+                AttachmentRequest::new(source.with_extension("absent")),
+            ],
+        )
+        .await;
+    assert!(result.is_err());
+    assert!(!dir.join("sample").exists());
+    assert_eq!(std::fs::read(source).unwrap(), b"original");
+}
+
+#[tokio::test]
+async fn promotion_contract_name_capacity() {
+    let rig = rig().await;
+    let id = rig.create(None).await.id;
+    let staged = rig.stage(id, "note", b"original".to_vec()).await.unwrap();
+    let directory = rig.dir(id);
+    std::fs::write(directory.join("note"), []).unwrap();
+    for suffix in 2..=999 {
+        std::fs::write(directory.join(format!("note-{suffix}")), []).unwrap();
+    }
+    let error = rig
+        .send(id, "note", [AttachmentRequest::new(&staged.path)])
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::Conflict);
+    assert_eq!(std::fs::read(staged.path).unwrap(), b"original");
+}
+
+#[tokio::test]
+async fn promotion_undo_uses_the_prepared_entries() {
+    let root = TempDir::new().unwrap();
+    let store = fleet_daemon::attachments::Attachments::new(&Paths::new(root.path()));
+    let session = SessionId::new();
+    let upload = store
+        .stage(session, "note".into(), b"first".to_vec())
+        .await
+        .unwrap();
+    let external = TempDir::new().unwrap();
+    let copy = external.path().join("copy");
+    std::fs::write(&copy, b"first").unwrap();
+    let input = TurnInput::text("note").with_attachments([
+        AttachmentRequest::new(copy),
+        AttachmentRequest::new(&upload.path),
+    ]);
+    let (_, undo) = store.resolve(session, input).await.unwrap().into_parts();
+    let dir = store.session_dir(session);
+    for leaf in ["copy", "note"] {
+        let path = dir.join(leaf);
+        std::fs::rename(&path, path.with_extension("saved")).unwrap();
+        std::fs::write(path, b"other").unwrap();
+    }
+    let result = store.undo(undo).await;
+    for leaf in ["copy", "note"] {
+        assert_eq!(std::fs::read(dir.join(leaf)).unwrap(), b"other");
+    }
+    assert!(!upload.path.exists());
+    assert_eq!(result.unwrap_err().code, ErrorCode::Conflict);
+}
+
+#[tokio::test]
+async fn promotion_follows_turn_delivery() {
+    let rig = rig().await;
+    for (agent, keep, parked) in [
+        ("fake:busy_implement=2", false, false),
+        ("fake:ambiguous_implement=2", true, false),
+        ("fake:busy_implement=2", false, true),
+        ("fake:ambiguous_implement=2", true, true),
+    ] {
+        let session = rig.create(Some(agent)).await;
+        if parked {
+            rig.kernel.sessions.park(session.id).await.unwrap();
+        }
+        let upload = rig
+            .stage(session.id, "note", b"first".to_vec())
+            .await
+            .unwrap();
+        rig.send(
+            session.id,
+            fleet_core::plan::IMPLEMENT_PROMPT,
+            [AttachmentRequest::new(&upload.path)],
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(rig.dir(session.id).join("note").is_file(), keep);
+        assert_eq!(upload.path.is_file(), !keep);
+    }
+}
+
+#[tokio::test]
 async fn uploads_are_staged_then_moved_when_sent() {
     let r = rig().await;
     let s = r.create(None).await;
@@ -558,6 +765,201 @@ async fn a_refused_turn_undoes_its_copies_and_keeps_its_uploads() {
     assert!(staged.path.exists());
 }
 
+fn mark_old(path: &Path) {
+    std::fs::File::open(path)
+        .unwrap()
+        .set_modified(std::time::SystemTime::UNIX_EPOCH)
+        .unwrap();
+}
+
+async fn staged_file(
+    store: &fleet_daemon::attachments::Attachments,
+    id: SessionId,
+    name: &str,
+    byte: u8,
+) -> PathBuf {
+    store.stage(id, name.into(), vec![byte]).await.unwrap().path
+}
+
+#[tokio::test]
+async fn cleanup_keeps_the_later_entry() {
+    let root = TempDir::new().unwrap();
+    let mut store = fleet_daemon::attachments::Attachments::new(&Paths::new(root.path()));
+    let id = SessionId::new();
+    let note = store.stage(id, "note".into(), vec![1]).await.unwrap().path;
+    mark_old(&note);
+    store.set_claim_hook(|path, checked| {
+        if checked && path.is_file() {
+            std::fs::rename(path, path.with_file_name("prior")).unwrap();
+            std::fs::write(path, [2]).unwrap();
+        }
+    });
+    store.sweep_for_test(None, |_| true).await;
+    assert_eq!(
+        std::fs::read(store.session_dir(id).parent().unwrap().join("prior")).unwrap(),
+        [1]
+    );
+    assert_eq!(std::fs::read(note).unwrap(), [2]);
+}
+
+#[tokio::test]
+async fn cleanup_keeps_other_names() {
+    let root = TempDir::new().unwrap();
+    let store = fleet_daemon::attachments::Attachments::new(&Paths::new(root.path()));
+    for route in ["stop", "expiry", "orphan"] {
+        let id = SessionId::new();
+        let label = format!(
+            "{}-abc",
+            "a".repeat(fleet_core::attachment::MAX_NAME_BYTES - 5)
+        );
+        let file = staged_file(&store, id, &label, 1).await;
+        let numbered = staged_file(&store, id, &label, 1).await;
+        let dir = store.session_dir(id);
+        let kept = [file.with_file_name("other name"), dir.join("other name")];
+        for path in &kept {
+            std::fs::write(path, [2]).unwrap();
+        }
+        let sent = dir.join("note");
+        std::fs::write(&sent, [3]).unwrap();
+        for path in [&file, &numbered, &kept[0]] {
+            mark_old(path);
+        }
+        if route == "stop" {
+            store.discard_staged(id).await;
+        } else {
+            store
+                .sweep_for_test(None, move |candidate| candidate != id || route == "expiry")
+                .await;
+        }
+        for path in kept {
+            assert_eq!(std::fs::read(path).unwrap(), [2]);
+        }
+        assert!(!file.exists() && !numbered.exists());
+        assert_eq!(sent.exists(), route != "orphan");
+    }
+}
+
+#[tokio::test]
+async fn cleanup_keeps_the_redirected_session() {
+    let root = TempDir::new().unwrap();
+    let store = fleet_daemon::attachments::Attachments::new(&Paths::new(root.path()));
+    let outside = TempDir::new().unwrap();
+    let id = SessionId::new();
+    store.stage(id, "note".into(), vec![1]).await.unwrap();
+    let session = store.session_dir(id);
+    let saved = session.with_file_name("previous");
+    std::fs::rename(&session, &saved).unwrap();
+    let staged = outside.path().join("staged");
+    std::fs::create_dir(&staged).unwrap();
+    std::fs::write(staged.join("note"), [2]).unwrap();
+    std::os::unix::fs::symlink(outside.path(), &session).unwrap();
+    store.discard_staged(id).await;
+    assert_eq!(std::fs::read(saved.join("staged/note")).unwrap(), [1]);
+    assert_eq!(std::fs::read(staged.join("note")).unwrap(), [2]);
+}
+
+#[tokio::test]
+async fn cleanup_contract_stop() {
+    let root = TempDir::new().unwrap();
+    let store = fleet_daemon::attachments::Attachments::new(&Paths::new(root.path()));
+    let id = SessionId::new();
+    store.discard_staged(id).await;
+    assert!(!store.session_dir(id).exists());
+    let staged = store.stage(id, "note".into(), vec![1]).await.unwrap();
+    store.discard_staged(id).await;
+    assert!(!staged.path.exists());
+    let staged = store.stage(id, "note".into(), vec![2]).await.unwrap();
+    let extra = staged.path.with_file_name("other");
+    std::fs::create_dir(&extra).unwrap();
+    std::fs::write(extra.join("sample"), [3]).unwrap();
+    store.discard_staged(id).await;
+    assert_eq!(std::fs::read(extra.join("sample")).unwrap(), [3]);
+}
+
+#[tokio::test]
+async fn cleanup_contract_expiry() {
+    let root = TempDir::new().unwrap();
+    let store = fleet_daemon::attachments::Attachments::new(&Paths::new(root.path()));
+    let regular = SessionId::new();
+    let changed = SessionId::new();
+    let old = staged_file(&store, regular, "old", 1).await;
+    let fresh = staged_file(&store, regular, "new", 2).await;
+    let selected = staged_file(&store, changed, "old", 3).await;
+    let replacement = store.session_dir(changed).join("other");
+    std::fs::create_dir(&replacement).unwrap();
+    std::fs::write(replacement.join("old"), [4]).unwrap();
+    for path in [&old, &selected, &replacement.join("old")] {
+        mark_old(path);
+    }
+    let staged = selected.parent().unwrap().to_owned();
+    store
+        .sweep_for_test(None, move |id| {
+            if id == changed {
+                std::fs::rename(&staged, staged.with_file_name("previous")).unwrap();
+                std::fs::rename(&replacement, &staged).unwrap();
+            }
+            true
+        })
+        .await;
+    assert!(!old.exists());
+    assert_eq!(std::fs::read(fresh).unwrap(), [2]);
+    assert_eq!(std::fs::read(selected).unwrap(), [4]);
+    assert_eq!(
+        std::fs::read(store.session_dir(changed).join("previous/old")).unwrap(),
+        [3]
+    );
+}
+
+#[tokio::test]
+async fn cleanup_contract_session_snapshot() {
+    check_cleanup_snapshot(false).await;
+}
+
+#[tokio::test]
+async fn cleanup_contract_root_snapshot() {
+    check_cleanup_snapshot(true).await;
+}
+
+async fn check_cleanup_snapshot(replace_root: bool) {
+    let root = TempDir::new().unwrap();
+    let store = fleet_daemon::attachments::Attachments::new(&Paths::new(root.path()));
+    let held = SessionId::new();
+    let id = SessionId::new();
+    let waiting = staged_file(&store, held, "open", 1).await;
+    let note = store.stage(id, "note".into(), vec![2]).await.unwrap().path;
+    let session = store.session_dir(id).canonicalize().unwrap();
+    let observed = if replace_root {
+        session.parent().unwrap().to_owned()
+    } else {
+        session
+    };
+    let saved = observed.with_file_name("previous");
+    let original = saved.join(note.strip_prefix(&observed).unwrap());
+    let waiting = if replace_root {
+        saved.join(waiting.strip_prefix(&observed).unwrap())
+    } else {
+        waiting
+    };
+    let replacement = note.clone();
+    let count = store
+        .sweep_for_test(Some(held), move |candidate| {
+            assert_eq!(candidate, id);
+            std::fs::rename(&observed, &saved).unwrap();
+            std::fs::create_dir_all(replacement.parent().unwrap()).unwrap();
+            std::fs::write(&replacement, [3]).unwrap();
+            false
+        })
+        .await;
+    assert_eq!(count, 0);
+    assert_eq!(std::fs::read(&note).unwrap(), [3]);
+    assert_eq!(std::fs::read(original).unwrap(), [2]);
+    assert_eq!(std::fs::read(waiting).unwrap(), [1]);
+    if !replace_root {
+        assert_eq!(store.sweep_for_test(Some(held), |_| false).await, 1);
+        assert!(!note.exists());
+    }
+}
+
 #[tokio::test]
 async fn stopping_discards_unsent_uploads_but_keeps_sent_files() {
     let r = rig().await;
@@ -607,6 +1009,148 @@ fn git(dir: &Path, args: &[&str]) {
         "git {args:?}: {}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+#[tokio::test]
+async fn source_policy_applies_to_stored_files() {
+    const CASE: &str = "FLEET_TEST_SOURCE_LAYOUT";
+    if let Some(root) = std::env::var_os(CASE) {
+        let root = PathBuf::from(root);
+        let session: SessionId = std::env::var("FLEET_TEST_SOURCE_OWNER")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let store = fleet_daemon::attachments::Attachments::new(&Paths::new(root.join("fleet")));
+        let dir = store.session_dir(session);
+        let resolve = |path| {
+            store.resolve(
+                session,
+                TurnInput::text("note").with_attachments(vec![AttachmentRequest::new(path)]),
+            )
+        };
+        let expected = resolve(root.join("external")).await.unwrap_err();
+        assert_eq!(expected.code, ErrorCode::InvalidRequest);
+        for parent in [&dir, &dir.join("staged")] {
+            let error = resolve(parent.join("sample")).await.unwrap_err();
+            assert_eq!(
+                (error.code, &error.message),
+                (expected.code, &expected.message)
+            );
+            let _accepted = resolve(parent.join("ordinary")).await.unwrap();
+        }
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let session = SessionId::new();
+    let dir = root
+        .join("fleet")
+        .join("attachments")
+        .join(session.to_string());
+    let staged = dir.join("staged");
+    std::fs::create_dir_all(&staged).unwrap();
+    let locations = [
+        root.join("external"),
+        dir.join("sample"),
+        staged.join("sample"),
+    ];
+    for path in locations
+        .iter()
+        .cloned()
+        .chain([dir.join("ordinary"), staged.join("ordinary")])
+    {
+        std::fs::write(path, b"fixture").unwrap();
+    }
+    assert!(
+        Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "attachments::source_policy_applies_to_stored_files"
+            ])
+            .env(CASE, &root)
+            .env("FLEET_TEST_SOURCE_OWNER", session.to_string())
+            .env("KUBECONFIG", std::env::join_paths(locations).unwrap())
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+#[tokio::test]
+async fn source_policy_precedes_attachment_details() {
+    let rig = rig().await;
+    let ctx = RequestCtx::internal();
+    let repo = rig.files.path();
+    let project = reference_project(&rig, &ctx).await;
+    rig.kernel
+        .worktrees
+        .attach(&ctx, project.id, repo.into(), None)
+        .await
+        .unwrap();
+    let cwd = TempDir::new().unwrap();
+    let session = rig
+        .kernel
+        .sessions
+        .create(&ctx, create_req(cwd.path(), None))
+        .await
+        .unwrap();
+    std::fs::create_dir(repo.join("directory")).unwrap();
+    std::fs::File::create(repo.join("large"))
+        .unwrap()
+        .set_len(MAX_FILE_BYTES + 1)
+        .unwrap();
+    let send = |name: &str| {
+        rig.send(
+            session.id,
+            "note",
+            [AttachmentRequest::new(repo.join(name))],
+        )
+    };
+    let expected = send("note").await.unwrap_err();
+    assert!(expected.message.contains("another worktree"));
+    for name in ["missing/leaf", "directory", "large"] {
+        let error = send(name).await.unwrap_err();
+        assert_eq!(
+            (error.code, &error.message),
+            (expected.code, &expected.message)
+        );
+    }
+    assert_eq!(rig.stored(session.id), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn source_policy_applies_to_text_locations() {
+    let (driver, frames) = super::handoff::reference_recorder(HarnessKind::Claude);
+    let rig = rig_with_drivers(DriverRegistry::new().with(driver)).await;
+    let ctx = RequestCtx::internal();
+    let project = reference_project(&rig, &ctx).await;
+    rig.kernel
+        .worktrees
+        .attach(&ctx, project.id, rig.files.path().into(), None)
+        .await
+        .unwrap();
+    let mut request = create_req(rig.files.path(), None);
+    request.harness = HarnessRef::new(HarnessKind::Claude);
+    let session = rig.kernel.sessions.create(&ctx, request).await.unwrap();
+    let send = |text: String| {
+        rig.kernel
+            .sessions
+            .send_turn(&ctx, session.id, TurnInput::text(text))
+    };
+    let path = rig.home.join("sample");
+    let prompt = format!("review @{}", path.display());
+    let missing = send(prompt.clone()).await.unwrap_err();
+    std::fs::write(path, b"fixture").unwrap();
+    let present = send(prompt).await.unwrap_err();
+    assert_eq!(present.code, ErrorCode::InvalidRequest);
+    assert_eq!(
+        (missing.code, missing.message),
+        (present.code, present.message)
+    );
+    assert_eq!(frames(), Vec::<TurnInput>::new());
+    let ordinary = "review @./sample";
+    send(ordinary.into()).await.unwrap();
+    assert_eq!(frames()[0].content, TurnInput::text(ordinary).content);
 }
 
 async fn reference_project(rig: &Rig, ctx: &RequestCtx) -> fleet_core::model::Project {
@@ -666,6 +1210,13 @@ async fn a_cwd_session_can_reference_its_attached_checkout_only() {
         .await
         .expect("own attached checkout");
     rig.wait_idle(session.id).await;
+    let attach = |root: &Path| [AttachmentRequest::new(root.join("note"))];
+    let error = rig
+        .send(session.id, "note", attach(&other_checkout))
+        .await
+        .expect_err("another checkout is not an attachment source");
+    assert!(error.message.contains("another worktree"), "{error:?}");
+    assert_eq!(rig.stored(session.id), Vec::<String>::new());
     assert!(
         rig.kernel
             .sessions
@@ -673,6 +1224,10 @@ async fn a_cwd_session_can_reference_its_attached_checkout_only() {
             .await
             .is_err()
     );
+    rig.send(session.id, "note", attach(repo))
+        .await
+        .expect("own checkout attachment");
+    assert_eq!(rig.stored(session.id), ["note"]);
 
     let inner = repo.join("inner");
     git(

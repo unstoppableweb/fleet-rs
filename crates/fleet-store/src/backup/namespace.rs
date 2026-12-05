@@ -138,7 +138,12 @@ fn private(file: &File, directory: bool) -> io::Result<()> {
         ));
     }
     #[cfg(target_os = "macos")]
-    super::macos_acl::require_no_acl(file)?;
+    if fleet_core::macos_acl::has_extended_acl(file)? {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "extended ACL present on private backup state; owner-only mode bits are insufficient",
+        ));
+    }
     Ok(())
 }
 

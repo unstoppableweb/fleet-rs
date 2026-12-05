@@ -130,7 +130,7 @@ impl ClaudeSession {
         let deadline = Instant::now() + CALL_BUDGET;
         self.ensure_open().map_err(HarnessError::not_dispatched)?;
         let (parts, dropped_images) = self.message_parts(&input);
-        let attached = read_attached(&input).await;
+        let attached = read_attached(self.link.shared.session, &input).await?;
         if parts.is_empty() && attached.is_empty() {
             return Err(HarnessError::Protocol(
                 "turn input has no text content".to_owned(),
@@ -318,7 +318,7 @@ impl HarnessSession for ClaudeSession {
         let deadline = Instant::now() + CALL_BUDGET;
         self.ensure_open().map_err(HarnessError::not_dispatched)?;
         let (parts, dropped_images) = self.message_parts(&input);
-        let attached = read_attached(&input).await;
+        let attached = read_attached(self.link.shared.session, &input).await?;
         if parts.is_empty() && attached.is_empty() {
             return Err(
                 HarnessError::Protocol("steering input has no text content".to_owned())
@@ -619,23 +619,22 @@ impl Attached {
 }
 
 /// Reads what `input` attaches (see [`Attached`]).
-async fn read_attached(input: &TurnInput) -> Attached {
+async fn read_attached(
+    session: fleet_core::SessionId,
+    input: &TurnInput,
+) -> Result<Attached, HarnessError> {
     let mut by_path = Vec::new();
     let mut images = Vec::new();
     for (path, meta) in attachments::attached(input) {
-        match attachments::read_inline_image(path, meta).await {
-            Ok(Some(image)) => images.push(image),
-            Ok(None) => by_path.push(path),
-            Err(error) => {
-                tracing::warn!(%error, "attached image unreadable; sending its path");
-                by_path.push(path);
-            }
+        match attachments::read_inline_image(session, input, path, meta, true).await? {
+            Some(image) => images.push(image),
+            None => by_path.push(path),
         }
     }
-    Attached {
+    Ok(Attached {
         preamble: attachments::preamble(by_path),
         images,
-    }
+    })
 }
 
 /// The `user` message line for plain text parts; `uuid` tags a steering
@@ -789,6 +788,27 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn foreign_attachment_is_not_prepared_for_delivery() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("synthetic-foreign.png");
+        std::fs::write(&file, b"\x89PNG\r\n\x1a\nsynthetic").unwrap();
+        let input = TurnInput::blocks(vec![ContentBlock::attached(
+            file.to_str().unwrap(),
+            fleet_core::attachment::Attachment {
+                name: "synthetic-foreign.png".into(),
+                kind: fleet_core::attachment::AttachmentKind::Image,
+                mime: "image/png".into(),
+                size: 17,
+            },
+        )]);
+        assert!(
+            read_attached(fleet_core::SessionId::new(), &input)
+                .await
+                .is_err()
+        );
+    }
+
     /// The exact `user` line for a message with an attached image and an
     /// attached file: the image as a base64 block first, then the text led by
     /// Canopy's attachment block naming the file's path.
@@ -797,13 +817,17 @@ mod tests {
         use fleet_core::attachment::{Attachment, AttachmentKind};
 
         let dir = tempfile::tempdir().unwrap();
-        let png = dir.path().join("shot.png");
+        let owner = fleet_core::SessionId::new();
+        let home = dir.path().canonicalize().unwrap();
+        let folder = home.join("attachments").join(owner.to_string());
+        std::fs::create_dir_all(&folder).unwrap();
+        let png = folder.join("shot.png");
         let bytes = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 7, 7];
         std::fs::write(&png, bytes).unwrap();
-        let pdf = dir.path().join("spec.pdf");
+        let pdf = folder.join("spec.pdf");
         std::fs::write(&pdf, b"%PDF-1.7").unwrap();
         let (png, pdf) = (png.to_str().unwrap(), pdf.to_str().unwrap());
-        let input = TurnInput::blocks(vec![
+        let mut input = TurnInput::blocks(vec![
             ContentBlock::Text {
                 text: "what is wrong here?".into(),
             },
@@ -826,12 +850,26 @@ mod tests {
                 },
             ),
         ]);
-        let (parts, dropped) = text_parts(&input);
-        assert_eq!(
-            (parts.as_slice(), dropped),
-            (&["what is wrong here?"][..], 0)
+        for path in [png, pdf] {
+            input.meta.add_copy(
+                fleet_core::attachment::paths::PreparedAttachment::bind(
+                    &home,
+                    owner,
+                    path.as_ref(),
+                    std::fs::File::open(path).unwrap(),
+                )
+                .unwrap(),
+            );
+        }
+        assert!(
+            read_attached(fleet_core::SessionId::new(), &input)
+                .await
+                .is_err()
         );
-        let attached = read_attached(&input).await;
+        let (parts, dropped) = text_parts(&input);
+        assert_eq!(parts, ["what is wrong here?"]);
+        assert_eq!(dropped, 0);
+        let attached = read_attached(owner, &input).await.unwrap();
         let v: Value = serde_json::from_slice(&user_line_with(&parts, &attached, None)).unwrap();
         assert_eq!(
             v,
@@ -854,10 +892,17 @@ mod tests {
         );
 
         // Attachments alone are a message too: the block is the whole text.
-        let only = TurnInput::blocks(input.content[2..].to_vec());
+        let mut only = TurnInput::blocks(input.content[2..].to_vec());
+        only.meta = input.meta.clone();
         let (parts, _) = text_parts(&only);
-        let attached = read_attached(&only).await;
+        let attached = read_attached(owner, &only).await.unwrap();
         assert!(parts.is_empty() && !attached.is_empty());
+        std::fs::write(png, b"synthetic unsupported format").unwrap();
+        let fallback = read_attached(owner, &input).await.unwrap();
+        assert!(fallback.images.is_empty() && fallback.preamble.as_deref().unwrap().contains(png));
+        std::fs::rename(png, folder.join("original")).unwrap();
+        std::fs::write(png, bytes).unwrap();
+        assert!(read_attached(owner, &input).await.is_err());
         let v: Value = serde_json::from_slice(&user_line_with(&parts, &attached, None)).unwrap();
         assert_eq!(
             v["message"]["content"],

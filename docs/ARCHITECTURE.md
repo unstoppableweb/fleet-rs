@@ -1668,6 +1668,13 @@ daemon restart without a persisted counter or deleted-child records.
   Canopy's pattern). The initial prompt uses the same attachment and local
   reference checks as a later turn, before the provider opens. Fleet checks
   the Linux filesystem of the open descriptor before reading attachment bytes.
+  Fleet prepares stored files relative to the receiving session’s open attachment
+  directory. Claude and ACP sessions read an inline image from the bytes that Fleet prepared.
+  They use the descriptor carried with the turn and refuse the send if the session
+  or the stored file no longer matches. Only a verified copy can use path delivery
+  instead of inline delivery. Codex has no byte input, so a Codex session receives
+  an image attachment by file path. A file that is swapped after the check can be read.
+  This is a known limit. Revisit it when Codex accepts image bytes.
   Fleet accepts known data filesystems. It refuses process, device, kernel
   and unidentified filesystems. Supported data filesystems include eCryptfs,
   vboxsf, virtiofs and 9p. A refused filesystem type is reported without a path.
@@ -1678,11 +1685,11 @@ daemon restart without a persisted counter or deleted-child records.
   appears in the refusal, without the file path.
   External files and local file references exclude Fleet and board data,
   provider stores (including `~/.claude.json`), OS keychains, SSH, AWS, GitHub
-  CLI, netrc, Docker credentials and Kubernetes configuration. A local file
+  CLI, netrc, Docker credentials and Kubernetes configuration. The list also covers GPG, Git credentials, Google Cloud, Azure, Cargo and npm credentials, including configured store locations. Fleet refuses protected sources before reporting file details. Cleanup warnings report the error kind, not the path. File attachments and references require a single link for regular files. An external attachment cannot come from another registered checkout. A local file
   reference may name the receiving session’s checkout, but not another registered
   checkout or Fleet-private state. Fleet checks the spelling the selected adapter
   forwards, including Claude text parts that become references. It excludes system
-  and device filesystems. A cwd-only session uses its innermost attached
+  and device filesystems. Fleet uses the parsed URL scheme to identify local resource links, including on the first caller turn at handoff. A cwd-only session uses its innermost attached
   checkout when it has no checkout binding. For nested checkouts, the nearest
   registered root owns the target. An inner session can reference its own files,
   but not files owned by the enclosing checkout. The same check applies to live
@@ -1714,8 +1721,8 @@ daemon restart without a persisted counter or deleted-child records.
   Canopy's safe name (lower-cased stem, runs of other characters as `-`,
   extension kept, `-2`, `-3` on a clash, exclusive create), then appends it to
   `content` as a `Resource{uri: file://<copy>, attachment: {name, kind,
-  mime, size}}` and empties the list. The agent reads fleet's stable copy,
-  never the person's file. Refused with `InvalidRequest` and the reason,
+  mime, size}}` and empties the list. Fleet gives the agent the prepared copy
+  or its path, not the person's source path. Refused with `InvalidRequest` and the reason,
   nothing left behind: a relative path, a folder or other non-regular file
   (links are followed once, like Canopy's `copyFile`), a file over 32 MiB,
   more than 10 files or 64 MiB in one message, anything inside `$FLEET_HOME`

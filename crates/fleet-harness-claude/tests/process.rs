@@ -25,11 +25,15 @@ use fleet_harness::{
 use fleet_harness_claude::{ClaudeConfig, ClaudeDriver};
 use fleet_proc::{ShutdownLadder, Supervisor};
 
-/// Common prelude: record argv/env, answer `initialize`.
-const PRELUDE: &str = r#"#!/bin/sh
-printf '%s\n' "$@" > "$FAKE_DIR/args.txt"
+#[path = "../../../tests/support/inline_attachment.rs"]
+mod inline_attachment;
+
+const RECORD_LAUNCH: &str = r#"printf '%s\n' "$@" > "$FAKE_DIR/args.txt"
 env > "$FAKE_DIR/env.txt"
 pwd > "$FAKE_DIR/cwd.txt"
+"#;
+
+const PRELUDE: &str = r#"#!/bin/sh
 reply_ok() {
   id=$(printf '%s' "$1" | sed 's/.*"request_id":"\([^"]*\)".*/\1/')
   printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{}}}\n' "$id"
@@ -41,6 +45,7 @@ while IFS= read -r line; do
   case "$line" in
     *'"subtype":"initialize"'*) reply_ok "$line" ;;
     *'"type":"user"'*)
+      if [ -n "${FAKE_ATTACHMENT_FRAME:-}" ]; then printf '%s\n' "$line" > "$FAKE_ATTACHMENT_FRAME"; fi
       printf '{"type":"system","subtype":"session_state_changed","state":"running"}\n'
       printf '{"type":"assistant","message":{"id":"m1","content":[{"type":"text","text":"pong"}]}}\n'
       printf '{"type":"result","subtype":"success","is_error":false,"result":"pong","total_cost_usd":0.001,"usage":{"input_tokens":1,"output_tokens":1}}\n'
@@ -93,6 +98,10 @@ impl Fixture {
     }
 
     fn with_config(body: &str, tweak: impl FnOnce(&mut ClaudeConfig)) -> (Self, ClaudeDriver) {
+        Self::from_script(&format!("{RECORD_LAUNCH}{body}"), tweak)
+    }
+
+    fn from_script(body: &str, tweak: impl FnOnce(&mut ClaudeConfig)) -> (Self, ClaudeDriver) {
         let dir = tempfile::tempdir().unwrap();
         let binary = write_script(dir.path(), body);
         let mut cfg = ClaudeConfig::with_binary(binary);
@@ -343,6 +352,46 @@ done
             );
         }
     }
+}
+
+#[tokio::test]
+async fn inline_attachment_delivers_prepared_bytes() {
+    let (fixture, driver) = Fixture::from_script(ECHO_LOOP, |_| {});
+    let mut spec = fixture.spec();
+    spec.env.push((
+        "FAKE_ATTACHMENT_FRAME".into(),
+        Some(
+            fixture
+                .dir
+                .path()
+                .join("frame.json")
+                .to_str()
+                .unwrap()
+                .into(),
+        ),
+    ));
+    let (path, input) =
+        inline_attachment::prepared(fixture.dir.path(), spec.session, "colors.gif", true);
+    let (sink, mut stream) = channel(256);
+    let session = driver.open(spec, sink).await.unwrap();
+    let sent = session.start_turn(TurnId::new(), input).await;
+    assert!(
+        path.with_extension("original").exists(),
+        "read boundary was not reached"
+    );
+    sent.unwrap();
+    until(&mut stream, |event| {
+        matches!(event, HarnessEvent::Event(EventKind::TurnEnded { .. }))
+    })
+    .await;
+    let frame: serde_json::Value = serde_json::from_str(&fixture.read("frame.json")).unwrap();
+    assert_eq!(frame["message"]["content"][0]["type"], "image");
+    assert_eq!(
+        frame["message"]["content"][0]["source"]["data"],
+        inline_attachment::ENCODED
+    );
+    session.close(CloseMode::Park).await.unwrap();
+    until(&mut stream, is_exit).await;
 }
 
 #[tokio::test]

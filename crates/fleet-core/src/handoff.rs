@@ -430,11 +430,31 @@ pub struct InputMeta(Option<Box<MetaFields>>);
 struct MetaFields {
     origins: Vec<InputOrigin>,
     echo: Option<ItemId>,
+    copies: Vec<crate::attachment::paths::PreparedAttachment>,
     authored_starts: Vec<Option<usize>>,
     source: Option<crate::source::SentSource>,
 }
 
 impl InputMeta {
+    /// Keeps the daemon's descriptor for delivery; never serialized with a turn.
+    pub fn add_copy(&mut self, copy: crate::attachment::paths::PreparedAttachment) {
+        self.fields().copies.push(copy);
+    }
+
+    /// Finds a prepared copy for this recipient and this content block.
+    #[must_use]
+    pub fn stored_copy(
+        &self,
+        session: crate::SessionId,
+        path: &std::path::Path,
+    ) -> Option<&crate::attachment::paths::PreparedAttachment> {
+        self.0
+            .as_ref()?
+            .copies
+            .iter()
+            .find(|copy| copy.matches(session, path))
+    }
+
     /// Whether a text block is input to the local reference check, not Fleet's delivery text.
     #[must_use]
     pub fn checks_text_references(&self, index: usize) -> bool {

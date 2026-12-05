@@ -22,7 +22,6 @@ use fleet_core::attachment::{
     Attachment, AttachmentKind, MAX_INLINE_IMAGE_BYTES, SNIFF_BYTES, sniff_image,
 };
 use fleet_core::event::{ContentBlock, TurnInput};
-use tokio::io::AsyncReadExt as _;
 
 /// The first line of the attachment block.
 pub const PREAMBLE_HEAD: &str =
@@ -105,44 +104,50 @@ pub const fn inline_candidate(meta: &Attachment) -> bool {
     matches!(meta.kind, AttachmentKind::Image) && meta.size <= MAX_INLINE_IMAGE_BYTES
 }
 
-/// Reads the attached image at `path` for inline delivery.
-///
-/// `Ok(None)` when it should go as a path instead: it is not an
-/// [`inline_candidate`], or the file on disk is not a regular file (a link is
-/// not followed), is larger than [`MAX_INLINE_IMAGE_BYTES`] or is not one of
-/// the four image formats any more. Reading runs on tokio's blocking pool.
+/// Verifies the session's prepared attachment and, if supported, reads its image.
+/// `Ok(None)` permits path delivery of that verified copy only.
 ///
 /// # Errors
 ///
-/// The file cannot be opened or read (it was removed meanwhile).
+/// A missing, foreign, replaced, or unreadable copy refuses the entire delivery.
 pub async fn read_inline_image(
+    session: fleet_core::SessionId,
+    input: &TurnInput,
     path: &str,
     meta: &Attachment,
-) -> std::io::Result<Option<InlineImage>> {
-    if !inline_candidate(meta) {
-        return Ok(None);
-    }
-    let path = Path::new(path);
-    let link = tokio::fs::symlink_metadata(path).await?;
-    if !link.is_file() || link.len() > MAX_INLINE_IMAGE_BYTES {
-        return Ok(None);
-    }
-    let mut bytes = Vec::with_capacity(usize::try_from(link.len()).unwrap_or(0));
-    tokio::fs::File::open(path)
-        .await?
-        .take(MAX_INLINE_IMAGE_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .await?;
-    if bytes.len() as u64 > MAX_INLINE_IMAGE_BYTES {
-        return Ok(None);
-    }
-    let Some(mime) = sniff_image(&bytes[..bytes.len().min(SNIFF_BYTES)]) else {
-        return Ok(None);
+    takes_images: bool,
+) -> Result<Option<InlineImage>, crate::HarnessError> {
+    let refused = || {
+        crate::HarnessError::Unsupported("cannot verify this session's attachment").not_dispatched()
     };
-    let data = tokio::task::spawn_blocking(move || data_encoding::BASE64.encode(&bytes))
-        .await
-        .map_err(std::io::Error::other)?;
-    Ok(Some(InlineImage { mime, data }))
+    let copy = input
+        .meta
+        .stored_copy(session, Path::new(path))
+        .ok_or_else(refused)?
+        .clone();
+    let candidate = takes_images && inline_candidate(meta);
+    tokio::task::spawn_blocking(move || {
+        let size = copy.verified_size()?;
+        if !candidate || size > MAX_INLINE_IMAGE_BYTES {
+            return Ok(None);
+        }
+        let (actual, bytes) = copy.prefix(usize::try_from(size).map_err(std::io::Error::other)?)?;
+        if actual != size {
+            return Err(std::io::Error::other("attachment changed"));
+        }
+        if let Some(mime) = sniff_image(&bytes[..bytes.len().min(SNIFF_BYTES)]) {
+            Ok(Some(InlineImage {
+                mime,
+                data: data_encoding::BASE64.encode(&bytes),
+            }))
+        } else {
+            copy.verified_size()?;
+            Ok(None)
+        }
+    })
+    .await
+    .map_err(|_| refused())?
+    .map_err(|_: std::io::Error| refused())
 }
 
 #[cfg(test)]
@@ -187,15 +192,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_inline_image_requires_its_own_prepared_copy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("sample.png");
+        std::fs::write(&path, b"\x89PNG\r\n\x1a\n").unwrap();
+        assert!(
+            read_inline_image(
+                fleet_core::SessionId::new(),
+                &TurnInput::default(),
+                path.to_str().unwrap(),
+                &meta(AttachmentKind::Image, 8),
+                true
+            )
+            .await
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
     async fn only_small_real_images_go_inline() {
         let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path();
+        let home = tmp.path().canonicalize().unwrap();
+        let owner = fleet_core::SessionId::new();
+        let dir = home.join("attachments").join(owner.to_string());
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut input = TurnInput::default();
+        let bind = |path: &Path| {
+            fleet_core::attachment::paths::PreparedAttachment::bind(
+                &home,
+                owner,
+                path,
+                std::fs::File::open(path).unwrap(),
+            )
+            .unwrap()
+        };
         let png = dir.join("a.png");
         let mut bytes = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
         bytes.extend_from_slice(&[1, 2, 3]);
         std::fs::write(&png, &bytes).unwrap();
+        input.meta.add_copy(bind(&png));
         let path = png.to_str().unwrap();
-        let image = read_inline_image(path, &meta(AttachmentKind::Image, 11))
+        let image = read_inline_image(owner, &input, path, &meta(AttachmentKind::Image, 11), true)
             .await
             .unwrap()
             .unwrap();
@@ -203,15 +240,18 @@ mod tests {
         assert_eq!(image.data, data_encoding::BASE64.encode(&bytes));
         // A file kind, an oversized one, or bytes that are not an image: a path.
         assert_eq!(
-            read_inline_image(path, &meta(AttachmentKind::File, 11))
+            read_inline_image(owner, &input, path, &meta(AttachmentKind::File, 11), true)
                 .await
                 .unwrap(),
             None
         );
         assert_eq!(
             read_inline_image(
+                owner,
+                &input,
                 path,
-                &meta(AttachmentKind::Image, MAX_INLINE_IMAGE_BYTES + 1)
+                &meta(AttachmentKind::Image, MAX_INLINE_IMAGE_BYTES + 1),
+                true
             )
             .await
             .unwrap(),
@@ -219,23 +259,34 @@ mod tests {
         );
         let text = dir.join("b.png");
         std::fs::write(&text, b"not an image").unwrap();
+        input.meta.add_copy(bind(&text));
         assert_eq!(
-            read_inline_image(text.to_str().unwrap(), &meta(AttachmentKind::Image, 12))
-                .await
-                .unwrap(),
+            read_inline_image(
+                owner,
+                &input,
+                text.to_str().unwrap(),
+                &meta(AttachmentKind::Image, 12),
+                true
+            )
+            .await
+            .unwrap(),
             None
         );
         // A link is not followed.
         #[cfg(unix)]
         {
             let link = dir.join("link.png");
-            let _ = std::fs::remove_file(&link);
             std::os::unix::fs::symlink(&png, &link).unwrap();
-            assert_eq!(
-                read_inline_image(link.to_str().unwrap(), &meta(AttachmentKind::Image, 11))
-                    .await
-                    .unwrap(),
-                None
+            assert!(
+                read_inline_image(
+                    owner,
+                    &input,
+                    link.to_str().unwrap(),
+                    &meta(AttachmentKind::Image, 11),
+                    true
+                )
+                .await
+                .is_err()
             );
         }
     }

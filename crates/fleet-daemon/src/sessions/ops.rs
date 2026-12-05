@@ -10,7 +10,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::attachments::Resolved;
+use crate::attachments::{InitialCopies, Resolved};
 use crate::ctx::{Caller, OpenOrigin};
 use crate::reach::{Reach, SendGuard};
 use fleet_core::acp_lifecycle::NativeKey;
@@ -900,20 +900,19 @@ impl Env {
             }
             (input, None)
         };
+        let copies = undo.and_then(InitialCopies::arm);
         let sent = self
             .resume_and_start_inner(
                 claim,
                 session,
-                (input, handoff_deferred),
+                (input, handoff_deferred, copies.clone()),
                 provenance,
                 request,
                 plan,
             )
             .await;
-        if sent.is_err()
-            && let Some(undo) = undo
-        {
-            self.attachments.undo(undo).await;
+        if let Some(copies) = copies {
+            InitialCopies::finish(copies, &self.attachments).await?;
         }
         sent
     }
@@ -922,7 +921,7 @@ impl Env {
         self: &Arc<Self>,
         claim: Claim,
         mut session: Session,
-        (input, handoff_deferred): (TurnInput, bool),
+        (input, handoff_deferred, initial_copies): (TurnInput, bool, Option<Arc<InitialCopies>>),
         provenance: Provenance,
         request: OpenRequest<'_>,
         mut plan: TurnPlan,
@@ -1050,7 +1049,7 @@ impl Env {
         plan.riders.extend(prepared.riders);
         let turn = plan.turn.unwrap_or_default();
         let first = FirstTurnSpec {
-            initial_copies: None,
+            initial_copies,
             turn,
             input: prepared.input,
             preflight_input,
@@ -1717,13 +1716,15 @@ impl Env {
             }
             Some(Slot::Opening) => Err(ServiceError::conflict(format!(
                 "session {id} is starting; cannot {what} yet"
-            ))),
+            ))
+            .not_sent()),
             None => {
-                let session = self.get_session(id).await?;
+                let session = self.get_session(id).await.map_err(ServiceError::not_sent)?;
                 Err(ServiceError::conflict(format!(
                     "session {id} is {}; cannot {what}",
                     kind_of(&session.state)
-                )))
+                ))
+                .not_sent())
             }
         }
     }

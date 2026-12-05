@@ -24,9 +24,16 @@
 //!
 //! Every filesystem step runs on tokio's blocking pool.
 
-use std::fs::{self, File, OpenOptions};
+mod cleanup;
+mod directory;
+
+pub(crate) use directory::Directory;
+use std::ffi::OsString;
+use std::fs::{self, File};
 use std::io::{self, Read as _, Write as _};
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use compact_str::CompactString;
@@ -55,6 +62,7 @@ type ReferenceReceiver = (
     ReferenceScope,
 );
 
+#[derive(Clone)]
 pub(crate) struct ReferenceScope {
     kind: fleet_core::model::HarnessKind,
     owner: Option<fleet_core::WorktreeId>,
@@ -82,7 +90,11 @@ pub struct Attachments {
     /// `$FLEET_HOME`, to refuse fleet's own files.
     home: PathBuf,
     creates: std::sync::Arc<KeyedLocks>,
+    #[cfg(feature = "test-support")]
+    claim_hook: Option<fn(&Path, bool)>,
 }
+
+type SweepSnapshot = Vec<(SessionId, (KeyGuard, cleanup::Folder))>;
 
 /// Input whose attachments were copied, and how to take the copies back if
 /// the turn is refused after all.
@@ -126,12 +138,16 @@ impl InitialCopies {
             .flatten()
     }
 
-    pub(crate) async fn finish(this: std::sync::Arc<Self>, store: &Attachments) {
+    pub(crate) async fn finish(
+        this: std::sync::Arc<Self>,
+        store: &Attachments,
+    ) -> ServiceResult<()> {
         if let Ok(mut last) = std::sync::Arc::try_unwrap(this)
             && let Some(undo) = last.take_unsent()
         {
-            store.undo(undo).await;
+            store.undo(undo).await?;
         }
+        Ok(())
     }
 }
 
@@ -146,9 +162,15 @@ impl Drop for InitialCopies {
 #[derive(Debug)]
 enum Step {
     /// A copy made for the message.
-    Remove(PathBuf),
+    Remove(Directory, OsString, Arc<File>, Directory),
     /// An upload moved out of `staged/`: put it back.
-    Restore { now: PathBuf, was: PathBuf },
+    Restore {
+        dir: Directory,
+        now: OsString,
+        staged: Directory,
+        was: OsString,
+        expected: Arc<File>,
+    },
 }
 
 impl Resolved {
@@ -166,17 +188,21 @@ impl Attachments {
             root: paths.attachments.clone(),
             home: paths.home.clone(),
             creates: std::sync::Arc::default(),
+            #[cfg(feature = "test-support")]
+            claim_hook: None,
         }
+    }
+
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn set_claim_hook(&mut self, hook: fn(&Path, bool)) {
+        self.claim_hook = Some(hook);
     }
 
     /// The folder of `session`'s attachments.
     #[must_use]
     pub fn session_dir(&self, session: SessionId) -> PathBuf {
         self.root.join(session.to_string())
-    }
-
-    fn staged_dir(&self, session: SessionId) -> PathBuf {
-        self.session_dir(session).join(STAGED)
     }
 
     pub(crate) async fn hold_create(&self, session: SessionId) -> KeyGuard {
@@ -232,7 +258,7 @@ impl Attachments {
         }
         let home = self.home.clone();
         tokio::task::spawn_blocking(move || {
-            let bind = |target: PathBuf, literal: bool| -> ServiceResult<Option<PathBuf>> {
+            let bind = |target: PathBuf| -> ServiceResult<Option<PathBuf>> {
                 let target = if target.is_absolute() {
                     target
                 } else {
@@ -242,16 +268,10 @@ impl Attachments {
                         .ok_or_else(refused_reference)?;
                     scope.cwd.join(target)
                 };
-                let real = match target.canonicalize() {
-                    Ok(real) => real,
-                    Err(error) if literal && unresolved_name(&error) => return Ok(None),
-                    Err(_) => return Err(refused_reference()),
-                };
-                check_target(&real, &home, |real| match &receiver {
+                check_target(&target, &home, |real| match &receiver {
                     Some((index, scope)) => index.reference_checkout(real, scope.owner, &scope.cwd),
                     None => Ok(None),
-                })?;
-                Ok(Some(real))
+                })
             };
             let mut bound = Vec::new();
             for (index, body_start, mut block) in targets {
@@ -279,7 +299,7 @@ impl Attachments {
                             } else {
                                 continue;
                             };
-                            if let Some(path) = bind(name.into(), true)? {
+                            if let Some(path) = bind(name.into())? {
                                 let path = path.to_str().ok_or_else(refused_reference)?;
                                 if compact && (path.chars().any(char::is_control) || path.trim_end() != path) {
                                     return Err(ServiceError::invalid("native compaction cannot represent the checked file location exactly; use a different file location"));
@@ -302,14 +322,11 @@ impl Attachments {
                         }
                     }
                     ContentBlock::Resource { uri, .. } => {
-                        let path = bind(
-                            reference_path(
-                                uri,
-                                kind,
-                                receiver.as_ref().map(|(_, scope)| scope.cwd.as_path()),
-                            )?,
-                            false,
-                        )?
+                        let path = bind(reference_path(
+                            uri,
+                            kind,
+                            receiver.as_ref().map(|(_, scope)| scope.cwd.as_path()),
+                        )?)?
                         .ok_or_else(refused_reference)?;
                         *uri = if matches!(kind, HarnessKind::Claude | HarnessKind::Codex) {
                             format!("file://{}", path.to_str().ok_or_else(refused_reference)?)
@@ -337,8 +354,8 @@ impl Attachments {
         receiver: Option<ReferenceReceiver>,
     ) -> ServiceResult<Resolved> {
         refuse_forged(&input)?;
-        self.reference_blocks(&input, receiver, false).await?;
         if input.attachments.is_empty() {
+            self.reference_blocks(&input, receiver, false).await?;
             return Ok(Resolved {
                 input,
                 undo: Undo::default(),
@@ -350,6 +367,11 @@ impl Attachments {
                 input.attachments.len()
             )));
         }
+        self.reference_blocks(&input, receiver.clone(), false)
+            .await?;
+        if let Some((index, _)) = &receiver {
+            index.wait_for_reference_index().await?;
+        }
         let requests = std::mem::take(&mut input.attachments);
         let this = self.clone();
         let (mut input, blocks, undo) = tokio::task::spawn_blocking(move || {
@@ -357,10 +379,17 @@ impl Attachments {
             if requests.is_empty() {
                 return Ok((input, Vec::new(), undo));
             }
-            match this.copy_in(session, &requests, &mut undo, hide_diagnostics) {
+            match this.copy_in(
+                session,
+                &requests,
+                &mut input.meta,
+                &mut undo,
+                hide_diagnostics,
+                receiver.as_ref(),
+            ) {
                 Ok(blocks) => Ok((input, blocks, undo)),
                 Err(e) => {
-                    undo.apply();
+                    undo.apply()?;
                     Err(e)
                 }
             }
@@ -379,19 +408,26 @@ impl Attachments {
 
     /// Reverses a [`Resolved`] whose turn was refused: copies are removed and
     /// uploads go back to `staged/`, so the person can send again.
-    pub async fn undo(&self, undo: Undo) {
+    ///
+    /// # Errors
+    /// Reports a conflict if an entry could not be returned to its prior state.
+    pub async fn undo(&self, undo: Undo) -> ServiceResult<()> {
         if undo.0.is_empty() {
-            return;
+            return Ok(());
         }
-        let _ = tokio::task::spawn_blocking(move || undo.apply()).await;
+        tokio::task::spawn_blocking(move || undo.apply())
+            .await
+            .map_err(|_| ServiceError::internal("could not finish attachment rollback"))?
     }
 
     fn copy_in(
         &self,
         session: SessionId,
         requests: &[AttachmentRequest],
+        delivery: &mut fleet_core::handoff::InputMeta,
         undo: &mut Undo,
         hide_diagnostics: bool,
+        receiver: Option<&ReferenceReceiver>,
     ) -> ServiceResult<Vec<ContentBlock>> {
         let io_failure = |action, error: &std::io::Error| {
             if let Some(reason) = filesystem_refusal(error) {
@@ -402,17 +438,15 @@ impl Attachments {
                 internal(action, error)
             }
         };
-        let dir = self.session_dir(session);
-        create_private_dir(&dir).map_err(|e| io_failure("create the attachments folder", &e))?;
-        let dir =
-            fs::canonicalize(&dir).map_err(|e| io_failure("open the attachments folder", &e))?;
-        if dir.to_str().is_none_or(|d| d.contains(['\n', '\r'])) {
+        let dir = Directory::session(&self.home, session)
+            .map_err(|e| io_failure("open the attachments folder", &e))?;
+        if dir.path.to_str().is_none_or(|d| d.contains(['\n', '\r'])) {
             // The path goes into prompts one per line.
             return Err(ServiceError::internal(
                 "the data root's path cannot be given to an agent",
             ));
         }
-        let staged = dir.join(STAGED);
+        let staged = dir.path.join(STAGED);
         let home = fs::canonicalize(&self.home).unwrap_or_else(|_| self.home.clone());
         let mut total = 0u64;
         let mut blocks = Vec::with_capacity(requests.len());
@@ -421,6 +455,12 @@ impl Attachments {
             let read_failure = |error: std::io::Error| {
                 if let Some(reason) = filesystem_refusal(&error) {
                     reason
+                } else if error.kind() == io::ErrorKind::ResourceBusy {
+                    ServiceError::conflict(error.to_string())
+                } else if error.kind() == io::ErrorKind::PermissionDenied {
+                    ServiceError::invalid(
+                        "cannot attach: files in fleet's data folder or a protected store cannot be attached",
+                    )
                 } else if hide_diagnostics {
                     ServiceError::invalid(
                         "an attachment could not be read; check its file and retry",
@@ -434,18 +474,34 @@ impl Attachments {
                     "cannot attach {shown}: the path must be absolute"
                 )));
             }
-            let real = fs::canonicalize(&request.path).map_err(read_failure)?;
-            let meta = fs::metadata(&real).map_err(read_failure)?;
-            if meta.is_dir() {
-                return Err(ServiceError::invalid(format!(
-                    "cannot attach {shown}: it is a folder; attach the files in it"
-                )));
+            let location = fleet_core::attachment::paths::SourceLocation::resolve(&request.path)
+                .map_err(|_| read_failure(io::ErrorKind::PermissionDenied.into()))?;
+            if let Some((index, scope)) = receiver {
+                index.reference_checkout(location.path(), scope.owner, &scope.cwd)?;
             }
-            if !meta.is_file() {
-                return Err(ServiceError::invalid(format!(
-                    "cannot attach {shown}: it is not a regular file"
-                )));
+            let real = location.attachment(&home, session).map_err(read_failure)?;
+            let leaf = real.file_name();
+            let staging = (real.parent() == Some(staged.as_path()))
+                .then(|| dir.child(STAGED))
+                .transpose()
+                .map_err(read_failure)?;
+            let owned = staging
+                .as_ref()
+                .or_else(|| (real.parent() == Some(&dir.path)).then_some(&dir));
+            let source = match owned {
+                Some(parent) => parent.entry(leaf.ok_or_else(refused_reference)?),
+                None => fleet_core::attachment::paths::open_regular(&real),
             }
+            .map_err(|error| {
+                if error.kind() == io::ErrorKind::IsADirectory {
+                    ServiceError::invalid(format!(
+                        "cannot attach {shown}: it is a folder; attach the files in it"
+                    ))
+                } else {
+                    read_failure(error)
+                }
+            })?;
+            let meta = source.metadata().map_err(read_failure)?;
             if meta.len() > MAX_FILE_BYTES {
                 return Err(ServiceError::invalid(format!(
                     "cannot attach {shown}: it is {}; a file can be at most {}",
@@ -463,35 +519,57 @@ impl Attachments {
             let file_name = real
                 .file_name()
                 .map_or_else(|| "attachment".into(), |n| n.to_string_lossy().into_owned());
-            let stored = if real.parent() == Some(staged.as_path()) {
+            let (stored, file) = if let Some(staged) = staging {
                 // An upload: move it beside the sent ones.
-                let to = free_name(&dir, &file_name);
-                move_file(&real, &to).map_err(|e| io_failure("move an uploaded attachment", &e))?;
+                let was = leaf.ok_or_else(refused_reference)?;
+                #[cfg(feature = "test-support")]
+                let staged = {
+                    let mut staged = staged;
+                    staged.claim_hook = self.claim_hook;
+                    staged
+                };
+                let source = Arc::new(source);
+                let (to, ()) = staged
+                    .with_claim(was, &source, &dir, |entry| {
+                        with_free_name(&file_name, |name| entry.move_to(&dir, name.as_ref()))
+                    })
+                    .map_err(|error| match error.kind() {
+                        io::ErrorKind::AlreadyExists => ServiceError::conflict(error.to_string()),
+                        _ => read_failure(error),
+                    })?;
                 undo.0.push(Step::Restore {
+                    dir: dir.clone(),
                     now: to.clone(),
-                    was: real,
+                    staged,
+                    was: was.into(),
+                    expected: Arc::clone(&source),
                 });
-                to
-            } else if real.parent() == Some(dir.as_path()) {
+                (dir.path.join(to), source)
+            } else if real.parent() == Some(dir.path.as_path()) {
                 // Already this session's (sent before): attach it again.
-                real
-            } else if real.starts_with(&home) {
-                return Err(ServiceError::invalid(format!(
-                    "cannot attach {shown}: files in fleet's data folder cannot be attached"
-                )));
+                (real, Arc::new(source))
             } else {
-                let source = fleet_core::attachment::paths::open_attachment(&request.path, &home)
-                    .map_err(read_failure)?;
-                let to = copy_file(source, &dir, &file_name).map_err(read_failure)?;
-                undo.0.push(Step::Remove(to.clone()));
-                to
+                let (to, file, workspace) =
+                    copy_file(source, &dir, &file_name).map_err(read_failure)?;
+                let file = Arc::new(file);
+                undo.0.push(Step::Remove(
+                    dir.clone(),
+                    to.clone(),
+                    Arc::clone(&file),
+                    workspace,
+                ));
+                (dir.path.join(to), file)
             };
             let name = match &request.name {
                 Some(name) => display_name(name)?,
                 None => CompactString::from(file_name),
             };
-            let (size, head) =
-                size_and_head(&stored).map_err(|e| io_failure("read an attachment", &e))?;
+            let copy = fleet_core::attachment::paths::PreparedAttachment::bind(
+                &home, session, &stored, file,
+            )
+            .map_err(read_failure)?;
+            let (size, head) = copy.prefix(SNIFF_BYTES).map_err(read_failure)?;
+            delivery.add_copy(copy);
             let (kind, mime) = classify(&name, &head);
             let path = stored
                 .to_str()
@@ -535,26 +613,26 @@ impl Attachments {
                 Size(MAX_STAGED_BYTES as u64)
             )));
         }
-        let dir = self.staged_dir(session);
+        let home = self.home.clone();
         tokio::task::spawn_blocking(move || {
-            create_private_dir(&dir).map_err(|e| internal("create the uploads folder", &e))?;
-            let waiting = fs::read_dir(&dir)
-                .map_err(|e| internal("list the uploads folder", &e))?
-                .count();
+            let parent = Directory::session(&home, session).map_err(|e| internal("create the uploads folder", &e))?;
+            let dir = parent.child(STAGED).map_err(|e| internal("create the uploads folder", &e))?;
+            let waiting = dir.count().map_err(|e| internal("list the uploads folder", &e))?;
             if waiting >= MAX_STAGED_PER_SESSION {
                 return Err(ServiceError::conflict(format!(
                     "{waiting} uploads are waiting to be sent in this session; send or remove some first"
                 )));
             }
-            let (path, mut file) = create_free(&dir, &disk_name(&name))
+            let (leaf, mut file) = with_free_name(&name, |name| dir.create(name))
                 .map_err(|e| internal("store an upload", &e))?;
             if let Err(e) = file.write_all(&data).and_then(|()| file.sync_all()) {
-                let _ = fs::remove_file(&path);
+                dir.with_claim(&leaf, &file, &parent, directory::Claim::discard)
+                    .map_err(|_| rollback_conflict())?;
                 return Err(internal("store an upload", &e));
             }
             let (kind, mime) = classify(&name, &data[..data.len().min(SNIFF_BYTES)]);
             Ok(StagedAttachment {
-                path,
+                path: dir.path.join(leaf),
                 attachment: Attachment {
                     name,
                     kind,
@@ -569,27 +647,69 @@ impl Attachments {
 
     /// Removes `session`'s uploads that were never sent (it stopped).
     pub async fn discard_staged(&self, session: SessionId) {
-        let dir = self.staged_dir(session);
-        let _ = tokio::task::spawn_blocking(move || remove_dir(&dir)).await;
+        let store = self.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            cleanup_ok(
+                store
+                    .cleanup_root()
+                    .and_then(|root| root.folder(session)?.stop()),
+            )
+        })
+        .await;
+    }
+
+    fn cleanup_root(&self) -> io::Result<Arc<cleanup::Root>> {
+        let root = cleanup::Root::open(&self.home)?;
+        #[cfg(feature = "test-support")]
+        let root = {
+            let mut root = root;
+            root.dir.claim_hook = self.claim_hook;
+            root
+        };
+        Ok(Arc::new(root))
     }
 
     /// Pins listed folders not in use by a create until the sweep finishes.
-    pub(crate) async fn sweep_snapshot(&self) -> Vec<(SessionId, KeyGuard)> {
-        let root = self.root.clone();
+    pub(crate) async fn sweep_snapshot(&self) -> SweepSnapshot {
+        let store = self.clone();
         let creates = self.creates.clone();
         tokio::task::spawn_blocking(move || {
-            fs::read_dir(&root)
-                .map(|entries| {
-                    entries
-                        .flatten()
-                        .filter_map(|e| e.file_name().to_string_lossy().parse().ok())
-                        .filter_map(|id: SessionId| Some((id, creates.try_lock(id.to_string())?)))
-                        .collect()
-                })
+            let Ok(root) = store.cleanup_root() else {
+                return Vec::new();
+            };
+            root.dir
+                .entries()
                 .unwrap_or_default()
+                .into_iter()
+                .filter_map(|(name, ino)| {
+                    let id: SessionId = name.to_str()?.parse().ok()?;
+                    let key = id.to_string();
+                    if name != key.as_str() {
+                        return None;
+                    }
+                    let reservation = creates.try_lock(key)?;
+                    let folder = root.folder(id).ok()?;
+                    (folder.dir.fd.metadata().ok()?.ino() == ino)
+                        .then_some((id, (reservation, folder)))
+                })
+                .collect()
         })
         .await
         .unwrap_or_default()
+    }
+
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub async fn sweep_for_test(
+        &self,
+        creating: Option<SessionId>,
+        keep: impl Fn(SessionId) -> bool + Send + 'static,
+    ) -> usize {
+        let _reservation = match creating {
+            Some(id) => Some(self.hold_create(id).await),
+            None => None,
+        };
+        self.sweep(self.sweep_snapshot().await, keep).await
     }
 
     /// Removes the folders of sessions `keep` says are gone (the session row
@@ -597,63 +717,56 @@ impl Attachments {
     /// [`STAGED_MAX_AGE`] everywhere. Returns how many folders went.
     ///
     /// `keep` is asked once per session folder, on a blocking thread.
-    pub(crate) async fn sweep<F>(&self, folders: Vec<(SessionId, KeyGuard)>, keep: F) -> usize
+    pub(crate) async fn sweep<F>(&self, folders: SweepSnapshot, keep: F) -> usize
     where
         F: Fn(SessionId) -> bool + Send + 'static,
     {
-        let root = self.root.clone();
-        tokio::task::spawn_blocking(move || sweep_blocking(&root, folders, &keep))
-            .await
-            .unwrap_or(0)
-    }
-}
-
-fn sweep_blocking(
-    root: &Path,
-    folders: Vec<(SessionId, KeyGuard)>,
-    keep: &dyn Fn(SessionId) -> bool,
-) -> usize {
-    let now = SystemTime::now();
-    let mut removed = 0;
-    for (session, _reservation) in folders {
-        let dir = root.join(session.to_string());
-        if !keep(session) {
-            if remove_dir(&dir) {
-                removed += 1;
+        tokio::task::spawn_blocking(move || {
+            let cutoff = SystemTime::now().checked_sub(STAGED_MAX_AGE);
+            let mut removed = 0;
+            for (id, (_reservation, folder)) in folders {
+                if keep(id) {
+                    if let Some(before) = cutoff {
+                        cleanup_ok(folder.expire(before));
+                    }
+                } else if cleanup_ok(folder.discard()) {
+                    removed += 1;
+                }
             }
-            continue;
-        }
-        let Ok(staged) = fs::read_dir(dir.join(STAGED)) else {
-            continue;
-        };
-        for upload in staged.flatten() {
-            let old = upload
-                .metadata()
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|t| now.duration_since(t).ok())
-                .is_some_and(|age| age > STAGED_MAX_AGE);
-            if old {
-                let _ = fs::remove_file(upload.path());
-            }
-        }
+            removed
+        })
+        .await
+        .unwrap_or(0)
     }
-    removed
 }
 
 impl Undo {
-    fn apply(self) {
+    fn apply(self) -> ServiceResult<()> {
+        let mut result = Ok(());
         for step in self.0.into_iter().rev() {
-            match step {
-                Step::Remove(path) => {
-                    let _ = fs::remove_file(path);
+            let applied = match step {
+                Step::Remove(dir, name, file, workspace) => {
+                    dir.claim_in(&name, &file, workspace, directory::Claim::discard)
                 }
-                Step::Restore { now, was } => {
-                    let _ = move_file(&now, &was);
-                }
+                Step::Restore {
+                    dir,
+                    now,
+                    staged,
+                    was,
+                    expected,
+                } => dir.with_claim(&now, &expected, &dir, |entry| entry.move_to(&staged, &was)),
+            };
+            if let Err(error) = applied {
+                tracing::warn!(kind = ?error.kind(), "attachment rollback did not finish");
+                result = Err(rollback_conflict());
             }
         }
+        result
     }
+}
+
+fn rollback_conflict() -> ServiceError {
+    ServiceError::conflict("attachment rollback could not finish; check the files before retrying")
 }
 
 /// Refuses input whose content already carries attachment metadata: only
@@ -692,16 +805,20 @@ fn local_reference(block: &ContentBlock, claude_text: bool) -> Option<&str> {
     else {
         return None;
     };
-    uri.trim_start()
-        .get(..5)
-        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("file:"))
-        .then_some(uri)
+    let local = match url::Url::parse(uri) {
+        Ok(url) => url.scheme() == "file",
+        Err(url::ParseError::RelativeUrlWithoutBase) => true,
+        Err(_) => uri
+            .trim_start()
+            .get(..5)
+            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("file:")),
+    };
+    local.then_some(uri)
 }
 
 pub(crate) fn is_local_reference(block: &ContentBlock) -> bool {
     local_reference(block, true).is_some()
         || matches!(block, ContentBlock::Text { text } if text.contains('@') || text.contains("file://"))
-        || matches!(block, ContentBlock::Resource { uri, attachment: None } if matches!(url::Url::parse(uri), Err(url::ParseError::RelativeUrlWithoutBase)))
 }
 
 fn refused_reference() -> ServiceError {
@@ -719,25 +836,9 @@ fn check_reference_for(
     if !target.is_absolute() {
         return Err(refused_reference());
     }
-    check_target(
-        &target.canonicalize().map_err(|_| refused_reference())?,
-        fleet_home,
-        checkout,
-    )
-}
-
-fn unresolved_name(error: &io::Error) -> bool {
-    #[cfg(unix)]
-    if error.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) {
-        return true;
-    }
-    matches!(
-        error.kind(),
-        io::ErrorKind::NotFound
-            | io::ErrorKind::NotADirectory
-            | io::ErrorKind::InvalidInput
-            | io::ErrorKind::InvalidFilename
-    )
+    check_target(&target, fleet_home, checkout)?
+        .map(|_| ())
+        .ok_or_else(refused_reference)
 }
 
 fn reference_path(
@@ -779,15 +880,13 @@ fn check_target(
     real: &Path,
     fleet_home: &Path,
     checkout: impl FnOnce(&Path) -> ServiceResult<Option<PathBuf>>,
-) -> ServiceResult<()> {
-    let allowed = checkout(real)?;
-    if fleet_core::attachment::paths::checked_reference(real, fleet_home, allowed.as_deref())
-        .map_err(|error| filesystem_refusal(&error).unwrap_or_else(refused_reference))?
-        != real
-    {
-        return Err(refused_reference());
-    }
-    Ok(())
+) -> ServiceResult<Option<PathBuf>> {
+    let location = fleet_core::attachment::paths::SourceLocation::resolve(real)
+        .map_err(|_| refused_reference())?;
+    let allowed = checkout(location.path())?;
+    location
+        .reference(fleet_home, allowed.as_deref())
+        .map_err(|error| filesystem_refusal(&error).unwrap_or_else(refused_reference))
 }
 
 fn filesystem_refusal(error: &io::Error) -> Option<ServiceError> {
@@ -813,29 +912,12 @@ fn internal(what: &str, e: &io::Error) -> ServiceError {
     ServiceError::internal(format!("could not {what}: {e}"))
 }
 
-/// Creates `dir` and its missing parents with mode 0700.
-fn create_private_dir(dir: &Path) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt as _;
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)
-    }
-    #[cfg(not(unix))]
-    {
-        fs::create_dir_all(dir)
-    }
-}
-
-/// Removes a folder and everything in it; whether it is gone.
-fn remove_dir(dir: &Path) -> bool {
-    match fs::remove_dir_all(dir) {
+fn cleanup_ok(result: io::Result<()>) -> bool {
+    match result {
         Ok(()) => true,
         Err(e) if e.kind() == io::ErrorKind::NotFound => false,
         Err(e) => {
-            tracing::warn!(dir = %dir.display(), error = %e, "could not remove attachments");
+            tracing::warn!(kind = ?e.kind(), "could not remove attachments");
             false
         }
     }
@@ -852,23 +934,17 @@ fn candidate(name: &str, n: u32) -> String {
     }
 }
 
-/// Creates a new file for `name` (made safe with [`disk_name`]) in `dir`,
-/// never replacing one: the first free of `name`, `name-2`, ... (mode 0600).
-fn create_free(dir: &Path, name: &str) -> io::Result<(PathBuf, File)> {
+fn with_free_name<T>(
+    name: &str,
+    mut reserve: impl FnMut(&str) -> io::Result<T>,
+) -> io::Result<(OsString, T)> {
     let name = disk_name(name);
     for n in 1..=MAX_SUFFIX {
-        let path = dir.join(candidate(&name, n));
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            options.mode(0o600);
-        }
-        match options.open(&path) {
-            Ok(file) => return Ok((path, file)),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e),
+        let leaf = candidate(&name, n);
+        match reserve(&leaf) {
+            Ok(value) => return Ok((leaf.into(), value)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
         }
     }
     Err(io::Error::new(
@@ -877,58 +953,97 @@ fn create_free(dir: &Path, name: &str) -> io::Result<(PathBuf, File)> {
     ))
 }
 
-/// A free path for `name` in `dir` (see [`create_free`]), not created.
-fn free_name(dir: &Path, name: &str) -> PathBuf {
-    let name = disk_name(name);
-    (1..=MAX_SUFFIX)
-        .map(|n| dir.join(candidate(&name, n)))
-        .find(|p| !p.exists())
-        .unwrap_or_else(|| dir.join(candidate(&name, MAX_SUFFIX + 1)))
-}
-
-/// Moves `from` to `to` without replacing a file at `to`.
-fn move_file(from: &Path, to: &Path) -> io::Result<()> {
-    fs::hard_link(from, to)?;
-    fs::remove_file(from)
-}
-
 /// Copies the open source (already checked to be a regular file within the limit)
 /// into `dir` under a safe free name. At most [`MAX_FILE_BYTES`] are copied:
 /// a file that grew past it meanwhile is refused.
-fn copy_file(mut source: File, dir: &Path, name: &str) -> io::Result<PathBuf> {
-    let (path, mut dest) = create_free(dir, name)?;
+fn copy_file(
+    mut source: File,
+    dir: &Directory,
+    name: &str,
+) -> io::Result<(OsString, File, Directory)> {
+    let (entry, mut dest) = directory::Claim::create(dir)?;
     let copied = io::copy(&mut (&mut source).take(MAX_FILE_BYTES + 1), &mut dest)
         .and_then(|n| dest.sync_all().map(|()| n));
-    match copied {
-        Ok(n) if n <= MAX_FILE_BYTES => Ok(path),
-        Ok(_) => {
-            let _ = fs::remove_file(&path);
-            Err(io::Error::other(format!(
-                "it grew past {} while it was copied",
-                Size(MAX_FILE_BYTES)
-            )))
+    let error = match copied {
+        Ok(n) if n <= MAX_FILE_BYTES => {
+            match with_free_name(name, |name| entry.move_to(dir, name.as_ref())) {
+                Ok((leaf, ())) => return Ok((leaf, dest, entry.into_workspace())),
+                Err(error) => error,
+            }
         }
-        Err(e) => {
-            let _ = fs::remove_file(&path);
-            Err(e)
-        }
-    }
-}
-
-/// The size of the file at `path` and its first bytes.
-fn size_and_head(path: &Path) -> io::Result<(u64, Vec<u8>)> {
-    let mut file = fleet_core::attachment::paths::open_regular(path)?;
-    let size = file.metadata()?.len();
-    let mut head = Vec::with_capacity(SNIFF_BYTES);
-    (&mut file)
-        .take(SNIFF_BYTES as u64)
-        .read_to_end(&mut head)?;
-    Ok((size, head))
+        Ok(_) => io::Error::other(format!(
+            "it grew past {} while it was copied",
+            Size(MAX_FILE_BYTES)
+        )),
+        Err(e) => e,
+    };
+    entry.discard()?;
+    Err(error)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_session_attachment_requires_its_own_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Attachments::new(&Paths::new(tmp.path()));
+        let owner = SessionId::new();
+        let other = store.session_dir(SessionId::new());
+        fs::create_dir_all(&other).unwrap();
+        std::os::unix::fs::symlink(&other, store.session_dir(owner)).unwrap();
+        let note = other.join("note");
+        fs::write(&note, b"fixture").unwrap();
+        let input = TurnInput::text("note").with_attachments(vec![AttachmentRequest::new(note)]);
+        assert!(store.resolve(owner, input).await.is_err());
+        assert!(store.stage(owner, "note".into(), vec![1]).await.is_err());
+        assert!(!other.join(STAGED).exists());
+    }
+
+    #[tokio::test]
+    async fn private_attachment_diagnostics_do_not_depend_on_metadata() {
+        let base = tempfile::tempdir().unwrap();
+        let store = Attachments::new(&Paths::new(base.path()));
+        let session = SessionId::new();
+        let private = base.path().join("fixture-private");
+        let send = || {
+            store.resolve(
+                session,
+                TurnInput::text("note").with_attachments(vec![AttachmentRequest::new(&private)]),
+            )
+        };
+        let missing = send().await.unwrap_err().message;
+        fs::write(&private, b"sample").unwrap();
+        let regular = send().await.unwrap_err().message;
+        assert_eq!(regular, missing);
+        assert!(!regular.contains("fixture-private"));
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&private)
+            .unwrap()
+            .set_len(MAX_FILE_BYTES + 1)
+            .unwrap();
+        assert_eq!(send().await.unwrap_err().message, regular);
+        fs::rename(&private, base.path().join("large")).unwrap();
+        fs::create_dir(&private).unwrap();
+        assert_eq!(send().await.unwrap_err().message, regular);
+    }
+
+    #[test]
+    fn attachment_cleanup_logs_only_the_error_kind() {
+        let base = tempfile::tempdir().unwrap();
+        let name = "private-cleanup-fixture";
+        let path = base.path().join(name);
+        fs::write(&path, b"sample").unwrap();
+        let logs = crate::secrets::log_capture::logs();
+        let parent = Directory::home(base.path()).unwrap();
+        assert!(!cleanup_ok(parent.existing(name.as_ref()).map(|_| ())));
+        let text = logs.text();
+        assert!(text.contains("could not remove attachments"));
+        assert!(!text.contains(name));
+    }
 
     #[test]
     fn reference_interpretation_matches_the_adapter() {
@@ -948,6 +1063,13 @@ mod tests {
         fs::write(dir.path().join("notes here"), b"synthetic").unwrap();
         let uri = format!("file://{}/notes%20here", dir.path().display());
         check_reference_for(&uri, &home, Acp, |_| Ok(None)).unwrap();
+        let normalized = uri.replacen("file:", "fi\tle:", 1);
+        assert_eq!(url::Url::parse(&normalized), url::Url::parse(&uri));
+        assert!(is_local_reference(&ContentBlock::resource(&normalized)));
+        check_reference_for(&normalized, &home, Acp, |_| Ok(None)).unwrap();
+        assert!(!is_local_reference(&ContentBlock::resource(
+            "https://example.org/note"
+        )));
     }
 
     #[test]
@@ -976,8 +1098,8 @@ mod tests {
         let first = SessionId::new();
         let orphan = SessionId::new();
         let _first = store.hold_create(first).await;
-        fs::create_dir_all(store.session_dir(first)).unwrap();
-        fs::create_dir_all(store.session_dir(orphan)).unwrap();
+        Directory::session(base.path(), first).unwrap();
+        Directory::session(base.path(), orphan).unwrap();
         let snapshot = store.sweep_snapshot().await;
         assert_eq!(
             snapshot.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
@@ -1008,7 +1130,7 @@ mod tests {
         let session = SessionId::new();
         let writing = store.hold_create(session).await;
         let folder = store.session_dir(session);
-        fs::create_dir_all(&folder).unwrap();
+        Directory::session(base.path(), session).unwrap();
         let copy = folder.join("note");
         fs::write(&copy, b"fixture").unwrap();
         let snapshot = store.sweep_snapshot().await;
@@ -1023,14 +1145,11 @@ mod tests {
     #[test]
     fn free_names_never_replace_a_file() {
         let dir = tempfile::tempdir().unwrap();
-        let (first, _) = create_free(dir.path(), "Shot 1.png").unwrap();
-        let (second, _) = create_free(dir.path(), "Shot 1.png").unwrap();
-        assert_eq!(first.file_name().unwrap(), "shot-1.png");
-        assert_eq!(second.file_name().unwrap(), "shot-1-2.png");
-        assert_eq!(
-            free_name(dir.path(), "shot 1.png").file_name().unwrap(),
-            "shot-1-3.png"
-        );
+        let directory = Directory::session(dir.path(), SessionId::new()).unwrap();
+        for expected in ["shot-1.png", "shot-1-2.png", "shot-1-3.png"] {
+            let (name, _) = with_free_name("Shot 1.png", |name| directory.create(name)).unwrap();
+            assert_eq!(name, expected);
+        }
     }
 
     #[test]

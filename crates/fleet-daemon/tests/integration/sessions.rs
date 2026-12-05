@@ -3610,6 +3610,7 @@ async fn memory_of_1000_live_idle_sessions() {
 
 #[derive(Debug, Default)]
 struct Probe {
+    attachments: bool,
     mcp_http: bool,
     opened_forks: std::sync::Mutex<Vec<(SessionId, NativeRef, fleet_harness::ResumeMode)>>,
     acp: bool,
@@ -3858,6 +3859,7 @@ impl HarnessDriver for ProbeDriver {
         Capabilities {
             resume: self.resume,
             steer_mid_turn: self.probe.steer_supported.load(Ordering::Relaxed),
+            attachments: self.probe.attachments,
             fork: self.probe.fork_supported.load(Ordering::Relaxed),
             mcp_http: self.probe.mcp_http,
             interrupt: true,
@@ -13248,6 +13250,57 @@ async fn acp_stop_during_park_takes_the_cold_stop_without_upgrading_park() {
     );
     assert_eq!(probe.closes.load(Ordering::Relaxed), 2);
     rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn promotion_contract_closing_steer() {
+    let gate = Arc::new(Gate::new());
+    let probe = Arc::new(Probe {
+        attachments: true,
+        accepted_close_gate: Some(Arc::clone(&gate)),
+        ..Probe::default()
+    });
+    let drivers = DriverRegistry::new().with(Arc::new(ProbeDriver {
+        probe,
+        resume: true,
+        kind: HarnessKind::Acp,
+    }));
+    let rig = rig_with(limits(8, 4), drivers).await;
+    let mut request = rig.req(Some("synthetic"), None);
+    request.harness.kind = HarnessKind::Acp;
+    let ctx = RequestCtx::internal();
+    let id = rig.kernel.sessions.create(&ctx, request).await.unwrap().id;
+    let staged = rig
+        .kernel
+        .attachments
+        .stage(id, "note".into(), b"original".to_vec())
+        .await
+        .unwrap();
+    let stop = rig.kernel.sessions.park(id);
+    tokio::pin!(stop);
+    tokio::select! {
+        result = &mut stop => panic!("park finished before settlement: {result:?}"),
+        result = tokio::time::timeout(WAIT, gate.entered.acquire()) => result.unwrap().unwrap().forget(),
+    }
+    let input = TurnInput::text("note")
+        .with_attachments([fleet_core::attachment::AttachmentRequest::new(&staged.path)]);
+    let error = rig
+        .kernel
+        .handle(
+            &ctx,
+            RequestBody::Steer {
+                session: id,
+                input,
+                source_label: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    gate.release.add_permits(1);
+    stop.await.unwrap();
+    assert_eq!(error.code, ErrorCode::Conflict);
+    assert!(error.message.contains("closing"), "{error:?}");
+    assert_eq!(std::fs::read(staged.path).unwrap(), b"original");
 }
 
 #[tokio::test]

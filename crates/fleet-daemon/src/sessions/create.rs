@@ -1364,7 +1364,7 @@ impl Env {
             complete.await
         };
         if let Some(copies) = initial_copies {
-            crate::attachments::InitialCopies::finish(copies, &self.attachments).await;
+            crate::attachments::InitialCopies::finish(copies, &self.attachments).await?;
         }
         drop(attachment_hold);
         result

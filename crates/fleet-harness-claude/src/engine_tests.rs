@@ -664,13 +664,18 @@ async fn attachments_reach_the_cli_and_the_transcript_keeps_their_metadata() {
     use fleet_core::event::ContentBlock;
 
     let dir = tempfile::tempdir().unwrap();
-    let png = dir.path().join("screenshot-1.png");
+    let mut r = rig(RigOptions::default());
+    let owner = r.shared.session;
+    let home = dir.path().canonicalize().unwrap();
+    let folder = home.join("attachments").join(owner.to_string());
+    std::fs::create_dir_all(&folder).unwrap();
+    let png = folder.join("screenshot-1.png");
     std::fs::write(
         &png,
         [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3],
     )
     .unwrap();
-    let log = dir.path().join("build.log");
+    let log = folder.join("build.log");
     std::fs::write(&log, b"error: linker failed").unwrap();
     let (png, log) = (png.to_str().unwrap(), log.to_str().unwrap());
     let blocks = vec![
@@ -696,11 +701,25 @@ async fn attachments_reach_the_cli_and_the_transcript_keeps_their_metadata() {
             },
         ),
     ];
-    let mut r = rig(RigOptions::default());
-    r.session
-        .start_turn(TurnId::new(), TurnInput::blocks(blocks.clone()))
-        .await
-        .unwrap();
+    let mut input = TurnInput::blocks(blocks.clone());
+    assert!(
+        r.session
+            .start_turn(TurnId::new(), input.clone())
+            .await
+            .is_err()
+    );
+    for path in [png, log] {
+        input.meta.add_copy(
+            fleet_core::attachment::paths::PreparedAttachment::bind(
+                &home,
+                owner,
+                path.as_ref(),
+                std::fs::File::open(path).unwrap(),
+            )
+            .unwrap(),
+        );
+    }
+    r.session.start_turn(TurnId::new(), input).await.unwrap();
     let line = r.cli.recv().await;
     assert_eq!(
         line["message"]["content"],
@@ -837,22 +856,36 @@ async fn an_attachment_with_an_at_token_is_never_silently_omitted() {
     use fleet_core::event::ContentBlock;
 
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("copy@home").join("note.txt");
-    std::fs::create_dir(path.parent().unwrap()).unwrap();
-    std::fs::write(&path, b"example").unwrap();
-    let path = path.to_str().unwrap();
-    let mut input = TurnInput::text("check the note");
-    input.content.push(ContentBlock::attached(
-        path,
-        Attachment {
-            name: "note.txt".into(),
-            kind: AttachmentKind::File,
-            mime: "text/plain".into(),
-            size: 7,
-        },
-    ));
     for version in [None, Some("2.1.247"), Some("2.1.248")] {
         let mut rig = rig(RigOptions::default());
+        let owner = rig.shared.session;
+        let home = dir.path().canonicalize().unwrap().join("copy@home");
+        let path = home
+            .join("attachments")
+            .join(owner.to_string())
+            .join("note.txt");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"example").unwrap();
+        let path = path.to_str().unwrap();
+        let mut input = TurnInput::text("check the note");
+        input.content.push(ContentBlock::attached(
+            path,
+            Attachment {
+                name: "note.txt".into(),
+                kind: AttachmentKind::File,
+                mime: "text/plain".into(),
+                size: 7,
+            },
+        ));
+        input.meta.add_copy(
+            fleet_core::attachment::paths::PreparedAttachment::bind(
+                &home,
+                owner,
+                path.as_ref(),
+                std::fs::File::open(path).unwrap(),
+            )
+            .unwrap(),
+        );
         let session = Arc::clone(&rig.session);
         let init = tokio::spawn(async move { session.link().initialize(false).await });
         let request = rig.cli.recv().await;

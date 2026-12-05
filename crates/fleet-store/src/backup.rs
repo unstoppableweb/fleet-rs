@@ -17,9 +17,6 @@ use uuid::Uuid;
 
 use crate::error::{Result, StoreError};
 
-#[cfg(target_os = "macos")]
-mod macos_acl;
-
 #[cfg(unix)]
 mod namespace;
 #[cfg(not(unix))]
