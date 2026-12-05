@@ -4609,6 +4609,13 @@ impl Actor {
                     },
                 });
                 self.restore_failed_start();
+                if reports_committed
+                    && matches!(provenance, Provenance::DelegateNotice { .. })
+                    && let Some(queue) = &self.held_input
+                    && queue.predecessor.is_none()
+                {
+                    Box::pin(self.finish_held_input(false, None)).await;
+                }
                 return Err(StartFailed {
                     error: error.into(),
                     outcome,

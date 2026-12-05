@@ -4956,6 +4956,61 @@ async fn pending_report_refuses_only_the_dispatch() {
 }
 
 #[tokio::test]
+async fn report_start_timeout_refuses_waiting_input() {
+    let (rig, probe, session, predecessor) = hold_rig().await;
+    let mut events = rig.subscribe();
+    let refused = hold_turn(&rig, session, TurnInput::text("first")).await;
+    let waiting = hold_turn(&rig, session, TurnInput::text("second")).await;
+    let child = rig
+        .kernel
+        .broker
+        .tool_host(session)
+        .call(
+            fleet_harness::ToolCallCtx::default(),
+            "fleet_delegate",
+            serde_json::json!({"harness": "fake", "worktree": "none", "prompt": "go"}),
+        )
+        .await;
+    assert!(!child.is_error, "{}", child.text);
+    wait_for("pending report", || async {
+        rig.kernel
+            .broker
+            .has_pending_report_for_test(session)
+            .then_some(())
+    })
+    .await;
+    probe.ambiguous_start.store(true, Ordering::Relaxed);
+    hold_end(&probe, session, predecessor, TurnOutcome::Completed).await;
+    collect_until(&mut events, |label| label == "notice:delivery_unknown").await;
+    rig.wait_state(session, "idle", |state| matches!(state, SessionState::Idle))
+        .await;
+    let report = probe.last_start.lock().unwrap().unwrap();
+    assert!(![predecessor, refused, waiting].contains(&report));
+    assert_eq!(probe.starts.load(Ordering::Relaxed), 2);
+
+    let notices = wait_for("refusal for waiting input", || async {
+        let page = rig
+            .kernel
+            .sessions
+            .transcript(session, PageRequest::default())
+            .await
+            .unwrap();
+        let notices = page
+            .items
+            .into_iter()
+            .filter_map(|item| match item.body {
+                ItemBody::Notice(notice) if notice.code == "held_turn_not_sent" => item.turn,
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        notices.contains(&waiting).then_some(notices)
+    })
+    .await;
+    assert_eq!(notices, [refused, waiting]);
+    assert_eq!(probe.starts.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test]
 async fn compaction_refuses_waiting_input() {
     report_before_held_dispatch(true).await;
 }
