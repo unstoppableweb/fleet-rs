@@ -609,6 +609,148 @@ fn git(dir: &Path, args: &[&str]) {
     );
 }
 
+#[tokio::test]
+async fn source_policy_applies_to_stored_files() {
+    const CASE: &str = "FLEET_TEST_SOURCE_LAYOUT";
+    if let Some(root) = std::env::var_os(CASE) {
+        let root = PathBuf::from(root);
+        let session: SessionId = std::env::var("FLEET_TEST_SOURCE_OWNER")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let store = fleet_daemon::attachments::Attachments::new(&Paths::new(root.join("fleet")));
+        let dir = store.session_dir(session);
+        let resolve = |path| {
+            store.resolve(
+                session,
+                TurnInput::text("note").with_attachments(vec![AttachmentRequest::new(path)]),
+            )
+        };
+        let expected = resolve(root.join("external")).await.unwrap_err();
+        assert_eq!(expected.code, ErrorCode::InvalidRequest);
+        for parent in [&dir, &dir.join("staged")] {
+            let error = resolve(parent.join("sample")).await.unwrap_err();
+            assert_eq!(
+                (error.code, &error.message),
+                (expected.code, &expected.message)
+            );
+            let _accepted = resolve(parent.join("ordinary")).await.unwrap();
+        }
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let session = SessionId::new();
+    let dir = root
+        .join("fleet")
+        .join("attachments")
+        .join(session.to_string());
+    let staged = dir.join("staged");
+    std::fs::create_dir_all(&staged).unwrap();
+    let locations = [
+        root.join("external"),
+        dir.join("sample"),
+        staged.join("sample"),
+    ];
+    for path in locations
+        .iter()
+        .cloned()
+        .chain([dir.join("ordinary"), staged.join("ordinary")])
+    {
+        std::fs::write(path, b"fixture").unwrap();
+    }
+    assert!(
+        Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "attachments::source_policy_applies_to_stored_files"
+            ])
+            .env(CASE, &root)
+            .env("FLEET_TEST_SOURCE_OWNER", session.to_string())
+            .env("KUBECONFIG", std::env::join_paths(locations).unwrap())
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+#[tokio::test]
+async fn source_policy_precedes_attachment_details() {
+    let rig = rig().await;
+    let ctx = RequestCtx::internal();
+    let repo = rig.files.path();
+    let project = reference_project(&rig, &ctx).await;
+    rig.kernel
+        .worktrees
+        .attach(&ctx, project.id, repo.into(), None)
+        .await
+        .unwrap();
+    let cwd = TempDir::new().unwrap();
+    let session = rig
+        .kernel
+        .sessions
+        .create(&ctx, create_req(cwd.path(), None))
+        .await
+        .unwrap();
+    std::fs::create_dir(repo.join("directory")).unwrap();
+    std::fs::File::create(repo.join("large"))
+        .unwrap()
+        .set_len(MAX_FILE_BYTES + 1)
+        .unwrap();
+    let send = |name: &str| {
+        rig.send(
+            session.id,
+            "note",
+            [AttachmentRequest::new(repo.join(name))],
+        )
+    };
+    let expected = send("note").await.unwrap_err();
+    assert!(expected.message.contains("another worktree"));
+    for name in ["missing/leaf", "directory", "large"] {
+        let error = send(name).await.unwrap_err();
+        assert_eq!(
+            (error.code, &error.message),
+            (expected.code, &expected.message)
+        );
+    }
+    assert_eq!(rig.stored(session.id), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn source_policy_applies_to_text_locations() {
+    let (driver, frames) = super::handoff::reference_recorder(HarnessKind::Claude);
+    let rig = rig_with_drivers(DriverRegistry::new().with(driver)).await;
+    let ctx = RequestCtx::internal();
+    let project = reference_project(&rig, &ctx).await;
+    rig.kernel
+        .worktrees
+        .attach(&ctx, project.id, rig.files.path().into(), None)
+        .await
+        .unwrap();
+    let mut request = create_req(rig.files.path(), None);
+    request.harness = HarnessRef::new(HarnessKind::Claude);
+    let session = rig.kernel.sessions.create(&ctx, request).await.unwrap();
+    let send = |text: String| {
+        rig.kernel
+            .sessions
+            .send_turn(&ctx, session.id, TurnInput::text(text))
+    };
+    let path = rig.home.join("sample");
+    let prompt = format!("review @{}", path.display());
+    let missing = send(prompt.clone()).await.unwrap_err();
+    std::fs::write(path, b"fixture").unwrap();
+    let present = send(prompt).await.unwrap_err();
+    assert_eq!(present.code, ErrorCode::InvalidRequest);
+    assert_eq!(
+        (missing.code, missing.message),
+        (present.code, present.message)
+    );
+    assert_eq!(frames(), Vec::<TurnInput>::new());
+    let ordinary = "review @./sample";
+    send(ordinary.into()).await.unwrap();
+    assert_eq!(frames()[0].content, TurnInput::text(ordinary).content);
+}
+
 async fn reference_project(rig: &Rig, ctx: &RequestCtx) -> fleet_core::model::Project {
     let repo = rig.files.path();
     git(repo, &["init", "-q", "-b", "main"]);

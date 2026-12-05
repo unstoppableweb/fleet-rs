@@ -242,7 +242,7 @@ impl Attachments {
         }
         let home = self.home.clone();
         tokio::task::spawn_blocking(move || {
-            let bind = |target: PathBuf, literal: bool| -> ServiceResult<Option<PathBuf>> {
+            let bind = |target: PathBuf| -> ServiceResult<Option<PathBuf>> {
                 let target = if target.is_absolute() {
                     target
                 } else {
@@ -252,16 +252,10 @@ impl Attachments {
                         .ok_or_else(refused_reference)?;
                     scope.cwd.join(target)
                 };
-                let real = match target.canonicalize() {
-                    Ok(real) => real,
-                    Err(error) if literal && unresolved_name(&error) => return Ok(None),
-                    Err(_) => return Err(refused_reference()),
-                };
-                check_target(&real, &home, |real| match &receiver {
+                check_target(&target, &home, |real| match &receiver {
                     Some((index, scope)) => index.reference_checkout(real, scope.owner, &scope.cwd),
                     None => Ok(None),
-                })?;
-                Ok(Some(real))
+                })
             };
             let mut bound = Vec::new();
             for (index, body_start, mut block) in targets {
@@ -289,7 +283,7 @@ impl Attachments {
                             } else {
                                 continue;
                             };
-                            if let Some(path) = bind(name.into(), true)? {
+                            if let Some(path) = bind(name.into())? {
                                 let path = path.to_str().ok_or_else(refused_reference)?;
                                 if compact && (path.chars().any(char::is_control) || path.trim_end() != path) {
                                     return Err(ServiceError::invalid("native compaction cannot represent the checked file location exactly; use a different file location"));
@@ -312,14 +306,11 @@ impl Attachments {
                         }
                     }
                     ContentBlock::Resource { uri, .. } => {
-                        let path = bind(
-                            reference_path(
-                                uri,
-                                kind,
-                                receiver.as_ref().map(|(_, scope)| scope.cwd.as_path()),
-                            )?,
-                            false,
-                        )?
+                        let path = bind(reference_path(
+                            uri,
+                            kind,
+                            receiver.as_ref().map(|(_, scope)| scope.cwd.as_path()),
+                        )?)?
                         .ok_or_else(refused_reference)?;
                         *uri = if matches!(kind, HarnessKind::Claude | HarnessKind::Codex) {
                             format!("file://{}", path.to_str().ok_or_else(refused_reference)?)
@@ -460,38 +451,34 @@ impl Attachments {
                     "cannot attach {shown}: the path must be absolute"
                 )));
             }
-            let real = match fs::canonicalize(&request.path) {
-                Ok(real)
-                    if real
-                        .parent()
-                        .is_some_and(|parent| parent == dir.path || parent == staged) =>
-                {
-                    real
+            let location = fleet_core::attachment::paths::SourceLocation::resolve(&request.path)
+                .map_err(|_| read_failure(io::ErrorKind::PermissionDenied.into()))?;
+            if let Some((index, scope)) = receiver {
+                index.reference_checkout(location.path(), scope.owner, &scope.cwd)?;
+            }
+            let real = location.attachment(&home, session).map_err(read_failure)?;
+            let leaf = real.file_name();
+            let staging = (real.parent() == Some(staged.as_path()))
+                .then(|| dir.child(STAGED))
+                .transpose()
+                .map_err(read_failure)?;
+            let owned = staging
+                .as_ref()
+                .or_else(|| (real.parent() == Some(&dir.path)).then_some(&dir));
+            let source = match owned {
+                Some(parent) => parent.entry(leaf.ok_or_else(refused_reference)?),
+                None => fleet_core::attachment::paths::open_regular(&real),
+            }
+            .map_err(|error| {
+                if error.kind() == io::ErrorKind::IsADirectory {
+                    ServiceError::invalid(format!(
+                        "cannot attach {shown}: it is a folder; attach the files in it"
+                    ))
+                } else {
+                    read_failure(error)
                 }
-                _ => fleet_core::attachment::paths::checked_path(&request.path, &home).map_err(
-                    |error| {
-                        if matches!(
-                            error.kind(),
-                            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                        ) {
-                            read_failure(error)
-                        } else {
-                            read_failure(io::ErrorKind::PermissionDenied.into())
-                        }
-                    },
-                )?,
-            };
-            let meta = fs::metadata(&real).map_err(read_failure)?;
-            if meta.is_dir() {
-                return Err(ServiceError::invalid(format!(
-                    "cannot attach {shown}: it is a folder; attach the files in it"
-                )));
-            }
-            if !meta.is_file() {
-                return Err(ServiceError::invalid(format!(
-                    "cannot attach {shown}: it is not a regular file"
-                )));
-            }
+            })?;
+            let meta = source.metadata().map_err(read_failure)?;
             if meta.len() > MAX_FILE_BYTES {
                 return Err(ServiceError::invalid(format!(
                     "cannot attach {shown}: it is {}; a file can be at most {}",
@@ -509,11 +496,9 @@ impl Attachments {
             let file_name = real
                 .file_name()
                 .map_or_else(|| "attachment".into(), |n| n.to_string_lossy().into_owned());
-            let (stored, file) = if real.parent() == Some(staged.as_path()) {
+            let (stored, file) = if let Some(staged) = staging {
                 // An upload: move it beside the sent ones.
-                let staged = dir.child(STAGED).map_err(read_failure)?;
-                let was = real.file_name().ok_or_else(refused_reference)?;
-                let file = staged.entry(was).map_err(read_failure)?;
+                let was = leaf.ok_or_else(refused_reference)?;
                 let (to, ()) =
                     with_free_name(&file_name, |name| staged.move_to(was, &dir, name.as_ref()))
                         .map_err(read_failure)?;
@@ -523,19 +508,11 @@ impl Attachments {
                     staged,
                     was: was.into(),
                 });
-                (dir.path.join(to), file)
+                (dir.path.join(to), source)
             } else if real.parent() == Some(dir.path.as_path()) {
                 // Already this session's (sent before): attach it again.
-                let file = dir
-                    .entry(real.file_name().ok_or_else(refused_reference)?)
-                    .map_err(read_failure)?;
-                (real, file)
+                (real, source)
             } else {
-                if let Some((index, scope)) = receiver {
-                    index.reference_checkout(&real, scope.owner, &scope.cwd)?;
-                }
-                let source = fleet_core::attachment::paths::open_attachment(&real, &home)
-                    .map_err(read_failure)?;
                 let (to, file) = copy_file(source, &dir, &file_name).map_err(read_failure)?;
                 undo.0.push(Step::Remove(dir.clone(), to.clone()));
                 (dir.path.join(to), file)
@@ -784,25 +761,9 @@ fn check_reference_for(
     if !target.is_absolute() {
         return Err(refused_reference());
     }
-    check_target(
-        &target.canonicalize().map_err(|_| refused_reference())?,
-        fleet_home,
-        checkout,
-    )
-}
-
-fn unresolved_name(error: &io::Error) -> bool {
-    #[cfg(unix)]
-    if error.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) {
-        return true;
-    }
-    matches!(
-        error.kind(),
-        io::ErrorKind::NotFound
-            | io::ErrorKind::NotADirectory
-            | io::ErrorKind::InvalidInput
-            | io::ErrorKind::InvalidFilename
-    )
+    check_target(&target, fleet_home, checkout)?
+        .map(|_| ())
+        .ok_or_else(refused_reference)
 }
 
 fn reference_path(
@@ -844,15 +805,13 @@ fn check_target(
     real: &Path,
     fleet_home: &Path,
     checkout: impl FnOnce(&Path) -> ServiceResult<Option<PathBuf>>,
-) -> ServiceResult<()> {
-    let allowed = checkout(real)?;
-    if fleet_core::attachment::paths::checked_reference(real, fleet_home, allowed.as_deref())
-        .map_err(|error| filesystem_refusal(&error).unwrap_or_else(refused_reference))?
-        != real
-    {
-        return Err(refused_reference());
-    }
-    Ok(())
+) -> ServiceResult<Option<PathBuf>> {
+    let location = fleet_core::attachment::paths::SourceLocation::resolve(real)
+        .map_err(|_| refused_reference())?;
+    let allowed = checkout(location.path())?;
+    location
+        .reference(fleet_home, allowed.as_deref())
+        .map_err(|error| filesystem_refusal(&error).unwrap_or_else(refused_reference))
 }
 
 fn filesystem_refusal(error: &io::Error) -> Option<ServiceError> {
