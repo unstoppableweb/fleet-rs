@@ -10852,8 +10852,9 @@ From the session row: `scope: "worktree"`, `workspaceLocalId`,
 `title` is the session's title, which can hold up to 60 characters of the
 first line of its first prompt: allowed, because the controller is the
 owner's own paired client and later slices send transcripts anyway. From
-the detail reader (below): `pendingQuestions` (Canopy's
-`PortalAskUserQuestionState`, question approvals only, `answered: false`),
+the detail reader (below): `pendingQuestions` (one entry per open question
+request: its `requestId`, `answered: false` and one placeholder question with
+no options; the prompt text is not sent),
 `lastTurnEnd { userMessageId, outcome, endedAt }` (`Completed` →
 `completed`, `Interrupted` → `cancelled`, `Failed` and `LimitReached` →
 `failed`) and `chatTurnGroups` (`userMessageId`, empty message id lists,
@@ -10874,14 +10875,14 @@ subscription restarts, reloads and reconnects; only a new daemon connection
 starts a new epoch. Each session has a `row_gen` (up by 1 at every applied
 row change, the rows of a reload's install included), its `turn` (`Idle`,
 or `Running` / `Ended` with an `item` that is `Unknown`, `Known` or `GaveUp`,
-and `tries`), the last ended turn, the `questions` of a read with the
+and `tries`), the last ended turn with its outcome and end time, the `questions` of a read with the
 `row_gen` it started at, the read in flight with its epoch and view, `again`,
 the retry time and the owed push.
 
 | Event | Effect | Actions |
 | --- | --- | --- |
 | Row: a new running turn | `turn = Running(Unknown)`; the last ended turn stays | Read (or `again` during a read); owe the push |
-| Row: the running turn ended, or the row names an ended turn the reader never saw | `Ended`, with fresh tries when unnamed | Unnamed: read and owe the push. Named: push now |
+| Row: the running turn ended, or the row names an ended turn the reader never saw | `Ended`, with fresh tries when unnamed; a turn already named keeps its item | Unnamed: read and owe the push. Named: push now |
 | Row: the question count changes, or a count above 0 | `questions` cleared | Read (or `again`); owe the push |
 | Row: any other change | `row_gen` up | Push now |
 | Read done, current epoch and view | Name the turns the row names (an item never changes); keep the questions only when no row change came during the read and the count matches | Push when owed (unless `again` waits for a later read) or when a shown field changed. Unnamed: retry after 250 ms, 1 s, 3 s, then `GaveUp`. `again`: read |
@@ -10889,23 +10890,25 @@ the retry time and the owed push.
 | Read failed | `questions` stay unserved | The push waits for its deadline; retry by the same rule |
 | Retry timer | | Read, when unnamed and no read is in flight |
 | Push deadline (the change + 5 s, never moved) | | Push |
-| Session or worktree gone (one scan of the reader's own sessions; a removed project gives its worktrees) | `Gone`: the queued read and the detail go; a read in flight is ignored when it ends | Push |
+| Session gone (by its id) | `Gone`: the queued read and the detail go; a read in flight is ignored when it ends | Push |
+| Worktree gone (one scan of the reader's own sessions; a removed project gives its worktrees) | `Gone`, as above | Push |
 | Reload start | Every `questions` cleared, and the cached answers; the reader is `reloading` until the install or a new epoch | |
 | Reload install | The view number goes up; the loaded rows are applied as row changes, then the transitions buffered during the load, in order; sessions gone from the view are `Gone` | Read for each session that needs one and has none in flight |
 | Watchdog: a read older than 60 s | | End the epoch (reconnect) |
 | New epoch | Reads in flight and queued are forgotten; tries stay | Read every unnamed turn and every session with open questions |
 
-Serving rules: `pendingQuestions` comes only from `questions` whose `row_gen`
-is the session's current one, else `[]`. A read result applies only in its own
-epoch and view, and never while a reload runs; a reload start clears the questions.
-The questions of a session are clipped (a prompt to 2,000 characters, a label to
-100, at most 8 questions and 8 options). All sessions together hold at most 2 MiB
-of question text; a session over that total shows `[]`.
+Serving rules: `pendingQuestions` lists one entry per open question request,
+only from a read whose `row_gen` is the session's current one, else `[]`.
+An entry has the daemon's request id as `requestId`, `answered: false` and one
+question whose text is the fixed placeholder `A question is waiting. Open Fleet to answer it.`
+with no options. No prompt, label or question id is sent. A read result applies
+only in its own epoch and view, and never while a reload runs; a reload start
+clears the entries. A question entry clears after its question closes.
 `chatTurnGroups` holds the last ended turn's group when named (`complete:
 true`), then the running turn's when named (`complete: false`): an unnamed
 running turn never hides the last ended one. `lastTurnEnd` comes from the
 last ended turn when named, with the outcome and end time the row recorded when
-that turn ended (the mirror keeps them while the next turn runs). A turn with no
+that turn ended (the reader keeps them while the next turn runs, and across a reconnect). A turn with no
 known user item has no group and no `lastTurnEnd`.
 
 Limits and liveness: at most 1 read in flight per session (`again` queues

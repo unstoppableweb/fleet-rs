@@ -336,7 +336,6 @@ impl Mirror {
             started = Some(Instant::now());
             refresh.borrow_and_update();
             {
-                // The old view serves no question prompts while the reload runs.
                 let mut served = lock(&self.state);
                 read_step(&mut served, reader::Event::ReloadStart, asks);
                 if let Some(view) = served.view.as_mut() {
@@ -388,13 +387,6 @@ impl Mirror {
             }
             {
                 let mut served = lock(&self.state);
-                if let Some(old) = served.view.take() {
-                    for (id, chat) in old.chats {
-                        if let Some(next) = view.chats.get_mut(&id) {
-                            next.keep_last_from(chat);
-                        }
-                    }
-                }
                 served.view = Some(view);
                 // The new view always signals: a read waiting for a view
                 // takes it. A row whose detail needs a read pushes again
@@ -714,10 +706,7 @@ impl View {
             && !session.hidden
             && let Some(id) = session.worktree_id
         {
-            let mut chat = Chat::of(session, id);
-            if let Some(old) = old {
-                chat.keep_last_from(old);
-            }
+            let chat = Chat::of(session, id);
             let new = chat.activity();
             let counts = self.activity.entry(id).or_default();
             counts.streaming += new.streaming;
@@ -857,18 +846,31 @@ mod tests {
         .unwrap();
         let mut view = View::default();
         view.session(&row);
+        let now = Instant::now();
+        let mut state = reader::SessionDetailState::default();
+        let actions = reader::step(
+            &mut state,
+            reader::Event::Row(id, view.chats[&id].row()),
+            now,
+        );
+        let reader::Action::Read(_, read) = actions[0] else {
+            panic!("the row must start a read")
+        };
+        let detail =
+            serde_json::from_value(json!({"session": row, "last_turn_user_item": item})).unwrap();
+        reader::step(
+            &mut state,
+            reader::Event::Done(id, read, Some(reader::Found::of(&detail))),
+            now,
+        );
         row.state = SessionState::Running { turn: running };
         row.last_turn = None;
         view.session(&row);
 
         let chat = &view.chats[&id];
         assert_eq!(chat.row().last, None);
-        let shown = reader::Shown {
-            questions: &[],
-            last: Some((last, item)),
-            running: None,
-        };
-        let summary = projection::summary(id, project, chat, &shown).to_json();
+        reader::step(&mut state, reader::Event::Row(id, chat.row()), now);
+        let summary = projection::summary(id, project, chat, &state.shown(&id)).to_json();
         assert_eq!(
             summary["lastTurnEnd"],
             json!({
@@ -876,6 +878,88 @@ mod tests {
             }),
             "the summary must keep the record for the last ended turn"
         );
+    }
+
+    #[test]
+    fn a_question_entry_has_a_request_id_and_a_fixed_placeholder() {
+        use fleet_core::{
+            RequestId, TurnId,
+            event::{ApprovalRequest, ApprovalSubject},
+            model::{HarnessKind, HarnessRef, PermissionMode, SessionState},
+            question::{Question, QuestionDelivery, QuestionInput, QuestionOption},
+        };
+        use fleet_protocol::response::SessionDetail;
+        use serde_json::json;
+
+        let (id, tree, project) = (SessionId::new(), WorktreeId::new(), ProjectId::new());
+        let marker = "unique-question-marker-".repeat(100);
+        let question = Question {
+            id: marker.as_str().into(),
+            header: marker.as_str().into(),
+            prompt: marker.clone(),
+            input: QuestionInput::Choice {
+                options: vec![QuestionOption::new(marker.as_str())],
+                multi_select: false,
+                other: false,
+            },
+            required: false,
+            secret: false,
+            placeholder: None,
+        };
+        let turn = TurnId::new();
+        for subject in [
+            ApprovalSubject::Questions {
+                questions: vec![question],
+                delivery: QuestionDelivery::Blocking,
+            },
+            ApprovalSubject::Question {
+                prompt: marker.clone(),
+            },
+        ] {
+            let request_id = RequestId::new();
+            let approval = ApprovalRequest {
+                id: request_id,
+                turn,
+                item: None,
+                subject,
+                options: Vec::new(),
+            };
+            let detail: SessionDetail = serde_json::from_value(json!({
+                "session": {
+                    "id": id, "root": id, "depth": 0, "worktree_id": tree, "cwd": "/",
+                    "harness": HarnessRef::new(HarnessKind::Fake), "permission_mode": PermissionMode::Ask,
+                    "title": "chat", "state": SessionState::Idle, "created_at": 0, "last_active_at": 0,
+                    "open_questions": 1,
+                },
+                "pending_approvals": [approval],
+            })).unwrap();
+            let chat = Chat::of(&detail.session, tree);
+            let mut state = reader::SessionDetailState::default();
+            let now = Instant::now();
+            let actions = reader::step(&mut state, reader::Event::Row(id, chat.row()), now);
+            let reader::Action::Read(_, read) = actions[0] else {
+                panic!("the row must start a read")
+            };
+            reader::step(
+                &mut state,
+                reader::Event::Done(id, read, Some(reader::Found::of(&detail))),
+                now,
+            );
+            let summary = projection::summary(id, project, &chat, &state.shown(&id)).to_json();
+            let pending = &summary["pendingQuestions"];
+            assert!(
+                !pending.to_string().contains("unique-question-marker-"),
+                "a question entry must not contain text from the approval"
+            );
+            assert_eq!(
+                *pending,
+                json!([{
+                    "requestId": request_id,
+                    "questions": [{"question": "A question is waiting. Open Fleet to answer it.", "options": []}],
+                    "answered": false,
+                }])
+            );
+        }
     }
 
     /// Records whether the mirror's lock is held when a push is sent.

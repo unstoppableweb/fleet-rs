@@ -15,20 +15,20 @@
 //! - Each read of an unnamed turn counts when it starts, also when its result is discarded.
 //! - A read that is still in flight after [`READ_WATCHDOG`] ends the epoch; the
 //!   mirror then reconnects and the new epoch frees every place.
-//! - A question prompt is served only from a read whose row generation and view
+//! - A question entry is served only from a read whose row generation and view
 //!   are current, and it is cleared when its question closes or a reload starts.
+//!   No prompt text, label or question id is sent.
 //! - A result from an old view or epoch is discarded.
 //! - A read that ends while a reload runs is discarded; the install reads again.
-//! - Question text is clipped per session, and all sessions together hold at most 2 MiB of it; a session over that total shows no questions.
 //! - A snapshot never starts a read. Only the events in the table do.
 
 use std::{
     cmp::Reverse,
-    collections::{BinaryHeap, HashMap, HashSet, VecDeque},
+    collections::{BinaryHeap, HashMap, HashSet, VecDeque, hash_map::Entry},
     time::Duration,
 };
 
-use fleet_core::{ItemId, SessionId, TurnId, WorktreeId};
+use fleet_core::{ItemId, SessionId, Timestamp, TurnId, WorktreeId, event::ApprovalSubject};
 use fleet_protocol::response::SessionDetail;
 use tokio::time::Instant;
 
@@ -42,7 +42,6 @@ const READS: usize = 32;
 const READ_WATCHDOG: Duration = Duration::from_secs(60);
 /// The latest a stale push that waits for a read goes out after its change.
 const PUSH_WAIT: Duration = Duration::from_secs(5);
-const QUESTION_BYTES: usize = 2 * 1024 * 1024;
 /// The waits before the next read of a turn that no read has named: with the
 /// first read, at most 4 reads per turn phase.
 const RETRIES: [Duration; 3] = [
@@ -58,22 +57,21 @@ pub(crate) struct Row {
     pub(crate) worktree: WorktreeId,
     pub(crate) running: Option<TurnId>,
     pub(crate) last: Option<TurnId>,
+    pub(crate) end: Option<(&'static str, Timestamp)>,
     pub(crate) questions: u32,
 }
 
 /// What one read found: the turns its own row names with their user items,
-/// and `PortalAskUserQuestionState` values for the question approvals only.
+/// and the request ids of open questions.
 #[derive(Debug, Default)]
 pub(crate) struct Found {
     running: Option<(TurnId, Option<ItemId>)>,
     last: Option<(TurnId, Option<ItemId>)>,
-    question_count: usize,
-    questions: Vec<serde_json::Value>,
+    questions: Vec<String>,
 }
 
 impl Found {
     pub(crate) fn of(detail: &SessionDetail) -> Self {
-        let (question_count, questions) = projection::question_states(&detail.pending_approvals);
         Self {
             running: projection::running(&detail.session.state)
                 .map(|turn| (turn, detail.running_turn_user_item)),
@@ -82,8 +80,17 @@ impl Found {
                 .last_turn
                 .as_ref()
                 .map(|last| (last.turn, detail.last_turn_user_item)),
-            question_count,
-            questions,
+            questions: detail
+                .pending_approvals
+                .iter()
+                .filter(|request| {
+                    matches!(
+                        request.subject,
+                        ApprovalSubject::Question { .. } | ApprovalSubject::Questions { .. }
+                    )
+                })
+                .map(|request| request.id.to_string())
+                .collect(),
         }
     }
 }
@@ -152,13 +159,6 @@ struct Inflight {
     ignore: bool,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-struct Questions {
-    row_gen: u64,
-    bytes: usize,
-    values: Vec<serde_json::Value>,
-}
-
 #[derive(Debug, Default)]
 struct Session {
     /// `None` once the session left the view (`Gone`). Such an entry is kept
@@ -167,7 +167,8 @@ struct Session {
     row_gen: u64,
     turn: Option<Turn>,
     last_ended: Option<(TurnId, Item)>,
-    questions: Option<Questions>,
+    last_end: Option<(TurnId, &'static str, Timestamp)>,
+    questions: Option<(u64, Vec<String>)>,
     inflight: Option<Inflight>,
     again: bool,
     queued: bool,
@@ -176,6 +177,18 @@ struct Session {
 }
 
 impl Session {
+    fn leave(&mut self) -> bool {
+        let inflight = self.inflight.map(|read| Inflight {
+            ignore: true,
+            ..read
+        });
+        *self = Self {
+            inflight,
+            ..Self::default()
+        };
+        inflight.is_some()
+    }
+
     fn unknown(&self) -> bool {
         self.turn.is_some_and(|turn| turn.item == Item::Unknown)
     }
@@ -197,7 +210,7 @@ impl Session {
                     && self
                         .questions
                         .as_ref()
-                        .is_none_or(|questions| questions.row_gen != self.row_gen))
+                        .is_none_or(|(row_gen, _)| *row_gen != self.row_gen))
         })
     }
 }
@@ -226,9 +239,10 @@ pub(crate) struct SessionDetailState {
 
 /// What a summary may show for one session.
 pub(crate) struct Shown<'a> {
-    pub(crate) questions: &'a [serde_json::Value],
+    pub(crate) questions: &'a [String],
     /// The last ended turn and its user item.
     pub(crate) last: Option<(TurnId, ItemId)>,
+    pub(crate) end: Option<(&'static str, Timestamp)>,
     /// The running turn's user item.
     pub(crate) running: Option<ItemId>,
 }
@@ -246,7 +260,14 @@ pub(crate) fn step(state: &mut SessionDetailState, event: Event, now: Instant) -
     let mut out = Vec::new();
     match event {
         Event::Row(id, row) => state.row(id, row, now, &mut out),
-        Event::Gone(id) => state.gone(&HashSet::from([id]), &[], &mut out),
+        Event::Gone(id) => {
+            if let Entry::Occupied(mut entry) = state.sessions.entry(id)
+                && !entry.get_mut().leave()
+            {
+                entry.remove();
+            }
+            out.push(Action::Push);
+        }
         Event::WorktreesGone(trees) => state.gone(&HashSet::new(), &trees, &mut out),
         Event::Done(id, read, found) => state.done(id, read, found, now, &mut out),
         Event::Tick => state.tick(now, &mut out),
@@ -318,18 +339,21 @@ impl SessionDetailState {
             .sessions
             .get(id)
             .filter(|session| session.row.is_some());
+        let last = session.and_then(|session| session.last_ended);
         Shown {
             questions: session
                 .and_then(|session| {
                     session
                         .questions
                         .as_ref()
-                        .filter(|questions| questions.row_gen == session.row_gen)
+                        .filter(|(row_gen, _)| *row_gen == session.row_gen)
                 })
-                .map_or(&[], |questions| questions.values.as_slice()),
-            last: session
-                .and_then(|session| session.last_ended)
-                .and_then(|(turn, item)| Some((turn, known(item)?))),
+                .map_or(&[], |(_, questions)| questions.as_slice()),
+            last: last.and_then(|(turn, item)| Some((turn, known(item)?))),
+            end: session.and_then(|session| {
+                let (turn, outcome, at) = session.last_end?;
+                (last?.0 == turn).then_some((outcome, at))
+            }),
             running: session
                 .and_then(|session| session.turn)
                 .filter(|turn| turn.running)
@@ -341,6 +365,9 @@ impl SessionDetailState {
         let session = self.sessions.entry(id).or_default();
         let was = session.row.replace(row).map_or(0, |old| old.questions);
         session.row_gen += 1;
+        if let Some((last, (outcome, at))) = row.last.zip(row.end) {
+            session.last_end = Some((last, outcome, at));
+        }
         let mut read = false;
         // The running turn ended, or the row names an ended turn the reader
         // never saw run (a load, or a turn that ran while no one watched).
@@ -350,7 +377,10 @@ impl SessionDetailState {
                     .last
                     .filter(|last| row.running.is_none() && *last != turn.id)
                 {
-                    Some((last, Item::Unknown))
+                    session
+                        .last_ended
+                        .filter(|(turn, item)| *turn == last && known(*item).is_some())
+                        .or(Some((last, Item::Unknown)))
                 } else {
                     Some((turn.id, turn.item))
                 }
@@ -415,18 +445,7 @@ impl SessionDetailState {
         self.sessions.retain(|id, session| {
             let left =
                 ids.contains(id) || session.row.is_some_and(|row| trees.contains(&row.worktree));
-            if !left {
-                return true;
-            }
-            let inflight = session.inflight.map(|read| Inflight {
-                ignore: true,
-                ..read
-            });
-            *session = Session {
-                inflight,
-                ..Session::default()
-            };
-            inflight.is_some()
+            !left || session.leave()
         });
         let sessions = &self.sessions;
         self.queue
@@ -465,30 +484,6 @@ impl SessionDetailState {
         self.pump(now, out);
     }
 
-    fn question_bytes(&self, id: SessionId, started: u64, found: &Found) -> Option<usize> {
-        let session = self.sessions.get(&id)?;
-        if started != session.row_gen
-            || usize::try_from(session.row?.questions).ok()? != found.question_count
-        {
-            return None;
-        }
-        if found.questions.is_empty() {
-            return Some(0);
-        }
-        let bytes = serde_json::to_vec(&found.questions).ok()?.len();
-        let stored: usize = self
-            .sessions
-            .iter()
-            .filter(|(other, _)| **other != id)
-            .filter_map(|(_, session)| session.questions.as_ref().map(|questions| questions.bytes))
-            .sum();
-        Some(if bytes + stored <= QUESTION_BYTES {
-            bytes
-        } else {
-            0
-        })
-    }
-
     /// Applies a current read's result. It runs before the next queued read
     /// starts.
     fn apply(
@@ -499,9 +494,6 @@ impl SessionDetailState {
         now: Instant,
         out: &mut Vec<Action>,
     ) {
-        let bytes = found
-            .as_ref()
-            .and_then(|found| self.question_bytes(id, started, found));
         let Some(session) = self.sessions.get_mut(&id) else {
             return;
         };
@@ -526,17 +518,14 @@ impl SessionDetailState {
                     push = true;
                 }
             }
-            if let Some(bytes) = bytes {
+            if started == session.row_gen
+                && session
+                    .row
+                    .and_then(|row| usize::try_from(row.questions).ok())
+                    == Some(found.questions.len())
+            {
                 // A retry that finds the same questions shows nothing new.
-                let questions = Some(Questions {
-                    row_gen: started,
-                    bytes,
-                    values: if bytes > 0 {
-                        found.questions
-                    } else {
-                        Vec::new()
-                    },
-                });
+                let questions = Some((started, found.questions));
                 push |= session.questions != questions;
                 session.questions = questions;
             }
@@ -699,8 +688,6 @@ mod tests {
     //! event orders that earlier review runs found, the limits and the
     //! serving rules.
 
-    use serde_json::json;
-
     use super::*;
 
     struct Rig {
@@ -727,6 +714,7 @@ mod tests {
                 worktree: self.tree,
                 running,
                 last,
+                end: None,
                 questions,
             }
         }
@@ -795,8 +783,7 @@ mod tests {
         Found {
             running,
             last,
-            question_count: questions,
-            questions: (0..questions).map(|n| json!({"requestId": n})).collect(),
+            questions: (0..questions).map(|index| index.to_string()).collect(),
         }
     }
 
@@ -806,6 +793,92 @@ mod tests {
         seq: 0,
     };
     const SECOND: ReadId = ReadId { seq: 1, ..FIRST };
+
+    #[test]
+    fn a_last_turn_end_survives_a_new_view() {
+        let mut rig = Rig::new();
+        let (id, last, running, item) = (
+            SessionId::new(),
+            TurnId::new(),
+            TurnId::new(),
+            ItemId::new(),
+        );
+        let end = Some(("completed", Timestamp(1234)));
+        let row = Row {
+            end,
+            ..rig.facts(None, Some(last), 0)
+        };
+        rig.step(Event::Row(id, row));
+        rig.done(id, FIRST, found(None, Some((last, Some(item))), 0));
+        rig.step(Event::ReloadStart);
+        rig.step(Event::NewEpoch);
+        let row = rig.facts(Some(running), None, 0);
+        rig.step(Event::Install(vec![(id, row)]));
+        let shown = rig.state.shown(&id);
+        assert_eq!(shown.last, Some((last, item)));
+        assert_eq!(shown.end, end, "the new view must show the last turn end");
+    }
+
+    #[test]
+    fn row_a_known_last_turn_keeps_its_item() {
+        let mut rig = Rig::new();
+        let (id, running, last, item) = (
+            SessionId::new(),
+            TurnId::new(),
+            TurnId::new(),
+            ItemId::new(),
+        );
+        rig.row(id, None, Some(last), 0);
+        rig.done(id, FIRST, found(None, Some((last, Some(item))), 0));
+        rig.row(id, Some(running), None, 0);
+        rig.done(
+            id,
+            SECOND,
+            found(Some((running, Some(ItemId::new()))), None, 0),
+        );
+
+        let actions = rig.row(id, None, Some(last), 0);
+        assert_eq!(reads(&actions), 0, "a named turn needs no read");
+        assert_eq!(rig.state.shown(&id).last, Some((last, item)));
+    }
+
+    #[test]
+    fn a_session_removal_visits_only_that_session() {
+        let mut rig = Rig::new();
+        let busy: Vec<_> = (0..READS)
+            .map(|_| {
+                let id = SessionId::new();
+                (id, read_of(&rig.row(id, None, None, 1), id))
+            })
+            .collect();
+        let queued: Vec<_> = (0..READS)
+            .map(|_| {
+                let id = SessionId::new();
+                assert_eq!(reads(&rig.row(id, None, None, 1)), 0);
+                id
+            })
+            .collect();
+        let gone = queued[0];
+        assert_eq!(rig.step(Event::Gone(gone)), [Action::Push]);
+        assert!(!rig.state.sessions.contains_key(&gone));
+        assert_eq!(
+            rig.state.queue.len(),
+            queued.len(),
+            "a session removal must not change the queue"
+        );
+        let started: Vec<_> = busy
+            .into_iter()
+            .flat_map(|(id, read)| {
+                rig.done(id, read, None)
+                    .into_iter()
+                    .filter_map(|action| match action {
+                        Action::Read(started, _) => Some(started),
+                        _ => None,
+                    })
+            })
+            .collect();
+        assert_eq!(started, queued[1..]);
+    }
 
     #[test]
     fn row_a_new_running_turn_reads_and_owes_its_push() {
@@ -1257,95 +1330,6 @@ mod tests {
     }
 
     #[test]
-    fn question_text_is_clipped_and_bounded_in_all() {
-        use fleet_core::{
-            RequestId,
-            event::{ApprovalRequest, ApprovalSubject},
-            question::{Question, QuestionDelivery, QuestionInput, QuestionOption},
-        };
-
-        let mut rig = Rig::new();
-        let (first, second) = (SessionId::new(), SessionId::new());
-        let prompt = "é".repeat(512 * 1024);
-        let label = "é".repeat(101);
-        let question = Question {
-            id: "key".into(),
-            header: label.as_str().into(),
-            prompt,
-            input: QuestionInput::Choice {
-                options: vec![QuestionOption::new(label.as_str()); 9],
-                multi_select: false,
-                other: false,
-            },
-            required: false,
-            secret: false,
-            placeholder: None,
-        };
-        let mut questions = vec![
-            Question {
-                prompt: "short".into(),
-                ..question.clone()
-            };
-            9
-        ];
-        questions[0] = question;
-        let request = ApprovalRequest {
-            id: RequestId::new(),
-            turn: TurnId::new(),
-            item: None,
-            subject: ApprovalSubject::Questions {
-                questions,
-                delivery: QuestionDelivery::Blocking,
-            },
-            options: Vec::new(),
-        };
-        for _ in 0..126 {
-            let filler = SessionId::new();
-            let read = read_of(&rig.row(filler, None, None, 1), filler);
-            rig.done(
-                filler,
-                read,
-                Found {
-                    question_count: 1,
-                    questions: vec![json!({"text": "x".repeat(16_369)})],
-                    ..Found::default()
-                },
-            );
-        }
-        for id in [first, second] {
-            let read = read_of(&rig.row(id, None, None, 1), id);
-            let (question_count, questions) =
-                projection::question_states(std::slice::from_ref(&request));
-            rig.done(
-                id,
-                read,
-                Found {
-                    question_count,
-                    questions,
-                    ..Found::default()
-                },
-            );
-        }
-        let shown = rig.state.shown(&first);
-        let questions = shown.questions[0]["questions"].as_array().unwrap();
-        let options = questions[0]["options"].as_array().unwrap();
-        let chars = |value: &serde_json::Value| value.as_str().unwrap().chars().count();
-        assert_eq!(
-            (
-                questions.len(),
-                chars(&questions[0]["question"]),
-                chars(&questions[0]["header"]),
-                options.len(),
-                chars(&options[0]),
-                rig.shown(second).0
-            ),
-            (8, 2_000, 100, 8, 100, 0),
-            "question text must meet the character, entry and shared byte limits"
-        );
-        assert_eq!(rig.session(second).row.unwrap().questions, 1);
-    }
-
-    #[test]
     fn a_read_ahead_of_its_row_names_the_turn_the_row_names() {
         let mut rig = Rig::new();
         let (id, turn, item) = (SessionId::new(), TurnId::new(), ItemId::new());
@@ -1358,7 +1342,7 @@ mod tests {
     }
 
     #[test]
-    fn a_read_failure_after_a_question_change_serves_no_old_prompt() {
+    fn a_read_failure_after_a_question_change_serves_no_old_question_key() {
         let mut rig = Rig::new();
         let id = SessionId::new();
         rig.row(id, None, None, 1);

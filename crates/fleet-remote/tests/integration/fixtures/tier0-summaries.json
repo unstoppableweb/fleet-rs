@@ -64,22 +64,8 @@
         "requestId": "req_00000000000000000000000010",
         "questions": [
           {
-            "id": "q1",
-            "header": "Auth",
-            "question": "Which auth?",
-            "options": [
-              "OAuth",
-              "Token"
-            ],
-            "multiSelect": true,
-            "allowOther": true
-          },
-          {
-            "id": "q2",
-            "question": "Why?",
-            "options": [],
-            "control": "textarea",
-            "required": true
+            "question": "A question is waiting. Open Fleet to answer it.",
+            "options": []
           }
         ],
         "answered": false

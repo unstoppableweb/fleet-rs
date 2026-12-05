@@ -33,6 +33,7 @@ pub(super) struct Data {
     projects: Vec<Project>,
     trees: Vec<WorktreeEntry>,
     sessions: Vec<Session>,
+    detail_states: Vec<Session>,
     during_load: Vec<EventBody>,
     /// The user item that started a turn, once the turn is named.
     items: HashMap<TurnId, ItemId>,
@@ -61,14 +62,16 @@ pub(super) struct Control {
 }
 
 impl Control {
-    fn read_started(&self, id: SessionId) {
+    fn read_started(&self, id: SessionId) -> usize {
         let mut reads = self.reads.lock().unwrap();
         let entry = reads.entry(id).or_default();
+        let index = entry.0;
         entry.0 += 1;
         entry.1 += 1;
         self.session_peak.fetch_max(entry.1, Ordering::SeqCst);
         let all = reads.values().map(|read| read.1).sum();
         self.all_peak.fetch_max(all, Ordering::SeqCst);
+        index
     }
 
     fn read_ended(&self, id: SessionId) {
@@ -199,11 +202,11 @@ impl Daemon {
     }
 }
 
-fn detail_of(data: &Data, id: SessionId) -> SessionDetail {
+fn detail_of(data: &Data, id: SessionId, index: usize) -> SessionDetail {
     let session = data
-        .sessions
-        .iter()
-        .find(|session| session.id == id)
+        .detail_states
+        .get(index.min(data.detail_states.len().saturating_sub(1)))
+        .or_else(|| data.sessions.iter().find(|session| session.id == id))
         .cloned()
         .expect("a detail read names a stored session");
     let item = |turn: Option<TurnId>| turn.and_then(|turn| data.items.get(&turn).copied());
@@ -344,11 +347,11 @@ async fn serve_daemon(
                     RequestBody::ListWorktrees { project, page, .. } => { assert!(subscribed && project.is_none()); assert_eq!(page.limit, 500); ResponseBody::Worktrees(page_of(&data.lock().unwrap().trees, &page)) },
                     RequestBody::ListSessions { filter, page } => { assert!(subscribed && filter.top_level && !filter.include_hidden); assert_eq!(page.limit, 500); ResponseBody::Sessions(page_of(&data.lock().unwrap().sessions, &page)) },
                     RequestBody::GetSessionDetail { id } => {
-                        control.read_started(id);
+                        let index = control.read_started(id);
                         let answer = if control.fail_details.load(Ordering::SeqCst) {
                             Response::err(request.id, fleet_protocol::error::ProtoError::new(fleet_protocol::error::ErrorCode::Unavailable, "the test fails this read"))
                         } else {
-                            Response::ok(request.id, ResponseBody::SessionDetail(Box::new(detail_of(&data.lock().unwrap(), id))))
+                            Response::ok(request.id, ResponseBody::SessionDetail(Box::new(detail_of(&data.lock().unwrap(), id, index))))
                         };
                         details.push(async move {
                             while control.hold_details.load(Ordering::SeqCst) { tokio::time::sleep(Duration::from_millis(10)).await; }
@@ -638,6 +641,14 @@ fn ask_question(n: u32, prompt: &str) -> ApprovalRequest {
     )
 }
 
+fn question_entry(n: u32) -> serde_json::Value {
+    json!([{
+        "requestId": id::<RequestId>("req", n),
+        "questions": [{"question": "A question is waiting. Open Fleet to answer it.", "options": []}],
+        "answered": false,
+    }])
+}
+
 /// Canopy's chat summary contract for every scope a hosted MCP read sends
 /// (`includeChatSummaries` with no scope, a workspace, a worktree), from
 /// the mirror only: repeat reads call the daemon no more, and read no
@@ -783,10 +794,7 @@ async fn a_read_woken_by_a_stale_push_sees_the_change() {
     row.open_questions = 1;
     daemon.upsert(&row).await;
     let summary = woken().await;
-    assert_eq!(
-        summary["pendingQuestions"][0]["questions"][0]["question"],
-        "Ship it?"
-    );
+    assert_eq!(summary["pendingQuestions"], question_entry(1));
     finish(host, controller).await;
 }
 
@@ -795,31 +803,32 @@ async fn a_read_woken_by_a_stale_push_sees_the_change() {
 async fn poll(
     rpc: &RpcHandle,
     args: &serde_json::Value,
-    closed: &str,
+    closed: Option<RequestId>,
     done: impl Fn(&serde_json::Value) -> bool,
-) {
+) -> serde_json::Value {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let summary = snapshot(rpc, args.clone()).await["chatSummaries"][0].clone();
-            assert!(
-                !summary["pendingQuestions"].to_string().contains(closed),
-                "a closed prompt was served: {summary}"
-            );
+            if let Some(closed) = closed {
+                let closed = closed.to_string();
+                let questions = summary["pendingQuestions"].as_array().unwrap();
+                assert!(
+                    questions.iter().all(|entry| entry["requestId"] != closed),
+                    "a closed request must not be listed"
+                );
+            }
             if done(&summary) {
-                break;
+                break summary;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await
-    .expect("the summary did not settle within ten seconds");
+    .expect("the summary did not settle within ten seconds")
 }
 
-/// A closed prompt's text never comes from cache: not when a reload
-/// installs a new view while a read of the old prompt is in flight, and not
-/// when the read after a question change fails.
 #[tokio::test]
-async fn a_question_prompt_is_served_only_while_its_question_is_open() {
+async fn a_question_key_is_listed_only_while_its_question_is_open() {
     let (env, host, controller) = setup().await;
     let (mut data, mut row) = one_chat();
     let tree = data.trees[0].worktree.clone();
@@ -831,15 +840,17 @@ async fn a_question_prompt_is_served_only_while_its_question_is_open() {
     pair(&env, &controller).await;
     let (rpc, _events) = control(&env, &controller, 1022).await;
     let args = json!({"includeChatSummaries": true, "worktreeLocalId": tree.id.to_string()});
-    let asks = |summary: &serde_json::Value, prompt: &str| {
-        summary["pendingQuestions"].to_string().contains(prompt)
-    };
-    poll(&rpc, &args, "New prompt?", |summary| {
-        asks(summary, "Old prompt?")
+    let first = Some(id("req", 1));
+    let second = Some(id("req", 2));
+    let summary = poll(&rpc, &args, second, |summary| {
+        summary["pendingQuestions"] != json!([])
     })
     .await;
-    // A read of the old prompt is in flight when the question closes, a new
-    // one opens and a reload installs a new view.
+    assert_eq!(
+        summary["pendingQuestions"],
+        question_entry(1),
+        "an open request must show the fixed placeholder"
+    );
     daemon.control.hold_details.store(true, Ordering::SeqCst);
     let held = daemon.control.reads_of(row.id) + 1;
     row.title = "asked again".into();
@@ -858,17 +869,15 @@ async fn a_question_prompt_is_served_only_while_its_question_is_open() {
             reason: SnapshotReason::Lagged,
         })
         .await;
-    poll(&rpc, &args, "Old prompt?", |summary| {
-        summary["title"] == "reloaded"
+    poll(&rpc, &args, first, |summary| {
+        summary["title"] == "reloaded" && summary["pendingQuestions"] == json!([])
     })
     .await;
     daemon.control.hold_details.store(false, Ordering::SeqCst);
-    poll(&rpc, &args, "Old prompt?", |summary| {
-        asks(summary, "New prompt?")
+    poll(&rpc, &args, first, |summary| {
+        summary["pendingQuestions"] == question_entry(2)
     })
     .await;
-    // The read after the next question change fails: the closed prompt is
-    // not served from the cache.
     daemon.control.fail_details.store(true, Ordering::SeqCst);
     daemon
         .data
@@ -878,16 +887,19 @@ async fn a_question_prompt_is_served_only_while_its_question_is_open() {
         .insert(row.id, vec![ask_question(3, "Third prompt?")]);
     row.title = "asked a third time".into();
     daemon.upsert(&row).await;
-    poll(&rpc, &args, "New prompt?", |summary| {
-        summary["title"] == "asked a third time"
+    poll(&rpc, &args, second, |summary| {
+        summary["title"] == "asked a third time" && summary["pendingQuestions"] == json!([])
     })
     .await;
     tokio::time::sleep(Duration::from_millis(300)).await;
-    poll(&rpc, &args, "New prompt?", |_| true).await;
+    poll(&rpc, &args, second, |summary| {
+        summary["pendingQuestions"] == json!([])
+    })
+    .await;
     daemon.control.fail_details.store(false, Ordering::SeqCst);
     daemon.upsert(&row).await;
-    poll(&rpc, &args, "New prompt?", |summary| {
-        asks(summary, "Third prompt?")
+    poll(&rpc, &args, second, |summary| {
+        summary["pendingQuestions"] == question_entry(3)
     })
     .await;
     finish(host, controller).await;
@@ -1242,11 +1254,11 @@ async fn turns_buffered_during_a_load_are_replayed_in_order() {
     let (mut data, mut ended) = one_chat();
     let (last, running) = (TurnId::new(), TurnId::new());
     let (last_item, running_item) = (ItemId::new(), ItemId::new());
-    ended.last_turn = Some(LastTurn::new(last, ENDED, &TurnOutcome::Completed));
     let mut started = ended.clone();
     started.state = SessionState::Running { turn: running };
-    data.sessions[0] = started.clone();
-    started.last_turn = None;
+    data.sessions[0].state = SessionState::Running { turn: last };
+    data.detail_states = vec![data.sessions[0].clone(), started.clone()];
+    ended.last_turn = Some(LastTurn::new(last, ENDED, &TurnOutcome::Completed));
     data.during_load = vec![
         EventBody::SessionUpserted(ended),
         EventBody::SessionUpserted(started),
@@ -1255,14 +1267,14 @@ async fn turns_buffered_during_a_load_are_replayed_in_order() {
         .extend([(last, last_item), (running, running_item)]);
     let _daemon = Daemon::start(&env, data);
     pair(&env, &controller).await;
-    let (rpc, _) = browser(&env, &controller).await;
+    let (rpc, _events) = browser(&env, &controller).await;
     let args = json!({"includeChatSummaries": true});
-    poll(&rpc, &args, "no prompt", |summary| {
-        summary["chatTurnGroups"].is_array()
+    let summary = poll(&rpc, &args, None, |summary| {
+        summary["chatTurnGroups"]
+            .as_array()
+            .is_some_and(|groups| groups.len() >= 2)
     })
     .await;
-    let shell = snapshot(&rpc, args).await;
-    let summary = &shell["chatSummaries"][0];
     assert_eq!(summary["turnActive"], true);
     let groups = summary["chatTurnGroups"].as_array().unwrap();
     assert_eq!(
