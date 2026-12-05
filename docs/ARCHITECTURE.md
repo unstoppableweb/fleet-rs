@@ -10881,14 +10881,14 @@ the retry time and the owed push.
 
 | Event | Effect | Actions |
 | --- | --- | --- |
-| Row: a new running turn | `turn = Running(Unknown)`; the last ended turn stays | Read (or `again` during a read); owe the push |
+| Row: a new running turn | `turn = Running(Unknown)`, or `Running(item)` when it is the last ended turn and already named; the last ended turn stays | Read when unnamed (or `again` during a read); owe the push |
 | Row: the running turn ended, or the row names an ended turn the reader never saw | `Ended`, with fresh tries when unnamed; a turn already named keeps its item | Unnamed: read and owe the push. Named: push now |
 | Row: the question count changes, or a count above 0 | `questions` cleared | Read (or `again`); owe the push |
 | Row: any other change | `row_gen` up | Push now |
 | Read done, current epoch and view | Name the turns the row names (an item never changes); keep the questions only when no row change came during the read and the count matches | Push when owed (unless `again` waits for a later read) or when a shown field changed. Unnamed: retry after 250 ms, 1 s, 3 s, then `GaveUp`. `again`: read |
 | Read done, old epoch or view, a reload running, or the session left during it | Discarded, also when `row_gen` matches | Read when still needed, but not while a reload runs (the install reads) |
-| Read failed | `questions` stay unserved | The push waits for its deadline; retry by the same rule |
-| Retry timer | | Read, when unnamed and no read is in flight |
+| Read failed | `questions` stay unserved | The push waits for its deadline; retry by the same rule, also for a session with open questions and no entries (the same waits; a row change starts them again) |
+| Retry timer | | Read, when unnamed or when open questions have no entries, and no read is in flight |
 | Push deadline (the change + 5 s, never moved) | | Push |
 | Session gone (by its id) | `Gone`: the queued read and the detail go; a read in flight is ignored when it ends | Push |
 | Worktree gone (one scan of the reader's own sessions; a removed project gives its worktrees) | `Gone`, as above | Push |
@@ -10912,8 +10912,8 @@ that turn ended (the reader keeps them while the next turn runs, and across a re
 known user item has no group and no `lastTurnEnd`.
 
 Limits and liveness: at most 1 read in flight per session (`again` queues
-one more) and 32 in all (the rest wait in order). A read holds its place
-until the daemon answers or the epoch ends. A read's result is applied before
+one more) and 32 in all (the rest wait in order; a session that leaves and returns waits at the back).
+A read holds its place until the daemon answers or the epoch ends. A read's result is applied before
 the next queued read starts.
 A turn that is never named costs at most 4 reads while it runs and 4 after
 it ends. The liveness assumption is that an open daemon connection always
@@ -10922,6 +10922,7 @@ connection epoch, the mirror reconnects, and the new epoch frees every
 place. The reader's sessions are those of the view (plus a gone session only
 while its read is in flight), and a worktree or project removal finds its
 sessions with one scan of that map, under the mirror's lock (rare events).
+A turn that ended while the reader was disconnected shows after a row names it.
 
 **Model catalogs.** `availableModels` is always `[]`: the model catalog
 comes with a later slice. An empty list makes Canopy show its disabled

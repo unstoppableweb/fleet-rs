@@ -887,6 +887,10 @@ async fn a_question_key_is_listed_only_while_its_question_is_open() {
         .insert(row.id, vec![ask_question(3, "Third prompt?")]);
     row.title = "asked a third time".into();
     daemon.upsert(&row).await;
+    poll(&rpc, &args, None, |summary| {
+        summary["title"] == row.title.as_str()
+    })
+    .await;
     poll(&rpc, &args, second, |summary| {
         summary["title"] == "asked a third time" && summary["pendingQuestions"] == json!([])
     })
@@ -1286,6 +1290,19 @@ async fn turns_buffered_during_a_load_are_replayed_in_order() {
     assert_eq!(groups[0]["complete"], true);
     assert_eq!(groups[1]["userMessageId"], running_item.to_string());
     assert_eq!(groups[1]["complete"], false);
+    let end = &summary["lastTurnEnd"];
+    assert_eq!(
+        end["userMessageId"],
+        last_item.to_string(),
+        "the summary must show the buffered turn end"
+    );
+    assert_eq!(end["outcome"], "completed");
+    let ended_at = end["endedAt"]
+        .as_str()
+        .unwrap()
+        .parse::<jiff::Timestamp>()
+        .unwrap();
+    assert_eq!(ended_at.as_millisecond(), ENDED.as_millis());
     finish(host, controller).await;
 }
 

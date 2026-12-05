@@ -13,6 +13,7 @@
 //!   ends. A read's result is applied before the next queued read starts.
 //! - At most 4 reads per turn phase: the first read and [`RETRIES`].
 //! - Each read of an unnamed turn counts when it starts, also when its result is discarded.
+//! - A failed read for open questions is retried with the same waits as an unnamed turn.
 //! - A read that is still in flight after [`READ_WATCHDOG`] ends the epoch; the
 //!   mirror then reconnects and the new epoch frees every place.
 //! - A question entry is served only from a read whose row generation and view
@@ -169,9 +170,10 @@ struct Session {
     last_ended: Option<(TurnId, Item)>,
     last_end: Option<(TurnId, &'static str, Timestamp)>,
     questions: Option<(u64, Vec<String>)>,
+    question_tries: u8,
     inflight: Option<Inflight>,
     again: bool,
-    queued: bool,
+    queued: Option<u64>,
     retry_at: Option<Instant>,
     owed: Option<Instant>,
 }
@@ -233,7 +235,8 @@ pub(crate) struct SessionDetailState {
     reloading: bool,
     /// Reads in flight in this epoch: at most [`READS`].
     reads: usize,
-    queue: VecDeque<SessionId>,
+    queue: VecDeque<(SessionId, u64)>,
+    queue_seq: u64,
     timers: BinaryHeap<Reverse<(Instant, SessionId, Timer)>>,
 }
 
@@ -302,7 +305,7 @@ pub(crate) fn step(state: &mut SessionDetailState, event: Event, now: Instant) -
             state.sessions.retain(|_, session| session.row.is_some());
             for session in state.sessions.values_mut() {
                 session.inflight = None;
-                session.queued = false;
+                session.queued = None;
                 session.again = false;
                 session.give_up_if_spent();
             }
@@ -417,17 +420,22 @@ impl SessionDetailState {
                 .turn
                 .is_none_or(|old| !old.running || old.id != turn)
         {
+            let item = session
+                .last_ended
+                .filter(|(ended, item)| *ended == turn && known(*item).is_some())
+                .map_or(Item::Unknown, |(_, item)| item);
             session.turn = Some(Turn {
                 id: turn,
-                item: Item::Unknown,
+                item,
                 tries: 0,
                 running: true,
             });
             session.retry_at = None;
-            read = true;
+            read |= item == Item::Unknown;
         }
         if row.questions != was || row.questions > 0 {
             session.questions = None;
+            session.question_tries = 0;
             read = true;
         }
         if read {
@@ -442,14 +450,16 @@ impl SessionDetailState {
     /// scan of the session map). Each loses its queued read and its detail;
     /// a read in flight for it is ignored when it ends.
     fn gone(&mut self, ids: &HashSet<SessionId>, trees: &[WorktreeId], out: &mut Vec<Action>) {
+        let trees: HashSet<WorktreeId> = trees.iter().copied().collect();
         self.sessions.retain(|id, session| {
             let left =
                 ids.contains(id) || session.row.is_some_and(|row| trees.contains(&row.worktree));
             !left || session.leave()
         });
         let sessions = &self.sessions;
-        self.queue
-            .retain(|id| sessions.get(id).is_some_and(|session| session.queued));
+        self.queue.retain(|(id, ticket)| {
+            sessions.get(id).and_then(|session| session.queued) == Some(*ticket)
+        });
         out.push(Action::Push);
     }
 
@@ -535,11 +545,20 @@ impl SessionDetailState {
             }
         }
         session.give_up_if_spent();
-        if let Some(turn) = session.turn
-            && turn.item == Item::Unknown
-            && let Some(attempt) = turn.tries.checked_sub(1)
+        let turn_try = session.turn.and_then(|turn| {
+            turn.tries
+                .checked_sub(1)
+                .filter(|_| turn.item == Item::Unknown)
+        });
+        let question_try = (!session.again
+            && session.questions.is_none()
+            && session.row.is_some_and(|row| row.questions > 0))
+        .then_some(session.question_tries);
+        if let Some(attempt) = turn_try.into_iter().chain(question_try).min()
+            && let Some(wait) = RETRIES.get(usize::from(attempt))
         {
-            let at = now + RETRIES[usize::from(attempt)];
+            session.question_tries += u8::from(question_try == Some(attempt));
+            let at = now + *wait;
             session.retry_at = Some(at);
             self.timers.push(Reverse((at, id, Timer::Retry)));
             out.push(Action::Timer);
@@ -573,7 +592,7 @@ impl SessionDetailState {
                 }
                 Timer::Retry if session.retry_at == Some(at) => {
                     session.retry_at = None;
-                    if session.unknown() && session.inflight.is_none() {
+                    if session.needs_read() && session.inflight.is_none() {
                         self.request(id, now, out);
                     }
                 }
@@ -601,9 +620,10 @@ impl SessionDetailState {
         if session.inflight.is_some() {
             session.again = true;
         } else if !self.reloading {
-            if !session.queued {
-                session.queued = true;
-                self.queue.push_back(id);
+            if session.queued.is_none() {
+                session.queued = Some(self.queue_seq);
+                self.queue.push_back((id, self.queue_seq));
+                self.queue_seq += 1;
             }
             self.pump(now, out);
         }
@@ -625,7 +645,7 @@ impl SessionDetailState {
             turn.tries += 1;
         }
         session.retry_at = None;
-        session.queued = false;
+        session.queued = None;
         session.again = false;
         session.inflight = Some(Inflight {
             read,
@@ -644,9 +664,9 @@ impl SessionDetailState {
             return;
         }
         while self.reads < READS
-            && let Some(id) = self.queue.pop_front()
+            && let Some((id, ticket)) = self.queue.pop_front()
         {
-            if self.sessions.get(&id).is_some_and(|session| session.queued) {
+            if self.sessions.get(&id).and_then(|session| session.queued) == Some(ticket) {
                 self.start(id, now, out);
             }
         }
@@ -672,7 +692,7 @@ impl SessionDetailState {
             .sessions
             .iter()
             .filter(|(_, session)| {
-                session.inflight.is_none() && !session.queued && session.needs_read()
+                session.inflight.is_none() && session.queued.is_none() && session.needs_read()
             })
             .map(|(id, _)| *id)
             .collect();
@@ -840,6 +860,30 @@ mod tests {
         let actions = rig.row(id, None, Some(last), 0);
         assert_eq!(reads(&actions), 0, "a named turn needs no read");
         assert_eq!(rig.state.shown(&id).last, Some((last, item)));
+    }
+
+    #[test]
+    fn row_a_known_last_turn_survives_its_replayed_running_row() {
+        let mut rig = Rig::new();
+        let (id, turn, item) = (SessionId::new(), TurnId::new(), ItemId::new());
+        let actions = rig.row(id, None, Some(turn), 0);
+        rig.done(
+            id,
+            read_of(&actions, id),
+            found(None, Some((turn, Some(item))), 0),
+        );
+        let running = rig.row(id, Some(turn), None, 0);
+        let ended = rig.row(id, None, Some(turn), 0);
+        assert_eq!(
+            rig.state.shown(&id).last,
+            Some((turn, item)),
+            "the replay must keep the known item"
+        );
+        assert_eq!(
+            reads(&running) + reads(&ended),
+            0,
+            "the turn is already named"
+        );
     }
 
     #[test]
@@ -1094,6 +1138,32 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_question_read_is_retried_with_bounded_waits() {
+        let mut rig = Rig::new();
+        let id = SessionId::new();
+        let actions = rig.row(id, None, None, 1);
+        let mut read = read_of(&actions, id);
+        let millisecond = Duration::from_millis(1);
+        for wait in [
+            Duration::from_millis(250),
+            Duration::from_secs(1),
+            Duration::from_secs(3),
+        ] {
+            rig.done(id, read, None);
+            assert_eq!(rig.shown(id).0, 0);
+            assert_eq!(reads(&rig.later(wait.saturating_sub(millisecond))), 0);
+            let actions = rig.later(millisecond);
+            assert_eq!(reads(&actions), 1, "no question retry after {wait:?}");
+            read = read_of(&actions, id);
+        }
+        rig.done(id, read, None);
+        assert_eq!(reads(&rig.later(Duration::from_secs(10))), 0);
+        let actions = rig.row(id, None, None, 1);
+        rig.done(id, read_of(&actions, id), None);
+        assert_eq!(reads(&rig.later(Duration::from_millis(250))), 1);
+    }
+
+    #[test]
     fn row_the_retry_timer_reads_only_with_no_read_in_flight() {
         let mut rig = Rig::new();
         let (id, turn) = (SessionId::new(), TurnId::new());
@@ -1310,6 +1380,30 @@ mod tests {
     }
 
     #[test]
+    fn a_returning_session_waits_at_the_back_of_the_queue() {
+        let mut rig = Rig::new();
+        let busy = SessionId::new();
+        let actions = rig.row(busy, None, None, 1);
+        let first = read_of(&actions, busy);
+        for _ in 1..READS {
+            assert_eq!(reads(&rig.row(SessionId::new(), None, None, 1)), 1);
+        }
+        let (returning, next) = (SessionId::new(), SessionId::new());
+        assert_eq!(reads(&rig.row(returning, None, None, 1)), 0);
+        rig.step(Event::Gone(returning));
+        assert_eq!(reads(&rig.row(next, None, None, 1)), 0);
+        assert_eq!(reads(&rig.row(returning, None, None, 1)), 0);
+        let actions = rig.done(busy, first, found(None, None, 1));
+        assert!(
+            actions
+                .iter()
+                .any(|action| matches!(action, Action::Read(id, _) if *id == next)),
+            "the returning session took its old queue slot"
+        );
+        assert_eq!(reads(&actions), 1);
+    }
+
+    #[test]
     fn reads_are_counted_when_they_start() {
         let mut rig = Rig::new();
         let (id, turn) = (SessionId::new(), TurnId::new());
@@ -1407,7 +1501,7 @@ mod tests {
         let (queued, named, other) = (SessionId::new(), SessionId::new(), WorktreeId::new());
         rig.tree = other;
         rig.row(queued, None, None, 1);
-        assert!(rig.session(queued).queued);
+        assert!(rig.session(queued).queued.is_some());
         rig.row(named, None, None, 0);
         rig.state.sessions.get_mut(&named).unwrap().last_ended =
             Some((TurnId::new(), Item::Known(ItemId::new())));
