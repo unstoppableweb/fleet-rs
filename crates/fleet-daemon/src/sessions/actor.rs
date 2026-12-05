@@ -3490,8 +3490,8 @@ impl Actor {
                 "receiver_busy: the previous turn's delivery is unknown; stop session {id} or wait for its confirmed end"
             ));
         }
-        if self.charged_turn().is_none()
-            && let Some((turn, AcpDelivery::Unknown)) = &self.acp_delivery
+        if let Some((turn, AcpDelivery::Unknown)) = &self.acp_delivery
+            && self.charged_turn().is_none_or(|charged| charged == *turn)
             && self.turn.as_ref().is_none_or(|active| {
                 active.id != *turn || !self.live.handle.history_turn_started(*turn)
             })

@@ -1692,6 +1692,10 @@ impl HarnessSession for GatedHarness {
         self.handle.start_turn(turn, input).await
     }
 
+    async fn steer(&self, input: TurnInput) -> Result<(), HarnessError> {
+        self.handle.steer(input).await
+    }
+
     async fn steer_report(
         &self,
         turn: TurnId,
@@ -6853,6 +6857,105 @@ async fn cutover_cancelled_acceptance_restores_and_arms_one_wake() {
             rig.kernel.shutdown().await;
         }),
     )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn an_acp_continuation_reports_unknown_delivery_if_the_write_fails() {
+    use fleet_protocol::{
+        ErrorCode, RequestBody,
+        request::{SendOptions, SendTurnIfBusy},
+    };
+    use fleet_store::broker_delivery::{OwnerPhase, owner_snapshot};
+
+    Box::pin(tokio::time::timeout(WAIT, async {
+        for reject_verdict in [false, true] {
+            let rig = Rig::with_policy(quiet(), None, false).await;
+            enable_cutover(&rig).await;
+            let root = rig.root_with_harness(HarnessKind::Acp, "fake:chunks=1").await;
+            let (dispatch, mut attempts) = tokio::sync::mpsc::unbounded_channel();
+            *rig.probe.dispatch.lock() = Some(dispatch);
+            let (receiver, ()) = tokio::join!(
+                rig.delegate(root, "fake:chunks=1,steer=1,dispatch_gate=1", "!wait"),
+                async { attempts.recv().await.unwrap().reply.send(Ok(())).unwrap() },
+            );
+            assert_eq!(
+                rig.kernel.sessions.get(receiver).await.unwrap().harness.kind,
+                HarnessKind::Acp,
+            );
+            rig.long_delegate(receiver).await;
+            rig.end_person_send_wait(receiver).await;
+
+            if reject_verdict {
+                let db = rusqlite::Connection::open(Paths::new(&rig.home).db).unwrap();
+                db.busy_timeout(Duration::from_secs(5)).unwrap();
+                db.execute_batch(
+                    "CREATE TRIGGER reject_verdict BEFORE UPDATE ON broker_delivery_turn_owners
+                     WHEN OLD.phase = 'submitting' AND NEW.phase = 'unresolved'
+                     BEGIN SELECT RAISE(ABORT, 'test verdict write failure'); END;",
+                ).unwrap();
+            }
+            let ctx = RequestCtx {
+                caller: crate::ctx::Caller::Person,
+                ..RequestCtx::internal()
+            };
+            let send = |text| {
+                rig.kernel.handle(
+                    &ctx,
+                    RequestBody::SendTurn {
+                        session: receiver,
+                        input: TurnInput::text(text),
+                        options: SendOptions::default(),
+                        if_busy: SendTurnIfBusy::Reject,
+                        source_label: None,
+                    },
+                )
+            };
+            let (result, turn) = tokio::join!(send("continue"), async {
+                let attempt = attempts.recv().await.unwrap();
+                attempt
+                    .reply
+                    .send(Err(HarnessError::Timeout("dispatch")))
+                    .unwrap();
+                attempt.turn
+            });
+            let error = result.unwrap_err();
+            assert_eq!(error.code, ErrorCode::Timeout);
+            assert!(!error.not_sent);
+            let owner = rig
+                .inner()
+                .deps
+                .store
+                .read(move |conn| owner_snapshot(conn, receiver))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(owner.turn.unwrap().turn, turn);
+            assert!(owner.key.reservation.is_some());
+            assert!(owner.slot_held);
+            let phase = if reject_verdict {
+                OwnerPhase::Submitting
+            } else {
+                OwnerPhase::Unresolved
+            };
+            assert_eq!(owner.phase, phase);
+
+            let busy = send("send again").await.unwrap_err();
+            assert_eq!(busy.code, ErrorCode::Conflict);
+            assert!(busy.not_sent);
+            if reject_verdict {
+                assert_eq!(busy.message, error.message);
+            } else {
+                assert_eq!(
+                    busy.message,
+                    format!("receiver_busy: the previous turn's delivery is unknown; stop session {receiver} or wait for its confirmed end"),
+                );
+            }
+            assert!(attempts.try_recv().is_err());
+            rig.kernel.shutdown().await;
+        }
+    }))
     .await
     .unwrap();
 }
