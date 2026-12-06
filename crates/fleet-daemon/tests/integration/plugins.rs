@@ -15,6 +15,7 @@ use crate::wait;
 
 use wait::turn_ended;
 
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -42,6 +43,7 @@ use fleet_proc::Supervisor;
 use fleet_protocol::error::ErrorCode;
 use fleet_protocol::event::{EventBody, SubscriptionFilter};
 use fleet_protocol::request::CreateSession;
+use futures::FutureExt as _;
 use parking_lot::Mutex;
 use tempfile::TempDir;
 
@@ -483,6 +485,38 @@ fn notice_code(body: &EventBody) -> Option<&str> {
         },
         _ => None,
     }
+}
+
+/// Report the resume status, fingerprint, and skills for each open.
+/// An open has no skills if plugin preparation fails.
+/// Read only notices that the subscription already has.
+fn opens_report(opens: &[OpenRec], sub: &mut Subscription) -> String {
+    let mut out = String::new();
+    for (i, open) in opens.iter().enumerate() {
+        write!(
+            out,
+            "\nopen {i}: resumed {}, fingerprint {:?}, view {:?}",
+            open.resumed, open.fingerprint, open.view
+        )
+        .unwrap();
+    }
+    while let Some(Some(delivery)) = sub.next().now_or_never() {
+        match delivery {
+            Delivery::Event(e) => {
+                if let EventBody::Session { event, .. } = &*e.body
+                    && let EventKind::Notice { notice } = &event.kind
+                {
+                    write!(out, "\nnotice {}: {}", notice.code, notice.message).unwrap();
+                }
+            }
+            Delivery::Deltas { .. } => {}
+            Delivery::Lagged => {
+                out.push_str("\n(the subscription lagged)");
+                break;
+            }
+        }
+    }
+    out
 }
 
 fn names(view: &[String]) -> Vec<&str> {
@@ -1554,10 +1588,13 @@ async fn a_harness_that_cannot_switch_in_place_is_restarted_and_resumed() {
         ..Options::default()
     })
     .await;
+    // Read the subscription only if an open count is incorrect.
+    let mut sub = rig.subscribe();
     rig.add("claude").await;
     let session = rig.create(Some(vec![CODEWORD]), &[]).await;
     rig.turn(session.id).await;
-    assert_eq!(rig.log.opens().len(), 1);
+    let opens = rig.log.opens();
+    assert_eq!(opens.len(), 1, "{}", opens_report(&opens, &mut sub));
 
     rig.patch(
         session.id,
@@ -1571,7 +1608,12 @@ async fn a_harness_that_cannot_switch_in_place_is_restarted_and_resumed() {
     rig.turn(session.id).await;
 
     let opens = rig.log.opens();
-    assert_eq!(opens.len(), 2, "park + resume");
+    assert_eq!(
+        opens.len(),
+        2,
+        "park + resume{}",
+        opens_report(&opens, &mut sub)
+    );
     assert!(
         opens[1].resumed,
         "resumed from the same native conversation"
