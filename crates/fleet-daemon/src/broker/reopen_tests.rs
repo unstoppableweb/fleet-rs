@@ -4104,20 +4104,43 @@ async fn cutover_startup_cancels_rowless_launch_grants_before_readiness() {
 enum RowlessLaunchEnd {
     Failure,
     DelegateStop,
-    TreeStop { join: bool },
+    TreeStop,
+    JoinStop,
+    LaunchDuringJoin,
+    JoinForce,
 }
 
 #[tokio::test]
 async fn tree_stop_join_cancels_a_rowless_launch() {
-    assert_live_rowless_launch_receipt(RowlessLaunchEnd::TreeStop { join: true }).await;
+    assert_live_rowless_launch_receipt(RowlessLaunchEnd::JoinStop).await;
 }
 
 #[tokio::test]
 async fn direct_tree_stop_cancels_a_rowless_launch() {
-    assert_live_rowless_launch_receipt(RowlessLaunchEnd::TreeStop { join: false }).await;
+    assert_live_rowless_launch_receipt(RowlessLaunchEnd::TreeStop).await;
 }
 
-async fn stop_tree_with_rowless_launch(rig: &Rig, root: SessionId, child: SessionId, join: bool) {
+#[tokio::test]
+async fn tree_stop_join_cancels_a_launch_before_close_finishes() {
+    assert_live_rowless_launch_receipt(RowlessLaunchEnd::LaunchDuringJoin).await;
+}
+
+#[tokio::test]
+async fn tree_stop_join_does_not_cancel_a_launch_during_force_close() {
+    assert_live_rowless_launch_receipt(RowlessLaunchEnd::JoinForce).await;
+}
+
+async fn stop_tree_with_rowless_launch(
+    rig: &Rig,
+    root: SessionId,
+    child: SessionId,
+    end: RowlessLaunchEnd,
+    complete_launch: impl Future<Output = ()>,
+) {
+    let join = !matches!(end, RowlessLaunchEnd::TreeStop);
+    let during_join = matches!(end, RowlessLaunchEnd::LaunchDuringJoin);
+    let force = matches!(end, RowlessLaunchEnd::JoinForce);
+    tokio::pin!(complete_launch);
     let inner = rig.inner();
     let token = inner.state.lock().trees[&root].spawning[&child]
         .cancel
@@ -4126,7 +4149,14 @@ async fn stop_tree_with_rowless_launch(rig: &Rig, root: SessionId, child: Sessio
     let (mut closing, release_close) = rig.probe.close_without_exit.arm(root);
     let plain = if join {
         let sessions = Arc::clone(sessions);
-        let plain = tokio::spawn(async move { sessions.stop(root).await });
+        let worktree = rig.worktree;
+        let plain = tokio::spawn(async move {
+            if force {
+                sessions.stop_in_worktree(worktree).await.map(|_| ())
+            } else {
+                sessions.stop(root).await
+            }
+        });
         (&mut closing).await.unwrap();
         Some(plain)
     } else {
@@ -4142,6 +4172,12 @@ async fn stop_tree_with_rowless_launch(rig: &Rig, root: SessionId, child: Sessio
             {
                 tokio::task::yield_now().await;
             }
+            if during_join {
+                assert!(token.is_cancelled());
+                complete_launch.as_mut().await;
+            } else if force {
+                assert!(!token.is_cancelled());
+            }
         } else {
             closing.await.unwrap();
         }
@@ -4156,7 +4192,10 @@ async fn stop_tree_with_rowless_launch(rig: &Rig, root: SessionId, child: Sessio
     if let Some(plain) = plain {
         plain.await.unwrap().unwrap();
     }
-    assert!(token.is_cancelled());
+    assert_eq!(token.is_cancelled(), !force);
+    if !during_join {
+        complete_launch.await;
+    }
 }
 
 #[tokio::test]
@@ -4173,7 +4212,10 @@ async fn assert_live_rowless_launch_receipt(end: RowlessLaunchEnd) {
     use fleet_store::broker_delivery::{GenerationId, generation};
 
     tokio::time::timeout(WAIT, async {
-        let tree = matches!(end, RowlessLaunchEnd::TreeStop { .. });
+        let tree = !matches!(
+            end,
+            RowlessLaunchEnd::Failure | RowlessLaunchEnd::DelegateStop
+        );
         let (rig, parent) = if tree {
             let rig = Rig::with_policy(quiet(), None, false).await;
             let root = rig
@@ -4220,8 +4262,14 @@ async fn assert_live_rowless_launch_receipt(end: RowlessLaunchEnd) {
             ("pending".into(), false)
         );
         assert_eq!(rig.kernel.broker.tree_stats(parent).running, 1);
-        let failed = matches!(end, RowlessLaunchEnd::Failure);
-        let expected = if failed {
+        let complete_launch = async {
+            release.send(()).unwrap();
+            assert!(launch.await.unwrap().is_error);
+            finished.await.unwrap();
+        };
+        let force = matches!(end, RowlessLaunchEnd::JoinForce);
+        let failed = matches!(end, RowlessLaunchEnd::Failure) || force;
+        if matches!(end, RowlessLaunchEnd::Failure) {
             let db = rusqlite::Connection::open(Paths::new(&rig.home).db).unwrap();
             db.execute_batch(
                 "CREATE TABLE refused_launch (id BLOB PRIMARY KEY);
@@ -4232,20 +4280,21 @@ async fn assert_live_rowless_launch_receipt(end: RowlessLaunchEnd) {
             .unwrap();
             db.execute("INSERT INTO refused_launch VALUES (?1)", [child.as_uuid()])
                 .unwrap();
-            "launch_failed_before_session"
-        } else if let RowlessLaunchEnd::TreeStop { join } = end {
-            stop_tree_with_rowless_launch(&rig, parent, child, join).await;
-            "launch_cancelled_before_session"
+            complete_launch.await;
+        } else if tree {
+            stop_tree_with_rowless_launch(&rig, parent, child, end, complete_launch).await;
         } else {
             let stopped = rig
                 .tool(parent, "fleet_delegate_stop", json!({"delegate": child}))
                 .await;
             assert_eq!(stopped["stopped"], true, "{stopped}");
+            complete_launch.await;
+        }
+        let expected = if failed {
+            "launch_failed_before_session"
+        } else {
             "launch_cancelled_before_session"
         };
-        release.send(()).unwrap();
-        assert!(launch.await.unwrap().is_error);
-        finished.await.unwrap();
         let outcome = store.read(receipt).await.unwrap();
         assert_eq!(outcome, (expected.into(), false));
         assert!(

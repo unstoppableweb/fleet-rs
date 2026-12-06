@@ -324,6 +324,7 @@ pub(super) struct Live {
 
 pub(super) struct AcpClose {
     pub(super) mode: CloseMode,
+    pub(super) tree_stop_admitted: bool,
     pub(super) result: watch::Sender<Option<ServiceResult<()>>>,
 }
 
