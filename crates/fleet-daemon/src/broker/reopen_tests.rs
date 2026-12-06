@@ -1631,13 +1631,23 @@ impl HarnessDriver for ControlledFake {
             .as_deref()
             .is_some_and(|agent| agent.contains("close_without_exit=1"))
             .then(|| (spec.session, Arc::clone(&self.close_without_exit)));
+        let panic_on_park = spec
+            .harness
+            .agent
+            .as_deref()
+            .is_some_and(|agent| agent.contains("panic_on_park=1"));
         let handle = self.driver.open(spec, sink).await?;
-        if dispatch.is_some() || report_steer.is_some() || close_without_exit.is_some() {
+        if dispatch.is_some()
+            || report_steer.is_some()
+            || close_without_exit.is_some()
+            || panic_on_park
+        {
             Ok(Arc::new(GatedHarness {
                 handle,
                 dispatch,
                 report_steer,
                 close_without_exit,
+                panic_on_park,
             }))
         } else {
             Ok(handle)
@@ -1669,6 +1679,7 @@ struct GatedHarness {
     dispatch: Option<tokio::sync::mpsc::UnboundedSender<DispatchAttempt>>,
     report_steer: Option<tokio::sync::mpsc::UnboundedSender<ReportSteerAttempt>>,
     close_without_exit: Option<(SessionId, Arc<crate::test_gate::Gate>)>,
+    panic_on_park: bool,
 }
 
 #[async_trait]
@@ -1723,6 +1734,10 @@ impl HarnessSession for GatedHarness {
         &self,
         mode: fleet_harness::CloseMode,
     ) -> Result<fleet_core::model::NativeRef, HarnessError> {
+        assert!(
+            mode != fleet_harness::CloseMode::Park || !self.panic_on_park,
+            "unwind the actor without a session end"
+        );
         if let Some((session, gate)) = &self.close_without_exit {
             gate.pause(*session).await;
             return Ok(self.handle.native_ref());
@@ -1865,6 +1880,7 @@ fn stopped(session: SessionId) -> SessionEnd {
         turn_cut: false,
         owned: None,
         unused: None,
+        writer_life: None,
     }
 }
 
@@ -9808,6 +9824,7 @@ async fn cutover_end_cannot_match_a_replacement_run_with_the_same_generation() {
             turn_cut: true,
             owned: None,
             unused: None,
+            writer_life: None,
         };
         let (old_queued, deliver_old) = inner.gates.end.arm(child);
         hooks.session_ended(end.clone());
@@ -13211,12 +13228,16 @@ async fn background_idle_stop_ends_the_generation() {
 }
 
 async fn start_background(rig: &Rig, root: SessionId) -> SessionId {
+    start_background_with(rig, root, "fake:chunks=1").await
+}
+
+async fn start_background_with(rig: &Rig, root: SessionId, agent: &str) -> SessionId {
     let out = rig
         .tool(
             root,
             "fleet_delegate",
             json!({
-                "agent": "fake:chunks=1", "prompt": "!background shell build"
+                "agent": agent, "prompt": "!background shell build"
             }),
         )
         .await;
@@ -13299,6 +13320,832 @@ async fn background_clear_before_native_followup_does_not_settle() {
     .await;
     assert!(rig.inner().deliver_now(root).await.is_none());
     rig.kernel.shutdown().await;
+}
+
+async fn idle_after_native_background_turn(rig: &Rig, root: SessionId) -> SessionId {
+    idle_after_native_background_turn_with(rig, root, "fake:chunks=1").await
+}
+
+async fn idle_after_native_background_turn_with(
+    rig: &Rig,
+    root: SessionId,
+    agent: &str,
+) -> SessionId {
+    use fleet_store::broker_delivery::{OwnerPhase, owner_snapshot};
+
+    let child = start_background_with(rig, root, agent).await;
+    let (proof, epoch) = {
+        let state = rig.inner().state.lock();
+        let run = &state.runs[&child];
+        (
+            run.owned_wait.unwrap(),
+            run.background_wait.as_ref().unwrap().epoch,
+        )
+    };
+    clear_background(rig, child).await;
+    let turn = native_start(rig, child).await;
+    native_end(rig, child, turn).await;
+    rig.actor_idle(child).await;
+    assert_eq!(rig.state(child).await, SessionState::Idle);
+    let owner = rig
+        .inner()
+        .deps
+        .store
+        .read(move |conn| owner_snapshot(conn, child))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(owner.phase, OwnerPhase::Waiting);
+    assert_eq!(owner.key, proof.key);
+    assert_eq!(owner.provider_fence, None);
+    let state = rig.inner().state.lock();
+    let run = &state.runs[&child];
+    assert_eq!(run.owned_wait, Some(proof));
+    assert_eq!(run.background_wait.as_ref().unwrap().epoch, epoch);
+    child
+}
+
+#[tokio::test]
+async fn cutover_idle_scan_preserves_the_live_background_timeout() {
+    let rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let root = rig.root().await;
+    let sessions = &rig.kernel.sessions;
+    sessions
+        .update_with_pin(root, None, None, None, Some(true), None)
+        .await
+        .unwrap();
+    let child = idle_after_native_background_turn(&rig, root).await;
+    let life = sessions.writer_life(child).unwrap();
+
+    let parked = sessions.run_idle_park().await;
+    let after_scan = rig.state(child).await;
+    let after_scan_life = sessions.writer_life(child);
+    tokio::time::pause();
+    tokio::time::advance(super::settle::BACKGROUND_WAIT_LIMIT).await;
+    tokio::time::resume();
+    wait_for("the timeout or the retired timer", || async {
+        let state = rig.inner().state.lock();
+        state
+            .runs
+            .get(&child)
+            .is_none_or(|run| after_scan == SessionState::Parked && run.background_wait.is_none())
+            .then_some(())
+    })
+    .await;
+    let result = record(&rig, root, child).await;
+    let after_tick = rig.state(child).await;
+    assert_eq!(
+        (
+            parked,
+            after_scan,
+            after_tick,
+            result.reason.as_deref(),
+            result.results.len()
+        ),
+        (
+            0,
+            SessionState::Idle,
+            SessionState::Stopped,
+            Some("background_wait_timeout"),
+            1
+        ),
+        "the scan must leave the actor live so the timer can settle the wait"
+    );
+    assert_eq!(after_scan_life, Some(life));
+    assert_eq!(result.generation, 1);
+    assert_eq!(result.status, DelegationStatus::Failed);
+    let confirmed: u32 = rig
+        .inner()
+        .deps
+        .store
+        .read(move |conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM broker_delivery_owner_operations
+                 WHERE session_id = ?1 AND kind = 'confirm_expired_wait_close'",
+                [child.as_uuid()],
+                |row| row.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(confirmed, 1);
+    assert_eq!(rig.state(root).await, SessionState::Idle);
+    rig.inner().deliver_now(root).await.unwrap();
+    wait_for("one timeout report", || async {
+        (rig.mentions(root, child).await == 1).then_some(())
+    })
+    .await;
+    assert!(
+        rig.user_texts(root)
+            .await
+            .iter()
+            .any(|text| text.contains("background_wait_timeout"))
+    );
+    assert!(rig.inner().deliver_now(root).await.is_none());
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn cutover_idle_control_plain_session_parks() {
+    let rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let session = rig.root().await;
+    assert_eq!(rig.kernel.sessions.run_idle_park().await, 1);
+    assert_eq!(rig.state(session).await, SessionState::Parked);
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn cutover_idle_control_wait_without_timer_parks() {
+    let rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let root = rig.root().await;
+    let child = rig.delegate(root, "fake:chunks=1,steer=1", "!wait").await;
+    let grandchild = rig.delegate(child, "fake:chunks=1", "!wait").await;
+    rig.kernel
+        .sessions
+        .steer(child, TurnInput::text("finish this turn"))
+        .await
+        .unwrap();
+    background_idle(&rig, root, child).await;
+    rig.actor_idle(child).await;
+    {
+        let state = rig.inner().state.lock();
+        let run = &state.runs[&child];
+        assert!(run.owned_wait.is_some());
+        assert!(run.wait_completion.is_some());
+        assert!(run.background_wait.is_none());
+    }
+    assert_eq!(rig.kernel.sessions.run_idle_park().await, 1);
+    assert_eq!(rig.state(child).await, SessionState::Parked);
+    assert!(matches!(
+        rig.state(grandchild).await,
+        SessionState::Running { .. }
+    ));
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn cutover_idle_control_retired_timer_parks() {
+    let rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let root = rig.root().await;
+    let child = idle_after_native_background_turn(&rig, root).await;
+    let turn = native_start(&rig, child).await;
+    let inner = rig.inner();
+    let epoch = inner.state.lock().runs[&child].background_epoch;
+    inner.background_expired(child, 1, epoch);
+    wait_for("the provider fence to retire the timer", || async {
+        inner.state.lock().runs[&child]
+            .background_wait
+            .is_none()
+            .then_some(())
+    })
+    .await;
+    native_end(&rig, child, turn).await;
+    rig.actor_idle(child).await;
+    assert_eq!(rig.kernel.sessions.run_idle_park().await, 1);
+    assert_eq!(rig.state(child).await, SessionState::Parked);
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn cutover_idle_control_person_park_closes() {
+    let rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let root = rig.root().await;
+    let child = idle_after_native_background_turn(&rig, root).await;
+    rig.kernel.sessions.park(child).await.unwrap();
+    assert_eq!(rig.state(child).await, SessionState::Parked);
+    assert!(!rig.delegation_settled(root, child).await);
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn cutover_idle_control_parent_park_closes() {
+    use crate::ctx::{Caller, Evidence, SessionCaller};
+    use fleet_protocol::{RequestBody, ResponseBody};
+
+    let rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let root = rig.root().await;
+    let child = idle_after_native_background_turn(&rig, root).await;
+    let mut ctx = RequestCtx::internal();
+    ctx.caller = Caller::Session(SessionCaller {
+        session: Some(root),
+        harness: None,
+        evidence: Evidence::Credential,
+    });
+    assert!(matches!(
+        rig.kernel
+            .handle(&ctx, RequestBody::ParkSession { id: child })
+            .await
+            .unwrap(),
+        ResponseBody::Ok
+    ));
+    assert_eq!(rig.state(child).await, SessionState::Parked);
+    assert!(!rig.delegation_settled(root, child).await);
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn cutover_idle_control_capacity_reclaimer_parks() {
+    let rig = Rig::with(Limits {
+        max_live_sessions: 2,
+        idle_park_after: Duration::from_hours(1),
+        ..quiet()
+    })
+    .await;
+    enable_cutover(&rig).await;
+    let root = rig.root().await;
+    let child = idle_after_native_background_turn(&rig, root).await;
+    let admitted = rig.root().await;
+    assert!(rig.kernel.sessions.is_live(admitted));
+    assert_eq!(rig.state(child).await, SessionState::Parked);
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn cutover_idle_control_interrupt_requires_a_turn() {
+    let rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let root = rig.root().await;
+    let child = idle_after_native_background_turn(&rig, root).await;
+    let sessions = &rig.kernel.sessions;
+    assert_eq!(
+        sessions.interrupt(child).await.unwrap_err().message,
+        "no turn is running"
+    );
+    let turn = native_start(&rig, child).await;
+    sessions.interrupt(child).await.unwrap();
+    rig.probe
+        .sink(child)
+        .emit(fleet_core::EventKind::TurnEnded {
+            turn,
+            outcome: fleet_core::event::TurnOutcome::Interrupted,
+            usage: None,
+        })
+        .await
+        .unwrap();
+    rig.turn_ended(child, turn).await;
+    rig.actor_idle(child).await;
+    assert_eq!(rig.state(child).await, SessionState::Idle);
+    assert!(!rig.delegation_settled(root, child).await);
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn cutover_idle_control_stop_before_timeout_preserves_its_reason() {
+    use fleet_protocol::RequestBody;
+
+    let rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let root = rig.root().await;
+    for parent_stop in [true, false] {
+        let child = idle_after_native_background_turn(&rig, root).await;
+        let epoch = rig.inner().state.lock().runs[&child].background_epoch;
+        let reason = if parent_stop {
+            rig.tool(root, "fleet_delegate_stop", json!({"delegate": child}))
+                .await;
+            "stopped_by_parent"
+        } else {
+            let mut ctx = RequestCtx::internal();
+            ctx.caller = crate::ctx::Caller::Person;
+            rig.kernel
+                .handle(
+                    &ctx,
+                    RequestBody::StopSession {
+                        id: child,
+                        scope: StopScope::Session,
+                    },
+                )
+                .await
+                .unwrap();
+            "stopped"
+        };
+        wait_for("the stop settlement", || async {
+            rig.delegation_settled(root, child).await.then_some(())
+        })
+        .await;
+        rig.inner().background_expired(child, 1, epoch);
+        let result = record(&rig, root, child).await;
+        assert_eq!(result.status, DelegationStatus::Stopped);
+        assert_eq!(result.reason.as_deref(), Some(reason));
+        assert_eq!(result.results.len(), 1);
+        assert_eq!(rig.inner().deliver_now(root).await.is_none(), parent_stop);
+    }
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn cutover_idle_control_timeout_before_stop_preserves_one_result() {
+    let rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let root = rig.root().await;
+    let child = idle_after_native_background_turn(&rig, root).await;
+    let sessions = &rig.kernel.sessions;
+    let (committed, close) = sessions.background_expiry_commit_gate().arm(child);
+    let epoch = rig.inner().state.lock().runs[&child].background_epoch;
+    rig.inner().background_expired(child, 1, epoch);
+    tokio::time::timeout(WAIT, committed)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut stop = Box::pin(sessions.stop(child));
+    assert!(futures::poll!(&mut stop).is_pending());
+    close.send(()).unwrap();
+    stop.await.unwrap();
+    wait_for("one timeout settlement", || async {
+        rig.delegation_settled(root, child).await.then_some(())
+    })
+    .await;
+    let result = record(&rig, root, child).await;
+    assert_eq!(result.status, DelegationStatus::Failed);
+    assert_eq!(result.reason.as_deref(), Some("background_wait_timeout"));
+    assert_eq!(result.results.len(), 1);
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn cutover_idle_control_shutdown_parks_and_does_not_restore_the_timer() {
+    let mut rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let root = rig.root().await;
+    let child = idle_after_native_background_turn(&rig, root).await;
+    tokio::time::timeout(Duration::from_secs(10), rig.restart())
+        .await
+        .expect("shutdown parks the delegate before the fallback deadline");
+    assert_eq!(rig.state(child).await, SessionState::Parked);
+    assert!(
+        rig.inner()
+            .state
+            .lock()
+            .runs
+            .get(&child)
+            .is_none_or(|run| run.background_wait.is_none())
+    );
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn cutover_idle_undo_keeps_the_original_timer() {
+    expiry_gate_person_send_undoes_wake(Some(UndoTimer::Exact)).await;
+}
+
+#[tokio::test]
+async fn cutover_idle_unregister_releases_only_its_grant() {
+    use crate::sessions::SessionHooks;
+
+    let rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let root = rig.root().await;
+    let sessions = &rig.kernel.sessions;
+    let victim =
+        idle_after_native_background_turn_with(&rig, root, "fake:chunks=1,panic_on_park=1").await;
+    for _ in 0..7 {
+        idle_after_native_background_turn(&rig, root).await;
+    }
+    assert_eq!(sessions.run_idle_park().await, 0);
+    let hooks = super::Hooks(Arc::downgrade(rig.inner()));
+    let (incarnation, life) = sessions.writer_life(victim).unwrap();
+    hooks.actor_unregistered(SessionId::new(), (incarnation, life));
+    hooks.actor_unregistered(victim, (incarnation + 1, life));
+    hooks.actor_unregistered(victim, (incarnation, life - 1));
+    assert_eq!(rig.inner().state.lock().idle_wait_grants.len(), 8);
+    let next = idle_after_native_background_turn(&rig, root).await;
+    assert!(
+        tokio::time::timeout(WAIT, sessions.park(victim))
+            .await
+            .unwrap()
+            .is_err()
+    );
+    wait_for("the actor registration is gone", || async {
+        (!sessions.is_live(victim)).then_some(())
+    })
+    .await;
+    assert!(
+        rig.inner().state.lock().runs[&victim]
+            .installed_timed_wait()
+            .is_some()
+    );
+    assert_eq!(rig.state(victim).await, SessionState::Idle);
+    assert_eq!(
+        hooks.protect_idle_wait(next, sessions.writer_life(next).unwrap()),
+        Some(true),
+        "only seven registered actors still hold grants"
+    );
+    assert_eq!(rig.inner().state.lock().idle_wait_grants.len(), 8);
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn cutover_idle_wait_cap_is_shared_and_reuses_grants() {
+    let rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let roots = [rig.root().await, rig.root().await];
+    let sessions = &rig.kernel.sessions;
+    let mut children = Vec::new();
+    for index in 0..9 {
+        let root = roots[index % roots.len()];
+        children.push((root, idle_after_native_background_turn(&rig, root).await));
+    }
+    let output = rig.home.join("idle-scan.jsonl");
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(std::fs::File::create(&output).unwrap())
+        .json()
+        .finish();
+    let capture = tracing::subscriber::set_default(subscriber);
+    assert_eq!(sessions.run_idle_park().await, 1);
+    let mut protected = Vec::new();
+    let mut parked = None;
+    for (root, child) in children {
+        if sessions.is_live(child) {
+            assert_eq!(rig.state(child).await, SessionState::Idle);
+            protected.push((root, child));
+        } else {
+            assert_eq!(rig.state(child).await, SessionState::Parked);
+            assert!(parked.replace(child).is_none());
+        }
+    }
+    assert_eq!(protected.len(), 8);
+    assert_eq!(
+        sessions.run_idle_park().await,
+        0,
+        "keep the eight existing grants"
+    );
+    drop(capture);
+    let output = std::fs::read_to_string(output).unwrap();
+    let cap_note = "The timed-wait limit of eight is full. The idle scan can park this session.";
+    let notes: Vec<Value> = output
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|event| event["fields"]["message"] == cap_note)
+        .collect();
+    let [note] = notes.as_slice() else {
+        panic!("the periodic scan records exactly one cap note: {notes:?}");
+    };
+    assert_eq!(note["level"], "INFO");
+    assert_eq!(
+        note["fields"],
+        json!({
+            "message": cap_note, "session": parked.unwrap().to_string(),
+            "policy": "IdleTimeout", "timed_wait": true, "protected": false,
+        })
+    );
+    let (root, victim) = protected[0];
+    rig.tool(root, "fleet_delegate_stop", json!({"delegate": victim}))
+        .await;
+    wait_for("the stopped delegate to release its wait", || async {
+        rig.delegation_settled(root, victim).await.then_some(())
+    })
+    .await;
+    let next = idle_after_native_background_turn(&rig, root).await;
+    assert_eq!(sessions.run_idle_park().await, 0);
+    assert!(sessions.is_live(next));
+    rig.kernel.shutdown().await;
+}
+
+async fn assert_idle_wait_releases_grant(release: impl FnOnce(&Rig, SessionId)) {
+    use crate::sessions::SessionHooks;
+
+    let rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let root = rig.root().await;
+    let victim = idle_after_native_background_turn(&rig, root).await;
+    for _ in 0..7 {
+        idle_after_native_background_turn(&rig, root).await;
+    }
+    let sessions = &rig.kernel.sessions;
+    assert_eq!(sessions.run_idle_park().await, 0, "fill all eight grants");
+    release(&rig, victim);
+    let next = idle_after_native_background_turn(&rig, root).await;
+    let hooks = super::Hooks(Arc::downgrade(rig.inner()));
+    assert_eq!(
+        hooks.protect_idle_wait(next, sessions.writer_life(next).unwrap()),
+        Some(true),
+        "the next wait can get a grant before the prior holder parks"
+    );
+    assert_eq!(
+        sessions.run_idle_park().await,
+        1,
+        "park only the prior holder"
+    );
+    assert_eq!(rig.state(victim).await, SessionState::Parked);
+    assert_eq!(rig.state(next).await, SessionState::Idle);
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn cutover_idle_wait_release_on_timer_removal() {
+    assert_idle_wait_releases_grant(|rig, child| {
+        let mut state = rig.inner().state.lock();
+        assert!(
+            state
+                .runs
+                .get_mut(&child)
+                .unwrap()
+                .background_wait
+                .take()
+                .is_some()
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn cutover_idle_wait_release_on_turn_reset() {
+    assert_idle_wait_releases_grant(|rig, child| {
+        let mut state = rig.inner().state.lock();
+        state.runs.get_mut(&child).unwrap().reset_turns(true);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn cutover_idle_wait_release_on_owned_submission() {
+    use crate::sessions::SessionHooks;
+
+    assert_idle_wait_releases_grant(|rig, child| {
+        let inner = rig.inner();
+        let owner = {
+            let mut state = inner.state.lock();
+            let issuer = inner.reservation_issuer.read();
+            let run = state.runs.get_mut(&child).unwrap();
+            let mut owner = run.owned_wait.unwrap().key;
+            owner.reservation = Some(run.reserve_slot(issuer.as_ref().unwrap()).id());
+            owner
+        };
+        super::Hooks(Arc::downgrade(inner)).owned_turn_submitting(child, TurnId::new(), owner);
+        assert!(inner.state.lock().runs[&child].owned_wait.is_none());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn cutover_idle_wait_rejects_a_different_proof_on_the_same_marker() {
+    let rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let root = rig.root().await;
+    let child = idle_after_native_background_turn(&rig, root).await;
+    let sessions = &rig.kernel.sessions;
+    assert_eq!(sessions.run_idle_park().await, 0);
+    {
+        let mut state = rig.inner().state.lock();
+        let proof = state
+            .runs
+            .get_mut(&child)
+            .unwrap()
+            .owned_wait
+            .as_mut()
+            .unwrap();
+        proof.key.revision += 1;
+    }
+    assert_eq!(sessions.run_idle_park().await, 1);
+    assert_eq!(rig.state(child).await, SessionState::Parked);
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn cutover_idle_wait_rejects_stale_writer_life() {
+    use crate::sessions::SessionHooks;
+
+    let rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let root = rig.root().await;
+    let child = idle_after_native_background_turn(&rig, root).await;
+    let (incarnation, life) = rig.kernel.sessions.writer_life(child).unwrap();
+    let hooks = super::Hooks(Arc::downgrade(rig.inner()));
+    assert_eq!(
+        hooks.protect_idle_wait(child, (incarnation + 1, life)),
+        None
+    );
+    assert_eq!(
+        hooks.protect_idle_wait(child, (incarnation, life + 1)),
+        None
+    );
+    assert_eq!(
+        hooks.protect_idle_wait(child, (incarnation, life)),
+        Some(true)
+    );
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn cutover_idle_wait_requires_current_owned_wait_and_result() {
+    use crate::sessions::SessionHooks;
+    use fleet_store::broker_delivery::EndEvidence;
+
+    type StateEdit = fn(&mut super::state::Run);
+    let edits: &[(&str, StateEdit)] = &[
+        ("owned proof", |run| run.owned_wait = None),
+        ("settling", |run| run.settling = true),
+        ("settlement pending", |run| run.settlement_pending = true),
+        ("timer epoch", |run| run.background_epoch += 1),
+        ("waiting evidence", |run| {
+            run.owned_wait.as_mut().unwrap().evidence = EndEvidence::DefinitelyUnsent(None);
+        }),
+        ("owner parent", |run| {
+            run.owned_wait.as_mut().unwrap().key.parent = None;
+        }),
+        ("owner generation", |run| {
+            run.owned_wait.as_mut().unwrap().key.generation = Some(run.rec.generation + 1);
+        }),
+        ("owner reservation", |run| {
+            run.owned_wait.as_mut().unwrap().key.reservation =
+                Some(fleet_core::ReservationId::new());
+        }),
+        ("owned turn life", |run| {
+            run.owned_wait.as_mut().unwrap().turn.life += 1;
+        }),
+        ("owned turn", |run| {
+            run.owned_wait.as_mut().unwrap().turn.turn = TurnId::new();
+        }),
+        ("result generation", |run| {
+            let stamp = &mut run.wait_completion.as_mut().unwrap().0;
+            stamp.generation += 1;
+            run.turn = Some(*stamp);
+        }),
+        ("result life", |run| run.turn_life = uuid::Uuid::now_v7()),
+        ("observed turn", |run| run.turn = None),
+    ];
+    tokio::time::timeout(WAIT, async {
+        let rig = Rig::new().await;
+        enable_cutover(&rig).await;
+        let root = rig.root().await;
+        let child = idle_after_native_background_turn(&rig, root).await;
+        let life = rig.kernel.sessions.writer_life(child).unwrap();
+        let inner = rig.inner();
+        let hooks = super::Hooks(Arc::downgrade(inner));
+        let (proof, turn, turn_life, epoch, stamp) = {
+            let state = inner.state.lock();
+            let run = &state.runs[&child];
+            (
+                run.owned_wait.unwrap(),
+                run.turn,
+                run.turn_life,
+                run.background_epoch,
+                run.wait_completion.as_ref().unwrap().0,
+            )
+        };
+        for (name, edit) in edits {
+            assert_eq!(hooks.protect_idle_wait(child, life), Some(true));
+            {
+                let mut state = inner.state.lock();
+                let run = state.runs.get_mut(&child).unwrap();
+                edit(run);
+                if let Some(proof) = run.owned_wait {
+                    run.background_wait.as_mut().unwrap().proof = Some(proof);
+                }
+            }
+            assert_eq!(hooks.protect_idle_wait(child, life), None, "{name}");
+            let mut state = inner.state.lock();
+            let run = state.runs.get_mut(&child).unwrap();
+            run.owned_wait = Some(proof);
+            run.background_wait.as_mut().unwrap().proof = Some(proof);
+            run.turn = turn;
+            run.turn_life = turn_life;
+            run.background_epoch = epoch;
+            run.wait_completion.as_mut().unwrap().0 = stamp;
+            run.settling = false;
+            run.settlement_pending = false;
+        }
+        let saved = inner
+            .state
+            .lock()
+            .runs
+            .get_mut(&child)
+            .unwrap()
+            .wait_completion
+            .take();
+        assert_eq!(hooks.protect_idle_wait(child, life), None, "saved result");
+        inner
+            .state
+            .lock()
+            .runs
+            .get_mut(&child)
+            .unwrap()
+            .wait_completion = saved;
+        rig.kernel.shutdown().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn cutover_idle_wait_park_releases_an_exact_grant_without_a_reader() {
+    use crate::sessions::SessionHooks;
+    use fleet_store::broker_delivery::owner_snapshot;
+
+    for capacity in [false, true] {
+        tokio::time::timeout(WAIT, async {
+            let rig = Rig::with(Limits {
+                max_live_sessions: 9,
+                idle_park_after: Duration::from_hours(1),
+                ..quiet()
+            })
+            .await;
+            enable_cutover(&rig).await;
+            let root = rig.root().await;
+            let mut holders = Vec::new();
+            for _ in 0..8 {
+                holders.push(idle_after_native_background_turn(&rig, root).await);
+            }
+            let sessions = &rig.kernel.sessions;
+            let inner = rig.inner();
+            assert_eq!(sessions.run_idle_park().await, 0);
+            let oldest = holders[0];
+            let (incarnation, life) = sessions.writer_life(oldest).unwrap();
+            inner.left(
+                &SessionEnd {
+                    state: SessionState::Parked,
+                    writer_life: Some((incarnation, life + 1)),
+                    ..stopped(oldest)
+                },
+                false,
+            );
+            assert_eq!(inner.state.lock().idle_wait_grants.len(), 8);
+            inner.left(
+                &SessionEnd {
+                    state: SessionState::Parked,
+                    writer_life: Some((incarnation, life)),
+                    ..stopped(oldest)
+                },
+                false,
+            );
+            assert_eq!(sessions.writer_life(oldest), Some((incarnation, life)));
+            assert!(
+                inner.state.lock().runs[&oldest]
+                    .installed_timed_wait()
+                    .is_some()
+            );
+            assert_eq!(
+                inner.state.lock().idle_wait_grants.len(),
+                7,
+                "the Park end hook must release the grant before the actor unregisters"
+            );
+            assert_eq!(
+                super::Hooks(Arc::downgrade(inner)).protect_idle_wait(oldest, (incarnation, life)),
+                Some(true)
+            );
+            if !capacity {
+                sessions.park(oldest).await.unwrap();
+            }
+            let next = idle_after_native_background_turn(&rig, root).await;
+            let parked: Vec<_> = holders
+                .into_iter()
+                .filter(|child| !sessions.is_live(*child))
+                .collect();
+            let [parked] = parked.as_slice() else {
+                panic!("one holder must park before the next grant: {parked:?}");
+            };
+            assert_eq!(rig.state(*parked).await, SessionState::Parked);
+            assert!(inner.state.lock().runs[parked].background_wait.is_some());
+            let mut readers = Vec::new();
+            for _ in 0..fleet_store::StoreConfig::default().read_pool_size {
+                let store = inner.deps.store.clone();
+                let (leased, ready) = tokio::sync::oneshot::channel();
+                let (release, hold) = std::sync::mpsc::channel();
+                let reader = tokio::spawn(async move {
+                    store
+                        .read(move |_| {
+                            leased.send(()).unwrap();
+                            hold.recv_timeout(WAIT).unwrap();
+                            Ok(())
+                        })
+                        .await
+                        .unwrap();
+                });
+                readers.push((release, reader));
+                ready.await.unwrap();
+            }
+            let parked = *parked;
+            let read = inner
+                .deps
+                .store
+                .read(move |conn| owner_snapshot(conn, parked));
+            assert!(
+                tokio::time::timeout(Duration::from_millis(10), read)
+                    .await
+                    .is_err()
+            );
+            let life = sessions.writer_life(next).unwrap();
+            assert_eq!(
+                super::Hooks(Arc::downgrade(inner)).protect_idle_wait(next, life),
+                Some(true)
+            );
+            for (release, reader) in readers {
+                release.send(()).unwrap();
+                reader.await.unwrap();
+            }
+            assert_eq!(sessions.run_idle_park().await, 0);
+            assert!(sessions.is_live(next));
+            rig.kernel.shutdown().await;
+        })
+        .await
+        .unwrap();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -13953,6 +14800,33 @@ async fn expiry_answers_saturated_reader_times_out_without_admission() {
 
 #[tokio::test]
 async fn expiry_gate_person_send_returns_before_readers_release_and_undoes_wake() {
+    expiry_gate_person_send_undoes_wake(None).await;
+}
+
+enum UndoTimer {
+    Exact,
+    OtherEpoch,
+    OtherProof,
+    Fired,
+}
+
+#[tokio::test]
+async fn cutover_idle_undo_does_not_refresh_a_different_epoch() {
+    expiry_gate_person_send_undoes_wake(Some(UndoTimer::OtherEpoch)).await;
+}
+
+#[tokio::test]
+async fn cutover_idle_undo_does_not_refresh_a_different_proof() {
+    expiry_gate_person_send_undoes_wake(Some(UndoTimer::OtherProof)).await;
+}
+
+#[tokio::test]
+async fn cutover_idle_undo_does_not_refresh_a_fired_marker() {
+    expiry_gate_person_send_undoes_wake(Some(UndoTimer::Fired)).await;
+}
+
+async fn expiry_gate_person_send_undoes_wake(check_timer: Option<UndoTimer>) {
+    use crate::sessions::SessionHooks;
     use fleet_protocol::{
         RequestBody,
         error::ErrorCode,
@@ -13964,7 +14838,32 @@ async fn expiry_gate_person_send_returns_before_readers_release_and_undoes_wake(
     let rig = Rig::new().await;
     enable_cutover(&rig).await;
     let root = rig.root().await;
-    let child = start_background(&rig, root).await;
+    let sessions = &rig.kernel.sessions;
+    let child = if check_timer.is_some() {
+        sessions
+            .update_with_pin(root, None, None, None, Some(true), None)
+            .await
+            .unwrap();
+        let child = idle_after_native_background_turn(&rig, root).await;
+        assert_eq!(sessions.run_idle_park().await, 0);
+        child
+    } else {
+        start_background(&rig, root).await
+    };
+    let age = Duration::from_mins(20);
+    let ninth = if matches!(check_timer, Some(UndoTimer::Exact)) {
+        tokio::time::pause();
+        tokio::time::advance(age).await;
+        tokio::time::resume();
+        for _ in 0..7 {
+            idle_after_native_background_turn(&rig, root).await;
+        }
+        assert_eq!(sessions.run_idle_park().await, 0);
+        assert_eq!(rig.inner().state.lock().idle_wait_grants.len(), 8);
+        Some(idle_after_native_background_turn(&rig, root).await)
+    } else {
+        None
+    };
     let inner = rig.inner();
     let store = &inner.deps.store;
     let predecessor = store
@@ -13997,6 +14896,31 @@ async fn expiry_gate_person_send_returns_before_readers_release_and_undoes_wake(
         .unwrap();
     assert_ne!(current.key.reservation, predecessor.key.reservation);
     assert!(current.key.reservation.is_some());
+    let other_marker = {
+        let mut state = inner.state.lock();
+        let marker = state
+            .runs
+            .get_mut(&child)
+            .unwrap()
+            .background_wait
+            .as_mut()
+            .unwrap();
+        match check_timer {
+            Some(UndoTimer::OtherEpoch) => {
+                marker.epoch += 1;
+                Some(marker.proof)
+            }
+            Some(UndoTimer::OtherProof) => {
+                marker.proof = None;
+                Some(marker.proof)
+            }
+            Some(UndoTimer::Fired) => {
+                marker.expiry_requested = true;
+                Some(marker.proof)
+            }
+            _ => None,
+        }
+    };
 
     let mut readers = Vec::new();
     for _ in 0..fleet_store::StoreConfig::default().read_pool_size {
@@ -14062,6 +14986,72 @@ async fn expiry_gate_person_send_returns_before_readers_release_and_undoes_wake(
             .iter()
             .any(|text| text == "continue while the readers are busy")
     );
+    if let Some(proof) = other_marker {
+        assert_eq!(
+            inner.state.lock().runs[&child]
+                .background_wait
+                .as_ref()
+                .unwrap()
+                .proof,
+            proof,
+            "undo must not replace a marker that does not match the previous wait"
+        );
+    }
+    if let Some(ninth) = ninth {
+        let hooks = super::Hooks(Arc::downgrade(inner));
+        assert_eq!(
+            (
+                hooks.protect_idle_wait(ninth, sessions.writer_life(ninth).unwrap()),
+                hooks.protect_idle_wait(child, sessions.writer_life(child).unwrap()),
+            ),
+            (Some(false), Some(true)),
+            "the ninth wait must not take the restored wait's grant"
+        );
+        let parked = sessions.run_idle_park().await;
+        assert_eq!(rig.state(ninth).await, SessionState::Parked);
+        let after_scan = rig.state(child).await;
+        let remaining = super::settle::BACKGROUND_WAIT_LIMIT
+            .checked_sub(age)
+            .unwrap();
+        tokio::time::pause();
+        tokio::time::advance(remaining).await;
+        tokio::time::resume();
+        wait_for("the original timer settles or retires", || async {
+            let state = rig.inner().state.lock();
+            state
+                .runs
+                .get(&child)
+                .is_none_or(|run| {
+                    after_scan == SessionState::Parked && run.background_wait.is_none()
+                })
+                .then_some(())
+        })
+        .await;
+        let result = record(&rig, root, child).await;
+        assert_eq!(
+            (
+                parked,
+                after_scan,
+                rig.state(child).await,
+                result.reason.as_deref(),
+                result.results.len()
+            ),
+            (
+                1,
+                SessionState::Idle,
+                SessionState::Stopped,
+                Some("background_wait_timeout"),
+                1
+            ),
+            "the restored wait must keep the original timer and settle at its tick"
+        );
+        rig.inner().deliver_now(root).await.unwrap();
+        wait_for("one timeout report", || async {
+            (rig.mentions(root, child).await == 1).then_some(())
+        })
+        .await;
+        assert!(rig.inner().deliver_now(root).await.is_none());
+    }
     rig.kernel.shutdown().await;
 }
 

@@ -2634,6 +2634,7 @@ impl Env {
                 turn_cut: false,
                 owned: None,
                 unused: None,
+                writer_life: None,
             });
         }
         Ok(())

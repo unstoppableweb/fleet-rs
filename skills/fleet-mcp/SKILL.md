@@ -481,8 +481,10 @@ with tasks listed, they are cleared and the transcript gets a `background_work_e
 For delegates, a completed turn with background work keeps the same generation
 running and delays the finished notice until a follow-up turn ends with no work left.
 The wait is bounded to one hour (also if the follow-up never starts); stopping the delegate
-can end it sooner. Each idle wait ends when the next turn starts; expiry stops the
-session and fails the run with `background_wait_timeout`. If a request says
+can end it sooner. An owned follow-up cancels the timer. A native turn can leave the timer
+in place. The periodic idle scan protects up to eight timed waits across the daemon.
+Capacity eviction and explicit Park can still close the session. A confirmed timeout
+fails the run with `background_wait_timeout`. If a request says
 `the wait expired; start a new delegate`, do not resume or send to that delegate.
 If the expiry check is unavailable, retry the request.
 Codex and ACP keep their existing turn-end settlement behavior.

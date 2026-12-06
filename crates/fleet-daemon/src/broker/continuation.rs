@@ -223,11 +223,25 @@ impl Inner {
             && let Some(end) = run.owned_wait.as_mut()
             && end.key == wake.predecessor
         {
+            let previous = *end;
             end.key = InputOwner {
                 reservation: wake.predecessor.reservation,
                 revision,
                 ..owner
             };
+            if let Some(wait) = run.background_wait.as_mut()
+                && !wait.expiry_requested
+                && wait.epoch == run.background_epoch
+                && wait.proof == Some(previous)
+            {
+                wait.proof = Some(*end);
+                let (old_grant, new_grant) = ((previous, wait.epoch), (*end, wait.epoch));
+                if let Some(grant) = state.idle_wait_grants.get_mut(&session)
+                    && *grant == old_grant
+                {
+                    *grant = new_grant;
+                }
+            }
         }
         Ok(())
     }

@@ -1263,6 +1263,9 @@ impl Registration {
 
     fn unregister(&mut self) {
         self.env.index.remove_live(&self.live);
+        if let Some((hooks, life)) = self.env.hooks().zip(self.live.writer_life) {
+            hooks.actor_unregistered(self.live.id, life);
+        }
         if std::mem::take(&mut self.counted_running) {
             self.env.counters.running.fetch_sub(1, Ordering::AcqRel);
         }
@@ -6896,6 +6899,23 @@ impl Actor {
                 return;
             }
         }
+        if mode == CloseMode::Park && policy == ClosePolicy::IdleTimeout {
+            let protection = self
+                .live
+                .writer_life
+                .and_then(|life| self.env.hooks()?.protect_idle_wait(self.id, life));
+            if protection == Some(false) {
+                tracing::info!(session = %self.id, ?policy, timed_wait = true, protected = false, "The timed-wait limit of eight is full. The idle scan can park this session.");
+            } else {
+                tracing::debug!(session = %self.id, ?policy, timed_wait = protection.is_some(), protected = protection == Some(true), "periodic Park decision");
+            }
+            if protection == Some(true) {
+                let _ = reply.send(Err(
+                    ServiceError::conflict("delegate has a timed wait").into()
+                ));
+                return;
+            }
+        }
         if let Some(stopping) = tree_stop {
             stopping.announce(&self.env);
         }
@@ -10967,6 +10987,7 @@ impl Actor {
                 turn_cut: open_turn.is_some() || self.cut_turn || owned.is_some(),
                 owned,
                 unused,
+                writer_life: self.live.writer_life,
             });
             if parent.is_some()
                 && let Some(turn) = released_uncharged

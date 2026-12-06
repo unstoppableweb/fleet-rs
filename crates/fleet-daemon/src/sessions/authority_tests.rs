@@ -137,6 +137,46 @@ fn refused_by_the_rerun(
     );
 }
 
+#[tokio::test]
+async fn cutover_idle_control_stale_park_stays_on_the_old_actor() {
+    use super::actor::{CallError, ClosePolicy, Command};
+    use fleet_core::model::SessionState;
+    use fleet_harness::CloseMode;
+    use fleet_protocol::StopScope;
+
+    let rig = Rig::new().await;
+    let session = rig.session("fake:chunks=1", PermissionMode::Ask).await.id;
+    let sessions = &rig.kernel.sessions;
+    let claim = sessions
+        .env
+        .index
+        .idle_candidates(fleet_core::Timestamp::now().as_millis())
+        .into_iter()
+        .find(|claim| claim.live().id == session)
+        .unwrap();
+    sessions.park(session).await.unwrap();
+    sessions
+        .resume(&RequestCtx::internal(), session, StopScope::Session)
+        .await
+        .unwrap();
+    let park = claim
+        .live()
+        .call(|reply| Command::Close {
+            mode: CloseMode::Park,
+            policy: ClosePolicy::IdleTimeout,
+            reply,
+            ancestor: false,
+            tree_stop: None,
+        })
+        .await;
+    assert!(matches!(park, Err(CallError::Gone)));
+    assert_eq!(
+        sessions.get(session).await.unwrap().state,
+        SessionState::Idle
+    );
+    rig.kernel.shutdown().await;
+}
+
 /// A guarded steer: its guard runs again when a floor was lowered meanwhile.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_guarded_steer_is_checked_again_when_a_floor_was_lowered() {

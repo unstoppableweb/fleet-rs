@@ -383,6 +383,7 @@ pub(crate) struct BackgroundWait {
     pub(crate) epoch: u64,
     pub(crate) timer: tokio::task::AbortHandle,
     pub(super) expiry_requested: bool,
+    pub(super) proof: Option<crate::sessions::OwnedEnd>,
 }
 
 impl Drop for BackgroundWait {
@@ -422,6 +423,29 @@ impl Run {
 
     pub(super) fn observed_turn(&self) -> Option<TurnStamp> {
         self.submitting.or(self.turn)
+    }
+
+    pub(super) fn installed_timed_wait(&self) -> Option<(crate::sessions::OwnedEnd, u64)> {
+        let proof = self.owned_wait?;
+        let (stamp, _) = self.wait_completion.as_ref()?;
+        let wait = self.background_wait.as_ref()?;
+        (!self.settling
+            && !self.settlement_pending
+            && wait.epoch == self.background_epoch
+            && wait.proof == Some(proof)
+            && matches!(
+                proof.evidence,
+                fleet_store::broker_delivery::EndEvidence::Waiting(_)
+            )
+            && proof.key.parent == Some(self.rec.parent)
+            && proof.key.generation == Some(self.rec.generation)
+            && proof.key.reservation == stamp.reservation
+            && proof.key.life == Some(proof.turn.life)
+            && proof.turn.turn == stamp.turn
+            && stamp.generation == self.rec.generation
+            && stamp.life == self.turn_life
+            && self.observed_turn() == Some(*stamp))
+        .then_some((proof, wait.epoch))
     }
 
     pub(super) fn matches_owner(&self, owner: fleet_store::broker_delivery::InputOwner) -> bool {
@@ -1070,6 +1094,7 @@ pub(crate) enum Away {
 pub(crate) struct State {
     pub(crate) trees: HashMap<SessionId, Tree>,
     pub(crate) runs: HashMap<SessionId, Run>,
+    pub(super) idle_wait_grants: HashMap<SessionId, (crate::sessions::OwnedEnd, u64)>,
     pub(super) uncharged_turns: HashMap<SessionId, TurnId>,
     pub(super) recovered_charges: HashMap<SessionId, fleet_store::broker_delivery::RecoveredCharge>,
     pub(super) person_receipts:
