@@ -1548,7 +1548,7 @@ impl Inner {
                 })
             });
             let continuation = match self.claim_continuation(attempt).await {
-                Ok(claim) => claim,
+                Ok(claim) => claim.map(|(wake, ..)| wake),
                 Err(error) if error.not_sent => break Err(error),
                 Err(error) => {
                     tracing::warn!(session = %child, %error, "follow-up continuation charge is unresolved");
@@ -1585,7 +1585,7 @@ impl Inner {
             };
             let Err(e) = sent else { break Ok(()) };
             if let Some(claim) = continuation.as_ref()
-                && let Err(error) = self.restore_continuation(claim).await
+                && let Err(error) = self.restore_continuation(claim, None).await
             {
                 tracing::warn!(session = %child, %error, "could not restore the exact follow-up wait");
                 return;

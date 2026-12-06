@@ -444,7 +444,7 @@ impl Inner {
             .await;
         if !matches!(outcome, Delivery::Delivered | Delivery::InFlight)
             && let Some(claim) = continuation.as_ref()
-            && let Err(error) = self.restore_continuation(claim).await
+            && let Err(error) = self.restore_continuation(claim, None).await
         {
             tracing::warn!(session = %parent, %error, "could not restore the exact report wait");
             outcome = Delivery::InFlight;
@@ -736,7 +736,7 @@ impl Inner {
                 return Delivery::Held;
             };
             match self.claim_continuation(attempt).await {
-                Ok(claim) => *continuation = claim,
+                Ok(claim) => *continuation = claim.map(|(wake, ..)| wake),
                 Err(error) if error.not_sent => return Delivery::ReadRetry,
                 Err(error) => {
                     tracing::warn!(session = %parent, %error, "report continuation charge is unresolved");

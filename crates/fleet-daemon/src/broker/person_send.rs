@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use compact_str::CompactString;
 use fleet_core::{SessionId, TurnId};
 use fleet_protocol::request::{SendOptions, SendTurnIfBusy, TurnInput};
-use fleet_store::broker_delivery::GenerationId;
+use fleet_store::broker_delivery::{EndEvidence, GenerationId};
 use fleet_store::slot_reservation::SlotReservationProof;
 use sha2::{Digest, Sha256};
 use tokio::sync::watch;
@@ -409,24 +409,46 @@ impl Inner {
         let Some(error) = sent.as_ref().err().filter(|error| error.not_sent) else {
             return sent;
         };
-        let restore = async move {
-            if let Some(claim) = claim.as_ref() {
-                self.restore_continuation(claim).await?;
+        let retry = claim.and_then(|(wake, scope)| {
+            let mut state = self.state.lock();
+            let run = state.runs.get_mut(&child)?;
+            let proof = run.owned_wait.filter(|proof| {
+                attempt.can_send(run)
+                    && (run.turn_life, run.rec.root, run.background_epoch) == scope
+                    && proof.key == wake.predecessor
+                    && proof.turn == wake.waiting.stamp
+                    && proof.evidence == EndEvidence::Waiting(wake.waiting.wait)
+            })?;
+            let wait = run.background_wait.as_mut()?;
+            if (wait.epoch, wait.proof) != (scope.2, Some(proof)) {
+                return None;
+            }
+            let (notify, retry) = tokio::sync::mpsc::channel(1);
+            wait.wake_undo = Some(notify);
+            Some(retry)
+        });
+        let (blocked, waiting) = tokio::sync::oneshot::channel();
+        let mut restore = Box::pin(async move {
+            if let Some((claim, ..)) = claim.as_ref() {
+                self.restore_continuation(claim, retry.map(|retry| (retry, blocked)))
+                    .await?;
             }
             let launched =
                 self.undo_wake_locked(&mut self.state.lock(), child, attempt.reservation);
             self.launch(launched);
             Ok::<_, ServiceError>(())
-        };
-        if error.unsent_cause == Some(crate::error::UnsentCause::WaitExpiryCheck) {
-            tokio::spawn(async move {
-                if let Err(error) = restore.await {
-                    tracing::warn!(session = %child, %error, "could not restore delegate wait");
-                }
-            });
-        } else {
-            restore.await?;
+        });
+        if error.unsent_cause != Some(crate::error::UnsentCause::WaitExpiryCheck) {
+            tokio::select! {
+                result = &mut restore => return result.and(sent),
+                Ok(()) = waiting => {}
+            }
         }
+        tokio::spawn(async move {
+            if let Err(error) = restore.await {
+                tracing::warn!(session = %child, %error, "could not restore delegate wait");
+            }
+        });
         sent
     }
 }

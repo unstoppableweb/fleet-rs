@@ -285,6 +285,14 @@ pub(crate) struct Gates {
     pub(crate) background_refused: crate::test_gate::Gate,
     #[cfg(feature = "test-support")]
     pub(crate) wake_restored: crate::test_gate::Gate,
+    #[cfg(feature = "test-support")]
+    pub(crate) wake_blocked: crate::test_gate::Gate,
+    #[cfg(feature = "test-support")]
+    pub(crate) wake_waiting: crate::test_gate::Gate,
+    #[cfg(feature = "test-support")]
+    pub(crate) wake_undo_unknown: crate::test_gate::FailOnce,
+    #[cfg(feature = "test-support")]
+    pub(crate) wake_undo_reply: crate::test_gate::Gate,
     /// The event task, before it handles a turn end of the session.
     pub(crate) turn: crate::test_gate::Gate,
     /// The event task, before it handles the session's end.
@@ -666,6 +674,7 @@ impl SessionHooks for Hooks {
                 if !same_life || wait.proof != Some(proof) || wait.epoch != run.background_epoch {
                     return None;
                 }
+                let _ = wait.wake_undo.as_ref().map(|sender| sender.try_send(()));
                 wait.notify_expiry()
             });
             if let Some((proof, epoch)) = check {
