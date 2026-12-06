@@ -2580,6 +2580,9 @@ impl Actor {
                 }
                 self.close(mode, policy, reply, tree_stop.as_deref(), None)
                     .await;
+                if ancestor && !self.finished && self.closing.is_none() {
+                    self.closing_ancestor = false;
+                }
             }
             Command::CloseExpiredWait(command) => {
                 Box::pin(self.close_expired_wait(*command)).await;
