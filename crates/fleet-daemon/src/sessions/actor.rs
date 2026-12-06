@@ -1263,7 +1263,9 @@ impl Registration {
     }
 
     fn unregister(&mut self) {
+        let close = self.live.acp_close.lock();
         self.env.index.remove_live(&self.live);
+        drop(close);
         if let Some((hooks, life)) = self.env.hooks().zip(self.live.writer_life) {
             hooks.actor_unregistered(self.live.id, life);
         }
@@ -6947,6 +6949,7 @@ impl Actor {
         if acp {
             *self.live.acp_close.lock() = Some(super::index::AcpClose {
                 mode,
+                tree_stop_admitted: policy == ClosePolicy::Stop,
                 result: tokio::sync::watch::Sender::new(None),
             });
         }

@@ -42,10 +42,19 @@ impl Env {
                     }
                     let acp = live.row.lock().harness.kind == HarnessKind::Acp;
                     let in_progress = || {
-                        live.acp_close
-                            .lock()
-                            .as_ref()
-                            .map(|close| (close.mode, close.result.subscribe()))
+                        let close = live.acp_close.lock();
+                        let close = close.as_ref()?;
+                        if close.mode == CloseMode::Stop
+                            && close.tree_stop_admitted
+                            && let Some(stopping) = &tree_stop
+                            && self
+                                .index
+                                .live(id)
+                                .is_some_and(|current| Arc::ptr_eq(&current, &live))
+                        {
+                            stopping.announce(self);
+                        }
+                        Some((close.mode, close.result.subscribe()))
                     };
                     let mut wait_close = if acp { in_progress() } else { None };
                     if wait_close.is_none() {
