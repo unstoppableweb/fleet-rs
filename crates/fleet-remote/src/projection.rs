@@ -2,13 +2,16 @@
 //! chat transcripts.
 
 use fleet_core::{
-    ProjectId, SessionId, Timestamp, WorktreeId,
-    model::{Project, ProjectState, Session, SessionState, Worktree, WorktreeState},
+    ProjectId, SessionId, Timestamp, TurnId, WorktreeId,
+    event::TurnOutcome,
+    model::{LastTurn, Project, ProjectState, Session, SessionState, Worktree, WorktreeState},
     pull_request::{ChecksState, PullRequest},
 };
 use fleet_protocol::WorktreeEntry;
 use fleet_relay::codec::Value;
 use serde_json::json;
+
+use crate::reader::{self, Shown};
 
 pub(crate) fn workspace(project: &Project) -> Value {
     json!({
@@ -138,6 +141,7 @@ pub(crate) fn shell(workspaces: Vec<Value>, worktrees: Vec<Value>, summaries: Ve
 /// ellipsis, as the daemon derives a title from a prompt. An explicit title
 /// has no limit, and every summary goes in one answer.
 const TITLE_CHARS: usize = 60;
+const QUESTION_PLACEHOLDER: &str = "A question is waiting. Open Fleet to answer it.";
 
 /// What a chat summary needs from a visible top-level session row.
 #[derive(Clone)]
@@ -149,6 +153,8 @@ pub(crate) struct Chat {
     pending_plan: bool,
     model: Option<String>,
     last_active_at: Timestamp,
+    last_turn: Option<LastTurn>,
+    open_questions: u32,
 }
 
 impl Chat {
@@ -161,34 +167,92 @@ impl Chat {
             pending_plan: session.pending_plan.is_some(),
             model: session.model.as_ref().map(ToString::to_string),
             last_active_at: session.last_active_at,
+            last_turn: session.last_turn.clone(),
+            open_questions: session.open_questions,
         }
     }
 
     pub(crate) fn activity(&self) -> Activity {
         Activity::of(&self.state, self.pending_plan)
     }
+
+    /// The facts the detail reader acts on.
+    pub(crate) fn row(&self) -> reader::Row {
+        reader::Row {
+            worktree: self.worktree,
+            running: running(&self.state),
+            last: self.last_turn.as_ref().map(|last| last.turn),
+            end: self
+                .last_turn
+                .as_ref()
+                .map(|last| (outcome(&last.outcome), last.ended_at)),
+            questions: self.open_questions,
+        }
+    }
 }
 
-/// Canopy's `PortalChatSummaryEntity` for one visible top-level session,
-/// from its row alone. The row does not name the questions or a turn's user
-/// item, so `pendingQuestions` is always empty, and `lastTurnEnd` and
-/// `chatTurnGroups` are not sent: they come with the session detail reads of
-/// a later change. `availableModels` is always empty: the model catalog
-/// comes with a later change, and an empty list makes Canopy show its
-/// disabled "managed in ..." model chip.
-pub(crate) fn summary(id: SessionId, project: ProjectId, chat: &Chat) -> Value {
+/// The turn the state names as running.
+pub(crate) const fn running(state: &SessionState) -> Option<TurnId> {
+    match state {
+        SessionState::Running { turn } | SessionState::AwaitingApproval { turn } => Some(*turn),
+        _ => None,
+    }
+}
+
+/// Canopy's `PortalChatSummaryEntity` for one visible top-level session: the
+/// row's fields, and what the detail reader may show. `availableModels` is
+/// always empty: the model catalog comes with a later change, and an empty
+/// list makes Canopy show its disabled "managed in ..." model chip.
+pub(crate) fn summary(id: SessionId, project: ProjectId, chat: &Chat, shown: &Shown<'_>) -> Value {
     let active = chat.state.is_busy();
     let mut row = json!({
         "scope": "worktree", "workspaceLocalId": project.to_string(), "worktreeLocalId": chat.worktree.to_string(),
         "localId": id.to_string(), "chatId": id.to_string(), "title": chat.title,
         "turnActive": active, "turnPhase": if active { "foreground" } else if chat.background { "background" } else { "idle" },
-        "awaitingApproval": chat.activity().approval > 0, "pendingQuestions": [],
+        "awaitingApproval": chat.activity().approval > 0,
         "availableModels": [], "lastMessageAt": iso(chat.last_active_at),
     });
+    row["pendingQuestions"] = serde_json::Value::Array(
+        shown
+            .questions
+            .iter()
+            .map(|id| {
+                json!({
+                    "requestId": id,
+                    "questions": [{"question": QUESTION_PLACEHOLDER, "options": []}],
+                    "answered": false,
+                })
+            })
+            .collect(),
+    );
     if let Some(model) = &chat.model {
         row["model"] = json!(model);
     }
+    if let (Some((_, item)), Some((outcome, at))) = (shown.last, shown.end) {
+        row["lastTurnEnd"] =
+            json!({"userMessageId": item.to_string(), "outcome": outcome, "endedAt": iso(at)});
+    }
+    // Oldest first: the last ended turn's group, then the running turn's.
+    let group = |item: fleet_core::ItemId, complete| json!({"userMessageId": item.to_string(), "intermediateMessageIds": [], "finalMessageIds": [], "complete": complete});
+    let groups: Vec<_> = [
+        shown.last.map(|(_, item)| group(item, true)),
+        shown.running.map(|item| group(item, false)),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if !groups.is_empty() {
+        row["chatTurnGroups"] = json!(groups);
+    }
     row.into()
+}
+
+const fn outcome(outcome: &TurnOutcome) -> &'static str {
+    match outcome {
+        TurnOutcome::Completed => "completed",
+        TurnOutcome::Interrupted => "cancelled",
+        TurnOutcome::Failed { .. } | TurnOutcome::LimitReached { .. } => "failed",
+    }
 }
 
 pub(crate) fn iso(timestamp: Timestamp) -> String {

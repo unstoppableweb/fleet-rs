@@ -3,20 +3,22 @@
 use super::*;
 use fleet_client::{ConnectOptions, Connector, Discovery, Paths};
 use fleet_core::{
-    ProjectId, SessionId, Slug, TurnId, WorktreeId,
-    event::TurnOutcome,
+    ItemId, ProjectId, RequestId, SessionId, Slug, TurnId, WorktreeId,
+    event::{ApprovalRequest, ApprovalSubject, TurnOutcome},
     model::{
         HarnessKind, HarnessRef, LastTurn, NativeRef, PermissionMode, Project, ProjectSource,
         ProjectState, Session, SessionState, Worktree, WorktreeOrigin, WorktreeReuse,
         WorktreeState,
     },
+    question::{Question, QuestionInput, QuestionOption},
 };
 use fleet_protocol::{
     ClientKind, ClientMessage, Codec, Cursor, DaemonInfo, Epoch, EventBody, EventEnvelope,
     Manifest, Page, PageRequest, ProtocolRange, RequestBody, Response, ResponseBody, ServerCodec,
     ServerMessage, SnapshotReason, SubscriptionId, Welcome, WorktreeEntry, handshake::RemoteSecret,
+    response::SessionDetail,
 };
-use futures::{SinkExt as _, StreamExt as _};
+use futures::{SinkExt as _, StreamExt as _, stream::FuturesUnordered};
 use serde_json::json;
 use tokio::{
     net::{UnixListener, UnixStream},
@@ -31,7 +33,11 @@ pub(super) struct Data {
     projects: Vec<Project>,
     trees: Vec<WorktreeEntry>,
     sessions: Vec<Session>,
-    during_load: Option<EventBody>,
+    detail_states: Vec<Session>,
+    during_load: Vec<EventBody>,
+    /// The user item that started a turn, once the turn is named.
+    items: HashMap<TurnId, ItemId>,
+    approvals: HashMap<SessionId, Vec<ApprovalRequest>>,
 }
 
 /// What a test changes in the fake daemon while it runs.
@@ -43,6 +49,44 @@ pub(super) struct Control {
     cut: tokio::sync::Notify,
     /// The connection ends right after it sends the next event.
     cut_after_event: AtomicBool,
+    /// While true, detail answers wait. Each answer holds the data of its
+    /// request's time.
+    hold_details: AtomicBool,
+    /// While true, every detail read fails.
+    fail_details: AtomicBool,
+    /// Detail reads per session: (all, in flight now).
+    reads: Mutex<HashMap<SessionId, (usize, usize)>>,
+    /// The most detail reads in flight at once, for one session and in all.
+    session_peak: AtomicUsize,
+    all_peak: AtomicUsize,
+}
+
+impl Control {
+    fn read_started(&self, id: SessionId) -> usize {
+        let mut reads = self.reads.lock().unwrap();
+        let entry = reads.entry(id).or_default();
+        let index = entry.0;
+        entry.0 += 1;
+        entry.1 += 1;
+        self.session_peak.fetch_max(entry.1, Ordering::SeqCst);
+        let all = reads.values().map(|read| read.1).sum();
+        self.all_peak.fetch_max(all, Ordering::SeqCst);
+        index
+    }
+
+    fn read_ended(&self, id: SessionId) {
+        if let Some(entry) = self.reads.lock().unwrap().get_mut(&id) {
+            entry.1 -= 1;
+        }
+    }
+
+    fn reads_of(&self, id: SessionId) -> usize {
+        self.reads.lock().unwrap().get(&id).map_or(0, |read| read.0)
+    }
+
+    fn all_reads(&self) -> usize {
+        self.reads.lock().unwrap().values().map(|read| read.0).sum()
+    }
 }
 
 pub(super) struct Daemon {
@@ -158,6 +202,33 @@ impl Daemon {
     }
 }
 
+fn detail_of(data: &Data, id: SessionId, index: usize) -> SessionDetail {
+    let session = data
+        .detail_states
+        .get(index.min(data.detail_states.len().saturating_sub(1)))
+        .or_else(|| data.sessions.iter().find(|session| session.id == id))
+        .cloned()
+        .expect("a detail read names a stored session");
+    let item = |turn: Option<TurnId>| turn.and_then(|turn| data.items.get(&turn).copied());
+    let running = match session.state {
+        SessionState::Running { turn } | SessionState::AwaitingApproval { turn } => Some(turn),
+        _ => None,
+    };
+    SessionDetail {
+        last_turn_user_item: item(session.last_turn.as_ref().map(|last| last.turn)),
+        running_turn_user_item: item(running),
+        pending_approvals: data.approvals.get(&id).cloned().unwrap_or_default(),
+        session,
+        capabilities: None,
+        plugins: None,
+        stale_legacy_owner: false,
+        fork_commit_unconfirmed: false,
+        dispatch_blocked: None,
+        dispatch_unconfirmed: None,
+        dispatch_repair: None,
+    }
+}
+
 struct Active(Arc<AtomicUsize>);
 impl Drop for Active {
     fn drop(&mut self) {
@@ -238,17 +309,24 @@ async fn serve_daemon(
         .set_max_frame_len(fleet_protocol::MAX_FRAME_LEN);
     let mut subscribed = false;
     let mut seq = 0;
+    // Detail answers wait apart, so reads overlap as on a real daemon.
+    let mut details = FuturesUnordered::new();
     loop {
         tokio::select! {
             () = control.cut.notified() => break,
+            Some((id, answer)) = details.next() => {
+                control.read_ended(id);
+                if io.send(answer).await.is_err() { break; }
+            },
             message = io.next() => {
                 let Some(Ok(Ok(message))) = message else { break; };
                 let ClientMessage::Request(request) = message else {
                     if matches!(message, ClientMessage::Goodbye) { break; }
                     continue;
                 };
-                calls.fetch_add(1, Ordering::SeqCst);
-                let mut during_load = None;
+                // Row reads; `control.reads` counts the detail reads.
+                if !matches!(request.body, RequestBody::GetSessionDetail { .. }) { calls.fetch_add(1, Ordering::SeqCst); }
+                let mut during_load = Vec::new();
                 let body = match request.body {
                     RequestBody::Subscribe { filter, .. } => {
                         assert!(!filter.topics.sessions && !filter.include_deltas && !filter.include_commands && !filter.include_catalogs);
@@ -262,17 +340,30 @@ async fn serve_daemon(
                         if page.after.is_none() {
                             while control.hold.load(Ordering::SeqCst) { tokio::time::sleep(Duration::from_millis(10)).await; }
                             loads.fetch_add(1, Ordering::SeqCst);
-                            during_load = data.lock().unwrap().during_load.take();
+                            during_load = std::mem::take(&mut data.lock().unwrap().during_load);
                         }
                         ResponseBody::Projects(page_of(&data.lock().unwrap().projects, &page))
                     },
                     RequestBody::ListWorktrees { project, page, .. } => { assert!(subscribed && project.is_none()); assert_eq!(page.limit, 500); ResponseBody::Worktrees(page_of(&data.lock().unwrap().trees, &page)) },
                     RequestBody::ListSessions { filter, page } => { assert!(subscribed && filter.top_level && !filter.include_hidden); assert_eq!(page.limit, 500); ResponseBody::Sessions(page_of(&data.lock().unwrap().sessions, &page)) },
+                    RequestBody::GetSessionDetail { id } => {
+                        let index = control.read_started(id);
+                        let answer = if control.fail_details.load(Ordering::SeqCst) {
+                            Response::err(request.id, fleet_protocol::error::ProtoError::new(fleet_protocol::error::ErrorCode::Unavailable, "the test fails this read"))
+                        } else {
+                            Response::ok(request.id, ResponseBody::SessionDetail(Box::new(detail_of(&data.lock().unwrap(), id, index))))
+                        };
+                        details.push(async move {
+                            while control.hold_details.load(Ordering::SeqCst) { tokio::time::sleep(Duration::from_millis(10)).await; }
+                            (id, ServerMessage::Response(answer))
+                        });
+                        continue;
+                    },
                     RequestBody::Unsubscribe { .. } => continue,
                     _ => panic!("mirror used a method outside its read set"),
                 };
                 if io.send(ServerMessage::Response(Response::ok(request.id, body))).await.is_err() { break; }
-                if let Some(event) = during_load { seq += 1; if io.send(envelope(event, seq)).await.is_err() { break; } }
+                for event in during_load { seq += 1; if io.send(envelope(event, seq)).await.is_err() { return; } }
             },
             event = events.recv(), if subscribed => {
                 let Ok(event) = event else { break; };
@@ -413,9 +504,10 @@ const ENDED: Timestamp = Timestamp(1_700_000_060_000);
 
 /// The summaries golden's rows (`fixtures/tier0-summaries.json`): two
 /// projects with a worktree each; a running turn, a turn waiting for an
-/// approval with an open question, background work, a named model, an
-/// ended turn; a hidden row and a delegate child, which have no summary.
-/// The ended turn and the open question send nothing yet.
+/// approval with a question and a plan, background work, a named model, and
+/// ended turns with all four outcomes; one ended turn the daemon cannot name
+/// (no group, no `lastTurnEnd`); a hidden row and a delegate child, which
+/// have no summary.
 fn chats() -> Data {
     let mut data = fixture();
     let mut project = data.projects[0].clone();
@@ -430,6 +522,7 @@ fn chats() -> Data {
         data.trees[0].worktree.clone(),
         data.trees[1].worktree.clone(),
     ];
+    let ended = |n: u32, outcome: TurnOutcome| Some(LastTurn::new(id("turn", n), ENDED, &outcome));
     for n in 1..=9 {
         let mut row = session(&trees[usize::from(n > 3 && n < 8)]);
         row.id = id("ses", n);
@@ -437,21 +530,20 @@ fn chats() -> Data {
         row.title = format!("chat {n}").into();
         row.last_active_at = AT;
         match n {
-            1 => {
-                row.last_turn = Some(LastTurn::new(TurnId::new(), ENDED, &TurnOutcome::Completed));
-            }
+            1 => row.last_turn = ended(1, TurnOutcome::Completed),
             2 => {
                 row.model = Some("sonnet".into());
                 row.state = SessionState::Running {
-                    turn: TurnId::new(),
+                    turn: id("turn", 2),
                 };
             }
             3 => {
                 row.state = SessionState::AwaitingApproval {
-                    turn: TurnId::new(),
+                    turn: id("turn", 3),
                 };
                 row.open_questions = 1;
             }
+            4 => row.last_turn = ended(4, TurnOutcome::Interrupted),
             5 => {
                 row.background = vec![
                     serde_json::from_value(
@@ -459,19 +551,108 @@ fn chats() -> Data {
                     )
                     .unwrap(),
                 ];
+                row.last_turn = ended(
+                    5,
+                    TurnOutcome::Failed {
+                        message: "boom".into(),
+                        retryable: false,
+                    },
+                );
             }
-            4 | 6 | 7 => {}
+            6 => {
+                row.last_turn = ended(
+                    6,
+                    TurnOutcome::LimitReached {
+                        limit: "turns".into(),
+                    },
+                );
+            }
+            7 => row.last_turn = ended(7, TurnOutcome::Completed),
             8 => row.hidden = true,
             _ => row.parent = Some(id("ses", 1)),
         }
+        if n != 7 {
+            data.items.insert(id("turn", n), id("item", n));
+        }
         data.sessions.push(row);
     }
+    let question = |key: &str, prompt: &str, input| Question {
+        id: key.into(),
+        header: (if key == "q1" { "Auth" } else { "" }).into(),
+        prompt: prompt.into(),
+        input,
+        required: key == "q2",
+        secret: false,
+        placeholder: None,
+    };
+    data.approvals.insert(
+        id("ses", 3),
+        vec![
+            request(
+                1,
+                ApprovalSubject::Questions {
+                    delivery: fleet_core::question::QuestionDelivery::default(),
+                    questions: vec![
+                        question(
+                            "q1",
+                            "Which auth?",
+                            QuestionInput::Choice {
+                                options: vec![
+                                    QuestionOption::new("OAuth"),
+                                    QuestionOption::new("Token"),
+                                ],
+                                multi_select: true,
+                                other: true,
+                            },
+                        ),
+                        question("q2", "Why?", QuestionInput::Text { multiline: true }),
+                    ],
+                },
+            ),
+            request(
+                2,
+                ApprovalSubject::Plan {
+                    plan: "Do it".into(),
+                },
+            ),
+        ],
+    );
     data
+}
+
+/// An approval request of turn 3 (see [`chats`]).
+fn request(n: u32, subject: ApprovalSubject) -> ApprovalRequest {
+    ApprovalRequest {
+        id: id::<RequestId>("req", n),
+        turn: id("turn", 3),
+        item: None,
+        subject,
+        options: Vec::new(),
+    }
+}
+
+/// One free-form question, as an approval request.
+fn ask_question(n: u32, prompt: &str) -> ApprovalRequest {
+    request(
+        n,
+        ApprovalSubject::Question {
+            prompt: prompt.into(),
+        },
+    )
+}
+
+fn question_entry(n: u32) -> serde_json::Value {
+    json!([{
+        "requestId": id::<RequestId>("req", n),
+        "questions": [{"question": "A question is waiting. Open Fleet to answer it.", "options": []}],
+        "answered": false,
+    }])
 }
 
 /// Canopy's chat summary contract for every scope a hosted MCP read sends
 /// (`includeChatSummaries` with no scope, a workspace, a worktree), from
-/// the mirror only: repeat reads call the daemon no more.
+/// the mirror only: repeat reads call the daemon no more, and read no
+/// session's detail.
 #[tokio::test]
 async fn chat_summary_goldens_cover_every_scope() {
     let (env, host, controller) = setup().await;
@@ -494,9 +675,23 @@ async fn chat_summary_goldens_cover_every_scope() {
         "prj_00000000000000000000000010",
         "wt_00000000000000000000000010",
     );
-    // The first read waits for the view, so the load's calls are done.
-    snapshot(&rpc, all.clone()).await;
-    let calls = daemon.calls.load(Ordering::SeqCst);
+    // The first read waits for the view; the detail reads land after it.
+    let settled = tokio::time::timeout(Duration::from_secs(10), async {
+        while snapshot(&rpc, all.clone()).await["chatSummaries"] != json!(golden) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    if settled.is_err() {
+        assert_eq!(
+            snapshot(&rpc, all.clone()).await["chatSummaries"],
+            json!(golden)
+        );
+    }
+    // The unnamed turn's retries go on in the background; no other read may.
+    let unnamed = id("ses", 7);
+    let reads = || daemon.control.all_reads() - daemon.control.reads_of(unnamed);
+    let (calls, before) = (daemon.calls.load(Ordering::SeqCst), reads());
     for _ in 0..3 {
         for (args, summaries) in [
             (all.clone(), json!(golden)),
@@ -540,11 +735,13 @@ async fn chat_summary_goldens_cover_every_scope() {
         calls,
         "a snapshot called the daemon"
     );
+    assert_eq!(reads(), before, "a snapshot read a session's detail");
+    assert!(daemon.control.reads_of(unnamed) <= 4);
     finish(host, controller).await;
 }
 
-/// A read woken by a stale push sees the change it announces: at turn start
-/// and at turn end.
+/// A read woken by a stale push sees the change it announces, detail
+/// included: at turn start, at turn end, and when a question opens.
 #[tokio::test]
 async fn a_read_woken_by_a_stale_push_sees_the_change() {
     let (env, host, controller) = setup().await;
@@ -560,18 +757,235 @@ async fn a_read_woken_by_a_stale_push_sees_the_change() {
         stale(&mut events).await;
         snapshot(&rpc, args.clone()).await["chatSummaries"][0].clone()
     };
-    let turn = TurnId::new();
+    let (turn, item) = (TurnId::new(), ItemId::new());
+    daemon.data.lock().unwrap().items.insert(turn, item);
     row.state = SessionState::Running { turn };
+    // While the read is held, the change's push waits for it.
+    daemon.control.hold_details.store(true, Ordering::SeqCst);
     daemon.upsert(&row).await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1000), woken())
+            .await
+            .is_err(),
+        "a stale push went out before its read"
+    );
+    daemon.control.hold_details.store(false, Ordering::SeqCst);
     let summary = woken().await;
     assert_eq!(summary["turnActive"], true);
     assert_eq!(summary["turnPhase"], "foreground");
+    assert_eq!(
+        summary["chatTurnGroups"][0]["userMessageId"],
+        item.to_string()
+    );
     row.state = SessionState::Idle;
     row.last_turn = Some(LastTurn::new(turn, ENDED, &TurnOutcome::Completed));
     daemon.upsert(&row).await;
     let summary = woken().await;
     assert_eq!(summary["turnActive"], false);
     assert_eq!(summary["turnPhase"], "idle");
+    assert_eq!(summary["lastTurnEnd"]["userMessageId"], item.to_string());
+    assert_eq!(summary["lastTurnEnd"]["outcome"], "completed");
+    daemon
+        .data
+        .lock()
+        .unwrap()
+        .approvals
+        .insert(row.id, vec![ask_question(1, "Ship it?")]);
+    row.open_questions = 1;
+    daemon.upsert(&row).await;
+    let summary = woken().await;
+    assert_eq!(summary["pendingQuestions"], question_entry(1));
+    finish(host, controller).await;
+}
+
+/// Polls the summary of a one-chat worktree until `done` holds, and checks
+/// that no summary on the way serves `closed`.
+async fn poll(
+    rpc: &RpcHandle,
+    args: &serde_json::Value,
+    closed: Option<RequestId>,
+    done: impl Fn(&serde_json::Value) -> bool,
+) -> serde_json::Value {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let summary = snapshot(rpc, args.clone()).await["chatSummaries"][0].clone();
+            if let Some(closed) = closed {
+                let closed = closed.to_string();
+                let questions = summary["pendingQuestions"].as_array().unwrap();
+                assert!(
+                    questions.iter().all(|entry| entry["requestId"] != closed),
+                    "a closed request must not be listed"
+                );
+            }
+            if done(&summary) {
+                break summary;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the summary did not settle within ten seconds")
+}
+
+#[tokio::test]
+async fn a_question_key_is_listed_only_while_its_question_is_open() {
+    let (env, host, controller) = setup().await;
+    let (mut data, mut row) = one_chat();
+    let tree = data.trees[0].worktree.clone();
+    row.open_questions = 1;
+    data.sessions[0] = row.clone();
+    data.approvals
+        .insert(row.id, vec![ask_question(1, "Old prompt?")]);
+    let daemon = Daemon::start(&env, data);
+    pair(&env, &controller).await;
+    let (rpc, _events) = control(&env, &controller, 1022).await;
+    let args = json!({"includeChatSummaries": true, "worktreeLocalId": tree.id.to_string()});
+    let first = Some(id("req", 1));
+    let second = id("req", 2);
+    let summary = poll(&rpc, &args, Some(second), |summary| {
+        summary["pendingQuestions"] != json!([])
+    })
+    .await;
+    assert_eq!(
+        summary["pendingQuestions"],
+        question_entry(1),
+        "an open request must show the fixed placeholder"
+    );
+    daemon.control.hold_details.store(true, Ordering::SeqCst);
+    let held = daemon.control.reads_of(row.id) + 1;
+    row.title = "asked again".into();
+    daemon.upsert(&row).await;
+    wait(|| daemon.control.reads_of(row.id) == held).await;
+    {
+        let mut data = daemon.data.lock().unwrap();
+        data.approvals
+            .insert(row.id, vec![ask_question(2, "New prompt?")]);
+        // Stored only: the reloaded view shows it.
+        row.title = "reloaded".into();
+        data.sessions[0] = row.clone();
+    }
+    daemon
+        .emit(EventBody::SnapshotRequired {
+            reason: SnapshotReason::Lagged,
+        })
+        .await;
+    poll(&rpc, &args, first, |summary| {
+        summary["title"] == "reloaded" && summary["pendingQuestions"] == json!([])
+    })
+    .await;
+    daemon.control.hold_details.store(false, Ordering::SeqCst);
+    poll(&rpc, &args, first, |summary| {
+        summary["pendingQuestions"] == question_entry(2)
+    })
+    .await;
+    daemon.control.fail_details.store(true, Ordering::SeqCst);
+    daemon
+        .data
+        .lock()
+        .unwrap()
+        .approvals
+        .insert(row.id, vec![ask_question(3, "Third prompt?")]);
+    row.title = "asked a third time".into();
+    daemon.upsert(&row).await;
+    let closed = second.to_string();
+    poll(&rpc, &args, None, |summary| {
+        if summary["title"] != row.title.as_str() {
+            return false;
+        }
+        let questions = summary["pendingQuestions"].as_array().unwrap();
+        assert!(
+            questions.iter().all(|entry| entry["requestId"] != closed),
+            "a closed request must not be listed"
+        );
+        true
+    })
+    .await;
+    poll(&rpc, &args, Some(second), |summary| {
+        summary["title"] == "asked a third time" && summary["pendingQuestions"] == json!([])
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    poll(&rpc, &args, Some(second), |summary| {
+        summary["pendingQuestions"] == json!([])
+    })
+    .await;
+    daemon.control.fail_details.store(false, Ordering::SeqCst);
+    daemon.upsert(&row).await;
+    poll(&rpc, &args, Some(second), |summary| {
+        summary["pendingQuestions"] == question_entry(3)
+    })
+    .await;
+    finish(host, controller).await;
+}
+
+/// No detail read per snapshot, and the read limits hold under a burst of
+/// 1,000 turn starts whose prompts the daemon names late: at most 32 reads
+/// in flight, 1 per session, and 4 per session in the turn's running phase.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn many_turn_starts_keep_the_read_limits() {
+    const SESSIONS: usize = 1000;
+    let (env, host, controller) = setup().await;
+    let mut data = fixture();
+    let mut rows: Vec<Session> = (0..SESSIONS)
+        .map(|_| session(&data.trees[0].worktree))
+        .collect();
+    data.sessions.clone_from(&rows);
+    let daemon = Daemon::start(&env, data);
+    pair(&env, &controller).await;
+    let (rpc, _events) = control(&env, &controller, 1022).await;
+    let all = json!({"includeChatSummaries": true});
+    snapshot(&rpc, all.clone()).await;
+    // Held reads fill every place before the first one answers.
+    daemon.control.hold_details.store(true, Ordering::SeqCst);
+    let mut turns = Vec::new();
+    for row in &mut rows {
+        let turn = TurnId::new();
+        row.state = SessionState::Running { turn };
+        turns.push(turn);
+        daemon.upsert(row).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    daemon
+        .data
+        .lock()
+        .unwrap()
+        .items
+        .extend(turns.iter().map(|turn| (*turn, ItemId::new())));
+    daemon.control.hold_details.store(false, Ordering::SeqCst);
+    let named = |shell: &serde_json::Value| {
+        shell["chatSummaries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|summary| summary.get("chatTurnGroups").is_some())
+            .count()
+    };
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while named(&snapshot(&rpc, all.clone()).await) < SESSIONS {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("every late-named turn was served within 30 s");
+    let reads = daemon.control.all_reads();
+    for _ in 0..10 {
+        snapshot(&rpc, all.clone()).await;
+    }
+    assert_eq!(
+        daemon.control.all_reads(),
+        reads,
+        "a snapshot read a detail"
+    );
+    assert!(daemon.control.session_peak.load(Ordering::SeqCst) <= 1);
+    let peak = daemon.control.all_peak.load(Ordering::SeqCst);
+    assert_eq!(
+        peak, 32,
+        "reads in flight at most, and the burst fills them"
+    );
+    for row in &rows {
+        let reads = daemon.control.reads_of(row.id);
+        assert!(reads <= 4, "{reads} reads of one turn's running phase");
+    }
     finish(host, controller).await;
 }
 
@@ -792,7 +1206,7 @@ async fn pages_every_row_reconciles_removal_during_loading_and_reloads() {
         data.projects.push(project);
         data.trees.push(tree);
     }
-    data.during_load = Some(EventBody::ProjectRemoved { id: removed });
+    data.during_load = vec![EventBody::ProjectRemoved { id: removed }];
     let daemon = Daemon::start(&env, data);
     pair(&env, &controller).await;
     let (rpc, _) = control(&env, &controller, 1022).await;
@@ -845,6 +1259,194 @@ async fn pages_every_row_reconciles_removal_during_loading_and_reloads() {
     );
     finish(host, controller).await;
     wait(|| daemon.active.load(Ordering::SeqCst) == 0).await;
+}
+
+#[tokio::test]
+async fn turns_buffered_during_a_load_are_replayed_in_order() {
+    let (env, host, controller) = setup().await;
+    let (mut data, mut ended) = one_chat();
+    let (last, running) = (TurnId::new(), TurnId::new());
+    let (last_item, running_item) = (ItemId::new(), ItemId::new());
+    let mut started = ended.clone();
+    started.state = SessionState::Running { turn: running };
+    data.sessions[0].state = SessionState::Running { turn: last };
+    data.detail_states = vec![data.sessions[0].clone(), started.clone()];
+    ended.last_turn = Some(LastTurn::new(last, ENDED, &TurnOutcome::Completed));
+    data.during_load = vec![
+        EventBody::SessionUpserted(ended),
+        EventBody::SessionUpserted(started),
+    ];
+    data.items
+        .extend([(last, last_item), (running, running_item)]);
+    let _daemon = Daemon::start(&env, data);
+    pair(&env, &controller).await;
+    let (rpc, _events) = browser(&env, &controller).await;
+    let args = json!({"includeChatSummaries": true});
+    let summary = poll(&rpc, &args, None, |summary| {
+        summary["chatTurnGroups"]
+            .as_array()
+            .is_some_and(|groups| groups.len() >= 2)
+    })
+    .await;
+    assert_eq!(summary["turnActive"], true);
+    let groups = summary["chatTurnGroups"].as_array().unwrap();
+    assert_eq!(
+        groups.len(),
+        2,
+        "the summary must show the buffered end and start: {groups:?}"
+    );
+    assert_eq!(groups[0]["userMessageId"], last_item.to_string());
+    assert_eq!(groups[0]["complete"], true);
+    assert_eq!(groups[1]["userMessageId"], running_item.to_string());
+    assert_eq!(groups[1]["complete"], false);
+    let end = &summary["lastTurnEnd"];
+    assert_eq!(
+        end["userMessageId"],
+        last_item.to_string(),
+        "the summary must show the buffered turn end"
+    );
+    assert_eq!(end["outcome"], "completed");
+    let ended_at = end["endedAt"]
+        .as_str()
+        .unwrap()
+        .parse::<jiff::Timestamp>()
+        .unwrap();
+    assert_eq!(ended_at.as_millisecond(), ENDED.as_millis());
+    finish(host, controller).await;
+}
+
+#[tokio::test]
+async fn a_reload_keeps_the_item_of_a_turn_that_ended_during_the_load() {
+    let (env, host, controller) = setup().await;
+    let (mut data, mut running) = one_chat();
+    let (first, next) = (TurnId::new(), TurnId::new());
+    let (first_item, next_item) = (ItemId::new(), ItemId::new());
+    let mut ended = running.clone();
+    ended.last_turn = Some(LastTurn::new(first, ENDED, &TurnOutcome::Completed));
+    running.state = SessionState::Running { turn: first };
+    let mut started = running.clone();
+    started.state = SessionState::Running { turn: next };
+    data.sessions[0] = running.clone();
+    data.detail_states = vec![running.clone(), started.clone()];
+    data.items.extend([(first, first_item), (next, next_item)]);
+    let (first_item, next_item) = (first_item.to_string(), next_item.to_string());
+    let daemon = Daemon::start(&env, data);
+    pair(&env, &controller).await;
+    let (rpc, _events) = browser(&env, &controller).await;
+    let args = json!({"includeChatSummaries": true});
+    poll(&rpc, &args, None, |summary| {
+        summary["chatTurnGroups"][0]["userMessageId"] == first_item
+            && summary["chatTurnGroups"][0]["complete"] == false
+    })
+    .await;
+
+    {
+        let mut data = daemon.data.lock().unwrap();
+        data.sessions[0] = started.clone();
+        data.during_load = vec![
+            EventBody::SessionUpserted(running),
+            EventBody::SessionUpserted(ended),
+            EventBody::SessionUpserted(started),
+        ];
+    }
+    let before = daemon.loads.load(Ordering::SeqCst);
+    daemon
+        .emit(EventBody::SnapshotRequired {
+            reason: SnapshotReason::Lagged,
+        })
+        .await;
+    wait(|| daemon.loads.load(Ordering::SeqCst) > before).await;
+    let summary = poll(&rpc, &args, None, |summary| {
+        summary["chatTurnGroups"].as_array().is_some_and(|groups| {
+            groups
+                .iter()
+                .any(|group| group["userMessageId"] == next_item && group["complete"] == false)
+        })
+    })
+    .await;
+    let groups = summary["chatTurnGroups"].as_array().unwrap();
+    assert_eq!(
+        groups.len(),
+        2,
+        "the summary must show both turns: {groups:?}"
+    );
+    assert_eq!(groups[0]["userMessageId"], first_item);
+    assert_eq!(groups[0]["complete"], true);
+    assert_eq!(groups[1]["userMessageId"], next_item);
+    assert_eq!(groups[1]["complete"], false);
+    let end = &summary["lastTurnEnd"];
+    assert_eq!(end["userMessageId"], first_item);
+    assert_eq!(end["outcome"], "completed");
+    let ended_at = end["endedAt"]
+        .as_str()
+        .unwrap()
+        .parse::<jiff::Timestamp>()
+        .unwrap();
+    assert_eq!(ended_at.as_millisecond(), ENDED.as_millis());
+    finish(host, controller).await;
+}
+
+#[tokio::test]
+async fn a_reload_never_shows_one_turn_as_ended_and_running() {
+    let (env, host, controller) = setup().await;
+    let (mut data, mut running) = one_chat();
+    let (turn, item) = (TurnId::new(), ItemId::new());
+    let mut ended = running.clone();
+    ended.last_turn = Some(LastTurn::new(turn, ENDED, &TurnOutcome::Completed));
+    running.state = SessionState::Running { turn };
+    data.sessions[0] = running.clone();
+    data.items.insert(turn, item);
+    let item = item.to_string();
+    let daemon = Daemon::start(&env, data);
+    pair(&env, &controller).await;
+    let (rpc, _events) = browser(&env, &controller).await;
+    let args = json!({"includeChatSummaries": true});
+    poll(&rpc, &args, None, |summary| {
+        summary["chatTurnGroups"][0]["userMessageId"] == item
+            && summary["chatTurnGroups"][0]["complete"] == false
+    })
+    .await;
+
+    running.title = "reloaded".into();
+    {
+        let mut data = daemon.data.lock().unwrap();
+        data.sessions[0] = ended.clone();
+        data.during_load = vec![EventBody::SessionUpserted(running)];
+    }
+    let before = daemon.loads.load(Ordering::SeqCst);
+    daemon
+        .emit(EventBody::SnapshotRequired {
+            reason: SnapshotReason::Lagged,
+        })
+        .await;
+    wait(|| daemon.loads.load(Ordering::SeqCst) > before).await;
+    let summary = poll(&rpc, &args, None, |summary| summary["title"] == "reloaded").await;
+    let groups = summary["chatTurnGroups"].as_array().unwrap();
+    assert_eq!(
+        groups.len(),
+        1,
+        "the summary must show one turn: {groups:?}"
+    );
+    assert_eq!(groups[0]["userMessageId"], item);
+    assert_eq!(groups[0]["complete"], false);
+    assert!(summary.get("lastTurnEnd").is_none());
+
+    daemon.upsert(&ended).await;
+    let summary = poll(&rpc, &args, None, |summary| summary["turnActive"] == false).await;
+    let groups = summary["chatTurnGroups"].as_array().unwrap();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0]["userMessageId"], item);
+    assert_eq!(groups[0]["complete"], true);
+    let end = &summary["lastTurnEnd"];
+    assert_eq!(end["userMessageId"], item);
+    assert_eq!(end["outcome"], "completed");
+    let ended_at = end["endedAt"]
+        .as_str()
+        .unwrap()
+        .parse::<jiff::Timestamp>()
+        .unwrap();
+    assert_eq!(ended_at.as_millisecond(), ENDED.as_millis());
+    finish(host, controller).await;
 }
 
 #[tokio::test]

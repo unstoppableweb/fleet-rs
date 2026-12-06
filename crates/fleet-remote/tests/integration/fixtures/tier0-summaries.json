@@ -11,7 +11,20 @@
     "awaitingApproval": false,
     "pendingQuestions": [],
     "availableModels": [],
-    "lastMessageAt": "2023-11-14T22:13:20.000Z"
+    "lastMessageAt": "2023-11-14T22:13:20.000Z",
+    "lastTurnEnd": {
+      "userMessageId": "item_00000000000000000000000010",
+      "outcome": "completed",
+      "endedAt": "2023-11-14T22:14:20.000Z"
+    },
+    "chatTurnGroups": [
+      {
+        "userMessageId": "item_00000000000000000000000010",
+        "intermediateMessageIds": [],
+        "finalMessageIds": [],
+        "complete": true
+      }
+    ]
   },
   {
     "scope": "worktree",
@@ -26,7 +39,15 @@
     "pendingQuestions": [],
     "availableModels": [],
     "lastMessageAt": "2023-11-14T22:13:20.000Z",
-    "model": "sonnet"
+    "model": "sonnet",
+    "chatTurnGroups": [
+      {
+        "userMessageId": "item_00000000000000000000000020",
+        "intermediateMessageIds": [],
+        "finalMessageIds": [],
+        "complete": false
+      }
+    ]
   },
   {
     "scope": "worktree",
@@ -38,9 +59,28 @@
     "turnActive": true,
     "turnPhase": "foreground",
     "awaitingApproval": true,
-    "pendingQuestions": [],
+    "pendingQuestions": [
+      {
+        "requestId": "req_00000000000000000000000010",
+        "questions": [
+          {
+            "question": "A question is waiting. Open Fleet to answer it.",
+            "options": []
+          }
+        ],
+        "answered": false
+      }
+    ],
     "availableModels": [],
-    "lastMessageAt": "2023-11-14T22:13:20.000Z"
+    "lastMessageAt": "2023-11-14T22:13:20.000Z",
+    "chatTurnGroups": [
+      {
+        "userMessageId": "item_00000000000000000000000030",
+        "intermediateMessageIds": [],
+        "finalMessageIds": [],
+        "complete": false
+      }
+    ]
   },
   {
     "scope": "worktree",
@@ -54,7 +94,20 @@
     "awaitingApproval": false,
     "pendingQuestions": [],
     "availableModels": [],
-    "lastMessageAt": "2023-11-14T22:13:20.000Z"
+    "lastMessageAt": "2023-11-14T22:13:20.000Z",
+    "lastTurnEnd": {
+      "userMessageId": "item_00000000000000000000000040",
+      "outcome": "cancelled",
+      "endedAt": "2023-11-14T22:14:20.000Z"
+    },
+    "chatTurnGroups": [
+      {
+        "userMessageId": "item_00000000000000000000000040",
+        "intermediateMessageIds": [],
+        "finalMessageIds": [],
+        "complete": true
+      }
+    ]
   },
   {
     "scope": "worktree",
@@ -68,7 +121,20 @@
     "awaitingApproval": false,
     "pendingQuestions": [],
     "availableModels": [],
-    "lastMessageAt": "2023-11-14T22:13:20.000Z"
+    "lastMessageAt": "2023-11-14T22:13:20.000Z",
+    "lastTurnEnd": {
+      "userMessageId": "item_00000000000000000000000050",
+      "outcome": "failed",
+      "endedAt": "2023-11-14T22:14:20.000Z"
+    },
+    "chatTurnGroups": [
+      {
+        "userMessageId": "item_00000000000000000000000050",
+        "intermediateMessageIds": [],
+        "finalMessageIds": [],
+        "complete": true
+      }
+    ]
   },
   {
     "scope": "worktree",
@@ -82,7 +148,20 @@
     "awaitingApproval": false,
     "pendingQuestions": [],
     "availableModels": [],
-    "lastMessageAt": "2023-11-14T22:13:20.000Z"
+    "lastMessageAt": "2023-11-14T22:13:20.000Z",
+    "lastTurnEnd": {
+      "userMessageId": "item_00000000000000000000000060",
+      "outcome": "failed",
+      "endedAt": "2023-11-14T22:14:20.000Z"
+    },
+    "chatTurnGroups": [
+      {
+        "userMessageId": "item_00000000000000000000000060",
+        "intermediateMessageIds": [],
+        "finalMessageIds": [],
+        "complete": true
+      }
+    ]
   },
   {
     "scope": "worktree",

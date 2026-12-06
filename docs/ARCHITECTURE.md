@@ -10900,8 +10900,8 @@ Worktree rows include diff stats and pull request state when fleet has them.
 whole host, one project (`workspaceLocalId`) or one worktree
 (`worktreeLocalId`). Hidden rows and delegate children have no entry, and a
 session has an entry only while its worktree row is in the scope. Without the
-flag `chatSummaries` is `[]`. An entry is Canopy's `PortalChatSummaryEntity`,
-built from the session row alone: `scope: "worktree"`, `workspaceLocalId`,
+flag `chatSummaries` is `[]`. An entry is Canopy's `PortalChatSummaryEntity`.
+From the session row: `scope: "worktree"`, `workspaceLocalId`,
 `worktreeLocalId`, `localId` and `chatId` (both the session id), `title`,
 `turnActive` (always), `turnPhase` (`foreground` while a turn runs,
 `background` while only background work runs, else `idle`),
@@ -10909,14 +10909,78 @@ built from the session row alone: `scope: "worktree"`, `workspaceLocalId`,
 `availableModels` and `lastMessageAt` (the row's `last_active_at`). The
 `title` is the session's title, which can hold up to 60 characters of the
 first line of its first prompt: allowed, because the controller is the
-owner's own paired client and later slices send transcripts anyway.
-`pendingQuestions` is always `[]`: the row counts open questions but does not
-name them, so no question text is served. `lastTurnEnd` and `chatTurnGroups`
-are not sent: they name a turn by the user item that started it, which the
-row does not carry. Both, and the questions, come with the session detail
-reads of a later change. A session whose worktree row is not in the view
-starts no work and has no entry. A request with `standaloneChatLocalId` gets
-no summaries: fleet has no standalone chats.
+owner's own paired client and later slices send transcripts anyway. From
+the detail reader (below): `pendingQuestions` (one entry per open question
+request: its `requestId`, `answered: false` and one placeholder question with
+no options; the prompt text is not sent),
+`lastTurnEnd { userMessageId, outcome, endedAt }` (`Completed` →
+`completed`, `Interrupted` → `cancelled`, `Failed` and `LimitReached` →
+`failed`) and `chatTurnGroups` (`userMessageId`, empty message id lists,
+`complete`). A session whose worktree row is not in the view starts no work
+and has no entry. A request with `standaloneChatLocalId` gets no summaries:
+fleet has no standalone chats.
+
+**Detail reader.** The row counts open questions but does not name them,
+and it does not carry the user item that started a turn. Only
+`get_session_detail` gives both (`pending_approvals`, `last_turn_user_item`,
+`running_turn_user_item`), so the mirror reads it on the events of the table
+below, never per snapshot. `fleet-remote::reader` is a pure core:
+`step(&mut SessionDetailState, Event, now) -> Vec<Action>` does no I/O,
+reads no clock and takes no lock; the mirror runs its actions under the
+mirror's lock (start a read, wake the timer, clear the cached answers and
+push, end the epoch). One state lives as long as the mirror, across
+subscription restarts, reloads and reconnects; only a new daemon connection
+starts a new epoch. Each session has a `row_gen` (up by 1 at every applied
+row change, the rows of a reload's install included), its `turn` (`Idle`,
+or `Running` / `Ended` with an `item` that is `Unknown`, `Known` or `GaveUp`,
+and `tries`), the last ended turn with its outcome and end time, the `questions` of a read with the
+`row_gen` it started at, the read in flight with its epoch and view, `again`,
+the retry time and the owed push.
+
+| Event | Effect | Actions |
+| --- | --- | --- |
+| Row: a new running turn | `turn = Running(Unknown)`, or `Running(item)` when it is the last ended turn and already named; the last ended turn stays | Read when unnamed (or `again` during a read); owe the push |
+| Row: the running turn ended, or the row names an ended turn the reader never saw | `Ended`, with fresh tries when unnamed; a turn already named keeps its item | Unnamed: read and owe the push. Named: push now |
+| Row: the question count changes, or a count above 0 | `questions` cleared | Read (or `again`); owe the push |
+| Row: any other change | `row_gen` up | Push now |
+| Read done, current epoch and view | Name the turns the row names (an item never changes); keep the questions only when no row change came during the read and the count matches | Push when owed (unless `again` waits for a later read) or when a shown field changed. Unnamed: retry after 250 ms, 1 s, 3 s, then `GaveUp`. `again`: read |
+| Read done, old epoch or view, a reload running, or the session left during it | Discarded, also when `row_gen` matches | Read when still needed, but not while a reload runs (the install reads) |
+| Read failed | `questions` stay unserved | The push waits for its deadline; retry by the same rule, also for a session with open questions and no entries (the same waits; a row change starts them again) |
+| Retry timer | | Read, when unnamed or when open questions have no entries, and no read is in flight |
+| Push deadline (the change + 5 s, never moved) | | Push |
+| Session gone (by its id) | `Gone`: the queued read and the detail go; a read in flight is ignored when it ends | Push |
+| Worktree gone (one scan of the reader's own sessions; a removed project gives its worktrees) | `Gone`, as above | Push |
+| Reload start | Every `questions` cleared, and the cached answers; the reader is `reloading` until the install or a new epoch | |
+| Reload install | The transitions buffered during the load are applied first, in order; then the view number goes up and the rows of the new view (the page with those transitions applied) are applied as row changes; sessions gone from the view are `Gone` | Read for each session that needs one and has none in flight |
+| Watchdog: a read older than 60 s | | End the epoch (reconnect) |
+| New epoch | Reads in flight and queued are forgotten; tries stay | Read every unnamed turn and every session with open questions |
+
+Serving rules: `pendingQuestions` lists one entry per open question request,
+only from a read whose `row_gen` is the session's current one, else `[]`.
+An entry has the daemon's request id as `requestId`, `answered: false` and one
+question whose text is the fixed placeholder `A question is waiting. Open Fleet to answer it.`
+with no options. No prompt, label or question id is sent. A read result applies
+only in its own epoch and view, and never while a reload runs; a reload start
+clears the entries. A question entry clears after its question closes.
+`chatTurnGroups` holds the last ended turn's group when named (`complete:
+true`), then the running turn's when named (`complete: false`): an unnamed
+running turn never hides the last ended one. `lastTurnEnd` comes from the
+last ended turn when named, with the outcome and end time the row recorded when
+that turn ended (the reader keeps them while the next turn runs, and across a reconnect). A turn with no
+known user item has no group and no `lastTurnEnd`.
+
+Limits and liveness: at most 1 read in flight per session (`again` queues
+one more) and 32 in all (the rest wait in order; a session that leaves and returns waits at the back).
+A read holds its place until the daemon answers or the epoch ends. A read's result is applied before
+the next queued read starts.
+A turn that is never named costs at most 4 reads while it runs and 4 after
+it ends. The liveness assumption is that an open daemon connection always
+answers a read: when a read is older than 60 s, the watchdog ends the
+connection epoch, the mirror reconnects, and the new epoch frees every
+place. The reader's sessions are those of the view (plus a gone session only
+while its read is in flight), and a worktree or project removal finds its
+sessions with one scan of that map, under the mirror's lock (rare events).
+A turn that ended while the reader was disconnected shows after a row names it.
 
 **Model catalogs.** `availableModels` is always `[]`: the model catalog
 comes with a later slice. An empty list makes Canopy show its disabled
@@ -10928,7 +10992,10 @@ view (a lost daemon connection, or no eligible controller) sends no signal,
 and a push that is due while no view is served is dropped; a new view
 signals when it is installed, and its push carries every change it holds.
 The check for a served view and the send of the push are one step under the
-mirror's lock, so a clear cannot come between them.
+mirror's lock, so a clear cannot come between them. A session row change
+whose detail needs a read owes its push to the reader: it goes out when the
+read is applied, or at the change's time + 5 s, whichever is first. Another
+change's push can still show such a row before its detail.
 
 The remote caller gate refuses every daemon change in this phase.
 Transcripts, writes and task creation remain for later phases.
