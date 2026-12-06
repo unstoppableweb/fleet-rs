@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use compact_str::CompactString;
 use fleet_core::{SessionId, TurnId};
 use fleet_protocol::request::{SendOptions, SendTurnIfBusy, TurnInput};
-use fleet_store::broker_delivery::GenerationId;
+use fleet_store::broker_delivery::{EndEvidence, GenerationId};
 use fleet_store::slot_reservation::SlotReservationProof;
 use sha2::{Digest, Sha256};
 use tokio::sync::watch;
@@ -409,11 +409,20 @@ impl Inner {
         let Some(error) = sent.as_ref().err().filter(|error| error.not_sent) else {
             return sent;
         };
-        let retry = claim.and_then(|(_, scope)| {
+        let retry = claim.and_then(|(wake, scope)| {
             let mut state = self.state.lock();
             let run = state.runs.get_mut(&child)?;
-            scope.filter(|_| attempt.can_send(run) && scope == run.installed_timed_wait())?;
+            let proof = run.owned_wait.filter(|proof| {
+                attempt.can_send(run)
+                    && (run.turn_life, run.rec.root, run.background_epoch) == scope
+                    && proof.key == wake.predecessor
+                    && proof.turn == wake.waiting.stamp
+                    && proof.evidence == EndEvidence::Waiting(wake.waiting.wait)
+            })?;
             let wait = run.background_wait.as_mut()?;
+            if (wait.epoch, wait.proof) != (scope.2, Some(proof)) {
+                return None;
+            }
             let (notify, retry) = tokio::sync::mpsc::channel(1);
             wait.wake_undo = Some(notify);
             Some(retry)

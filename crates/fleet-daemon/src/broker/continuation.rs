@@ -15,7 +15,7 @@ use super::state::ExpiryPhase;
 use super::{Inner, ResumeAttempt};
 use crate::error::{ServiceError, ServiceResult};
 
-type WakeClaim = (WakeReservation, Option<(crate::sessions::OwnedEnd, u64)>);
+type WakeClaim = (WakeReservation, (Uuid, SessionId, u64));
 
 /// A committed reopen Begin. Cleanup can only clear this exact marker.
 #[derive(Debug)]
@@ -174,7 +174,8 @@ impl Inner {
                 .filter(|run| attempt.can_send(run))
                 .ok_or_else(stale)?;
             let grant = run.reservation.as_ref().ok_or_else(stale)?;
-            (grant.proof(), run.owned_wait, run.installed_timed_wait())
+            let scope = (run.turn_life, run.rec.root, run.background_epoch);
+            (grant.proof(), run.owned_wait, scope)
         };
         let Some(end) = end else {
             return Ok(None);

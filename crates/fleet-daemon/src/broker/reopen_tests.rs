@@ -14865,23 +14865,29 @@ async fn cutover_due_wait_restores_wake_after_native_end() {
 #[cfg(feature = "test-support")]
 #[tokio::test]
 async fn cutover_parked_wake_restores_after_send_refusal() {
-    refused_wake_allows_next_send(true, false).await;
+    refused_wake_allows_next_send(true, false, false).await;
 }
 
 #[cfg(feature = "test-support")]
 #[tokio::test]
 async fn cutover_wake_returns_send_refusal_before_native_end() {
-    refused_wake_allows_next_send(false, false).await;
+    refused_wake_allows_next_send(false, false, false).await;
 }
 
 #[cfg(feature = "test-support")]
 #[tokio::test]
 async fn cutover_wake_restores_after_undo_replay() {
-    refused_wake_allows_next_send(false, true).await;
+    refused_wake_allows_next_send(false, true, false).await;
 }
 
 #[cfg(feature = "test-support")]
-async fn refused_wake_allows_next_send(parked: bool, replay: bool) {
+#[tokio::test]
+async fn cutover_reopened_wait_settles_after_send_refusal() {
+    refused_wake_allows_next_send(false, false, true).await;
+}
+
+#[cfg(feature = "test-support")]
+async fn refused_wake_allows_next_send(parked: bool, replay: bool, reopened: bool) {
     use fleet_protocol::{
         RequestBody, ResponseBody, SessionStateKind,
         error::ErrorCode,
@@ -14892,10 +14898,21 @@ async fn refused_wake_allows_next_send(parked: bool, replay: bool) {
     enable_cutover(&rig).await;
     let root = rig.root().await;
     let child = idle_after_native_background_turn(&rig, root).await;
-    if parked {
-        rig.kernel.sessions.park(child).await.unwrap();
+    let sessions = &rig.kernel.sessions;
+    if parked || reopened {
+        sessions.park(child).await.unwrap();
         assert_eq!(rig.state(child).await, SessionState::Parked);
-        assert!(!rig.kernel.sessions.is_live(child));
+        assert!(!sessions.is_live(child));
+    }
+    if reopened {
+        rig.resume(child).await;
+        rig.actor_idle(child).await;
+        for session in [root, child] {
+            sessions
+                .update_with_pin(session, None, None, None, Some(true), None)
+                .await
+                .unwrap();
+        }
     }
     let inner = rig.inner();
     let mut ctx = RequestCtx::internal();
@@ -14931,6 +14948,11 @@ async fn refused_wake_allows_next_send(parked: bool, replay: bool) {
         result = &mut request => panic!("send finished before its wake claim: {result:?}"),
         reached = tokio::time::timeout(WAIT, claimed) => reached.unwrap().unwrap(),
     }
+    if reopened {
+        let state = inner.state.lock();
+        let run = &state.runs[&child];
+        assert_ne!(run.background_wait.as_ref().unwrap().proof, run.owned_wait);
+    }
     let native = if replay {
         inner.gates.wake_undo_unknown.arm(child);
         let (undo, reply) = inner.gates.wake_undo_reply.arm(child);
@@ -14948,6 +14970,18 @@ async fn refused_wake_allows_next_send(parked: bool, replay: bool) {
         } else {
             Some(native_start(&rig, child).await)
         };
+        if reopened {
+            let (checked, _release) = inner.gates.background_checked.arm(child);
+            tokio::time::pause();
+            tokio::time::advance(super::settle::BACKGROUND_WAIT_LIMIT).await;
+            tokio::time::resume();
+            tokio::time::timeout(WAIT, checked).await.unwrap().unwrap();
+            let state = inner.state.lock();
+            let run = &state.runs[&child];
+            let wait = run.background_wait.as_ref().unwrap();
+            assert_eq!(wait.proof, run.owned_wait);
+            assert!(matches!(wait.phase, super::state::ExpiryPhase::Deferred));
+        }
         proceed.send(()).unwrap();
         native
     };
@@ -14973,6 +15007,11 @@ async fn refused_wake_allows_next_send(parked: bool, replay: bool) {
                 .then_some(())
         })
         .await;
+    }
+    if reopened {
+        assert_due_timeout(&rig, root, child).await;
+        rig.kernel.shutdown().await;
+        return;
     }
     let reply = tokio::time::timeout(WAIT, send("next message", SendOptions::default()))
         .await
