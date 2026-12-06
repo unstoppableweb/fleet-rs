@@ -7302,6 +7302,27 @@ fn a_failed_turn_is_visible_in_transcript_show_and_list_after_the_fact() {
     assert!(all.contains(&format!("turn failed: {reason}")) && all.contains("turn interrupted"));
 }
 
+/// Count a missing process or a zombie with parent PID 1 as exited.
+/// PID 1 reaps the zombie. Do not accept zombies with other parents.
+/// Do not accept a failed `ps` query as proof of exit.
+fn has_exited(pid: rustix::process::Pid) -> bool {
+    if rustix::process::test_kill_process(pid).is_err() {
+        return true;
+    }
+    let Ok(out) = Command::new("ps")
+        .args(["-o", "stat=,ppid=", "-p", &pid.as_raw_nonzero().to_string()])
+        .output()
+    else {
+        return false;
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut fields = text.split_whitespace();
+    let (Some(stat), Some(ppid)) = (fields.next(), fields.next()) else {
+        return false;
+    };
+    out.status.success() && stat.starts_with('Z') && ppid == "1"
+}
+
 #[test]
 fn a_panicking_cli_test_reaps_its_daemon_even_without_discovery() {
     let fleet = Fleet::new();
@@ -7327,10 +7348,21 @@ fn a_panicking_cli_test_reaps_its_daemon_even_without_discovery() {
         panic!("simulated mid-test assertion failure");
     });
     assert!(result.is_err());
+    // The spawner's guard reaps the spawner before this check.
     let spawner_pid = rustix::process::Pid::from_raw(i32::try_from(spawner_pid).unwrap()).unwrap();
     assert!(rustix::process::test_kill_process(spawner_pid).is_err());
+    // PID 1 adopts the daemon when `fleet status` exits.
+    // A signal-0 check still finds a zombie before PID 1 reaps it.
+    // Wait at most 30 seconds for the daemon to exit.
     let pid = rustix::process::Pid::from_raw(i32::try_from(pid).unwrap()).unwrap();
-    assert!(rustix::process::test_kill_process(pid).is_err());
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !has_exited(pid) {
+        assert!(
+            Instant::now() < deadline,
+            "the test daemon {pid:?} still runs 30 s after its home guard ran"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
     assert_eq!(daemon_guard::pids_for_home(&home), Vec::new());
 }
 
