@@ -7766,7 +7766,7 @@ async fn commit_test_wait_dispatch(
         )
         .unwrap()
     };
-    let wake = inner.claim_continuation(attempt).await.unwrap().unwrap();
+    let (wake, ..) = inner.claim_continuation(attempt).await.unwrap().unwrap();
     let store = &inner.deps.store;
     let owner = store
         .read(move |conn| owner_snapshot(conn, session))
@@ -14860,6 +14860,126 @@ async fn cutover_due_wait_restores_wake_after_native_end() {
     for (early, due) in [(true, true), (false, true), (false, false)] {
         expiry_gate_person_send_undoes_wake(Some(UndoTimer::Fenced { early, due })).await;
     }
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn cutover_parked_wake_restores_after_send_refusal() {
+    refused_wake_allows_next_send(true, false).await;
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn cutover_wake_returns_send_refusal_before_native_end() {
+    refused_wake_allows_next_send(false, false).await;
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn cutover_wake_restores_after_undo_replay() {
+    refused_wake_allows_next_send(false, true).await;
+}
+
+#[cfg(feature = "test-support")]
+async fn refused_wake_allows_next_send(parked: bool, replay: bool) {
+    use fleet_protocol::{
+        RequestBody, ResponseBody, SessionStateKind,
+        error::ErrorCode,
+        request::{SendOptions, SendTurnIfBusy},
+    };
+
+    let rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let root = rig.root().await;
+    let child = idle_after_native_background_turn(&rig, root).await;
+    if parked {
+        rig.kernel.sessions.park(child).await.unwrap();
+        assert_eq!(rig.state(child).await, SessionState::Parked);
+        assert!(!rig.kernel.sessions.is_live(child));
+    }
+    let inner = rig.inner();
+    let mut ctx = RequestCtx::internal();
+    ctx.caller = crate::ctx::Caller::Person;
+    let send = |text: &str, options| {
+        rig.kernel.handle(
+            &ctx,
+            RequestBody::SendTurn {
+                session: child,
+                input: TurnInput::text(text),
+                options,
+                if_busy: SendTurnIfBusy::Reject,
+                source_label: None,
+            },
+        )
+    };
+    let (claimed, proceed) = inner.gates.person_wake_claimed.arm(child);
+    let (blocked, restore) = inner.gates.wake_blocked.arm(child);
+    let requested = if parked {
+        SessionStateKind::Idle
+    } else {
+        SessionStateKind::Parked
+    };
+    let request = send(
+        "first message",
+        SendOptions {
+            if_state: Some(vec![requested]),
+            ..SendOptions::default()
+        },
+    );
+    tokio::pin!(request);
+    tokio::select! {
+        result = &mut request => panic!("send finished before its wake claim: {result:?}"),
+        reached = tokio::time::timeout(WAIT, claimed) => reached.unwrap().unwrap(),
+    }
+    let native = if replay {
+        inner.gates.wake_undo_unknown.arm(child);
+        let (undo, reply) = inner.gates.wake_undo_reply.arm(child);
+        proceed.send(()).unwrap();
+        tokio::select! {
+            result = &mut request => panic!("send finished before its undo reply: {result:?}"),
+            reached = tokio::time::timeout(WAIT, undo) => reached.unwrap().unwrap(),
+        }
+        let turn = native_start(&rig, child).await;
+        reply.send(()).unwrap();
+        Some(turn)
+    } else {
+        let native = if parked {
+            None
+        } else {
+            Some(native_start(&rig, child).await)
+        };
+        proceed.send(()).unwrap();
+        native
+    };
+
+    let error = tokio::time::timeout(WAIT, request)
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::StateMismatch, "{error:?}");
+    assert!(error.not_sent);
+    if parked {
+        assert_eq!(error.actual_state, Some(SessionStateKind::Parked));
+    }
+    if let Some(turn) = native {
+        tokio::time::timeout(WAIT, blocked).await.unwrap().unwrap();
+        assert!(inner.state.lock().runs[&child].reservation.is_some());
+        native_end(&rig, child, turn).await;
+        restore.send(()).unwrap();
+        wait_for("the wake slot is released", || async {
+            inner.state.lock().runs[&child]
+                .reservation
+                .is_none()
+                .then_some(())
+        })
+        .await;
+    }
+    let reply = tokio::time::timeout(WAIT, send("next message", SendOptions::default()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(reply, ResponseBody::TurnStarted { .. }));
+    rig.kernel.shutdown().await;
 }
 
 async fn expiry_gate_person_send_undoes_wake(check_timer: Option<UndoTimer>) {

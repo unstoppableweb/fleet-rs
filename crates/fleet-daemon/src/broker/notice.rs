@@ -736,7 +736,7 @@ impl Inner {
                 return Delivery::Held;
             };
             match self.claim_continuation(attempt).await {
-                Ok(claim) => *continuation = claim,
+                Ok(claim) => *continuation = claim.map(|(wake, ..)| wake),
                 Err(error) if error.not_sent => return Delivery::ReadRetry,
                 Err(error) => {
                     tracing::warn!(session = %parent, %error, "report continuation charge is unresolved");

@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use compact_str::CompactString;
 use fleet_core::{SessionId, TurnId};
 use fleet_protocol::request::{SendOptions, SendTurnIfBusy, TurnInput};
-use fleet_store::broker_delivery::{EndEvidence, GenerationId};
+use fleet_store::broker_delivery::GenerationId;
 use fleet_store::slot_reservation::SlotReservationProof;
 use sha2::{Digest, Sha256};
 use tokio::sync::watch;
@@ -382,10 +382,6 @@ impl Inner {
         options: &SendOptions,
     ) -> ServiceResult<TurnId> {
         let child = attempt.key.child;
-        let wait_scope = self.state.lock().runs.get(&child).and_then(|run| {
-            let epoch = run.background_wait.as_ref()?.epoch;
-            Some((run.turn_life, run.rec.root, epoch))
-        });
         let (claim, sent) = match self.claim_continuation(attempt).await {
             Ok(claim) => {
                 #[cfg(test)]
@@ -413,31 +409,18 @@ impl Inner {
         let Some(error) = sent.as_ref().err().filter(|error| error.not_sent) else {
             return sent;
         };
-        let retry = claim
-            .zip(wait_scope)
-            .and_then(|(wake, (life, root, epoch))| {
-                let mut state = self.state.lock();
-                let run = state.runs.get_mut(&child)?;
-                let proof = run.owned_wait?;
-                if !attempt.can_send(run)
-                    || (run.turn_life, run.rec.root, run.background_epoch) != (life, root, epoch)
-                    || proof.key != wake.predecessor
-                    || proof.turn != wake.waiting.stamp
-                    || proof.evidence != EndEvidence::Waiting(wake.waiting.wait)
-                {
-                    return None;
-                }
-                let wait = run.background_wait.as_mut()?;
-                if wait.epoch != epoch || wait.proof != Some(proof) {
-                    return None;
-                }
-                let (notify, retry) = tokio::sync::mpsc::channel(1);
-                wait.wake_undo = Some(notify);
-                Some(retry)
-            });
+        let retry = claim.and_then(|(_, scope)| {
+            let mut state = self.state.lock();
+            let run = state.runs.get_mut(&child)?;
+            scope.filter(|_| attempt.can_send(run) && scope == run.installed_timed_wait())?;
+            let wait = run.background_wait.as_mut()?;
+            let (notify, retry) = tokio::sync::mpsc::channel(1);
+            wait.wake_undo = Some(notify);
+            Some(retry)
+        });
         let (blocked, waiting) = tokio::sync::oneshot::channel();
         let mut restore = Box::pin(async move {
-            if let Some(claim) = claim.as_ref() {
+            if let Some((claim, ..)) = claim.as_ref() {
                 self.restore_continuation(claim, retry.map(|retry| (retry, blocked)))
                     .await?;
             }
