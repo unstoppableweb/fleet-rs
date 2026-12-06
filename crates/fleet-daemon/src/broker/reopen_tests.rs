@@ -1584,6 +1584,7 @@ struct ControlledFake {
     dispatch: Mutex<Option<tokio::sync::mpsc::UnboundedSender<DispatchAttempt>>>,
     report_steer: Mutex<Option<tokio::sync::mpsc::UnboundedSender<ReportSteerAttempt>>>,
     close_without_exit: Arc<crate::test_gate::Gate>,
+    close_refusal: std::sync::OnceLock<Arc<Mutex<Option<SessionId>>>>,
     shutdown_calls: AtomicUsize,
 }
 
@@ -1636,10 +1637,13 @@ impl HarnessDriver for ControlledFake {
             .agent
             .as_deref()
             .is_some_and(|agent| agent.contains("panic_on_park=1"));
+        let session = spec.session;
+        let close_refusal = self.close_refusal.get().cloned();
         let handle = self.driver.open(spec, sink).await?;
         if dispatch.is_some()
             || report_steer.is_some()
             || close_without_exit.is_some()
+            || close_refusal.is_some()
             || panic_on_park
         {
             Ok(Arc::new(GatedHarness {
@@ -1647,6 +1651,8 @@ impl HarnessDriver for ControlledFake {
                 dispatch,
                 report_steer,
                 close_without_exit,
+                session,
+                close_refusal,
                 panic_on_park,
             }))
         } else {
@@ -1679,6 +1685,8 @@ struct GatedHarness {
     dispatch: Option<tokio::sync::mpsc::UnboundedSender<DispatchAttempt>>,
     report_steer: Option<tokio::sync::mpsc::UnboundedSender<ReportSteerAttempt>>,
     close_without_exit: Option<(SessionId, Arc<crate::test_gate::Gate>)>,
+    session: SessionId,
+    close_refusal: Option<Arc<Mutex<Option<SessionId>>>>,
     panic_on_park: bool,
 }
 
@@ -1734,6 +1742,11 @@ impl HarnessSession for GatedHarness {
         &self,
         mode: fleet_harness::CloseMode,
     ) -> Result<fleet_core::model::NativeRef, HarnessError> {
+        if let Some(refusal) = &self.close_refusal
+            && refusal.lock().take_if(|id| *id == self.session).is_some()
+        {
+            return Err(HarnessError::Unavailable("close not accepted".into()));
+        }
         assert!(
             mode != fleet_harness::CloseMode::Park || !self.panic_on_park,
             "unwind the actor without a session end"
@@ -3032,6 +3045,68 @@ async fn record(rig: &Rig, parent: SessionId, child: SessionId) -> fleet_core::m
         .into_iter()
         .find(|d| d.child == child)
         .expect("the delegation")
+}
+
+#[tokio::test]
+async fn refused_tree_stop_does_not_mark_a_later_plain_stop() {
+    assert_tree_stop_reason(true).await;
+}
+
+#[tokio::test]
+async fn successful_tree_stop_keeps_ancestor_attribution() {
+    assert_tree_stop_reason(false).await;
+}
+
+async fn assert_tree_stop_reason(refuse: bool) {
+    let rig = Rig::new().await;
+    let parent = rig.root().await;
+    let refusal = rig.probe.close_refusal.get_or_init(Arc::default);
+    let child = rig.delegate(parent, "fake:chunks=1", "!wait-drop").await;
+    wait_for("delegate launch finished", || async {
+        let state = rig.inner().state.lock();
+        (!state.intents.contains_key(&child) && !state.trees[&parent].spawning.contains_key(&child))
+            .then_some(())
+    })
+    .await;
+    if refuse {
+        *refusal.lock() = Some(child);
+    }
+    let result = rig
+        .kernel
+        .sessions
+        .stop_scoped(parent, StopScope::Tree)
+        .await;
+    let expected = if refuse {
+        let error = result.unwrap_err();
+        assert_eq!(error.code, fleet_protocol::ErrorCode::Unavailable);
+        assert_eq!(
+            error.message,
+            "a descendant could not be stopped: close not accepted"
+        );
+        assert!(matches!(
+            rig.state(child).await,
+            SessionState::Running { .. }
+        ));
+        rig.kernel.sessions.stop(child).await.unwrap();
+        (DelegationStatus::Stopped, Some("stopped"), false)
+    } else {
+        result.unwrap();
+        (DelegationStatus::Stopped, Some("ancestor_stopped"), true)
+    };
+    let delegation = wait_for("delegate stopped", || async {
+        let delegation = record(&rig, parent, child).await;
+        delegation.status.is_terminal().then_some(delegation)
+    })
+    .await;
+    assert_eq!(
+        (
+            delegation.status,
+            delegation.reason.as_deref(),
+            delegation.notified
+        ),
+        expected
+    );
+    rig.kernel.shutdown().await;
 }
 
 struct OverdueReport {
