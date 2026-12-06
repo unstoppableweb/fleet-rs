@@ -239,7 +239,8 @@ impl Env {
             )
         };
         if let Some(live) = self.index.live(id) {
-            if !check(&live.row.lock(), true) {
+            let row = live.row.lock().clone();
+            if !check(&row, true) {
                 return Err(changed());
             }
             self.park(id).await?;

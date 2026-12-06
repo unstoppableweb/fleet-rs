@@ -7223,6 +7223,42 @@ async fn model_choice_lifecycle_unknown_open_requires_reaffirmation_without_open
     assert_eq!(probe.open_choice_commits.load(Ordering::Relaxed), 0);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn model_choice_lifecycle_stop_allows_index_writer() {
+    let probe = Arc::new(Probe {
+        confirm_parked_choice: true,
+        ..Probe::default()
+    });
+    let rig = rig_with(limits(4, 4), probe_registry(&probe, true)).await;
+    let id = parked_model_choice(&rig, &probe).await.id;
+    let sessions = &rig.kernel.sessions;
+    let sqlite = rusqlite::Connection::open(Paths::new(rig.home.path()).db).unwrap();
+    reject_confirmation(&sqlite);
+    sessions
+        .resume(&RequestCtx::internal(), id, StopScope::Session)
+        .await
+        .unwrap();
+    after_queued_model_report(&rig, &probe, id).await;
+    assert!(
+        choose_parked_model(&rig, id, "unknown-result", "high")
+            .await
+            .is_err()
+    );
+    let live = sessions.get(id).await.unwrap();
+    assert_eq!(live.state, SessionState::Idle);
+    assert_eq!(
+        live.model_choice_attempt().unwrap().phase,
+        fleet_core::model::ModelChoicePhase::Orphaned
+    );
+    // A stop checks the model choice while an index writer waits: the writer gets in.
+    let writer = sessions.arm_close_choice_check(id);
+    tokio::time::timeout(WAIT, sessions.stop(id))
+        .await
+        .expect("stop did not finish")
+        .unwrap();
+    assert!(writer.await.unwrap(), "the index writer did not get in");
+}
+
 #[tokio::test]
 async fn model_choice_lifecycle_close_gates_on_a_pending_confirmation() {
     let probe = Arc::new(Probe {
