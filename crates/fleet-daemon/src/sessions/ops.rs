@@ -647,7 +647,7 @@ impl Env {
                         }
                     }
                 }
-                Some(Slot::Opening) => {
+                Some(Slot::Opening(_)) => {
                     if self
                         .store()
                         .read(move |conn| fleet_store::forks::reserved(conn, id))
@@ -1258,7 +1258,7 @@ impl Env {
                         }
                     }
                 }
-                Some(Slot::Opening) => {}
+                Some(Slot::Opening(_)) => {}
                 None => {
                     if let Ok(_claim) = self.claim(id) {
                         let row = self.load(id).await?;
@@ -1730,7 +1730,7 @@ impl Env {
                 }
                 live.call(make).await.map_err(|e| e.into_service(id))
             }
-            Some(Slot::Opening) => Err(ServiceError::conflict(format!(
+            Some(Slot::Opening(_)) => Err(ServiceError::conflict(format!(
                 "session {id} is starting; cannot {what} yet"
             ))
             .not_sent()),

@@ -1,4 +1,4 @@
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 use std::time::Duration;
 
 use fleet_core::event::{EventKind, Notice, Severity};
@@ -10,7 +10,7 @@ use fleet_store::WriteCmd;
 
 use super::super::actor::{CallError, ClosePolicy, Command, Emitter};
 use super::super::env::{Claim, Env};
-use super::super::index::{Live, Slot};
+use super::super::index::Slot;
 use super::{MAX_ATTEMPTS, RETRY_PAUSE, check_live_admission, kind_of};
 use crate::ctx::Caller;
 use crate::error::{ServiceError, ServiceResult};
@@ -27,15 +27,18 @@ impl Env {
         admission: Option<(&Reach, &Caller)>,
     ) -> ServiceResult<()> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(40);
-        let mut admitted = Weak::<Live>::new();
+        let mut admitted = None;
         for _ in 0..MAX_ATTEMPTS {
-            match self.index.get(id) {
+            let slot = self.index.get(id);
+            #[cfg(feature = "test-support")]
+            self.close_pauses.observed.pause(id).await;
+            match slot {
                 Some(Slot::Live(live)) => {
                     if let Some((reach, caller)) = admission
-                        && !std::ptr::eq(admitted.as_ptr(), Arc::as_ptr(&live))
+                        && admitted.as_ref() != Some(&live.generation)
                     {
                         check_live_admission(reach, caller, &live).await?;
-                        admitted = Arc::downgrade(&live);
+                        admitted = Some(live.generation.clone());
                     }
                     let acp = live.row.lock().harness.kind == HarnessKind::Acp;
                     let in_progress = || {
@@ -87,6 +90,8 @@ impl Env {
                             return Ok(());
                         }
                     }
+                    #[cfg(feature = "test-support")]
+                    self.close_pauses.retrying.pause(id).await;
                 }
                 // A reopen waiting in the delegates' queue for room is
                 // abandoned (the stop wins, and the claim is released at
@@ -95,11 +100,12 @@ impl Env {
                 // refuses.
                 // (Only a stop: a park leaves the start in line and is
                 // refused like any park of a session that is starting.)
-                Some(Slot::Opening) if mode == CloseMode::Stop && self.cancel_queued_open(id) => {}
-                Some(Slot::Opening) if !ancestor => {
+                Some(Slot::Opening(_))
+                    if mode == CloseMode::Stop && self.cancel_queued_open(id) => {}
+                Some(Slot::Opening(_)) if !ancestor => {
                     return Err(ServiceError::conflict(format!("session {id} is starting")));
                 }
-                Some(Slot::Opening) => {}
+                Some(Slot::Opening(_)) => {}
                 None => {
                     if let Ok(claim) = self.claim(id) {
                         let usage = if mode == CloseMode::Stop {

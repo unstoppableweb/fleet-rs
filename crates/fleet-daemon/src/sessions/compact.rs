@@ -645,7 +645,7 @@ impl Env {
         }
         let live = match self.index.get(id) {
             Some(Slot::Live(live)) => live,
-            Some(Slot::Opening) => {
+            Some(Slot::Opening(_)) => {
                 return Err(ServiceError::conflict(format!(
                     "session {id} is starting or resuming; compact it once it is open"
                 )));

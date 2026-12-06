@@ -4,7 +4,7 @@ use super::{HarnessGate, Rig, caller};
 use fleet_core::acp_lifecycle::NativeKey;
 use fleet_core::event::TurnInput;
 use fleet_core::model::{HarnessKind, NativeRef, PermissionMode, Session, SessionState};
-use fleet_core::{OperationId, SessionId, Timestamp, TurnId};
+use fleet_core::{Change, OperationId, SessionId, Timestamp, TurnId};
 use fleet_daemon::ctx::{Caller, ProcessIdentity, RequestCtx};
 use fleet_daemon::server::{Server, ServerOptions};
 use fleet_daemon::{DaemonConfig, DriverRegistry, Paths};
@@ -716,6 +716,61 @@ async fn direct_close_keeps_main_order() {
         SessionState::Stopped
     );
     assert!(!staged.exists());
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn replacement_actor_is_checked() {
+    live_selection_is_checked(true).await;
+}
+
+#[tokio::test]
+async fn first_live_selection_is_checked() {
+    live_selection_is_checked(false).await;
+}
+
+async fn live_selection_is_checked(replacement: bool) {
+    let fixture = Fixture::new().await;
+    let owner = fixture.rig.session(PermissionMode::Ask).await;
+    let mut agent = fixture.agent(&owner).await;
+    let sessions = &fixture.rig.kernel.sessions;
+
+    for mode in [PermissionMode::FullAccess, PermissionMode::Ask] {
+        let target = fixture.rig.session(PermissionMode::Ask).await.id;
+        if !replacement {
+            sessions.park(target).await.unwrap();
+        }
+        let (observed, resume_observed) = sessions.close_pauses().observed.arm(target);
+        send(&mut agent.io, stop(target)).await;
+        tokio::time::timeout(WAIT, observed).await.unwrap().unwrap();
+        let resume = if replacement {
+            sessions.park(target).await.unwrap();
+            let (retrying, resume_retry) = sessions.close_pauses().retrying.arm(target);
+            resume_observed.send(()).unwrap();
+            tokio::time::timeout(WAIT, retrying).await.unwrap().unwrap();
+            resume_retry
+        } else {
+            resume_observed
+        };
+        sessions
+            .update_settings(target, Change::Keep, Change::Keep, Some(mode), None)
+            .await
+            .unwrap();
+        sessions
+            .resume(&RequestCtx::internal(), target, StopScope::Session)
+            .await
+            .unwrap();
+        let closes = fixture.probe.closes.load(SeqCst);
+        resume.send(()).unwrap();
+        let response = result(&mut agent.io).await;
+        if mode == PermissionMode::FullAccess {
+            assert_refusal(response.unwrap_err(), target, "ask", "full_access");
+            assert_eq!(fixture.probe.closes.load(SeqCst), closes);
+        } else {
+            assert_eq!(response.unwrap(), ResponseBody::Ok);
+            assert_eq!(fixture.probe.closes.load(SeqCst), closes + 1);
+        }
+    }
     fixture.finish().await;
 }
 

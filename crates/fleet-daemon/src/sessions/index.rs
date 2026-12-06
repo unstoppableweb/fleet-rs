@@ -236,6 +236,7 @@ pub(super) enum MailboxClose {
 /// of state other tasks may read without asking the actor.
 pub(super) struct Live {
     pub(super) id: SessionId,
+    pub(super) generation: Generation,
     pub(super) writer_life: Option<(i64, i64)>,
     pub(super) worktree: Option<WorktreeId>,
     /// Its harness was given the fleet tools at the open (`OpenGrant::tools`).
@@ -461,6 +462,7 @@ impl Live {
     )]
     pub(super) fn new(
         session: Session,
+        generation: Generation,
         tx: mpsc::Sender<Command>,
         handle: Arc<dyn HarnessSession>,
         process_bindings: Arc<ProcessBindings>,
@@ -473,6 +475,7 @@ impl Live {
         let settings = super::settings::Applied::wanted(&session);
         Self {
             id: session.id,
+            generation,
             writer_life: None,
             worktree: session.worktree_id,
             fleet_tools: false,
@@ -609,11 +612,20 @@ impl std::fmt::Debug for Live {
     }
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct Generation(Arc<()>);
+
+impl PartialEq for Generation {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 /// An index entry.
 #[derive(Debug, Clone)]
 pub(super) enum Slot {
     /// Reserved by an in-progress create/resume/cold edit.
-    Opening,
+    Opening(Generation),
     /// Has an actor.
     Live(Arc<Live>),
 }
@@ -685,37 +697,47 @@ impl Index {
     }
 
     /// Reserves `id` for an operation that must be the only one touching it.
-    pub(super) fn try_claim(&self, id: SessionId) -> Result<(), Slot> {
+    pub(super) fn try_claim(&self, id: SessionId) -> Result<Generation, Slot> {
         use std::collections::hash_map::Entry;
         match self.map.write().entry(id) {
             Entry::Occupied(e) => Err(e.get().clone()),
             Entry::Vacant(e) => {
-                e.insert(Slot::Opening);
-                Ok(())
+                let generation = Generation(Arc::new(()));
+                e.insert(Slot::Opening(generation.clone()));
+                Ok(generation)
             }
         }
     }
 
-    pub(super) fn release_opening(&self, id: SessionId) {
+    pub(super) fn release_opening(&self, id: SessionId, generation: &Generation) {
         let mut map = self.map.write();
-        if matches!(map.get(&id), Some(Slot::Opening)) {
-            map.remove(&id);
+        if !matches!(map.get(&id), Some(Slot::Opening(current)) if current == generation) {
+            return;
         }
+        map.remove(&id);
         drop(map);
         self.slot_changed.notify_waiters();
     }
 
-    pub(super) fn promote(&self, id: SessionId, live: Arc<Live>) {
-        self.map.write().insert(id, Slot::Live(live));
+    pub(super) fn promote(&self, id: SessionId, live: Arc<Live>) -> bool {
+        let mut map = self.map.write();
+        if !matches!(map.get(&id), Some(Slot::Opening(current)) if *current == live.generation) {
+            return false;
+        }
+        map.insert(id, Slot::Live(live));
+        drop(map);
         self.slot_changed.notify_waiters();
+        true
     }
 
     /// Removes `live` if it is still the registered handle for its session.
     pub(super) fn remove_live(&self, live: &Arc<Live>) {
         let mut map = self.map.write();
-        if matches!(map.get(&live.id), Some(Slot::Live(l)) if Arc::ptr_eq(l, live)) {
-            map.remove(&live.id);
+        if !matches!(map.get(&live.id), Some(Slot::Live(current)) if current.generation == live.generation)
+        {
+            return;
         }
+        map.remove(&live.id);
         drop(map);
         self.slot_changed.notify_waiters();
     }
@@ -733,7 +755,7 @@ impl Index {
             .values()
             .filter_map(|s| match s {
                 Slot::Live(l) => Some(Arc::clone(l)),
-                Slot::Opening => None,
+                Slot::Opening(_) => None,
             })
             .collect()
     }
@@ -765,7 +787,7 @@ impl Index {
                 map.values()
                     .filter_map(|s| match s {
                         Slot::Live(l) => Some(l),
-                        Slot::Opening => None,
+                        Slot::Opening(_) => None,
                     })
                     .filter(|l| {
                         l.phase() == Phase::Idle
@@ -799,7 +821,7 @@ impl Index {
                 map.values()
                     .filter_map(|s| match s {
                         Slot::Live(l) => Some(l),
-                        Slot::Opening => None,
+                        Slot::Opening(_) => None,
                     })
                     .filter(|l| {
                         l.phase() == Phase::Idle
@@ -907,7 +929,7 @@ impl Index {
             .values()
             .filter_map(|s| match s {
                 Slot::Live(l) => Some(l),
-                Slot::Opening => None,
+                Slot::Opening(_) => None,
             })
             .filter(|l| {
                 l.phase() == Phase::Idle
@@ -1119,8 +1141,10 @@ mod tests {
         let plugins = super::super::plugins::PluginState::inert(
             crate::plugins::PluginLease::detached(store, "test"),
         );
+        let generation = index.try_claim(id).unwrap();
         let live = Arc::new(Live::new(
             session,
+            generation,
             tx,
             Arc::new(Stub),
             ProcessBindings::new(
@@ -1135,8 +1159,7 @@ mod tests {
             None,
         ));
         live.set_phase(Phase::Idle);
-        index.try_claim(id).unwrap();
-        index.promote(id, Arc::clone(&live));
+        assert!(index.promote(id, Arc::clone(&live)));
         live
     }
 
@@ -1244,10 +1267,12 @@ mod tests {
     fn claims_are_exclusive_and_release_only_openings() {
         let index = Index::default();
         let id = SessionId::new();
-        assert!(index.try_claim(id).is_ok());
-        assert!(matches!(index.try_claim(id), Err(Slot::Opening)));
-        index.release_opening(id);
+        let generation = index.try_claim(id).unwrap();
+        assert!(matches!(index.try_claim(id), Err(Slot::Opening(_))));
+        index.release_opening(id, &generation);
         assert!(index.get(id).is_none());
-        assert!(index.try_claim(id).is_ok());
+        let current = index.try_claim(id).unwrap();
+        index.release_opening(id, &generation);
+        assert!(matches!(index.get(id), Some(Slot::Opening(owner)) if owner == current));
     }
 }

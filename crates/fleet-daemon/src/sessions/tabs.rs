@@ -335,7 +335,7 @@ impl Env {
             let changed = self.index.slot_changed();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            if !matches!(self.index.get(id), Some(Slot::Opening)) {
+            if !matches!(self.index.get(id), Some(Slot::Opening(_))) {
                 break;
             }
             if tokio::time::timeout_at(deadline, changed).await.is_err() {
@@ -535,7 +535,7 @@ impl Env {
                     }
                 }
                 // Starting, resuming, or another cold edit: wait for it.
-                Some(Slot::Opening) => {}
+                Some(Slot::Opening(_)) => {}
                 None => {
                     if let Ok(_claim) = self.claim(id) {
                         return self.edit_cold(id, patch, guard.as_ref()).await;

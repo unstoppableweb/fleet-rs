@@ -307,7 +307,7 @@ impl Env {
                     }
                 }
                 // Opening or a cold edit: no actor, so nothing is held back.
-                Some(Slot::Opening) | None => return Ok(0),
+                Some(Slot::Opening(_)) | None => return Ok(0),
             }
             tokio::time::sleep(RETRY_PAUSE).await;
         }

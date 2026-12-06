@@ -1237,6 +1237,7 @@ async fn open_session_inner(
     let (tx, rx) = mpsc::channel(COMMAND_CAPACITY);
     let mut live = Live::new(
         session,
+        claim.generation.clone(),
         tx,
         handle,
         Arc::clone(&process_bindings),
@@ -1286,7 +1287,9 @@ async fn open_session_inner(
     if guarded_new && let (Some(owner), Some(hooks)) = (actor_owner, env.hooks()) {
         hooks.prepare_fresh_actor_scan(live.id, owner);
     }
-    claim.promote(Arc::clone(&live));
+    if !claim.promote(Arc::clone(&live)) {
+        return Err(ServiceError::conflict("session opening changed"));
+    }
     let live_id = live.id;
     let actor_env = Arc::clone(&env);
     let task = tokio::spawn(async move {

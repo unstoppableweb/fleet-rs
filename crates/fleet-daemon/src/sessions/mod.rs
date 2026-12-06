@@ -821,7 +821,7 @@ impl SessionManager {
     #[must_use]
     pub fn activity(&self, id: SessionId) -> Activity {
         match self.env.index.get(id) {
-            Some(index::Slot::Opening) => Activity::Settling,
+            Some(index::Slot::Opening(_)) => Activity::Settling,
             Some(index::Slot::Live(live)) => match live.phase() {
                 index::Phase::Starting | index::Phase::Closing => Activity::Settling,
                 index::Phase::Busy => Activity::Busy,
@@ -1259,6 +1259,11 @@ impl SessionManager {
     #[cfg(feature = "test-support")]
     pub fn slot_released_pause(&self) -> &env::TestPause {
         &self.env.slot_released_pause
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn close_pauses(&self) -> &env::ClosePauses {
+        &self.env.close_pauses
     }
 
     /// Tells an integration test once a live settings edit for a session is
@@ -2153,7 +2158,7 @@ impl SessionManager {
     }
 
     pub(crate) fn is_opening(&self, id: SessionId) -> bool {
-        matches!(self.env.index.get(id), Some(index::Slot::Opening))
+        matches!(self.env.index.get(id), Some(index::Slot::Opening(_)))
     }
 
     /// Stops every session in `worktree` for a forced removal (the
