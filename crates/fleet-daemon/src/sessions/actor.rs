@@ -6871,6 +6871,8 @@ impl Actor {
         ) {
             let blocked = {
                 let row = self.live.row.lock();
+                #[cfg(feature = "test-support")]
+                super::index::Index::check_close_choice(&self.env, &row);
                 if self.env.model_choice_phase(&row, true) == Some(ModelChoicePhase::Orphaned) {
                     None
                 } else {

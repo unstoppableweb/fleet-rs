@@ -1266,6 +1266,12 @@ impl SessionManager {
         &self.env.close_pauses
     }
 
+    /// Arms the check at the next close of `id`; resolves to whether an index writer got in.
+    #[cfg(feature = "test-support")]
+    pub fn arm_close_choice_check(&self, id: SessionId) -> tokio::sync::oneshot::Receiver<bool> {
+        self.env.index.arm_close_choice_check(id)
+    }
+
     /// Tells an integration test once a live settings edit for a session is
     /// in its actor's queue (arm it before the edit is sent).
     #[cfg(feature = "test-support")]

@@ -675,6 +675,8 @@ struct HoldInfo {
 #[derive(Default)]
 pub(super) struct Index {
     map: RwLock<HashMap<SessionId, Slot>>,
+    #[cfg(feature = "test-support")]
+    close_choice_check: Mutex<Option<(SessionId, oneshot::Sender<bool>)>>,
     holds: Mutex<HashMap<u64, HoldInfo>>,
     next_hold: AtomicU64,
     /// Pulsed whenever a hold is released.
@@ -685,6 +687,48 @@ pub(super) struct Index {
 }
 
 impl Index {
+    #[cfg(feature = "test-support")]
+    pub(super) fn arm_close_choice_check(&self, id: SessionId) -> oneshot::Receiver<bool> {
+        let (send, receive) = oneshot::channel();
+        *self.close_choice_check.lock() = Some((id, send));
+        receive
+    }
+
+    /// Test seam at a close's model-choice check. Reports whether an index writer got in in time.
+    #[cfg(feature = "test-support")]
+    pub(super) fn check_close_choice(env: &Arc<super::env::Env>, row: &Session) {
+        use std::time::{Duration, Instant};
+        let armed = env
+            .index
+            .close_choice_check
+            .lock()
+            .take_if(|(id, _)| *id == row.id);
+        let Some((id, result)) = armed else {
+            return;
+        };
+        let bound = Duration::from_secs(5);
+        let (read_held, held) = std::sync::mpsc::channel();
+        let list = Arc::clone(env);
+        std::thread::spawn(move || {
+            let map = list.index.map.read();
+            let _ = read_held.send(());
+            if let Some(Slot::Live(live)) = map.get(&id) {
+                live.shown_row();
+            }
+        });
+        let read = held.recv_timeout(bound);
+        assert!(read.is_ok(), "the list read did not start");
+        let writer = Arc::clone(env);
+        std::thread::spawn(move || {
+            let _ = result.send(writer.index.map.try_write_for(bound).is_some());
+        });
+        let deadline = Instant::now() + bound;
+        while env.index.map.try_read().is_some() {
+            assert!(Instant::now() < deadline, "the index writer did not queue");
+            std::thread::yield_now();
+        }
+    }
+
     pub(super) fn get(&self, id: SessionId) -> Option<Slot> {
         self.map.read().get(&id).cloned()
     }
