@@ -444,7 +444,7 @@ impl Inner {
             .await;
         if !matches!(outcome, Delivery::Delivered | Delivery::InFlight)
             && let Some(claim) = continuation.as_ref()
-            && let Err(error) = self.restore_continuation(claim).await
+            && let Err(error) = self.restore_continuation(claim, None).await
         {
             tracing::warn!(session = %parent, %error, "could not restore the exact report wait");
             outcome = Delivery::InFlight;

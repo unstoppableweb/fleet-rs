@@ -384,6 +384,7 @@ pub(crate) struct BackgroundWait {
     pub(crate) timer: tokio::task::AbortHandle,
     pub(super) phase: ExpiryPhase,
     pub(super) proof: Option<crate::sessions::OwnedEnd>,
+    pub(super) wake_undo: Option<tokio::sync::mpsc::Sender<()>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

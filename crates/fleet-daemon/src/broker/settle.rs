@@ -628,6 +628,7 @@ impl Inner {
             timer: timer.abort_handle(),
             phase: ExpiryPhase::Armed,
             proof: run.owned_wait,
+            wake_undo: None,
         });
     }
 
@@ -890,12 +891,14 @@ impl Inner {
             (*child, proof.key.incarnation, proof.key.life) != (session, life.0, Some(life.1))
         });
         if let Some(run) = state.runs.get_mut(&session)
-            && let Some(wait) = &run.background_wait
-            && wait.phase != ExpiryPhase::Armed
+            && let Some(wait) = &mut run.background_wait
             && let Some(proof) = wait.proof
             && (proof.key.incarnation, proof.key.life) == (life.0, Some(life.1))
         {
-            run.background_wait = None;
+            wait.wake_undo = None;
+            if wait.phase != ExpiryPhase::Armed {
+                run.background_wait = None;
+            }
         }
     }
 
