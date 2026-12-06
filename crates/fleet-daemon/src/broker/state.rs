@@ -382,8 +382,28 @@ impl ResumeAttempt {
 pub(crate) struct BackgroundWait {
     pub(crate) epoch: u64,
     pub(crate) timer: tokio::task::AbortHandle,
-    pub(super) expiry_requested: bool,
+    pub(super) phase: ExpiryPhase,
     pub(super) proof: Option<crate::sessions::OwnedEnd>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ExpiryPhase {
+    Armed,
+    Checking,
+    CheckingAgain,
+    Deferred,
+}
+
+impl BackgroundWait {
+    pub(super) fn notify_expiry(&mut self) -> Option<(crate::sessions::OwnedEnd, u64)> {
+        let previous = self.phase;
+        self.phase = match previous {
+            ExpiryPhase::Deferred => ExpiryPhase::Checking,
+            ExpiryPhase::Checking => ExpiryPhase::CheckingAgain,
+            _ => previous,
+        };
+        (previous == ExpiryPhase::Deferred).then_some((self.proof?, self.epoch))
+    }
 }
 
 impl Drop for BackgroundWait {

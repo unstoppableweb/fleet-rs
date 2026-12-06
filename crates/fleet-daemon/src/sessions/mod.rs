@@ -1395,6 +1395,7 @@ impl SessionManager {
         id: SessionId,
         proof: OwnedEnd,
         operation: uuid::Uuid,
+        confirming: bool,
         committed: impl FnOnce() + Send + 'static,
     ) -> ServiceResult<()> {
         self.env
@@ -1402,6 +1403,7 @@ impl SessionManager {
                 Command::CloseExpiredWait(Box::new(actor::CloseExpiredWait {
                     proof,
                     operation,
+                    confirming,
                     committed: Box::new(committed),
                     reply,
                 }))

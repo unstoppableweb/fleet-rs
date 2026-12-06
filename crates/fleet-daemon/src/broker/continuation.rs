@@ -10,6 +10,7 @@ use fleet_store::{Store, StoreError, WriteCmd};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use super::state::ExpiryPhase;
 use super::{Inner, ResumeAttempt};
 use crate::error::{ServiceError, ServiceResult};
 
@@ -193,7 +194,10 @@ impl Inner {
         Ok(Some(wake))
     }
 
-    pub(super) async fn restore_continuation(&self, wake: &WakeReservation) -> ServiceResult<()> {
+    pub(super) async fn restore_continuation(
+        self: &Arc<Self>,
+        wake: &WakeReservation,
+    ) -> ServiceResult<()> {
         let session = wake.receiver;
         let current = self
             .deps
@@ -217,7 +221,10 @@ impl Inner {
             owner,
         })
         .await?;
+        #[cfg(all(test, feature = "test-support"))]
+        self.gates.wake_restored.pause_bounded(session).await;
         let mut state = self.state.lock();
+        let mut check = None;
         if let Some(run) = state.runs.get_mut(&session)
             && run.matches_owner(owner)
             && let Some(end) = run.owned_wait.as_mut()
@@ -230,18 +237,23 @@ impl Inner {
                 ..owner
             };
             if let Some(wait) = run.background_wait.as_mut()
-                && !wait.expiry_requested
                 && wait.epoch == run.background_epoch
                 && wait.proof == Some(previous)
+                && (wait.phase == ExpiryPhase::Armed || previous.key.life == end.key.life)
             {
                 wait.proof = Some(*end);
                 let (old_grant, new_grant) = ((previous, wait.epoch), (*end, wait.epoch));
+                check = wait.notify_expiry();
                 if let Some(grant) = state.idle_wait_grants.get_mut(&session)
                     && *grant == old_grant
                 {
                     *grant = new_grant;
                 }
             }
+        }
+        drop(state);
+        if let Some((proof, epoch)) = check {
+            self.spawn_due(session, epoch, Some(proof));
         }
         Ok(())
     }

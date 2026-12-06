@@ -166,13 +166,14 @@ the delegation record that the CLI's `--json` and the app see says
 stays `running` in the same generation after a completed turn. No finished notice
 is sent until a follow-up turn ends without background work or active delegates.
 An empty task set alone does not settle it: the follow-up may be about to start.
-The background wait is bounded to one hour, including a missing follow-up; stopping the
-delegate can end it sooner. An owned follow-up cancels the timer. A native turn can leave
-the timer in place. The periodic idle scan protects up to eight timed waits across the
+The deadline for the background wait is one hour. Stop can end the wait sooner.
+An owned follow-up cancels the timer. A native turn can delay expiry.
+The periodic idle scan protects up to eight timed waits across the
 daemon. Capacity eviction and explicit Park can still close the session. A person send
-without steering returns `Conflict` while a protected delegate runs a native turn,
-until the turn ends or the one-hour timer expires. A confirmed
-timeout fails the run with `background_wait_timeout`. If a request says
+without steering returns `Conflict` while a protected delegate runs a native turn. A confirmed
+timeout fails the run with `background_wait_timeout`. After the one-hour deadline, a confirmed
+timeout replaces an uncommitted saved success. It does not replace a committed result,
+an owned follow-up that won, or a Stop that won. If a request says
 `the wait expired; start a new delegate`, do not resume or send to that delegate.
 If the expiry check is unavailable, retry the request.
 Only Claude reports this work. Codex app-server and ACP

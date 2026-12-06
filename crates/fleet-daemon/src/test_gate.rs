@@ -19,6 +19,13 @@ type Armed<T> = (oneshot::Sender<T>, oneshot::Receiver<()>);
 pub(crate) struct Gate<T = ()>(Mutex<HashMap<Option<SessionId>, Armed<T>>>);
 
 impl Gate {
+    #[cfg(feature = "test-support")]
+    pub(crate) async fn pause_bounded(&self, session: SessionId) {
+        tokio::time::timeout(std::time::Duration::from_secs(30), self.pause(session))
+            .await
+            .expect("test gate release timed out");
+    }
+
     /// Waits here if the gate is armed for `session`, or for any session
     /// (once).
     pub(crate) async fn pause(&self, session: SessionId) {

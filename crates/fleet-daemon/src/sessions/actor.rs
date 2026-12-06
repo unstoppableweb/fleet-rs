@@ -471,6 +471,7 @@ pub(super) enum FlushScope {
 pub(super) struct CloseExpiredWait {
     pub(super) proof: OwnedEnd,
     pub(super) operation: uuid::Uuid,
+    pub(super) confirming: bool,
     pub(super) committed: Box<dyn FnOnce() + Send>,
     pub(super) reply: Reply<()>,
 }
@@ -9251,7 +9252,7 @@ impl Actor {
                 if self.closing.is_none()
                     && let Some(hooks) = self.env.hooks()
                 {
-                    hooks.provider_turn_ended(self.id);
+                    hooks.provider_turn_ended(self.id, self.live.writer_life);
                 }
                 return;
             }
@@ -9623,7 +9624,7 @@ impl Actor {
             && self.closing.is_none()
             && let Some(hooks) = self.env.hooks()
         {
-            hooks.provider_turn_ended(self.id);
+            hooks.provider_turn_ended(self.id, self.live.writer_life);
         }
         if !provider_end
             && !defer_owned_end

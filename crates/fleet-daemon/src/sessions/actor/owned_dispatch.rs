@@ -78,6 +78,7 @@ impl Actor {
         let CloseExpiredWait {
             mut proof,
             operation,
+            confirming,
             committed,
             reply,
         } = command;
@@ -88,6 +89,10 @@ impl Actor {
             != Some((proof.key.incarnation, proof.key.life))
         {
             let _ = reply.send(Err(ServiceError::conflict("background_wait_stale").into()));
+            return;
+        }
+        if !confirming && self.provider_turn.is_some() {
+            let _ = reply.send(Err(ServiceError::conflict("background_wait_blocked").into()));
             return;
         }
         let Some(revision) = proof.key.revision.checked_add(1) else {

@@ -13492,18 +13492,24 @@ async fn cutover_idle_control_retired_timer_parks() {
     enable_cutover(&rig).await;
     let root = rig.root().await;
     let child = idle_after_native_background_turn(&rig, root).await;
-    let turn = native_start(&rig, child).await;
     let inner = rig.inner();
-    let epoch = inner.state.lock().runs[&child].background_epoch;
+    let epoch = {
+        let mut state = inner.state.lock();
+        let run = state.runs.get_mut(&child).unwrap();
+        let mut obsolete = run.owned_wait.unwrap();
+        obsolete.turn.turn = TurnId::new();
+        run.owned_wait = Some(obsolete);
+        run.background_wait.as_mut().unwrap().proof = Some(obsolete);
+        run.background_epoch
+    };
     inner.background_expired(child, 1, epoch);
-    wait_for("the provider fence to retire the timer", || async {
+    wait_for("the obsolete turn to retire the timer", || async {
         inner.state.lock().runs[&child]
             .background_wait
             .is_none()
             .then_some(())
     })
     .await;
-    native_end(&rig, child, turn).await;
     rig.actor_idle(child).await;
     assert_eq!(rig.kernel.sessions.run_idle_park().await, 1);
     assert_eq!(rig.state(child).await, SessionState::Parked);
@@ -14807,7 +14813,12 @@ enum UndoTimer {
     Exact,
     OtherEpoch,
     OtherProof,
-    Fired,
+    #[cfg(feature = "test-support")]
+    Reserved,
+    #[cfg(feature = "test-support")]
+    Restored,
+    #[cfg(feature = "test-support")]
+    RestoredWithNativeTurn,
 }
 
 #[tokio::test]
@@ -14820,9 +14831,22 @@ async fn cutover_idle_undo_does_not_refresh_a_different_proof() {
     expiry_gate_person_send_undoes_wake(Some(UndoTimer::OtherProof)).await;
 }
 
+#[cfg(feature = "test-support")]
 #[tokio::test]
-async fn cutover_idle_undo_does_not_refresh_a_fired_marker() {
-    expiry_gate_person_send_undoes_wake(Some(UndoTimer::Fired)).await;
+async fn cutover_due_wait_survives_reserved_wake() {
+    expiry_gate_person_send_undoes_wake(Some(UndoTimer::Reserved)).await;
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn cutover_due_wait_survives_wake_publication() {
+    expiry_gate_person_send_undoes_wake(Some(UndoTimer::Restored)).await;
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn cutover_due_wait_survives_wake_and_native_turn() {
+    expiry_gate_person_send_undoes_wake(Some(UndoTimer::RestoredWithNativeTurn)).await;
 }
 
 async fn expiry_gate_person_send_undoes_wake(check_timer: Option<UndoTimer>) {
@@ -14851,7 +14875,10 @@ async fn expiry_gate_person_send_undoes_wake(check_timer: Option<UndoTimer>) {
         start_background(&rig, root).await
     };
     let age = Duration::from_mins(20);
-    let ninth = if matches!(check_timer, Some(UndoTimer::Exact)) {
+    let at_capacity = matches!(check_timer, Some(UndoTimer::Exact));
+    #[cfg(feature = "test-support")]
+    let at_capacity = at_capacity || matches!(check_timer, Some(UndoTimer::Restored));
+    let ninth = if at_capacity {
         tokio::time::pause();
         tokio::time::advance(age).await;
         tokio::time::resume();
@@ -14896,7 +14923,26 @@ async fn expiry_gate_person_send_undoes_wake(check_timer: Option<UndoTimer>) {
         .unwrap();
     assert_ne!(current.key.reservation, predecessor.key.reservation);
     assert!(current.key.reservation.is_some());
-    let other_marker = {
+    #[cfg(feature = "test-support")]
+    let (epoch, combined, wake_gap, close_gate) = {
+        let epoch = inner.state.lock().runs[&child].background_epoch;
+        let reserved = matches!(check_timer, Some(UndoTimer::Reserved));
+        let combined = matches!(check_timer, Some(UndoTimer::RestoredWithNativeTurn));
+        if reserved {
+            let (checked, _release) = inner.gates.background_checked.arm(child);
+            inner.background_expired(child, 1, epoch);
+            tokio::time::timeout(WAIT, checked).await.unwrap().unwrap();
+            assert_eq!(rig.state(child).await, SessionState::Idle);
+        }
+        let wake_gap = (combined || matches!(check_timer, Some(UndoTimer::Restored)))
+            .then(|| inner.gates.wake_restored.arm(child));
+        let close_gate = reserved.then(|| inner.gates.background_expiring.arm(child));
+        (epoch, combined, wake_gap, close_gate)
+    };
+    let other_marker = if matches!(
+        check_timer,
+        Some(UndoTimer::OtherEpoch | UndoTimer::OtherProof)
+    ) {
         let mut state = inner.state.lock();
         let marker = state
             .runs
@@ -14914,12 +14960,10 @@ async fn expiry_gate_person_send_undoes_wake(check_timer: Option<UndoTimer>) {
                 marker.proof = None;
                 Some(marker.proof)
             }
-            Some(UndoTimer::Fired) => {
-                marker.expiry_requested = true;
-                Some(marker.proof)
-            }
             _ => None,
         }
+    } else {
+        None
     };
 
     let mut readers = Vec::new();
@@ -14962,13 +15006,42 @@ async fn expiry_gate_person_send_undoes_wake(check_timer: Option<UndoTimer>) {
         release.send(()).unwrap();
         reader.await.unwrap();
     }
+    #[cfg(feature = "test-support")]
+    let old_observation = if let Some((restored, publish)) = wake_gap {
+        tokio::time::timeout(WAIT, restored).await.unwrap().unwrap();
+        let (observed, classify) = inner.gates.background_observed.arm(child);
+        inner.background_expired(child, 1, epoch);
+        tokio::time::timeout(WAIT, observed).await.unwrap().unwrap();
+        publish.send(()).unwrap();
+        Some(classify)
+    } else {
+        None
+    };
     wait_for("the wake slot is released", || async {
-        inner.state.lock().runs[&child]
-            .reservation
-            .is_none()
+        inner
+            .state
+            .lock()
+            .runs
+            .get(&child)
+            .is_none_or(|run| run.reservation.is_none())
             .then_some(())
     })
     .await;
+    assert!(
+        !rig.user_texts(child)
+            .await
+            .iter()
+            .any(|text| text == "continue while the readers are busy")
+    );
+    #[cfg(feature = "test-support")]
+    if let Some((closing, release)) = close_gate {
+        if let Ok(Ok(())) = tokio::time::timeout(Duration::from_secs(2), closing).await {
+            release.send(()).unwrap();
+        }
+        assert_due_timeout(&rig, root, child).await;
+        rig.kernel.shutdown().await;
+        return;
+    }
     let restored = store
         .read(move |conn| owner_snapshot(conn, child))
         .await
@@ -14979,12 +15052,6 @@ async fn expiry_gate_person_send_undoes_wake(check_timer: Option<UndoTimer>) {
     assert_eq!(
         inner.state.lock().runs[&child].owned_wait.unwrap().key,
         restored.key
-    );
-    assert!(
-        !rig.user_texts(child)
-            .await
-            .iter()
-            .any(|text| text == "continue while the readers are busy")
     );
     if let Some(proof) = other_marker {
         assert_eq!(
@@ -15007,6 +15074,25 @@ async fn expiry_gate_person_send_undoes_wake(check_timer: Option<UndoTimer>) {
             (Some(false), Some(true)),
             "the ninth wait must not take the restored wait's grant"
         );
+    }
+    #[cfg(feature = "test-support")]
+    if let Some(classify) = old_observation {
+        if combined {
+            let turn = native_start(&rig, child).await;
+            let (checked, _release) = inner.gates.background_checked.arm(child);
+            classify.send(()).unwrap();
+            tokio::time::timeout(WAIT, checked).await.unwrap().unwrap();
+            assert_eq!(rig.state(child).await, SessionState::Running { turn });
+            assert!(!rig.delegation_settled(root, child).await);
+            native_end(&rig, child, turn).await;
+        } else {
+            classify.send(()).unwrap();
+        }
+        assert_due_timeout(&rig, root, child).await;
+        rig.kernel.shutdown().await;
+        return;
+    }
+    if let Some(ninth) = ninth {
         let parked = sessions.run_idle_park().await;
         assert_eq!(rig.state(ninth).await, SessionState::Parked);
         let after_scan = rig.state(child).await;
@@ -15236,8 +15322,103 @@ async fn expiry_answers_refusal_preserves_root_and_descendant_interruptions() {
     rig.kernel.shutdown().await;
 }
 
+#[cfg(feature = "test-support")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn cutover_background_expiry_does_not_close_a_winning_provider_turn() {
+async fn cutover_due_wait_resumes_after_native_end() {
+    let rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let root = rig.root().await;
+    let child = idle_after_native_background_turn(&rig, root).await;
+    let turn = native_start(&rig, child).await;
+    let inner = rig.inner();
+    let epoch = inner.state.lock().runs[&child].background_epoch;
+    let (checked, _release) = inner.gates.background_checked.arm(child);
+    inner.background_expired(child, 1, epoch);
+    tokio::time::timeout(WAIT, checked).await.unwrap().unwrap();
+    assert_eq!(rig.state(child).await, SessionState::Running { turn });
+    assert!(!rig.delegation_settled(root, child).await);
+    native_end(&rig, child, turn).await;
+    assert_due_timeout(&rig, root, child).await;
+    rig.kernel.shutdown().await;
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cutover_due_wait_resumes_after_late_native_end() {
+    due_wait_with_native_start(false).await;
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cutover_due_wait_resumes_after_early_native_end() {
+    due_wait_with_native_start(true).await;
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn cutover_armed_wait_expires_after_reopen() {
+    let rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let root = rig.root().await;
+    let child = idle_after_native_background_turn(&rig, root).await;
+    let sessions = &rig.kernel.sessions;
+    let life = sessions.writer_life(child).unwrap();
+    sessions.park(child).await.unwrap();
+    rig.resume(child).await;
+    rig.actor_idle(child).await;
+    assert_ne!(sessions.writer_life(child).unwrap(), life);
+    for session in [root, child] {
+        sessions
+            .update_with_pin(session, None, None, None, Some(true), None)
+            .await
+            .unwrap();
+    }
+    tokio::time::pause();
+    tokio::time::advance(super::settle::BACKGROUND_WAIT_LIMIT).await;
+    tokio::time::resume();
+    assert_due_timeout(&rig, root, child).await;
+    rig.kernel.shutdown().await;
+}
+
+#[cfg(feature = "test-support")]
+async fn assert_due_timeout(rig: &Rig, root: SessionId, child: SessionId) {
+    let result = tokio::time::timeout(Duration::from_secs(5), async {
+        wait_for("the confirmed timeout", || async {
+            rig.delegation_settled(root, child).await.then_some(())
+        })
+        .await;
+        record(rig, root, child).await
+    })
+    .await
+    .expect("the due wait must settle after the blocker ends");
+    assert_eq!(result.reason.as_deref(), Some("background_wait_timeout"));
+    assert_eq!(result.results.len(), 1);
+    assert_eq!(rig.state(child).await, SessionState::Stopped);
+    let confirmed: u32 = rig
+        .inner()
+        .deps
+        .store
+        .read(move |conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM broker_delivery_owner_operations
+                 WHERE session_id = ?1 AND kind = 'confirm_expired_wait_close'",
+                [child.as_uuid()],
+                |row| row.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(confirmed, 1);
+    rig.inner().deliver_now(root).await.unwrap();
+    wait_for("one timeout report", || async {
+        (rig.mentions(root, child).await == 1).then_some(())
+    })
+    .await;
+    assert!(rig.inner().deliver_now(root).await.is_none());
+}
+
+#[cfg(feature = "test-support")]
+async fn due_wait_with_native_start(early_end: bool) {
     use fleet_store::broker_delivery::{OwnerPhase, owner_snapshot};
 
     tokio::time::timeout(WAIT, async {
@@ -15263,14 +15444,10 @@ async fn cutover_background_expiry_does_not_close_a_winning_provider_turn() {
             .unwrap();
         assert_eq!(before.provider_fence, Some(turn.as_uuid()));
         assert_eq!(before.phase, OwnerPhase::Waiting);
+        let (refused, classify) = inner.gates.background_refused.arm(child);
+        let (checked, _release) = inner.gates.background_checked.arm(child);
         decide.send(()).unwrap();
-        wait_for("writer refused the expired predecessor", || async {
-            inner.state.lock().runs[&child]
-                .background_wait
-                .is_none()
-                .then_some(())
-        })
-        .await;
+        tokio::time::timeout(WAIT, refused).await.unwrap().unwrap();
         let after = store
             .read(move |conn| owner_snapshot(conn, child))
             .await
@@ -15279,7 +15456,16 @@ async fn cutover_background_expiry_does_not_close_a_winning_provider_turn() {
         assert_eq!(after, before);
         assert_eq!(rig.state(child).await, SessionState::Running { turn });
         assert!(!rig.delegation_settled(root, child).await);
-        native_end(&rig, child, turn).await;
+        if early_end {
+            native_end(&rig, child, turn).await;
+            rig.actor_idle(child).await;
+            classify.send(()).unwrap();
+        } else {
+            classify.send(()).unwrap();
+            tokio::time::timeout(WAIT, checked).await.unwrap().unwrap();
+            native_end(&rig, child, turn).await;
+        }
+        assert_due_timeout(&rig, root, child).await;
         rig.kernel.shutdown().await;
     })
     .await

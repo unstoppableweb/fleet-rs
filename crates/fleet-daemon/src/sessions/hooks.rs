@@ -379,7 +379,7 @@ pub trait SessionHooks: Send + Sync + 'static {
     fn uncharged_turn_released(&self, _session: SessionId, _turn: fleet_core::TurnId, _wake: bool) {
     }
 
-    fn provider_turn_ended(&self, _session: SessionId) {}
+    fn provider_turn_ended(&self, _session: SessionId, _life: Option<(i64, i64)>) {}
 
     /// A turn without committed input was refused before submission.
     fn turn_refused(&self, session: SessionId, turn: fleet_core::TurnId) {
