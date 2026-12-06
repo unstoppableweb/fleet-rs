@@ -68,21 +68,21 @@ pub fn get(conn: &Connection, session: SessionId, turn: TurnId) -> Result<Option
 /// controller names the turn by. `None` for an unknown turn, a turn whose
 /// prompt item was never stored, and a turn from before the column existed.
 pub fn user_item(conn: &Connection, session: SessionId, turn: TurnId) -> Result<Option<ItemId>> {
-    let item: Option<Option<Vec<u8>>> = conn
+    let item: rusqlite::Result<Option<Value>> = conn
         .prepare_cached("SELECT user_item FROM turns WHERE session_id = ?1 AND turn_id = ?2")?
         .query_row(
             rusqlite::params![session.as_bytes(), turn.as_bytes()],
             |row| row.get(0),
         )
-        .optional()?;
-    item.flatten()
-        .map(|bytes| {
-            let bytes: [u8; 16] = bytes
-                .try_into()
-                .map_err(|_| StoreError::Corrupt("turns.user_item is not an id".into()))?;
-            Ok(ItemId::from_uuid(uuid::Uuid::from_bytes(bytes)))
-        })
-        .transpose()
+        .optional();
+    let bytes = match item {
+        Ok(None | Some(Value::Null)) => return Ok(None),
+        Ok(Some(Value::Blob(bytes))) => bytes.try_into().ok(),
+        Ok(Some(_)) | Err(rusqlite::Error::Utf8Error(..)) => None,
+        Err(error) => return Err(error.into()),
+    };
+    let bytes = bytes.ok_or_else(|| StoreError::Corrupt("turns.user_item is not an id".into()))?;
+    Ok(Some(ItemId::from_uuid(uuid_from(bytes))))
 }
 
 /// Finds the most recent durable native outcome, excluding local ends.

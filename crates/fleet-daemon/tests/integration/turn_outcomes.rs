@@ -781,28 +781,30 @@ async fn a_malformed_stored_user_item_omits_only_that_id() {
     let before = rig.detail(session.id).await;
     assert!(before.last_turn_user_item.is_some());
     let db = rusqlite::Connection::open(Paths::new(rig.home.path()).db).unwrap();
-    let changed = db
-        .execute(
-            "UPDATE turns SET user_item = x'010203' WHERE session_id = ?1",
-            rusqlite::params![session.id.as_bytes()],
-        )
-        .unwrap();
-    assert_eq!(changed, 1);
-    let after = rig
-        .kernel
-        .handle(
-            &RequestCtx::internal(),
-            RequestBody::GetSessionDetail { id: session.id },
-        )
-        .await
-        .expect("the detail still answers");
-    let ResponseBody::SessionDetail(after) = after else {
-        panic!("unexpected {after:?}");
-    };
-    assert_eq!(after.last_turn_user_item, None);
-    assert_eq!(after.running_turn_user_item, None);
-    assert_eq!(after.session.id, session.id);
-    assert_eq!(after.session.last_turn, before.session.last_turn);
+    for literal in ["x'010203'", "7", "'not an id'", "CAST(x'ff' AS TEXT)"] {
+        let changed = db
+            .execute(
+                &format!("UPDATE turns SET user_item = {literal} WHERE session_id = ?1"),
+                rusqlite::params![session.id.as_bytes()],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
+        let after = rig
+            .kernel
+            .handle(
+                &RequestCtx::internal(),
+                RequestBody::GetSessionDetail { id: session.id },
+            )
+            .await
+            .unwrap_or_else(|error| panic!("Session detail failed for {literal}: {error:?}"));
+        let ResponseBody::SessionDetail(after) = after else {
+            panic!("unexpected {after:?}");
+        };
+        assert_eq!(after.last_turn_user_item, None);
+        assert_eq!(after.running_turn_user_item, None);
+        assert_eq!(after.session.id, session.id);
+        assert_eq!(after.session.last_turn, before.session.last_turn);
+    }
     rig.kernel.shutdown().await;
 }
 
