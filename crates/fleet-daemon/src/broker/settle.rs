@@ -306,6 +306,33 @@ impl Inner {
         }
     }
 
+    /// Test seam at a turn end hook. Reports whether an index writer got in in time.
+    #[cfg(feature = "test-support")]
+    pub(super) fn check_turn_end(self: &Arc<Self>, id: SessionId) {
+        let armed = self
+            .turn_end_check
+            .lock()
+            .take_if(|(armed, _)| *armed == id);
+        let Some((_, result)) = armed else {
+            return;
+        };
+        let bound = std::time::Duration::from_secs(5);
+        let (state_held, held) = std::sync::mpsc::channel();
+        let (go, read) = std::sync::mpsc::channel();
+        let scan = Arc::clone(self);
+        std::thread::spawn(move || {
+            let _state = scan.state.lock();
+            let _ = state_held.send(());
+            if read.recv_timeout(bound).is_ok() {
+                scan.sessions.writer_life(id);
+            }
+        });
+        let state = held.recv_timeout(bound);
+        assert!(state.is_ok(), "the scan did not start");
+        self.sessions.queue_index_writer(id, result);
+        let _ = go.send(());
+    }
+
     pub(super) fn turn_stamp(&self, ev: &TurnEnd) -> Option<TurnStamp> {
         self.state
             .lock()

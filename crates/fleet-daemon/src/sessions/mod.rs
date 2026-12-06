@@ -2159,6 +2159,16 @@ impl SessionManager {
         self.env.index.live(id)?.writer_life
     }
 
+    /// Queues an index writer behind a list read of `id`; sends whether it got in.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn queue_index_writer(
+        &self,
+        id: SessionId,
+        result: tokio::sync::oneshot::Sender<bool>,
+    ) {
+        index::Index::queue_writer(&self.env, id, result);
+    }
+
     pub(crate) fn is_opening(&self, id: SessionId) -> bool {
         matches!(self.env.index.get(id), Some(index::Slot::Opening(_)))
     }

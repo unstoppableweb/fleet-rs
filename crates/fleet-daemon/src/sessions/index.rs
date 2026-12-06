@@ -779,6 +779,40 @@ impl Index {
         }
     }
 
+    /// Test seam: queues an index writer behind a list read of `id`.
+    #[cfg(feature = "test-support")]
+    pub(super) fn queue_writer(
+        env: &Arc<super::env::Env>,
+        id: SessionId,
+        result: oneshot::Sender<bool>,
+    ) {
+        use std::time::{Duration, Instant};
+        let bound = Duration::from_secs(5);
+        let (read_held, held) = std::sync::mpsc::channel();
+        let list = Arc::clone(env);
+        std::thread::spawn(move || {
+            let map = list.index.map.read();
+            let _ = read_held.send(());
+            if let Some(Slot::Live(live)) = map.get(&id) {
+                live.shown_row();
+            }
+        });
+        let read = held.recv_timeout(bound);
+        assert!(read.is_ok(), "the list read did not start");
+        let done = Arc::new(AtomicBool::new(false));
+        let (writer, finished) = (Arc::clone(env), Arc::clone(&done));
+        std::thread::spawn(move || {
+            let entered = writer.index.map.try_write_for(bound).is_some();
+            finished.store(true, Ordering::Release);
+            let _ = result.send(entered);
+        });
+        let deadline = Instant::now() + bound;
+        while !done.load(Ordering::Acquire) && env.index.map.try_read().is_some() {
+            assert!(Instant::now() < deadline, "the index writer did not queue");
+            std::thread::yield_now();
+        }
+    }
+
     /// The least-recently-active idle, parkable, resumable session, claimed
     /// so concurrent scans pick a different one. O(live).
     pub(super) fn pick_victim(&self) -> Option<EvictionClaim> {
