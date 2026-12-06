@@ -54,7 +54,26 @@ pub fn parent_pid(pid: u32) -> Option<u32> {
 
 /// Unix session id of `pid`, or `None` if it cannot be read.
 #[must_use]
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
+pub fn session_id(pid: u32) -> Option<u32> {
+    let pid = i32::try_from(pid).ok()?;
+    if pid == 0 {
+        return None;
+    }
+    // SAFETY: getsid takes an integer process ID and does not take pointers.
+    #[expect(unsafe_code, reason = "Read the raw session ID")]
+    let raw = unsafe { libc::getsid(pid) };
+    session_id_from_raw(raw)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn session_id_from_raw(raw: i32) -> Option<u32> {
+    u32::try_from(raw).ok().filter(|sid| *sid > 0)
+}
+
+/// Unix session id of `pid`, or `None` if it cannot be read.
+#[must_use]
+#[cfg(all(unix, not(target_os = "linux")))]
 pub fn session_id(pid: u32) -> Option<u32> {
     let pid = rustix::process::Pid::from_raw(i32::try_from(pid).ok()?)?;
     let sid = rustix::process::getsid(Some(pid)).ok()?;
@@ -607,6 +626,13 @@ mod imp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn converts_session_id_result() {
+        assert_eq!(session_id_from_raw(0), None);
+        assert_eq!(session_id_from_raw(-1), None);
+        assert_eq!(session_id_from_raw(42), Some(42));
+    }
 
     #[test]
     fn existence_tells_a_live_process_from_an_exited_one() {
