@@ -841,8 +841,8 @@ async fn a_question_key_is_listed_only_while_its_question_is_open() {
     let (rpc, _events) = control(&env, &controller, 1022).await;
     let args = json!({"includeChatSummaries": true, "worktreeLocalId": tree.id.to_string()});
     let first = Some(id("req", 1));
-    let second = Some(id("req", 2));
-    let summary = poll(&rpc, &args, second, |summary| {
+    let second = id("req", 2);
+    let summary = poll(&rpc, &args, Some(second), |summary| {
         summary["pendingQuestions"] != json!([])
     })
     .await;
@@ -887,22 +887,31 @@ async fn a_question_key_is_listed_only_while_its_question_is_open() {
         .insert(row.id, vec![ask_question(3, "Third prompt?")]);
     row.title = "asked a third time".into();
     daemon.upsert(&row).await;
+    let closed = second.to_string();
     poll(&rpc, &args, None, |summary| {
-        summary["title"] == row.title.as_str()
+        if summary["title"] != row.title.as_str() {
+            return false;
+        }
+        let questions = summary["pendingQuestions"].as_array().unwrap();
+        assert!(
+            questions.iter().all(|entry| entry["requestId"] != closed),
+            "a closed request must not be listed"
+        );
+        true
     })
     .await;
-    poll(&rpc, &args, second, |summary| {
+    poll(&rpc, &args, Some(second), |summary| {
         summary["title"] == "asked a third time" && summary["pendingQuestions"] == json!([])
     })
     .await;
     tokio::time::sleep(Duration::from_millis(300)).await;
-    poll(&rpc, &args, second, |summary| {
+    poll(&rpc, &args, Some(second), |summary| {
         summary["pendingQuestions"] == json!([])
     })
     .await;
     daemon.control.fail_details.store(false, Ordering::SeqCst);
     daemon.upsert(&row).await;
-    poll(&rpc, &args, second, |summary| {
+    poll(&rpc, &args, Some(second), |summary| {
         summary["pendingQuestions"] == question_entry(3)
     })
     .await;
@@ -1296,6 +1305,140 @@ async fn turns_buffered_during_a_load_are_replayed_in_order() {
         last_item.to_string(),
         "the summary must show the buffered turn end"
     );
+    assert_eq!(end["outcome"], "completed");
+    let ended_at = end["endedAt"]
+        .as_str()
+        .unwrap()
+        .parse::<jiff::Timestamp>()
+        .unwrap();
+    assert_eq!(ended_at.as_millisecond(), ENDED.as_millis());
+    finish(host, controller).await;
+}
+
+#[tokio::test]
+async fn a_reload_keeps_the_item_of_a_turn_that_ended_during_the_load() {
+    let (env, host, controller) = setup().await;
+    let (mut data, mut running) = one_chat();
+    let (first, next) = (TurnId::new(), TurnId::new());
+    let (first_item, next_item) = (ItemId::new(), ItemId::new());
+    let mut ended = running.clone();
+    ended.last_turn = Some(LastTurn::new(first, ENDED, &TurnOutcome::Completed));
+    running.state = SessionState::Running { turn: first };
+    let mut started = running.clone();
+    started.state = SessionState::Running { turn: next };
+    data.sessions[0] = running.clone();
+    data.detail_states = vec![running.clone(), started.clone()];
+    data.items.extend([(first, first_item), (next, next_item)]);
+    let (first_item, next_item) = (first_item.to_string(), next_item.to_string());
+    let daemon = Daemon::start(&env, data);
+    pair(&env, &controller).await;
+    let (rpc, _events) = browser(&env, &controller).await;
+    let args = json!({"includeChatSummaries": true});
+    poll(&rpc, &args, None, |summary| {
+        summary["chatTurnGroups"][0]["userMessageId"] == first_item
+            && summary["chatTurnGroups"][0]["complete"] == false
+    })
+    .await;
+
+    {
+        let mut data = daemon.data.lock().unwrap();
+        data.sessions[0] = started.clone();
+        data.during_load = vec![
+            EventBody::SessionUpserted(running),
+            EventBody::SessionUpserted(ended),
+            EventBody::SessionUpserted(started),
+        ];
+    }
+    let before = daemon.loads.load(Ordering::SeqCst);
+    daemon
+        .emit(EventBody::SnapshotRequired {
+            reason: SnapshotReason::Lagged,
+        })
+        .await;
+    wait(|| daemon.loads.load(Ordering::SeqCst) > before).await;
+    let summary = poll(&rpc, &args, None, |summary| {
+        summary["chatTurnGroups"].as_array().is_some_and(|groups| {
+            groups
+                .iter()
+                .any(|group| group["userMessageId"] == next_item && group["complete"] == false)
+        })
+    })
+    .await;
+    let groups = summary["chatTurnGroups"].as_array().unwrap();
+    assert_eq!(
+        groups.len(),
+        2,
+        "the summary must show both turns: {groups:?}"
+    );
+    assert_eq!(groups[0]["userMessageId"], first_item);
+    assert_eq!(groups[0]["complete"], true);
+    assert_eq!(groups[1]["userMessageId"], next_item);
+    assert_eq!(groups[1]["complete"], false);
+    let end = &summary["lastTurnEnd"];
+    assert_eq!(end["userMessageId"], first_item);
+    assert_eq!(end["outcome"], "completed");
+    let ended_at = end["endedAt"]
+        .as_str()
+        .unwrap()
+        .parse::<jiff::Timestamp>()
+        .unwrap();
+    assert_eq!(ended_at.as_millisecond(), ENDED.as_millis());
+    finish(host, controller).await;
+}
+
+#[tokio::test]
+async fn a_reload_never_shows_one_turn_as_ended_and_running() {
+    let (env, host, controller) = setup().await;
+    let (mut data, mut running) = one_chat();
+    let (turn, item) = (TurnId::new(), ItemId::new());
+    let mut ended = running.clone();
+    ended.last_turn = Some(LastTurn::new(turn, ENDED, &TurnOutcome::Completed));
+    running.state = SessionState::Running { turn };
+    data.sessions[0] = running.clone();
+    data.items.insert(turn, item);
+    let item = item.to_string();
+    let daemon = Daemon::start(&env, data);
+    pair(&env, &controller).await;
+    let (rpc, _events) = browser(&env, &controller).await;
+    let args = json!({"includeChatSummaries": true});
+    poll(&rpc, &args, None, |summary| {
+        summary["chatTurnGroups"][0]["userMessageId"] == item
+            && summary["chatTurnGroups"][0]["complete"] == false
+    })
+    .await;
+
+    running.title = "reloaded".into();
+    {
+        let mut data = daemon.data.lock().unwrap();
+        data.sessions[0] = ended.clone();
+        data.during_load = vec![EventBody::SessionUpserted(running)];
+    }
+    let before = daemon.loads.load(Ordering::SeqCst);
+    daemon
+        .emit(EventBody::SnapshotRequired {
+            reason: SnapshotReason::Lagged,
+        })
+        .await;
+    wait(|| daemon.loads.load(Ordering::SeqCst) > before).await;
+    let summary = poll(&rpc, &args, None, |summary| summary["title"] == "reloaded").await;
+    let groups = summary["chatTurnGroups"].as_array().unwrap();
+    assert_eq!(
+        groups.len(),
+        1,
+        "the summary must show one turn: {groups:?}"
+    );
+    assert_eq!(groups[0]["userMessageId"], item);
+    assert_eq!(groups[0]["complete"], false);
+    assert!(summary.get("lastTurnEnd").is_none());
+
+    daemon.upsert(&ended).await;
+    let summary = poll(&rpc, &args, None, |summary| summary["turnActive"] == false).await;
+    let groups = summary["chatTurnGroups"].as_array().unwrap();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0]["userMessageId"], item);
+    assert_eq!(groups[0]["complete"], true);
+    let end = &summary["lastTurnEnd"];
+    assert_eq!(end["userMessageId"], item);
     assert_eq!(end["outcome"], "completed");
     let ended_at = end["endedAt"]
         .as_str()

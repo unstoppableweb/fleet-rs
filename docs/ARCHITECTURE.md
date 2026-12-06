@@ -10893,7 +10893,7 @@ the retry time and the owed push.
 | Session gone (by its id) | `Gone`: the queued read and the detail go; a read in flight is ignored when it ends | Push |
 | Worktree gone (one scan of the reader's own sessions; a removed project gives its worktrees) | `Gone`, as above | Push |
 | Reload start | Every `questions` cleared, and the cached answers; the reader is `reloading` until the install or a new epoch | |
-| Reload install | The view number goes up; the loaded rows are applied as row changes, then the transitions buffered during the load, in order; sessions gone from the view are `Gone` | Read for each session that needs one and has none in flight |
+| Reload install | The transitions buffered during the load are applied first, in order; then the view number goes up and the rows of the new view (the page with those transitions applied) are applied as row changes; sessions gone from the view are `Gone` | Read for each session that needs one and has none in flight |
 | Watchdog: a read older than 60 s | | End the epoch (reconnect) |
 | New epoch | Reads in flight and queued are forgotten; tries stay | Read every unnamed turn and every session with open questions |
 

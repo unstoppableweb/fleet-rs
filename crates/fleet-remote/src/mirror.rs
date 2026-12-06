@@ -380,21 +380,21 @@ impl Mirror {
                     None => break,
                 }
             }
-            let rows = view.rows();
             let mut found = Vec::new();
             for event in buffered {
                 view.apply(event, &mut found);
             }
+            let rows = view.rows();
             {
                 let mut served = lock(&self.state);
                 served.view = Some(view);
+                for event in found {
+                    read_step(&mut served, event, asks);
+                }
                 // The new view always signals: a read waiting for a view
                 // takes it. A row whose detail needs a read pushes again
                 // when its read ends.
                 read_step(&mut served, reader::Event::Install(rows), asks);
-                for event in found {
-                    read_step(&mut served, event, asks);
-                }
             }
             self.signal();
             loop {

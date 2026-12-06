@@ -25,7 +25,7 @@
 
 use std::{
     cmp::Reverse,
-    collections::{BinaryHeap, HashMap, HashSet, VecDeque, hash_map::Entry},
+    collections::{BTreeMap, BinaryHeap, HashMap, HashSet, hash_map::Entry},
     time::Duration,
 };
 
@@ -235,7 +235,7 @@ pub(crate) struct SessionDetailState {
     reloading: bool,
     /// Reads in flight in this epoch: at most [`READS`].
     reads: usize,
-    queue: VecDeque<(SessionId, u64)>,
+    queue: BTreeMap<u64, SessionId>,
     queue_seq: u64,
     timers: BinaryHeap<Reverse<(Instant, SessionId, Timer)>>,
 }
@@ -264,10 +264,13 @@ pub(crate) fn step(state: &mut SessionDetailState, event: Event, now: Instant) -
     match event {
         Event::Row(id, row) => state.row(id, row, now, &mut out),
         Event::Gone(id) => {
-            if let Entry::Occupied(mut entry) = state.sessions.entry(id)
-                && !entry.get_mut().leave()
-            {
-                entry.remove();
+            if let Entry::Occupied(mut entry) = state.sessions.entry(id) {
+                if let Some(ticket) = entry.get().queued {
+                    state.queue.remove(&ticket);
+                }
+                if !entry.get_mut().leave() {
+                    entry.remove();
+                }
             }
             out.push(Action::Push);
         }
@@ -451,15 +454,19 @@ impl SessionDetailState {
     /// a read in flight for it is ignored when it ends.
     fn gone(&mut self, ids: &HashSet<SessionId>, trees: &[WorktreeId], out: &mut Vec<Action>) {
         let trees: HashSet<WorktreeId> = trees.iter().copied().collect();
+        let mut tickets = Vec::new();
         self.sessions.retain(|id, session| {
             let left =
                 ids.contains(id) || session.row.is_some_and(|row| trees.contains(&row.worktree));
-            !left || session.leave()
+            if !left {
+                return true;
+            }
+            tickets.extend(session.queued);
+            session.leave()
         });
-        let sessions = &self.sessions;
-        self.queue.retain(|(id, ticket)| {
-            sessions.get(id).and_then(|session| session.queued) == Some(*ticket)
-        });
+        for ticket in tickets {
+            self.queue.remove(&ticket);
+        }
         out.push(Action::Push);
     }
 
@@ -622,7 +629,7 @@ impl SessionDetailState {
         } else if !self.reloading {
             if session.queued.is_none() {
                 session.queued = Some(self.queue_seq);
-                self.queue.push_back((id, self.queue_seq));
+                self.queue.insert(self.queue_seq, id);
                 self.queue_seq += 1;
             }
             self.pump(now, out);
@@ -664,11 +671,9 @@ impl SessionDetailState {
             return;
         }
         while self.reads < READS
-            && let Some((id, ticket)) = self.queue.pop_front()
+            && let Some((_, id)) = self.queue.pop_first()
         {
-            if self.sessions.get(&id).and_then(|session| session.queued) == Some(ticket) {
-                self.start(id, now, out);
-            }
+            self.start(id, now, out);
         }
     }
 
@@ -887,6 +892,52 @@ mod tests {
     }
 
     #[test]
+    fn a_replay_before_the_install_keeps_one_chain() {
+        let mut rig = Rig::new();
+        let (id, first, next) = (SessionId::new(), TurnId::new(), TurnId::new());
+        let (first_item, next_item) = (ItemId::new(), ItemId::new());
+        let read = read_of(&rig.row(id, Some(first), None, 0), id);
+        rig.done(id, read, found(Some((first, Some(first_item))), None, 0));
+
+        rig.step(Event::ReloadStart);
+        assert_eq!(reads(&rig.row(id, Some(first), None, 0)), 0);
+        let end = Some(("completed", Timestamp(1234)));
+        let ended = Row {
+            end,
+            ..rig.facts(None, Some(first), 0)
+        };
+        assert_eq!(reads(&rig.step(Event::Row(id, ended))), 0);
+        assert_eq!(reads(&rig.row(id, Some(next), None, 0)), 0);
+        let row = rig.facts(Some(next), None, 0);
+        let actions = rig.step(Event::Install(vec![(id, row)]));
+        assert_eq!(reads(&actions), 1);
+        assert_eq!(rig.state.shown(&id).last, Some((first, first_item)));
+        assert_eq!(rig.state.shown(&id).end, end);
+        rig.done(
+            id,
+            read_of(&actions, id),
+            found(Some((next, Some(next_item))), None, 0),
+        );
+        assert_eq!(rig.shown(id), (0, Some(first_item), Some(next_item)));
+        assert_eq!(rig.state.shown(&id).end, end);
+    }
+
+    #[test]
+    fn a_replay_of_an_older_running_row_before_the_install_shows_one_role() {
+        let mut rig = Rig::new();
+        let (id, turn, item) = (SessionId::new(), TurnId::new(), ItemId::new());
+        let read = read_of(&rig.row(id, Some(turn), None, 0), id);
+        rig.done(id, read, found(Some((turn, Some(item))), None, 0));
+
+        rig.step(Event::ReloadStart);
+        assert_eq!(reads(&rig.row(id, Some(turn), None, 0)), 0);
+        let row = rig.facts(Some(turn), None, 0);
+        assert_eq!(reads(&rig.step(Event::Install(vec![(id, row)]))), 0);
+        assert_eq!(rig.shown(id), (0, None, Some(item)));
+        assert_eq!(rig.state.shown(&id).end, None);
+    }
+
+    #[test]
     fn a_session_removal_visits_only_that_session() {
         let mut rig = Rig::new();
         let busy: Vec<_> = (0..READS)
@@ -907,8 +958,8 @@ mod tests {
         assert!(!rig.state.sessions.contains_key(&gone));
         assert_eq!(
             rig.state.queue.len(),
-            queued.len(),
-            "a session removal must not change the queue"
+            queued.len() - 1,
+            "a session removal must remove only its ticket"
         );
         let started: Vec<_> = busy
             .into_iter()
@@ -1401,6 +1452,40 @@ mod tests {
             "the returning session took its old queue slot"
         );
         assert_eq!(reads(&actions), 1);
+    }
+
+    #[test]
+    fn a_queue_holds_only_current_waiters() {
+        let mut rig = Rig::new();
+        let busy = SessionId::new();
+        let first = read_of(&rig.row(busy, None, None, 1), busy);
+        for _ in 1..32 {
+            assert_eq!(reads(&rig.row(SessionId::new(), None, None, 1)), 1);
+        }
+        let (oldest, returning) = (SessionId::new(), SessionId::new());
+        assert_eq!(reads(&rig.row(oldest, None, None, 1)), 0);
+        assert_eq!(reads(&rig.row(returning, None, None, 1)), 0);
+        for cycle in 1..=1000 {
+            rig.step(Event::Gone(returning));
+            assert_eq!(reads(&rig.row(returning, None, None, 1)), 0);
+            if cycle % 100 == 0 {
+                assert_eq!(
+                    rig.state.queue.len() - 1,
+                    1,
+                    "the queue must have one ticket in addition to the oldest after {cycle} cycles"
+                );
+            }
+        }
+        assert_eq!(rig.state.queue.len(), 2);
+
+        let actions = rig.done(busy, first, found(None, None, 1));
+        assert_eq!(reads(&actions), 1);
+        let next = read_of(&actions, oldest);
+        assert_eq!(rig.state.queue.len(), 1);
+        let actions = rig.done(oldest, next, found(None, None, 1));
+        assert_eq!(reads(&actions), 1);
+        read_of(&actions, returning);
+        assert!(rig.state.queue.is_empty());
     }
 
     #[test]
