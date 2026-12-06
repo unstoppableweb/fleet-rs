@@ -277,6 +277,14 @@ pub(crate) struct Gates {
     /// An overdue listing, after reading the dropped-report evidence.
     pub(crate) overdue_read: crate::test_gate::Gate,
     pub(crate) background_expiring: crate::test_gate::Gate,
+    #[cfg(feature = "test-support")]
+    pub(crate) background_observed: crate::test_gate::Gate,
+    #[cfg(feature = "test-support")]
+    pub(crate) background_checked: crate::test_gate::Gate,
+    #[cfg(feature = "test-support")]
+    pub(crate) background_refused: crate::test_gate::Gate,
+    #[cfg(feature = "test-support")]
+    pub(crate) wake_restored: crate::test_gate::Gate,
     /// The event task, before it handles a turn end of the session.
     pub(crate) turn: crate::test_gate::Gate,
     /// The event task, before it handles the session's end.
@@ -648,9 +656,21 @@ impl SessionHooks for Hooks {
         }
     }
 
-    fn provider_turn_ended(&self, session: SessionId) {
+    fn provider_turn_ended(&self, session: SessionId, life: Option<(i64, i64)>) {
         if let Some(inner) = self.0.upgrade() {
             inner.arm_notice(session);
+            let check = inner.state.lock().runs.get_mut(&session).and_then(|run| {
+                let proof = run.owned_wait?;
+                let wait = run.background_wait.as_mut()?;
+                let same_life = life == Some((proof.key.incarnation, proof.key.life?));
+                if !same_life || wait.proof != Some(proof) || wait.epoch != run.background_epoch {
+                    return None;
+                }
+                wait.notify_expiry()
+            });
+            if let Some((proof, epoch)) = check {
+                inner.spawn_due(session, epoch, Some(proof));
+            }
         }
     }
 

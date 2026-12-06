@@ -1503,14 +1503,15 @@ children. The receiving delegate can read the child's result with
 A delegate with status `running` and phase `idle` is waiting on delegates of its
 own or its harness's background tasks. For reported background work, a completed
 turn keeps the same generation running and delays the completion notice until a
-follow-up turn ends without background work (or other delegates) left. A background
-wait is bounded to one hour. Stopping the delegate can end it sooner. The periodic
-idle scan protects up to eight timed waits across the daemon. Capacity eviction
-and explicit Park can still close the session. A person send without steering
-returns `Conflict` while a protected delegate runs a native turn, until the turn
-ends or the one-hour timer expires. A confirmed timeout fails the run
-with `background_wait_timeout`. Only Claude reports background work. Codex and ACP
-keep settling at turn end. If a request says
+follow-up turn ends without background work (or other delegates) left. The deadline
+for a background wait is one hour. A native turn can delay expiry. Stop can end the
+wait sooner. The periodic idle scan protects up to eight timed waits across the
+daemon. Capacity eviction and explicit Park can still close the session. A person send without steering
+returns `Conflict` while a protected delegate runs a native turn. A confirmed timeout
+fails the run with `background_wait_timeout`. After the one-hour deadline, a confirmed
+timeout replaces an uncommitted saved success. It does not replace a committed result,
+an owned follow-up that won, or a Stop that won. Only Claude reports background work.
+Codex and ACP keep settling at turn end. If a request says
 `the wait expired; start a new delegate`, do not resume or send to that delegate.
 If the expiry check is unavailable, retry the request.
 PHASE `queued on max_tree_concurrency` or `queued on max_live_sessions` says which

@@ -19,6 +19,7 @@ use fleet_core::model::{
 };
 use fleet_core::{Capabilities, ItemId, ReservationId, SessionId, Timestamp, TurnId};
 use fleet_store::WriteCmd;
+use fleet_store::broker_delivery::OwnerSnapshot;
 use fleet_store::broker_delivery::cutover::SettlementCommit;
 use fleet_store::broker_delivery::{
     EndDisposition, EndEvidence, EndOwner, Generation, GenerationId, OwnerPhase, Write,
@@ -32,8 +33,8 @@ use uuid::Uuid;
 use super::persist::{SETTLEMENT_ACK_BUDGET, SettlementProof};
 use super::read::{message_text, truncate_bytes};
 use super::state::{
-    Away, BackgroundWait, GrantedJob, Hold, Life, NoticeEntry, ReportTiming, ResumeAttempt, State,
-    TurnStamp,
+    Away, BackgroundWait, ExpiryPhase, GrantedJob, Hold, Life, NoticeEntry, ReportTiming,
+    ResumeAttempt, State, TurnStamp,
 };
 use super::{HookEvent, Inner};
 use crate::error::{ServiceError, ServiceResult};
@@ -625,7 +626,7 @@ impl Inner {
         run.background_wait = Some(BackgroundWait {
             epoch,
             timer: timer.abort_handle(),
-            expiry_requested: false,
+            phase: ExpiryPhase::Armed,
             proof: run.owned_wait,
         });
     }
@@ -647,7 +648,7 @@ impl Inner {
                 || run
                     .background_wait
                     .as_ref()
-                    .is_none_or(|w| w.epoch != epoch || w.expiry_requested)
+                    .is_none_or(|w| w.epoch != epoch || w.phase != ExpiryPhase::Armed)
             {
                 return;
             }
@@ -657,7 +658,13 @@ impl Inner {
             }
             if proof.is_some() {
                 if let Some(waiting) = run.background_wait.as_mut() {
-                    waiting.expiry_requested = true;
+                    let identity = |end: OwnedEnd| (end.turn, end.evidence);
+                    if waiting.proof.map(identity) != proof.map(identity) {
+                        run.background_wait = None;
+                        return;
+                    }
+                    waiting.proof = proof;
+                    waiting.phase = ExpiryPhase::Checking;
                 }
             } else {
                 // Reserve settlement before stopping: its session-end hook must
@@ -667,10 +674,21 @@ impl Inner {
             }
             proof
         };
+        self.spawn_due(child, epoch, proof);
+    }
+
+    pub(super) fn spawn_due(
+        self: &Arc<Self>,
+        child: SessionId,
+        epoch: u64,
+        proof: Option<OwnedEnd>,
+    ) {
         let inner = Arc::clone(self);
         tokio::spawn(async move {
             if let Some(proof) = proof {
                 inner.expire_owned_wait(child, epoch, proof).await;
+                #[cfg(all(test, feature = "test-support"))]
+                inner.gates.background_checked.signal(child);
                 return;
             }
             if let Err(error) = inner.sessions.stop(child).await {
@@ -687,76 +705,102 @@ impl Inner {
     }
 
     async fn expire_owned_wait(self: &Arc<Self>, child: SessionId, epoch: u64, proof: OwnedEnd) {
-        let operation = Uuid::now_v7();
-        let Some(revision) = proof.key.revision.checked_add(1) else {
-            tracing::error!(session = %child, "owner_epoch_exhausted");
-            return;
-        };
+        let mut proof = proof;
+        let mut operation = Uuid::now_v7();
+        let mut refusal = None;
         let store = &self.deps.store;
-        let mut expired = proof;
-        expired.key.revision = revision;
-        let EndEvidence::Waiting(wait) = proof.evidence else {
-            return;
-        };
         let mut delay = REPORT_READ_RETRY_MIN;
-        loop {
-            match store.read(move |conn| owner_snapshot(conn, child)).await {
-                Ok(Some(current))
-                    if current.turn == Some(proof.turn) && current.wait == Some(wait) =>
-                {
-                    if current.key == expired.key && current.phase == OwnerPhase::WaitClosed {
-                        break;
-                    }
-                    let waiting = current.key == proof.key
-                        && current.phase == OwnerPhase::Waiting
-                        && !current.reopening
-                        && current.provider_fence.is_none();
-                    let expiring =
-                        current.key == expired.key && current.phase == OwnerPhase::WaitExpiring;
-                    if !((waiting || expiring) && self.sessions.is_live(child)) {
-                        self.retire_expiry_probe(child, epoch, proof);
-                        return;
-                    }
-                    #[cfg(test)]
-                    self.gates.background_expiring.pause(child).await;
-                    let weak = Arc::downgrade(self);
-                    let projection = move || {
-                        if let Some(inner) = weak.upgrade() {
-                            let mut state = inner.state.lock();
-                            if let Some(run) = state.runs.get_mut(&child)
-                                && run.owned_wait == Some(proof)
-                            {
-                                run.settling = true;
-                                run.background_wait = None;
-                            }
-                        }
-                    };
-                    if let Err(error) = self
-                        .sessions
-                        .close_expired_wait(child, proof, operation, projection)
-                        .await
+        let expired = 'check: loop {
+            let Some(revision) = proof.key.revision.checked_add(1) else {
+                tracing::error!(session = %child, "owner_epoch_exhausted");
+                return;
+            };
+            let mut expired = proof;
+            expired.key.revision = revision;
+            let EndEvidence::Waiting(wait) = proof.evidence else {
+                return;
+            };
+            let observation = store.read(move |conn| owner_snapshot(conn, child)).await;
+            #[cfg(all(test, feature = "test-support"))]
+            self.gates.background_observed.pause_bounded(child).await;
+            let (current, native) = 'observe: {
+                match observation {
+                    Ok(Some(current))
+                        if current.turn == Some(proof.turn) && current.wait == Some(wait) =>
                     {
-                        if error.message == "background_wait_stale" {
-                            self.retire_expiry_probe(child, epoch, proof);
+                        if current.key == expired.key && current.phase == OwnerPhase::WaitClosed {
+                            break 'check expired;
+                        }
+                        let key = proof.key;
+                        let life = key.life.map(|life| (key.incarnation, life));
+                        let live = life.is_some() && self.sessions.writer_life(child) == life;
+                        let eligible =
+                            live && !current.reopening && current.dispatch_attempt.is_none();
+                        let waiting = eligible
+                            && current.key == proof.key
+                            && current.phase == OwnerPhase::Waiting
+                            && !current.slot_held;
+                        let expiring =
+                            current.key == expired.key && current.phase == OwnerPhase::WaitExpiring;
+                        if expiring && refusal.is_some() {
                             return;
                         }
-                        tracing::debug!(session = %child, %error, "background_wait_close_unconfirmed");
+                        let fenced = current.provider_fence.is_some();
+                        let ready = waiting && !fenced && refusal.is_none();
+                        if !(expiring && live || ready) {
+                            let native = waiting && (fenced || refusal == Some(true));
+                            break 'observe (eligible.then_some(current), native);
+                        }
+                        #[cfg(test)]
+                        self.gates.background_expiring.pause(child).await;
+                        let weak = Arc::downgrade(self);
+                        let projection = move || {
+                            if let Some(inner) = weak.upgrade() {
+                                let mut state = inner.state.lock();
+                                if let Some(run) = state.runs.get_mut(&child)
+                                    && run.owned_wait == Some(proof)
+                                {
+                                    run.settling = true;
+                                    run.background_wait = None;
+                                }
+                            }
+                        };
+                        if let Err(error) = self
+                            .sessions
+                            .close_expired_wait(child, proof, operation, expiring, projection)
+                            .await
+                        {
+                            let active = error.message == "background_wait_blocked";
+                            if active || error.message == "background_wait_stale" {
+                                #[cfg(all(test, feature = "test-support"))]
+                                self.gates.background_refused.pause_bounded(child).await;
+                                refusal = Some(active);
+                                continue 'check;
+                            }
+                            tracing::debug!(session = %child, %error, "background_wait_close_unconfirmed");
+                        }
+                    }
+                    Ok(_) => break 'observe (None, false),
+                    Err(error) => {
+                        tracing::warn!(session = %child, %error, "retrying expired background owner lookup");
                     }
                 }
-                Ok(_) => {
-                    self.retire_expiry_probe(child, epoch, proof);
-                    return;
+                tokio::select! {
+                    () = self.deps.shutdown.cancelled() => return,
+                    () = tokio::time::sleep(delay) => {}
                 }
-                Err(error) => {
-                    tracing::warn!(session = %child, %error, "retrying expired background owner lookup");
-                }
+                delay = (delay * 2).min(REPORT_READ_RETRY_MAX);
+                continue 'check;
+            };
+            let Some(next) = self.retire_expiry_probe(child, epoch, proof, current, native) else {
+                return;
+            };
+            if next != proof {
+                operation = Uuid::now_v7();
+                proof = next;
             }
-            tokio::select! {
-                () = self.deps.shutdown.cancelled() => return,
-                () = tokio::time::sleep(delay) => {}
-            }
-            delay = (delay * 2).min(REPORT_READ_RETRY_MAX);
-        }
+            refusal = None;
+        };
         let mut state = self.state.lock();
         if state.runs.get(&child).is_some_and(|run| {
             Some(run.rec.generation) == proof.key.generation
@@ -775,17 +819,47 @@ impl Inner {
         }
     }
 
-    fn retire_expiry_probe(&self, child: SessionId, epoch: u64, proof: OwnedEnd) {
+    fn retire_expiry_probe(
+        &self,
+        child: SessionId,
+        epoch: u64,
+        proof: OwnedEnd,
+        current: Option<OwnerSnapshot>,
+        native: bool,
+    ) -> Option<OwnedEnd> {
         let mut state = self.state.lock();
-        if let Some(run) = state.runs.get_mut(&child)
-            && run
-                .background_wait
-                .as_ref()
-                .is_some_and(|wait| wait.epoch == epoch && wait.expiry_requested)
-            && run.owned_wait == Some(proof)
+        let run = state.runs.get_mut(&child)?;
+        let wait = run
+            .background_wait
+            .as_mut()
+            .filter(|wait| wait.epoch == epoch)?;
+        if wait.phase == ExpiryPhase::CheckingAgain
+            && let Some(next) = wait.proof.filter(|next| run.owned_wait == Some(*next))
         {
-            run.background_wait = None;
+            wait.phase = ExpiryPhase::Checking;
+            return Some(next);
         }
+        let waking = current
+            .zip(run.reservation.as_ref())
+            .is_some_and(|(owner, wake)| {
+                let mut key = proof.key;
+                let (advance, reservation) = match (owner.phase, owner.slot_held) {
+                    (OwnerPhase::Reserved, true) => (1, Some(wake.id())),
+                    (OwnerPhase::Waiting, false) => (2, key.reservation),
+                    _ => return false,
+                };
+                key.reservation = reservation;
+                key.revision = key.revision.saturating_add(advance);
+                owner.key == key
+            });
+        if wait.proof == Some(proof) && wait.phase != ExpiryPhase::Armed {
+            if run.owned_wait == Some(proof) && (native || waking) {
+                wait.phase = ExpiryPhase::Deferred;
+            } else {
+                run.background_wait = None;
+            }
+        }
+        None
     }
 
     /// The start of the answer item `item` of `session`, bounded.
@@ -815,6 +889,14 @@ impl Inner {
         state.idle_wait_grants.retain(|child, (proof, _)| {
             (*child, proof.key.incarnation, proof.key.life) != (session, life.0, Some(life.1))
         });
+        if let Some(run) = state.runs.get_mut(&session)
+            && let Some(wait) = &run.background_wait
+            && wait.phase != ExpiryPhase::Armed
+            && let Some(proof) = wait.proof
+            && (proof.key.incarnation, proof.key.life) == (life.0, Some(life.1))
+        {
+            run.background_wait = None;
+        }
     }
 
     /// Apply session-end changes that must precede a reopen.

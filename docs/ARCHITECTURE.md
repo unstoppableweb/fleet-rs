@@ -8869,15 +8869,17 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     its parent's "delegates still running" footer. Clearing the task set alone
     does not settle the run: the harness may be about to start its follow-up
     turn, whose end settles it only when no background work or delegates remain.
-    Each idle wait for a background follow-up is bounded to one hour, even if
-    the task set clears but no follow-up starts. An owned follow-up cancels the
-    timer. A native turn can leave the timer in place.
+    The deadline for each idle wait for a background follow-up is one hour.
+    An owned follow-up cancels the timer. A native turn can delay expiry.
     The session actor keeps a delegate awaiting this follow-up non-parkable
     even after its live task set clears, so eviction cannot lose the wake-up.
     This guard is set at turn end before broker processing and released by
     the next turn start or session close; the row still reports only live tasks.
     Expiry stops the session and fails the generation with
     `background_wait_timeout`, through the same exactly-once settlement path.
+    After the one-hour deadline, a confirmed timeout replaces an uncommitted
+    saved success. It does not replace a committed result, an owned follow-up
+    that won, or a Stop that won.
     A committed live expiry or a settled timeout with a matching close receipt
     prevents resume, send, and parent follow-up. The request tells the caller to
     start a new delegate. If the check fails, the request tells the caller to retry.
@@ -8889,7 +8891,7 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     The expiry attempt uses the original one-hour deadline.
     The protection does not apply to capacity eviction or explicit Park.
     A person send without steering returns `Conflict` while a protected delegate
-    runs a native turn, until the turn ends or the one-hour timer expires.
+    runs a native turn.
     Stopping the delegate can end it sooner; interrupt still applies to a running
     follow-up turn. Only Claude currently reports background tasks (§7); Codex
     and ACP keep their existing turn-end behavior.
