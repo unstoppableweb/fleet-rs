@@ -188,7 +188,7 @@ impl Env {
                 })
                 .await
                 .map_err(|e| e.into_service(id)),
-            Some(Slot::Opening) => Err(ServiceError::conflict(format!(
+            Some(Slot::Opening(_)) => Err(ServiceError::conflict(format!(
                 "session {id} is starting or being edited; retry"
             ))),
             None => {

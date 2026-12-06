@@ -231,6 +231,8 @@ pub(super) struct Env {
     pub(crate) checkpoint_exit_pause: TestPause,
     #[cfg(feature = "test-support")]
     pub(crate) slot_released_pause: TestPause,
+    #[cfg(feature = "test-support")]
+    pub(super) close_pauses: ClosePauses,
     /// Tells an integration test that a live settings edit is in a session
     /// actor's queue (`SessionManager::edit_queued`).
     #[cfg(feature = "test-support")]
@@ -360,6 +362,13 @@ impl QueuedProbe {
 #[cfg(feature = "test-support")]
 #[derive(Debug)]
 pub struct TestPause<T = ()>(Mutex<HashMap<SessionId, TestPauseArmed<T>>>);
+
+#[cfg(feature = "test-support")]
+#[derive(Debug, Default)]
+pub struct ClosePauses {
+    pub observed: TestPause,
+    pub retrying: TestPause,
+}
 
 #[cfg(feature = "test-support")]
 impl<T> Default for TestPause<T> {
@@ -675,6 +684,8 @@ impl Env {
             #[cfg(feature = "test-support")]
             slot_released_pause: TestPause::default(),
             #[cfg(feature = "test-support")]
+            close_pauses: ClosePauses::default(),
+            #[cfg(feature = "test-support")]
             edit_queued: QueuedProbe::default(),
             #[cfg(feature = "test-support")]
             fail_handoff_writes: std::sync::atomic::AtomicBool::new(false),
@@ -764,10 +775,11 @@ impl Env {
 
     /// Reserves `id` for the caller; `Err` carries what already occupies it.
     pub(super) fn claim(self: &Arc<Self>, id: SessionId) -> Result<Claim, Slot> {
-        self.index.try_claim(id)?;
+        let generation = self.index.try_claim(id)?;
         Ok(Claim {
             env: Arc::clone(self),
             id,
+            generation,
             armed: true,
         })
     }
@@ -787,21 +799,22 @@ impl std::fmt::Debug for Env {
 pub(super) struct Claim {
     env: Arc<Env>,
     id: SessionId,
+    pub(super) generation: super::index::Generation,
     armed: bool,
 }
 
 impl Claim {
     /// Hands the slot to a live actor; dropping the claim no longer releases it.
-    pub(super) fn promote(mut self, live: Arc<super::index::Live>) {
-        self.armed = false;
-        self.env.index.promote(self.id, live);
+    pub(super) fn promote(mut self, live: Arc<super::index::Live>) -> bool {
+        self.armed = !self.env.index.promote(self.id, live);
+        !self.armed
     }
 }
 
 impl Drop for Claim {
     fn drop(&mut self) {
         if self.armed {
-            self.env.index.release_opening(self.id);
+            self.env.index.release_opening(self.id, &self.generation);
         }
     }
 }

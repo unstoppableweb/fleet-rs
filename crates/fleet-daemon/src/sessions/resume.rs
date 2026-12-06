@@ -502,7 +502,7 @@ impl Env {
                     }
                     acp_wait = true;
                 }
-                Some(Slot::Opening) => {
+                Some(Slot::Opening(_)) => {
                     if attempts == 0 {
                         acp_wait = tokio::time::timeout_at(gate_deadline, self.load(id))
                             .await
