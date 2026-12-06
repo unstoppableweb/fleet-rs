@@ -3723,7 +3723,8 @@ impl Actor {
         if self.is_busy() {
             return Err(CallError::Busy(self.busy_send()).into());
         }
-        let blocked = super::choice::blocked(&self.env, &self.live.row.lock(), true);
+        let row = self.live.row.lock().clone();
+        let blocked = super::choice::blocked(&self.env, &row, true);
         if let Some(blocked) = blocked {
             return Err(blocked.into());
         }
@@ -6870,9 +6871,12 @@ impl Actor {
             ClosePolicy::Stop | ClosePolicy::IdleOnly | ClosePolicy::IdleTimeout
         ) {
             let blocked = {
-                let row = self.live.row.lock();
+                let guard = self.live.row.lock();
                 #[cfg(feature = "test-support")]
-                super::index::Index::check_close_choice(&self.env, &row);
+                super::index::Index::check_close_choice(&self.env, &guard);
+                // The check takes the index lock: never hold the row across it.
+                let row = guard.clone();
+                drop(guard);
                 if self.env.model_choice_phase(&row, true) == Some(ModelChoicePhase::Orphaned) {
                     None
                 } else {
