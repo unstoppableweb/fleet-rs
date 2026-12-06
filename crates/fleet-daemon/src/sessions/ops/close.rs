@@ -87,6 +87,11 @@ impl Env {
                                 })?;
                         result?;
                         if mode == closing_mode || mode == CloseMode::Park {
+                            if mode == CloseMode::Stop
+                                && let Some(stopping) = &tree_stop
+                            {
+                                stopping.announce(self);
+                            }
                             return Ok(());
                         }
                     }
