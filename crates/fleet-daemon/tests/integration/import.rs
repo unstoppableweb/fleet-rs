@@ -123,6 +123,25 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+fn assert_no_secret(root: &Path, skip_vanished: bool) {
+    let mut files = Vec::new();
+    walk(root, &mut files);
+    assert!(files.len() > 20);
+    for file in &files {
+        let bytes = match std::fs::read(file) {
+            Err(error) if skip_vanished && error.kind() == std::io::ErrorKind::NotFound => continue,
+            result => result.unwrap(),
+        };
+        assert!(
+            !bytes
+                .windows(b"FAKE-SECRET".len())
+                .any(|w| w == b"FAKE-SECRET"),
+            "a secret reached {}",
+            file.display()
+        );
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum SnapshotEntry {
     Directory,
@@ -771,20 +790,10 @@ async fn importing_the_selection_is_partial_idempotent_and_leaks_no_secret() {
         matches!(&plugins["remote-tool"].source, PluginSource::Git { rev: Some(r), subdir: Some(s), .. } if r == "v1.2.0" && s == "plugins/tool")
     );
 
-    // No secret value from the fixture is anywhere under fleet's data root.
-    let mut files = Vec::new();
-    walk(&env.paths.home, &mut files);
-    assert!(files.len() > 20);
-    for file in &files {
-        let bytes = std::fs::read(file).unwrap();
-        assert!(
-            !bytes
-                .windows(b"FAKE-SECRET".len())
-                .any(|w| w == b"FAKE-SECRET"),
-            "a secret reached {}",
-            file.display()
-        );
-    }
+    // Skip a file if the running daemon removes it after the listing.
+    // Any other read error fails the test.
+    assert_no_secret(&env.paths.home, true);
+
     let servers = env.mcp_servers().await;
     assert_eq!(servers.len(), 3);
     let search = &servers["search"];
@@ -846,6 +855,9 @@ async fn importing_the_selection_is_partial_idempotent_and_leaks_no_secret() {
         Some("search")
     );
     assert_eq!(item(&plan, "project:gamma/svc-b").state, ImportState::New);
+
+    env.kernel.shutdown().await;
+    assert_no_secret(&env.paths.home, false);
 }
 
 #[tokio::test(flavor = "multi_thread")]
