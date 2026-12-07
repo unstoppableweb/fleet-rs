@@ -8622,7 +8622,7 @@ async fn fork_checkpoint_close_survives_a_failed_turnless_marker_write() {
     );
 }
 
-// Closes a session whose turnless marker insert is refused; returns whether a turnless row exists.
+// Closes a session whose turnless marker insert is refused; returns whether a failed turnless marker row exists.
 async fn close_with_a_refused_turnless_marker(drop_before_exit: bool) -> bool {
     let (rig, probe, source, _) = fork_with_route_gate().await;
     let sessions = &rig.kernel.sessions;
@@ -8666,7 +8666,7 @@ async fn close_with_a_refused_turnless_marker(drop_before_exit: bool) -> bool {
         .read(move |conn| {
             Ok(conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM session_history_pending \
-                 WHERE session_id = ?1 AND turn_id IS NULL)",
+                 WHERE session_id = ?1 AND turn_id IS NULL AND write_failed != 0)",
                 [source.as_bytes()],
                 |row| row.get(0),
             )?)

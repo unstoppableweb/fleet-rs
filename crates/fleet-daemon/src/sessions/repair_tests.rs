@@ -2413,12 +2413,7 @@ async fn exit_proof_retries_a_marker_after_the_store_recovers() {
         ))
         .await
         .unwrap();
-    let sqlite = rusqlite::Connection::open(Paths::new(rig.home.path().join("fleet")).db).unwrap();
-    sqlite.busy_timeout(WAIT).unwrap();
-    sqlite.execute_batch(
-        "CREATE TRIGGER reject_marker_proof BEFORE UPDATE OF process_exited ON session_history_pending
-         WHEN OLD.turn_id IS NULL BEGIN SELECT RAISE(ABORT, 'synthetic proof write failure'); END;",
-    ).unwrap();
+    let sqlite = reject_marker_proof(&rig, TRANSIENT);
     let owned = std::collections::HashSet::from([turn]);
     let closed = timeout(
         WAIT,
@@ -2455,4 +2450,159 @@ async fn exit_proof_retries_a_marker_after_the_store_recovers() {
         (closed.is_ok(), sent, proven.ok()),
         (false, true, Some((true, Some(8))))
     );
+}
+
+// A marker proof retry stops when the session has a new index slot.
+#[tokio::test]
+async fn marker_proof_retry_stops_at_a_new_session_slot() {
+    let (rig, id, owner) = marker_proof_rig(8).await;
+    let env = &rig.kernel.sessions.env;
+    let sqlite = reject_marker_proof(&rig, TRANSIENT);
+    let no_turns = std::collections::HashSet::new();
+    let closed = timeout(
+        WAIT,
+        env.record_dispatch_exit(id, &no_turns, Some(owner), true),
+    )
+    .await
+    .unwrap();
+    let claimed = env.index.try_claim(id).is_ok();
+    sqlite
+        .execute_batch("DROP TRIGGER reject_marker_proof")
+        .unwrap();
+    let proven = marker_proven_within(env, id, Duration::from_secs(2)).await;
+    assert_eq!((closed.is_ok(), claimed, proven), (false, true, false));
+}
+
+// A marker proof retry keeps the session slot it started with.
+#[tokio::test]
+async fn marker_proof_retry_keeps_its_own_session_slot() {
+    let (rig, id, owner) = marker_proof_rig(8).await;
+    let env = &rig.kernel.sessions.env;
+    let claimed = env.index.try_claim(id).is_ok();
+    let sqlite = reject_marker_proof(&rig, TRANSIENT);
+    let no_turns = std::collections::HashSet::new();
+    let closed = timeout(
+        WAIT,
+        env.record_dispatch_exit(id, &no_turns, Some(owner), true),
+    )
+    .await
+    .unwrap();
+    sqlite
+        .execute_batch("DROP TRIGGER reject_marker_proof")
+        .unwrap();
+    let proven = marker_proven_within(env, id, WAIT).await;
+    assert_eq!((claimed, closed.is_ok(), proven), (true, false, true));
+}
+
+// A marker proof that fails with a lasting store error starts no retry.
+#[tokio::test]
+async fn marker_proof_with_a_lasting_store_error_starts_no_retry() {
+    let (rig, id, owner) = marker_proof_rig(8).await;
+    let env = &rig.kernel.sessions.env;
+    let sqlite = reject_marker_proof(&rig, "RAISE(ABORT, 'synthetic proof write failure')");
+    let no_turns = std::collections::HashSet::new();
+    let closed = timeout(
+        WAIT,
+        env.record_dispatch_exit(id, &no_turns, Some(owner), true),
+    )
+    .await
+    .unwrap();
+    sqlite
+        .execute_batch("DROP TRIGGER reject_marker_proof")
+        .unwrap();
+    let proven = marker_proven_within(env, id, Duration::from_secs(2)).await;
+    assert_eq!((closed.is_ok(), proven), (false, false));
+}
+
+// A trigger error that the store reports as a plain SQLite error.
+const TRANSIENT: &str = "json('synthetic proof write failure')";
+
+// Fails each turnless marker proof write with the SQL expression `raise`.
+fn reject_marker_proof(rig: &Rig, raise: &str) -> rusqlite::Connection {
+    let sqlite = rusqlite::Connection::open(Paths::new(rig.home.path().join("fleet")).db).unwrap();
+    sqlite.busy_timeout(WAIT).unwrap();
+    sqlite
+        .execute_batch(&format!(
+            "CREATE TRIGGER reject_marker_proof BEFORE UPDATE OF process_exited \
+             ON session_history_pending WHEN OLD.turn_id IS NULL BEGIN SELECT {raise}; END;"
+        ))
+        .unwrap();
+    sqlite
+}
+
+// A refused marker proof starts no retry.
+#[tokio::test]
+async fn refused_marker_proof_starts_no_retry() {
+    let (rig, id, _) = marker_proof_rig(7).await;
+    let env = &rig.kernel.sessions.env;
+    let owner = HistoryMarkerOwner::Process(HistoryProcess {
+        pid: 8,
+        start_time: 11,
+    });
+    let no_turns = std::collections::HashSet::new();
+    let closed = timeout(
+        WAIT,
+        env.record_dispatch_exit(id, &no_turns, Some(owner), true),
+    )
+    .await
+    .unwrap();
+    let sqlite = rusqlite::Connection::open(Paths::new(rig.home.path().join("fleet")).db).unwrap();
+    sqlite.busy_timeout(WAIT).unwrap();
+    let matched = sqlite
+        .execute(
+            "UPDATE session_history_pending SET process_pid = 8 \
+             WHERE session_id = ?1 AND turn_id IS NULL",
+            [id.as_bytes()],
+        )
+        .unwrap();
+    let proven = marker_proven_within(env, id, Duration::from_secs(2)).await;
+    assert_eq!((closed.is_ok(), matched, proven), (false, 1, false));
+}
+
+// A parked session with an unproven turnless row of process `pid`.
+async fn marker_proof_rig(pid: u32) -> (Rig, SessionId, HistoryMarkerOwner) {
+    let rig = Rig::new().await;
+    let owner = HistoryMarkerOwner::Process(HistoryProcess {
+        pid,
+        start_time: 11,
+    });
+    let (row, _) = rig
+        .checkpoint(SessionState::Parked, false, false, false)
+        .await;
+    rig.env()
+        .store()
+        .write(WriteCmd::MarkTurnlessHistoryWriteFailed(
+            row.id,
+            HistoryWriteFailure::Transcript,
+            owner,
+        ))
+        .await
+        .unwrap();
+    (rig, row.id, owner)
+}
+
+// Whether the turnless row of `id` becomes proven within `bound`.
+async fn marker_proven_within(env: &Env, id: SessionId, bound: Duration) -> bool {
+    timeout(bound, async {
+        loop {
+            let proven: bool = env
+                .store()
+                .read(move |conn| {
+                    Ok(conn.query_row(
+                        "SELECT process_exited FROM session_history_pending \
+                         WHERE session_id = ?1 AND turn_id IS NULL",
+                        [id.as_bytes()],
+                        |row| row.get(0),
+                    )?)
+                })
+                .await
+                .unwrap();
+            if proven {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .is_ok()
 }

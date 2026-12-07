@@ -5172,6 +5172,17 @@ async fn close_reports_an_unmatched_turnless_exit_proof() {
 // A park reports a refused turnless exit proof, and the next send resumes the parked session.
 #[tokio::test]
 async fn park_with_a_refused_turnless_exit_proof_keeps_the_session_resumable() {
+    park_with_a_refused_turnless_exit_proof(false).await;
+}
+
+// A park with a refused turnless exit proof settles the turn checkpoint.
+#[tokio::test]
+async fn park_with_a_refused_turnless_exit_proof_settles_the_turn_checkpoint() {
+    assert_eq!(park_with_a_refused_turnless_exit_proof(true).await, None);
+}
+
+// Parks a session whose turnless exit proof is refused; returns the pending dispatch turn after the park.
+async fn park_with_a_refused_turnless_exit_proof(drop_before_exit: bool) -> Option<TurnId> {
     let rig = rig().await;
     rig.log.report_history_pid.store(true, Ordering::Release);
     let id = rig.create().await.id;
@@ -5191,6 +5202,14 @@ async fn park_with_a_refused_turnless_exit_proof_keeps_the_session_resumable() {
     let (entered, waiting) = tokio::sync::oneshot::channel();
     let (release, released) = tokio::sync::oneshot::channel();
     *rig.log.history_exit_gate.lock() = Some((entered, released));
+    let drop_end_trigger = || {
+        sqlite
+            .execute_batch("DROP TRIGGER reject_native_end;")
+            .unwrap();
+    };
+    if drop_before_exit {
+        drop_end_trigger();
+    }
     let (result, ()) = tokio::join!(sessions.park(id), async {
         tokio::time::timeout(WAIT, waiting).await.unwrap().unwrap();
         assert_eq!(
@@ -5205,17 +5224,26 @@ async fn park_with_a_refused_turnless_exit_proof_keeps_the_session_resumable() {
         );
         release.send(()).unwrap();
     });
-    sqlite
-        .execute_batch("DROP TRIGGER reject_native_end;")
-        .unwrap();
+    if !drop_before_exit {
+        drop_end_trigger();
+    }
     assert!(!turnless_exit_proven(&rig.kernel.deps.store, id).await);
     assert_eq!(rig.get(id).await.state, SessionState::Parked);
+    let pending = rig
+        .kernel
+        .deps
+        .store
+        .read(move |conn| fleet_store::forks::pending_dispatch(conn, id))
+        .await
+        .unwrap()
+        .map(|checkpoint| checkpoint.turn);
     let next = rig.turn(id, "resume after the park").await;
     assert!(
         next.is_ok(),
         "the next send after the park ({result:?}): {next:?}"
     );
     assert!(result.is_err(), "the park reports the refused proof");
+    pending
 }
 
 #[tokio::test]
