@@ -5466,10 +5466,12 @@ live, first), then the least recently active; never one with a turn in
 flight or background work, or one that cannot resume (if only such tabs are
 left, the queue waits for a session to end or a person). An async question
 left unanswered does not count as blocked: its turn ends by itself. Its
-reports wait for its person's next turn, which resumes it: a report or an
-agent's message never resumes a person's tab, even when it was parked between
-being read as live and the turn being sent (`resume_and_start` refuses; the
-report or message is held for that turn). The starting slots (`max_starting`)
+reports wait for its person's next turn, which resumes it: a report never
+resumes a person's tab, even when it was parked between being read as live and
+the turn being sent (`resume_and_start` refuses; the report is held for that
+turn). An agent's `fleet_send_message` wakes a parked tab by default, as an
+explicit send does; with `wake: false`, or when the wake fails, the message is
+held for that turn the same way. The starting slots (`max_starting`)
 are a pool of the same kind with the same two lanes (and no eviction), so a
 person's start does not wait behind delegates admitted together; a start that
 waits out its deadline there is refused saying so, not with the live-session
@@ -8611,7 +8613,7 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
 | `fleet_delegates` | list my delegates + status |
 | `fleet_delegate_message` | follow-up / steer a delegate |
 | `fleet_delegate_stop` | stop a delegate; `scope: session` (default) or `tree` to also stop its descendants |
-| `fleet_send_message` | send a message to a peer session in my project (acceptance receipt); refused for a recipient with more autonomy than the sender, never wakes a parked session, rate limited per sender |
+| `fleet_send_message` | send a message to a peer session in my project (acceptance receipt); refused for a recipient with more autonomy than the sender, wakes a parked top-level session unless `wake: false` (then held for its next turn; a parked delegate is held too), rate limited per sender |
 | `fleet_sessions` | discover sessions in my project (scoped) |
 | `fleet_session_usage` | read durable token totals and paged turns for my session, project or delegation tree |
 | `fleet_get_base_branch` | read the caller's worktree tracked choice and resolved diff base |

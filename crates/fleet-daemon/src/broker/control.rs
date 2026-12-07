@@ -1027,27 +1027,40 @@ impl Inner {
             followups: Vec::new(),
         };
         let guard = self.peer_guard(caller, processes, to);
+        let wake = args.wake.unwrap_or(true) && target.parent.is_none();
+        let mut note = None;
         let delivery = match target.state {
-            // A parked session is never resumed for a message: it is held
-            // and leads the session's next turn.
-            SessionState::Parked => self.hold_for_parked(&target, me.id, &text, &authority)?,
-            SessionState::Idle => {
+            // A parked top-level session is resumed as an explicit send resumes
+            // it (same guard) unless `wake: false`; a parked delegate is held.
+            SessionState::Parked if !wake => {
+                self.hold_for_parked(&target, me.id, &text, &authority)?
+            }
+            SessionState::Idle | SessionState::Parked => {
                 #[cfg(test)]
                 self.gates.peer_sending.pause(to).await;
                 match self
                     .sessions
-                    .send_turn_as_guarded(
+                    .send_turn_with_dispatch_fence(
                         &launch_ctx(self),
                         to,
                         input(),
                         Provenance::Agent { from: me.id },
                         Some(Arc::clone(&guard)),
+                        None,
+                        wake,
                     )
                     .await
                 {
                     Ok(_) => "started_turn",
-                    // It was parked in the meantime (a message never resumes
-                    // it): held for its next turn.
+                    // A failed wake holds the message; the note has only the fixed code.
+                    Err(e) if target.state == SessionState::Parked => {
+                        let code = ToolError::from(e).code;
+                        note = Some(format!(
+                            "not woken ({code}); the message is held for its next turn"
+                        ));
+                        self.hold_for_parked(&target, me.id, &text, &authority)?
+                    }
+                    // It was parked in the meantime: held for its next turn.
                     Err(e) if e.code == ErrorCode::Conflict => {
                         #[cfg(test)]
                         self.gates.peer_conflict_read.pause(to).await;
@@ -1074,12 +1087,16 @@ impl Inner {
                     .await?
             }
         };
-        Ok(json!({
+        let mut out = json!({
             "ok": true,
             "accepted": true,
             "to": to,
             "delivery": delivery,
-        }))
+        });
+        if let Some(note) = note {
+            out["note"] = note.into();
+        }
+        Ok(out)
     }
 
     /// Holds a message for a parked recipient until its next turn starts.

@@ -3187,7 +3187,7 @@ async fn queued_reach_parked_mail_is_rechecked_with_an_unlowered_control() {
             .host_call(
                 from,
                 "fleet_send_message",
-                json!({"to": peer.id, "message": text}),
+                json!({"to": peer.id, "message": text, "wake": false}),
             )
             .await;
         assert!(!failed, "{out}");
@@ -3525,7 +3525,7 @@ async fn queued_reach_mail_riders_are_rechecked_after_opening() {
             .host_call(
                 from,
                 "fleet_send_message",
-                json!({"to": peer.id, "message": text}),
+                json!({"to": peer.id, "message": text, "wake": false}),
             )
             .await;
         assert!(!failed, "{out}");
@@ -3632,7 +3632,7 @@ async fn refused_fragmented_compact_does_not_restart_before_mail_rider_removal()
         .host_call(
             sender.id,
             "fleet_send_message",
-            json!({"to": peer.id, "message": "revoked rider"}),
+            json!({"to": peer.id, "message": "revoked rider", "wake": false}),
         )
         .await;
     assert!(!failed, "{out}");
@@ -6256,7 +6256,7 @@ async fn older_claude_refuses_mentions_in_caller_mail() {
         .unwrap()
         .id;
     let sender = rig.root_with_mode(PermissionMode::FullAccess).await;
-    let message = json!({"to":receiver,"message":"mail fixture@host"});
+    let message = json!({"to":receiver,"message":"mail fixture@host","wake":false});
     let reason = "this Claude CLI does not support safe file mentions; update Claude Code to 2.1.248 or later, or remove the @mention";
     let private = rig.home.join("mail-fixture");
     std::fs::write(&private, b"fixture").unwrap();
@@ -6338,7 +6338,7 @@ async fn first_claude_rider(report: bool) {
             .host_call(
                 sender.id,
                 "fleet_send_message",
-                json!({"to":parent,"message":quotation}),
+                json!({"to":parent,"message":quotation,"wake":false}),
             )
             .await;
         assert!(!failed, "{out}");
@@ -9947,8 +9947,9 @@ async fn a_message_cannot_climb_to_a_session_with_more_autonomy_than_the_sender(
     assert!(!failed, "an equal-autonomy peer: {out}");
 }
 
+/// With `wake: false`, a message to a parked session is held for its next turn.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_message_to_a_parked_session_is_held_for_its_next_turn_never_resuming_it() {
+async fn a_message_with_wake_false_to_a_parked_session_is_held_for_its_next_turn() {
     let rig = rig(limits()).await;
     let events = Events::start(&rig.kernel);
     let a = rig.root(FAST).await;
@@ -9960,7 +9961,7 @@ async fn a_message_to_a_parked_session_is_held_for_its_next_turn_never_resuming_
             .host_call(
                 a.id,
                 "fleet_send_message",
-                json!({"to": b.id, "message": text}),
+                json!({"to": b.id, "message": text, "wake": false}),
             )
             .await;
         assert!(!failed, "{out}");
@@ -10003,7 +10004,7 @@ async fn a_message_to_a_parked_session_is_held_for_its_next_turn_never_resuming_
                 .host_call(
                     sender,
                     "fleet_send_message",
-                    json!({"to": c.id, "message": format!("m{i}")}),
+                    json!({"to": c.id, "message": format!("m{i}"), "wake": false}),
                 )
                 .await;
             if failed {

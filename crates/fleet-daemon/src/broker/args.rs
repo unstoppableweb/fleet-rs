@@ -357,6 +357,9 @@ pub(crate) struct SendArgs {
     /// The message. The recipient sees it as a message from you.
     #[serde(alias = "text", alias = "prompt")]
     pub(crate) message: String,
+    /// Wake a parked top-level recipient now (default true); `false` holds the message.
+    #[serde(default)]
+    pub(crate) wake: Option<bool>,
 }
 
 /// Which sessions `fleet_sessions` lists.

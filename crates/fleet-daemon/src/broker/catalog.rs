@@ -267,8 +267,11 @@ const SEND_DESC: &str = "\
 Send a message to another session in your project, e.g. to hand over information to a peer agent that \
 you found with `fleet_sessions`. The recipient receives it as a message from you and answers in its own \
 conversation; this tool returns only an acceptance receipt (`delivery`: `started_turn`, `steered`, \
-`queued` behind its current turn, or `held_until_next_turn` when the recipient is parked: it is not woken \
-for a message, the message leads its next turn), never its reply. A turn your message starts on a \
+`queued` behind its current turn, or `held_until_next_turn`), never its reply. A parked recipient is \
+woken by default and your message starts its turn (`started_turn`). With `wake: false` it is not woken: \
+the message is `held_until_next_turn` and leads its next turn. A parked delegate (a session with a \
+parent) is never woken: the message is held the same way. If the wake fails, the message is held the \
+same way and `note` gives the error code; `note` appears only when a wake failed. A turn your message starts on a \
 top-level session carries your message (and any other agents' messages queued for it), but none of the \
 delegate reports held for that session's person. \
 You cannot message yourself, sessions \
