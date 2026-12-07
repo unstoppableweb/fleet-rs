@@ -8606,10 +8606,10 @@ async fn fork_checkpoint_recovers_a_dispatch_after_a_turnless_checkpoint_failure
 }
 
 #[tokio::test]
-async fn fork_checkpoint_close_proves_exit_for_an_unwritten_turnless_marker() {
+async fn fork_checkpoint_close_writes_no_turnless_marker_row() {
     assert!(
-        close_with_a_refused_turnless_marker(true).await,
-        "the turnless marker row records the proven exit"
+        !close_with_a_refused_turnless_marker(true).await,
+        "no turnless marker row exists after the close"
     );
 }
 
@@ -8622,7 +8622,7 @@ async fn fork_checkpoint_close_survives_a_failed_turnless_marker_write() {
     );
 }
 
-// Closes a session whose turnless marker insert is refused; returns whether the row proves the exit.
+// Closes a session whose turnless marker insert is refused; returns whether a turnless row exists.
 async fn close_with_a_refused_turnless_marker(drop_before_exit: bool) -> bool {
     let (rig, probe, source, _) = fork_with_route_gate().await;
     let sessions = &rig.kernel.sessions;
@@ -8659,19 +8659,17 @@ async fn close_with_a_refused_turnless_marker(drop_before_exit: bool) -> bool {
     if !drop_before_exit {
         drop_trigger();
     }
-    let proven: bool = rig
+    let marked: bool = rig
         .kernel
         .deps
         .store
         .read(move |conn| {
-            Ok(conn
-                .query_row(
-                    "SELECT process_exited FROM session_history_pending \
-                     WHERE session_id = ?1 AND turn_id IS NULL AND write_failed != 0",
-                    [source.as_bytes()],
-                    |row| row.get(0),
-                )
-                .unwrap_or(false))
+            Ok(conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM session_history_pending \
+                 WHERE session_id = ?1 AND turn_id IS NULL)",
+                [source.as_bytes()],
+                |row| row.get(0),
+            )?)
         })
         .await
         .unwrap();
@@ -8680,7 +8678,7 @@ async fn close_with_a_refused_turnless_marker(drop_before_exit: bool) -> bool {
         .await
         .unwrap();
     assert!(next.is_ok(), "the next send after the close: {next:?}");
-    proven
+    marked
 }
 
 #[tokio::test]
