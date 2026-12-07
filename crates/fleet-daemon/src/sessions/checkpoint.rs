@@ -409,24 +409,6 @@ impl Env {
         let mut marked = Ok(());
         if let Some(marker) = marker {
             for tries in 0..2 {
-                // A close writes the marker row only when the session has no turnless row.
-                if owner.is_some()
-                    && turnless_required
-                    && let Some((_, write)) = self
-                        .source_uses
-                        .unresolved_writes(id)
-                        .into_iter()
-                        .find(|(turn, _)| turn.is_none())
-                    && let Ok(Ok(None)) = tokio::time::timeout(
-                        RECONCILE_LIMIT,
-                        self.store()
-                            .read(move |conn| checkpoint_stamp(conn, id, None)),
-                    )
-                    .await
-                {
-                    self.mark_history_write_failed_with_owner(id, None, write.failure, owner)
-                        .await;
-                }
                 marked = self.write_dispatch_exit(marker.clone()).await;
                 match &marked {
                     Ok(()) => break,
