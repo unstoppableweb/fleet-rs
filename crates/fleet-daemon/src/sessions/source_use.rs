@@ -345,7 +345,7 @@ impl SourceUses {
         }
         if uses.pending_exit.is_some() {
             return Err(super::checkpoint::blocked(
-                "checkpoint exit proof is pending",
+                "checkpoint exit proof is pending: the daemon retries it every second and logs the session",
             ));
         }
         uses.expire_priority();
@@ -369,7 +369,7 @@ impl SourceUses {
         }
         if uses.pending_exit.is_some() {
             return Err(super::checkpoint::blocked(
-                "checkpoint exit proof is pending",
+                "checkpoint exit proof is pending: the daemon retries it every second and logs the session",
             ));
         }
         uses.expire_priority();

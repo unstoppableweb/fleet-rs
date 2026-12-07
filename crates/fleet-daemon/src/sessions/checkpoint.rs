@@ -383,26 +383,18 @@ impl Env {
         if turns.is_empty() && marker.is_none() {
             return Ok(());
         }
-        // The exit proof matches only a stored marker row.
-        if turnless_required
-            && let Some((_, write)) = self
-                .source_uses
-                .unresolved_writes(id)
-                .into_iter()
-                .find(|(turn, _)| turn.is_none())
-        {
-            self.mark_history_write_failed_with_owner(id, None, write.failure, owner)
-                .await;
-        }
         let turns = Arc::new(turns.clone());
         let result = async {
-            let proof = self.guard_dispatch_exit(id, &turns, marker.clone()).await?;
+            if turns.is_empty() {
+                return Ok(());
+            }
+            let proof = self.guard_dispatch_exit(id, &turns).await?;
             if self.write_dispatch_exit(proof).await.is_ok() {
                 return Ok(());
             }
             #[cfg(feature = "test-support")]
             self.checkpoint_retry_pause.pause(id).await;
-            let proof = self.guard_dispatch_exit(id, &turns, marker.clone()).await?;
+            let proof = self.guard_dispatch_exit(id, &turns).await?;
             self.write_dispatch_exit(proof).await
         }
         .await;
@@ -410,34 +402,64 @@ impl Env {
             let env = Arc::clone(self);
             self.source_uses.keep_exit(id, Arc::clone(&turns));
             tokio::spawn(async move {
-                env.retry_dispatch_exit(id, turns, marker).await;
+                env.retry_dispatch_exit(id, turns).await;
             });
         }
-        result
+        // The marker proof never holds dispatch.
+        let mut marked = Ok(());
+        if let Some(marker) = marker {
+            for tries in 0..2 {
+                // A close writes the marker row only when the session has no turnless row.
+                if owner.is_some()
+                    && turnless_required
+                    && let Some((_, write)) = self
+                        .source_uses
+                        .unresolved_writes(id)
+                        .into_iter()
+                        .find(|(turn, _)| turn.is_none())
+                    && let Ok(Ok(None)) = tokio::time::timeout(
+                        RECONCILE_LIMIT,
+                        self.store()
+                            .read(move |conn| checkpoint_stamp(conn, id, None)),
+                    )
+                    .await
+                {
+                    self.mark_history_write_failed_with_owner(id, None, write.failure, owner)
+                        .await;
+                }
+                marked = self.write_dispatch_exit(marker.clone()).await;
+                match &marked {
+                    Ok(()) => break,
+                    Err(error) if tries == 1 => {
+                        tracing::warn!(session = %id, %error, "turnless exit proof was not saved");
+                    }
+                    Err(_) => {
+                        #[cfg(feature = "test-support")]
+                        self.checkpoint_retry_pause.pause(id).await;
+                    }
+                }
+            }
+        }
+        result.and(marked)
     }
 
     async fn guard_dispatch_exit(
         &self,
         id: SessionId,
         turns: &Arc<HashSet<TurnId>>,
-        marker: Option<WriteCmd>,
     ) -> fleet_store::Result<WriteCmd> {
-        if turns.is_empty() {
-            return Ok(marker.unwrap_or_else(|| WriteCmd::Batch(Vec::new())));
-        }
         let turns = Arc::clone(turns);
         tokio::time::timeout(
             RECONCILE_LIMIT,
             self.store().read(move |conn| {
                 let mut stamps = Vec::with_capacity(turns.len());
-                let mut proofs = Vec::with_capacity(turns.len() + 1);
+                let mut proofs = Vec::with_capacity(turns.len());
                 for &turn in turns.iter() {
                     if let Some(stamp) = checkpoint_stamp(conn, id, Some(turn))? {
                         stamps.push(stamp);
                         proofs.push(WriteCmd::ConfirmHistoryExit(id, turn));
                     }
                 }
-                proofs.extend(marker);
                 Ok(WriteCmd::GuardHistory(
                     stamps,
                     Box::new(WriteCmd::Batch(proofs)),
@@ -448,19 +470,14 @@ impl Env {
         .map_err(|_| revision_timeout())?
     }
 
-    async fn retry_dispatch_exit(
-        &self,
-        id: SessionId,
-        turns: Arc<HashSet<TurnId>>,
-        marker: Option<WriteCmd>,
-    ) {
+    async fn retry_dispatch_exit(&self, id: SessionId, turns: Arc<HashSet<TurnId>>) {
         for tries in 0u64.. {
             tokio::select! {
                 () = self.deps.shutdown.cancelled() => return,
                 () = tokio::time::sleep(Duration::from_secs(1)) => {}
             }
             let _hold = self.source_uses.invalidate(id).await;
-            let result = match self.guard_dispatch_exit(id, &turns, marker.clone()).await {
+            let result = match self.guard_dispatch_exit(id, &turns).await {
                 Ok(proof) => self.write_dispatch_exit(proof).await,
                 Err(error) => Err(error.into()),
             };
