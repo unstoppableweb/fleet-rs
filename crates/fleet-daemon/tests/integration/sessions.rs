@@ -1548,6 +1548,180 @@ async fn an_open_without_the_tool_turns_focus_mode_off() {
     }
 }
 
+struct FocusCodex(FakeDriver);
+
+#[async_trait]
+impl HarnessDriver for FocusCodex {
+    fn kind(&self) -> HarnessKind {
+        HarnessKind::Codex
+    }
+
+    fn capabilities(&self, agent: Option<&str>) -> Capabilities {
+        self.0.capabilities(agent)
+    }
+
+    async fn open(
+        &self,
+        mut spec: SessionSpec,
+        sink: EventSink,
+    ) -> Result<Arc<dyn HarnessSession>, HarnessError> {
+        let transition = !spec.plugin_roots.is_empty();
+        if spec.resume.is_none() || transition {
+            spec.resume = Some(NativeRef {
+                id: Some(format!("codex-{}-{transition}", spec.session)),
+                extra: serde_json::json!({
+                    "dynamic_tools": ["fleet_delegate", "fleet_send_focused_response"],
+                }),
+            });
+        }
+        self.0.open(spec, sink).await
+    }
+}
+
+async fn parked_codex_in_focus_mode() -> (Rig, SessionId, NativeRef) {
+    let drivers = DriverRegistry::new().with(Arc::new(FocusCodex(FakeDriver::default())));
+    let rig = rig_with(limits(8, 4), drivers).await;
+    let mut req = rig.req(None, None);
+    req.harness = HarnessRef::new(HarnessKind::Codex);
+    let id = rig
+        .kernel
+        .sessions
+        .create(&RequestCtx::internal(), req)
+        .await
+        .unwrap()
+        .id;
+    let turn = rig.send(id, "hello").await.unwrap();
+    wait::turn_ended(&rig.kernel, id, turn).await;
+    set_focus(&rig.kernel, id, true).await.unwrap();
+    rig.kernel.sessions.park(id).await.unwrap();
+    let mut row = rig.kernel.sessions.get(id).await.unwrap();
+    assert_eq!(row.state, SessionState::Parked);
+    assert!(row.focus);
+    assert!(row.native.id.is_some());
+    row.native.extra = serde_json::json!({"dynamic_tools": ["fleet_delegate"]});
+    let native = row.native.clone();
+    rig.kernel
+        .deps
+        .store
+        .write(fleet_store::WriteCmd::UpsertSession(row))
+        .await
+        .unwrap();
+    (rig, id, native)
+}
+
+fn is_focus_off_notice(body: &EventBody, id: SessionId) -> bool {
+    let EventBody::Session { event, .. } = body else {
+        return false;
+    };
+    event.session == id
+        && matches!(&event.kind, EventKind::Notice { notice } if notice.code == "focus_mode_off")
+}
+
+async fn assert_no_focus_off_notice(sub: &mut Subscription, id: SessionId) {
+    while let Ok(body) = tokio::time::timeout(Duration::from_millis(200), next_body(sub)).await {
+        assert!(
+            !is_focus_off_notice(&body, id),
+            "Unexpected Focus Mode notice"
+        );
+    }
+}
+
+/// A plugin transition keeps Focus Mode on when the new thread declares the current tools.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_plugin_transition_keeps_focus_mode_when_the_new_thread_has_the_tool() {
+    use fleet_core::plugins::{PluginPatch, PluginSource};
+    use fleet_daemon::plugins::SelectionChange;
+
+    let (rig, id, native) = parked_codex_in_focus_mode().await;
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../fleet-plugins/tests/fixtures/codeword/codex");
+    let (plugin, _) = rig
+        .kernel
+        .deps
+        .plugins
+        .add(PluginSource::Path { path, root: None })
+        .await
+        .unwrap();
+    rig.kernel
+        .sessions
+        .change_plugins(
+            id,
+            SelectionChange::Patch(PluginPatch {
+                enable: vec![plugin.name],
+                ..PluginPatch::default()
+            }),
+        )
+        .await
+        .unwrap();
+    let mut sub = rig.subscribe();
+    let turn = rig.send(id, "hello").await.unwrap();
+    wait::turn_ended(&rig.kernel, id, turn).await;
+    let row = rig.kernel.sessions.get(id).await.unwrap();
+    assert!(row.native.id.is_some());
+    assert_ne!(row.native.id, native.id);
+    assert_eq!(
+        row.native.extra["dynamic_tools"],
+        serde_json::json!(["fleet_delegate", "fleet_send_focused_response"])
+    );
+    assert!(row.focus, "Focus Mode is off");
+    assert_no_focus_off_notice(&mut sub, id).await;
+}
+
+/// A failed handoff keeps Focus Mode on and emits no `focus_mode_off` notice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_handoff_keeps_focus_mode_and_posts_no_off_notice() {
+    use fleet_core::Change;
+    use fleet_protocol::HandoffChange;
+
+    let drivers = fake(FakeConfig::default()).with(Arc::new(ProbeDriver {
+        probe: Arc::new(Probe::default()),
+        resume: false,
+        kind: HarnessKind::Claude,
+    }));
+    let rig = rig_with(limits(8, 4), drivers).await;
+    let id = rig.create(None, None).await.id;
+    set_focus(&rig.kernel, id, true).await.unwrap();
+    let turn = rig.send(id, "hello").await.unwrap();
+    wait::turn_ended(&rig.kernel, id, turn).await;
+    rig.kernel
+        .sessions
+        .queue_handoff(
+            true,
+            id,
+            HandoffChange::Queue {
+                harness: HarnessRef::new(HarnessKind::Claude),
+                force: false,
+                covers: None,
+            },
+            Change::Keep,
+            Change::Keep,
+        )
+        .await
+        .unwrap();
+    rig.kernel.sessions.fail_next_handoff_commits(2);
+    let mut sub = rig.subscribe();
+    let error = rig
+        .send(id, "switch")
+        .await
+        .expect_err("handoff commit failed");
+    assert!(error.not_sent, "{error:?}");
+    let row = wait_for("handoff session parked", || async {
+        if rig.kernel.sessions.is_live(id) {
+            return None;
+        }
+        let row = rig.kernel.sessions.get(id).await.unwrap();
+        (row.state == SessionState::Parked).then_some(row)
+    })
+    .await;
+    assert_eq!(row.harness.kind, HarnessKind::Fake);
+    assert!(
+        row.handoff
+            .is_some_and(|handoff| handoff.applying.is_some())
+    );
+    assert!(row.focus);
+    assert_no_focus_off_notice(&mut sub, id).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn focus_enable_waiting_for_handoff_requires_the_new_grant() {
     use fleet_core::Change;
