@@ -8606,6 +8606,59 @@ async fn fork_checkpoint_recovers_a_dispatch_after_a_turnless_checkpoint_failure
 }
 
 #[tokio::test]
+async fn fork_checkpoint_close_proves_exit_for_an_unwritten_turnless_marker() {
+    let (rig, probe, source, _) = fork_with_route_gate().await;
+    let sessions = &rig.kernel.sessions;
+    sessions.park(source).await.unwrap();
+    let sqlite = rusqlite::Connection::open(Paths::new(rig.home.path()).db).unwrap();
+    sqlite.busy_timeout(WAIT).unwrap();
+    sqlite
+        .execute_batch(
+            "CREATE TRIGGER reject_turnless_marker BEFORE INSERT ON session_history_pending
+             WHEN NEW.turn_id IS NULL
+             BEGIN SELECT RAISE(ABORT, 'synthetic turnless marker failure'); END;",
+        )
+        .unwrap();
+    let turn = rig.send(source, "reopen without a marker").await.unwrap();
+    assert_eq!(checkpoint_turn(&rig.kernel, source).await, Some(turn));
+    sqlite
+        .execute_batch("DROP TRIGGER reject_turnless_marker;")
+        .unwrap();
+    probe.confirmed_process_exit.store(true, Ordering::Release);
+    let (exited, release) = sessions.checkpoint_exit_pause().arm(source);
+    probe
+        .sink(source)
+        .send(HarnessEvent::Exited {
+            error: Some("synthetic process exit".into()),
+        })
+        .await
+        .unwrap();
+    tokio::time::timeout(WAIT, exited).await.unwrap().unwrap();
+    let proven: bool = rig
+        .kernel
+        .deps
+        .store
+        .read(move |conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT process_exited FROM session_history_pending \
+                     WHERE session_id = ?1 AND turn_id IS NULL AND write_failed != 0",
+                    [source.as_bytes()],
+                    |row| row.get(0),
+                )
+                .unwrap_or(false))
+        })
+        .await
+        .unwrap();
+    release.send(()).unwrap();
+    let next = tokio::time::timeout(WAIT, rig.send(source, "the next send"))
+        .await
+        .unwrap();
+    assert!(next.is_ok(), "the next send after the close: {next:?}");
+    assert!(proven, "the turnless marker row records the proven exit");
+}
+
+#[tokio::test]
 async fn fork_checkpoint_promotes_before_the_final_guard() {
     let (rig, probe, source, _) = fork_with_route_gate().await;
     let store = &rig.kernel.deps.store;
