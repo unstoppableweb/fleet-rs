@@ -576,7 +576,7 @@ fn codex_config(
 /// it; with the daemon's supervisor, so `fake:proc=1` sessions hold real
 /// supervised children). Real drivers are registered **even when their binary is not found**:
 /// the daemon is long-lived, the CLI may be installed or `PATH` fixed after
-/// it started, and drivers resolve the binary at spawn time, so a missing
+/// it started, and bare names resolve at spawn (fixed-dir paths at startup), so a missing
 /// binary surfaces as a clear per-session spawn error (and a startup warning
 /// here) instead of making the whole daemon refuse to start. A driver is
 /// skipped only when the config disables it (or, for ACP, lists no agents).
@@ -881,21 +881,19 @@ fn resolves_with(binary: &Path, accepts: impl Fn(&Path) -> bool) -> bool {
 }
 
 /// Searched in order for a default harness name not on `PATH`; `~` is `$HOME`.
-const BIN_DIRS: [&str; 4] = [
-    "/opt/homebrew/bin",
-    "/usr/local/bin",
-    "~/.local/bin",
-    "~/.cargo/bin",
-];
+const BIN_DIRS: &str = "/opt/homebrew/bin:/usr/local/bin:~/.local/bin:~/.cargo/bin";
+
+/// The [`BIN_DIRS`] searched, as written and as paths (`~/` needs an absolute `$HOME`).
+fn bin_dirs() -> Vec<(&'static str, PathBuf)> {
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    let dirs = BIN_DIRS
+        .split(':')
+        .map(|dir| (dir, home.join(dir.trim_start_matches("~/"))));
+    dirs.filter(|(_, dir)| dir.is_absolute()).collect()
+}
 
 fn default_binary(name: &str) -> PathBuf {
-    // Joining an absolute dir keeps it; `~/` dirs count only under an absolute $HOME.
-    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
-    let dirs: Vec<PathBuf> = BIN_DIRS
-        .iter()
-        .map(|dir| home.join(dir.trim_start_matches("~/")))
-        .filter(|dir| dir.is_absolute())
-        .collect();
+    let dirs: Vec<PathBuf> = bin_dirs().into_iter().map(|(_, dir)| dir).collect();
     locate_bare(name.into(), std::env::var_os("PATH").as_deref(), &dirs)
 }
 
@@ -919,10 +917,11 @@ fn warn_if_unresolvable(what: &str, binary: &Path, searched: bool) {
 }
 
 fn warn_missing_binary(what: &str, binary: &Path, searched: bool) {
+    let dirs: Vec<_> = bin_dirs().into_iter().map(|(dir, _)| dir).collect();
     tracing::warn!(
         driver = what,
         binary = %binary.display(),
-        fallback_dirs = searched.then(|| BIN_DIRS.join(", ")),
+        fallback_dirs = searched.then(|| dirs.join(", ")),
         "binary not found; sessions for this harness will fail to start until it is installed"
     );
 }

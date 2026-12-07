@@ -170,10 +170,11 @@ async fn call(
 async fn missing_agy_keeps_the_daemon_running_and_the_preset_visible() {
     let home = tempfile::tempdir().unwrap();
     let empty_path = tempfile::tempdir().unwrap();
-    // An explicit bare name skips the fixed install dirs, so no host agy counts.
+    // No host harness counts: claude and codex are off, and an explicit bare
+    // agy skips the fixed install dirs (PATH and HOME are empty too).
     std::fs::write(
         home.path().join("config.toml"),
-        "[antigravity]\nbinary = \"agy\"\n",
+        "[claude]\nenabled = false\n[codex]\nenabled = false\n[antigravity]\nbinary = \"agy\"\n",
     )
     .unwrap();
     let mut daemon = Daemon::start_with(
@@ -181,6 +182,7 @@ async fn missing_agy_keeps_the_daemon_running_and_the_preset_visible() {
         command(home.path())
             .arg("--log-json")
             .env("PATH", empty_path.path())
+            .env("HOME", empty_path.path())
             .env("FLEET_VAULT_KEYS", "ephemeral"),
     )
     .await;
