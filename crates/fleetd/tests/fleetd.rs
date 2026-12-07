@@ -175,6 +175,7 @@ async fn missing_agy_keeps_the_daemon_running_and_the_preset_visible() {
         command(home.path())
             .arg("--log-json")
             .env("PATH", empty_path.path())
+            .env("HOME", empty_path.path())
             .env("FLEET_VAULT_KEYS", "ephemeral"),
     )
     .await;

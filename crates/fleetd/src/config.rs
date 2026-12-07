@@ -57,7 +57,7 @@
 //! account_proxy = "cpa"         # route Claude sessions through the connection (or: endpoint = "<profile>")
 //! quota_account_proxy = "cpa"   # read the account quota of Claude sessions routed through
 //!                               # this [[account_proxy]] (its management_key; default: off)
-//! binary = "claude"             # default; bare names resolve on PATH
+//! binary = "claude"             # default; bare default: PATH, then Homebrew/local/cargo bins
 //! extra_args = ["--effort", "low"]
 //! setting_sources = ["project"] # user | project | local (default: none; see below)
 //!
@@ -101,7 +101,7 @@
 //! delegates = true              # default; opt out with false to control cost and quota
 //! auto_resume = true            # default; false skips automatic recovery and usage retries
 //! # account_proxy = "cpa"       # optional Gemini API-key mode; native by default
-//! binary = "agy"                # default; bare names resolve on PATH
+//! binary = "agy"                # default; bare default: PATH, then Homebrew/local/cargo bins
 //! telemetry = false             # default: pass --disable-telemetry
 //! # quota_account_proxy = "cpa" # read the account quota through this
 //!                               # [[account_proxy]]'s management_key (default: off)
@@ -531,6 +531,8 @@ fn codex_config(
     let mut codex = CodexConfig::default();
     if let Some(binary) = &section.binary {
         codex.binary.clone_from(binary);
+    } else {
+        codex.binary = default_binary("codex");
     }
     codex.connection.initialize_timeout = codex_initialize_timeout(
         codex.connection.initialize_timeout,
@@ -589,6 +591,8 @@ pub(crate) fn build_drivers(
         let mut claude = ClaudeConfig::default();
         if let Some(binary) = &cfg.claude.binary {
             claude.binary.clone_from(binary);
+        } else {
+            claude.binary = default_binary("claude");
         }
         claude.extra_args = cfg.claude.extra_args.iter().map(OsString::from).collect();
         // The driver's own default; the daemon names the sources in force on
@@ -639,7 +643,7 @@ fn build_acp(
     let node = section
         .node
         .clone()
-        .unwrap_or_else(|| PathBuf::from("node"));
+        .unwrap_or_else(|| default_binary("node"));
     let prefix = section.prefix.clone().unwrap_or_else(|| home.join("acp"));
     // A custom entry with a preset's id replaces that preset (as before), so
     // the preset is not built at all (no agy home is made for it). Two custom
@@ -744,7 +748,7 @@ fn build_antigravity(section: &AntigravitySection, home: &Path) -> AcpAgentConfi
     let agy = section
         .binary
         .clone()
-        .unwrap_or_else(|| PathBuf::from("agy"));
+        .unwrap_or_else(|| default_binary("agy"));
     let gemini_dir = match agy_home(home, false) {
         Ok(dir) => dir,
         Err(error) => {
@@ -869,6 +873,37 @@ fn resolves_with(binary: &Path, accepts: impl Fn(&Path) -> bool) -> bool {
         .is_some_and(|path| std::env::split_paths(&path).any(|dir| accepts(&dir.join(binary))))
 }
 
+/// Searched in order for a default harness name not on `PATH`; `~` is `$HOME`.
+const BIN_DIRS: [&str; 4] = [
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
+    "~/.local/bin",
+    "~/.cargo/bin",
+];
+
+fn default_binary(name: &str) -> PathBuf {
+    // Joining an absolute dir keeps it; `~/` dirs count only under an absolute $HOME.
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    let dirs: Vec<PathBuf> = BIN_DIRS
+        .iter()
+        .map(|dir| home.join(dir.trim_start_matches("~/")))
+        .filter(|dir| dir.is_absolute())
+        .collect();
+    locate_bare(name.into(), std::env::var_os("PATH").as_deref(), &dirs)
+}
+
+/// A bare `binary` not on `path` becomes the first file of that name in `dirs`, else is kept.
+fn locate_bare(binary: PathBuf, path: Option<&std::ffi::OsStr>, dirs: &[PathBuf]) -> PathBuf {
+    let on_path = |p: &std::ffi::OsStr| std::env::split_paths(p).any(|d| d.join(&binary).is_file());
+    if binary.components().count() > 1 || binary.is_absolute() || path.is_some_and(on_path) {
+        return binary;
+    }
+    dirs.iter()
+        .map(|dir| dir.join(&binary))
+        .find(|p| p.is_file())
+        .unwrap_or(binary)
+}
+
 fn warn_if_unresolvable(what: &str, binary: &Path) {
     if !resolves(binary) {
         warn_missing_binary(what, binary);
@@ -879,6 +914,7 @@ fn warn_missing_binary(what: &str, binary: &Path) {
     tracing::warn!(
         driver = what,
         binary = %binary.display(),
+        fallback_dirs = %BIN_DIRS.join(", "),
         "binary not found; sessions for this harness will fail to start until it is installed"
     );
 }
