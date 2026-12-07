@@ -437,6 +437,13 @@ impl SourceUses {
             .is_some_and(|uses| uses.unresolved.contains_key(&Some(turn)))
     }
 
+    pub(super) fn exit_pending(&self, id: SessionId) -> bool {
+        self.0
+            .lock()
+            .get(&id)
+            .is_some_and(|uses| uses.pending_exit.is_some())
+    }
+
     pub(super) fn history_uncertain(&self, id: SessionId) -> bool {
         self.0.lock().get(&id).is_some_and(|uses| {
             !uses.unresolved.is_empty()

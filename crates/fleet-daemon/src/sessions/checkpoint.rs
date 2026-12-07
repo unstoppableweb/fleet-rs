@@ -12,6 +12,7 @@ use fleet_store::{
 };
 
 use super::env::Env;
+use super::index::{Generation, Slot};
 use crate::error::{ServiceError, ServiceResult};
 
 const RECONCILE_LIMIT: Duration = Duration::from_secs(5);
@@ -373,14 +374,12 @@ impl Env {
         owner: Option<HistoryMarkerOwner>,
         turnless_required: bool,
     ) -> ServiceResult<()> {
-        let marker = (owner.is_some() || turnless_required).then_some(
-            WriteCmd::ConfirmTurnlessHistoryExit {
-                session: id,
-                owner,
-                required: turnless_required,
-            },
-        );
-        if turns.is_empty() && marker.is_none() {
+        let marker = owner.map(|owner| WriteCmd::ConfirmTurnlessHistoryExit {
+            session: id,
+            owner: Some(owner),
+            required: turnless_required,
+        });
+        if turns.is_empty() && marker.is_none() && !turnless_required {
             return Ok(());
         }
         let turns = Arc::new(turns.clone());
@@ -407,15 +406,20 @@ impl Env {
         }
         // The marker proof never holds dispatch.
         let mut marked = Ok(());
+        if marker.is_none() && turnless_required {
+            tracing::warn!(session = %id, "turnless exit proof has no marker owner");
+            marked = Err(ServiceError::unavailable(
+                "turnless exit proof has no marker owner",
+            ));
+        }
         if let Some(marker) = marker {
+            let mut transient = false;
             for tries in 0..2 {
-                marked = self.write_dispatch_exit(marker.clone()).await;
+                (marked, transient) = self.write_exit_proof(marker.clone()).await;
                 match &marked {
                     Ok(()) => break,
                     Err(error) if tries == 1 => {
                         tracing::warn!(session = %id, %error, "turnless exit proof was not saved");
-                        let (env, marker) = (Arc::clone(self), marker.clone());
-                        tokio::spawn(async move { env.retry_turnless_exit(id, marker).await });
                     }
                     Err(_) => {
                         #[cfg(feature = "test-support")]
@@ -423,8 +427,19 @@ impl Env {
                     }
                 }
             }
+            if marked.is_err() && transient {
+                let (env, slot) = (Arc::clone(self), self.slot_generation(id));
+                tokio::spawn(async move { env.retry_turnless_exit(id, marker, slot).await });
+            }
         }
         result.and(marked)
+    }
+
+    fn slot_generation(&self, id: SessionId) -> Option<Generation> {
+        match self.index.get(id)? {
+            Slot::Live(live) => Some(live.generation.clone()),
+            Slot::Opening(generation) => Some(generation),
+        }
     }
 
     async fn guard_dispatch_exit(
@@ -479,31 +494,46 @@ impl Env {
         }
     }
 
-    // The marker proof retry stops on a refusal.
-    async fn retry_turnless_exit(&self, id: SessionId, marker: WriteCmd) {
-        for tries in 0u64.. {
+    // The marker proof retry stops on success, on a lasting store error and at a new session slot.
+    async fn retry_turnless_exit(&self, id: SessionId, marker: WriteCmd, slot: Option<Generation>) {
+        for tries in 0..600 {
             tokio::select! {
                 () = self.deps.shutdown.cancelled() => return,
                 () = tokio::time::sleep(Duration::from_secs(1)) => {}
             }
-            let write = tokio::time::timeout(RECONCILE_LIMIT, self.store().write(marker.clone()));
-            match write.await {
-                Ok(Ok(_) | Err(StoreError::Refused(_))) => return,
-                Ok(Err(error)) if tries % 60 == 0 => {
+            if self
+                .slot_generation(id)
+                .is_some_and(|now| Some(now) != slot)
+            {
+                return;
+            }
+            match self.write_exit_proof(marker.clone()).await {
+                (Ok(()), _) | (Err(_), false) => return,
+                (Err(error), true) if tries % 60 == 0 => {
                     tracing::warn!(session = %id, %error, "turnless exit proof retry failed");
                 }
                 _ => {}
             }
         }
+        tracing::warn!(session = %id, "turnless exit proof retry gave up");
     }
 
     async fn write_dispatch_exit(&self, proof: WriteCmd) -> ServiceResult<()> {
-        tokio::time::timeout(RECONCILE_LIMIT, self.store().write(proof))
-            .await
-            .map_err(|_| {
-                ServiceError::unavailable("session close: checkpoint exit proof write timed out")
-            })??;
-        Ok(())
+        self.write_exit_proof(proof).await.0
+    }
+
+    // The flag is true when a later attempt of the same write can succeed.
+    async fn write_exit_proof(&self, proof: WriteCmd) -> (ServiceResult<()>, bool) {
+        let Ok(write) = tokio::time::timeout(RECONCILE_LIMIT, self.store().write(proof)).await
+        else {
+            let error = "session close: checkpoint exit proof write timed out";
+            return (Err(ServiceError::unavailable(error)), true);
+        };
+        let transient = matches!(
+            write,
+            Err(StoreError::Sqlite(_) | StoreError::Full | StoreError::Io(_))
+        );
+        (write.map(drop).map_err(Into::into), transient)
     }
 
     pub(super) async fn reconcile_cold_dispatch(
