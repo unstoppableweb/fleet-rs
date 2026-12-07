@@ -15,7 +15,7 @@ use super::env::Env;
 use crate::error::{ServiceError, ServiceResult};
 
 const RECONCILE_LIMIT: Duration = Duration::from_secs(5);
-// The budget starts when the close begins; the marker attempts fit the ACP close deadline.
+// The budget starts when the close begins; while it runs, the marker proof makes two tries.
 const MARKER_BUDGET: Duration = Duration::from_secs(20);
 const PROOF_TIMEOUT: &str = "session close: checkpoint exit proof write timed out";
 
@@ -417,13 +417,13 @@ impl Env {
             ));
         }
         if let Some(marker) = marker {
-            let mut transient = true;
-            marked = Err(ServiceError::unavailable(PROOF_TIMEOUT));
-            for tries in 0..marker_inline_tries(started.elapsed()) {
+            let mut transient = false;
+            let tries = marker_inline_tries(started.elapsed());
+            for attempt in 1..=tries {
                 (marked, transient) = self.write_exit_proof(marker.clone()).await;
                 match &marked {
                     Ok(()) => break,
-                    Err(error) if tries == 1 => {
+                    Err(error) if attempt == tries => {
                         tracing::warn!(session = %id, %error, "turnless exit proof was not saved");
                     }
                     Err(_) => {
@@ -492,8 +492,8 @@ impl Env {
         }
     }
 
-    // The marker proof retry runs only under a session claim; it stops on success, on a lasting
-    // store error and at a new session claim.
+    // The marker proof retry runs only with a claim count; it stops on success, on a lasting store
+    // error and when the claim count changes. The store owner guard stops a stale write.
     async fn retry_turnless_exit(&self, id: SessionId, marker: WriteCmd, claims: Option<u64>) {
         for tries in 0..600 {
             tokio::select! {
@@ -712,9 +712,9 @@ pub(super) fn transient_store_error(error: &StoreError) -> bool {
     )
 }
 
-// The inline marker proof attempts start only inside the close time budget.
+// While the close time budget runs, the marker proof makes two inline tries; after it, one try.
 pub(super) fn marker_inline_tries(elapsed: Duration) -> u8 {
-    if elapsed < MARKER_BUDGET { 2 } else { 0 }
+    if elapsed < MARKER_BUDGET { 2 } else { 1 }
 }
 
 fn revision_timeout() -> StoreError {

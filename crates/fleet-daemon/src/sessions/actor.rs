@@ -1239,8 +1239,6 @@ struct Closing {
     policy: ClosePolicy,
     /// Set once `close` returned: when to stop waiting for `Exited`.
     deadline: Option<Instant>,
-    /// When the close began: the exit proof budget starts here.
-    started: Instant,
     _history: super::source_use::SourceHold,
 }
 
@@ -1389,6 +1387,8 @@ pub(super) struct Actor {
     history_settlement_failed: bool,
     history_exit_proof_failed: bool,
     requires_history_checkpoint: bool,
+    /// When the first close began: the exit proof budget starts here.
+    close_started: Option<Instant>,
     history_failed: bool,
     compaction_exit_received: bool,
     history_items_lost: bool,
@@ -1689,6 +1689,7 @@ impl Actor {
             history_settlement_failed: false,
             history_exit_proof_failed: false,
             requires_history_checkpoint,
+            close_started: None,
             history_failed: false,
             compaction_exit_received: false,
             history_items_lost: false,
@@ -6805,11 +6806,12 @@ impl Actor {
         tree_stop: Option<&super::tree::TreeStop>,
         guard: Option<&crate::reach::SendGuard>,
     ) {
-        let started = Instant::now();
         let acp = self.live.row.lock().harness.kind == fleet_core::model::HarnessKind::Acp;
         if acp && reply.is_closed() {
             return;
         }
+        // A refused close leaves this start; it only lowers the inline marker tries to one.
+        self.close_started.get_or_insert_with(Instant::now);
         let cutoff = if matches!(policy, ClosePolicy::Shutdown { .. }) {
             self.env.shutdown_cutoff.get().copied()
         } else {
@@ -6945,7 +6947,6 @@ impl Actor {
             mode,
             policy,
             deadline: None,
-            started,
             _history: self.env.source_uses.invalidate(self.id).await,
         });
         self.live.set_mailbox_close(match (mode, policy) {
@@ -10687,6 +10688,7 @@ impl Actor {
         confirmed: bool,
         teardown_unconfirmed: bool,
     ) {
+        let entered = Instant::now();
         if self.finished {
             return;
         }
@@ -10906,16 +10908,12 @@ impl Actor {
             .transition_acknowledged(terminal.clone(), None, true, failure_turn)
             .await;
         if self.requires_history_checkpoint {
-            let started = self
-                .closing
-                .as_ref()
-                .map_or_else(Instant::now, |c| c.started);
             if let Err(error) = Box::pin(self.env.confirm_dispatch_exit(
                 self.id,
                 &self.owned_history,
                 self.marker_owner(),
                 self.turnless_history_failed,
-                started,
+                self.close_started.unwrap_or(entered),
                 self.live.handle.as_ref(),
             ))
             .await

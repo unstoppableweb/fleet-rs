@@ -2642,9 +2642,9 @@ async fn marker_proof_with_a_lasting_store_error_starts_no_retry() {
     assert_eq!((closed.is_ok(), proven), (false, false));
 }
 
-// A close that began after the budget makes no inline marker proof try.
+// A close that began after the budget still makes one inline marker proof try.
 #[tokio::test]
-async fn marker_proof_counts_its_budget_from_the_close_start() {
+async fn marker_proof_after_the_budget_still_makes_one_try() {
     let (rig, id, owner) = marker_proof_rig(8).await;
     let env = &rig.kernel.sessions.env;
     let began = Instant::now() - Duration::from_secs(20);
@@ -2656,7 +2656,7 @@ async fn marker_proof_counts_its_budget_from_the_close_start() {
     .await
     .unwrap();
     let proven = marker_proven_within(env, id, Duration::from_secs(1)).await;
-    assert_eq!((closed.is_ok(), proven), (false, false));
+    assert_eq!((closed.is_ok(), proven), (true, true));
 }
 
 // A marker proof retry that starts without a session claim writes nothing.
@@ -2710,12 +2710,12 @@ fn exit_proof_transient_store_errors() {
     );
 }
 
-// The inline marker proof attempts run only inside the close time budget.
+// While the close time budget runs, the marker proof makes two inline tries; after it, one.
 #[test]
 fn marker_inline_tries_follow_the_close_budget() {
     let tries = [0, 19_999, 20_000, 20_001, 40_000]
         .map(|ms| crate::sessions::checkpoint::marker_inline_tries(Duration::from_millis(ms)));
-    assert_eq!(tries, [2, 2, 0, 0, 0]);
+    assert_eq!(tries, [2, 2, 1, 1, 1]);
 }
 
 // A trigger error that the store reports as a plain SQLite error.
