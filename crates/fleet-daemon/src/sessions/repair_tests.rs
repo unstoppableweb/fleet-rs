@@ -2369,6 +2369,96 @@ async fn exit_proof_keeps_a_turnless_row_of_another_owner() {
     );
 }
 
+/// A proven turnless row, then a marker failure of another owner.
+async fn proven_marker_after_another_owner(refused_proof: bool) {
+    let rig = Rig::new().await;
+    let env = &rig.kernel.sessions.env;
+    let process = |pid| {
+        HistoryMarkerOwner::Process(HistoryProcess {
+            pid,
+            start_time: 11,
+        })
+    };
+    let (row, turn) = rig
+        .checkpoint(SessionState::Parked, false, false, false)
+        .await;
+    let id = row.id;
+    env.store()
+        .write(WriteCmd::Batch(vec![
+            WriteCmd::MarkTurnlessHistoryWriteFailed(
+                id,
+                HistoryWriteFailure::Transcript,
+                process(7),
+            ),
+            WriteCmd::ConfirmTurnlessHistoryExit {
+                session: id,
+                owner: Some(process(7)),
+                required: true,
+            },
+        ]))
+        .await
+        .unwrap();
+    let read = || {
+        env.store().read(move |conn| {
+            let row = conn.query_row(
+                "SELECT marker_open, process_pid, process_start_time, process_exited, \
+                 write_failed, transcript_complete FROM session_history_pending \
+                 WHERE session_id = ?1 AND turn_id IS NULL",
+                [id.as_bytes()],
+                |row| {
+                    Ok((
+                        row.get::<_, Option<[u8; 16]>>(0)?,
+                        row.get::<_, Option<u32>>(1)?,
+                        row.get::<_, Option<[u8; 8]>>(2)?,
+                        row.get::<_, bool>(3)?,
+                        row.get::<_, i64>(4)?,
+                        row.get::<_, bool>(5)?,
+                    ))
+                },
+            )?;
+            Ok((row, forks::handoff_transcript_gap(conn, id)?))
+        })
+    };
+    let before = read().await.unwrap();
+    assert_eq!(before.1, Some(None));
+    if refused_proof {
+        env.source_uses
+            .unresolved(id, None, HistoryWriteFailure::Transcript, Some(process(8)));
+        let owned = std::collections::HashSet::from([turn]);
+        let closed = timeout(
+            WAIT,
+            env.record_dispatch_exit(id, &owned, Some(process(8)), true),
+        )
+        .await
+        .unwrap();
+        assert!(closed.is_err());
+    }
+    timeout(
+        WAIT,
+        env.mark_history_write_failed_with_owner(
+            id,
+            None,
+            HistoryWriteFailure::Transcript,
+            Some(process(8)),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(read().await.unwrap(), before);
+}
+
+// The replay after a refused exit proof keeps a proven row of another owner.
+#[tokio::test]
+async fn marker_replay_keeps_a_proven_row_of_another_owner() {
+    proven_marker_after_another_owner(true).await;
+}
+
+// A marker failure of another owner keeps a proven row and its transcript gap.
+#[tokio::test]
+async fn marker_failure_keeps_a_proven_row_of_another_owner() {
+    proven_marker_after_another_owner(false).await;
+}
+
 // A close without a marker owner writes no marker row and keeps its record in memory.
 #[tokio::test]
 async fn exit_proof_without_an_owner_keeps_the_marker_in_memory() {
