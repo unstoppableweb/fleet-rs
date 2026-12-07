@@ -1414,8 +1414,11 @@ daemon restart without a persisted counter or deleted-child records.
     steers too), or is running a turn (only a send that does not steer
     waits; a steer goes into the running turn). `SessionManager::activity` is
     the index read behind this. A waiting send looks again every second for
-    up to 2 min, then fires anyway (a still-busy session refuses it
-    `conflict`). So an overdue send that races restart recovery's resume of
+    up to 2 min, then fires anyway (a still-settling session refuses it
+    `conflict`); one held by a running turn looks again every 5 s with no
+    limit, so it is sent when the turn ends. A failed send an agent made
+    posts one `scheduled_send_failed` notice to the creator's sessions
+    (best effort). So an overdue send that races restart recovery's resume of
     its session is still sent, and busy targets never hold the slots of
     sends that can go. A session that turns busy or
     starts resuming between that look and delivery is waited for by the send

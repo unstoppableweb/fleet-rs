@@ -545,9 +545,11 @@ now), then `sent` (with its `turn`), `failed` (with `error.code`, for example
 `state_mismatch` when `--if-state` did not match), `outcome_unknown` or `cancelled`. A send that came due
 while fleetd was down is sent once, when it starts. A send due while its session is starting
 or resuming, or is getting another scheduled send, waits up to 2 minutes for that; while the
-session runs a turn, a send without `--steer` waits too, and a `--steer` send goes into the
-running turn. It then checks `--if-state` against the state it is delivered in (it fails
-`conflict` if the session is still busy). A send that fleetd's shutdown cut off before anything reached the session goes back to
+session runs a turn, a send without `--steer` waits until the turn ends, with no limit, and a
+`--steer` send goes into the running turn. It then checks `--if-state` against the state it is
+delivered in (it fails `conflict` if the session is still starting). When an agent's send ends
+`failed`, fleet posts one `scheduled_send_failed` notice with the send id and the error code to
+the agent's session. A send that fleetd's shutdown cut off before anything reached the session goes back to
 `pending` and is sent once at the next start. One that was being sent when fleetd stopped
 (it may have reached the session) is marked `outcome_unknown` rather than sent twice.
 If an idle park or harness handoff closes the actor before dispatch, Fleet resolves the

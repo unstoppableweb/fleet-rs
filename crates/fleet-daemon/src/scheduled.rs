@@ -62,13 +62,17 @@ const KEEP_FINAL: Duration = Duration::from_hours(30 * 24);
 /// frame, leaving room for the envelope and the codec's own expansion.
 const MAX_PAGE_BYTES: usize = 4 * 1024 * 1024;
 /// How long a due send waits, in line and without a delivery slot, for its
-/// session to finish resuming or its running turn (then it fires anyway, and
-/// a still-busy session refuses it `conflict`).
+/// session to finish resuming or another send to it (then it fires anyway,
+/// and a still-settling session refuses it `conflict`). A running turn holds
+/// a send that does not steer until the turn ends, with no limit.
 const DEFER_LIMIT_MS: i64 = 120_000;
 /// How long shutdown waits for sends being delivered to record their outcome.
 const DRAIN_WAIT: Duration = Duration::from_secs(10);
 /// How often a waiting send looks at its session again.
 const DEFER_STEP_MS: i64 = 1_000;
+/// How often a send held by a running turn looks again: turns run for
+/// minutes, and many sends can wait on them.
+const DEFER_BUSY_STEP_MS: i64 = 5_000;
 /// Most pending (or sending) scheduled sends one session may have.
 const MAX_OPEN_PER_SESSION: usize = 100;
 /// Most pending (or sending) scheduled sends in all.
@@ -333,13 +337,22 @@ impl Open {
     }
 
     /// Puts the due record keyed `at` back in line until `until`, unless it
-    /// has waited [`DEFER_LIMIT_MS`] already. Whether it was deferred.
-    fn defer(&mut self, at: Timestamp, id: ScheduledSendId, now: Timestamp) -> bool {
-        let since = self.deferred.get(&id).map_or(now, |&(_, since)| since);
+    /// has waited [`DEFER_LIMIT_MS`] already. Whether it was deferred. A
+    /// `busy` wait (a running turn) has no limit and restarts the count.
+    fn defer(&mut self, at: Timestamp, id: ScheduledSendId, now: Timestamp, busy: bool) -> bool {
+        let since = match self.deferred.get(&id) {
+            Some(&(_, since)) if !busy => since,
+            _ => now,
+        };
         if now.as_millis().saturating_sub(since.as_millis()) >= DEFER_LIMIT_MS {
             return false;
         }
-        let until = Timestamp(now.as_millis().saturating_add(DEFER_STEP_MS));
+        let step = if busy {
+            DEFER_BUSY_STEP_MS
+        } else {
+            DEFER_STEP_MS
+        };
+        let until = Timestamp(now.as_millis().saturating_add(step));
         self.due.remove(&(at, id));
         self.due.insert((until, id));
         self.deferred.insert(id, (until, since));
@@ -2051,13 +2064,18 @@ impl ScheduledSendService {
         let (steer, session) = (current.options.steer, current.session);
         // Its session is getting another send, resuming, or (unless this
         // steers) running a turn: wait here, in line, without a slot.
-        let waits = open.sending.contains(&session)
-            || match self.sessions.activity(session) {
-                Activity::Settling => true,
-                Activity::Busy => !steer,
-                Activity::Free => false,
-            };
-        if waits && open.defer(at, id, now) {
+        let wait = if open.sending.contains(&session) {
+            Some(false)
+        } else {
+            match self.sessions.activity(session) {
+                Activity::Settling => Some(false),
+                Activity::Busy => (!steer).then_some(true),
+                Activity::Free => None,
+            }
+        };
+        if let Some(busy) = wait
+            && open.defer(at, id, now, busy)
+        {
             return Ok(());
         }
         let Some(mut send) = open.by_id.get(&id).cloned() else {
@@ -2481,6 +2499,9 @@ impl ScheduledSendService {
                     self.announce(&send);
                     drop(open);
                     self.wake.notify_one();
+                    if send.state == ScheduledState::Failed {
+                        self.notify_creator(&send);
+                    }
                     return;
                 }
                 Err(error) => {
@@ -3356,6 +3377,28 @@ impl ScheduledSendService {
     fn announce(&self, send: &ScheduledSend) {
         self.bus
             .publish(EventBody::ScheduledSendUpserted(Box::new(send.clone())));
+    }
+
+    /// Tells the agent session that made a failed send why, once, as a
+    /// notice. Best effort: a creator that is gone gets nothing.
+    fn notify_creator(&self, send: &ScheduledSend) {
+        let Some(ScheduledCreator::Session { tree, .. }) = &send.creator else {
+            return;
+        };
+        let code = send.error.as_ref().map_or("unknown", |e| e.code.as_str());
+        let notice = fleet_core::event::Notice {
+            severity: fleet_core::event::Severity::Warning,
+            code: "scheduled_send_failed".into(),
+            message: format!("scheduled send {} failed: {code}", send.id),
+            limit: None,
+            compaction: None,
+        };
+        let (sessions, tree) = (Arc::clone(&self.sessions), tree.clone());
+        self.deliveries.spawn(async move {
+            for creator in tree {
+                let _ = sessions.post_notice(creator, notice.clone()).await;
+            }
+        });
     }
 }
 

@@ -1634,6 +1634,81 @@ async fn sends_due_while_their_session_resumes_wait_in_line_and_go_one_by_one() 
     kernel.shutdown().await;
 }
 
+// A plain send due while its session runs a long turn waits for the whole
+// turn (no two-minute limit) and is sent when it ends; a steer still joins
+// the running turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_send_due_during_a_long_turn_waits_for_its_end() {
+    let (home, cwd) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let clock = ManualClock::new(T0);
+    let drivers = DriverRegistry::new().with(Arc::new(FakeDriver::new(FakeConfig {
+        steer: true,
+        ..FakeConfig::default()
+    })) as Arc<dyn HarnessDriver>);
+    let kernel = open_with(home.path(), Arc::clone(&clock), drivers).await;
+    let id = session(&kernel, cwd.path()).await;
+    let first = kernel
+        .sessions
+        .send_turn(&RequestCtx::internal(), id, TurnInput::text("!wait"))
+        .await
+        .expect("first turn starts");
+    let plain = schedule(
+        &kernel,
+        id,
+        "after the turn",
+        SendOptions::default(),
+        Timestamp(T0.0 + 60_000),
+    )
+    .await;
+    // 300 s of fake time while the turn runs.
+    for _ in 0..300 {
+        clock.advance(Duration::from_secs(1));
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let waiting = kernel.scheduled.get(plain.id).await.unwrap();
+    assert_eq!(
+        waiting.state,
+        ScheduledState::Pending,
+        "{:?}",
+        waiting.error
+    );
+
+    // A steer joins the running turn (and ends its wait).
+    let steer = schedule(
+        &kernel,
+        id,
+        "steer",
+        SendOptions {
+            if_state: None,
+            steer: true,
+        },
+        Timestamp(T0.0 + 360_000),
+    )
+    .await;
+    clock.advance(MINUTE);
+    let steered = final_record(&kernel, steer.id).await;
+    assert_eq!(steered.state, ScheduledState::Sent, "{:?}", steered.error);
+    assert_eq!(steered.turn, Some(first));
+    crate::wait::turn_ended(&kernel, id, first).await;
+
+    let sent = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let s = kernel.scheduled.get(plain.id).await.unwrap();
+            if s.state.is_terminal() {
+                return s;
+            }
+            clock.advance(Duration::from_secs(1));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the waiting send was sent after the turn");
+    assert_eq!(sent.state, ScheduledState::Sent, "{:?}", sent.error);
+    assert_ne!(sent.turn, Some(first));
+    crate::wait::turn_ended(&kernel, id, sent.turn.unwrap()).await;
+    kernel.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_send_cut_off_by_shutdown_in_admission_fires_once_after_restart() {
     let (home, cwd) = (TempDir::new().unwrap(), TempDir::new().unwrap());
@@ -1723,6 +1798,7 @@ async fn a_creator_narrowed_while_its_send_waits_for_admission_opens_no_harness(
         PermissionMode::Ask,
     );
     kernel.sessions.park(b).await.unwrap();
+    let mut sub = subscribe(&kernel);
     let send = request_schedule(
         &kernel,
         &session_ctx(creator_session, creator),
@@ -1761,6 +1837,27 @@ async fn a_creator_narrowed_while_its_send_waits_for_admission_opens_no_harness(
         driver.opens.load(std::sync::atomic::Ordering::SeqCst),
         4,
         "only A's resume opened after the creator's session"
+    );
+    // The creator is told once, with the code and the send id.
+    let mut notices = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(delivery) = sub.next().await {
+            if let Delivery::Event(e) = delivery
+                && let EventBody::Session { event, .. } = &*e.body
+                && let fleet_core::event::EventKind::Notice { notice } = &event.kind
+                && notice.code == "scheduled_send_failed"
+            {
+                notices.push((event.session, notice.message.clone()));
+            }
+        }
+    })
+    .await;
+    assert_eq!(
+        notices,
+        [(
+            creator_session,
+            format!("scheduled send {} failed: unauthorized", send.id)
+        )]
     );
     kernel.shutdown().await;
 }
@@ -5532,32 +5629,16 @@ async fn a_due_send_waiting_on_a_busy_target_rechecks_authority_before_delivery(
     )
     .await;
 
-    clock.advance(2 * MINUTE);
-    let sending = wait_for("busy send to pass its deferral window", || async {
-        let current = kernel.scheduled.get(send.id).await.unwrap();
-        if current.state == ScheduledState::Pending {
-            clock.advance(Duration::from_mins(3));
-            None
-        } else {
-            Some(current)
-        }
-    })
-    .await;
-    assert_eq!(sending.state, ScheduledState::Sending);
+    // A running turn holds the send beyond two minutes.
+    clock.advance(5 * MINUTE);
+    tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(
-        kernel.sessions.activity(target),
-        fleet_daemon::sessions::Activity::Busy
-    );
-    assert_eq!(
-        kernel.sessions.get(target).await.unwrap().permission_mode,
-        PermissionMode::Ask
+        kernel.scheduled.get(send.id).await.unwrap().state,
+        ScheduledState::Pending
     );
     assert_eq!(turns_started(&kernel, target).await, [active]);
 
-    // There is no public signal for the first internal Busy response. The
-    // Sending + Busy state is deterministic: no scheduled turn can start
-    // until this held target turn settles, so raise its mode before release.
-
+    // The delivery checks the creator's authority when the turn ends.
     kernel
         .sessions
         .update_settings(
@@ -5569,16 +5650,25 @@ async fn a_due_send_waiting_on_a_busy_target_rechecks_authority_before_delivery(
         )
         .await
         .expect("raise target mode while the scheduled send waits");
-    let refused = final_record(&kernel, send.id).await;
-    assert_eq!(refused.state, ScheduledState::Failed);
-    assert_eq!(refused.error.unwrap().code, "unauthorized");
-    assert_eq!(turns_started(&kernel, target).await, [active]);
     kernel
         .sessions
         .interrupt(target)
         .await
         .expect("release held target turn");
     crate::wait::turn_ended(&kernel, target, active).await;
+    let refused = wait_for("the waiting send to be refused", || async {
+        let current = kernel.scheduled.get(send.id).await.unwrap();
+        if current.state.is_terminal() {
+            Some(current)
+        } else {
+            clock.advance(Duration::from_secs(5));
+            None
+        }
+    })
+    .await;
+    assert_eq!(refused.state, ScheduledState::Failed);
+    assert_eq!(refused.error.unwrap().code, "unauthorized");
+    assert_eq!(turns_started(&kernel, target).await, [active]);
     kernel.shutdown().await;
 }
 

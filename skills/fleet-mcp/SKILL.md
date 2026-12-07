@@ -846,7 +846,8 @@ States: `pending`, then `sending`, then `sent` (with `turn`), `failed` (with `er
 for example `state_mismatch`), `outcome_unknown` or `cancelled`. A send that came due while fleetd was down is
 sent once at start. A send due while its session is starting or resuming, or is getting
 another scheduled send, waits up to 2 minutes; while the session runs a turn, a send without
-`steer` waits too, and a `steer` send goes into the running turn. It then checks `if_state`
+`steer` waits until the turn ends, with no limit, and a `steer` send goes into the running turn.
+When an agent's send ends `failed`, the agent's session gets one `scheduled_send_failed` notice. It then checks `if_state`
 against the state it is delivered in. One that
 shutdown cut off before anything reached the session goes back to `pending`; one cut off
 mid-send without a known outcome is `outcome_unknown`, never sent twice. If an idle park
