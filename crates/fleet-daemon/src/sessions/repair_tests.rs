@@ -2305,3 +2305,89 @@ async fn deleted_source_retains_receipt_but_absence_without_receipt_is_unavailab
         ErrorCode::Unavailable
     );
 }
+
+// The exit proof leaves a turnless row of another owner as it is.
+#[tokio::test]
+async fn exit_proof_keeps_a_turnless_row_of_another_owner() {
+    let rig = Rig::new().await;
+    let env = &rig.kernel.sessions.env;
+    let process = |pid| {
+        HistoryMarkerOwner::Process(HistoryProcess {
+            pid,
+            start_time: 11,
+        })
+    };
+    let mut rows = Vec::new();
+    for (stored, proven, close) in [(Some(7), true, 8), (Some(9), false, 9), (None, false, 8)] {
+        let (row, turn) = rig
+            .checkpoint(SessionState::Parked, false, false, false)
+            .await;
+        let id = row.id;
+        let mut writes = vec![match stored {
+            Some(pid) => WriteCmd::MarkTurnlessHistoryWriteFailed(
+                id,
+                HistoryWriteFailure::Transcript,
+                process(pid),
+            ),
+            None => WriteCmd::MarkHistoryWriteFailed(id, None, HistoryWriteFailure::Transcript),
+        }];
+        if proven {
+            writes.push(WriteCmd::ConfirmTurnlessHistoryExit {
+                session: id,
+                owner: stored.map(process),
+                required: true,
+            });
+        }
+        env.store().write(WriteCmd::Batch(writes)).await.unwrap();
+        env.source_uses
+            .unresolved(id, None, HistoryWriteFailure::Transcript, Some(process(8)));
+        let owned = std::collections::HashSet::from([turn]);
+        let closed = timeout(
+            WAIT,
+            env.record_dispatch_exit(id, &owned, Some(process(close)), true),
+        )
+        .await
+        .unwrap();
+        let read = env.store().read(move |conn| {
+            Ok(conn.query_row(
+                "SELECT process_exited, process_pid FROM session_history_pending \
+                 WHERE session_id = ?1 AND turn_id IS NULL",
+                [id.as_bytes()],
+                |row| Ok((row.get::<_, bool>(0)?, row.get::<_, Option<u32>>(1)?)),
+            )?)
+        });
+        let sent = env.source_uses.dispatch(id, true, false).is_ok();
+        rows.push((closed.is_ok(), sent, read.await.unwrap()));
+    }
+    assert_eq!(
+        rows,
+        [
+            (false, true, (true, Some(7))),
+            (true, true, (true, Some(9))),
+            (false, true, (false, None)),
+        ]
+    );
+}
+
+// A close without a marker owner writes no marker row and keeps its record in memory.
+#[tokio::test]
+async fn exit_proof_without_an_owner_keeps_the_marker_in_memory() {
+    let rig = Rig::new().await;
+    let env = &rig.kernel.sessions.env;
+    let (row, turn) = rig
+        .checkpoint(SessionState::Parked, false, false, false)
+        .await;
+    env.source_uses
+        .unresolved(row.id, None, HistoryWriteFailure::Transcript, None);
+    let owned = std::collections::HashSet::from([turn]);
+    let closed = timeout(WAIT, env.record_dispatch_exit(row.id, &owned, None, true))
+        .await
+        .unwrap();
+    let sent = env.source_uses.dispatch(row.id, true, false).is_ok();
+    let kept = env
+        .source_uses
+        .unresolved_writes(row.id)
+        .iter()
+        .any(|(turn, _)| turn.is_none());
+    assert_eq!((closed.is_ok(), sent, kept), (false, true, true));
+}

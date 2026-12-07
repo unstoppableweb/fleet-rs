@@ -8607,6 +8607,23 @@ async fn fork_checkpoint_recovers_a_dispatch_after_a_turnless_checkpoint_failure
 
 #[tokio::test]
 async fn fork_checkpoint_close_proves_exit_for_an_unwritten_turnless_marker() {
+    assert!(
+        close_with_a_refused_turnless_marker(true).await,
+        "the turnless marker row records the proven exit"
+    );
+}
+
+// The next send after the close succeeds when the turnless marker write fails.
+#[tokio::test]
+async fn fork_checkpoint_close_survives_a_failed_turnless_marker_write() {
+    assert!(
+        !close_with_a_refused_turnless_marker(false).await,
+        "no turnless marker row records the exit"
+    );
+}
+
+// Closes a session whose turnless marker insert is refused; returns whether the row proves the exit.
+async fn close_with_a_refused_turnless_marker(drop_before_exit: bool) -> bool {
     let (rig, probe, source, _) = fork_with_route_gate().await;
     let sessions = &rig.kernel.sessions;
     sessions.park(source).await.unwrap();
@@ -8621,9 +8638,14 @@ async fn fork_checkpoint_close_proves_exit_for_an_unwritten_turnless_marker() {
         .unwrap();
     let turn = rig.send(source, "reopen without a marker").await.unwrap();
     assert_eq!(checkpoint_turn(&rig.kernel, source).await, Some(turn));
-    sqlite
-        .execute_batch("DROP TRIGGER reject_turnless_marker;")
-        .unwrap();
+    let drop_trigger = || {
+        sqlite
+            .execute_batch("DROP TRIGGER reject_turnless_marker;")
+            .unwrap();
+    };
+    if drop_before_exit {
+        drop_trigger();
+    }
     probe.confirmed_process_exit.store(true, Ordering::Release);
     let (exited, release) = sessions.checkpoint_exit_pause().arm(source);
     probe
@@ -8634,6 +8656,9 @@ async fn fork_checkpoint_close_proves_exit_for_an_unwritten_turnless_marker() {
         .await
         .unwrap();
     tokio::time::timeout(WAIT, exited).await.unwrap().unwrap();
+    if !drop_before_exit {
+        drop_trigger();
+    }
     let proven: bool = rig
         .kernel
         .deps
@@ -8655,7 +8680,7 @@ async fn fork_checkpoint_close_proves_exit_for_an_unwritten_turnless_marker() {
         .await
         .unwrap();
     assert!(next.is_ok(), "the next send after the close: {next:?}");
-    assert!(proven, "the turnless marker row records the proven exit");
+    proven
 }
 
 #[tokio::test]
