@@ -5172,17 +5172,33 @@ async fn close_reports_an_unmatched_turnless_exit_proof() {
 // A park reports a refused turnless exit proof, and the next send resumes the parked session.
 #[tokio::test]
 async fn park_with_a_refused_turnless_exit_proof_keeps_the_session_resumable() {
-    park_with_a_refused_turnless_exit_proof(false).await;
+    park_with_a_refused_turnless_exit_proof(false, false).await;
 }
 
 // A park with a refused turnless exit proof settles the turn checkpoint.
 #[tokio::test]
 async fn park_with_a_refused_turnless_exit_proof_settles_the_turn_checkpoint() {
-    assert_eq!(park_with_a_refused_turnless_exit_proof(true).await, None);
+    assert_eq!(
+        park_with_a_refused_turnless_exit_proof(true, false).await,
+        None
+    );
 }
 
-// Parks a session whose turnless exit proof is refused; returns the pending dispatch turn after the park.
-async fn park_with_a_refused_turnless_exit_proof(drop_before_exit: bool) -> Option<TurnId> {
+// A park whose turnless exit proof fails until the store recovers settles the turn and the marker.
+#[tokio::test]
+async fn park_with_a_transient_turnless_exit_proof_settles_the_turn_and_the_marker() {
+    assert_eq!(
+        park_with_a_refused_turnless_exit_proof(true, true).await,
+        None
+    );
+}
+
+// Parks a session whose turnless exit proof is refused (or, when `transient`, fails until a
+// trigger is dropped); returns the pending dispatch turn after the park.
+async fn park_with_a_refused_turnless_exit_proof(
+    drop_before_exit: bool,
+    transient: bool,
+) -> Option<TurnId> {
     let rig = rig().await;
     rig.log.report_history_pid.store(true, Ordering::Release);
     let id = rig.create().await.id;
@@ -5235,22 +5251,38 @@ async fn park_with_a_refused_turnless_exit_proof(drop_before_exit: bool) -> Opti
     }
     let (result, ()) = tokio::join!(sessions.park(id), async {
         tokio::time::timeout(WAIT, waiting).await.unwrap().unwrap();
-        assert_eq!(
-            sqlite
-                .execute(
-                    "UPDATE session_history_pending SET process_start_time = zeroblob(8) \
+        if transient {
+            sqlite.execute_batch("CREATE TRIGGER fail_marker_proof BEFORE UPDATE OF process_exited ON session_history_pending WHEN OLD.turn_id IS NULL BEGIN SELECT json('synthetic proof write failure'); END;").unwrap();
+        } else {
+            assert_eq!(
+                sqlite
+                    .execute(
+                        "UPDATE session_history_pending SET process_start_time = zeroblob(8) \
              WHERE session_id = ?1 AND turn_id IS NULL AND process_pid IS NOT NULL",
-                    [id.as_bytes()],
-                )
-                .unwrap(),
-            1
-        );
+                        [id.as_bytes()],
+                    )
+                    .unwrap(),
+                1
+            );
+        }
         release.send(()).unwrap();
     });
     if !drop_before_exit {
         drop_end_trigger();
     }
-    assert!(!turnless_exit_proven(&rig.kernel.deps.store, id).await);
+    let proven = || turnless_exit_proven(&rig.kernel.deps.store, id);
+    assert!(!proven().await);
+    if transient {
+        sqlite
+            .execute_batch("DROP TRIGGER fail_marker_proof;")
+            .unwrap();
+        let settled = tokio::time::timeout(WAIT, async {
+            while !proven().await {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        });
+        assert!(settled.await.is_ok(), "the marker proof retry settles");
+    }
     assert_eq!(rig.get(id).await.state, SessionState::Parked);
     let pending = rig
         .kernel

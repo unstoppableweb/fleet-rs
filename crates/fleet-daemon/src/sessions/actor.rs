@@ -1239,6 +1239,8 @@ struct Closing {
     policy: ClosePolicy,
     /// Set once `close` returned: when to stop waiting for `Exited`.
     deadline: Option<Instant>,
+    /// When the close began: the exit proof budget starts here.
+    started: Instant,
     _history: super::source_use::SourceHold,
 }
 
@@ -6803,6 +6805,7 @@ impl Actor {
         tree_stop: Option<&super::tree::TreeStop>,
         guard: Option<&crate::reach::SendGuard>,
     ) {
+        let started = Instant::now();
         let acp = self.live.row.lock().harness.kind == fleet_core::model::HarnessKind::Acp;
         if acp && reply.is_closed() {
             return;
@@ -6942,6 +6945,7 @@ impl Actor {
             mode,
             policy,
             deadline: None,
+            started,
             _history: self.env.source_uses.invalidate(self.id).await,
         });
         self.live.set_mailbox_close(match (mode, policy) {
@@ -10902,11 +10906,16 @@ impl Actor {
             .transition_acknowledged(terminal.clone(), None, true, failure_turn)
             .await;
         if self.requires_history_checkpoint {
+            let started = self
+                .closing
+                .as_ref()
+                .map_or_else(Instant::now, |c| c.started);
             if let Err(error) = Box::pin(self.env.confirm_dispatch_exit(
                 self.id,
                 &self.owned_history,
                 self.marker_owner(),
                 self.turnless_history_failed,
+                started,
                 self.live.handle.as_ref(),
             ))
             .await
