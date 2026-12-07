@@ -2288,7 +2288,8 @@ impl Op {
                          WHERE (excluded.marker_open IS NULL AND excluded.process_pid IS NULL) \
                             OR marker_open = excluded.marker_open \
                             OR (process_pid = excluded.process_pid AND process_start_time = excluded.process_start_time)) \
-                     WHERE excluded.turn_id IS NOT NULL OR session_history_pending.process_exited = 0"
+                     WHERE excluded.turn_id IS NOT NULL OR session_history_pending.process_exited = 0 \
+                        OR session_history_pending.write_failed = 0"
                 )?.execute(params![id, turn, *failure as i64, open, pid, start])?
             }
             Self::ConfirmHistoryTranscript(id, turn) => conn.prepare_cached(
