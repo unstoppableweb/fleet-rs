@@ -345,7 +345,7 @@ impl SourceUses {
         }
         if uses.pending_exit.is_some() {
             return Err(super::checkpoint::blocked(
-                "checkpoint exit proof is pending",
+                "checkpoint exit proof is pending: the daemon retries it every second and logs the session",
             ));
         }
         uses.expire_priority();
@@ -369,7 +369,7 @@ impl SourceUses {
         }
         if uses.pending_exit.is_some() {
             return Err(super::checkpoint::blocked(
-                "checkpoint exit proof is pending",
+                "checkpoint exit proof is pending: the daemon retries it every second and logs the session",
             ));
         }
         uses.expire_priority();
@@ -435,6 +435,13 @@ impl SourceUses {
             .lock()
             .get(&id)
             .is_some_and(|uses| uses.unresolved.contains_key(&Some(turn)))
+    }
+
+    pub(super) fn exit_pending(&self, id: SessionId) -> bool {
+        self.0
+            .lock()
+            .get(&id)
+            .is_some_and(|uses| uses.pending_exit.is_some())
     }
 
     pub(super) fn history_uncertain(&self, id: SessionId) -> bool {

@@ -5169,6 +5169,106 @@ async fn close_reports_an_unmatched_turnless_exit_proof() {
     assert!(!turnless_exit_proven(&rig.kernel.deps.store, id).await);
 }
 
+// A park reports a refused turnless exit proof, and the next send resumes the parked session.
+#[tokio::test]
+async fn park_with_a_refused_turnless_exit_proof_keeps_the_session_resumable() {
+    park_with_a_refused_turnless_exit_proof(false).await;
+}
+
+// A park with a refused turnless exit proof settles the turn checkpoint.
+#[tokio::test]
+async fn park_with_a_refused_turnless_exit_proof_settles_the_turn_checkpoint() {
+    assert_eq!(park_with_a_refused_turnless_exit_proof(true).await, None);
+}
+
+// Parks a session whose turnless exit proof is refused; returns the pending dispatch turn after the park.
+async fn park_with_a_refused_turnless_exit_proof(drop_before_exit: bool) -> Option<TurnId> {
+    let rig = rig().await;
+    rig.log.report_history_pid.store(true, Ordering::Release);
+    let id = rig.create().await.id;
+    rig.queue(id, CLAUDE, None, false).await.unwrap();
+    rig.turn(id, "use the outgoing harness").await.unwrap();
+    let sessions = &rig.kernel.sessions;
+    sessions.park(id).await.unwrap();
+
+    let sqlite = rusqlite::Connection::open(Paths::new(rig.home.path()).db).unwrap();
+    sqlite.busy_timeout(WAIT).unwrap();
+    reject_reopen_marker(&sqlite);
+    sqlite.execute_batch("CREATE TRIGGER reject_native_end BEFORE UPDATE ON turns WHEN NEW.ended_at IS NOT NULL BEGIN SELECT RAISE(ABORT, 'synthetic end write failure'); END;").unwrap();
+    let (ended, release_end) = sessions.turn_idle_pause().arm(id);
+    let (owned, failed) = tokio::join!(rig.turn(id, "own a turn before the park"), async {
+        tokio::time::timeout(WAIT, ended).await.unwrap().unwrap();
+        let failed = rig.kernel.deps.store.read(move |conn| {
+            let pending = fleet_store::forks::pending_dispatch(conn, id)?.unwrap();
+            Ok((
+                pending.turn,
+                pending.process_exited,
+                conn.query_row(
+                    "SELECT write_failed FROM session_history_pending WHERE session_id = ?1 AND turn_id = ?2",
+                    rusqlite::params![id.as_bytes(), pending.turn.as_bytes()],
+                    |row| row.get::<_, u32>(0),
+                )?,
+            ))
+        });
+        let failed = failed.await.unwrap();
+        release_end.send(()).unwrap();
+        failed
+    });
+    let owned = owned.unwrap();
+    assert!(
+        failed.0 == owned && !failed.1 && failed.2 != 0,
+        "{failed:?}"
+    );
+    rig.log
+        .confirmed_history_exit
+        .store(true, Ordering::Release);
+    let (entered, waiting) = tokio::sync::oneshot::channel();
+    let (release, released) = tokio::sync::oneshot::channel();
+    *rig.log.history_exit_gate.lock() = Some((entered, released));
+    let drop_end_trigger = || {
+        sqlite
+            .execute_batch("DROP TRIGGER reject_native_end;")
+            .unwrap();
+    };
+    if drop_before_exit {
+        drop_end_trigger();
+    }
+    let (result, ()) = tokio::join!(sessions.park(id), async {
+        tokio::time::timeout(WAIT, waiting).await.unwrap().unwrap();
+        assert_eq!(
+            sqlite
+                .execute(
+                    "UPDATE session_history_pending SET process_start_time = zeroblob(8) \
+             WHERE session_id = ?1 AND turn_id IS NULL AND process_pid IS NOT NULL",
+                    [id.as_bytes()],
+                )
+                .unwrap(),
+            1
+        );
+        release.send(()).unwrap();
+    });
+    if !drop_before_exit {
+        drop_end_trigger();
+    }
+    assert!(!turnless_exit_proven(&rig.kernel.deps.store, id).await);
+    assert_eq!(rig.get(id).await.state, SessionState::Parked);
+    let pending = rig
+        .kernel
+        .deps
+        .store
+        .read(move |conn| fleet_store::forks::pending_dispatch(conn, id))
+        .await
+        .unwrap()
+        .map(|checkpoint| checkpoint.turn);
+    let next = rig.turn(id, "resume after the park").await;
+    assert!(
+        next.is_ok(),
+        "the next send after the park ({result:?}): {next:?}"
+    );
+    assert!(result.is_err(), "the park reports the refused proof");
+    pending
+}
+
 #[tokio::test]
 async fn handoff_waits_for_a_durable_turnless_exit_after_writer_timeout() {
     use fleet_store::{WriteCmd, forks};

@@ -2305,3 +2305,373 @@ async fn deleted_source_retains_receipt_but_absence_without_receipt_is_unavailab
         ErrorCode::Unavailable
     );
 }
+
+// The exit proof leaves a turnless row of another owner as it is.
+#[tokio::test]
+async fn exit_proof_keeps_a_turnless_row_of_another_owner() {
+    let rig = Rig::new().await;
+    let env = &rig.kernel.sessions.env;
+    let process = |pid| {
+        HistoryMarkerOwner::Process(HistoryProcess {
+            pid,
+            start_time: 11,
+        })
+    };
+    let mut rows = Vec::new();
+    for (stored, proven, close) in [(Some(7), true, 8), (Some(9), false, 9), (None, false, 8)] {
+        let (row, turn) = rig
+            .checkpoint(SessionState::Parked, false, false, false)
+            .await;
+        let id = row.id;
+        let mut writes = vec![match stored {
+            Some(pid) => WriteCmd::MarkTurnlessHistoryWriteFailed(
+                id,
+                HistoryWriteFailure::Transcript,
+                process(pid),
+            ),
+            None => WriteCmd::MarkHistoryWriteFailed(id, None, HistoryWriteFailure::Transcript),
+        }];
+        if proven {
+            writes.push(WriteCmd::ConfirmTurnlessHistoryExit {
+                session: id,
+                owner: stored.map(process),
+                required: true,
+            });
+        }
+        env.store().write(WriteCmd::Batch(writes)).await.unwrap();
+        env.source_uses
+            .unresolved(id, None, HistoryWriteFailure::Transcript, Some(process(8)));
+        let owned = std::collections::HashSet::from([turn]);
+        let closed = timeout(
+            WAIT,
+            env.record_dispatch_exit(id, &owned, Some(process(close)), true),
+        )
+        .await
+        .unwrap();
+        let read = env.store().read(move |conn| {
+            Ok(conn.query_row(
+                "SELECT process_exited, process_pid FROM session_history_pending \
+                 WHERE session_id = ?1 AND turn_id IS NULL",
+                [id.as_bytes()],
+                |row| Ok((row.get::<_, bool>(0)?, row.get::<_, Option<u32>>(1)?)),
+            )?)
+        });
+        let sent = env.source_uses.dispatch(id, true, false).is_ok();
+        rows.push((closed.is_ok(), sent, read.await.unwrap()));
+    }
+    assert_eq!(
+        rows,
+        [
+            (false, true, (true, Some(7))),
+            (true, true, (true, Some(9))),
+            (false, true, (false, None)),
+        ]
+    );
+}
+
+// A close without a marker owner writes no marker row and keeps its record in memory.
+#[tokio::test]
+async fn exit_proof_without_an_owner_keeps_the_marker_in_memory() {
+    let rig = Rig::new().await;
+    let env = &rig.kernel.sessions.env;
+    let (row, turn) = rig
+        .checkpoint(SessionState::Parked, false, false, false)
+        .await;
+    env.source_uses
+        .unresolved(row.id, None, HistoryWriteFailure::Transcript, None);
+    let owned = std::collections::HashSet::from([turn]);
+    let closed = timeout(WAIT, env.record_dispatch_exit(row.id, &owned, None, true))
+        .await
+        .unwrap();
+    let sent = env.source_uses.dispatch(row.id, true, false).is_ok();
+    let kept = env
+        .source_uses
+        .unresolved_writes(row.id)
+        .iter()
+        .any(|(turn, _)| turn.is_none());
+    assert_eq!((closed.is_ok(), sent, kept), (false, true, true));
+}
+
+// The exit proof retries a failed marker proof after the store recovers.
+#[tokio::test]
+async fn exit_proof_retries_a_marker_after_the_store_recovers() {
+    let rig = Rig::new().await;
+    let env = &rig.kernel.sessions.env;
+    let owner = HistoryMarkerOwner::Process(HistoryProcess {
+        pid: 8,
+        start_time: 11,
+    });
+    let (row, turn) = rig
+        .checkpoint(SessionState::Parked, false, false, false)
+        .await;
+    let id = row.id;
+    env.store()
+        .write(WriteCmd::MarkTurnlessHistoryWriteFailed(
+            id,
+            HistoryWriteFailure::Transcript,
+            owner,
+        ))
+        .await
+        .unwrap();
+    let sqlite = reject_marker_proof(&rig, TRANSIENT);
+    let owned = std::collections::HashSet::from([turn]);
+    let closed = timeout(
+        WAIT,
+        env.record_dispatch_exit(id, &owned, Some(owner), true),
+    )
+    .await
+    .unwrap();
+    sqlite
+        .execute_batch("DROP TRIGGER reject_marker_proof")
+        .unwrap();
+    let sent = env.source_uses.dispatch(id, true, false).is_ok();
+    let proven = timeout(WAIT, async {
+        loop {
+            let read = env
+                .store()
+                .read(move |conn| {
+                    Ok(conn.query_row(
+                        "SELECT process_exited, process_pid FROM session_history_pending \
+                         WHERE session_id = ?1 AND turn_id IS NULL",
+                        [id.as_bytes()],
+                        |row| Ok((row.get::<_, bool>(0)?, row.get::<_, Option<u32>>(1)?)),
+                    )?)
+                })
+                .await
+                .unwrap();
+            if read.0 {
+                return read;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    let turn_proof = env
+        .store()
+        .read(move |conn| {
+            Ok(forks::pending_dispatch(conn, id)?
+                .map(|pending| (pending.turn, pending.process_exited)))
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        (closed.is_ok(), sent, proven.ok(), turn_proof),
+        (false, true, Some((true, Some(8))), Some((turn, true)))
+    );
+}
+
+// A marker proof retry stops when the session has a new index slot.
+#[tokio::test]
+async fn marker_proof_retry_stops_at_a_new_session_slot() {
+    let (rig, id, owner) = marker_proof_rig(8).await;
+    let env = &rig.kernel.sessions.env;
+    let sqlite = reject_marker_proof(&rig, TRANSIENT);
+    let no_turns = std::collections::HashSet::new();
+    let closed = timeout(
+        WAIT,
+        env.record_dispatch_exit(id, &no_turns, Some(owner), true),
+    )
+    .await
+    .unwrap();
+    let claimed = env.index.try_claim(id).is_ok();
+    sqlite
+        .execute_batch("DROP TRIGGER reject_marker_proof")
+        .unwrap();
+    let proven = marker_proven_within(env, id, Duration::from_secs(2)).await;
+    assert_eq!((closed.is_ok(), claimed, proven), (false, true, false));
+}
+
+// A marker proof retry keeps the session slot it started with.
+#[tokio::test]
+async fn marker_proof_retry_keeps_its_own_session_slot() {
+    let (rig, id, owner) = marker_proof_rig(8).await;
+    let env = &rig.kernel.sessions.env;
+    let claimed = env.index.try_claim(id).is_ok();
+    let sqlite = reject_marker_proof(&rig, TRANSIENT);
+    let no_turns = std::collections::HashSet::new();
+    let closed = timeout(
+        WAIT,
+        env.record_dispatch_exit(id, &no_turns, Some(owner), true),
+    )
+    .await
+    .unwrap();
+    sqlite
+        .execute_batch("DROP TRIGGER reject_marker_proof")
+        .unwrap();
+    let proven = marker_proven_within(env, id, WAIT).await;
+    assert_eq!((claimed, closed.is_ok(), proven), (true, false, true));
+}
+
+// A marker proof retry stops after a claim and release of the session slot.
+#[tokio::test]
+async fn marker_proof_retry_stops_after_a_released_claim() {
+    let (rig, id, owner) = marker_proof_rig(8).await;
+    let env = &rig.kernel.sessions.env;
+    let sqlite = reject_marker_proof(&rig, TRANSIENT);
+    let no_turns = std::collections::HashSet::new();
+    let closed = timeout(
+        WAIT,
+        env.record_dispatch_exit(id, &no_turns, Some(owner), true),
+    )
+    .await
+    .unwrap();
+    let generation = env.index.try_claim(id).unwrap();
+    env.index.release_opening(id, &generation);
+    sqlite
+        .execute_batch("DROP TRIGGER reject_marker_proof")
+        .unwrap();
+    let released = env.index.get(id).is_none();
+    let proven = marker_proven_within(env, id, Duration::from_secs(2)).await;
+    assert_eq!((closed.is_ok(), released, proven), (false, true, false));
+}
+
+// A marker proof that fails with a lasting store error starts no retry.
+#[tokio::test]
+async fn marker_proof_with_a_lasting_store_error_starts_no_retry() {
+    let (rig, id, owner) = marker_proof_rig(8).await;
+    let env = &rig.kernel.sessions.env;
+    let sqlite = reject_marker_proof(&rig, "RAISE(ABORT, 'synthetic proof write failure')");
+    let no_turns = std::collections::HashSet::new();
+    let closed = timeout(
+        WAIT,
+        env.record_dispatch_exit(id, &no_turns, Some(owner), true),
+    )
+    .await
+    .unwrap();
+    sqlite
+        .execute_batch("DROP TRIGGER reject_marker_proof")
+        .unwrap();
+    let proven = marker_proven_within(env, id, Duration::from_secs(2)).await;
+    assert_eq!((closed.is_ok(), proven), (false, false));
+}
+
+// Only SQLite, full-disk and commit errors are transient for an exit proof write.
+#[test]
+fn exit_proof_transient_store_errors() {
+    use fleet_store::StoreError;
+    let text = || String::from("synthetic");
+    let errors = [
+        StoreError::Sqlite(rusqlite::Error::InvalidQuery),
+        StoreError::DiskFull(text()),
+        StoreError::CommitFailed(text()),
+        StoreError::Full,
+        StoreError::Io(std::io::Error::other("synthetic")),
+        StoreError::Closed,
+        StoreError::Refused(text()),
+        StoreError::Constraint(text()),
+        StoreError::NotFound(text()),
+        StoreError::Serde(text()),
+        StoreError::SchemaTooOld,
+    ];
+    let transient = errors
+        .iter()
+        .map(crate::sessions::checkpoint::transient_store_error)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        transient,
+        [
+            true, true, true, false, false, false, false, false, false, false, false
+        ]
+    );
+}
+
+// The inline marker proof attempts run only inside the close time budget.
+#[test]
+fn marker_inline_tries_follow_the_close_budget() {
+    let tries = [0, 19_999, 20_000, 40_000]
+        .map(|ms| crate::sessions::checkpoint::marker_inline_tries(Duration::from_millis(ms)));
+    assert_eq!(tries, [2, 2, 0, 0]);
+}
+
+// A trigger error that the store reports as a plain SQLite error.
+const TRANSIENT: &str = "json('synthetic proof write failure')";
+
+// Fails each turnless marker proof write with the SQL expression `raise`.
+fn reject_marker_proof(rig: &Rig, raise: &str) -> rusqlite::Connection {
+    let sqlite = rusqlite::Connection::open(Paths::new(rig.home.path().join("fleet")).db).unwrap();
+    sqlite.busy_timeout(WAIT).unwrap();
+    sqlite
+        .execute_batch(&format!(
+            "CREATE TRIGGER reject_marker_proof BEFORE UPDATE OF process_exited \
+             ON session_history_pending WHEN OLD.turn_id IS NULL BEGIN SELECT {raise}; END;"
+        ))
+        .unwrap();
+    sqlite
+}
+
+// A refused marker proof starts no retry.
+#[tokio::test]
+async fn refused_marker_proof_starts_no_retry() {
+    let (rig, id, _) = marker_proof_rig(7).await;
+    let env = &rig.kernel.sessions.env;
+    let owner = HistoryMarkerOwner::Process(HistoryProcess {
+        pid: 8,
+        start_time: 11,
+    });
+    let no_turns = std::collections::HashSet::new();
+    let closed = timeout(
+        WAIT,
+        env.record_dispatch_exit(id, &no_turns, Some(owner), true),
+    )
+    .await
+    .unwrap();
+    let sqlite = rusqlite::Connection::open(Paths::new(rig.home.path().join("fleet")).db).unwrap();
+    sqlite.busy_timeout(WAIT).unwrap();
+    let matched = sqlite
+        .execute(
+            "UPDATE session_history_pending SET process_pid = 8 \
+             WHERE session_id = ?1 AND turn_id IS NULL",
+            [id.as_bytes()],
+        )
+        .unwrap();
+    let proven = marker_proven_within(env, id, Duration::from_secs(2)).await;
+    assert_eq!((closed.is_ok(), matched, proven), (false, 1, false));
+}
+
+// A parked session with an unproven turnless row of process `pid`.
+async fn marker_proof_rig(pid: u32) -> (Rig, SessionId, HistoryMarkerOwner) {
+    let rig = Rig::new().await;
+    let owner = HistoryMarkerOwner::Process(HistoryProcess {
+        pid,
+        start_time: 11,
+    });
+    let (row, _) = rig
+        .checkpoint(SessionState::Parked, false, false, false)
+        .await;
+    rig.env()
+        .store()
+        .write(WriteCmd::MarkTurnlessHistoryWriteFailed(
+            row.id,
+            HistoryWriteFailure::Transcript,
+            owner,
+        ))
+        .await
+        .unwrap();
+    (rig, row.id, owner)
+}
+
+// Whether the turnless row of `id` becomes proven within `bound`.
+async fn marker_proven_within(env: &Env, id: SessionId, bound: Duration) -> bool {
+    timeout(bound, async {
+        loop {
+            let proven: bool = env
+                .store()
+                .read(move |conn| {
+                    Ok(conn.query_row(
+                        "SELECT process_exited FROM session_history_pending \
+                         WHERE session_id = ?1 AND turn_id IS NULL",
+                        [id.as_bytes()],
+                        |row| row.get(0),
+                    )?)
+                })
+                .await
+                .unwrap();
+            if proven {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .is_ok()
+}

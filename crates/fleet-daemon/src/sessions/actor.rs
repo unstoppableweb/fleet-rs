@@ -10913,7 +10913,8 @@ impl Actor {
             {
                 self.history_exit_proof_failed = true;
                 tracing::warn!(session = %self.id, %error, "checkpoint exit proof was not acknowledged");
-            } else if !self.owned_history.is_empty() {
+            }
+            if !self.owned_history.is_empty() && !self.env.source_uses.exit_pending(self.id) {
                 #[cfg(feature = "test-support")]
                 self.env.checkpoint_proof_pause.pause(self.id).await;
                 if let Err(error) = self.env.reconcile_cold_dispatch(self.id, true).await {
