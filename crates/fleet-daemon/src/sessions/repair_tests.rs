@@ -2391,3 +2391,68 @@ async fn exit_proof_without_an_owner_keeps_the_marker_in_memory() {
         .any(|(turn, _)| turn.is_none());
     assert_eq!((closed.is_ok(), sent, kept), (false, true, true));
 }
+
+// The exit proof retries a failed marker proof after the store recovers.
+#[tokio::test]
+async fn exit_proof_retries_a_marker_after_the_store_recovers() {
+    let rig = Rig::new().await;
+    let env = &rig.kernel.sessions.env;
+    let owner = HistoryMarkerOwner::Process(HistoryProcess {
+        pid: 8,
+        start_time: 11,
+    });
+    let (row, turn) = rig
+        .checkpoint(SessionState::Parked, false, false, false)
+        .await;
+    let id = row.id;
+    env.store()
+        .write(WriteCmd::MarkTurnlessHistoryWriteFailed(
+            id,
+            HistoryWriteFailure::Transcript,
+            owner,
+        ))
+        .await
+        .unwrap();
+    let sqlite = rusqlite::Connection::open(Paths::new(rig.home.path().join("fleet")).db).unwrap();
+    sqlite.busy_timeout(WAIT).unwrap();
+    sqlite.execute_batch(
+        "CREATE TRIGGER reject_marker_proof BEFORE UPDATE OF process_exited ON session_history_pending
+         WHEN OLD.turn_id IS NULL BEGIN SELECT RAISE(ABORT, 'synthetic proof write failure'); END;",
+    ).unwrap();
+    let owned = std::collections::HashSet::from([turn]);
+    let closed = timeout(
+        WAIT,
+        env.record_dispatch_exit(id, &owned, Some(owner), true),
+    )
+    .await
+    .unwrap();
+    sqlite
+        .execute_batch("DROP TRIGGER reject_marker_proof")
+        .unwrap();
+    let sent = env.source_uses.dispatch(id, true, false).is_ok();
+    let proven = timeout(WAIT, async {
+        loop {
+            let read = env
+                .store()
+                .read(move |conn| {
+                    Ok(conn.query_row(
+                        "SELECT process_exited, process_pid FROM session_history_pending \
+                         WHERE session_id = ?1 AND turn_id IS NULL",
+                        [id.as_bytes()],
+                        |row| Ok((row.get::<_, bool>(0)?, row.get::<_, Option<u32>>(1)?)),
+                    )?)
+                })
+                .await
+                .unwrap();
+            if read.0 {
+                return read;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    assert_eq!(
+        (closed.is_ok(), sent, proven.ok()),
+        (false, true, Some((true, Some(8))))
+    );
+}
