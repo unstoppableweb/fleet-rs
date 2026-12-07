@@ -104,6 +104,160 @@ async fn retrying_a_marker_failure_preserves_the_process_binding() {
     );
 }
 
+type MarkerRow = (
+    Option<[u8; 16]>,
+    Option<u32>,
+    Option<[u8; 8]>,
+    bool,
+    i64,
+    bool,
+);
+
+async fn marker_row(store: &Store, id: SessionId, turn: Option<TurnId>) -> MarkerRow {
+    store
+        .read(move |conn| {
+            Ok(conn.query_row(
+                "SELECT marker_open, process_pid, process_start_time, process_exited, \
+                 write_failed, transcript_complete FROM session_history_pending \
+                 WHERE session_id = ?1 AND turn_id IS ?2",
+                rusqlite::params![id.as_bytes(), turn.map(|turn| *turn.as_bytes())],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
+            )?)
+        })
+        .await
+        .unwrap()
+}
+
+/// A turnless marker bound to its process, with its exit proven when `proven`.
+async fn bound_marker(store: &Store, proven: bool) -> (SessionId, HistoryMarkerOwner) {
+    let source = session();
+    let id = source.id;
+    let open = OperationId::new();
+    let process = HistoryProcess {
+        pid: 123,
+        start_time: 456,
+    };
+    let mut writes = vec![
+        WriteCmd::UpsertSession(source),
+        WriteCmd::MarkTurnlessHistoryWriteFailed(
+            id,
+            HistoryWriteFailure::EndRecord,
+            HistoryMarkerOwner::Opening(open),
+        ),
+        WriteCmd::BindTurnlessHistory(id, open, process),
+    ];
+    let owner = HistoryMarkerOwner::Opened { open, process };
+    if proven {
+        writes.push(WriteCmd::ConfirmTurnlessHistoryExit {
+            session: id,
+            owner: Some(owner),
+            required: true,
+        });
+    }
+    store.write(WriteCmd::Batch(writes)).await.unwrap();
+    (id, owner)
+}
+
+async fn proven_marker_after(write: impl FnOnce(SessionId, HistoryMarkerOwner) -> WriteCmd) {
+    let temp = tempfile::tempdir().unwrap();
+    let store = open(&temp);
+    let (id, owner) = bound_marker(&store, true).await;
+    let before = marker_row(&store, id, None).await;
+    assert!(before.3);
+    store.write(write(id, owner)).await.unwrap();
+    assert_eq!(marker_row(&store, id, None).await, before);
+}
+
+fn other_owner() -> HistoryMarkerOwner {
+    HistoryMarkerOwner::Opened {
+        open: OperationId::new(),
+        process: HistoryProcess {
+            pid: 789,
+            start_time: 1011,
+        },
+    }
+}
+
+// A proven turnless marker stays as it is for a write of the same owner.
+#[tokio::test]
+async fn a_proven_turnless_marker_stays_as_it_is_for_a_write_of_the_same_owner() {
+    proven_marker_after(|id, owner| {
+        WriteCmd::MarkTurnlessHistoryWriteFailed(id, HistoryWriteFailure::Transcript, owner)
+    })
+    .await;
+}
+
+// A proven turnless marker stays as it is for a write of another owner.
+#[tokio::test]
+async fn a_proven_turnless_marker_stays_as_it_is_for_a_write_of_another_owner() {
+    proven_marker_after(|id, _| {
+        WriteCmd::MarkTurnlessHistoryWriteFailed(id, HistoryWriteFailure::Transcript, other_owner())
+    })
+    .await;
+}
+
+// A proven turnless marker stays as it is for a write without an owner.
+#[tokio::test]
+async fn a_proven_turnless_marker_stays_as_it_is_for_a_write_without_an_owner() {
+    proven_marker_after(|id, _| {
+        WriteCmd::MarkHistoryWriteFailed(id, None, HistoryWriteFailure::Transcript)
+    })
+    .await;
+}
+
+// An unproven turnless marker follows the write.
+#[tokio::test]
+async fn an_unproven_turnless_marker_follows_the_write() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = open(&temp);
+    let (id, _) = bound_marker(&store, false).await;
+    store
+        .write(WriteCmd::MarkTurnlessHistoryWriteFailed(
+            id,
+            HistoryWriteFailure::Transcript,
+            other_owner(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        marker_row(&store, id, None).await,
+        (None, None, None, false, 1, false)
+    );
+}
+
+// A failure write on a turn marker keeps its exit proof.
+#[tokio::test]
+async fn a_turn_marker_failure_keeps_its_exit_proof() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = open(&temp);
+    let source = session();
+    let id = source.id;
+    let turn = TurnId::new();
+    store
+        .write(WriteCmd::Batch(vec![
+            WriteCmd::UpsertSession(source),
+            WriteCmd::BeginHistory(id, Some(turn)),
+            WriteCmd::MarkHistoryWriteFailed(id, Some(turn), HistoryWriteFailure::EndRecord),
+            WriteCmd::ConfirmHistoryExit(id, turn),
+            WriteCmd::MarkHistoryWriteFailed(id, Some(turn), HistoryWriteFailure::Transcript),
+        ]))
+        .await
+        .unwrap();
+    assert_eq!(
+        marker_row(&store, id, Some(turn)).await,
+        (None, None, None, true, 1, false)
+    );
+}
+
 #[tokio::test]
 async fn two_unconfirmed_dispatches_keep_both_turn_ids() {
     let temp = tempfile::tempdir().unwrap();
