@@ -170,11 +170,19 @@ async fn call(
 async fn missing_agy_keeps_the_daemon_running_and_the_preset_visible() {
     let home = tempfile::tempdir().unwrap();
     let empty_path = tempfile::tempdir().unwrap();
+    // No host harness counts: claude and codex are off, and an explicit bare
+    // agy skips the fixed install dirs (PATH and HOME are empty too).
+    std::fs::write(
+        home.path().join("config.toml"),
+        "[claude]\nenabled = false\n[codex]\nenabled = false\n[antigravity]\nbinary = \"agy\"\n",
+    )
+    .unwrap();
     let mut daemon = Daemon::start_with(
         home.path(),
         command(home.path())
             .arg("--log-json")
             .env("PATH", empty_path.path())
+            .env("HOME", empty_path.path())
             .env("FLEET_VAULT_KEYS", "ephemeral"),
     )
     .await;
@@ -188,7 +196,7 @@ async fn missing_agy_keeps_the_daemon_running_and_the_preset_visible() {
         let acp = harnesses
             .iter()
             .find(|harness| harness.kind == fleet_core::model::HarnessKind::Acp)
-            .expect("ACP is registered without a config file");
+            .expect("ACP is registered without an [acp] section");
         let antigravity = acp
             .agents
             .iter()
