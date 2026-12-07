@@ -214,6 +214,103 @@ async fn a_proven_turnless_marker_stays_as_it_is_for_a_write_without_an_owner() 
     .await;
 }
 
+/// A proven turnless marker with no write failure, then `write`.
+async fn proven_clean_marker_after(
+    store: &Store,
+    write: impl FnOnce(SessionId, HistoryMarkerOwner) -> WriteCmd,
+) -> SessionId {
+    let source = session();
+    let id = source.id;
+    let open = OperationId::new();
+    let process = HistoryProcess {
+        pid: 123,
+        start_time: 456,
+    };
+    let owner = HistoryMarkerOwner::Opened { open, process };
+    store
+        .write(WriteCmd::Batch(vec![
+            WriteCmd::UpsertSession(source),
+            WriteCmd::BeginTurnlessHistory(id, HistoryMarkerOwner::Opening(open)),
+            WriteCmd::BindTurnlessHistory(id, open, process),
+            WriteCmd::ConfirmTurnlessHistoryExit {
+                session: id,
+                owner: Some(owner),
+                required: true,
+            },
+        ]))
+        .await
+        .unwrap();
+    let clean = marker_row(store, id, None).await;
+    assert!(clean.3 && clean.4 == 0);
+    store.write(write(id, owner)).await.unwrap();
+    id
+}
+
+async fn proven_clean_marker_failure(
+    write: impl FnOnce(SessionId, HistoryMarkerOwner) -> WriteCmd,
+) {
+    let temp = tempfile::tempdir().unwrap();
+    let store = open(&temp);
+    let id = proven_clean_marker_after(&store, write).await;
+    assert_eq!(marker_row(&store, id, None).await.4, 1);
+}
+
+// A proven clean turnless marker records a failure of another owner.
+#[tokio::test]
+async fn a_proven_clean_turnless_marker_records_a_failure_of_another_owner() {
+    proven_clean_marker_failure(|id, _| {
+        WriteCmd::MarkTurnlessHistoryWriteFailed(id, HistoryWriteFailure::Transcript, other_owner())
+    })
+    .await;
+}
+
+// A proven clean turnless marker records a failure of the same owner.
+#[tokio::test]
+async fn a_proven_clean_turnless_marker_records_a_failure_of_the_same_owner() {
+    proven_clean_marker_failure(|id, owner| {
+        WriteCmd::MarkTurnlessHistoryWriteFailed(id, HistoryWriteFailure::Transcript, owner)
+    })
+    .await;
+}
+
+// A proven clean turnless marker records a failure without an owner.
+#[tokio::test]
+async fn a_proven_clean_turnless_marker_records_a_failure_without_an_owner() {
+    proven_clean_marker_failure(|id, _| {
+        WriteCmd::MarkHistoryWriteFailed(id, None, HistoryWriteFailure::Transcript)
+    })
+    .await;
+}
+
+// A failure recorded on a proven clean turnless marker stays through the settle and holds the handoff.
+#[tokio::test]
+async fn a_failure_on_a_proven_clean_turnless_marker_stays_through_the_settle() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = open(&temp);
+    let id = proven_clean_marker_after(&store, |id, _| {
+        WriteCmd::MarkTurnlessHistoryWriteFailed(id, HistoryWriteFailure::Transcript, other_owner())
+    })
+    .await;
+    store.write(WriteCmd::SettleHistory(id)).await.unwrap();
+    let state = store
+        .read(move |conn| {
+            let rows: u32 = conn.query_row(
+                "SELECT count(*) FROM session_history_pending \
+                 WHERE session_id = ?1 AND turn_id IS NULL AND write_failed != 0",
+                [id.as_bytes()],
+                |row| row.get(0),
+            )?;
+            Ok((
+                rows,
+                fleet_store::forks::handoff_history_pending(conn, id)?,
+                fleet_store::forks::handoff_transcript_gap(conn, id)?,
+            ))
+        })
+        .await
+        .unwrap();
+    assert_eq!(state, (1, true, None));
+}
+
 // An unproven turnless marker follows the write.
 #[tokio::test]
 async fn an_unproven_turnless_marker_follows_the_write() {
