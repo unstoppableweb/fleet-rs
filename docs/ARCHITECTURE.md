@@ -7341,7 +7341,7 @@ no longer signals a group after its leader is reaped, and the restart sweep
 no longer signals saved pids (see "Process teardown model" in §4).
 Phase 03 added the model guard. The guard applies and confirms the model
 before every prompt (below). (`[antigravity] binary`,
-default `agy` on `PATH`, then fixed bin dirs; `telemetry`, default `false`). It is a profile on the
+default `agy` on `PATH`, then fixed bin dirs chosen at startup, off when set; `telemetry`, default `false`). It is a profile on the
 generic ACP harness, not a new `HarnessKind`.
 A process-free daemon config test checks that omitting `telemetry` adds
 `--disable-telemetry`.
