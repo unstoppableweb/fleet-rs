@@ -1453,8 +1453,8 @@ async fn cutover_late_turn_end_allows_index_writer() {
         let rig = Rig::new().await;
         let parent = rig.root().await;
         enable_cutover(&rig).await;
-        let agent = "fake:chunks=200,interval_ms=100,fork=0";
-        let child = rig.delegate(parent, agent, &"x".repeat(400)).await;
+        // The provider turn does not end by itself.
+        let child = rig.delegate(parent, "fake:fork=0", "!wait").await;
         let SessionState::Running { turn } = rig.state(child).await else {
             panic!("the delegate must have an active turn");
         };
