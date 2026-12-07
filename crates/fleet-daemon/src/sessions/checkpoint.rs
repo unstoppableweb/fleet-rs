@@ -383,6 +383,17 @@ impl Env {
         if turns.is_empty() && marker.is_none() {
             return Ok(());
         }
+        // The exit proof matches only a stored marker row.
+        if turnless_required
+            && let Some((_, write)) = self
+                .source_uses
+                .unresolved_writes(id)
+                .into_iter()
+                .find(|(turn, _)| turn.is_none())
+        {
+            self.mark_history_write_failed_with_owner(id, None, write.failure, owner)
+                .await;
+        }
         let turns = Arc::new(turns.clone());
         let result = async {
             let proof = self.guard_dispatch_exit(id, &turns, marker.clone()).await?;
@@ -443,18 +454,26 @@ impl Env {
         turns: Arc<HashSet<TurnId>>,
         marker: Option<WriteCmd>,
     ) {
-        loop {
+        for tries in 0u64.. {
             tokio::select! {
                 () = self.deps.shutdown.cancelled() => return,
                 () = tokio::time::sleep(Duration::from_secs(1)) => {}
             }
             let _hold = self.source_uses.invalidate(id).await;
-            if let Ok(proof) = self.guard_dispatch_exit(id, &turns, marker.clone()).await
-                && self.write_dispatch_exit(proof).await.is_ok()
-            {
-                self.source_uses.clear_exit(id);
-                let _ = self.reconcile_cold_dispatch(id, false).await;
-                return;
+            let result = match self.guard_dispatch_exit(id, &turns, marker.clone()).await {
+                Ok(proof) => self.write_dispatch_exit(proof).await,
+                Err(error) => Err(error.into()),
+            };
+            match result {
+                Ok(()) => {
+                    self.source_uses.clear_exit(id);
+                    let _ = self.reconcile_cold_dispatch(id, false).await;
+                    return;
+                }
+                Err(error) if tries % 60 == 0 => {
+                    tracing::warn!(session = %id, %error, "checkpoint exit proof retry failed");
+                }
+                Err(_) => {}
             }
         }
     }
