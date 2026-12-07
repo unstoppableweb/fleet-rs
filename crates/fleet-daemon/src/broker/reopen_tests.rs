@@ -1447,6 +1447,43 @@ async fn a_batch_drains_an_exit_that_arrives_during_local_settlement() {
     .unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cutover_late_turn_end_allows_index_writer() {
+    tokio::time::timeout(WAIT, async {
+        let rig = Rig::new().await;
+        let parent = rig.root().await;
+        enable_cutover(&rig).await;
+        // The provider turn does not end by itself.
+        let child = rig.delegate(parent, "fake:fork=0", "!wait").await;
+        let SessionState::Running { turn } = rig.state(child).await else {
+            panic!("the delegate must have an active turn");
+        };
+        let sink = rig.probe.sink(child);
+        sink.send(HarnessEvent::LocalTurnEnd {
+            turn,
+            outcome: fleet_core::event::TurnOutcome::Interrupted,
+            usage: None,
+        })
+        .await
+        .unwrap();
+        rig.turn_ended(child, turn).await;
+        rig.actor_idle(child).await;
+        // A late turn end reaches the broker while an index writer waits: the writer gets in.
+        let (result, writer) = tokio::sync::oneshot::channel();
+        *rig.inner().turn_end_check.lock() = Some((child, result));
+        sink.emit(fleet_core::EventKind::TurnEnded {
+            turn,
+            outcome: fleet_core::event::TurnOutcome::Completed,
+            usage: None,
+        })
+        .await
+        .unwrap();
+        assert!(writer.await.unwrap(), "the index writer did not get in");
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn cutover_local_end_does_not_release_the_delegate_before_confirmed_stop() {
     use fleet_store::broker_delivery::{GenerationId, GenerationState, generation};

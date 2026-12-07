@@ -245,6 +245,8 @@ pub(crate) struct Inner {
     reopen_load_pause: crate::sessions::TestPause,
     #[cfg(feature = "test-support")]
     notice_claim_gate: tokio::sync::RwLock<()>,
+    #[cfg(feature = "test-support")]
+    turn_end_check: Mutex<Option<(SessionId, oneshot::Sender<bool>)>>,
     #[cfg(test)]
     background_wait_limit: Mutex<std::time::Duration>,
 }
@@ -703,6 +705,8 @@ impl SessionHooks for Hooks {
         };
         if event.parent.is_some() || inner.interest.contains(event.session) {
             let stamp = if inner.delivery.get().is_some() {
+                #[cfg(feature = "test-support")]
+                inner.check_turn_end(event.session);
                 inner.turn_stamp(&event)
             } else {
                 None
@@ -929,6 +933,8 @@ impl Broker {
             reopen_load_pause: crate::sessions::TestPause::default(),
             #[cfg(feature = "test-support")]
             notice_claim_gate: tokio::sync::RwLock::default(),
+            #[cfg(feature = "test-support")]
+            turn_end_check: Mutex::default(),
             #[cfg(test)]
             background_wait_limit: Mutex::new(settle::BACKGROUND_WAIT_LIMIT),
         });

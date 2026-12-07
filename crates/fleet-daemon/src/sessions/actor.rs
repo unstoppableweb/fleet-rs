@@ -9420,10 +9420,11 @@ impl Actor {
             if let Some(owned) = owned
                 && let Some(hooks) = self.env.hooks()
             {
+                let parent = self.live.row.lock().parent;
                 hooks.turn_ended(TurnEnd {
                     session: self.id,
                     endpoint,
-                    parent: self.live.row.lock().parent,
+                    parent,
                     turn,
                     outcome,
                     source,
