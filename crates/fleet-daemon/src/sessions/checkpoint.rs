@@ -414,6 +414,8 @@ impl Env {
                     Ok(()) => break,
                     Err(error) if tries == 1 => {
                         tracing::warn!(session = %id, %error, "turnless exit proof was not saved");
+                        let (env, marker) = (Arc::clone(self), marker.clone());
+                        tokio::spawn(async move { env.retry_turnless_exit(id, marker).await });
                     }
                     Err(_) => {
                         #[cfg(feature = "test-support")]
@@ -473,6 +475,24 @@ impl Env {
                     tracing::warn!(session = %id, %error, "checkpoint exit proof retry failed");
                 }
                 Err(_) => {}
+            }
+        }
+    }
+
+    // The marker proof retry stops on a refusal.
+    async fn retry_turnless_exit(&self, id: SessionId, marker: WriteCmd) {
+        for tries in 0u64.. {
+            tokio::select! {
+                () = self.deps.shutdown.cancelled() => return,
+                () = tokio::time::sleep(Duration::from_secs(1)) => {}
+            }
+            let write = tokio::time::timeout(RECONCILE_LIMIT, self.store().write(marker.clone()));
+            match write.await {
+                Ok(Ok(_) | Err(StoreError::Refused(_))) => return,
+                Ok(Err(error)) if tries % 60 == 0 => {
+                    tracing::warn!(session = %id, %error, "turnless exit proof retry failed");
+                }
+                _ => {}
             }
         }
     }
