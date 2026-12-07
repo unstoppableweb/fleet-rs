@@ -675,6 +675,8 @@ struct HoldInfo {
 #[derive(Default)]
 pub(super) struct Index {
     map: RwLock<HashMap<SessionId, Slot>>,
+    /// Successful claims per session; the count outlives the slot so a released claim stays seen.
+    claims: Mutex<HashMap<SessionId, u64>>,
     #[cfg(feature = "test-support")]
     close_choice_check: Mutex<Option<(SessionId, oneshot::Sender<bool>)>>,
     holds: Mutex<HashMap<u64, HoldInfo>>,
@@ -749,9 +751,18 @@ impl Index {
             Entry::Vacant(e) => {
                 let generation = Generation(Arc::new(()));
                 e.insert(Slot::Opening(generation.clone()));
+                *self.claims.lock().entry(id).or_default() += 1;
                 Ok(generation)
             }
         }
+    }
+
+    pub(super) fn claims(&self, id: SessionId) -> Option<u64> {
+        self.claims.lock().get(&id).copied()
+    }
+
+    pub(super) fn forget_claims(&self, id: SessionId) {
+        self.claims.lock().remove(&id);
     }
 
     pub(super) fn release_opening(&self, id: SessionId, generation: &Generation) {

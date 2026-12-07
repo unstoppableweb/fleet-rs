@@ -12,10 +12,12 @@ use fleet_store::{
 };
 
 use super::env::Env;
-use super::index::{Generation, Slot};
 use crate::error::{ServiceError, ServiceResult};
 
 const RECONCILE_LIMIT: Duration = Duration::from_secs(5);
+// The turn step uses at most four RECONCILE_LIMIT waits; the marker attempts fit the park deadline.
+const MARKER_BUDGET: Duration = Duration::from_secs(20);
+const PROOF_TIMEOUT: &str = "session close: checkpoint exit proof write timed out";
 
 const NO_EXIT_PROOF: &str =
     "process exit not confirmed; the local person can preview dispatch repair";
@@ -374,6 +376,7 @@ impl Env {
         owner: Option<HistoryMarkerOwner>,
         turnless_required: bool,
     ) -> ServiceResult<()> {
+        let started = tokio::time::Instant::now();
         let marker = owner.map(|owner| WriteCmd::ConfirmTurnlessHistoryExit {
             session: id,
             owner: Some(owner),
@@ -413,8 +416,9 @@ impl Env {
             ));
         }
         if let Some(marker) = marker {
-            let mut transient = false;
-            for tries in 0..2 {
+            let mut transient = true;
+            marked = Err(ServiceError::unavailable(PROOF_TIMEOUT));
+            for tries in 0..marker_inline_tries(started.elapsed()) {
                 (marked, transient) = self.write_exit_proof(marker.clone()).await;
                 match &marked {
                     Ok(()) => break,
@@ -428,18 +432,11 @@ impl Env {
                 }
             }
             if marked.is_err() && transient {
-                let (env, slot) = (Arc::clone(self), self.slot_generation(id));
-                tokio::spawn(async move { env.retry_turnless_exit(id, marker, slot).await });
+                let (env, claims) = (Arc::clone(self), self.index.claims(id));
+                tokio::spawn(async move { env.retry_turnless_exit(id, marker, claims).await });
             }
         }
         result.and(marked)
-    }
-
-    fn slot_generation(&self, id: SessionId) -> Option<Generation> {
-        match self.index.get(id)? {
-            Slot::Live(live) => Some(live.generation.clone()),
-            Slot::Opening(generation) => Some(generation),
-        }
     }
 
     async fn guard_dispatch_exit(
@@ -494,17 +491,14 @@ impl Env {
         }
     }
 
-    // The marker proof retry stops on success, on a lasting store error and at a new session slot.
-    async fn retry_turnless_exit(&self, id: SessionId, marker: WriteCmd, slot: Option<Generation>) {
+    // The marker proof retry stops on success, on a lasting store error and at a new session claim.
+    async fn retry_turnless_exit(&self, id: SessionId, marker: WriteCmd, claims: Option<u64>) {
         for tries in 0..600 {
             tokio::select! {
                 () = self.deps.shutdown.cancelled() => return,
                 () = tokio::time::sleep(Duration::from_secs(1)) => {}
             }
-            if self
-                .slot_generation(id)
-                .is_some_and(|now| Some(now) != slot)
-            {
+            if self.index.claims(id) != claims {
                 return;
             }
             match self.write_exit_proof(marker.clone()).await {
@@ -526,13 +520,9 @@ impl Env {
     async fn write_exit_proof(&self, proof: WriteCmd) -> (ServiceResult<()>, bool) {
         let Ok(write) = tokio::time::timeout(RECONCILE_LIMIT, self.store().write(proof)).await
         else {
-            let error = "session close: checkpoint exit proof write timed out";
-            return (Err(ServiceError::unavailable(error)), true);
+            return (Err(ServiceError::unavailable(PROOF_TIMEOUT)), true);
         };
-        let transient = matches!(
-            write,
-            Err(StoreError::Sqlite(_) | StoreError::Full | StoreError::Io(_))
-        );
+        let transient = write.as_ref().is_err_and(transient_store_error);
         (write.map(drop).map_err(Into::into), transient)
     }
 
@@ -710,6 +700,19 @@ impl Env {
         self.source_uses.clear_dispatch_block(id, turn);
         Ok(())
     }
+}
+
+// A store error that a later attempt of the same write can pass.
+pub(super) fn transient_store_error(error: &StoreError) -> bool {
+    matches!(
+        error,
+        StoreError::Sqlite(_) | StoreError::DiskFull(_) | StoreError::CommitFailed(_)
+    )
+}
+
+// The inline marker proof attempts start only inside the close time budget.
+pub(super) fn marker_inline_tries(elapsed: Duration) -> u8 {
+    if elapsed < MARKER_BUDGET { 2 } else { 0 }
 }
 
 fn revision_timeout() -> StoreError {

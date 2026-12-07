@@ -358,6 +358,7 @@ impl ForkAttempt {
             ])).await {
                 tracing::warn!(session = %self.child, %error, "could not discard the fork reservation");
             }
+            env.index.forget_claims(self.child);
         }).await;
         if cleaned.is_err() {
             tracing::warn!(session = %self.child, "fork cleanup did not finish");
@@ -614,6 +615,7 @@ pub(super) async fn confirm_discarded_fork(
             WriteCmd::DeleteSession(child),
         ]))
         .await?;
+    env.index.forget_claims(child);
     Ok(())
 }
 
@@ -985,6 +987,7 @@ impl Env {
                             ));
                         }
                         env.store().write(WriteCmd::DeleteSession(child)).await?;
+                        env.index.forget_claims(child);
                         if reservation.source.harness.kind != HarnessKind::Claude
                             || !previous_children_gone
                         {
