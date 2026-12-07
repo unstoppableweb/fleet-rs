@@ -2446,9 +2446,17 @@ async fn exit_proof_retries_a_marker_after_the_store_recovers() {
         }
     })
     .await;
+    let turn_proof = env
+        .store()
+        .read(move |conn| {
+            Ok(forks::pending_dispatch(conn, id)?
+                .map(|pending| (pending.turn, pending.process_exited)))
+        })
+        .await
+        .unwrap();
     assert_eq!(
-        (closed.is_ok(), sent, proven.ok()),
-        (false, true, Some((true, Some(8))))
+        (closed.is_ok(), sent, proven.ok(), turn_proof),
+        (false, true, Some((true, Some(8))), Some((turn, true)))
     );
 }
 
@@ -2494,6 +2502,29 @@ async fn marker_proof_retry_keeps_its_own_session_slot() {
     assert_eq!((claimed, closed.is_ok(), proven), (true, false, true));
 }
 
+// A marker proof retry stops after a claim and release of the session slot.
+#[tokio::test]
+async fn marker_proof_retry_stops_after_a_released_claim() {
+    let (rig, id, owner) = marker_proof_rig(8).await;
+    let env = &rig.kernel.sessions.env;
+    let sqlite = reject_marker_proof(&rig, TRANSIENT);
+    let no_turns = std::collections::HashSet::new();
+    let closed = timeout(
+        WAIT,
+        env.record_dispatch_exit(id, &no_turns, Some(owner), true),
+    )
+    .await
+    .unwrap();
+    let generation = env.index.try_claim(id).unwrap();
+    env.index.release_opening(id, &generation);
+    sqlite
+        .execute_batch("DROP TRIGGER reject_marker_proof")
+        .unwrap();
+    let released = env.index.get(id).is_none();
+    let proven = marker_proven_within(env, id, Duration::from_secs(2)).await;
+    assert_eq!((closed.is_ok(), released, proven), (false, true, false));
+}
+
 // A marker proof that fails with a lasting store error starts no retry.
 #[tokio::test]
 async fn marker_proof_with_a_lasting_store_error_starts_no_retry() {
@@ -2512,6 +2543,44 @@ async fn marker_proof_with_a_lasting_store_error_starts_no_retry() {
         .unwrap();
     let proven = marker_proven_within(env, id, Duration::from_secs(2)).await;
     assert_eq!((closed.is_ok(), proven), (false, false));
+}
+
+// Only SQLite, full-disk and commit errors are transient for an exit proof write.
+#[test]
+fn exit_proof_transient_store_errors() {
+    use fleet_store::StoreError;
+    let text = || String::from("synthetic");
+    let errors = [
+        StoreError::Sqlite(rusqlite::Error::InvalidQuery),
+        StoreError::DiskFull(text()),
+        StoreError::CommitFailed(text()),
+        StoreError::Full,
+        StoreError::Io(std::io::Error::other("synthetic")),
+        StoreError::Closed,
+        StoreError::Refused(text()),
+        StoreError::Constraint(text()),
+        StoreError::NotFound(text()),
+        StoreError::Serde(text()),
+        StoreError::SchemaTooOld,
+    ];
+    let transient = errors
+        .iter()
+        .map(crate::sessions::checkpoint::transient_store_error)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        transient,
+        [
+            true, true, true, false, false, false, false, false, false, false, false
+        ]
+    );
+}
+
+// The inline marker proof attempts run only inside the close time budget.
+#[test]
+fn marker_inline_tries_follow_the_close_budget() {
+    let tries = [0, 19_999, 20_000, 40_000]
+        .map(|ms| crate::sessions::checkpoint::marker_inline_tries(Duration::from_millis(ms)));
+    assert_eq!(tries, [2, 2, 0, 0]);
 }
 
 // A trigger error that the store reports as a plain SQLite error.

@@ -5195,7 +5195,30 @@ async fn park_with_a_refused_turnless_exit_proof(drop_before_exit: bool) -> Opti
     sqlite.busy_timeout(WAIT).unwrap();
     reject_reopen_marker(&sqlite);
     sqlite.execute_batch("CREATE TRIGGER reject_native_end BEFORE UPDATE ON turns WHEN NEW.ended_at IS NOT NULL BEGIN SELECT RAISE(ABORT, 'synthetic end write failure'); END;").unwrap();
-    rig.turn(id, "own a turn before the park").await.unwrap();
+    let (ended, release_end) = sessions.turn_idle_pause().arm(id);
+    let (owned, failed) = tokio::join!(rig.turn(id, "own a turn before the park"), async {
+        tokio::time::timeout(WAIT, ended).await.unwrap().unwrap();
+        let failed = rig.kernel.deps.store.read(move |conn| {
+            let pending = fleet_store::forks::pending_dispatch(conn, id)?.unwrap();
+            Ok((
+                pending.turn,
+                pending.process_exited,
+                conn.query_row(
+                    "SELECT write_failed FROM session_history_pending WHERE session_id = ?1 AND turn_id = ?2",
+                    rusqlite::params![id.as_bytes(), pending.turn.as_bytes()],
+                    |row| row.get::<_, u32>(0),
+                )?,
+            ))
+        });
+        let failed = failed.await.unwrap();
+        release_end.send(()).unwrap();
+        failed
+    });
+    let owned = owned.unwrap();
+    assert!(
+        failed.0 == owned && !failed.1 && failed.2 != 0,
+        "{failed:?}"
+    );
     rig.log
         .confirmed_history_exit
         .store(true, Ordering::Release);
