@@ -4111,22 +4111,27 @@ async fn explicit_mcp_servers_survive_the_ambient_cleanup() {
 
 // ---- plugin capability transition -------------------------------------------
 
+const TRANSITION_SOURCE_ID: &str = "00000000-0000-4000-8000-000000000001";
+
 /// A scripted `CODEX_HOME` holding the rollout of `thread`.
 fn codex_home_with_rollout(thread: &str, lines: &[Value]) -> tempfile::TempDir {
     let home = tempfile::tempdir().unwrap();
-    let day = home.path().join("sessions/2026/11/02");
-    std::fs::create_dir_all(&day).unwrap();
+    write_rollout(&home.path().join("sessions/2026/11/02"), thread, lines);
+    home
+}
+
+fn write_rollout(dir: &std::path::Path, thread: &str, lines: &[Value]) {
+    std::fs::create_dir_all(dir).unwrap();
     let mut text = String::new();
     for line in lines {
         text.push_str(&line.to_string());
         text.push('\n');
     }
     std::fs::write(
-        day.join(format!("rollout-2026-11-02T10-00-00-{thread}.jsonl")),
+        dir.join(format!("rollout-2026-11-02T10-00-00-{thread}.jsonl")),
         text,
     )
     .unwrap();
-    home
 }
 
 fn record(kind: &str, payload: Value) -> Value {
@@ -4141,7 +4146,7 @@ fn message(role: &str, text: &str) -> Value {
 
 fn old_rollout() -> Vec<Value> {
     vec![
-        record("session_meta", json!({"id": "th-old"})),
+        record("session_meta", json!({"id": TRANSITION_SOURCE_ID})),
         record("response_item", message("developer", "base instructions")),
         record(
             "response_item",
@@ -4169,7 +4174,7 @@ fn transition_spec() -> SessionSpec {
     s.plugin_roots = vec!["/store/roots/abc123".into()];
     s.plugin_fingerprint = Some("fp-new".to_owned());
     s.resume = Some(NativeRef {
-        id: Some("th-old".to_owned()),
+        id: Some(TRANSITION_SOURCE_ID.to_owned()),
         extra: json!({"plugins": "fp-old"}),
     });
     s
@@ -4193,7 +4198,7 @@ fn ferric_failure_refuses_codex_transition_after_history_wait() {
         .build()
         .unwrap();
     runtime.block_on(async {
-        let home = codex_home_with_rollout("th-old", &old_rollout());
+        let home = codex_home_with_rollout(TRANSITION_SOURCE_ID, &old_rollout());
         let mut rig = rig(home_config(home.path()));
         let (release, hold) = std::sync::mpsc::channel();
         let gate = tokio::task::spawn_blocking(move || hold.recv_timeout(Duration::from_secs(5)));
@@ -4224,7 +4229,7 @@ fn transition_fork_spec() -> SessionSpec {
 
 #[tokio::test]
 async fn fork_transition_records_the_child_before_injecting_history() {
-    let home = codex_home_with_rollout("th-old", &old_rollout());
+    let home = codex_home_with_rollout(TRANSITION_SOURCE_ID, &old_rollout());
     let mut rig = rig(home_config(home.path()));
     let (mut sink, _events) = channel(16);
     let (recorded, mut record) = mpsc::channel(1);
@@ -4265,7 +4270,7 @@ async fn fork_transition_records_the_child_before_injecting_history() {
 
 #[tokio::test]
 async fn fork_transition_archives_a_late_thread_start_reply() {
-    let home = codex_home_with_rollout("th-old", &old_rollout());
+    let home = codex_home_with_rollout(TRANSITION_SOURCE_ID, &old_rollout());
     let mut rig = rig(home_config(home.path()));
     let (mut sink, _events) = channel(16);
     let (recorded, mut record) = mpsc::channel(1);
@@ -4312,7 +4317,7 @@ async fn fork_transition_archives_a_late_thread_start_reply() {
 
 #[tokio::test]
 async fn a_changed_selection_starts_a_new_thread_and_replays_the_conversation() {
-    let home = codex_home_with_rollout("th-old", &old_rollout());
+    let home = codex_home_with_rollout(TRANSITION_SOURCE_ID, &old_rollout());
     let mut rig = rig(home_config(home.path()));
     let (sink, mut events) = channel(64);
     let driver = rig.driver.clone();
@@ -4346,7 +4351,10 @@ async fn a_changed_selection_starts_a_new_thread_and_replays_the_conversation() 
 
     // 3. The old thread is released.
     let unsubscribe = server.expect("thread/unsubscribe").await;
-    assert_eq!(unsubscribe["params"], json!({"threadId": "th-old"}));
+    assert_eq!(
+        unsubscribe["params"],
+        json!({"threadId": TRANSITION_SOURCE_ID})
+    );
     server.reply(&unsubscribe, json!({})).await;
 
     let session = open.await.unwrap().unwrap();
@@ -4379,9 +4387,9 @@ async fn a_changed_selection_starts_a_new_thread_and_replays_the_conversation() 
 #[tokio::test]
 async fn a_conversation_that_never_ran_just_gets_a_fresh_thread() {
     let home = codex_home_with_rollout(
-        "th-old",
+        TRANSITION_SOURCE_ID,
         &[
-            record("session_meta", json!({"id": "th-old"})),
+            record("session_meta", json!({"id": TRANSITION_SOURCE_ID})),
             record("response_item", message("developer", "prefix only")),
         ],
     );
@@ -4401,7 +4409,7 @@ async fn a_conversation_that_never_ran_just_gets_a_fresh_thread() {
 
 #[tokio::test]
 async fn a_failed_replay_drops_the_new_thread_and_leaves_the_old_one_alone() {
-    let home = codex_home_with_rollout("th-old", &old_rollout());
+    let home = codex_home_with_rollout(TRANSITION_SOURCE_ID, &old_rollout());
     let mut rig = rig(home_config(home.path()));
     let (sink, _events) = channel(16);
     let driver = rig.driver.clone();
@@ -4458,11 +4466,11 @@ async fn an_unchanged_selection_resumes_in_place_and_keeps_its_marker() {
     let read = server.expect("config/read").await;
     server.reply(&read, json!({"config": {}})).await;
     let resume = server.expect("thread/resume").await;
-    assert_eq!(resume["params"]["threadId"], "th-old");
+    assert_eq!(resume["params"]["threadId"], TRANSITION_SOURCE_ID);
     assert_eq!(resume["params"]["config"]["features.plugins"], true);
     assert!(resume["params"].get("selectedCapabilityRoots").is_none());
     server
-        .reply(&resume, json!({"thread": {"id": "th-old"}}))
+        .reply(&resume, json!({"thread": {"id": TRANSITION_SOURCE_ID}}))
         .await;
     let session = open.await.unwrap().unwrap();
     assert_eq!(session.native_ref().extra, json!({"plugins": "fp-old"}));
@@ -5646,11 +5654,35 @@ async fn codex_thread_compaction_legacy_refusal_needs_no_actor_or_writer_permit(
 
 #[tokio::test]
 async fn a_changed_selection_replays_history_from_the_spawned_server_home() {
-    let home = codex_home_with_rollout("th-old", &old_rollout());
+    let home = codex_home_with_rollout(TRANSITION_SOURCE_ID, &old_rollout());
+    assert_changed_selection_replays_history(home.path(), crate::transition::MAX_SCANNED_ENTRIES)
+        .await;
+}
+
+#[tokio::test]
+async fn changed_selection_replays_archived_history_after_sessions_limit() {
+    let home = tempfile::tempdir().unwrap();
+    let sessions = home.path().join("sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    for index in 0..5 {
+        std::fs::write(sessions.join(format!("entry-{index}")), "").unwrap();
+    }
+    write_rollout(
+        &home.path().join("archived_sessions"),
+        TRANSITION_SOURCE_ID,
+        &old_rollout(),
+    );
+    assert_changed_selection_replays_history(home.path(), 4).await;
+}
+
+async fn assert_changed_selection_replays_history(
+    home: &std::path::Path,
+    rollout_entry_budget: usize,
+) {
     let selection_home = tempfile::tempdir().unwrap();
     let mut rig = rig(home_config(selection_home.path()));
-    *rig.connector.home_reply.lock() =
-        HomeReply::Explicit(home.path().to_string_lossy().into_owned());
+    rig.driver.rollout_entry_budget = rollout_entry_budget;
+    *rig.connector.home_reply.lock() = HomeReply::Explicit(home.to_string_lossy().into_owned());
     let (sink, mut events) = channel(64);
     let driver = rig.driver.clone();
     let mut open = tokio::spawn(async move { driver.open(transition_spec(), sink).await });
@@ -5686,7 +5718,10 @@ async fn a_changed_selection_replays_history_from_the_spawned_server_home() {
 
     // 3. The old thread is released.
     let unsubscribe = server.expect("thread/unsubscribe").await;
-    assert_eq!(unsubscribe["params"], json!({"threadId": "th-old"}));
+    assert_eq!(
+        unsubscribe["params"],
+        json!({"threadId": TRANSITION_SOURCE_ID})
+    );
     server.reply(&unsubscribe, json!({})).await;
 
     let session = open.await.unwrap().unwrap();
@@ -5717,7 +5752,7 @@ async fn a_changed_selection_replays_history_from_the_spawned_server_home() {
 }
 
 async fn assert_transition_rejects_home_reply(reply: HomeReply) {
-    let home = codex_home_with_rollout("th-old", &old_rollout());
+    let home = codex_home_with_rollout(TRANSITION_SOURCE_ID, &old_rollout());
     let mut rig = rig(home_config(home.path()));
     *rig.connector.home_reply.lock() = reply;
     let (sink, _events) = channel(16);

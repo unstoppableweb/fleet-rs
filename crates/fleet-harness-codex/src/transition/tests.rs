@@ -214,22 +214,38 @@ fn rollouts_are_found_in_sessions_and_the_archive_but_not_by_traversal() {
     let home = tempfile::tempdir().unwrap();
     let day = home.path().join("sessions/2026/11/02");
     std::fs::create_dir_all(&day).unwrap();
-    let live = day.join("rollout-2026-11-02T10-00-00-th-live.jsonl");
+    let live = day.join(format!("rollout-2026-11-02T10-00-00-{ROLLOUT_V4_ID}.jsonl"));
     std::fs::write(&live, "").unwrap();
-    std::fs::create_dir_all(home.path().join("archived_sessions")).unwrap();
-    let archived = home
-        .path()
-        .join("archived_sessions/rollout-2026-10-01T10-00-00-th-old.jsonl");
+    let archive = home.path().join("archived_sessions");
+    std::fs::create_dir_all(&archive).unwrap();
+    let archived_id = "00000000-0000-4000-8000-000000000002";
+    let archived = archive.join(format!("rollout-2026-11-02T10-00-00-{archived_id}.jsonl"));
     std::fs::write(&archived, "").unwrap();
-    std::fs::write(day.join("rollout-2026-11-02T11-00-00-th-other.jsonl"), "").unwrap();
+    let uppercase = "00000000-0000-4000-8000-00000000000A";
+    std::fs::write(
+        archive.join(format!("rollout-2026-11-02T10-00-00-{uppercase}.jsonl")),
+        "",
+    )
+    .unwrap();
 
-    assert_eq!(find_rollout(home.path(), "th-live"), Some(live));
-    assert_eq!(find_rollout(home.path(), "th-old"), Some(archived));
-    assert_eq!(find_rollout(home.path(), "th-missing"), None);
-    // A suffix of another id is not that id.
-    assert_eq!(find_rollout(home.path(), "live"), None);
-    assert_eq!(find_rollout(home.path(), "../th-live"), None);
-    assert_eq!(find_rollout(home.path(), ""), None);
+    assert_eq!(
+        find_rollout(home.path(), ROLLOUT_V4_ID, 4),
+        RolloutLookup::Found(live)
+    );
+    assert_eq!(
+        find_rollout(home.path(), archived_id, 4),
+        RolloutLookup::Found(archived)
+    );
+    assert_eq!(
+        find_rollout(home.path(), ROLLOUT_V7_ID, 4),
+        RolloutLookup::NotFound
+    );
+    for invalid in ["../th-live", "", "000000000001", uppercase] {
+        assert_eq!(
+            find_rollout(home.path(), invalid, 4),
+            RolloutLookup::InvalidId
+        );
+    }
 }
 
 #[test]
@@ -241,15 +257,164 @@ fn newest_rollout_directories_are_searched_first() {
     }
     // Same thread id in two places cannot happen for real; this only pins
     // the order of the walk.
-    let old = home
-        .path()
-        .join("sessions/2026/01/01/rollout-2026-01-01T00-00-00-dup.jsonl");
-    let new = home
-        .path()
-        .join("sessions/2026/11/02/rollout-2026-11-02T00-00-00-dup.jsonl");
+    let old = home.path().join(format!(
+        "sessions/2026/01/01/rollout-2026-01-01T00-00-00-{ROLLOUT_V4_ID}.jsonl"
+    ));
+    let new = home.path().join(format!(
+        "sessions/2026/11/02/rollout-2026-11-02T00-00-00-{ROLLOUT_V4_ID}.jsonl"
+    ));
     std::fs::write(&old, "").unwrap();
     std::fs::write(&new, "").unwrap();
-    assert_eq!(find_rollout(home.path(), "dup"), Some(new));
+    assert_eq!(
+        find_rollout(home.path(), ROLLOUT_V4_ID, 5),
+        RolloutLookup::Found(new)
+    );
+}
+
+const ROLLOUT_V7_ID: &str = "00000000-0000-7000-8000-000000000001";
+const ROLLOUT_V4_ID: &str = "00000000-0000-4000-8000-000000000001";
+
+fn exact_archive_path(home: &Path) -> PathBuf {
+    let time = "1970-01-01T00:00:00Z".parse::<jiff::Timestamp>().unwrap();
+    let local = time.to_zoned(jiff::tz::TimeZone::system());
+    let stamp = local.strftime("%Y-%m-%dT%H-%M-%S");
+    home.join(format!(
+        "archived_sessions/rollout-{stamp}-{ROLLOUT_V7_ID}.jsonl"
+    ))
+}
+
+fn write_session_entries(home: &Path, count: usize) {
+    let sessions = home.join("sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    for index in 0..count {
+        std::fs::write(sessions.join(format!("entry-{index}")), "").unwrap();
+    }
+}
+
+#[test]
+fn rollout_lookup_checks_exact_archive_path_before_walk() {
+    let home = tempfile::tempdir().unwrap();
+    write_session_entries(home.path(), 5);
+    let exact = exact_archive_path(home.path());
+    std::fs::create_dir_all(exact.parent().unwrap()).unwrap();
+    std::fs::write(&exact, "").unwrap();
+
+    assert_eq!(
+        find_rollout(home.path(), ROLLOUT_V7_ID, 4),
+        RolloutLookup::Found(exact.clone())
+    );
+    assert_eq!(
+        find_rollout(home.path(), ROLLOUT_V7_ID, 0),
+        RolloutLookup::Found(exact)
+    );
+}
+
+#[test]
+fn rollout_lookup_distinguishes_limit_from_complete_search() {
+    let complete = tempfile::tempdir().unwrap();
+    let limited = tempfile::tempdir().unwrap();
+    write_session_entries(complete.path(), 4);
+    write_session_entries(limited.path(), 5);
+
+    assert_eq!(
+        find_rollout(complete.path(), ROLLOUT_V4_ID, 4),
+        RolloutLookup::NotFound
+    );
+    assert_eq!(
+        find_rollout(limited.path(), ROLLOUT_V4_ID, 4),
+        RolloutLookup::LimitReached("sessions")
+    );
+
+    let archive_limit = tempfile::tempdir().unwrap();
+    let archive = archive_limit.path().join("archived_sessions");
+    std::fs::create_dir_all(&archive).unwrap();
+    std::fs::write(archive.join("entry-0"), "").unwrap();
+    assert_eq!(
+        find_rollout(archive_limit.path(), ROLLOUT_V4_ID, 0),
+        RolloutLookup::LimitReached("archived_sessions")
+    );
+
+    let unreadable = tempfile::tempdir().unwrap();
+    std::fs::write(unreadable.path().join("sessions"), "").unwrap();
+    assert_eq!(
+        find_rollout(unreadable.path(), ROLLOUT_V4_ID, 4),
+        RolloutLookup::Unreadable("sessions")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn rollout_lookup_rejects_symlink_files_and_roots() {
+    let home = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let target = exact_archive_path(outside.path());
+    std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+    std::fs::write(&target, "").unwrap();
+    let exact = exact_archive_path(home.path());
+    std::fs::create_dir_all(exact.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&target, &exact).unwrap();
+    assert_eq!(
+        find_rollout(home.path(), ROLLOUT_V7_ID, 4),
+        RolloutLookup::NotFound
+    );
+    assert_eq!(
+        find_rollout(home.path(), ROLLOUT_V7_ID, 0),
+        RolloutLookup::LimitReached("archived_sessions")
+    );
+
+    let linked_root = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(
+        target.parent().unwrap(),
+        linked_root.path().join("archived_sessions"),
+    )
+    .unwrap();
+    assert_eq!(
+        find_rollout(linked_root.path(), ROLLOUT_V7_ID, 4),
+        RolloutLookup::NotFound
+    );
+
+    let time = "1970-01-01T00:00:00Z".parse::<jiff::Timestamp>().unwrap();
+    let local = time.to_zoned(jiff::tz::TimeZone::system());
+    let day = home
+        .path()
+        .join("sessions")
+        .join(local.strftime("%Y/%m/%d").to_string());
+    std::fs::create_dir_all(day.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(target.parent().unwrap(), day).unwrap();
+    assert_eq!(
+        find_rollout(home.path(), ROLLOUT_V7_ID, 4),
+        RolloutLookup::NotFound
+    );
+}
+
+#[test]
+fn rollout_lookup_walks_after_timestamp_mismatch() {
+    let home = tempfile::tempdir().unwrap();
+    write_session_entries(home.path(), 4);
+    let archive = home.path().join("archived_sessions");
+    std::fs::create_dir_all(&archive).unwrap();
+    let mismatch = archive.join(format!("rollout-2026-11-02T10-00-00-{ROLLOUT_V7_ID}.jsonl"));
+    std::fs::write(&mismatch, "").unwrap();
+
+    assert_eq!(
+        find_rollout(home.path(), ROLLOUT_V7_ID, 4),
+        RolloutLookup::Found(mismatch)
+    );
+}
+
+#[test]
+fn rollout_lookup_counts_entries_per_root() {
+    let home = tempfile::tempdir().unwrap();
+    write_session_entries(home.path(), 5);
+    let archive = home.path().join("archived_sessions");
+    std::fs::create_dir_all(&archive).unwrap();
+    let archived = archive.join(format!("rollout-2026-11-02T10-00-00-{ROLLOUT_V4_ID}.jsonl"));
+    std::fs::write(&archived, "").unwrap();
+
+    assert_eq!(
+        find_rollout(home.path(), ROLLOUT_V4_ID, 1),
+        RolloutLookup::Found(archived)
+    );
 }
 
 #[test]
