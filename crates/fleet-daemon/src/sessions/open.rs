@@ -547,7 +547,7 @@ async fn open_session_inner(
             emitter,
             on_failure,
             Some(SessionState::Starting),
-            error,
+            error.not_sent(),
         )
         .await;
     }
@@ -930,7 +930,12 @@ async fn open_session_inner(
                         | HarnessError::Busy
                         | HarnessError::AuthorityChanged
                 );
-            let provider_refusal = guarded_agent_reopen && matches!(e, HarnessError::Auth(_));
+            let provider_refusal = !is_new
+                && open_guard.is_some()
+                && origin == OpenOrigin::Agent
+                && (matches!(e, HarnessError::Auth(_))
+                    || matches!(&e, HarnessError::RestoreRefused(source)
+                        if matches!(source.as_ref(), HarnessError::Auth(_))));
             let mut error = ServiceError::from(e);
             if provider_refusal {
                 error = error.unsent(UnsentCause::WakeOpenRefused);

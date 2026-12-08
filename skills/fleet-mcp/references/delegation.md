@@ -215,8 +215,9 @@ stays readable.
 never the reply. `delivery`: `started_turn`, `steered`, `queued` (behind its current turn)
 or `held_until_next_turn`. A peer message wakes an eligible parked top-level session by default.
 With `wake: false`, or when the recipient is a parked delegate, the tool holds the message
-for the recipient’s next turn. If a wake for that recipient is already in progress, the tool
-holds the message and explains why in `note`. For a definite unsent refusal unrelated to
+for the recipient’s next turn. If a wake is in progress and the recipient still shows as
+parked, the tool holds the message and gives the reason in `note`. If the recipient shows as
+starting, the tool can return `queued` without a `note`. For a definite unsent refusal unrelated to
 policy, the tool can hold the message for an eligible parked recipient. The `note` gives the
 error code. The tool returns an error and holds nothing if the recipient is stopped, failed,
 or removed, if authority or launch policy blocks the request, or if the outcome is unknown.

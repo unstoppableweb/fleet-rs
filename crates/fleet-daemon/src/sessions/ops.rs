@@ -1070,12 +1070,12 @@ impl Env {
         plan.riders.extend(prepared.riders);
         let turn = plan.turn.unwrap_or_default();
         // The daemon checks sender authority before each launch attempt and again at dispatch.
-        // A chosen model keeps its own check before the actor (`open_session`).
-        let chosen = session.model_hold.as_ref().is_some_and(|hold| hold.chosen);
+        // The first open for a chosen model uses the check in `open_session`.
+        // The retry uses this sender authority check.
         let launch = plan
             .guard
             .clone()
-            .filter(|_| plan.explicit && reopening.is_none() && !chosen);
+            .filter(|_| plan.explicit && reopening.is_none());
         let first = FirstTurnSpec {
             initial_copies,
             turn,
@@ -1137,8 +1137,11 @@ impl Env {
     ) -> ServiceResult<Arc<Live>> {
         // Boxed: an open (with a handoff's preparation) would otherwise size
         // the future of every request that may resume a session.
+        let first_guard = reopen_guard.filter(|_| {
+            first.is_none() || !session.model_hold.as_ref().is_some_and(|hold| hold.chosen)
+        });
         let opened =
-            Box::pin(self.open_cold_once(claim, session, first, request, reopen_guard)).await?;
+            Box::pin(self.open_cold_once(claim, session, first, request, first_guard)).await?;
         let opened = self
             .reopen_first_turn(opened, request, reopen_guard)
             .await?;
