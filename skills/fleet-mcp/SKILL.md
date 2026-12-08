@@ -844,10 +844,14 @@ on disk only; a pasted upload is refused. It returns the record: `id` (`sch_...`
 `due_at` (ms since the epoch), `revision`.
 States: `pending`, then `sending`, then `sent` (with `turn`), `failed` (with `error.code`,
 for example `state_mismatch`), `outcome_unknown` or `cancelled`. A send that came due while fleetd was down is
-sent once at start. A send due while its session is starting or resuming, or is getting
-another scheduled send, waits up to 2 minutes; while the session runs a turn, a send without
-`steer` waits too, and a `steer` send goes into the running turn. It then checks `if_state`
-against the state it is delivered in. One that
+sent once at start. Fleet waits for the session to start, resume, or complete another
+scheduled send, up to the settling deadline. Without `steer`, Fleet waits until the running
+turn ends, with no limit. Fleet retries a send without `steer` if the harness refuses it as busy.
+With `steer`, the send joins the running turn. Fleet checks `if_state` at delivery.
+A send whose session is deleted fails `not_found`, unless its outcome is already known.
+Deletion removes the stored record but does not change a `sent` or `outcome_unknown` outcome.
+When a send that an agent made ends `failed`, the session that made it gets one `scheduled_send_failed` notice, if
+fleet knows that session. A send that
 shutdown cut off before anything reached the session goes back to `pending`; one cut off
 mid-send without a known outcome is `outcome_unknown`, never sent twice. If an idle park
 or harness handoff closes the actor before dispatch, Fleet resolves the session again and

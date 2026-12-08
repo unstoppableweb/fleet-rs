@@ -1138,7 +1138,18 @@ impl FleetMcp {
 
     #[tool(
         name = "fleet_schedule_send",
-        description = "Schedule a message to a session for later: at a time (`at`: RFC 3339, or HH:MM in the local time of the machine fleet runs on, today or tomorrow once it has passed) or `in_s` seconds from now (at most 366 days ahead). When it is due the daemon sends it through fleet_session_send's path (a parked session is resumed; if_state and steer are checked and attached files are read then). A session that is starting or resuming, or already getting a scheduled send, is waited for up to 2 minutes, and so is a running turn unless steer is true (a steer joins it). It does not answer the agent's open questions or plan. Text and files on disk only; pasted uploads are refused. Returns the scheduled send: `id` (sch_…), `state` (pending), `due_at` (ms since the epoch), `revision`. List with fleet_scheduled_sends; change with fleet_scheduled_update; cancel with fleet_scheduled_cancel. Not idempotent: after an error without an answer, check fleet_scheduled_sends before scheduling again. Requires a fleetd with scheduled_sends.",
+        description = "Schedule a message to a session. Use `at` for RFC 3339 or HH:MM in the Fleet host's local time. \
+            If HH:MM already passed today, Fleet uses tomorrow. Use `in_s` for seconds from now. The limit is 366 days. \
+            Fleet uses the fleet_session_send path at delivery. Fleet resumes a parked session, checks `if_state` and `steer`, and reads attachments. \
+            Fleet waits for the session to start, resume, or complete another scheduled send, up to the settling deadline. \
+            Without `steer`, Fleet waits until the running turn ends, with no limit. With `steer`, the send joins the running turn. \
+            A send whose session is deleted fails `not_found`, unless its outcome is already known. \
+            Deletion removes the stored record but does not change a `sent` or `outcome_unknown` outcome. \
+            A scheduled message does not answer open questions or plans. Use only text and files on disk. Fleet refuses pasted uploads. \
+            Fleet returns `id` (sch_…), `state` (pending), `due_at` (ms since the epoch), and `revision`. \
+            Use fleet_scheduled_sends to list sends. Use fleet_scheduled_update to change a send. Use fleet_scheduled_cancel to cancel a send. \
+            This tool is not idempotent. After an error without an answer, check fleet_scheduled_sends before you schedule again. \
+            This tool requires fleetd with scheduled_sends.",
         annotations(
             title = "Schedule message to session",
             read_only_hint = false,

@@ -132,7 +132,7 @@ use crate::bus::EventBus;
 use crate::ctx::OpenOrigin;
 use crate::endpoints::RouteEvent;
 use crate::endpoints::quota::{QuotaAccount, QuotaNotices};
-use crate::error::{ServiceError, ServiceResult};
+use crate::error::{ServiceError, ServiceResult, UnsentCause};
 use crate::scheduled::UsageMark;
 
 /// Capacity of an actor's command channel.
@@ -822,6 +822,7 @@ pub(super) struct FirstTurn {
     pub(super) confirm_startup_effort: bool,
     /// A scheduled send: a person's, but not their live reply.
     pub(super) scheduled: bool,
+    pub(super) retry_busy: bool,
     pub(super) interactive_person: bool,
 }
 
@@ -2123,6 +2124,12 @@ impl Actor {
                     })
                 );
                 let result = started.map_err(|error| {
+                    if retry.retry_busy
+                        && error.outcome != StartOutcome::Ambiguous
+                        && let CallError::Busy(error) = error.error
+                    {
+                        return error.unsent(UnsentCause::Busy);
+                    }
                     if retry.scheduled || (announce && self.live.row.lock().parent.is_none()) {
                         error.delivery_error(self.id)
                     } else {
