@@ -2375,6 +2375,7 @@ async fn a_person_can_cancel_a_provider_retry_and_a_400_schedules_none() {
 struct InterruptAckFakeDriver {
     inner: FakeDriver,
     ack: Arc<tokio::sync::Notify>,
+    finish_after_ack: bool,
 }
 
 #[async_trait]
@@ -2395,6 +2396,7 @@ impl HarnessDriver for InterruptAckFakeDriver {
         Ok(Arc::new(InterruptAckFakeSession {
             inner: self.inner.open(spec, sink).await?,
             ack: Arc::clone(&self.ack),
+            finish_after_ack: self.finish_after_ack,
         }))
     }
 }
@@ -2403,6 +2405,7 @@ impl HarnessDriver for InterruptAckFakeDriver {
 struct InterruptAckFakeSession {
     inner: Arc<dyn HarnessSession>,
     ack: Arc<tokio::sync::Notify>,
+    finish_after_ack: bool,
 }
 
 #[async_trait]
@@ -2416,6 +2419,15 @@ impl HarnessSession for InterruptAckFakeSession {
     }
 
     async fn interrupt(&self) -> Result<(), HarnessError> {
+        if self.finish_after_ack {
+            let inner = Arc::clone(&self.inner);
+            let ack = Arc::clone(&self.ack);
+            tokio::spawn(async move {
+                ack.notified().await;
+                inner.steer(TurnInput::text("End the turn.")).await.unwrap();
+            });
+            return Ok(());
+        }
         self.inner.steer(TurnInput::text("End the turn.")).await?;
         self.ack.notified().await;
         Ok(())
@@ -2482,6 +2494,53 @@ async fn accepted_interrupt_cancels_a_short_retry_classified_before_ack() {
     let reopened = open_unstarted(home.path(), clock).await;
     assert!(pending_usage_retry(&reopened, id).await.is_none());
     reopened.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn accepted_interrupt_before_failure_leaves_no_short_retry() {
+    let (home, cwd) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let clock = ManualClock::new(T0);
+    let driver = Arc::new(InterruptAckFakeDriver {
+        finish_after_ack: true,
+        ..InterruptAckFakeDriver::default()
+    });
+    let drivers = DriverRegistry::new().with(driver.clone());
+    let kernel = open_with(home.path(), Arc::clone(&clock), drivers).await;
+    let id = session(&kernel, cwd.path()).await;
+    let turn = kernel
+        .sessions
+        .send_turn_with_options(
+            &RequestCtx::internal(),
+            id,
+            TurnInput::text("!wait\n!fail-retry 429"),
+            SendOptions::default(),
+            None,
+        )
+        .await
+        .unwrap();
+    kernel.sessions.interrupt(id).await.unwrap();
+    driver.ack.notify_one();
+    crate::wait::turn_ended(&kernel, id, turn).await;
+    let outcome = kernel
+        .deps
+        .store
+        .read(move |conn| fleet_store::turns::get(conn, id, turn))
+        .await
+        .unwrap()
+        .unwrap()
+        .outcome;
+    assert!(matches!(
+        outcome,
+        Some(fleet_core::event::TurnOutcome::Failed {
+            retryable: true,
+            ..
+        })
+    ));
+    assert!(kernel.sessions.get(id).await.unwrap().interrupted.is_none());
+    clock.advance(MINUTE * 2);
+    assert!(pending_usage_retry(&kernel, id).await.is_none());
+    assert_eq!(turns_started(&kernel, id).await, [turn]);
+    kernel.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3897,6 +3956,71 @@ async fn startup_supersedes_a_stale_guard_and_recreates_a_missing_usage_retry() 
             ..
         } if at == current_stop
     ));
+    kernel.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn startup_recreates_two_ordinary_retries_and_sends_them_in_order() {
+    let (home, cwd) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let clock = ManualClock::new(T0);
+    let kernel = open_endpoint_routing_fake(home.path(), Arc::clone(&clock)).await;
+    let endpoint = create_endpoint(&kernel).await;
+    let sessions = [
+        session(&kernel, cwd.path()).await,
+        session(&kernel, cwd.path()).await,
+    ];
+    let mut rows = Vec::new();
+    for id in sessions {
+        set_endpoint(&kernel, id, endpoint).await;
+        rows.push(with_usage_stop(
+            kernel.sessions.get(id).await.unwrap(),
+            Timestamp(T0.0 - 1),
+            None,
+            UsageLimitKind::Unknown,
+        ));
+    }
+    kernel.shutdown().await;
+    seed_scheduled_rows(home.path(), rows, Vec::new()).await;
+
+    let kernel = open_unstarted_endpoint_routing_fake(home.path(), Arc::clone(&clock)).await;
+    let mut sends = Vec::new();
+    for id in sessions {
+        sends.push(pending_usage_retry(&kernel, id).await.unwrap());
+    }
+    sends.sort_by_key(|send| (send.due_at, send.id));
+    let [probe, held]: [ScheduledSend; 2] = sends.try_into().unwrap();
+    assert!(
+        kernel.scheduled.is_usage_retry_grouped(held.id).await,
+        "The held retry must join the endpoint group."
+    );
+
+    let (reached, release) = kernel.scheduled.usage_outcome_gate().arm();
+    clock.advance(held.due_at.since(clock.now()));
+    kernel.start_scheduled_sends();
+    assert_eq!(
+        final_record(&kernel, probe.id).await.state,
+        ScheduledState::Sent
+    );
+    tokio::time::timeout(Duration::from_secs(20), reached)
+        .await
+        .expect("The probe result must reach the gate.")
+        .unwrap();
+    assert_eq!(
+        kernel.scheduled.get(held.id).await.unwrap().state,
+        ScheduledState::Pending
+    );
+
+    let due = Timestamp(clock.now().0 + 15_000);
+    release.send(()).unwrap();
+    wait_for("the release time for the held retry", || async {
+        (kernel.scheduled.get(held.id).await.unwrap().due_at == due).then_some(())
+    })
+    .await;
+    clock.advance(USAGE_RELEASE_SPACING);
+    assert_eq!(
+        final_record(&kernel, held.id).await.state,
+        ScheduledState::Sent
+    );
     kernel.shutdown().await;
 }
 

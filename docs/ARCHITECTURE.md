@@ -531,7 +531,7 @@ daemon restart without a persisted counter or deleted-child records.
 
     *Usage-limit stop.* A failed turn with limit evidence or a retry hint writes
     `usage_limit`, `mid_turn: true` and `limit: UsageLimitStop { resets_at,
-    kind, endpoint }` at the turn end. It writes this whether or not automatic
+    kind, endpoint, short_retry }` at the turn end. It writes this whether or not automatic
     retry is on. It writes nothing when a person's Stop closes the session, or
     for a delegate turn inside an active delegation run. A shutdown or crash
     keeps `cause`, `limit` and `at` (`merge_interruption`) and ORs in
@@ -1488,6 +1488,8 @@ daemon restart without a persisted counter or deleted-child records.
       The daemon keeps the notice in the session's Fleet
       transcript and in its parent's Fleet transcript, if it has a parent.
       The daemon does not send the notice to the parent model.
+      The notice after the last try is best effort: it can be lost if fleetd stops right after the last failure.
+      A retry is dropped when the limit of scheduled sends is full, as before.
     - Other unknown resets: now plus the ladder step for `attempt` and a session
       stagger under 30 s. The ladder is 5, 10, 20 and 40 minutes, then 60
       minutes for every later attempt.

@@ -1089,7 +1089,6 @@ impl ScheduledSendService {
                 .filter(|send| {
                     send.state == ScheduledState::Pending
                         && !open.unavailable_usage_retries.contains(&send.id)
-                        && !open.pending_usage_counts.contains_key(&send.id)
                         && send.creator.is_none()
                         && matches!(
                             &send.created_by,
@@ -1105,6 +1104,9 @@ impl ScheduledSendService {
 
         let mut by_endpoint: HashMap<EndpointId, Vec<ScheduledSend>> = HashMap::new();
         for send in pending {
+            let ScheduledBy::UsageLimit { stop_at, .. } = &send.created_by else {
+                continue;
+            };
             let row = match self.sessions.get(send.session).await {
                 Ok(row) => row,
                 Err(error) if error.code == ErrorCode::NotFound => continue,
@@ -1115,6 +1117,7 @@ impl ScheduledSendService {
                 .as_deref()
                 .filter(|stop| stop.cause == InterruptionCause::UsageLimit)
                 .and_then(|stop| stop.limit.as_ref())
+                .filter(|limit| !limit.short_retry || stop_at.is_none())
                 .and_then(|limit| limit.endpoint);
             if let Some(endpoint) = endpoint {
                 by_endpoint.entry(endpoint).or_default().push(send);
