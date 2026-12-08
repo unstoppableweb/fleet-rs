@@ -3839,7 +3839,7 @@ struct Probe {
     reject_duplicate_response: std::sync::atomic::AtomicBool,
     interrupt_refused: std::sync::atomic::AtomicBool,
     interrupt_approval: std::sync::Mutex<Option<ApprovalRequest>>,
-    interrupt_response: tokio::sync::Notify,
+    response_recorded: tokio::sync::Notify,
     /// When set, `open` announces itself on `entered` and waits for `release`.
     gate: Option<Gate>,
     /// When set, `respond_checked` waits the same way before it checks its
@@ -3936,6 +3936,22 @@ impl Probe {
 
     fn decisions(&self) -> Vec<(RequestId, Decision)> {
         self.decisions.lock().unwrap().clone()
+    }
+
+    async fn wait_for_decision(&self, request: RequestId) {
+        tokio::time::timeout(WAIT, async {
+            while !self
+                .decisions
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(id, _)| *id == request)
+            {
+                self.response_recorded.notified().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for the decision for {request}"));
     }
 }
 
@@ -4452,7 +4468,7 @@ impl HarnessSession for ProbeSession {
                 .emit(EventKind::ApprovalRequested { request })
                 .await
                 .map_err(|_| HarnessError::Closed)?;
-            self.probe.interrupt_response.notified().await;
+            self.probe.response_recorded.notified().await;
         }
         Ok(())
     }
@@ -4475,7 +4491,7 @@ impl HarnessSession for ProbeSession {
                 "scripted response failure".to_owned(),
             ));
         }
-        self.probe.interrupt_response.notify_one();
+        self.probe.response_recorded.notify_one();
         Ok(())
     }
 
@@ -17578,14 +17594,33 @@ async fn full_access_auto_approves_fallback_without_waiting_for_a_person() {
         ],
     );
     let id = request.id;
-    probe
-        .sink(session.id)
-        .emit(EventKind::ApprovalRequested { request })
+    let sink = probe.sink(session.id);
+    sink.emit(EventKind::ApprovalRequested { request })
         .await
         .unwrap();
-    let events = collect_until(&mut sub, |l| l == "notice:permission_auto_approved").await;
+    for (code, message) in [
+        (
+            "permission_auto_approved",
+            "Tool permission auto-approved in full access",
+        ),
+        ("test_marker", "after the permission notices"),
+    ] {
+        sink.emit(EventKind::Notice {
+            notice: fleet_core::event::Notice {
+                severity: fleet_core::event::Severity::Info,
+                code: code.into(),
+                message: message.into(),
+                limit: None,
+                compaction: None,
+            },
+        })
+        .await
+        .unwrap();
+    }
+    let events = collect_until(&mut sub, |l| l == "notice:test_marker").await;
+    let labels = labels(&events);
     assert!(
-        !labels(&events)
+        !labels
             .iter()
             .any(|l| l == "approval_requested" || l == "upsert:awaitingapproval")
     );
@@ -17608,6 +17643,12 @@ async fn full_access_auto_approves_fallback_without_waiting_for_a_person() {
                 message: None
             }
         )]
+    );
+    assert!(
+        !labels
+            .iter()
+            .any(|l| l == "notice:permission_auto_approved"),
+        "automatic permission success was published in session events: {labels:?}"
     );
     rig.kernel.shutdown().await;
 }
@@ -17639,12 +17680,15 @@ async fn full_access_reports_the_adapter_cancellation_instead_of_approval() {
         .await
         .unwrap();
     let events = collect_until(&mut sub, |label| {
-        label == "notice:permission_auto_cancelled" || label == "notice:permission_auto_approved"
+        label == "notice:permission_auto_cancelled"
     })
     .await;
-    assert_eq!(
-        labels(&events).last().unwrap(),
-        "notice:permission_auto_cancelled"
+    let labels = labels(&events);
+    assert!(
+        !labels
+            .iter()
+            .any(|label| label == "notice:permission_auto_approved"),
+        "{labels:?}"
     );
     assert_eq!(probe.decisions(), vec![(id, Decision::Cancelled)]);
     rig.kernel.shutdown().await;
@@ -17673,19 +17717,26 @@ async fn full_access_waits_for_a_self_deadlined_approval_outcome() {
         vec![offered("once", DecisionEffect::AllowOnce)],
     );
     let id = request.id;
-    probe
-        .sink(session.id)
-        .emit(EventKind::ApprovalRequested { request })
+    let sink = probe.sink(session.id);
+    sink.emit(EventKind::ApprovalRequested { request })
         .await
         .unwrap();
-    let events = collect_until(&mut sub, |label| {
-        label == "notice:permission_auto_approved"
-            || label == "notice:permission_auto_approve_failed"
+    probe.wait_for_decision(id).await;
+    sink.emit(EventKind::TurnEnded {
+        turn,
+        outcome: TurnOutcome::Completed,
+        usage: None,
     })
-    .await;
-    assert_eq!(
-        labels(&events).last().unwrap(),
-        "notice:permission_auto_approved"
+    .await
+    .unwrap();
+    let events = collect_until(&mut sub, |label| label.starts_with("turn_ended:")).await;
+    let labels = labels(&events);
+    assert_eq!(labels.last().unwrap(), "turn_ended:completed");
+    assert!(
+        !labels
+            .iter()
+            .any(|label| label == "notice:permission_auto_approve_failed"),
+        "{labels:?}"
     );
     assert_eq!(
         probe.decisions(),
@@ -18796,10 +18847,7 @@ async fn review_regression_interrupt_cancels_late_and_stale_full_access_permissi
     let id = request.id;
     *probe.interrupt_approval.lock().unwrap() = Some(request);
     rig.kernel.sessions.interrupt(session.id).await.unwrap();
-    collect_until(&mut sub, |l| {
-        l == "notice:permission_auto_cancelled" || l == "notice:permission_auto_approved"
-    })
-    .await;
+    collect_until(&mut sub, |l| l == "notice:permission_auto_cancelled").await;
     assert_eq!(
         probe.decisions(),
         vec![(id, Decision::Cancelled)],
@@ -18826,10 +18874,7 @@ async fn review_regression_interrupt_cancels_late_and_stale_full_access_permissi
         .emit(EventKind::ApprovalRequested { request: stale })
         .await
         .unwrap();
-    collect_until(&mut sub, |l| {
-        l == "notice:permission_auto_cancelled" || l == "notice:permission_auto_approved"
-    })
-    .await;
+    collect_until(&mut sub, |l| l == "notice:permission_auto_cancelled").await;
     assert_eq!(
         probe.decisions().last(),
         Some(&(stale_id, Decision::Cancelled))
@@ -18846,7 +18891,7 @@ async fn review_regression_interrupt_cancels_late_and_stale_full_access_permissi
         .emit(EventKind::ApprovalRequested { request: live })
         .await
         .unwrap();
-    collect_until(&mut sub, |l| l == "notice:permission_auto_approved").await;
+    probe.wait_for_decision(live_id).await;
     assert_eq!(
         probe.decisions().last(),
         Some(&(

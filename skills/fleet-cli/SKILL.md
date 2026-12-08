@@ -968,9 +968,10 @@ fleet session approve <ses> <req> <option> --effect allow-once   # journal no lo
   request, `approve` needs the option id and
   `--effect allow-once|allow-always|deny-once|deny-always`; a bare `deny` then cancels.
 - `--mode full-access` can auto-approve tool permissions with a one-time allow,
-  including residual Claude, Codex and ACP requests, and records
-  `permission_auto_approved` in logs/events. Claude and Codex cancel requests that have
-  no allow option (`permission_auto_cancelled`). For agents other than Antigravity,
+  including residual Claude, Codex and ACP requests. Fleet logs daemon-handled
+  allows as `permission_auto_approved` but publishes no success notice in session
+  events. Claude and Codex cancel requests that have no allow option
+  (`permission_auto_cancelled`). For agents other than Antigravity,
   ACP requests with only reject options go to the person (`approve`). For those agents,
   requests that offer only a persistent allow also wait.
   Interruption cancels late permissions; it never grants them. Requests with a
@@ -995,7 +996,6 @@ fleet session approve <ses> <req> <option> --effect allow-once   # journal no lo
   first request of a live tool with unambiguous turn ownership. It cancels other
   permission requests without a card. This includes requests with no `allow_once` option.
   Actual question forms still need the person. Other modes keep their approval behavior.
-  The `permission_auto_approved` notice is generic and contains no command text.
   A running delegate keeps its mode after its parent is downgraded.
 
 An agent cannot answer an approval or question for its own session (any session in its own

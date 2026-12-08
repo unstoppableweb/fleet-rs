@@ -5569,10 +5569,11 @@ engine answers every `can_use_tool` except `AskUserQuestion` immediately with
 `{behavior: "allow", updatedInput: <the original input>}`. It creates no pending
 approval and forwards no permission suggestions (in particular no user/project
 settings writes). A structured `permission_auto_approved` info log identifies the
-session, CLI request and tool; a notice also records the decision in the event
-journal. Questions, including an unparseable `AskUserQuestion` input, still go to
-the person. `Ask`, `AcceptEdits` and `Plan` retain their approval flow, including
-plan-mode writes and `ExitPlanMode` (which a delegate's daemon denies, see
+session, CLI request and tool. The adapter's success notice stays internal and
+does not enter the session event journal. Questions, including an unparseable
+`AskUserQuestion` input, still go to the person. `Ask`, `AcceptEdits` and `Plan`
+retain their approval flow, including plan-mode writes and `ExitPlanMode`
+(which a delegate's daemon denies, see
 "Plan mode"). A requested tightening disables auto-approval
 as soon as the engine receives the mode command, before its acknowledgement.
 Cancellation takes precedence: the Claude handle marks interruption before
@@ -5617,9 +5618,10 @@ restart before the next turn (`permission_mode_deferred`). Tools the daemon
 routes by its own policy (`fleet_harness::DAEMON_ROUTED_TOOLS`: `AskUserQuestion`,
 a delegate's `ExitPlanMode`) reach the daemon, except for Antigravity FullAccess
 permission requests. Actual question forms still require a person.
-No state transition to `AwaitingApproval` is published for a
-successful auto-approval. Auto-approval records omit tool input, prompts, paths
-and permission suggestions. Tool items still contain the tool input.
+A successful auto-approval publishes neither an `AwaitingApproval` state
+transition nor a `permission_auto_approved` notice. The daemon logs its
+automatic decisions. Logs omit tool input, prompts, paths and permission
+suggestions. Tool items still contain the tool input.
 
 `get_session_detail` supplies the live pending approval snapshot independently of
 the bounded journal. CLI `session show` lists each `req_` id in text and adds
@@ -6639,8 +6641,8 @@ turn. A later refusal cannot block an otherwise eligible first request. Fleet
 keeps a bounded history of tool IDs for the session. If it cannot track a new
 ID, it cancels the request. The 32-request turn limit does not apply to
 Antigravity. This policy also covers permission requests for `AskUserQuestion`
-and `ExitPlanMode`; actual question forms still require a person. The
-`permission_auto_approved` notice is generic and contains no command text.
+and `ExitPlanMode`; actual question forms still require a person. The adapter's
+`permission_auto_approved` notice stays internal.
 A running delegate keeps its mode after its parent is downgraded.
 An oversized reject-only permission request can receive a JSON-RPC internal error instead of `cancelled`.
 A duplicate permission request is answered when the event sink takes its cancellation.
