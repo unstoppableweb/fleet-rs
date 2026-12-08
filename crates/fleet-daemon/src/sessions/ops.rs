@@ -629,7 +629,7 @@ impl Env {
                                         false,
                                         None,
                                         None,
-                                        None,
+                                        Some(&live.generation),
                                     )
                                     .await
                                 }
@@ -1155,7 +1155,10 @@ impl Env {
         let id = opened.live.id;
         let first = FirstTurnSpec::from(turn);
         let announce = first.announce_failure;
-        let refused = match self.open_again(id, first, request).await {
+        let refused = match self
+            .open_again(id, &opened.live.generation, first, request)
+            .await
+        {
             Ok(mut again) => {
                 // A second restart is not tried; the actor did not announce it.
                 if again.reopen.take().is_none() {
@@ -1187,10 +1190,11 @@ impl Env {
     /// when its row is still a visible `parked` one. `Err(None)`: the retry
     /// did not start (a turn raced in, someone else claimed it, or a stop or
     /// a hide came in): the first open's error stands. `Err(Some(e))`: the
-    /// retry failed with `e`.
+    /// retry failed with `e`. It parks only the open of `generation`.
     async fn open_again(
         self: &Arc<Self>,
         id: SessionId,
+        generation: &super::index::Generation,
         first: FirstTurnSpec,
         request: OpenRequest<'_>,
     ) -> Result<Opened, Option<ServiceError>> {
@@ -1206,7 +1210,7 @@ impl Env {
                 false,
                 None,
                 None,
-                None,
+                Some(generation),
             )
             .await
         {

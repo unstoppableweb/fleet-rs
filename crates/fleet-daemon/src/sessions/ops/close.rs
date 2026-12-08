@@ -38,7 +38,7 @@ impl Env {
                 Some(Slot::Live(live)) => {
                     if expected.is_some_and(|expected| *expected != live.generation) {
                         return Err(ServiceError::conflict(
-                            "the orphaned model choice changed; resume to read its current revision",
+                            "the session was replaced; read its current state and try again",
                         ));
                     }
                     if let Some((reach, caller)) = admission

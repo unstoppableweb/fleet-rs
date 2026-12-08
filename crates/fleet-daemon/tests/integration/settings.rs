@@ -685,6 +685,40 @@ async fn a_harness_that_cannot_switch_in_place_is_restarted_and_resumed() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_settings_restart_parks_only_the_session_it_checked() {
+    let rig = rig(true).await;
+    let id = rig.create(RESTART, None, None).await.unwrap().id;
+    rig.turn(id).await;
+    rig.set(id, Change::Set("fake-deep"), Change::Set("medium"))
+        .await
+        .unwrap();
+    let sessions = &rig.kernel.sessions;
+    let ctx = RequestCtx::internal();
+    // The restart parks only the session generation the send checked.
+    let (reached, release) = sessions.close_pauses().observed.arm(id);
+    let send = sessions.send_turn(&ctx, id, TurnInput::text("hi"));
+    let replace = async {
+        reached.await.unwrap();
+        sessions.stop(id).await.unwrap();
+        sessions
+            .resume(&ctx, id, fleet_protocol::StopScope::Session)
+            .await
+            .unwrap();
+        assert!(sessions.is_live(id), "the later session is live");
+        release.send(()).unwrap();
+    };
+    let (sent, ()) = Box::pin(tokio::time::timeout(WAIT, async {
+        tokio::join!(send, replace)
+    }))
+    .await
+    .expect("the send did not finish");
+    turn_ended(&rig.kernel, id, sent.unwrap()).await;
+    let told = rig.log.all();
+    assert_eq!(rig.log.opens(), 2, "the later session stays live: {told:?}");
+    assert_eq!(told.last(), Some(&Told::Turn), "{told:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn going_back_to_the_default_model_restarts_the_harness() {
     let rig = rig(true).await;
     let session = rig.create("fake", Some("fake-deep"), None).await.unwrap();
