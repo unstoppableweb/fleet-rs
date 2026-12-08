@@ -76,10 +76,10 @@
 //! idle-parked when the daemon needs room, and a completion notice for a parked
 //! delegate resumes it ([`notice`]; retried with a backoff when the daemon is
 //! full, and the delegation fails `resume_failed` rather than waiting forever
-//! if it never can). A top-level session is a user's tab: it is never resumed
-//! behind the user's back, so it stays in memory while it has active delegates
-//! or an undelivered notice (`State::pin_of`). What a tree pins is therefore
-//! its root, plus the turns it is running (at most `max_tree_concurrency`).
+//! if it never can). The broker keeps a live top-level tab available while it
+//! has active delegates or a completion notice still needs its own turn.
+//! What a tree pins is therefore its root, plus the turns it is running
+//! (at most `max_tree_concurrency`).
 //!
 //! What is queued is bounded daemon-wide as well: prompts and messages held in
 //! admission queues, behind runs and as agent mail count against

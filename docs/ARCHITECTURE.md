@@ -1586,14 +1586,11 @@ daemon restart without a persisted counter or deleted-child records.
     delivery inspection. That turn is built at the last moment
     (`prepare_turn`, once the session is known to take it), so the held
     reports lead *the person's* turn in their own block headed
-    `[delegate update]`, and no turn of their own starts ahead of it. A
-    resumed (idle) session does not get them as a turn of its own either: like
-    a parked top-level tab it is not acted on behind the user's back. Held
-    reports do not pin the tab (they survive parking and lead the person's
-    turn either way), so many reopened tabs with unread reports do not hold
-    their harnesses. The same holds for a parked tab that `resume_session`
-    starts without a turn: what it had queued is held for the person, not
-    delivered alone. A person's turn or a restart continuation takes a
+    `[delegate update]`, and no turn of their own starts ahead of it.
+    Resuming a tab by itself leaves held delegate reports for the person’s
+    next turn. Held reports do not pin the tab (they survive parking and lead
+    the person's turn either way), so many reopened tabs with unread reports
+    do not hold their harnesses. A person's turn or a restart continuation takes a
     top-level session's held reports: a peer's `fleet_send_message` to it
     runs with the message alone and leaves them for the person (a delegate has no person, so its
     parent's follow-up takes its own held reports).
@@ -5469,10 +5466,10 @@ left unanswered does not count as blocked: its turn ends by itself. Its
 reports wait for its person's next turn, which resumes it: a report never
 resumes a person's tab, even when it was parked between being read as live and
 the turn being sent (`resume_and_start` refuses; the report is held for that
-turn). An agent's `fleet_send_message` wakes a parked tab by default, as an
-explicit send does; with `wake: false`, or when the wake is refused, the
-message is held for that turn the same way (a stopped recipient or an unknown
-outcome is an error instead). The starting slots (`max_starting`)
+turn). An authorized explicit socket send or default peer wake can reopen a
+parked top-level session. Passive mail and held delegate reports wait for a
+turn on that tab. A peer message to a stopped session returns an error. The
+starting slots (`max_starting`)
 are a pool of the same kind with the same two lanes (and no eviction), so a
 person's start does not wait behind delegates admitted together; a start that
 waits out its deadline there is refused saying so, not with the live-session
@@ -8826,14 +8823,18 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   do widens it: `fleet_send_message` is refused when the recipient's
   `permission_mode` ranks above the sender's (a message makes the recipient
   act on its own authority, so a narrowed child could otherwise steer its
-  `full_access` parent). A message wakes a parked top-level session by
-  default, as an explicit send does, and the sender's authority is checked
-  again before the launch. With `wake: false` the message is held for its next
-  turn. A message never resumes a parked delegate. A message is held only
-  after a definite refusal: a recipient that stopped, failed, was removed or
-  now has more autonomy than the sender refuses it. An outcome that may have
-  reached the agent is an error and is never held again. Each sender may send
-  a burst of `send_message_burst` (10) messages and then one per
+  `full_access` parent). The daemon checks sender authority before each
+  launch attempt and again at dispatch. A peer message wakes an eligible
+  parked top-level session by default. With `wake: false`, or when the
+  recipient is a parked delegate, the tool holds the message for the
+  recipient’s next turn. If a wake for that recipient is already in progress,
+  the tool holds the message and explains why in `note`. For a definite
+  unsent refusal unrelated to policy, the tool can hold the message for an
+  eligible parked recipient.
+  The `note` gives the error code. The tool returns an error and holds
+  nothing if the recipient is stopped, failed, or removed, if authority or
+  launch policy blocks the request, or if the outcome is unknown. Each
+  sender may send a burst of `send_message_burst` (10) messages and then one per
   `send_message_interval` (3 s; see "Limits"). There is no per-recipient wake
   rate: each wake by `fleet_send_message` is a cold start, bounded by the
   per-sender rate limit and by live-session admission. A named worktree for a
@@ -8906,9 +8907,8 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     Stopping the delegate can end it sooner; interrupt still applies to a running
     follow-up turn. Only Claude currently reports background tasks (§7); Codex
     and ACP keep their existing turn-end behavior.
-    A top-level session in this state (and one with a notice still to be
-    delivered as a turn of its own) is never evicted or idle-parked, since a
-    user's tab is not resumed behind the user's back; an explicit
+    The broker keeps a live top-level tab available while it has active
+    delegates or a completion notice still needs its own turn. An explicit
     `ParkSession` still works. Reports held for the person's next turn do not
     pin it (see "Missed delegate reports"). A **delegate** waiting only on
     delegates is not pinned at all: it is an idle session like any other, evicted

@@ -419,15 +419,20 @@ async fn open_session_inner(
     #[cfg(test)]
     env.starting_gate.pause(session.id).await;
 
+    let guarded_agent_reopen = !is_new && launch_guard.is_some() && origin == OpenOrigin::Agent;
     let agent_build = &env.deps.config.agent_build;
     if let Err(error) = agent_build.check_open() {
+        let mut error = ServiceError::from(error);
+        if guarded_agent_reopen {
+            error = error.unsent(UnsentCause::WakeOpenRefused);
+        }
         return fail(
             &env,
             handoff.map_or(session, |_| starting.clone()),
             emitter,
             on_failure,
             Some(SessionState::Starting),
-            error.into(),
+            error,
         )
         .await;
     }
@@ -924,7 +929,11 @@ async fn open_session_inner(
                         | HarnessError::Busy
                         | HarnessError::AuthorityChanged
                 );
+            let provider_refusal = guarded_agent_reopen && matches!(e, HarnessError::Auth(_));
             let mut error = ServiceError::from(e);
+            if provider_refusal {
+                error = error.unsent(UnsentCause::WakeOpenRefused);
+            }
             error.harness_open = true;
             record_failed_open_model_choice(
                 &env,

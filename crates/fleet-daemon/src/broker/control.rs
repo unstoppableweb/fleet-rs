@@ -27,7 +27,7 @@ use super::notice::mail_input;
 use super::settle::Outcome;
 use super::spawn::launch_ctx;
 use super::state::{Caps, Job, Mail, ResumeJob, Run, State};
-use crate::error::{ServiceError, ServiceResult};
+use crate::error::{ServiceError, ServiceResult, UnsentCause};
 
 /// The refusal of a message to a stopped delegate.
 const STOPPED_DELEGATE: &str =
@@ -635,7 +635,8 @@ impl Inner {
                             "session {to} runs with more autonomy ({theirs:?}) than you ({mine:?}), so your message was not delivered; \
                              report results to your parent by finishing your task (it is notified), not with a message"
                         ),
-                    ))
+                    )
+                    .not_sent())
                 }
             })
         })
@@ -1058,14 +1059,13 @@ impl Inner {
                     Ok(_) => "started_turn",
                     // A wake whose turn may have reached the agent is never held
                     // again; a failed open is before any turn.
-                    Err(e) if !(e.not_sent || e.harness_open) => {
-                        return Err(ToolError::new(
-                            "runtime_error",
-                            "outcome unknown: do not resend blindly",
-                        ));
+                    Err(e) if !(e.not_sent || e.harness_open) => return Err(unknown_peer_outcome()),
+                    Err(e)
+                        if e.code == ErrorCode::Unauthorized
+                            && e.unsent_cause != Some(UnsentCause::WakeOpenRefused) =>
+                    {
+                        return Err(e.into());
                     }
-                    // Refused by reach at delivery: nothing is delivered or queued.
-                    Err(e) if e.code == ErrorCode::Unauthorized => return Err(e.into()),
                     // A definite refusal follows the state read again, not the first read.
                     Err(e) => {
                         #[cfg(test)]
@@ -1084,10 +1084,17 @@ impl Inner {
                             return Err(e.into());
                         }
                         if current.state == SessionState::Parked {
-                            // A refused wake says so, with only the fixed code.
                             note = wake.then(|| {
-                                let code = ToolError::from(e).code;
-                                format!("not woken ({code}); the message is held for its next turn")
+                                if let Some(UnsentCause::OpeningInProgress) = e.unsent_cause {
+                                    String::from(
+                                        "a wake is in progress; the message is held for its next turn",
+                                    )
+                                } else {
+                                    let code = ToolError::from(e).code;
+                                    format!(
+                                        "not woken ({code}); the message is held for its next turn"
+                                    )
+                                }
                             });
                             self.hold_for_parked(&target, me.id, &text, &authority)?
                         } else if current.state.is_live() && e.code == ErrorCode::Conflict {
@@ -1167,7 +1174,8 @@ impl Inner {
                 Ok(()) => return Ok("steered"),
                 // Refused by reach at delivery: nothing is delivered or queued.
                 Err(e) if e.code == ErrorCode::Unauthorized => return Err(e.into()),
-                Err(_) => {}
+                Err(e) if e.not_sent => {}
+                Err(_) => return Err(unknown_peer_outcome()),
             }
         }
         {
@@ -1187,6 +1195,10 @@ impl Inner {
         self.after_idle(target.id);
         Ok("queued")
     }
+}
+
+fn unknown_peer_outcome() -> ToolError {
+    ToolError::new("runtime_error", "outcome unknown: do not resend blindly")
 }
 
 fn capacity_error(cap: u32) -> ToolError {

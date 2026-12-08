@@ -375,12 +375,10 @@ pub(super) struct TurnPlan {
     /// reopen and stop rules but is not their live reply, so it settles no
     /// open question or plan and does not mark the session seen.
     pub(super) scheduled: bool,
-    /// An explicit socket send, which a caller in reach asked for: it may
-    /// resume a parked top-level session though its provenance is an
-    /// agent's (`fleet session new` from an agent stores no parent), unlike
-    /// a delegate's report or the broker's mail, which wait for the
-    /// person's next turn. Only a person's message reopens a
-    /// stopped session, explicit or not.
+    /// An authorized explicit socket send or default peer wake can reopen a
+    /// parked top-level session. Passive mail and held delegate reports wait
+    /// for a turn on that tab. A peer message to a stopped session returns
+    /// an error.
     pub(super) explicit: bool,
     /// The turn applies a pending harness handoff (set by the cold path).
     pub(super) hand_off: bool,
@@ -677,7 +675,7 @@ impl Env {
                     return Err(ServiceError::conflict(format!(
                         "session {id} is starting or resuming"
                     ))
-                    .not_sent());
+                    .unsent(UnsentCause::OpeningInProgress));
                 }
                 None => {
                     if restart_continuation.is_some() {
@@ -1019,11 +1017,8 @@ impl Env {
             // unclean end and is resumed the same way.
             _ => {}
         }
-        // A person's tab is never resumed for a delegate's report or the
-        // broker's mail (they lead its person's next turn). The caller saw
-        // it live; it was parked since (idle parking, eviction, the
-        // last-resort park of a pinned tab). An explicit socket send from an
-        // agent in reach does resume it (`TurnPlan::explicit`).
+        // Passive mail and held delegate reports for a parked top-level
+        // session wait for a turn.
         if session.parent.is_none()
             && !plan.explicit
             && matches!(
@@ -1065,8 +1060,8 @@ impl Env {
         };
         plan.riders.extend(prepared.riders);
         let turn = plan.turn.unwrap_or_default();
-        // An explicit send gates the launch itself, as `resume_session` does. A
-        // chosen model keeps its own check before the actor (`open_session`).
+        // The daemon checks sender authority before each launch attempt and again at dispatch.
+        // A chosen model keeps its own check before the actor (`open_session`).
         let chosen = session.model_hold.as_ref().is_some_and(|hold| hold.chosen);
         let launch = plan
             .guard
@@ -1134,7 +1129,9 @@ impl Env {
         // the future of every request that may resume a session.
         let opened =
             Box::pin(self.open_cold_once(claim, session, first, request, reopen_guard)).await?;
-        let opened = self.reopen_first_turn(opened, request).await?;
+        let opened = self
+            .reopen_first_turn(opened, request, reopen_guard)
+            .await?;
         opened.first_turn?;
         Ok(opened.live)
     }
@@ -1155,6 +1152,7 @@ impl Env {
         self: &Arc<Self>,
         mut opened: Opened,
         request: OpenRequest<'_>,
+        reopen_guard: Option<&SendGuard>,
     ) -> ServiceResult<Opened> {
         let Some(turn) = opened.reopen.take() else {
             return Ok(opened);
@@ -1162,7 +1160,7 @@ impl Env {
         let id = opened.live.id;
         let first = FirstTurnSpec::from(turn);
         let announce = first.announce_failure;
-        let refused = match self.open_again(id, first, request).await {
+        let refused = match self.open_again(id, first, request, reopen_guard).await {
             Ok(mut again) => {
                 // A second restart is not tried; the actor did not announce it.
                 if again.reopen.take().is_none() {
@@ -1200,6 +1198,7 @@ impl Env {
         id: SessionId,
         first: FirstTurnSpec,
         request: OpenRequest<'_>,
+        reopen_guard: Option<&SendGuard>,
     ) -> Result<Opened, Option<ServiceError>> {
         if let Some(live) = self.index.live(id) {
             self.check_harness_launch(&live.row.lock().harness, request.origin)
@@ -1233,7 +1232,7 @@ impl Env {
             tracing::debug!(session = %id, state = ?session.state, hidden = session.hidden, "a first turn that needs a restart found its session changed");
             return Err(None);
         }
-        Box::pin(self.open_cold_once(claim, session, Some(first), request, None))
+        Box::pin(self.open_cold_once(claim, session, Some(first), request, reopen_guard))
             .await
             .map_err(Some)
     }
