@@ -346,6 +346,7 @@ async fn pruning_keeps_usage_retries_and_other_sends_while_interrupted() {
             resets_at: None,
             kind: UsageLimitKind::Unknown,
             endpoint: None,
+            short_retry: false,
         }),
     }));
     store

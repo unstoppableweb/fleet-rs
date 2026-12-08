@@ -25,7 +25,7 @@ use std::time::Duration;
 
 use compact_str::CompactString;
 use fleet_core::attachment::MAX_PER_MESSAGE;
-use fleet_core::event::{Provenance, TurnInput};
+use fleet_core::event::{Notice, Provenance, Severity, TurnInput};
 use fleet_core::limits::MAX_PROMPT_BYTES;
 use fleet_core::model::{InterruptionCause, UsageLimitKind};
 use fleet_core::model::{SendOptions, SessionStateKind};
@@ -99,6 +99,10 @@ const USAGE_RESUME_MARGIN_MS: i64 = 60_000;
 const USAGE_RESUME_BACKOFF_MS: i64 = 5 * 60_000;
 /// The longest unknown-reset wait.
 const USAGE_RESUME_MAX_BACKOFF_MS: i64 = 60 * 60_000;
+const RETRY_TRIES: u32 = 5;
+pub(crate) const RETRY_EXHAUSTED_CODE: &str = "retry_exhausted";
+const RETRY_EXHAUSTED_TEXT: &str =
+    "The provider kept refusing the turn; there are no more automatic tries.";
 /// Probe turns that do not end within this window hand the endpoint to the
 /// next held retry.
 const USAGE_PROBE_TIMEOUT_MS: i64 = 30 * 60_000;
@@ -204,10 +208,8 @@ struct Open {
     /// Sessions a send is being delivered to: at most one at a time each, so
     /// two sends due together go one after the other.
     sending: std::collections::HashSet<SessionId>,
-    /// Per session, the turn the last usage-limit resume started and its
-    /// attempt: that turn failing on the limit again makes the next one
-    /// `attempt + 1`. In memory only (a restart starts again at 1).
-    usage_turns: HashMap<SessionId, (TurnId, u32)>,
+    usage_turns: HashMap<SessionId, (TurnId, UsageCounts)>,
+    pending_usage_counts: HashMap<ScheduledSendId, UsageCounts>,
     /// Durable usage-limit stops whose automatic retry could not fit yet.
     /// Each value is `(stop_at, retry_at)`; capacity release wakes it early.
     deferred_usage_resumes: HashMap<SessionId, (Timestamp, Timestamp)>,
@@ -228,6 +230,8 @@ struct Open {
     release_order: HashMap<ScheduledSendId, Timestamp>,
     release_after: HashMap<EndpointId, Timestamp>,
 }
+
+type UsageCounts = [u32; 2];
 
 #[derive(Debug, Default)]
 struct UsageProbeGroup {
@@ -266,6 +270,16 @@ enum UsageProbeState {
 }
 
 impl Open {
+    fn take_usage_turn(&mut self, session: SessionId, turn: TurnId) -> UsageCounts {
+        match self.usage_turns.get(&session) {
+            Some(&(active, counts)) if active == turn => {
+                self.usage_turns.remove(&session);
+                counts
+            }
+            _ => UsageCounts::default(),
+        }
+    }
+
     fn insert(&mut self, send: ScheduledSend) {
         if send.state == ScheduledState::Pending && self.usage_eligible(send.id) {
             self.due.insert((send.due_at, send.id));
@@ -753,10 +767,23 @@ impl ScheduledSendService {
                 true
             };
             if valid {
-                if unavailable {
+                let short = is_automatic_usage_retry(&send)
+                    && row
+                        .as_ref()
+                        .and_then(|row| row.interrupted.as_deref())
+                        .is_some_and(|stop| {
+                            Some(stop.at) == stop_at
+                                && stop.limit.as_ref().is_some_and(|limit| limit.short_retry)
+                        });
+                if short || unavailable {
                     let mut open = self.open.lock().await;
-                    open.due.remove(&(send.due_at, send.id));
-                    open.unavailable_usage_retries.insert(send.id);
+                    if short {
+                        open.pending_usage_counts.insert(send.id, [0, 1]);
+                    }
+                    if unavailable {
+                        open.due.remove(&(send.due_at, send.id));
+                        open.unavailable_usage_retries.insert(send.id);
+                    }
                 }
                 self.remember_usage_stop(send.session, stop_at);
             } else {
@@ -1077,6 +1104,9 @@ impl ScheduledSendService {
 
         let mut by_endpoint: HashMap<EndpointId, Vec<ScheduledSend>> = HashMap::new();
         for send in pending {
+            let ScheduledBy::UsageLimit { stop_at, .. } = &send.created_by else {
+                continue;
+            };
             let row = match self.sessions.get(send.session).await {
                 Ok(row) => row,
                 Err(error) if error.code == ErrorCode::NotFound => continue,
@@ -1087,6 +1117,7 @@ impl ScheduledSendService {
                 .as_deref()
                 .filter(|stop| stop.cause == InterruptionCause::UsageLimit)
                 .and_then(|stop| stop.limit.as_ref())
+                .filter(|limit| !limit.short_retry || stop_at.is_none())
                 .and_then(|limit| limit.endpoint);
             if let Some(endpoint) = endpoint {
                 by_endpoint.entry(endpoint).or_default().push(send);
@@ -1751,13 +1782,7 @@ impl ScheduledSendService {
                 open.usage_groups.remove(&endpoint);
             }
             open.forget_usage(schedule);
-            if open
-                .usage_turns
-                .get(&session)
-                .is_some_and(|(active, _)| *active == turn)
-            {
-                open.usage_turns.remove(&session);
-            }
+            open.take_usage_turn(session, turn);
         }
         Ok(())
     }
@@ -1772,15 +1797,16 @@ impl ScheduledSendService {
             return Ok(());
         };
         let limit = interruption.limit.as_ref();
+        let short = limit.is_some_and(|limit| limit.short_retry);
         self.save_usage_resume(
             row.id,
             row.project_id,
-            1,
+            [u32::from(!short), u32::from(short)],
             limit.and_then(|limit| limit.resets_at),
             limit.map_or(UsageLimitKind::Unknown, |limit| limit.kind),
             Some(stop_at),
             limit.and_then(|limit| limit.endpoint),
-            false,
+            short,
             None,
             deferred_stop,
         )
@@ -1795,7 +1821,7 @@ impl ScheduledSendService {
         &self,
         session: SessionId,
         project: Option<fleet_core::ProjectId>,
-        attempt: u32,
+        counts: UsageCounts,
         resets_at: Option<i64>,
         limit_kind: UsageLimitKind,
         stop_at: Option<Timestamp>,
@@ -1805,6 +1831,8 @@ impl ScheduledSendService {
         deferred_stop: Option<Timestamp>,
     ) -> ServiceResult<()> {
         let now = self.clock.now();
+        let short = short_retry_after && resets_at.is_none();
+        let attempt = counts[usize::from(short)];
         let created_by = ScheduledBy::UsageLimit {
             attempt,
             resets_at,
@@ -1871,7 +1899,8 @@ impl ScheduledSendService {
             self.detach_usage_retry(&mut open, send.id, now).await?;
         }
         open.insert(send.clone());
-        let groupable = resets_at.is_none();
+        open.pending_usage_counts.insert(send.id, counts);
+        let groupable = resets_at.is_none() && !short;
         if groupable && let Some(endpoint) = endpoint {
             self.attach_usage_retry(
                 &mut open,
@@ -1892,7 +1921,7 @@ impl ScheduledSendService {
                 source_turn.map(|turn| (session, turn)),
                 send.id,
                 due_at,
-                endpoint,
+                endpoint.filter(|_| !short),
                 now,
             )
             .await?;
@@ -2219,9 +2248,10 @@ impl ScheduledSendService {
         open.sending.insert(session);
         // Noted before delivery: the turn can fail on the limit again before
         // the outcome is recorded.
-        if let (ScheduledBy::UsageLimit { attempt, .. }, Some(turn)) = (&send.created_by, send.turn)
-        {
-            open.usage_turns.insert(session, (turn, *attempt));
+        if let ScheduledBy::UsageLimit { attempt, .. } = &send.created_by {
+            let counts = open.pending_usage_counts.get(&id).copied();
+            open.usage_turns
+                .insert(session, (turn, counts.unwrap_or([*attempt, 0])));
         }
         // Replacing a deserialized record with this clone can shrink its
         // creator tree's capacity, so keep the open-record weight in sync.
@@ -2457,6 +2487,7 @@ impl ScheduledSendService {
 
     /// Records the outcome, retrying only the write and not delivery.
     async fn finish(&self, mut send: ScheduledSend, outcome: ServiceResult<TurnId>) {
+        let reserved_turn = send.turn;
         let row = classify_scheduled_send(match &outcome {
             Ok(_) => DeliveryEvidence::Accepted,
             Err(error) => DeliveryEvidence::Error(error),
@@ -2498,6 +2529,11 @@ impl ScheduledSendService {
             match saved {
                 Ok(()) => {
                     open.remove(send.id);
+                    if send.state != ScheduledState::Sent
+                        && let Some(turn) = reserved_turn
+                    {
+                        open.take_usage_turn(send.session, turn);
+                    }
                     if send.state == ScheduledState::Pending {
                         tracing::info!(id = %send.id, session = %send.session, ?row, "scheduled send put back: the daemon is stopping or the session is busy");
                         open.insert(send.clone());
@@ -2505,6 +2541,7 @@ impl ScheduledSendService {
                             open.defer(send.due_at, send.id, now, true);
                         }
                     } else {
+                        open.pending_usage_counts.remove(&send.id);
                         open.capacity_freed(send.session, now);
                         if send.state == ScheduledState::Sent
                             && open.released_usage.contains(&send.id)
@@ -2566,7 +2603,9 @@ impl ScheduledSendService {
                 () = tokio::time::sleep(RETRY_AFTER_ERROR) => {}
             }
         }
-        self.open.lock().await.remove(send.id);
+        let mut open = self.open.lock().await;
+        open.remove(send.id);
+        open.pending_usage_counts.remove(&send.id);
         self.superseded_usage.lock().remove(&send.id);
     }
 
@@ -2645,14 +2684,13 @@ impl ScheduledSendService {
     /// sent `System` and only to an idle or parked session. Does not block
     /// (it is called on the session's actor); the record is written on a
     /// task of its own, and a failure is logged.
-    pub fn mark_usage_limit(&self, hit: UsageLimitHit) {
-        self.usage_marks.lock().insert(
-            hit.session,
-            Mark::Hit {
-                turn: hit.turn,
-                stop_at: hit.stop_at,
-            },
-        );
+    pub fn mark_usage_limit(&self, hit: UsageLimitHit) -> UsageMark {
+        let mark = Mark::Hit {
+            turn: hit.turn,
+            stop_at: hit.stop_at,
+        };
+        self.usage_marks.lock().insert(hit.session, mark);
+        UsageMark(Some(mark))
     }
 
     fn is_current_usage_hit(&self, session: SessionId, turn: TurnId) -> bool {
@@ -2797,13 +2835,21 @@ impl ScheduledSendService {
         completed: bool,
         actual_endpoint: Option<EndpointId>,
     ) {
-        if !self.probe_turns.write().remove(&(session, turn)) {
+        let probe = self.probe_turns.write().remove(&(session, turn));
+        if !probe
+            && self
+                .open
+                .try_lock()
+                .is_ok_and(|open| open.usage_turns.get(&session).map(|entry| entry.0) != Some(turn))
+        {
             return;
         }
         let this = Arc::clone(self);
         tokio::spawn(async move {
             #[cfg(feature = "test-support")]
-            this.usage_outcome_gate.pause().await;
+            if probe {
+                this.usage_outcome_gate.pause().await;
+            }
             if let Err(error) = this
                 .resolve_usage_turn(session, turn, completed, actual_endpoint)
                 .await
@@ -2868,13 +2914,8 @@ impl ScheduledSendService {
                 self.handoff_probe(&mut open, endpoint, schedule, now).await;
             }
         }
-        if open
-            .usage_turns
-            .get(&session)
-            .is_some_and(|(active, _)| *active == turn)
-            && (completed || !self.is_current_usage_hit(session, turn))
-        {
-            open.usage_turns.remove(&session);
+        if completed || !self.is_current_usage_hit(session, turn) {
+            open.take_usage_turn(session, turn);
         }
         drop(open);
         self.wake.notify_one();
@@ -2883,28 +2924,47 @@ impl ScheduledSendService {
 
     async fn schedule_usage_resume(&self, hit: UsageLimitHit) -> ServiceResult<()> {
         let row = self.sessions.get(hit.session).await?;
-        if row.hidden {
-            let mut marks = self.usage_marks.lock();
-            if matches!(marks.get(&hit.session), Some(Mark::Hit { turn, .. }) if *turn == hit.turn)
-            {
-                marks.remove(&hit.session);
-            }
-            return Ok(());
-        }
-        let attempt = {
-            let open = self.open.lock().await;
+        let mut counts = {
+            let mut open = self.open.lock().await;
             if !self.is_current_usage_hit(hit.session, hit.turn) {
                 return Ok(());
             }
-            match open.usage_turns.get(&hit.session) {
-                Some(&(turn, attempt)) if turn == hit.turn => attempt.saturating_add(1),
-                _ => 1,
-            }
+            open.take_usage_turn(hit.session, hit.turn)
         };
+        let short = hit.short_retry_after && hit.resets_at.is_none();
+        let attempt = &mut counts[usize::from(short)];
+        *attempt = attempt.saturating_add(1);
+        if row.hidden || (short && *attempt > RETRY_TRIES) {
+            let cleared = {
+                let mut marks = self.usage_marks.lock();
+                matches!(marks.get(&hit.session), Some(Mark::Hit { turn, .. }) if *turn == hit.turn)
+                    && marks.remove(&hit.session).is_some()
+            };
+            if row.hidden || !cleared {
+                return Ok(());
+            }
+            self.resolve_usage_turn(hit.session, hit.turn, false, hit.endpoint)
+                .await?;
+            self.record_terminal_usage_resume(hit.session, hit.stop_at, true)
+                .await?;
+            let mut notice = Notice {
+                severity: Severity::Warning,
+                code: RETRY_EXHAUSTED_CODE.into(),
+                message: RETRY_EXHAUSTED_TEXT.into(),
+                limit: None,
+                compaction: None,
+            };
+            let child = self.sessions.post_notice(hit.session, notice.clone()).await;
+            if let Some(parent) = row.parent {
+                notice.message = format!("Session {} has no more automatic tries.", hit.session);
+                self.sessions.post_notice(parent, notice).await?;
+            }
+            return child;
+        }
         self.save_usage_resume(
             hit.session,
             row.project_id,
-            attempt,
+            counts,
             hit.resets_at,
             hit.limit_kind,
             Some(hit.stop_at),
@@ -3034,7 +3094,7 @@ impl ScheduledSendService {
         }
         if let Some(stop_at) = deferred_stop
             && let Err(error) = self
-                .record_superseded_deferred_usage_resume(session, stop_at)
+                .record_terminal_usage_resume(session, stop_at, false)
                 .await
         {
             tracing::warn!(%error, %session, ?stop_at, "could not record a superseded deferred usage retry");
@@ -3097,6 +3157,7 @@ impl ScheduledSendService {
         Self::apply_delivery_outcome(&mut send, row, Err(error));
         self.persist(&mut send, now).await?;
         open.remove(send.id);
+        open.pending_usage_counts.remove(&send.id);
         open.capacity_freed(send.session, now);
         self.superseded_usage.lock().remove(&send.id);
         if let Err(error) = self.detach_usage_retry(open, send.id, now).await {
@@ -3106,11 +3167,17 @@ impl ScheduledSendService {
         Ok(())
     }
 
-    async fn record_superseded_deferred_usage_resume(
+    async fn record_terminal_usage_resume(
         &self,
         session: SessionId,
         stop_at: Timestamp,
+        exhausted: bool,
     ) -> ServiceResult<()> {
+        let (code, message) = if exhausted {
+            (RETRY_EXHAUSTED_CODE, RETRY_EXHAUSTED_TEXT)
+        } else {
+            ("superseded", "a message was sent to the session first")
+        };
         let now = self.clock.now();
         let mut send = ScheduledSend {
             id: ScheduledSendId::new(),
@@ -3131,8 +3198,8 @@ impl ScheduledSendService {
             state: ScheduledState::Cancelled,
             turn: None,
             error: Some(ScheduledError {
-                code: "superseded".into(),
-                message: "a message was sent to the session first".into(),
+                code: code.into(),
+                message: message.into(),
             }),
             created_at: now,
             updated_at: now,
@@ -3261,6 +3328,7 @@ impl ScheduledSendService {
         });
         self.persist(&mut send, now).await?;
         open.remove(id);
+        open.pending_usage_counts.remove(&id);
         open.capacity_freed(send.session, now);
         self.superseded_usage.lock().remove(&id);
         if let Err(error) = self.detach_usage_retry(&mut open, id, now).await {
@@ -3463,8 +3531,7 @@ impl ScheduledSendService {
     }
 }
 
-/// When a usage-limit retry is sent. Known resets get one minute plus a
-/// stable session stagger. Unknown resets use a capped five-minute ladder.
+/// When a usage-limit retry is sent, with a stable session stagger.
 fn usage_resume_due(
     now: Timestamp,
     session: SessionId,
@@ -3483,6 +3550,7 @@ fn usage_resume_due(
             .saturating_mul(1000)
             .saturating_add(USAGE_RESUME_MARGIN_MS)
             .saturating_add(usage_stagger_ms(session, 120_000)),
+        None if short_retry_after => now_ms.saturating_add(short_retry_delay(attempt, session)),
         None => {
             let doublings = attempt.saturating_sub(1).min(4);
             let wait = USAGE_RESUME_BACKOFF_MS
@@ -3498,6 +3566,12 @@ fn usage_resume_due(
             .max(floor)
             .min(now_ms.saturating_add(MAX_AHEAD_MS)),
     )
+}
+
+/// Delay in milliseconds for a retryable provider failure.
+pub fn short_retry_delay(attempt: u32, session: SessionId) -> i64 {
+    [60_000, 120_000, 300_000, 600_000, 600_000][attempt.clamp(1, RETRY_TRIES) as usize - 1]
+        + usage_stagger_ms(session, 30_000)
 }
 
 fn usage_stagger_ms(session: SessionId, span_ms: i64) -> i64 {
@@ -3699,4 +3773,16 @@ fn code_name(code: ErrorCode) -> CompactString {
         .ok()
         .and_then(|v| v.as_str().map(CompactString::from))
         .unwrap_or_else(|| "internal".into())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn short_retry_delay_caps_and_staggers() {
+        let id = super::SessionId::from_uuid(uuid::Uuid::from_u128(1));
+        let delays = [60_000, 120_000, 300_000, 600_000, 600_000, 600_000, 600_000];
+        for (attempt, base) in [1, 2, 3, 4, 5, 6, u32::MAX].into_iter().zip(delays) {
+            assert!((base..base + 30_000).contains(&super::short_retry_delay(attempt, id)));
+        }
+    }
 }

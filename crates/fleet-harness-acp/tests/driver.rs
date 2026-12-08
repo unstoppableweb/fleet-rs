@@ -195,6 +195,7 @@ async fn next_kind(stream: &mut EventStream) -> EventKind {
             | HarnessEvent::BackgroundWork { .. }
             | HarnessEvent::AutomaticWithdrawn { .. }
             | HarnessEvent::ModelFault { .. }
+            | HarnessEvent::RetryHint { .. }
             | HarnessEvent::HistoryTurnClosed(_)
             | HarnessEvent::InputSettled { .. } => {}
             other @ (HarnessEvent::Exited { .. }
@@ -342,6 +343,7 @@ async fn wait_for_terminal(stream: &mut EventStream) -> (Vec<EventKind>, Harness
             | HarnessEvent::BackgroundWork { .. }
             | HarnessEvent::AutomaticWithdrawn { .. }
             | HarnessEvent::ModelFault { .. }
+            | HarnessEvent::RetryHint { .. }
             | HarnessEvent::HistoryTurnClosed(_)
             | HarnessEvent::InputSettled { .. } => {}
             terminal @ (HarnessEvent::Exited { .. } | HarnessEvent::UnconfirmedExit { .. }) => {
@@ -4421,6 +4423,7 @@ async fn handle_methods_return_while_the_consumer_is_backed_up() {
             | HarnessEvent::LocalTurnEnd { .. }
             | HarnessEvent::AutomaticWithdrawn { .. }
             | HarnessEvent::ModelFault { .. }
+            | HarnessEvent::RetryHint { .. }
             | HarnessEvent::HistoryTurnClosed(_)
             | HarnessEvent::InputSettled { .. } => {}
             other @ HarnessEvent::SteerEcho { .. } => panic!("unexpected {other:?}"),

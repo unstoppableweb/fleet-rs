@@ -202,6 +202,8 @@ pub enum HarnessEvent {
         /// The harness's user item for it, when taken.
         item: Option<fleet_core::ItemId>,
     },
+    /// Provider HTTP status for a retryable turn failure.
+    RetryHint { status: u16 },
     /// The adapter ended with confirmation that its provider turn cannot continue.
     Exited {
         /// `None` for a requested close, otherwise the failure cause.

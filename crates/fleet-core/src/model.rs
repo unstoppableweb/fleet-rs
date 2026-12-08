@@ -1143,6 +1143,8 @@ pub struct UsageLimitStop {
     /// The endpoint the session's turn went through, when it had one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub endpoint: Option<EndpointId>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub short_retry: bool,
 }
 
 /// What kind of limit stopped a turn. Only positive evidence names one; a

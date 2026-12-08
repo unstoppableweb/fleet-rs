@@ -1288,6 +1288,9 @@ impl Env {
                             floor,
                             Timestamp::now(),
                         );
+                        if notice.code == crate::scheduled::RETRY_EXHAUSTED_CODE {
+                            return emitter.retain_notice(self.store(), notice).await;
+                        }
                         emitter.emit(EventKind::Notice { notice });
                         self.store()
                             .write(WriteCmd::SetSessionEventSeq {

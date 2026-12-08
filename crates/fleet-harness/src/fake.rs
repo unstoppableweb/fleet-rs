@@ -131,6 +131,7 @@
 //! the notices, with no reply, as a provider error does; `!fail-retry` is the
 //! retryable kind. A line `!interrupt` ends the turn `Interrupted` the same
 //! way. The first of these lines decides the end; the notices all go out.
+//! `!fail-retry <status>` also sends [`HarnessEvent::RetryHint`].
 //!
 //! # Background work directives
 //!
@@ -1432,6 +1433,12 @@ async fn play_turn(
         let _ = emit(EventKind::Notice { notice }).await;
     }
     if let Some(outcome) = ending_directive(&text) {
+        if let TurnOutcome::Failed { message, retryable } = &outcome
+            && *retryable
+            && let Ok(status) = message.parse()
+        {
+            let _ = sink.send(HarnessEvent::RetryHint { status }).await;
+        }
         return Ok(outcome);
     }
     // `!silent`: the turn ends with no assistant reply (after its tools).

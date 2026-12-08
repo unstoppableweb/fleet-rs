@@ -720,6 +720,32 @@ impl Emitter {
         self.emit_at(kind, Timestamp::now());
     }
 
+    pub(super) async fn retain_notice(
+        &mut self,
+        store: &fleet_store::Store,
+        notice: Notice,
+    ) -> ServiceResult<()> {
+        let item = Item {
+            id: ItemId::new(),
+            turn: None,
+            body: ItemBody::Notice(notice.clone()),
+            native_id: None,
+            parent: None,
+            order: Some(self.seq + 2),
+            created_at: None,
+            source: None,
+        };
+        store
+            .write(WriteCmd::UpsertItem {
+                session: self.session,
+                item: item.clone(),
+            })
+            .await?;
+        self.emit(EventKind::Notice { notice });
+        self.emit(EventKind::ItemUpserted { item });
+        Ok(())
+    }
+
     pub(super) fn model_choice_required(&mut self) {
         self.emit(EventKind::Notice {
             notice: Notice {
@@ -1486,6 +1512,8 @@ pub(super) struct Actor {
     approval_mode: Option<PermissionMode>,
     /// An interrupt remains authoritative until this turn actually ends.
     interrupted_turn: Option<TurnId>,
+    accepted_interrupt: Option<TurnId>,
+    interrupt_retry: Option<crate::scheduled::UsageMark>,
     /// Wall-clock millis `last_active_at` was last stamped from harness
     /// output (see [`ACTIVITY_STAMP_MS`]).
     activity_stamped: i64,
@@ -1533,6 +1561,7 @@ pub(super) struct Actor {
     /// The running turn hit a usage or rate limit (a `rate_limited` error
     /// notice): when it resets (Unix seconds), if the harness said.
     limit_hit: Option<LimitHit>,
+    retry_hint: Option<u16>,
     last_usage_stop_at: Option<Timestamp>,
     usage_turn_started: Option<(TurnId, std::time::Instant)>,
     /// `final_message` is a proposed plan: a later message does not replace
@@ -1727,6 +1756,8 @@ impl Actor {
             harness_withdrawal_seen: false,
             approval_mode: None,
             interrupted_turn: None,
+            accepted_interrupt: None,
+            interrupt_retry: None,
             activity_stamped: 0,
             fault: None,
             failed: None,
@@ -1735,6 +1766,7 @@ impl Actor {
             cut_turn: false,
             final_message: None,
             limit_hit: None,
+            retry_hint: None,
             last_usage_stop_at,
             usage_turn_started: None,
             final_is_plan: false,
@@ -2553,9 +2585,15 @@ impl Actor {
                 let _ = reply.send(stored);
             }
             Command::Notice { notice, reply } => {
-                self.on_notice(*notice).await;
+                let result = if notice.code == crate::scheduled::RETRY_EXHAUSTED_CODE {
+                    self.flush_items().await;
+                    self.emitter.retain_notice(self.env.store(), *notice).await
+                } else {
+                    self.on_notice(*notice).await;
+                    Ok(())
+                };
                 if let Some(reply) = reply {
-                    let _ = reply.send(Ok(()));
+                    let _ = reply.send(result.map_err(CallError::from));
                 }
             }
             Command::Respond(c) => {
@@ -4787,6 +4825,7 @@ impl Actor {
         self.pending_restart_continuation = None;
         self.usage_turn_started = None;
         self.limit_hit = None;
+        self.retry_hint = None;
         *self.live.turn_mode.lock() = None;
         self.sync_phase();
         self.live.row.lock().last_turn = self.prior_last_turn.take();
@@ -5924,7 +5963,15 @@ impl Actor {
         if result.is_err() && self.interrupted_turn == turn {
             self.interrupted_turn = previous.filter(|id| self.has_turn(*id));
         }
+        let retry = self.interrupt_retry.take();
         result?;
+        self.accepted_interrupt = turn.filter(|turn| self.has_turn(*turn));
+        if let (Some(mark), Some(scheduled)) = (retry, self.env.scheduled()) {
+            scheduled.supersede_usage_resume(self.id, mark).await;
+            self.live.row.lock().interrupted = None;
+            self.interruption_binding = Change::Reset;
+            self.publish_row().await;
+        }
         Box::pin(self.finish_held_input(true, None)).await;
         self.touch();
         Ok(())
@@ -7467,6 +7514,7 @@ impl Actor {
             HarnessEvent::BackgroundWork { tasks, truncated } => {
                 self.on_background(tasks, truncated);
             }
+            HarnessEvent::RetryHint { status } => self.retry_hint = Some(status),
             HarnessEvent::AutomaticWithdrawn { at_open } => self.on_automatic_withdrawn(at_open),
             HarnessEvent::ModelFault {
                 origin,
@@ -7586,6 +7634,7 @@ impl Actor {
                 });
         self.usage_turn_started = Some((turn, started_at));
         self.limit_hit = None;
+        self.retry_hint = None;
     }
 
     /// The session's harness for its quota: a session that named no agent
@@ -9476,12 +9525,15 @@ impl Actor {
         #[cfg(feature = "test-support")]
         self.env.turn_end_pause.pause(self.id).await;
         let harness_limit = if known { self.limit_hit.take() } else { None };
+        let retryable = matches!(outcome, TurnOutcome::Failed { retryable, .. } if retryable);
+        let bare_429 = self.retry_hint == Some(429);
+        let retry_hinted = known && self.retry_hint.take().is_some() && retryable;
         let stop_evidence = if known
             && !compacting
             && (routed_limit.is_some()
                 || (routed_generation.is_none()
-                    && harness_limit.is_some()
-                    && matches!(outcome, TurnOutcome::Failed { .. })))
+                    && (retry_hinted
+                        || harness_limit.is_some() && matches!(outcome, TurnOutcome::Failed { .. }))))
             // Asked before `turn_ended` settles the run, while it is active.
             && !(delegate && self.env.hooks().is_some_and(|h| h.in_delegation_run(self.id)))
             && !self.closing.as_ref().is_some_and(|closing| {
@@ -9489,22 +9541,27 @@ impl Actor {
                     && !matches!(closing.policy, ClosePolicy::Shutdown { .. })
             }) {
             let applied_model = self.live.handle.applied_turn_model(turn);
-            let (mut resets_at, mut limit_kind, short_retry_after) =
-                routed_limit.unwrap_or_else(|| {
+            let (mut resets_at, mut limit_kind, mut short_retry_after) = routed_limit
+                .unwrap_or_else(|| {
                     let (resets_at, kind) =
                         harness_limit.map_or((None, None), |hit| (hit.resets_at, hit.kind));
-                    self.env.deps.endpoints.usage_limit_evidence(
+                    let bare_hint = retry_hinted && resets_at.is_none() && kind.is_none();
+                    let merged = self.env.deps.endpoints.usage_limit_evidence(
                         self.id,
                         usage_turn_started,
                         resets_at,
                         kind,
                         applied_model.as_deref(),
-                    )
+                    );
+                    if bare_hint && merged.0.is_none() && merged.1 != UsageLimitKind::Account {
+                        return (None, UsageLimitKind::Rate, true);
+                    }
+                    merged
                 });
             // No source named a reset: the account's own quota may (a cached
             // read, so the actor never waits on the network).
             // The turn start warmed the cache (`quota_notices`).
-            if resets_at.is_none() && routed_limit.is_none() {
+            if resets_at.is_none() && routed_limit.is_none() && (!short_retry_after || bare_429) {
                 // The model and the account the stopped turn ran on (an
                 // unknown model: only whole-account windows count).
                 let harness = self.quota_harness();
@@ -9516,49 +9573,53 @@ impl Actor {
                 ) {
                     resets_at = Some(at);
                     limit_kind = UsageLimitKind::Account;
+                    short_retry_after = false;
                 }
             }
             Some((resets_at, limit_kind, short_retry_after))
         } else {
             None
         };
-        let (shutting_down, hit) =
-            if let Some((resets_at, limit_kind, short_retry_after)) = stop_evidence {
-                let now = self.env.deps.clock.now();
-                let at = self.last_usage_stop_at.map_or(now, |previous| {
-                    now.max(Timestamp(previous.as_millis().saturating_add(1)))
-                });
-                let mut row = self.live.row.lock();
-                let shutting_down = self.env.is_closing();
-                let hit = (!shutting_down || routed_limit.is_none()).then(|| {
-                    let endpoint = row.endpoint;
-                    row.interrupted = Some(Box::new(Interruption {
-                        at,
-                        cause: InterruptionCause::UsageLimit,
-                        mid_turn: true,
-                        cancelled_approvals: 0,
-                        continued: false,
-                        resume_error: None,
-                        limit: Some(UsageLimitStop {
-                            resets_at,
-                            kind: limit_kind,
-                            endpoint,
-                        }),
-                    }));
-                    super::UsageLimitHit {
-                        session: self.id,
-                        turn,
+        let interrupted = known && self.accepted_interrupt.take() == Some(turn);
+        let (shutting_down, hit) = if let Some((resets_at, limit_kind, short_retry_after)) =
+            stop_evidence.filter(|(reset, _, short)| !(interrupted && reset.is_none() && *short))
+        {
+            let now = self.env.deps.clock.now();
+            let at = self.last_usage_stop_at.map_or(now, |previous| {
+                now.max(Timestamp(previous.as_millis().saturating_add(1)))
+            });
+            let mut row = self.live.row.lock();
+            let shutting_down = self.env.is_closing();
+            let hit = (!shutting_down || routed_limit.is_none()).then(|| {
+                let endpoint = row.endpoint;
+                row.interrupted = Some(Box::new(Interruption {
+                    at,
+                    cause: InterruptionCause::UsageLimit,
+                    mid_turn: true,
+                    cancelled_approvals: 0,
+                    continued: false,
+                    resume_error: None,
+                    limit: Some(UsageLimitStop {
                         resets_at,
-                        limit_kind,
+                        kind: limit_kind,
                         endpoint,
-                        stop_at: at,
-                        short_retry_after,
-                    }
-                });
-                (shutting_down, hit)
-            } else {
-                (self.env.is_closing(), None)
-            };
+                        short_retry: short_retry_after && resets_at.is_none(),
+                    }),
+                }));
+                super::UsageLimitHit {
+                    session: self.id,
+                    turn,
+                    resets_at,
+                    limit_kind,
+                    endpoint,
+                    stop_at: at,
+                    short_retry_after,
+                }
+            });
+            (shutting_down, hit)
+        } else {
+            (self.env.is_closing(), None)
+        };
         let outcome = if !shutting_down
             && routed_limit.is_some()
             && matches!(outcome, TurnOutcome::Completed)
@@ -9594,7 +9655,13 @@ impl Actor {
             && self.env.deps.usage_resume.enabled()
             && let (Some(hit), Some(scheduled)) = (hit, self.env.scheduled())
         {
-            scheduled.mark_usage_limit(hit);
+            let mark = scheduled.mark_usage_limit(hit);
+            if self.interrupted_turn == Some(turn)
+                && hit.short_retry_after
+                && hit.resets_at.is_none()
+            {
+                self.interrupt_retry = Some(mark);
+            }
             Some((scheduled, hit))
         } else {
             None

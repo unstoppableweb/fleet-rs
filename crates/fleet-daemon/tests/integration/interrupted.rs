@@ -1003,6 +1003,7 @@ async fn write_usage_interruption(
             resets_at: Some(at.as_millis() / 1000 + 3600),
             kind: UsageLimitKind::Account,
             endpoint: None,
+            short_retry: false,
         }),
     }));
     kernel
@@ -1908,6 +1909,7 @@ async fn crash_recovery_preserves_usage_stop_and_auto_resume_skips_it() {
             resets_at: Some(90_000),
             kind: UsageLimitKind::Account,
             endpoint: None,
+            short_retry: false,
         }),
     }));
     Store::open(Paths::new(home.path()).db, StoreConfig::default())
