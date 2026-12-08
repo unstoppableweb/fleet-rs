@@ -5695,6 +5695,7 @@ async fn account_proxy_429_sets_the_usage_stop_and_reset_based_retry() {
             resets_at: Some(resets_at),
             kind: UsageLimitKind::Account,
             endpoint: stopped.endpoint,
+            short_retry: false,
         })
     );
     eventually("reset-based usage retry", async || {
@@ -6133,6 +6134,112 @@ async fn retry_hint_preserves_gateway_account_evidence() {
             ..
         } if at == reset
     ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bare_429_uses_the_exhausted_serving_account_reset() {
+    let reset = LIMIT_TEST_NOW + 3 * 3600;
+    let answer = Arc::new(move |line: &str, body: &str| {
+        if line.starts_with("GET /v8/management/") {
+            return serde_json::json!({"files": [
+                {"auth_index": "0aa0", "provider": "claude"},
+                {"auth_index": "0bb0", "provider": "claude"}
+            ]})
+            .to_string();
+        }
+        let call: serde_json::Value = serde_json::from_str(body).unwrap();
+        let at = if call["auth_index"] == "0bb0" {
+            reset
+        } else {
+            LIMIT_TEST_NOW + 3600
+        };
+        let usage = serde_json::json!({"seven_day": {
+            "utilization": 100.0,
+            "resets_at": jiff::Timestamp::from_second(at).unwrap().to_string()
+        }});
+        serde_json::json!({"status_code": 200, "header": {}, "body": usage.to_string()}).to_string()
+    });
+    let stub = Stub::start_with(Some((answer, Duration::ZERO))).await;
+    let home = TempDir::new().unwrap();
+    let recorder = Recorder {
+        kind: Some(HarnessKind::Claude),
+        ..Recorder::default()
+    };
+    let opened = Arc::clone(&recorder.opened);
+    let kernel = Kernel::open_with_routing_and_clock(
+        Paths::new(home.path()),
+        DaemonConfig::default(),
+        DriverRegistry::new().with(Arc::new(recorder)),
+        Supervisor::new(),
+        RoutingConfig {
+            account_proxies: vec![AccountProxyConfig {
+                management_key: Some(key_file(home.path(), "test-management-key")),
+                ..proxy(&stub, true)
+            }],
+            claude_quota_proxy: Some("cpa".into()),
+            ..RoutingConfig::default()
+        },
+        ManualClock::new(fleet_core::Timestamp(LIMIT_TEST_NOW * 1000)),
+    )
+    .await
+    .unwrap();
+    kernel.deps.usage_resume.set(Some(true)).await.unwrap();
+    let rig = Rig {
+        kernel,
+        opened,
+        home,
+        cwd: TempDir::new().unwrap(),
+    };
+    let session = rig
+        .create(|request| {
+            request.harness.kind = HarnessKind::Claude;
+            request.harness.agent = Some("fake:steer=1".into());
+            request.endpoint = Some(fleet_daemon::endpoints::config_profile_id("cpa-claude"));
+        })
+        .await
+        .unwrap();
+    let route = rig.last_open().endpoint.unwrap();
+    stub.reply(200, "20261119120000-0aa0-r1");
+    assert_eq!(harness_post(&route, LIMIT_TURN_PATH, &[]).await.status, 200);
+
+    let turn = start_held_turn(&rig, session.id, "!wait\n!fail-retry 429").await;
+    let since = Some(Instant::now());
+    stub.reply(429, "20261119120000-0bb0-r2");
+    assert_eq!(harness_post(&route, LIMIT_TURN_PATH, &[]).await.status, 429);
+    eventually(
+        "the reset for the account that served the turn",
+        async || {
+            rig.kernel
+                .deps
+                .endpoints
+                .quota_reset(session.id, &session.harness, None, since)
+                == Some(reset)
+        },
+    )
+    .await;
+    let retry = finish_limit_turn(&rig, session.id, turn).await;
+    let limit = rig
+        .kernel
+        .sessions
+        .get(session.id)
+        .await
+        .unwrap()
+        .interrupted
+        .unwrap()
+        .limit
+        .unwrap();
+    rig.kernel.shutdown().await;
+
+    assert_eq!(
+        (limit.kind, limit.resets_at),
+        (UsageLimitKind::Account, Some(reset)),
+        "Use the reset for the account that served the turn."
+    );
+    assert!(
+        matches!(retry.created_by, ScheduledBy::UsageLimit { resets_at: Some(at), limit_kind: UsageLimitKind::Account, .. } if at == reset)
+    );
+    let first_due = (reset + 60) * 1000;
+    assert!((first_due..first_due + 120_000).contains(&retry.due_at.as_millis()));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

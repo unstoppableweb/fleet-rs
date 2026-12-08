@@ -1458,10 +1458,21 @@ daemon restart without a persisted counter or deleted-child records.
     - A known reset `R` with kind `rate`, a `Retry-After` of 1 to 60 s and no
       other reset source: `R` plus a session stagger under 30 s.
     - A known reset `R` in any other case: `R` plus 60 s plus a session
-      stagger under 120 s.
+      stagger under 120 s. If the kind is unknown, ignore a reset more than
+      two hours away.
+    - For a bare 429, the daemon reads the cached quota for the account that
+      served the turn. If a full quota window gives a reset, use that reset.
     - A retry hint without limit details uses kind `rate` and delays of 1, 2,
-      5, 10 and 10 minutes plus a session stagger under 30 s. If all five
-      retries fail, the daemon posts a notice and stops the sequence.
+      5, 10 and 10 minutes plus a session stagger under 30 s.
+      A `Retry-After` header on a 503 or 408 does not change the wait.
+      If all five retries fail, the daemon posts a notice and stops the sequence.
+      After a restart of fleetd, a pending retry keeps its due time and its
+      count of tries starts again. A new failure counts its tries from the first.
+      The daemon does not retry an exhausted stop after restart. Attempts from
+      the other sequence do not count as short tries.
+      The daemon keeps the notice in the session's Fleet
+      transcript and in its parent's Fleet transcript, if it has a parent.
+      The daemon does not send the notice to the parent model.
     - Other unknown resets: now plus the ladder step for `attempt` and a session
       stagger under 30 s. The ladder is 5, 10, 20 and 40 minutes, then 60
       minutes for every later attempt.
@@ -1470,9 +1481,10 @@ daemon restart without a persisted counter or deleted-child records.
     work"). The session stagger is a hash of the session id, so it is the same
     after a restart.
     - *Probe group.* Only automatic retries (no `creator`) with no known
-      reset join a group; a retry a person or agent moved never does. The group key
-      is the session's endpoint id. The group's earliest due retry is the
-      probe. Its own resume turn is the probe: no synthetic request is sent.
+      reset can join a group. Short retries do not join a group.
+      The group key is the session's endpoint id. The first retry due in the
+      group is the probe. The scheduler uses that turn as the probe. It does
+      not send a separate request.
       The other retries are held. A held retry stays `pending` and is not
       due. Its due time shows the group's next time plus a stagger under 30 s.
     - A probe turn that completes releases the retries held when it started.
@@ -1480,6 +1492,8 @@ daemon restart without a persisted counter or deleted-child records.
       order. Fresh retries keep their backoff and join the next probe cycle.
     - A probe turn that hits the limit again moves the group to `waiting`
       until the probe's new due time. The held retries follow that time.
+      If the turn qualifies for a short retry, the scheduler hands the probe
+      to the next held retry instead.
     - A probe turn that ends without completing (other than a new limit hit),
       a refused send, a cancel, or no turn end within 30 minutes hands the
       probe to the next held retry at its due time. There is no mass release.
@@ -1487,8 +1501,8 @@ daemon restart without a persisted counter or deleted-child records.
       A failed write during handoff leaves the group blocked until retiming
       succeeds on retry.
     - Group state is in memory. On start, the scheduler rebuilds it from the
-      pending unknown-reset retries. Overdue retries of one endpoint wait
-      behind one probe.
+      pending retries with no known reset, other than short retries.
+      Overdue retries in the same group wait behind one probe.
     - *Cancel.* A pending retry is cancelled as `superseded` when the session
       moves on. A deferred retry that is superseded leaves a `cancelled` record.
       A cancel never removes a hit newer than the caller's mark, so the send's
@@ -1502,6 +1516,9 @@ daemon restart without a persisted counter or deleted-child records.
         accepted. It cancels the sends of the stop it observed before it
         waited for the scheduler, so a newer usage hit that landed during the
         wait keeps its retry.
+      - An accepted interrupt cancels the short retry for its turn. It does
+        so even if the turn fails before the harness accepts the interrupt.
+        Restart does not restore that retry.
       - An explicit resume that succeeds. It also clears the record. A failed
         resume keeps the record (`resume_error`) and the retry.
       - An interrupted usage-limit resume with a continuation schedules a

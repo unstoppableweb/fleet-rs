@@ -22,7 +22,7 @@ use async_trait::async_trait;
 use fleet_core::endpoint::{
     EndpointApi, EndpointAuth, EndpointCompat, EndpointProfile, EndpointVia,
 };
-use fleet_core::event::TurnInput;
+use fleet_core::event::{EventKind, TurnInput};
 use fleet_core::model::{
     HarnessKind, HarnessRef, Interruption, InterruptionCause, PermissionMode, SendOptions,
     SessionStateKind, UsageLimitKind, UsageLimitStop,
@@ -297,6 +297,26 @@ fn subscribe(kernel: &Kernel) -> Subscription {
         .bus()
         .subscribe(SubscriptionFilter::default(), None)
         .expect("subscribe")
+}
+
+async fn exhaustion_warning(sub: &mut Subscription, id: SessionId) {
+    while let Some(Delivery::Event(delivery)) = sub.next().await {
+        if let EventBody::Session { event, .. } = &*delivery.body
+            && event.session == id
+            && let EventKind::Notice { notice } = &event.kind
+            && notice.code == "retry_exhausted"
+        {
+            return;
+        }
+    }
+    panic!("The event stream ended before the retry warning.");
+}
+
+async fn pending_usage_retry(kernel: &Kernel, id: SessionId) -> Option<ScheduledSend> {
+    usage_resumes(kernel, id)
+        .await
+        .into_iter()
+        .find(|send| send.state == ScheduledState::Pending)
 }
 
 /// The scheduled-send states published for `id`, until one is final, and the
@@ -842,6 +862,7 @@ fn with_usage_stop(
             resets_at,
             kind,
             endpoint: row.endpoint,
+            short_retry: false,
         }),
     }));
     row
@@ -2055,6 +2076,165 @@ async fn a_retryable_provider_failure_is_tried_five_times_then_stops_with_one_no
     kernel.shutdown().await;
 }
 
+async fn retained_retry_warnings(kernel: &Kernel, id: SessionId) -> usize {
+    kernel
+        .sessions
+        .transcript(id, fleet_protocol::PageRequest::first(100))
+        .await
+        .unwrap()
+        .items
+        .iter()
+        .filter(|item| {
+            matches!(
+                &item.body,
+                fleet_core::event::ItemBody::Notice(notice)
+                    if notice.code == "retry_exhausted"
+                        && notice.severity == fleet_core::event::Severity::Warning
+            )
+        })
+        .count()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retry_exhaustion_is_retained_for_the_child_and_parked_parent() {
+    let (home, cwd) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let clock = ManualClock::new(T0);
+    let kernel = open(home.path(), Arc::clone(&clock)).await;
+    let parent = session(&kernel, cwd.path()).await;
+    let child = kernel
+        .sessions
+        .create_child(
+            &RequestCtx::internal(),
+            parent,
+            CreateSession {
+                harness: HarnessRef::new(HarnessKind::Fake),
+                cwd: Some(cwd.path().to_owned()),
+                mcp_servers: None,
+                worktree: None,
+                model: None,
+                reasoning_effort: None,
+                speed: None,
+                permission_mode: Some(PermissionMode::Ask),
+                endpoint: None,
+                title: None,
+                no_endpoint: false,
+                plugins: None,
+                disabled_skills: Vec::new(),
+                initial_prompt: None,
+            },
+        )
+        .await
+        .unwrap()
+        .id;
+    kernel.sessions.park(parent).await.unwrap();
+    let mut sub = subscribe(&kernel);
+    let text = "!fail-retry 429";
+    failing_turn(&kernel, child, text).await;
+    for _ in 0..5 {
+        let retry = wait_for("the child's next retry", || {
+            pending_usage_retry(&kernel, child)
+        })
+        .await;
+        let retry = kernel
+            .scheduled
+            .update(
+                retry.id,
+                ScheduledUpdate {
+                    due_at: None,
+                    text: Some(text.into()),
+                    expected_revision: None,
+                },
+            )
+            .await
+            .unwrap();
+        let delay = retry.due_at.0 - clock.now().0;
+        clock.advance(Duration::from_millis(u64::try_from(delay).unwrap()));
+        let sent = final_record(&kernel, retry.id).await;
+        assert_eq!(sent.state, ScheduledState::Sent);
+        crate::wait::turn_ended(&kernel, child, sent.turn.unwrap()).await;
+    }
+
+    let (mut child_events, mut parent_events) = (0, 0);
+    let mut quiet = Duration::from_secs(10);
+    while let Ok(Some(delivery)) = tokio::time::timeout(quiet, sub.next()).await {
+        if let Delivery::Event(delivery) = delivery
+            && let EventBody::Session { event, .. } = &*delivery.body
+            && let EventKind::Notice { notice } = &event.kind
+            && notice.code == "retry_exhausted"
+        {
+            if event.session == child {
+                child_events += 1;
+                quiet = Duration::from_millis(500);
+            } else if event.session == parent {
+                parent_events += 1;
+            }
+        }
+    }
+    assert_eq!(child_events, 1);
+    assert_eq!(
+        retained_retry_warnings(&kernel, parent).await,
+        1,
+        "The parent transcript must keep one retry warning."
+    );
+    assert_eq!(retained_retry_warnings(&kernel, child).await, 1);
+    assert_eq!(parent_events, 1);
+    assert_eq!(
+        kernel.sessions.get(parent).await.unwrap().state,
+        fleet_core::model::SessionState::Parked
+    );
+    assert_eq!(turns_started(&kernel, parent).await, Vec::<TurnId>::new());
+    assert!(pending_usage_retry(&kernel, child).await.is_none());
+    kernel.shutdown().await;
+
+    let reopened = open_unstarted(home.path(), clock).await;
+    assert_eq!(retained_retry_warnings(&reopened, parent).await, 1);
+    assert_eq!(retained_retry_warnings(&reopened, child).await, 1);
+    assert!(pending_usage_retry(&reopened, child).await.is_none());
+    reopened.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn old_ladder_attempts_do_not_spend_short_tries() {
+    let (home, cwd) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let clock = ManualClock::new(T0);
+    let kernel = open(home.path(), Arc::clone(&clock)).await;
+    let id = session(&kernel, cwd.path()).await;
+    let stop_at = Timestamp(T0.0 - 3_600_000);
+    let row = with_usage_stop(
+        kernel.sessions.get(id).await.unwrap(),
+        stop_at,
+        None,
+        UsageLimitKind::Unknown,
+    );
+    let send = seeded_usage_send(&row, T0, stop_at, 5, "!fail-retry 503");
+    kernel.shutdown().await;
+    seed_scheduled_rows(home.path(), vec![row], vec![send.clone()]).await;
+
+    let kernel = open_unstarted(home.path(), Arc::clone(&clock)).await;
+    let mut sub = subscribe(&kernel);
+    kernel.start_scheduled_sends();
+    let sent = final_record(&kernel, send.id).await;
+    assert_eq!(sent.state, ScheduledState::Sent);
+    crate::wait::turn_ended(&kernel, id, sent.turn.unwrap()).await;
+    let next = tokio::select! {
+        send = wait_for("the first short retry", || pending_usage_retry(&kernel, id)) => Some(send),
+        () = exhaustion_warning(&mut sub, id) => None,
+    };
+    assert!(next.is_some(), "The old retry must not use a short try.");
+    let retry = next.unwrap();
+    assert!(matches!(
+        retry.created_by,
+        ScheduledBy::UsageLimit {
+            attempt: 1,
+            resets_at: None,
+            limit_kind: UsageLimitKind::Rate,
+            ..
+        }
+    ));
+    assert!((60_000..90_000).contains(&(retry.due_at.0 - clock.now().0)));
+    kernel.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_person_can_cancel_a_provider_retry_and_a_400_schedules_none() {
     let (home, cwd) = (TempDir::new().unwrap(), TempDir::new().unwrap());
@@ -2092,6 +2272,119 @@ async fn a_person_can_cancel_a_provider_retry_and_a_400_schedules_none() {
     assert!(kernel.sessions.get(id).await.unwrap().interrupted.is_none());
     assert_eq!(usage_resumes(&kernel, id).await.len(), 1);
     kernel.shutdown().await;
+}
+
+#[derive(Default)]
+struct InterruptAckFakeDriver {
+    inner: FakeDriver,
+    ack: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait]
+impl HarnessDriver for InterruptAckFakeDriver {
+    fn kind(&self) -> HarnessKind {
+        self.inner.kind()
+    }
+
+    fn capabilities(&self, agent: Option<&str>) -> fleet_core::Capabilities {
+        self.inner.capabilities(agent)
+    }
+
+    async fn open(
+        &self,
+        spec: SessionSpec,
+        sink: EventSink,
+    ) -> Result<Arc<dyn HarnessSession>, HarnessError> {
+        Ok(Arc::new(InterruptAckFakeSession {
+            inner: self.inner.open(spec, sink).await?,
+            ack: Arc::clone(&self.ack),
+        }))
+    }
+}
+
+#[derive(Debug)]
+struct InterruptAckFakeSession {
+    inner: Arc<dyn HarnessSession>,
+    ack: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait]
+impl HarnessSession for InterruptAckFakeSession {
+    fn native_ref(&self) -> fleet_core::model::NativeRef {
+        self.inner.native_ref()
+    }
+
+    async fn start_turn(&self, turn: TurnId, input: TurnInput) -> Result<(), HarnessError> {
+        self.inner.start_turn(turn, input).await
+    }
+
+    async fn interrupt(&self) -> Result<(), HarnessError> {
+        self.inner.steer(TurnInput::text("End the turn.")).await?;
+        self.ack.notified().await;
+        Ok(())
+    }
+
+    async fn respond(
+        &self,
+        request: fleet_core::RequestId,
+        decision: fleet_core::event::Decision,
+    ) -> Result<(), HarnessError> {
+        self.inner.respond(request, decision).await
+    }
+
+    async fn close(
+        &self,
+        mode: fleet_harness::CloseMode,
+    ) -> Result<fleet_core::model::NativeRef, HarnessError> {
+        self.inner.close(mode).await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn accepted_interrupt_cancels_a_short_retry_classified_before_ack() {
+    let (home, cwd) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let clock = ManualClock::new(T0);
+    let driver = Arc::new(InterruptAckFakeDriver::default());
+    let drivers = DriverRegistry::new().with(driver.clone());
+    let kernel = open_with(home.path(), Arc::clone(&clock), drivers).await;
+    let id = session(&kernel, cwd.path()).await;
+    let turn = kernel
+        .sessions
+        .send_turn_with_options(
+            &RequestCtx::internal(),
+            id,
+            TurnInput::text("!wait\n!fail-retry 429"),
+            SendOptions::default(),
+            None,
+        )
+        .await
+        .unwrap();
+    let interrupt = tokio::spawn({
+        let kernel = Arc::clone(&kernel);
+        async move { kernel.sessions.interrupt(id).await }
+    });
+    crate::wait::turn_ended(&kernel, id, turn).await;
+    let retry = wait_for("the retry before the interrupt reply", || {
+        pending_usage_retry(&kernel, id)
+    })
+    .await;
+    assert!(!interrupt.is_finished());
+    driver.ack.notify_one();
+    interrupt.await.unwrap().unwrap();
+
+    let delay = retry.due_at.0 - clock.now().0;
+    clock.advance(Duration::from_millis(u64::try_from(delay).unwrap() + 1));
+    assert_eq!(
+        final_record(&kernel, retry.id).await.state,
+        ScheduledState::Cancelled,
+        "An accepted interrupt must cancel the short retry."
+    );
+    assert_eq!(turns_started(&kernel, id).await, [turn]);
+    kernel.shutdown().await;
+
+    let reopened = open_unstarted(home.path(), clock).await;
+    assert!(pending_usage_retry(&reopened, id).await.is_none());
+    reopened.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3162,6 +3455,128 @@ async fn a_known_reset_rehit_waits_then_releases_the_unknown_endpoint_group() {
     .await;
     assert!(release_at > retry.due_at);
     assert_eq!(turns_started(&kernel, held_session).await.len(), 0);
+    kernel.shutdown().await;
+}
+
+#[derive(Default)]
+struct AccountLimitFakeDriver(EndpointRoutingFakeDriver);
+
+#[async_trait]
+impl HarnessDriver for AccountLimitFakeDriver {
+    fn kind(&self) -> HarnessKind {
+        self.0.kind()
+    }
+
+    fn capabilities(&self, agent: Option<&str>) -> fleet_core::Capabilities {
+        self.0.capabilities(agent)
+    }
+
+    async fn open(
+        &self,
+        spec: SessionSpec,
+        sink: EventSink,
+    ) -> Result<Arc<dyn HarnessSession>, HarnessError> {
+        let (inner_sink, mut stream) = fleet_harness::sink::channel(64);
+        tokio::spawn(async move {
+            while let Some(mut event) = stream.recv().await {
+                if let fleet_harness::HarnessEvent::Event(EventKind::Notice { notice }) = &mut event
+                    && let Some(limit) = &mut notice.limit
+                    && limit.resets_at.is_some()
+                {
+                    limit.kind = Some(UsageLimitKind::Account);
+                }
+                if sink.send(event).await.is_err() {
+                    break;
+                }
+            }
+        });
+        self.0.open(spec, inner_sink).await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn short_retry_fires_while_the_endpoint_probe_waits_for_account_reset() {
+    let (home, cwd) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let clock = ManualClock::new(T0);
+    let kernel = open_endpoint_routing_fake(home.path(), Arc::clone(&clock)).await;
+    let probe = session(&kernel, cwd.path()).await;
+    let held = session(&kernel, cwd.path()).await;
+    let short = session(&kernel, cwd.path()).await;
+    let endpoint = create_endpoint(&kernel).await;
+    for id in [probe, held, short] {
+        set_endpoint(&kernel, id, endpoint).await;
+    }
+
+    let stop_at = Timestamp(T0.0 - 3_600_000);
+    let mut rows = Vec::new();
+    for id in [probe, held] {
+        rows.push(with_usage_stop(
+            kernel.sessions.get(id).await.unwrap(),
+            stop_at,
+            None,
+            UsageLimitKind::Unknown,
+        ));
+    }
+    let reset = T0.0 / 1000 + 2 * 24 * 60 * 60;
+    let probe_send = seeded_usage_send(
+        &rows[0],
+        Timestamp(T0.0 - 60_000),
+        stop_at,
+        1,
+        &format!("!limit 100 {reset}\n!fail limit"),
+    );
+    let held_send = seeded_usage_send(
+        &rows[1],
+        Timestamp(T0.0 - 30_000),
+        stop_at,
+        1,
+        fleet_daemon::scheduled::USAGE_RESUME_TEXT,
+    );
+    kernel.shutdown().await;
+    seed_scheduled_rows(
+        home.path(),
+        rows,
+        vec![probe_send.clone(), held_send.clone()],
+    )
+    .await;
+
+    let drivers = DriverRegistry::new().with(Arc::new(AccountLimitFakeDriver::default()));
+    let kernel = open_with(home.path(), Arc::clone(&clock), drivers).await;
+    let sent = final_record(&kernel, probe_send.id).await;
+    assert_eq!(sent.state, ScheduledState::Sent);
+    crate::wait::turn_ended(&kernel, probe, sent.turn.unwrap()).await;
+    let waiting = wait_for("the retry at the account reset", || async {
+        let waiting = pending_usage_retry(&kernel, probe).await?;
+        let held_retry = kernel.scheduled.get(held_send.id).await.unwrap();
+        (held_retry.due_at >= waiting.due_at).then_some(waiting)
+    })
+    .await;
+    assert!(matches!(
+        waiting.created_by,
+        ScheduledBy::UsageLimit { resets_at: Some(at), limit_kind: UsageLimitKind::Account, .. } if at == reset
+    ));
+
+    failing_turn(&kernel, short, "!fail-retry 503").await;
+    let retry = wait_for("the short retry", || pending_usage_retry(&kernel, short)).await;
+    let delay = retry.due_at.0 - clock.now().0;
+    assert!(
+        (60_000..90_000).contains(&delay),
+        "The short retry must not wait for the account reset. Delay in ms: {delay}."
+    );
+    clock.advance(Duration::from_millis(u64::try_from(delay).unwrap()));
+    assert_eq!(
+        final_record(&kernel, retry.id).await.state,
+        ScheduledState::Sent
+    );
+    assert_eq!(
+        kernel.scheduled.get(waiting.id).await.unwrap().state,
+        ScheduledState::Pending
+    );
+    assert_eq!(
+        kernel.scheduled.get(held_send.id).await.unwrap().state,
+        ScheduledState::Pending
+    );
+    assert_eq!(turns_started(&kernel, held).await, Vec::<TurnId>::new());
     kernel.shutdown().await;
 }
 

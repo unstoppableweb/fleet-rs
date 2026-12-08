@@ -417,8 +417,7 @@ pub enum ItemBody {
     /// turn leaves no row, so a healthy session pays nothing for this.
     /// Clients without `feature::TURN_OUTCOMES` get a system message instead.
     TurnEnd(TurnOutcome),
-    /// An error notice the session raised (a provider or harness error), kept
-    /// where it happened. Only [`Severity::Error`] notices become items.
+    /// A session notice that the daemon keeps in the transcript.
     /// Clients without `feature::TURN_OUTCOMES` get a system message instead.
     Notice(Notice),
     /// A durable proxy account move, negotiated with `session.accounts`.
