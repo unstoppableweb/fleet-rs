@@ -11076,13 +11076,13 @@ answers `remote_controller_refused`, sends `session.ended` (`revoked` for a
 removed device, `disconnected` for an expired delegation), and then closes
 the session.
 One host-wide writer budgets 8 MiB and 2,000 frames per second.
-It charges answers, pushes, keepalives and refusals to the same budget.
+It uses the same budget for requests, answers, pushes, keepalives and refusals.
 Its queue holds at most 128 messages and four built or waiting answers.
 It refuses a message whose encoded frames exceed 8 MiB.
 Stale pushes share the mirror and coalesce under pressure.
 Their interval starts at 500 ms and can grow to five seconds.
 The relay's session write cap is 32 MiB. Its shared queue holds at most 64 MiB.
-A full relay queue returns `Busy`. The host retries for at most two seconds.
+A full relay queue returns `Busy`. The host retries non-request writes for at most two seconds.
 The stack below defines the wire and memory limits.
 
 ### Remote control: the stack (`fleet-relay`)
