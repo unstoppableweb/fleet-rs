@@ -1417,20 +1417,28 @@ daemon restart without a persisted counter or deleted-child records.
     up to 2 min, then fires anyway (a still-settling session refuses it
     `conflict`); one held by a running turn looks again every 5 s with no
     limit, so it is sent when the turn ends. A failed send an agent made
-    posts one `scheduled_send_failed` notice to the creator's sessions
-    (best effort). So an overdue send that races restart recovery's resume of
+    posts one `scheduled_send_failed` notice to the session that made it
+    (`ScheduledCreator::Session.notify`, the caller's attributed session,
+    never an authority; none when fleet does not know it; best effort, so a
+    stop right after the failure can lose it). A record whose session row
+    is deleted (the delete cascades to the stored record) fails `not_found`
+    when its reservation write fails, and leaves the line. So an overdue send that races restart recovery's resume of
     its session is still sent, and busy targets never hold the slots of
     sends that can go. A session that turns busy or
     starts resuming between that look and delivery is waited for by the send
     itself (`TurnPlan.wait_until`, `SCHEDULED_RACE_WAIT`, 10 s: on
     `slot_changed` while `Opening`, polling a busy actor every 250 ms; for a
     scheduled send the actor answers `Busy` before it checks `if_state`), so
-    `if_state` is always checked against the state it delivers in. A scheduled `Human` send keeps a person's reopen
+    `if_state` is always checked against the state it delivers in. A send
+    that does not steer and still meets `Busy` when that wait ends
+    (`UnsentCause::Busy`) goes back to `pending` behind a 5 s look, if a
+    client made it; a usage-limit retry fails `conflict`. A scheduled `Human` send keeps a person's reopen
     and stop rules but is not their live reply (`TurnPlan.scheduled`): it
     settles no open async question or kept plan and does not mark the session
     seen by a person (the orchestrator's call; the owner may overrule it).
-    Only cancellation caused by daemon shutdown before dispatch puts the
-    record back to `pending` with no turn; the next start sends it once.
+    Only cancellation caused by daemon shutdown before dispatch (the next
+    start sends it once) and that `Busy` put the record back to `pending`
+    with no turn.
     At most 100 open records per session, 10 000 in
     all and 64 MiB of their text are held (`ResourceExhausted` beyond); the
     whole records stay in memory, so that bound is the memory bound.

@@ -54,7 +54,7 @@ use crate::worktrees::WorktreeService;
 /// Most scheduled sends in flight at once, so a thousand due together (a
 /// restart after downtime) do not flood admission with resumes. A send whose
 /// session is resuming or running a turn waits in line without a slot
-/// ([`DEFER_LIMIT_MS`]), so the slots go to sends that can be delivered.
+/// ([`Open::defer`]), so the slots go to sends that can be delivered.
 const MAX_IN_FLIGHT: usize = 8;
 /// Final records older than this are pruned at start.
 const KEEP_FINAL: Duration = Duration::from_hours(30 * 24);
@@ -198,7 +198,8 @@ struct Open {
     bytes: usize,
     /// Due records waiting for their session (resuming or running a turn)
     /// without a delivery slot: the time they wait under in `due` instead of
-    /// their `due_at`, and when they first waited. In memory only.
+    /// their `due_at`, and when their wait started (a running turn starts it
+    /// again at each look). In memory only.
     deferred: HashMap<ScheduledSendId, (Timestamp, Timestamp)>,
     /// Sessions a send is being delivered to: at most one at a time each, so
     /// two sends due together go one after the other.
@@ -457,8 +458,12 @@ fn person_of(ctx: &RequestCtx) -> (bool, Option<ScheduledClient>) {
     (true, Some(client))
 }
 
-/// The creator a request's caller gets (the same as `schedule_send` builds today).
-pub(crate) fn creator_for(authority: &crate::reach::CallerAuthority) -> ScheduledCreator {
+/// The creator a request's caller gets (the same as `schedule_send` builds
+/// today). `notify` is the caller's attributed session, for notices only.
+pub(crate) fn creator_for(
+    authority: &crate::reach::CallerAuthority,
+    notify: Option<SessionId>,
+) -> ScheduledCreator {
     match authority.floor {
         None => ScheduledCreator::Person,
         Some(floor) => ScheduledCreator::Session {
@@ -468,6 +473,7 @@ pub(crate) fn creator_for(authority: &crate::reach::CallerAuthority) -> Schedule
                 pid: identity.pid,
                 start_time: identity.start_time,
             }),
+            notify,
         },
     }
 }
@@ -2190,6 +2196,26 @@ impl ScheduledSendService {
                 group.candidate = candidate;
                 group.waiting_probe = waiting_probe;
             }
+            // Its session was deleted, and its stored record with it: drop
+            // it here too, or it stays first in line and stops the scheduler.
+            if let Ok(None) = self
+                .store
+                .read(move |conn| fleet_store::sessions::get(conn, session))
+                .await
+            {
+                open.remove(id);
+                open.forget_usage(id);
+                send.state = ScheduledState::Failed;
+                send.turn = None;
+                send.error = Some(ScheduledError {
+                    code: "not_found".into(),
+                    message: format!("session {session} was deleted"),
+                });
+                self.announce(&send);
+                drop(open);
+                self.notify_creator(&send);
+                return Ok(());
+            }
             return Err(error);
         }
         if let Some(endpoint) = probe_endpoint {
@@ -2250,6 +2276,7 @@ impl ScheduledSendService {
                 tree,
                 floor,
                 process,
+                ..
             }) => {
                 let tree: Arc<[SessionId]> = Arc::from(tree.as_slice());
                 let floor = *floor;
@@ -2405,8 +2432,16 @@ impl ScheduledSendService {
                 send.state = ScheduledState::Pending;
                 send.turn = None;
             }
+            // A usage-limit retry keeps its probe state: it fails instead.
+            (DeliveryOutcome::Busy, Err(_))
+                if matches!(send.created_by, ScheduledBy::Client { .. }) =>
+            {
+                send.state = ScheduledState::Pending;
+                send.turn = None;
+            }
             (
                 DeliveryOutcome::Rejected
+                | DeliveryOutcome::Busy
                 | DeliveryOutcome::ClosingMailbox
                 | DeliveryOutcome::Removed,
                 Err(error),
@@ -2472,8 +2507,13 @@ impl ScheduledSendService {
                 Ok(()) => {
                     open.remove(send.id);
                     if send.state == ScheduledState::Pending {
-                        tracing::info!(id = %send.id, session = %send.session, "scheduled send put back: the daemon is stopping");
                         open.insert(send.clone());
+                        if row == DeliveryOutcome::Busy {
+                            tracing::info!(id = %send.id, session = %send.session, "scheduled send put back: its session is running a turn");
+                            open.defer(send.due_at, send.id, now, true);
+                        } else {
+                            tracing::info!(id = %send.id, session = %send.session, "scheduled send put back: the daemon is stopping");
+                        }
                     } else {
                         open.capacity_freed(send.session, now);
                         if send.state == ScheduledState::Sent
@@ -2593,7 +2633,7 @@ impl ScheduledSendService {
             revision: 0,
             by_person,
             client,
-            creator: Some(creator_for(&authority)),
+            creator: Some(creator_for(&authority, ctx.caller.session().copied())),
         };
         let before = self.usage_mark(session);
         let mark_stop = before.0.and_then(Mark::stop_at);
@@ -3380,9 +3420,13 @@ impl ScheduledSendService {
     }
 
     /// Tells the agent session that made a failed send why, once, as a
-    /// notice. Best effort: a creator that is gone gets nothing.
+    /// notice. Best effort: an unknown or gone session gets nothing.
     fn notify_creator(&self, send: &ScheduledSend) {
-        let Some(ScheduledCreator::Session { tree, .. }) = &send.creator else {
+        let Some(ScheduledCreator::Session {
+            notify: Some(creator),
+            ..
+        }) = send.creator
+        else {
             return;
         };
         let code = send.error.as_ref().map_or("unknown", |e| e.code.as_str());
@@ -3393,11 +3437,9 @@ impl ScheduledSendService {
             limit: None,
             compaction: None,
         };
-        let (sessions, tree) = (Arc::clone(&self.sessions), tree.clone());
+        let sessions = Arc::clone(&self.sessions);
         self.deliveries.spawn(async move {
-            for creator in tree {
-                let _ = sessions.post_notice(creator, notice.clone()).await;
-            }
+            let _ = sessions.post_notice(creator, notice).await;
         });
     }
 }
