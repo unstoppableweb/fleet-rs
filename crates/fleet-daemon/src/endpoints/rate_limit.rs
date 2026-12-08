@@ -6,6 +6,7 @@ use fleet_core::model::UsageLimitKind;
 use fleet_gateway::RequestTiming;
 
 const MAX_RESET_AHEAD_SECONDS: i64 = 8 * 24 * 60 * 60;
+const UNNAMED_RESET_TRUST_SECONDS: i64 = 2 * 60 * 60;
 const MAX_CAPTURED_HEADER_NAMES: usize = 32;
 const MAX_CAPTURED_HEADER_NAME_BYTES: usize = 128;
 
@@ -353,6 +354,9 @@ pub(super) fn merge(
     } else {
         UsageLimitKind::Unknown
     };
+    let reset_at = reset_at.filter(|&at| {
+        kind != UsageLimitKind::Unknown || at <= now.saturating_add(UNNAMED_RESET_TRUST_SECONDS)
+    });
 
     let short_rate_retry_after = kind == UsageLimitKind::Rate
         && gateway_reset.is_none()
@@ -472,6 +476,23 @@ mod tests {
                 (Some(1_700_000_030), UsageLimitKind::Unknown, false),
             ),
             (
+                "unknown limit keeps a reset just under two hours",
+                vec![("retry-after", "7199")],
+                None,
+                None,
+                (Some(NOW + 7199), UsageLimitKind::Unknown, false),
+            ),
+            (
+                "account limit keeps a three-day reset",
+                vec![
+                    ("anthropic-ratelimit-unified-status", "rejected"),
+                    ("anthropic-ratelimit-unified-reset", "1700259200"),
+                ],
+                None,
+                None,
+                (Some(NOW + 259_200), UsageLimitKind::Account, false),
+            ),
+            (
                 "harness reset follows gateway header precedence",
                 vec![],
                 Some(1_700_000_060),
@@ -558,6 +579,13 @@ mod tests {
                 None,
                 (None, UsageLimitKind::Account, false),
             ),
+            (
+                "unknown limit discards a three-day retry delay",
+                vec![("retry-after", "259200")],
+                None,
+                None,
+                (None, UsageLimitKind::Unknown, false),
+            ),
         ];
 
         for (case, headers, harness_reset, harness_kind, expected) in cases {
@@ -567,6 +595,26 @@ mod tests {
                 "{case}"
             );
         }
+    }
+
+    #[test]
+    fn unknown_reset_boundary_is_strict() {
+        assert_eq!(
+            evaluate(&[("retry-after", "7200")], None, None),
+            (Some(NOW + 7_200), UsageLimitKind::Unknown, false)
+        );
+        assert_eq!(
+            evaluate(&[("retry-after", "7201")], None, None),
+            (None, UsageLimitKind::Unknown, false)
+        );
+    }
+
+    #[test]
+    fn unknown_kind_discards_the_selected_harness_reset() {
+        assert_eq!(
+            evaluate(&[("retry-after", "30")], Some(NOW + 259_200), None),
+            (None, UsageLimitKind::Unknown, false)
+        );
     }
 
     #[test]

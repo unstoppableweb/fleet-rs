@@ -2570,6 +2570,27 @@ async fn agy_routed_limit_429_sets_stop_and_continuation() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn agy_routed_limit_without_a_named_window_uses_the_retry_ladder() {
+    let (rig, stub) = agy_routed_limit_rig().await;
+    let (session, route) = agy_routed_limit_session(&rig).await;
+    let turn = start_held_turn(&rig, session, "!wait").await;
+    stub.reply_with_headers(429, "", &[("retry-after", "259200")]);
+    assert_eq!(harness_post(&route, AGY_GENERATE, &[]).await.status, 429);
+    let row = finish_held_turn(&rig, session, turn).await;
+    let resume = crate::wait::wait_for("first usage-limit retry", || async {
+        pending_usage_resume(&rig, session).await
+    })
+    .await;
+    let delay_ms = resume.due_at.as_millis() - LIMIT_TEST_NOW * 1000;
+    assert!(
+        (300_000..330_000).contains(&delay_ms),
+        "first retry delay: {delay_ms} ms"
+    );
+    assert_eq!(row.interrupted.unwrap().limit.unwrap().resets_at, None);
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn agy_routed_limit_success_clears_a_429() {
     let (rig, stub) = agy_routed_limit_rig().await;
     let (session, route) = agy_routed_limit_session(&rig).await;
