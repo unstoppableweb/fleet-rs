@@ -31,7 +31,7 @@ use std::{
 use fleet_relay::{
     codec::Value,
     message,
-    rpc::{CloseReason, DeferredRequest, ReplyLease, SendError, Transport},
+    rpc::{Admission, CloseReason, DeferredRequest, ReplyLease, SendError, Transport},
 };
 use futures::future::AbortHandle;
 use tokio::{
@@ -252,8 +252,15 @@ impl Outbound {
                             let result = match closing {
                                 Some(reason) => Err(SendError::Closing(reason)),
                                 None => transport
-                                    .send_request(request.id, &write.message)
-                                    .map(|()| ReplyLease::new(Arc::clone(transport), request.id)),
+                                    .start_request(request.id, write.message)
+                                    .and_then(|admission| match admission {
+                                        Admission::Now(lease) => Ok(lease),
+                                        Admission::Later(wait) => {
+                                            // An inner transport admits at once.
+                                            wait.abort.abort();
+                                            Err(SendError::Closed)
+                                        }
+                                    }),
                             };
                             #[cfg(feature = "perf")]
                             if result.is_ok() {
@@ -490,7 +497,7 @@ impl Transport for QueuedTransport {
         Ok(())
     }
 
-    fn start_request(&self, id: u64, message: Value) -> Result<Option<DeferredRequest>, SendError> {
+    fn start_request(&self, id: u64, message: Value) -> Result<Admission, SendError> {
         let cost = cost(&message)?;
         let mut state = lock(&self.session.state);
         if let Some(reason) = state.closing {
@@ -520,7 +527,7 @@ impl Transport for QueuedTransport {
         });
         #[cfg(feature = "perf")]
         perf::queued(QUEUED_MESSAGES - self.outbound.queue.capacity());
-        Ok(Some(wait))
+        Ok(Admission::Later(wait))
     }
 
     fn close(&self, reason: CloseReason) {
@@ -885,12 +892,14 @@ mod tests {
             lock(&self.0).push(("marker", 0));
             Ok(())
         }
-        fn send_request(&self, id: u64, _: &Value) -> Result<(), SendError> {
+        fn start_request(&self, id: u64, _: Value) -> Result<Admission, SendError> {
             lock(&self.0).push(("request", id));
-            (id != 2).then_some(()).ok_or(SendError::Busy)
-        }
-        fn finish_request(&self, id: u64) {
-            lock(&self.0).push(("finish", id));
+            if id == 2 {
+                return Err(SendError::Busy);
+            }
+            let calls = Arc::clone(&self.0);
+            let lease = ReplyLease::new(move || lock(&calls).push(("finish", id)));
+            Ok(Admission::Now(lease))
         }
         fn close(&self, _: CloseReason) {}
     }
@@ -900,7 +909,12 @@ mod tests {
         let (outbound, writer) = Outbound::start();
         let calls = Arc::new(Mutex::new(Vec::new()));
         let transport = outbound.session(Requests(Arc::clone(&calls)), || true);
-        let start = |id| transport.start_request(id, Value::Null).unwrap().unwrap();
+        let start = |id| {
+            let Admission::Later(wait) = transport.start_request(id, Value::Null).unwrap() else {
+                panic!("Return a wait for admission.");
+            };
+            wait
+        };
         drop(start(1).ack);
         let refused = start(2);
         assert!(matches!(refused.ack.await.unwrap(), Err(SendError::Busy)));

@@ -1043,10 +1043,8 @@ async fn a_refused_request_keeps_no_reply_reservation() {
     let transport = &raw.secure_session;
     let refusal = (0..80).find_map(|_| transport.send(&request).err());
     assert_eq!(refusal, Some(rpc::SendError::Busy));
-    assert_eq!(
-        transport.send_request(77, &request),
-        Err(rpc::SendError::Busy)
-    );
+    let refused = transport.start_request(77, request);
+    assert!(matches!(refused, Err(rpc::SendError::Busy)));
     let marker = event("test.marker", Value::Null);
     host_session.transport.send(&response(77)).unwrap();
     host_session.transport.send(&marker).unwrap();

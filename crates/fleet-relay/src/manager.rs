@@ -898,7 +898,8 @@ struct InboundQueue {
     sent: VecDeque<InboundClass>,
     queued: [usize; InboundClass::COUNT],
     /// The requests that this side sent and that wait for a reply.
-    awaiting: HashSet<u64>,
+    awaiting: HashMap<u64, u64>,
+    next_owner: u64,
 }
 
 impl InboundQueue {
@@ -907,7 +908,8 @@ impl InboundQueue {
             sender,
             sent: VecDeque::new(),
             queued: [0; InboundClass::COUNT],
-            awaiting: HashSet::new(),
+            awaiting: HashMap::new(),
+            next_owner: 0,
         }
     }
 
@@ -923,13 +925,21 @@ impl InboundQueue {
 
     /// Reserves a reply slot for request `id`. The slots in use are one for
     /// each request that waits and one for each reply not yet read.
-    fn reserve(&mut self, id: u64) -> Result<(), SendError> {
+    fn reserve(&mut self, id: u64) -> Result<u64, SendError> {
         self.reap();
         let used = self.awaiting.len() + self.queued[InboundClass::Reply as usize];
-        if used >= InboundClass::Reply.limit() || !self.awaiting.insert(id) {
+        if used >= InboundClass::Reply.limit() || self.awaiting.contains_key(&id) {
             return Err(SendError::Busy);
         }
-        Ok(())
+        self.next_owner = self.next_owner.wrapping_add(1);
+        self.awaiting.insert(id, self.next_owner);
+        Ok(self.next_owner)
+    }
+
+    fn release(&mut self, id: u64, owner: u64) {
+        if self.awaiting.get(&id) == Some(&owner) {
+            self.awaiting.remove(&id);
+        }
     }
 
     /// Queues `inbound` in `class`. When the class is full, or the channel
@@ -946,7 +956,7 @@ impl InboundQueue {
         if self.sender.is_closed() {
             return Err((Some(CloseReason::TransportError), inbound));
         }
-        if reply.is_some_and(|id| !self.awaiting.remove(&id)) {
+        if reply.is_some_and(|id| self.awaiting.remove(&id).is_none()) {
             return Err((None, inbound));
         }
         if self.queued[class as usize] >= class.limit() {
@@ -1290,18 +1300,20 @@ impl rpc::Transport for SecureSession {
         self.send_admitted(value, None, None).map(|_| ())
     }
 
-    fn send_request(&self, id: u64, value: &Value) -> Result<(), SendError> {
-        self.send_admitted(value, None, Some(id)).map(|_| ())
-    }
-
-    fn finish_request(&self, id: u64) {
-        lock(&self.inner.state).inbound.awaiting.remove(&id);
+    fn start_request(&self, id: u64, value: Value) -> Result<rpc::Admission, SendError> {
+        let (_, owner) = self.send_admitted(&value, None, Some(id))?;
+        let owner = owner.ok_or(SendError::Closed)?;
+        let inner = Arc::clone(&self.inner);
+        Ok(rpc::Admission::Now(rpc::ReplyLease::new(move || {
+            lock(&inner.state).inbound.release(id, owner);
+        })))
     }
 
     // The check runs under the session lock, after the encode and before the
     // relay queue takes the frames.
     fn send_if(&self, value: &Value, admit: &dyn Fn() -> bool) -> Result<bool, SendError> {
         self.send_admitted(value, Some(admit), None)
+            .map(|(sent, _)| sent)
     }
 
     fn close(&self, reason: CloseReason) {
@@ -1315,7 +1327,7 @@ impl SecureSession {
         value: &Value,
         admit: Option<&dyn Fn() -> bool>,
         reply: Option<u64>,
-    ) -> Result<bool, SendError> {
+    ) -> Result<(bool, Option<u64>), SendError> {
         if self.is_closed() {
             return Err(SendError::Closed);
         }
@@ -1332,7 +1344,7 @@ impl SecureSession {
             return Err(SendError::Closing(reason));
         }
         if admit.is_some_and(|admit| !admit()) {
-            return Ok(false);
+            return Ok((false, None));
         }
         // Reserve the whole message's frames before sealing anything, so a
         // full queue refuses it whole and the counters stay in step.
@@ -1359,9 +1371,7 @@ impl SecureSession {
             }
         };
         // The reply slot is reserved after the relay accepts the frame.
-        if let Some(id) = reply {
-            state.inbound.reserve(id)?;
-        }
+        let owner = reply.map(|id| state.inbound.reserve(id)).transpose()?;
 
         for fragment in fragments {
             let Ok(sealed) = state.sealer.seal(&fragment) else {
@@ -1384,7 +1394,7 @@ impl SecureSession {
                 return Err(SendError::Closed);
             }
         }
-        Ok(true)
+        Ok((true, owner))
     }
 }
 
@@ -2275,6 +2285,8 @@ fn expire_handshakes(router: &Arc<Mutex<ManagerState>>) {
 
 #[cfg(test)]
 mod tests {
+    use tokio::sync::mpsc::Receiver;
+
     use super::*;
     use crate::{
         DeviceKind,
@@ -2345,7 +2357,7 @@ mod tests {
         fn event(&self, _: String, _: Value) {}
     }
 
-    async fn test_rpc_session() -> (StubRelay, Controller, SecureSession, rpc::RpcHandle) {
+    async fn test_session() -> (StubRelay, Controller, SecureSession, Receiver<Inbound>) {
         let stub = StubRelay::start().await.unwrap();
         let controller = Controller::new(&stub, DeviceKind::Browser).await.unwrap();
         let (sender, receiver) = mpsc::channel(INBOUND_CAPACITY);
@@ -2363,6 +2375,11 @@ mod tests {
                 state: state_on(sender),
             }),
         };
+        (stub, controller, session, receiver)
+    }
+
+    async fn test_rpc_session() -> (StubRelay, Controller, SecureSession, rpc::RpcHandle) {
+        let (stub, controller, session, receiver) = test_session().await;
         let rpc = rpc::spawn(
             session.clone(),
             receiver,
@@ -2381,9 +2398,9 @@ mod tests {
         ])
     }
 
-    async fn wait_for_reservation(session: &SecureSession, id: u64) {
+    async fn wait_for_reservation(link: &SecureSession, id: u64) {
         tokio::time::timeout(Duration::from_secs(2), async {
-            while !lock(&session.inner.state).inbound.awaiting.contains(&id) {
+            while !lock(&link.inner.state).inbound.awaiting.contains_key(&id) {
                 tokio::task::yield_now().await;
             }
         })
@@ -2391,16 +2408,55 @@ mod tests {
         .unwrap();
     }
 
+    fn test_request() -> Value {
+        rpc::request_message(1, "ask", Value::Null)
+    }
+
+    #[tokio::test]
+    async fn a_lease_releases_only_its_own_reservation() {
+        let (_stub, _controller, session, _receiver) = test_session().await;
+        let earlier = session.start_request(1, test_request()).unwrap();
+        session.deliver(test_reply(), Charge::none());
+        let later = session.start_request(1, test_request());
+        assert!(later.is_ok(), "Admit the next request with the same ID.");
+        drop(earlier);
+        let held = lock(&session.inner.state).inbound.awaiting.contains_key(&1);
+        session.deliver(test_reply(), Charge::none());
+        let queued = lock(&session.inner.state).inbound.queued[InboundClass::Reply as usize] == 2;
+        let message = "Keep the later reservation and queue its reply.";
+        assert!(held && queued, "{message}");
+    }
+
+    #[tokio::test]
+    async fn a_reply_slot_is_reusable_after_each_end() {
+        let (_stub, _controller, session, mut receiver) = test_session().await;
+        let start = || session.start_request(1, test_request());
+        let reserve = |id| lock(&session.inner.state).inbound.reserve(id);
+        for id in 2..=u64::try_from(rpc::MAX_PENDING).unwrap() {
+            reserve(id).unwrap();
+        }
+        let earlier = start().unwrap();
+        session.deliver(test_reply(), Charge::none());
+        drop(earlier);
+        let full = reserve(0) == Err(SendError::Busy);
+        assert!(full, "Count an unread reply as a used slot.");
+        let reply = Inbound::Message(test_reply(), Charge::none());
+        assert_eq!(receiver.try_recv(), Ok(reply));
+        drop(start().unwrap());
+        session.deliver(test_reply(), Charge::none());
+        assert_eq!(receiver.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+        let ending = start().unwrap();
+        session.close(CloseReason::Closed);
+        assert!(lock(&session.inner.state).inbound.awaiting.is_empty());
+        drop(ending);
+        assert!(lock(&session.inner.state).inbound.awaiting.is_empty());
+        assert!(matches!(start(), Err(SendError::Closed)));
+    }
+
     #[tokio::test]
     async fn a_refused_duplicate_keeps_the_original_reply_reservation() {
         let (_stub, _controller, session, rpc) = test_rpc_session().await;
-        let request = Value::object([
-            ("kind", Value::from("request")),
-            ("id", Value::Number(1.0)),
-            ("method", Value::from("ask")),
-            ("params", Value::Null),
-        ]);
-        session.send_request(1, &request).unwrap();
+        let _lease = session.start_request(1, test_request()).unwrap();
         let refused = rpc.request("ask", Value::Null, RequestTimeout::Never).await;
         assert!(
             matches!(refused, Err(RpcError::Remote(error)) if error.code.as_deref() == Some(rpc::codes::QUEUE_FULL))
