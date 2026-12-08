@@ -1418,7 +1418,15 @@ async fn person_only_methods_refuse_agents_and_unverified_callers_but_not_the_pe
             );
         }
         assert!(
-            enforce(&Caller::Person, 0, &client, method, authority(&body)).is_ok(),
+            enforce(
+                &Caller::Person,
+                0,
+                &client,
+                method,
+                authority(&body),
+                fleet_daemon::policy::AgentGrants::default(),
+            )
+            .is_ok(),
             "{method} refused the person"
         );
     }
@@ -1432,6 +1440,85 @@ async fn person_only_methods_refuse_agents_and_unverified_callers_but_not_the_pe
     {
         assert_ne!(ProtoError::from(error).code, ErrorCode::Unauthorized);
     }
+    d.finish().await;
+}
+
+// `[mcp_servers] agent_sign_in = true` lets a local agent session through the
+// four MCP sign-in methods and nothing else: sign-out, Canopy sign-in and every
+// other person-only method stay refused to it, and a Remote Control or
+// unverified caller is refused the sign-in methods too. (With the setting off,
+// the test above refuses the agent all of them.)
+#[tokio::test]
+async fn agent_mcp_sign_in_grant_admits_only_local_agents_to_the_sign_in_methods() {
+    use fleet_daemon::ctx::{Caller, Evidence, RemoteCaller, SessionCaller};
+    use fleet_daemon::policy::{AGENT_MCP_SIGN_IN, AgentGrants};
+
+    let d = start_configured(
+        ServerOptions::default(),
+        DaemonConfig {
+            agent_grants: AgentGrants { mcp_sign_in: true },
+            ..DaemonConfig::default()
+        },
+    )
+    .await;
+    let agent = Caller::Session(SessionCaller {
+        session: Some(SessionId::new()),
+        harness: Some(fleet_daemon::ctx::ProcessIdentity {
+            pid: 4242,
+            start_time: 0,
+        }),
+        evidence: Evidence::Tree,
+    });
+    let call = |caller: Caller, body: RequestBody| {
+        let kernel = Arc::clone(&d.kernel);
+        async move {
+            let mut ctx = fleet_daemon::ctx::RequestCtx::internal();
+            ctx.caller = caller;
+            kernel.handle(&ctx, body).await.map_err(ProtoError::from)
+        }
+    };
+    let mut granted = 0;
+    for body in every_person_only_request() {
+        let method = body.method();
+        let result = call(agent.clone(), body.clone()).await;
+        if AGENT_MCP_SIGN_IN.contains(&method) {
+            granted += 1;
+            // Past the gate: the method itself answers (no such server or
+            // attempt here), never with `Unauthorized`.
+            if let Err(error) = result {
+                assert_ne!(error.code, ErrorCode::Unauthorized, "{method}: {error:?}");
+            }
+            for caller in [
+                Caller::Remote(RemoteCaller { controller: None }),
+                Caller::Unverified {
+                    conflicting_session_evidence: false,
+                },
+            ] {
+                let refused = call(caller.clone(), body.clone())
+                    .await
+                    .expect_err("the grant admitted a caller that is not a local agent");
+                assert_eq!(
+                    refused.code,
+                    ErrorCode::Unauthorized,
+                    "{method} for {caller:?}"
+                );
+            }
+        } else {
+            let refused = result.expect_err("the grant admitted another person-only method");
+            assert_eq!(refused.code, ErrorCode::Unauthorized, "{method}");
+            assert!(
+                refused.message.contains("only the person"),
+                "{method}: {}",
+                refused.message
+            );
+        }
+    }
+    assert_eq!(
+        granted,
+        AGENT_MCP_SIGN_IN.len(),
+        "every granted method is a person-only method"
+    );
+    assert!(!d.kernel.is_shutting_down());
     d.finish().await;
 }
 

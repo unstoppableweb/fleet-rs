@@ -1270,6 +1270,37 @@ impl Kernel {
         })
     }
 
+    /// Writes the `fleet::audit` line for an agent session that
+    /// `[mcp_servers] agent_sign_in` let through a person-only MCP sign-in
+    /// method, naming the session and the server (looked up from the attempt
+    /// for wait, finish and cancel; absent for an unknown attempt).
+    fn audit_agent_mcp_sign_in(&self, ctx: &RequestCtx, body: &RequestBody) {
+        use RequestBody as R;
+        let attempt_server = |attempt| {
+            self.deps
+                .mcp_servers
+                .auth()
+                .and_then(|auth| auth.attempt_server(attempt))
+        };
+        let server = match body {
+            R::StartMcpSignIn { name } => Some(name.clone()),
+            R::WaitMcpSignIn { attempt }
+            | R::FinishMcpSignIn { attempt, .. }
+            | R::CancelMcpSignIn { attempt } => attempt_server(*attempt),
+            _ => None,
+        };
+        tracing::info!(
+            target: "fleet::audit",
+            method = body.method(),
+            server = server.as_ref().map(tracing::field::display),
+            caller = ctx.caller.kind(),
+            session = ?ctx.caller.session(),
+            conn = ctx.conn,
+            client = ?ctx.client.name,
+            "allowed: agent MCP sign-in ([mcp_servers] agent_sign_in)"
+        );
+    }
+
     /// Dispatches a service request. Connection-level methods (ping, status,
     /// shutdown, subscribe, unsubscribe) are handled by the server and are
     /// rejected here.
@@ -1292,13 +1323,17 @@ impl Kernel {
         // The connection audits and gates every request before it gets here
         // (`server::conn`); this second check covers any other way in.
         let method = body.method();
-        crate::policy::enforce(
+        let admitted = crate::policy::enforce(
             &ctx.caller,
             ctx.conn,
             &ctx.client,
             method,
             crate::policy::authority(&body),
+            self.deps.config.agent_grants,
         )?;
+        if admitted == crate::policy::Admitted::AgentMcpSignIn {
+            self.audit_agent_mcp_sign_in(ctx, &body);
+        }
         let create_and_subscribe = matches!(&body, R::CreateSessionWithTurnAndSubscribe(_));
         let create_with_turn = create_and_subscribe || matches!(&body, R::CreateSessionWithTurn(_));
         let admission = lifecycle_caller

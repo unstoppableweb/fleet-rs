@@ -45,6 +45,10 @@
 //! [mcp]
 //! max_subscriptions = 256       # per MCP bridge connection (others: 64)
 //!
+//! [mcp_servers]                 # managed MCP servers (`fleet mcp-server`)
+//! agent_sign_in = false         # default; true lets local agent sessions start, wait for,
+//!                               # finish and cancel OAuth sign-in (read at start; see below)
+//!
 //! [canopy]
 //! origin = "https://app.unstoppable.ai" # default; staging or loopback may be set here
 //! [agents.build]                # build environment of fleet-run agents (ARCHITECTURE section 7)
@@ -172,6 +176,16 @@
 //! (`item_flush_interval`, `blob_gc_interval`, `blob_gc_min_age`,
 //! `catalog_quiet`, `catalog_cap`, `handoff_context_bytes`) are internal
 //! tuning, read once at start.
+//!
+//! `[mcp_servers] agent_sign_in = true` lets a local agent session (one
+//! fleet runs, never Remote Control or a caller fleetd cannot verify) call the
+//! four managed-MCP OAuth sign-in methods, which are otherwise the person's
+//! alone: start, wait, finish and cancel (`fleet mcp-server login`). The
+//! person still approves each sign-in in the browser, and each call is audited
+//! (`fleet::audit`) with the session and the server. Signing out and every
+//! other person-only method stay the person's. It is read once at start, and
+//! only from this file: no command, MCP tool or stored setting changes it
+//! (ARCHITECTURE section 4, "Callers").
 
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
@@ -211,6 +225,7 @@ pub(crate) struct FileConfig {
     pub(crate) account_proxy: Vec<AccountProxyConfig>,
     pub(crate) gateway: GatewaySection,
     pub(crate) mcp: McpSection,
+    pub(crate) mcp_servers: McpServersSection,
     pub(crate) canopy: CanopySection,
     pub(crate) agents: crate::build_guard::AgentsSection,
 }
@@ -243,6 +258,15 @@ pub(crate) struct McpSection {
     /// Live subscriptions one MCP bridge connection may hold (default 256;
     /// other clients get 64). Each waiting MCP tool holds one.
     pub(crate) max_subscriptions: Option<usize>,
+}
+
+/// `[mcp_servers]`: what agents may do with the managed MCP servers.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct McpServersSection {
+    /// Let local agent sessions start, wait for, finish and cancel OAuth
+    /// sign-in (default false: the person's alone).
+    pub(crate) agent_sign_in: bool,
 }
 
 /// `[canopy]`: the validated Canopy web origin.
@@ -420,13 +444,17 @@ impl ClaudeSection {
 
 impl FileConfig {
     /// The `[daemon]` table plus what the kernel takes from other tables
-    /// (`[claude] setting_sources`, the fallback for its stored choice).
+    /// (`[claude] setting_sources`, the fallback for its stored choice;
+    /// `[mcp_servers] agent_sign_in`).
     pub(crate) fn daemon_config(&self) -> DaemonConfig {
         DaemonConfig {
             claude_setting_sources: self.claude.setting_sources(),
             canopy_origin: self.canopy.origin.clone(),
             antigravity_delegates: self.antigravity.delegates,
             antigravity_auto_resume: self.antigravity.auto_resume,
+            agent_grants: fleet_daemon::policy::AgentGrants {
+                mcp_sign_in: self.mcp_servers.agent_sign_in,
+            },
             ..self.daemon.clone()
         }
     }

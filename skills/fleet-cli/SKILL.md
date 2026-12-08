@@ -303,7 +303,8 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
 - **Person-only commands.** fleetd refuses these to an agent session, and to any caller
   it cannot verify, with `Unauthorized` ("…so only the person can do it…; ask the person"):
   - account binding: `fleet canopy login`, `logout`, `telemetry`, `ingest`;
-    `fleet mcp-server login`, `logout`;
+    `fleet mcp-server login`, `logout` (the person can let agents run `login`; see
+    "Account sign-in" below);
   - account access: `fleet canopy open` (a single-use signed-in web link);
   - credentials and traffic routing: `fleet endpoint add`, `rm`; `fleet proxy set`, `rm`;
     `fleet mcp-server add`, `edit`, `rm`, `secret`;
@@ -362,6 +363,13 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
   `fleet canopy logout`, `fleet canopy open` and `fleet mcp-server login` from an agent
   session (see "Person-only commands"): ask the person to run them; never route around
   it. `canopy open` hands the caller a single-use link to the signed-in web account.
+  One opt-in: when the person sets `[mcp_servers] agent_sign_in = true` in fleetd's
+  `config.toml`, an agent session may run `fleet mcp-server login <name>` (start, wait,
+  finish with a pasted callback, cancel) when the person asks for it. The person still
+  approves the sign-in in the browser, and fleetd audits each call with your session and
+  the server. `fleet mcp-server logout`, every Canopy command and every other person-only
+  command stay refused, and so does any caller over Remote Control or one fleetd cannot
+  verify. Never turn the setting on yourself: it is the person's to set.
 - There are no idempotency keys on the CLI (the MCP tools have them). Re-running
   `fleet project add` for the same path creates a second project, so list first.
 - Output on `--wait`: assistant text streams to stdout; tool calls, approval
@@ -433,7 +441,7 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
 | Plugins and managed MCP selection | `fleet project plugins <p> --enable X --enable-mcp NAME`, `fleet session plugins <ses> --disable-mcp NAME`, `fleet session new --mcp-server NAME` |
 | List managed and plugin servers | `fleet mcp-server list [--json]` |
 | Show one server | `fleet mcp-server show <name> [--json]` |
-| Sign in to OAuth (only when the person asks) | `fleet mcp-server login <name> [--no-browser] [--json]` |
+| Sign in to OAuth (only when the person asks; agents only with `[mcp_servers] agent_sign_in`) | `fleet mcp-server login <name> [--no-browser] [--json]` |
 | Sign out of OAuth | `fleet mcp-server logout <name> [--json]` |
 | Show auth state and readiness | `fleet mcp-server status [<name>] [--json]` |
 | Add stdio server | `fleet mcp-server add <name> --command CMD [--arg ARG]... [--env KEY[=<ref>]]... [--description TEXT] [--json]` |

@@ -5,8 +5,10 @@
 //! control's `remote enable` and `pair` belong in
 //! [`PersonOnly::AccountBinding`], and `OpenCanopyWeb` in
 //! [`PersonOnly::AccountAccess`]. [`enforce`] refuses every person-only
-//! method to a non-person caller. Remote Control reads and changes also
-//! require an explicit entry in [`REMOTE_READS`] or [`REMOTE_CHANGES`].
+//! method to a non-person caller, except the MCP sign-in methods on
+//! [`AGENT_MCP_SIGN_IN`] to a local agent session when the person opted in
+//! ([`AgentGrants`]). Remote Control reads and changes also require an
+//! explicit entry in [`REMOTE_READS`] or [`REMOTE_CHANGES`].
 
 use fleet_protocol::RequestBody;
 use fleet_protocol::error::ErrorCode;
@@ -42,6 +44,41 @@ pub const REMOTE_READS: &[&str] = &[
 /// Until then, every remote change fails closed.
 pub const REMOTE_CHANGES: &[&str] = &[];
 
+/// The person-only methods a local agent session (`Caller::Session`) may call
+/// when the person opted in with `[mcp_servers] agent_sign_in = true` in
+/// `config.toml` ([`AgentGrants::mcp_sign_in`]): starting, waiting for,
+/// finishing and cancelling a managed MCP server's OAuth sign-in. The person
+/// still approves the sign-in in the browser. Signing out (`mcp_sign_out`)
+/// stays the person's: it deletes a grant the person's sessions use and
+/// revokes it at the provider. Every other account binding (Canopy, Remote
+/// Control) stays the person's too.
+pub const AGENT_MCP_SIGN_IN: &[&str] = &[
+    "start_mcp_sign_in",
+    "wait_mcp_sign_in",
+    "finish_mcp_sign_in",
+    "cancel_mcp_sign_in",
+];
+
+/// Person-only methods the person lets local agent sessions call. Set from
+/// `config.toml` at start only: no method, MCP tool or stored setting changes
+/// it, so an agent cannot turn it on through fleetd. Off by default.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AgentGrants {
+    /// `[mcp_servers] agent_sign_in`: the methods on [`AGENT_MCP_SIGN_IN`].
+    pub mcp_sign_in: bool,
+}
+
+/// How [`enforce`] let a request through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Admitted {
+    /// The caller may call the method in its own right.
+    Caller,
+    /// A local agent session calls a method on [`AGENT_MCP_SIGN_IN`] because
+    /// the person turned on [`AgentGrants::mcp_sign_in`]. The kernel writes a
+    /// `fleet::audit` line naming the session and the server.
+    AgentMcpSignIn,
+}
+
 /// What a method needs from its caller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Authority {
@@ -61,7 +98,8 @@ pub enum PersonOnly {
     /// Binds this machine, or a managed MCP server, to an account, or changes
     /// what fleet sends to it: Canopy and MCP sign-in and sign-out, Canopy
     /// telemetry and ingest; Remote Control enable, pairing decisions,
-    /// device removals and session disconnects.
+    /// device removals and session disconnects. The person can let local
+    /// agent sessions start MCP sign-in ([`AGENT_MCP_SIGN_IN`]).
     AccountBinding,
     /// Hands out access to the person's account: canopy Phase 10a's
     /// `OpenCanopyWeb`, which mints a single-use signed-in Canopy web link.
@@ -335,13 +373,16 @@ fn pin_request(body: &RequestBody) -> Option<(&dyn std::fmt::Display, bool)> {
 /// the connection and the client, so it can be tied to the `request` line.
 /// A Remote Control read or change also needs its entry in [`REMOTE_READS`]
 /// or [`REMOTE_CHANGES`], even when called directly through the kernel.
+/// `grants` lets a local agent session through the methods the person opted
+/// in to; it never admits a Remote Control or unverified caller.
 pub fn enforce(
     caller: &Caller,
     conn: u64,
     client: &ClientInfo,
     method: &'static str,
     authority: Authority,
-) -> ServiceResult<()> {
+    grants: AgentGrants,
+) -> ServiceResult<Admitted> {
     if matches!(caller, Caller::Remote(_)) {
         let refused = match authority {
             Authority::Read if !REMOTE_READS.contains(&method) => Some((
@@ -366,13 +407,13 @@ pub fn enforce(
         }
     }
     let Authority::Person(why) = authority else {
-        return Ok(());
+        return Ok(Admitted::Caller);
     };
     if why == PersonOnly::DispatchRepair {
         if matches!(caller, Caller::Person)
             && client.kind == fleet_protocol::handshake::ClientKind::Cli
         {
-            return Ok(());
+            return Ok(Admitted::Caller);
         }
         warn_refused(
             caller,
@@ -391,7 +432,16 @@ pub fn enforce(
     }
     if matches!(caller, Caller::Person) || (why != PersonOnly::NativeBinding && caller.is_person())
     {
-        return Ok(());
+        return Ok(Admitted::Caller);
+    }
+    // Only a local agent session: never Remote Control or an unverified
+    // caller, whatever the person opted in to.
+    if grants.mcp_sign_in
+        && why == PersonOnly::AccountBinding
+        && matches!(caller, Caller::Session(_))
+        && AGENT_MCP_SIGN_IN.contains(&method)
+    {
+        return Ok(Admitted::AgentMcpSignIn);
     }
     warn_refused(
         caller,

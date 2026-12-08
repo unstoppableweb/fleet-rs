@@ -158,6 +158,12 @@ Tools that bind an account, change credentials or traffic routing, load code int
 person's sessions (`fleet_import_apply`, dry runs included), or stop the daemon are the
 person's alone: fleetd refuses them to an agent session and to the HTTP endpoint with
 `Unauthorized` and words that say to ask the person. Do not work around it.
+Managed MCP server sign-in is one opt-in exception, and it has no MCP tool: when the
+person sets `[mcp_servers] agent_sign_in = true` in fleetd's `config.toml`, an agent
+session may run `fleet mcp-server login <name>` from its shell when the person asks. The
+person still approves in the browser; fleetd audits each call with the session and the
+server. Sign-out and every other person-only action stay the person's, and the HTTP
+endpoint and Remote Control are still refused. Never turn the setting on yourself.
 
 Autonomy limits apply to these tools too. An agent may send to, steer, schedule a send for,
 or change the settings or endpoint of another session (`fleet_session_send`,
