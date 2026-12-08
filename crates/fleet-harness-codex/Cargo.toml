@@ -20,6 +20,7 @@ compact_str.workspace = true
 futures.workspace = true
 jiff.workspace = true
 parking_lot.workspace = true
+rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

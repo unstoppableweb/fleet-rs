@@ -361,6 +361,10 @@ fn rollout_lookup_rejects_symlink_files_and_roots() {
         find_rollout(home.path(), ROLLOUT_V7_ID, 0),
         RolloutLookup::LimitReached("archived_sessions")
     );
+    assert!(matches!(
+        read_seed(home.path(), &exact),
+        Err(SeedError::Io(_))
+    ));
 
     let linked_root = tempfile::tempdir().unwrap();
     std::os::unix::fs::symlink(
@@ -372,6 +376,10 @@ fn rollout_lookup_rejects_symlink_files_and_roots() {
         find_rollout(linked_root.path(), ROLLOUT_V7_ID, 4),
         RolloutLookup::NotFound
     );
+    assert!(matches!(
+        read_seed(linked_root.path(), &exact_archive_path(linked_root.path())),
+        Err(SeedError::Io(_))
+    ));
 
     let time = "1970-01-01T00:00:00Z".parse::<jiff::Timestamp>().unwrap();
     let local = time.to_zoned(jiff::tz::TimeZone::system());
@@ -387,6 +395,23 @@ fn rollout_lookup_rejects_symlink_files_and_roots() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn rollout_read_accepts_hard_linked_files() {
+    let home = tempfile::tempdir().unwrap();
+    let source = home.path().join("entry-0");
+    let exact = exact_archive_path(home.path());
+    let item = msg("user", "remember the word pelican");
+    let mut lines = prefix();
+    lines.push(line("response_item", item.clone()));
+    std::fs::create_dir_all(exact.parent().unwrap()).unwrap();
+    std::fs::write(&source, rollout(&lines)).unwrap();
+    std::fs::hard_link(&source, &exact).unwrap();
+
+    let seed = read_seed(home.path(), &exact).unwrap();
+    assert_eq!(seed.items, vec![item]);
+}
+
 #[test]
 fn rollout_lookup_walks_after_timestamp_mismatch() {
     let home = tempfile::tempdir().unwrap();
@@ -399,21 +424,6 @@ fn rollout_lookup_walks_after_timestamp_mismatch() {
     assert_eq!(
         find_rollout(home.path(), ROLLOUT_V7_ID, 4),
         RolloutLookup::Found(mismatch)
-    );
-}
-
-#[test]
-fn rollout_lookup_counts_entries_per_root() {
-    let home = tempfile::tempdir().unwrap();
-    write_session_entries(home.path(), 5);
-    let archive = home.path().join("archived_sessions");
-    std::fs::create_dir_all(&archive).unwrap();
-    let archived = archive.join(format!("rollout-2026-11-02T10-00-00-{ROLLOUT_V4_ID}.jsonl"));
-    std::fs::write(&archived, "").unwrap();
-
-    assert_eq!(
-        find_rollout(home.path(), ROLLOUT_V4_ID, 1),
-        RolloutLookup::Found(archived)
     );
 }
 

@@ -301,8 +301,7 @@ fn seed_from_reader_limited<R: BufRead>(mut reader: R, max_bytes: u64) -> Result
 /// Reads the rollout at `path` (see [`seed_from_reader`]).
 pub(crate) fn read_seed(home: &Path, path: &Path) -> Result<Seed, SeedError> {
     let relative = path.strip_prefix(home).map_err(io::Error::other)?;
-    let file = fleet_core::attachment::paths::open_regular(&home.canonicalize()?.join(relative))?;
-    let size = file.metadata()?.len();
+    let (file, size) = open_rollout(&home.canonicalize()?.join(relative))?;
     if size > MAX_ROLLOUT_FILE_BYTES {
         return Err(SeedError::TooLarge {
             size,
@@ -310,6 +309,26 @@ pub(crate) fn read_seed(home: &Path, path: &Path) -> Result<Seed, SeedError> {
         });
     }
     seed_from_reader(BufReader::with_capacity(256 * 1024, file))
+}
+
+#[cfg(unix)]
+fn open_rollout(path: &Path) -> io::Result<(std::fs::File, u64)> {
+    use rustix::fs::{Mode, OFlags, openat};
+    let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+    let dir = fleet_core::attachment::paths::open_directory(parent)?;
+    let flags = OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOCTTY;
+    let file = std::fs::File::from(openat(&dir, name, flags | OFlags::RDONLY, Mode::empty())?);
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok((file, metadata.len()))
+}
+
+#[cfg(not(unix))]
+fn open_rollout(_path: &Path) -> io::Result<(std::fs::File, u64)> {
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 #[derive(Debug, PartialEq, Eq)]
