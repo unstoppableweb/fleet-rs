@@ -8046,6 +8046,9 @@ impl Actor {
     /// it happened, so it can be read after the fact (it is otherwise only an
     /// event). A repeat of the notice just kept is not kept again.
     async fn on_notice(&mut self, mut notice: Notice) {
+        if notice.severity == Severity::Info && notice.code == "permission_auto_approved" {
+            return;
+        }
         if notice.code == fleet_harness::compaction::CODEX_TRANSCRIPT_GAP
             && self.live.row.lock().harness.kind == fleet_core::model::HarnessKind::Codex
         {
