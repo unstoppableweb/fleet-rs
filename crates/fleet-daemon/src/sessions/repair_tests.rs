@@ -358,7 +358,7 @@ async fn review2_turn_start_and_exit_revision_reads_fail_closed_at_the_deadline(
             rig.kernel
                 .sessions
                 .env
-                .record_dispatch_exit(id, &turns, None, false)
+                .record_dispatch_exit(id, &turns, None, false, Instant::now())
         ),
     );
     let blocked = rig.env().source_uses.dispatch(id, true, true).is_err();
@@ -811,7 +811,7 @@ async fn review3_exit_proof_refreshes_after_the_owned_checkpoint_changes() {
             rig.kernel
                 .sessions
                 .env
-                .record_dispatch_exit(id, &owned, None, false)
+                .record_dispatch_exit(id, &owned, None, false, Instant::now())
         ),
         async {
             timeout(WAIT, retrying).await.unwrap().unwrap();
@@ -2344,7 +2344,7 @@ async fn exit_proof_keeps_a_turnless_row_of_another_owner() {
         let owned = std::collections::HashSet::from([turn]);
         let closed = timeout(
             WAIT,
-            env.record_dispatch_exit(id, &owned, Some(process(close)), true),
+            env.record_dispatch_exit(id, &owned, Some(process(close)), true, Instant::now()),
         )
         .await
         .unwrap();
@@ -2427,7 +2427,7 @@ async fn proven_marker_after_another_owner(refused_proof: bool) {
         let owned = std::collections::HashSet::from([turn]);
         let closed = timeout(
             WAIT,
-            env.record_dispatch_exit(id, &owned, Some(process(8)), true),
+            env.record_dispatch_exit(id, &owned, Some(process(8)), true, Instant::now()),
         )
         .await
         .unwrap();
@@ -2470,9 +2470,12 @@ async fn exit_proof_without_an_owner_keeps_the_marker_in_memory() {
     env.source_uses
         .unresolved(row.id, None, HistoryWriteFailure::Transcript, None);
     let owned = std::collections::HashSet::from([turn]);
-    let closed = timeout(WAIT, env.record_dispatch_exit(row.id, &owned, None, true))
-        .await
-        .unwrap();
+    let closed = timeout(
+        WAIT,
+        env.record_dispatch_exit(row.id, &owned, None, true, Instant::now()),
+    )
+    .await
+    .unwrap();
     let sent = env.source_uses.dispatch(row.id, true, false).is_ok();
     let kept = env
         .source_uses
@@ -2503,11 +2506,12 @@ async fn exit_proof_retries_a_marker_after_the_store_recovers() {
         ))
         .await
         .unwrap();
+    let _claim = env.claim(id).unwrap();
     let sqlite = reject_marker_proof(&rig, TRANSIENT);
     let owned = std::collections::HashSet::from([turn]);
     let closed = timeout(
         WAIT,
-        env.record_dispatch_exit(id, &owned, Some(owner), true),
+        env.record_dispatch_exit(id, &owned, Some(owner), true, Instant::now()),
     )
     .await
     .unwrap();
@@ -2555,11 +2559,12 @@ async fn exit_proof_retries_a_marker_after_the_store_recovers() {
 async fn marker_proof_retry_stops_at_a_new_session_slot() {
     let (rig, id, owner) = marker_proof_rig(8).await;
     let env = &rig.kernel.sessions.env;
+    drop(env.claim(id).unwrap());
     let sqlite = reject_marker_proof(&rig, TRANSIENT);
     let no_turns = std::collections::HashSet::new();
     let closed = timeout(
         WAIT,
-        env.record_dispatch_exit(id, &no_turns, Some(owner), true),
+        env.record_dispatch_exit(id, &no_turns, Some(owner), true, Instant::now()),
     )
     .await
     .unwrap();
@@ -2581,7 +2586,7 @@ async fn marker_proof_retry_keeps_its_own_session_slot() {
     let no_turns = std::collections::HashSet::new();
     let closed = timeout(
         WAIT,
-        env.record_dispatch_exit(id, &no_turns, Some(owner), true),
+        env.record_dispatch_exit(id, &no_turns, Some(owner), true, Instant::now()),
     )
     .await
     .unwrap();
@@ -2597,11 +2602,12 @@ async fn marker_proof_retry_keeps_its_own_session_slot() {
 async fn marker_proof_retry_stops_after_a_released_claim() {
     let (rig, id, owner) = marker_proof_rig(8).await;
     let env = &rig.kernel.sessions.env;
+    drop(env.claim(id).unwrap());
     let sqlite = reject_marker_proof(&rig, TRANSIENT);
     let no_turns = std::collections::HashSet::new();
     let closed = timeout(
         WAIT,
-        env.record_dispatch_exit(id, &no_turns, Some(owner), true),
+        env.record_dispatch_exit(id, &no_turns, Some(owner), true, Instant::now()),
     )
     .await
     .unwrap();
@@ -2620,11 +2626,12 @@ async fn marker_proof_retry_stops_after_a_released_claim() {
 async fn marker_proof_with_a_lasting_store_error_starts_no_retry() {
     let (rig, id, owner) = marker_proof_rig(8).await;
     let env = &rig.kernel.sessions.env;
+    let _claim = env.claim(id).unwrap();
     let sqlite = reject_marker_proof(&rig, "RAISE(ABORT, 'synthetic proof write failure')");
     let no_turns = std::collections::HashSet::new();
     let closed = timeout(
         WAIT,
-        env.record_dispatch_exit(id, &no_turns, Some(owner), true),
+        env.record_dispatch_exit(id, &no_turns, Some(owner), true, Instant::now()),
     )
     .await
     .unwrap();
@@ -2633,6 +2640,44 @@ async fn marker_proof_with_a_lasting_store_error_starts_no_retry() {
         .unwrap();
     let proven = marker_proven_within(env, id, Duration::from_secs(2)).await;
     assert_eq!((closed.is_ok(), proven), (false, false));
+}
+
+// A close that began after the budget still makes one inline marker proof try.
+#[tokio::test]
+async fn marker_proof_after_the_budget_still_makes_one_try() {
+    let (rig, id, owner) = marker_proof_rig(8).await;
+    let env = &rig.kernel.sessions.env;
+    let began = Instant::now() - Duration::from_secs(20);
+    let no_turns = std::collections::HashSet::new();
+    let closed = timeout(
+        WAIT,
+        env.record_dispatch_exit(id, &no_turns, Some(owner), true, began),
+    )
+    .await
+    .unwrap();
+    let proven = marker_proven_within(env, id, Duration::from_secs(1)).await;
+    assert_eq!((closed.is_ok(), proven), (true, true));
+}
+
+// A marker proof retry that starts without a session claim writes nothing.
+#[tokio::test]
+async fn marker_proof_retry_without_a_claim_writes_nothing() {
+    let (rig, id, owner) = marker_proof_rig(8).await;
+    let env = &rig.kernel.sessions.env;
+    let sqlite = reject_marker_proof(&rig, TRANSIENT);
+    let no_turns = std::collections::HashSet::new();
+    let closed = timeout(
+        WAIT,
+        env.record_dispatch_exit(id, &no_turns, Some(owner), true, Instant::now()),
+    )
+    .await
+    .unwrap();
+    sqlite
+        .execute_batch("DROP TRIGGER reject_marker_proof")
+        .unwrap();
+    let unclaimed = env.index.claims(id).is_none();
+    let proven = marker_proven_within(env, id, Duration::from_secs(2)).await;
+    assert_eq!((closed.is_ok(), unclaimed, proven), (false, true, false));
 }
 
 // Only SQLite, full-disk and commit errors are transient for an exit proof write.
@@ -2665,12 +2710,12 @@ fn exit_proof_transient_store_errors() {
     );
 }
 
-// The inline marker proof attempts run only inside the close time budget.
+// Checked once: up to two inline marker proof tries below the budget, one at or after it.
 #[test]
 fn marker_inline_tries_follow_the_close_budget() {
-    let tries = [0, 19_999, 20_000, 40_000]
+    let tries = [0, 19_999, 20_000, 20_001, 40_000]
         .map(|ms| crate::sessions::checkpoint::marker_inline_tries(Duration::from_millis(ms)));
-    assert_eq!(tries, [2, 2, 0, 0]);
+    assert_eq!(tries, [2, 2, 1, 1, 1]);
 }
 
 // A trigger error that the store reports as a plain SQLite error.
@@ -2694,6 +2739,7 @@ fn reject_marker_proof(rig: &Rig, raise: &str) -> rusqlite::Connection {
 async fn refused_marker_proof_starts_no_retry() {
     let (rig, id, _) = marker_proof_rig(7).await;
     let env = &rig.kernel.sessions.env;
+    let _claim = env.claim(id).unwrap();
     let owner = HistoryMarkerOwner::Process(HistoryProcess {
         pid: 8,
         start_time: 11,
@@ -2701,7 +2747,7 @@ async fn refused_marker_proof_starts_no_retry() {
     let no_turns = std::collections::HashSet::new();
     let closed = timeout(
         WAIT,
-        env.record_dispatch_exit(id, &no_turns, Some(owner), true),
+        env.record_dispatch_exit(id, &no_turns, Some(owner), true, Instant::now()),
     )
     .await
     .unwrap();

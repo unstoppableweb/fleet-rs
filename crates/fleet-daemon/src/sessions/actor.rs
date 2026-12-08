@@ -1387,6 +1387,8 @@ pub(super) struct Actor {
     history_settlement_failed: bool,
     history_exit_proof_failed: bool,
     requires_history_checkpoint: bool,
+    /// When the close in progress began: the exit proof budget starts here.
+    close_started: Option<Instant>,
     history_failed: bool,
     compaction_exit_received: bool,
     history_items_lost: bool,
@@ -1687,6 +1689,7 @@ impl Actor {
             history_settlement_failed: false,
             history_exit_proof_failed: false,
             requires_history_checkpoint,
+            close_started: None,
             history_failed: false,
             compaction_exit_received: false,
             history_items_lost: false,
@@ -6807,6 +6810,8 @@ impl Actor {
         if acp && reply.is_closed() {
             return;
         }
+        // The exit proof budget starts here; only a close that goes on keeps it.
+        let started = Instant::now();
         let cutoff = if matches!(policy, ClosePolicy::Shutdown { .. }) {
             self.env.shutdown_cutoff.get().copied()
         } else {
@@ -6817,6 +6822,7 @@ impl Actor {
             return;
         }
         if matches!(policy, ClosePolicy::Handoff) {
+            self.close_started = Some(started);
             // As at the turn's park: every report already sent counts, and
             // the sender's reach is checked again after what the drain
             // applied (the mark's write waited since the turn's check).
@@ -6862,6 +6868,7 @@ impl Actor {
                 // its mark was written): nothing parks, so the mark of an
                 // attempt that stopped nothing goes too.
                 self.clear_park_mark().await;
+                self.close_started = None;
                 let _ = reply.send(Err(refusal.into()));
                 return;
             }
@@ -6938,6 +6945,7 @@ impl Actor {
         } else {
             None
         };
+        self.close_started = Some(started);
         self.closing = Some(Closing {
             mode,
             policy,
@@ -7003,6 +7011,7 @@ impl Actor {
                     return;
                 }
                 self.closing = None;
+                self.close_started = None;
                 if !self.finished {
                     self.live.set_mailbox_close(MailboxClose::Other);
                 }
@@ -10907,6 +10916,7 @@ impl Actor {
                 &self.owned_history,
                 self.marker_owner(),
                 self.turnless_history_failed,
+                self.close_started,
                 self.live.handle.as_ref(),
             ))
             .await
