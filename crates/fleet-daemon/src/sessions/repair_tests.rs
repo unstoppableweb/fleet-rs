@@ -2710,7 +2710,7 @@ fn exit_proof_transient_store_errors() {
     );
 }
 
-// While the close time budget runs, the marker proof makes two inline tries; after it, one.
+// Checked once: up to two inline marker proof tries below the budget, one at or after it.
 #[test]
 fn marker_inline_tries_follow_the_close_budget() {
     let tries = [0, 19_999, 20_000, 20_001, 40_000]
