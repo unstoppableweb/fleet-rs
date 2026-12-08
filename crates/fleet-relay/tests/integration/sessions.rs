@@ -537,15 +537,20 @@ async fn a_long_message_queues_at_most_32_activity_hints() {
     // The event is sent as 80 fragments.
     let bytes = noise(80 * message::FRAGMENT_BODY_BYTES, 0x9e37_79b9);
     sender.send(&event("bulk", Value::Bytes(bytes))).unwrap();
-    // Read nothing until the queue holds the bulk event (or the wait ends).
+    wait_for_len(&raw, requests + 33).await;
+    assert_eq!(drain(&mut raw.inbound), [32, 1, 0, requests, 0, 0]);
+    assert!(!raw.secure_session.is_closed());
+}
+
+/// Waits until `raw`'s queue holds `count` items, or the wait ends. It reads
+/// nothing, so a later check sees every item that the queue took.
+async fn wait_for_len(raw: &IncomingSession, count: usize) {
     let _ = timeout(IO_TIMEOUT, async {
-        while raw.inbound.len() < requests + 33 {
+        while raw.inbound.len() < count {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
     .await;
-    assert_eq!(drain(&mut raw.inbound), [32, 1, 0, requests, 0, 0]);
-    assert!(!raw.secure_session.is_closed());
 }
 
 /// Sends requests `1..=count` from a raw host transport. After each batch it
@@ -647,20 +652,6 @@ async fn wait_until_queued(raw: &IncomingSession, count: usize) {
     );
 }
 
-/// Sends a bulk event, more events and keepalives.
-fn send_events(sender: &SecureSession) {
-    let bulk = noise(80 * message::FRAGMENT_BODY_BYTES, 11);
-    sender.send(&event("bulk", Value::Bytes(bulk))).unwrap();
-    for _ in 0..64 {
-        sender.send(&event("tick", Value::Undefined)).unwrap();
-    }
-    for _ in 0..8 {
-        sender
-            .send(&event(rpc::KEEPALIVE_EVENT, Value::Undefined))
-            .unwrap();
-    }
-}
-
 #[tokio::test]
 async fn each_kind_of_message_keeps_its_own_slots() {
     let stub = StubRelay::start().await.unwrap();
@@ -673,12 +664,20 @@ async fn each_kind_of_message_keeps_its_own_slots() {
         .unwrap();
     let host_session = host.next_session().await;
     let sender = &host_session.transport;
-    send_events(sender);
+    let bulk = noise(80 * message::FRAGMENT_BODY_BYTES, 11);
+    sender.send(&event("bulk", Value::Bytes(bulk))).unwrap();
+    for _ in 0..64 {
+        sender.send(&event("tick", Value::Undefined)).unwrap();
+    }
+    let keepalive = event(rpc::KEEPALIVE_EVENT, Value::Undefined);
+    for _ in 0..8 {
+        sender.send(&keepalive).unwrap();
+    }
     // 32 hints, 30 events and 1 keepalive stay queued.
+    wait_until_queued(&raw, 63).await;
     send_requests(&raw, sender, rpc::MAX_PENDING, 63).await;
-    sender
-        .send(&event(session::ENDED_EVENT, Value::Undefined))
-        .unwrap();
+    let ended = event(session::ENDED_EVENT, Value::Undefined);
+    sender.send(&ended).unwrap();
     sender
         .send(&Value::object([
             ("kind", Value::String("close".to_owned())),
@@ -707,13 +706,25 @@ async fn a_conforming_burst_does_not_close_the_session() {
         .unwrap();
     let host_session = host.next_session().await;
     let sender = &host_session.transport;
-    send_requests(&raw, sender, rpc::MAX_PENDING, 0).await;
-    send_events(sender);
-    sender
-        .send(&event(session::ENDED_EVENT, Value::Undefined))
-        .unwrap();
-    wait_until_queued(&raw, rpc::MAX_PENDING + 64).await;
-    assert_eq!(drain(&mut raw.inbound), [32, 30, 1, rpc::MAX_PENDING, 1, 0]);
+    // All requests, with 30 events and 1 keepalive between them, then `session.ended`.
+    let mut sent: Vec<Value> = (1..=rpc::MAX_PENDING).map(request).collect();
+    for n in (1..=30_u32).rev() {
+        sent.insert(34 * n as usize + 4, event(&format!("e{n}"), Value::from(n)));
+    }
+    sent.insert(500, event(rpc::KEEPALIVE_EVENT, Value::Undefined));
+    sent.push(event(session::ENDED_EVENT, Value::Undefined));
+    for (n, message) in sent.iter().enumerate() {
+        sender.send(message).unwrap();
+        if n % 64 == 63 {
+            wait_until_queued(&raw, n + 1).await;
+        }
+    }
+    wait_for_len(&raw, sent.len()).await;
+    let mut received = Vec::new();
+    while let Ok(Inbound::Message(value, _)) = raw.inbound.try_recv() {
+        received.push(value);
+    }
+    assert_eq!(received, sent);
     assert!(!raw.secure_session.is_closed());
 }
 

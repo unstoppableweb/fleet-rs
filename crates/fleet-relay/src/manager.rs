@@ -865,8 +865,8 @@ impl InboundClass {
             Some("event") => match value.get("name").and_then(Value::as_str) {
                 Some(rpc::KEEPALIVE_EVENT) => Self::Keepalive,
                 Some(ENDED_EVENT) => Self::SessionEnded,
+                Some("") | None => Self::Request,
                 Some(_) => Self::Event,
-                None => Self::Request,
             },
             Some("close") => Self::RpcClose,
             _ => Self::Request,
@@ -2218,17 +2218,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_unnamed_message_is_queued_with_the_requests() {
+        let event = Value::object([("kind", Value::from("event")), ("name", Value::from(""))]);
+        assert!(matches!(InboundClass::of(&event), InboundClass::Request));
+    }
+
+    #[test]
     fn a_rejected_message_is_dropped_after_the_lock_is_released() {
         let keys = handshake::SessionKeys {
             initiator_to_responder: [1; 32],
             responder_to_initiator: [2; 32],
             sas: String::new(),
         };
-        let Ok((sealer, opener)) =
-            channel::pair(&keys, handshake::Role::Responder, &SessionId([0; 16]))
-        else {
-            panic!("could not build the channel");
-        };
+        let (sealer, opener) =
+            channel::pair(&keys, handshake::Role::Responder, &SessionId([0; 16])).unwrap();
         let (sender, _receiver) = mpsc::channel(INBOUND_CAPACITY);
         let state = Mutex::new(SecureSessionState {
             sealer,
