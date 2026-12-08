@@ -3,11 +3,12 @@
 use std::{
     collections::{BTreeSet, HashMap},
     future::Future,
+    sync::Arc,
     time::Duration,
 };
 
 use tokio::{
-    sync::{mpsc, oneshot, watch},
+    sync::{Notify, mpsc, oneshot, watch},
     task::JoinSet,
     time::{Instant, MissedTickBehavior},
 };
@@ -97,6 +98,9 @@ pub enum SendError {
     /// The session has ended: nothing more can be sent on it.
     #[error("the session is closed")]
     Closed,
+    /// The session is still delivering received messages and accepts no new requests.
+    #[error("the session is closing")]
+    Closing(CloseReason),
     /// This message cannot be encoded (over the peer's size cap, or a
     /// read-only value). Nothing was sent and the session is unaffected.
     #[error("the message cannot be encoded")]
@@ -121,8 +125,8 @@ pub trait Transport: Send + Sync + 'static {
         self.send(message)
     }
 
-    /// Releases the reply slot of request `id`: called once after each
-    /// [`Transport::send_request`], when the request ends or the session ends.
+    /// Releases the reply slot of request `id`. Call this only after a
+    /// successful [`Transport::send_request`], when the request or session ends.
     fn finish_request(&self, _id: u64) {}
 
     /// Sends `message` only if `admit` still returns true at the moment the
@@ -270,6 +274,21 @@ pub struct RpcHandle {
     commands: mpsc::Sender<Command>,
     close_request: watch::Sender<Option<CloseReason>>,
     closed_state: watch::Receiver<Option<CloseReason>>,
+    cancelled: Arc<Notify>,
+}
+
+struct RequestWait<'peer> {
+    result: oneshot::Receiver<Result<Value, RpcError>>,
+    cancelled: Option<&'peer Notify>,
+}
+
+impl Drop for RequestWait<'_> {
+    fn drop(&mut self) {
+        if let Some(cancelled) = self.cancelled {
+            self.result.close();
+            cancelled.notify_one();
+        }
+    }
 }
 
 impl RpcHandle {
@@ -287,6 +306,10 @@ impl RpcHandle {
             return Err(RpcError::Closed(reason));
         }
         let (response, result) = oneshot::channel();
+        let mut wait = RequestWait {
+            result,
+            cancelled: Some(&self.cancelled),
+        };
         self.commands
             .send(Command::Request {
                 method: method.to_owned(),
@@ -296,9 +319,9 @@ impl RpcHandle {
             })
             .await
             .map_err(|_| RpcError::Closed(self.current_close_reason()))?;
-        result
-            .await
-            .unwrap_or_else(|_| Err(RpcError::Closed(self.current_close_reason())))
+        let result = (&mut wait.result).await;
+        wait.cancelled = None;
+        result.unwrap_or_else(|_| Err(RpcError::Closed(self.current_close_reason())))
     }
 
     /// Sends a fire-and-forget event.
@@ -440,10 +463,12 @@ pub fn spawn<T: Transport, H: Handler>(
     let (commands_tx, commands_rx) = mpsc::channel(COMMAND_CAPACITY);
     let (close_request_tx, close_request_rx) = watch::channel(None);
     let (closed_state_tx, closed_state_rx) = watch::channel(None);
+    let cancelled = Arc::new(Notify::new());
     let handle = RpcHandle {
         commands: commands_tx,
         close_request: close_request_tx,
         closed_state: closed_state_rx,
+        cancelled: Arc::clone(&cancelled),
     };
     tokio::spawn(run_peer(
         transport,
@@ -451,7 +476,7 @@ pub fn spawn<T: Transport, H: Handler>(
         ArcHandler(std::sync::Arc::new(handler)),
         commands_rx,
         close_request_rx,
-        closed_state_tx,
+        (closed_state_tx, cancelled),
         options,
     ));
     handle
@@ -471,7 +496,7 @@ async fn run_peer<T: Transport, H: Handler>(
     handler: ArcHandler<H>,
     mut commands: mpsc::Receiver<Command>,
     mut close_request: watch::Receiver<Option<CloseReason>>,
-    closed_state: watch::Sender<Option<CloseReason>>,
+    (closed_state, cancelled): (watch::Sender<Option<CloseReason>>, Arc<Notify>),
     options: RpcOptions,
 ) {
     let keepalive_interval = options.keepalive_interval.max(Duration::from_millis(1));
@@ -515,7 +540,7 @@ async fn run_peer<T: Transport, H: Handler>(
                                 if served.len() >= max_served {
                                     match send_error_response(&transport, id, &served_queue_full_error()) {
                                         Err(SendError::Closed) => break (CloseReason::TransportError, false),
-                                        Ok(()) | Err(SendError::Unencodable | SendError::Busy) => {}
+                                        Ok(()) | Err(SendError::Unencodable | SendError::Busy | SendError::Closing(_)) => {}
                                     }
                                 } else {
                                     let handler = handler.clone();
@@ -571,10 +596,14 @@ async fn run_peer<T: Transport, H: Handler>(
                             SendError::Unencodable => RpcError::Unencodable,
                             SendError::Busy => queue_full_error(),
                             SendError::Closed => RpcError::Closed(CloseReason::TransportError),
+                            SendError::Closing(reason) => RpcError::Closed(reason),
                         }));
                         break (CloseReason::Closed, true);
                     }
                     Some(Command::Request { method, params, timeout, response }) => {
+                        if response.is_closed() {
+                            continue;
+                        }
                         if pending.len() >= max_pending {
                             let _ = response.send(Err(queue_full_error()));
                             continue;
@@ -586,52 +615,56 @@ async fn run_peer<T: Transport, H: Handler>(
                         let id = next_id;
                         next_id += 1;
                         let message = request_message(id, &method, params);
-                        pending.insert(id, PendingRequest { response, deadline: None });
-                        match transport.send_request(id, &message) {
+                        let error = match transport.send_request(id, &message) {
                             Ok(()) => {
-                                let duration = match timeout {
+                                let deadline = match timeout {
                                     RequestTimeout::Default => Some(options.request_timeout),
                                     RequestTimeout::After(duration) => Some(duration),
                                     RequestTimeout::Never => None,
-                                };
-                                if let Some(duration) = duration {
-                                    let deadline = Instant::now() + duration;
-                                    let first = request_deadlines
-                                        .first()
-                                        .map(|(first, _)| *first);
-                                    request_deadlines.insert((deadline, id));
-                                    if let Some(pending_request) = pending.get_mut(&id) {
-                                        pending_request.deadline = Some(deadline);
-                                    }
-                                    if first.is_none_or(|first| deadline < first) {
+                                }.map(|duration| Instant::now() + duration);
+                                if let Some(deadline) = deadline {
+                                    if request_deadlines.first().is_none_or(|(first, _)| deadline < *first) {
                                         request_timeout.as_mut().reset(deadline);
                                     }
+                                    request_deadlines.insert((deadline, id));
                                 }
+                                pending.insert(id, PendingRequest { response, deadline });
+                                continue;
                             }
-                            Err(SendError::Unencodable) => {
-                                transport.finish_request(id);
-                                if let Some(pending_request) = pending.remove(&id) {
-                                    let _ = pending_request.response.send(Err(RpcError::Unencodable));
-                                }
+                            Err(SendError::Unencodable) => RpcError::Unencodable,
+                            Err(SendError::Busy) => queue_full_error(),
+                            Err(SendError::Closing(reason)) => RpcError::Closed(reason),
+                            Err(SendError::Closed) => {
+                                let _ = response.send(Err(RpcError::Closed(CloseReason::TransportError)));
+                                break (CloseReason::TransportError, false);
                             }
-                            Err(SendError::Busy) => {
-                                transport.finish_request(id);
-                                if let Some(pending_request) = pending.remove(&id) {
-                                    let _ = pending_request.response.send(Err(queue_full_error()));
-                                }
-                            }
-                            Err(SendError::Closed) => break (CloseReason::TransportError, false),
-                        }
+                        };
+                        let _ = response.send(Err(error));
                     }
                     Some(Command::Event { name, payload }) => {
                         let message = event_message(&name, payload);
                         match transport.send(&message) {
                             // Fire-and-forget: an event the queue cannot take is dropped.
-                            Ok(()) | Err(SendError::Unencodable | SendError::Busy) => {}
+                            Ok(()) | Err(SendError::Unencodable | SendError::Busy | SendError::Closing(_)) => {}
                             Err(SendError::Closed) => break (CloseReason::TransportError, false),
                         }
                     }
                     None => break (CloseReason::Shutdown, false),
+                }
+            }
+            () = cancelled.notified() => {
+                pending.retain(|id, request| {
+                    if !request.response.is_closed() {
+                        return true;
+                    }
+                    transport.finish_request(*id);
+                    if let Some(deadline) = request.deadline {
+                        request_deadlines.remove(&(deadline, *id));
+                    }
+                    false
+                });
+                if let Some(&(next_deadline, _)) = request_deadlines.first() {
+                    request_timeout.as_mut().reset(next_deadline);
                 }
             }
             () = request_timeout.as_mut(), if !request_deadlines.is_empty() => {
@@ -678,7 +711,7 @@ async fn run_peer<T: Transport, H: Handler>(
                     match sent {
                         // A reply the queue still cannot take is dropped; the
                         // peer's own request timeout answers it.
-                        Ok(()) | Err(SendError::Unencodable | SendError::Busy) => {}
+                        Ok(()) | Err(SendError::Unencodable | SendError::Busy | SendError::Closing(_)) => {}
                         Err(SendError::Closed) => break (CloseReason::TransportError, false),
                     }
                 }
@@ -689,7 +722,7 @@ async fn run_peer<T: Transport, H: Handler>(
                 }
                 match transport.send(&keepalive_message()) {
                     // A full queue is itself traffic: skip this keepalive.
-                    Ok(()) | Err(SendError::Unencodable | SendError::Busy) => {}
+                    Ok(()) | Err(SendError::Unencodable | SendError::Busy | SendError::Closing(_)) => {}
                     Err(SendError::Closed) => break (CloseReason::TransportError, false),
                 }
             }
@@ -1412,5 +1445,47 @@ mod tests {
             calls.lock().expect("test lock")[..],
             [reserved, released].concat()
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dropping_a_request_releases_its_pending_entry_and_reply_slot() {
+        let (_inbound, inbound_rx) = mpsc::channel(8);
+        let (outbound, mut sent) = mpsc::channel(8);
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let transport = TestTransport {
+            outbound,
+            close_reason: Arc::default(),
+            calls: calls.clone(),
+        };
+        let options = RpcOptions {
+            max_pending: 1,
+            ..RpcOptions::default()
+        };
+        let rpc = spawn(transport, inbound_rx, NoopHandler, options);
+        let first_rpc = rpc.clone();
+        let first = tokio::spawn(async move {
+            first_rpc
+                .request("ask", Value::Null, RequestTimeout::Never)
+                .await
+        });
+        assert_eq!(
+            sent.recv().await.unwrap(),
+            request_message(1, "ask", Value::Null)
+        );
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert_eq!(*calls.lock().unwrap(), [("reserve", 1), ("release", 1)]);
+
+        let next =
+            tokio::spawn(
+                async move { rpc.request("ask", Value::Null, RequestTimeout::Never).await },
+            );
+        let request = tokio::time::timeout(Duration::from_secs(1), sent.recv()).await;
+        assert_eq!(
+            request.unwrap().unwrap(),
+            request_message(2, "ask", Value::Null)
+        );
+        next.abort();
     }
 }

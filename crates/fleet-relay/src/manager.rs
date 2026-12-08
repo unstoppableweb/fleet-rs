@@ -67,9 +67,9 @@ pub const INBOUND_HEADROOM: usize = ACTIVITY_SLOTS
 /// Requests have [`rpc::MAX_PENDING`] slots: the RPC peer answers requests it
 /// cannot serve with `QUEUE_FULL`, and a session whose consumer falls further
 /// behind than that is closed at once. Replies have [`rpc::MAX_PENDING`]
-/// slots: each request that this side sends reserves one, and a reply without
-/// a reservation is dropped. Each other kind of traffic has its own limit in
-/// [`INBOUND_HEADROOM`]; a hint or
+/// slots: a request reserves one when the relay makes room for its frames.
+/// A reply without a reservation is dropped. Each other kind of traffic has
+/// its own limit in [`INBOUND_HEADROOM`]; a hint or
 /// event that finds its limit full is dropped. `session.ended`, the RPC close
 /// and the terminal Closed event always have a slot.
 ///
@@ -1326,6 +1326,11 @@ impl SecureSession {
         if state.closed.is_some() {
             return Err(SendError::Closed);
         }
+        if reply.is_some()
+            && let Some(reason) = state.close_after
+        {
+            return Err(SendError::Closing(reason));
+        }
         if admit.is_some_and(|admit| !admit()) {
             return Ok(false);
         }
@@ -2271,6 +2276,11 @@ fn expire_handshakes(router: &Arc<Mutex<ManagerState>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        DeviceKind,
+        rpc::{RequestTimeout, RpcError, Transport},
+        testing::{controller::Controller, stub_relay::StubRelay},
+    };
 
     #[test]
     fn a_closed_receiver_ends_the_session_when_the_event_class_is_full() {
@@ -2319,6 +2329,114 @@ mod tests {
             inbound: InboundQueue::new(sender),
             closed: None,
         })
+    }
+
+    struct NoRequests;
+
+    impl rpc::Handler for NoRequests {
+        fn request(
+            &self,
+            method: String,
+            _: Value,
+        ) -> impl std::future::Future<Output = Result<Value, rpc::RemoteError>> + Send {
+            std::future::ready(Err(rpc::RemoteError::unknown_method(&method)))
+        }
+
+        fn event(&self, _: String, _: Value) {}
+    }
+
+    async fn test_rpc_session() -> (StubRelay, Controller, SecureSession, rpc::RpcHandle) {
+        let stub = StubRelay::start().await.unwrap();
+        let controller = Controller::new(&stub, DeviceKind::Browser).await.unwrap();
+        let (sender, receiver) = mpsc::channel(INBOUND_CAPACITY);
+        let session = SecureSession {
+            inner: Arc::new(SecureSessionInner {
+                key: SessionKey {
+                    peer: PublicKey::from_bytes([1; 32]).device_id(),
+                    session_id: SessionId([0; 16]),
+                },
+                generation: 0,
+                relay: controller.relay_handle(),
+                router: Weak::new(),
+                write_cap: MAX_SESSION_WRITE_BYTES,
+                memory: MemoryBudget::new(64),
+                state: state_on(sender),
+            }),
+        };
+        let rpc = rpc::spawn(
+            session.clone(),
+            receiver,
+            NoRequests,
+            rpc::RpcOptions::default(),
+        );
+        (stub, controller, session, rpc)
+    }
+
+    fn test_reply() -> Value {
+        Value::object([
+            ("kind", Value::from("response")),
+            ("id", Value::Number(1.0)),
+            ("ok", Value::Bool(true)),
+            ("value", Value::Null),
+        ])
+    }
+
+    async fn wait_for_reservation(session: &SecureSession, id: u64) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !lock(&session.inner.state).inbound.awaiting.contains(&id) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_refused_duplicate_keeps_the_original_reply_reservation() {
+        let (_stub, _controller, session, rpc) = test_rpc_session().await;
+        let request = Value::object([
+            ("kind", Value::from("request")),
+            ("id", Value::Number(1.0)),
+            ("method", Value::from("ask")),
+            ("params", Value::Null),
+        ]);
+        session.send_request(1, &request).unwrap();
+        let refused = rpc.request("ask", Value::Null, RequestTimeout::Never).await;
+        assert!(
+            matches!(refused, Err(RpcError::Remote(error)) if error.code.as_deref() == Some(rpc::codes::QUEUE_FULL))
+        );
+        let (rejected, close) = queue_message(
+            &session.inner.state,
+            InboundClass::Reply,
+            Some(1),
+            Inbound::Message(test_reply(), Charge::none()),
+        );
+        assert!(rejected.is_none() && close.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_closing_session_refuses_new_requests_and_delivers_what_it_received() {
+        let (_stub, _controller, session, rpc) = test_rpc_session().await;
+        let first_rpc = rpc.clone();
+        let first = tokio::spawn(async move {
+            first_rpc
+                .request("ask", Value::Null, RequestTimeout::Never)
+                .await
+        });
+        wait_for_reservation(&session, 1).await;
+        session.close_after_received(CloseReason::PeerClosed);
+
+        tokio::select! {
+            refused = rpc.request("ask", Value::Null, RequestTimeout::Never) => {
+                assert_eq!(refused, Err(RpcError::Closed(CloseReason::PeerClosed)));
+            }
+            () = wait_for_reservation(&session, 2) => panic!("a request was sent while the session was closing"),
+        }
+        assert!(!session.is_closed());
+        session.deliver(test_reply(), Charge::none());
+        session.terminate(CloseReason::PeerClosed);
+        assert_eq!(first.await.unwrap(), Ok(Value::Null));
+        assert_eq!(rpc.closed().await, CloseReason::PeerClosed);
     }
 
     #[test]

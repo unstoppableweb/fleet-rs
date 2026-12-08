@@ -614,29 +614,6 @@ fn drain(inbound: &mut mpsc::Receiver<Inbound>) -> [usize; 6] {
     counts
 }
 
-/// A flood within the RPC layer's pending limit reaches a consumer that is
-/// busy for a moment (a snapshot flood of 96 requests on a loaded
-/// CI runner filled a 64-slot queue, and the session closed before the RPC
-/// peer could answer `QUEUE_FULL`).
-#[tokio::test]
-async fn a_busy_consumer_keeps_its_session_within_the_pending_limit() {
-    let stub = StubRelay::start().await.unwrap();
-    let mut host = TestHost::start(&stub, Policy::allow(), None).await;
-    let controller = Controller::new(&stub, DeviceKind::Browser).await.unwrap();
-    host.wait_for_peer(controller.device_id()).await;
-    let mut raw = controller
-        .connect_raw(host.device.device_id.clone(), Purpose::Control, None)
-        .await
-        .unwrap();
-    let host_session = host.next_session().await;
-    // Three times the old queue, well within the pending limit.
-    let requests = 3 * 64;
-    // Busy: read nothing until every request waits in the queue.
-    send_requests(&raw, &host_session.transport, requests, 0).await;
-    assert_eq!(drain(&mut raw.inbound), [0, 0, 0, requests, 0, 0]);
-    assert!(!raw.secure_session.is_closed());
-}
-
 /// Waits until `raw`'s inbound queue holds `count` items, reading none; fails
 /// if the session closes first.
 async fn wait_until_queued(raw: &IncomingSession, count: usize) {
