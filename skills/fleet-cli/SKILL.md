@@ -303,7 +303,8 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
 - **Person-only commands.** fleetd refuses these to an agent session, and to any caller
   it cannot verify, with `Unauthorized` ("…so only the person can do it…; ask the person"):
   - account binding: `fleet canopy login`, `logout`, `telemetry`, `ingest`;
-    `fleet mcp-server login`, `logout`;
+    `fleet mcp-server login`, `logout` (the person can let agents run `login`; see
+    "Account sign-in" below);
   - account access: `fleet canopy open` (a single-use signed-in web link);
   - credentials and traffic routing: `fleet endpoint add`, `rm`; `fleet proxy set`, `rm`;
     `fleet mcp-server add`, `edit`, `rm`, `secret`;
@@ -362,6 +363,13 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
   `fleet canopy logout`, `fleet canopy open` and `fleet mcp-server login` from an agent
   session (see "Person-only commands"): ask the person to run them; never route around
   it. `canopy open` hands the caller a single-use link to the signed-in web account.
+  One opt-in: when the person sets `[mcp_servers] agent_sign_in = true` in fleetd's
+  `config.toml`, an agent session may run `fleet mcp-server login <name>` (start, wait,
+  finish with a pasted callback, cancel) when the person asks for it. The person still
+  approves the sign-in in the browser, and fleetd audits each call with your session and
+  the server. `fleet mcp-server logout`, every Canopy command and every other person-only
+  command stay refused, and so does any caller over Remote Control or one fleetd cannot
+  verify. Never turn the setting on yourself: it is the person's to set.
 - There are no idempotency keys on the CLI (the MCP tools have them). Re-running
   `fleet project add` for the same path creates a second project, so list first.
 - Output on `--wait`: assistant text streams to stdout; tool calls, approval
@@ -433,7 +441,7 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
 | Plugins and managed MCP selection | `fleet project plugins <p> --enable X --enable-mcp NAME`, `fleet session plugins <ses> --disable-mcp NAME`, `fleet session new --mcp-server NAME` |
 | List managed and plugin servers | `fleet mcp-server list [--json]` |
 | Show one server | `fleet mcp-server show <name> [--json]` |
-| Sign in to OAuth (only when the person asks) | `fleet mcp-server login <name> [--no-browser] [--json]` |
+| Sign in to OAuth (only when the person asks; agents only with `[mcp_servers] agent_sign_in`) | `fleet mcp-server login <name> [--no-browser] [--json]` |
 | Sign out of OAuth | `fleet mcp-server logout <name> [--json]` |
 | Show auth state and readiness | `fleet mcp-server status [<name>] [--json]` |
 | Add stdio server | `fleet mcp-server add <name> --command CMD [--arg ARG]... [--env KEY[=<ref>]]... [--description TEXT] [--json]` |
@@ -543,11 +551,15 @@ due time through the same path as `fleet session send`: a parked session is resu
 Each send has an id (`sch_...`) and a state: `pending` (waiting), `sending` (being sent
 now), then `sent` (with its `turn`), `failed` (with `error.code`, for example
 `state_mismatch` when `--if-state` did not match), `outcome_unknown` or `cancelled`. A send that came due
-while fleetd was down is sent once, when it starts. A send due while its session is starting
-or resuming, or is getting another scheduled send, waits up to 2 minutes for that; while the
-session runs a turn, a send without `--steer` waits too, and a `--steer` send goes into the
-running turn. It then checks `--if-state` against the state it is delivered in (it fails
-`conflict` if the session is still busy). A send that fleetd's shutdown cut off before anything reached the session goes back to
+while fleetd was down is sent once, when it starts. Fleet waits for the session to start,
+resume, or complete another scheduled send, up to the settling deadline. Without `--steer`,
+Fleet waits until the running turn ends, with no limit. Fleet retries a send without
+`--steer` if the harness refuses it as busy. With `--steer`, the send joins the running turn. Fleet checks
+`--if-state` at delivery. The send fails `conflict` if the session is still starting.
+A send whose session is deleted fails `not_found`, unless its outcome is already known.
+Deletion removes the stored record but does not change a `sent` or `outcome_unknown` outcome.
+When a send that an agent made ends `failed`, fleet posts one `scheduled_send_failed` notice with the send id and
+the error code to the session that made it, if fleet knows that session. A send that fleetd's shutdown cut off before anything reached the session goes back to
 `pending` and is sent once at the next start. One that was being sent when fleetd stopped
 (it may have reached the session) is marked `outcome_unknown` rather than sent twice.
 If an idle park or harness handoff closes the actor before dispatch, Fleet resolves the
@@ -956,9 +968,10 @@ fleet session approve <ses> <req> <option> --effect allow-once   # journal no lo
   request, `approve` needs the option id and
   `--effect allow-once|allow-always|deny-once|deny-always`; a bare `deny` then cancels.
 - `--mode full-access` can auto-approve tool permissions with a one-time allow,
-  including residual Claude, Codex and ACP requests, and records
-  `permission_auto_approved` in logs/events. Claude and Codex cancel requests that have
-  no allow option (`permission_auto_cancelled`). For agents other than Antigravity,
+  including residual Claude, Codex and ACP requests. Fleet logs daemon-handled
+  allows as `permission_auto_approved` but publishes no success notice in session
+  events. Claude and Codex cancel requests that have no allow option
+  (`permission_auto_cancelled`). For agents other than Antigravity,
   ACP requests with only reject options go to the person (`approve`). For those agents,
   requests that offer only a persistent allow also wait.
   Interruption cancels late permissions; it never grants them. Requests with a
@@ -983,7 +996,6 @@ fleet session approve <ses> <req> <option> --effect allow-once   # journal no lo
   first request of a live tool with unambiguous turn ownership. It cancels other
   permission requests without a card. This includes requests with no `allow_once` option.
   Actual question forms still need the person. Other modes keep their approval behavior.
-  The `permission_auto_approved` notice is generic and contains no command text.
   A running delegate keeps its mode after its parent is downgraded.
 
 An agent cannot answer an approval or question for its own session (any session in its own

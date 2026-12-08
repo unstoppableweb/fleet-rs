@@ -243,7 +243,7 @@ impl Env {
             if !check(&row, true) {
                 return Err(changed());
             }
-            self.park(id).await?;
+            self.park(id, Some(&live.generation)).await?;
         }
         let _claim = self.claim(id).map_err(|_| changed())?;
         let mut row = self.load(id).await?;

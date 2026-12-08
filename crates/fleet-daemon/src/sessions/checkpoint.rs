@@ -15,7 +15,7 @@ use super::env::Env;
 use crate::error::{ServiceError, ServiceResult};
 
 const RECONCILE_LIMIT: Duration = Duration::from_secs(5);
-// The turn step uses at most four RECONCILE_LIMIT waits; the marker attempts fit the park deadline.
+// Starts when the close begins, or after the exit wait when no close is in progress.
 const MARKER_BUDGET: Duration = Duration::from_secs(20);
 const PROOF_TIMEOUT: &str = "session close: checkpoint exit proof write timed out";
 
@@ -356,6 +356,7 @@ impl Env {
         turns: &HashSet<TurnId>,
         owner: Option<HistoryMarkerOwner>,
         turnless_required: bool,
+        started: Option<tokio::time::Instant>,
         handle: &dyn fleet_harness::HarnessSession,
     ) -> ServiceResult<()> {
         if !matches!(
@@ -365,7 +366,9 @@ impl Env {
         {
             return Ok(());
         }
-        self.record_dispatch_exit(id, turns, owner, turnless_required)
+        // With no close in progress, the budget starts after the process exit wait.
+        let started = started.unwrap_or_else(tokio::time::Instant::now);
+        self.record_dispatch_exit(id, turns, owner, turnless_required, started)
             .await
     }
 
@@ -375,8 +378,8 @@ impl Env {
         turns: &HashSet<TurnId>,
         owner: Option<HistoryMarkerOwner>,
         turnless_required: bool,
+        started: tokio::time::Instant,
     ) -> ServiceResult<()> {
-        let started = tokio::time::Instant::now();
         let marker = owner.map(|owner| WriteCmd::ConfirmTurnlessHistoryExit {
             session: id,
             owner: Some(owner),
@@ -416,13 +419,13 @@ impl Env {
             ));
         }
         if let Some(marker) = marker {
-            let mut transient = true;
-            marked = Err(ServiceError::unavailable(PROOF_TIMEOUT));
-            for tries in 0..marker_inline_tries(started.elapsed()) {
+            let mut transient = false;
+            let tries = marker_inline_tries(started.elapsed());
+            for attempt in 1..=tries {
                 (marked, transient) = self.write_exit_proof(marker.clone()).await;
                 match &marked {
                     Ok(()) => break,
-                    Err(error) if tries == 1 => {
+                    Err(error) if attempt == tries => {
                         tracing::warn!(session = %id, %error, "turnless exit proof was not saved");
                     }
                     Err(_) => {
@@ -491,14 +494,15 @@ impl Env {
         }
     }
 
-    // The marker proof retry stops on success, on a lasting store error and at a new session claim.
+    // The marker proof retry needs a non-empty, unchanged claim count; it stops on success, on a
+    // lasting store error and when the claim count changes. The owner guard stops a stale write.
     async fn retry_turnless_exit(&self, id: SessionId, marker: WriteCmd, claims: Option<u64>) {
         for tries in 0..600 {
             tokio::select! {
                 () = self.deps.shutdown.cancelled() => return,
                 () = tokio::time::sleep(Duration::from_secs(1)) => {}
             }
-            if self.index.claims(id) != claims {
+            if claims.is_none() || self.index.claims(id) != claims {
                 return;
             }
             match self.write_exit_proof(marker.clone()).await {
@@ -710,9 +714,9 @@ pub(super) fn transient_store_error(error: &StoreError) -> bool {
     )
 }
 
-// The inline marker proof attempts start only inside the close time budget.
+// Checked once: up to two tries below the budget (the second may start after it), else one.
 pub(super) fn marker_inline_tries(elapsed: Duration) -> u8 {
-    if elapsed < MARKER_BUDGET { 2 } else { 0 }
+    if elapsed < MARKER_BUDGET { 2 } else { 1 }
 }
 
 fn revision_timeout() -> StoreError {

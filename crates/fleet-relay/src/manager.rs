@@ -26,7 +26,8 @@ use crate::{
     },
     message::{self, Assembler, Completed},
     relay::{self, FEATURE_DEVICE_KIND, RelayEvent, RelayHandle, RelaySendError},
-    rpc::{self, CloseReason, Inbound, SendError},
+    rpc::{self, CloseReason, Inbound, MessageShape, SendError},
+    session::ENDED_EVENT,
 };
 
 const COMMAND_CAPACITY: usize = 256;
@@ -36,34 +37,62 @@ const UNKNOWN_SESSION_ABORT_WINDOW: Duration = Duration::from_secs(5);
 const MAX_TRACKED_UNKNOWN_SESSIONS: usize = 256;
 const ADMISSION_REFUSAL: &str = "Too many connections with this device.";
 
-/// Slots in each session's inbound queue beyond [`rpc::MAX_PENDING`]: room
-/// for events, keepalives, `Activity` hints and the terminal Closed event.
-pub const INBOUND_HEADROOM: usize = 64;
+/// The most `Activity` hints each session's inbound queue holds.
+const ACTIVITY_SLOTS: usize = 32;
+/// The most events each session's inbound queue holds, other than
+/// keepalives and `session.ended`.
+const EVENT_SLOTS: usize = 30;
+const KEEPALIVE_SLOTS: usize = 1;
+const SESSION_ENDED_SLOTS: usize = 1;
+const RPC_CLOSE_SLOTS: usize = 1;
+/// The slot of a message that the RPC peer rejects (it then closes the session).
+const INVALID_SLOTS: usize = 1;
+/// The slot kept for the terminal Closed event.
+const CLOSED_SLOTS: usize = 1;
 
-/// The most `Activity` hints the inbound queue holds: a hint is queued only
-/// while at most this many slots are in use, so hints take no more than this
-/// share of [`INBOUND_HEADROOM`].
-const ACTIVITY_SLOTS: usize = INBOUND_HEADROOM / 2;
+/// Slots in each session's inbound queue beyond the requests and the
+/// replies ([`rpc::MAX_PENDING`] each): room for `Activity` hints, events,
+/// keepalives, `session.ended`, the RPC close, one malformed message and the
+/// terminal Closed event, each with its own limit.
+pub const INBOUND_HEADROOM: usize = ACTIVITY_SLOTS
+    + EVENT_SLOTS
+    + KEEPALIVE_SLOTS
+    + SESSION_ENDED_SLOTS
+    + RPC_CLOSE_SLOTS
+    + INVALID_SLOTS
+    + CLOSED_SLOTS;
 
 /// Capacity of each established session's inbound event queue.
 ///
-/// Sized from the RPC layer's pending limit ([`rpc::MAX_PENDING`]) plus
-/// [`INBOUND_HEADROOM`]. A flood of requests from a peer within that limit
-/// reaches the RPC peer, which answers what it cannot serve with `QUEUE_FULL`
-/// (a 64-slot queue closed the session first). A peer that runs
-/// further ahead of a slow consumer is closed at once, as before.
+/// Requests have [`rpc::MAX_PENDING`] slots: the RPC peer answers requests it
+/// cannot serve with `QUEUE_FULL`, and a session whose consumer falls further
+/// behind than that is closed at once. Replies have [`rpc::MAX_PENDING`]
+/// slots: a request reserves one when the relay makes room for its frames.
+/// A reply without a reservation is dropped. Each other kind of traffic has
+/// its own limit in [`INBOUND_HEADROOM`]; a hint or
+/// event that finds its limit full is dropped. `session.ended`, the RPC close
+/// and the terminal Closed event always have a slot.
 ///
 /// The count does not raise the memory a session can hold: every queued
 /// message stays charged to the session budget
 /// ([`ManagerOptions::session_memory`]), which closes a session that holds
-/// more. One slot is reserved for the terminal Closed event. `Activity` hints
-/// are queued only while few slots are in use (see `ACTIVITY_SLOTS`).
-pub const INBOUND_CAPACITY: usize = rpc::MAX_PENDING + INBOUND_HEADROOM;
+/// more.
+pub const INBOUND_CAPACITY: usize = 2 * rpc::MAX_PENDING + INBOUND_HEADROOM;
 
-// The queue must hold every request a peer may keep pending, plus every
-// `Activity` hint and the terminal Closed event, with room left for events;
-// the RPC layer refuses more requests than that itself.
-const _: () = assert!(INBOUND_HEADROOM > ACTIVITY_SLOTS + 1);
+// The queue holds every kind of traffic at its limit, plus the terminal
+// Closed event.
+const _: () = assert!(
+    INBOUND_CAPACITY
+        == InboundClass::Request.limit()
+            + InboundClass::Reply.limit()
+            + InboundClass::Activity.limit()
+            + InboundClass::Event.limit()
+            + InboundClass::Keepalive.limit()
+            + InboundClass::SessionEnded.limit()
+            + InboundClass::RpcClose.limit()
+            + InboundClass::Invalid.limit()
+            + CLOSED_SLOTS
+);
 
 /// The largest message a session sends: half the relay socket's outbound
 /// queue, which every session shares, so one message is refused whole
@@ -807,9 +836,131 @@ struct SecureSessionState {
     decoder: Option<mpsc::UnboundedSender<(Completed, Charge)>>,
     /// A graceful close waiting for the decode task to deliver what it holds.
     close_after: Option<CloseReason>,
-    inbound: mpsc::Sender<Inbound>,
+    inbound: InboundQueue,
     terminal: Option<mpsc::OwnedPermit<Inbound>>,
     closed: Option<CloseReason>,
+}
+
+/// The kinds of inbound traffic, each with its own slot limit.
+#[derive(Clone, Copy)]
+enum InboundClass {
+    Request,
+    /// Replies to requests that this side sent.
+    Reply,
+    Activity,
+    Event,
+    Keepalive,
+    SessionEnded,
+    Invalid,
+    RpcClose,
+}
+
+impl InboundClass {
+    const COUNT: usize = Self::RpcClose as usize + 1;
+
+    const fn limit(self) -> usize {
+        match self {
+            Self::Request | Self::Reply => rpc::MAX_PENDING,
+            Self::Activity => ACTIVITY_SLOTS,
+            Self::Event => EVENT_SLOTS,
+            Self::Keepalive => KEEPALIVE_SLOTS,
+            Self::SessionEnded => SESSION_ENDED_SLOTS,
+            Self::RpcClose => RPC_CLOSE_SLOTS,
+            Self::Invalid => INVALID_SLOTS,
+        }
+    }
+
+    /// The class of a decoded message, read with the check of the RPC peer,
+    /// and the request id of a reply.
+    fn of(value: &Value) -> (Self, Option<u64>) {
+        let class = match rpc::message_shape(value) {
+            Some(MessageShape::Success(id) | MessageShape::Failure(id, ..)) => {
+                return (Self::Reply, Some(id));
+            }
+            Some(MessageShape::Request(..)) => Self::Request,
+            Some(MessageShape::Event(rpc::KEEPALIVE_EVENT)) => Self::Keepalive,
+            Some(MessageShape::Event(ENDED_EVENT)) => Self::SessionEnded,
+            Some(MessageShape::Event(_)) => Self::Event,
+            Some(MessageShape::Close) => Self::RpcClose,
+            None => Self::Invalid,
+        };
+        (class, None)
+    }
+}
+
+/// A session's inbound queue, with a slot limit for each class.
+///
+/// Only this queue sends to the channel before the session closes, under the
+/// session lock, and the receiver reads in send order. So the channel's free
+/// capacity tells how many of the oldest sent items the receiver has read.
+struct InboundQueue {
+    sender: mpsc::Sender<Inbound>,
+    sent: VecDeque<InboundClass>,
+    queued: [usize; InboundClass::COUNT],
+    /// The requests that this side sent and that wait for a reply.
+    awaiting: HashSet<u64>,
+}
+
+impl InboundQueue {
+    fn new(sender: mpsc::Sender<Inbound>) -> Self {
+        Self {
+            sender,
+            sent: VecDeque::new(),
+            queued: [0; InboundClass::COUNT],
+            awaiting: HashSet::new(),
+        }
+    }
+
+    fn reap(&mut self) {
+        // The slot of the terminal Closed event is not in use by sent items.
+        let unread = (INBOUND_CAPACITY - CLOSED_SLOTS).saturating_sub(self.sender.capacity());
+        while self.sent.len() > unread {
+            if let Some(read) = self.sent.pop_front() {
+                self.queued[read as usize] -= 1;
+            }
+        }
+    }
+
+    /// Reserves a reply slot for request `id`. The slots in use are one for
+    /// each request that waits and one for each reply not yet read.
+    fn reserve(&mut self, id: u64) -> Result<(), SendError> {
+        self.reap();
+        let used = self.awaiting.len() + self.queued[InboundClass::Reply as usize];
+        if used >= InboundClass::Reply.limit() || !self.awaiting.insert(id) {
+            return Err(SendError::Busy);
+        }
+        Ok(())
+    }
+
+    /// Queues `inbound` in `class`. When the class is full, or the channel
+    /// refuses it, returns it with the reason to close the session, if any:
+    /// a full `Request` class closes the session, other full classes do not.
+    fn send(
+        &mut self,
+        class: InboundClass,
+        reply: Option<u64>,
+        inbound: Inbound,
+    ) -> Result<(), (Option<CloseReason>, Inbound)> {
+        self.reap();
+        // A closed receiver ends the session before the reply check.
+        if self.sender.is_closed() {
+            return Err((Some(CloseReason::TransportError), inbound));
+        }
+        if reply.is_some_and(|id| !self.awaiting.remove(&id)) {
+            return Err((None, inbound));
+        }
+        if self.queued[class as usize] >= class.limit() {
+            let close =
+                matches!(class, InboundClass::Request).then_some(CloseReason::TransportError);
+            return Err((close, inbound));
+        }
+        self.sender
+            .try_send(inbound)
+            .map_err(|error| (Some(CloseReason::TransportError), error.into_inner()))?;
+        self.queued[class as usize] += 1;
+        self.sent.push_back(class);
+        Ok(())
+    }
 }
 
 /// What each message waiting for the decode task is charged beyond its
@@ -898,7 +1049,7 @@ impl SecureSession {
                     reassembly: Charge::new(&memory, &manager_memory),
                     decoder: Some(decoder),
                     close_after: None,
-                    inbound,
+                    inbound: InboundQueue::new(inbound),
                     terminal: Some(terminal),
                     closed: None,
                 }),
@@ -953,20 +1104,15 @@ impl SecureSession {
     }
 
     /// Queues a decoded message for the RPC peer, unless the session closed.
+    /// The message is classified before the session lock is taken, and a
+    /// message that the queue rejects is dropped after the lock is released.
     fn deliver(&self, value: Value, charge: Charge) {
-        let close = {
-            let mut state = lock(&self.inner.state);
-            if state.closed.is_some() {
-                return;
-            }
-            match state.inbound.try_send(Inbound::Message(value, charge)) {
-                Ok(()) => None,
-                Err(_) => mark_closed(&mut state, CloseReason::TransportError),
-            }
-        };
-        if let Some(terminal) = close {
-            self.inner
-                .finish_close(CloseReason::TransportError, terminal);
+        let (class, reply) = InboundClass::of(&value);
+        let message = Inbound::Message(value, charge);
+        let (rejected, close) = queue_message(&self.inner.state, class, reply, message);
+        drop(rejected);
+        if let Some((reason, terminal)) = close {
+            self.inner.finish_close(reason, terminal);
         }
     }
 
@@ -982,6 +1128,34 @@ impl SecureSession {
         if let Some(terminal) = terminal {
             self.inner.finish_close(reason, terminal);
         }
+    }
+}
+
+/// Queues `inbound` under the session lock. Returns the message that the
+/// queue did not take (also when the session closed), and the close to finish
+/// when a full queue closes the session. The caller drops the returned
+/// message after the lock is released.
+fn queue_message(
+    state: &Mutex<SecureSessionState>,
+    class: InboundClass,
+    reply: Option<u64>,
+    inbound: Inbound,
+) -> (
+    Option<Inbound>,
+    Option<(CloseReason, mpsc::OwnedPermit<Inbound>)>,
+) {
+    let mut state = lock(state);
+    if state.closed.is_some() {
+        return (Some(inbound), None);
+    }
+    match state.inbound.send(class, reply, inbound) {
+        Ok(()) => (None, None),
+        Err((reason, rejected)) => (
+            Some(rejected),
+            reason.and_then(|reason| {
+                mark_closed(&mut state, reason).map(|terminal| (reason, terminal))
+            }),
+        ),
     }
 }
 
@@ -1021,13 +1195,11 @@ fn process_inbound_locked(
         "received remote session fragment"
     );
     let Some(completed) = completed else {
-        // `Activity` only keeps the idle timer alive, so it is queued only
-        // while few slots are in use (the reserved Closed slot counts): hints
-        // never take more than `ACTIVITY_SLOTS` of the headroom, and a long
-        // message's fragments never crowd out messages.
-        if INBOUND_CAPACITY - state.inbound.capacity() <= ACTIVITY_SLOTS {
-            let _ = state.inbound.try_send(Inbound::Activity);
-        }
+        // `Activity` only keeps the idle timer alive: a hint that finds its
+        // class full is dropped.
+        let _ = state
+            .inbound
+            .send(InboundClass::Activity, None, Inbound::Activity);
         return Ok(());
     };
     // The routing task only reassembles: the decode task inflates and decodes.
@@ -1094,6 +1266,7 @@ fn mark_closed(
     state.assembler = Assembler::new(message::MAX_READ_BYTES);
     state.reassembly.resize(0);
     state.decoder = None;
+    state.inbound.awaiting.clear();
     state.terminal.take()
 }
 
@@ -1114,13 +1287,21 @@ impl SecureSessionInner {
 
 impl rpc::Transport for SecureSession {
     fn send(&self, value: &Value) -> Result<(), SendError> {
-        self.send_admitted(value, None).map(|_| ())
+        self.send_admitted(value, None, None).map(|_| ())
+    }
+
+    fn send_request(&self, id: u64, value: &Value) -> Result<(), SendError> {
+        self.send_admitted(value, None, Some(id)).map(|_| ())
+    }
+
+    fn finish_request(&self, id: u64) {
+        lock(&self.inner.state).inbound.awaiting.remove(&id);
     }
 
     // The check runs under the session lock, after the encode and before the
     // relay queue takes the frames.
     fn send_if(&self, value: &Value, admit: &dyn Fn() -> bool) -> Result<bool, SendError> {
-        self.send_admitted(value, Some(admit))
+        self.send_admitted(value, Some(admit), None)
     }
 
     fn close(&self, reason: CloseReason) {
@@ -1133,6 +1314,7 @@ impl SecureSession {
         &self,
         value: &Value,
         admit: Option<&dyn Fn() -> bool>,
+        reply: Option<u64>,
     ) -> Result<bool, SendError> {
         if self.is_closed() {
             return Err(SendError::Closed);
@@ -1143,6 +1325,11 @@ impl SecureSession {
         let mut state = lock(&self.inner.state);
         if state.closed.is_some() {
             return Err(SendError::Closed);
+        }
+        if reply.is_some()
+            && let Some(reason) = state.close_after
+        {
+            return Err(SendError::Closing(reason));
         }
         if admit.is_some_and(|admit| !admit()) {
             return Ok(false);
@@ -1171,6 +1358,10 @@ impl SecureSession {
                 return Err(SendError::Closed);
             }
         };
+        // The reply slot is reserved after the relay accepts the frame.
+        if let Some(id) = reply {
+            state.inbound.reserve(id)?;
+        }
 
         for fragment in fragments {
             let Ok(sealed) = state.sealer.seal(&fragment) else {
@@ -2079,5 +2270,212 @@ fn expire_handshakes(router: &Arc<Mutex<ManagerState>>) {
         if let ExpiredHandshake::Initiator(reply) = handshake {
             let _ = reply.send(Err(ConnectError::Timeout));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        DeviceKind,
+        rpc::{RequestTimeout, RpcError, Transport},
+        testing::{controller::Controller, stub_relay::StubRelay},
+    };
+
+    #[test]
+    fn a_closed_receiver_ends_the_session_when_the_event_class_is_full() {
+        let (sender, mut receiver) = mpsc::channel(INBOUND_CAPACITY);
+        let _terminal = sender.clone().try_reserve_owned().unwrap();
+        let mut queue = InboundQueue::new(sender);
+        for _ in 0..EVENT_SLOTS {
+            assert!(
+                queue
+                    .send(InboundClass::Event, None, Inbound::Activity)
+                    .is_ok()
+            );
+        }
+        receiver.close();
+        let last = queue.send(InboundClass::Event, None, Inbound::Activity);
+        assert!(matches!(last, Err((Some(CloseReason::TransportError), _))));
+    }
+
+    #[test]
+    fn a_message_that_the_parser_refuses_uses_the_invalid_slot() {
+        let event = Value::object([
+            ("kind", Value::from("event")),
+            ("name", Value::from("")),
+            ("payload", Value::Null),
+        ]);
+        let (class, reply) = InboundClass::of(&event);
+        assert!(matches!(class, InboundClass::Invalid) && reply.is_none());
+    }
+
+    fn state_on(sender: mpsc::Sender<Inbound>) -> Mutex<SecureSessionState> {
+        let keys = handshake::SessionKeys {
+            initiator_to_responder: [1; 32],
+            responder_to_initiator: [2; 32],
+            sas: String::new(),
+        };
+        let (sealer, opener) =
+            channel::pair(&keys, handshake::Role::Responder, &SessionId([0; 16])).unwrap();
+        Mutex::new(SecureSessionState {
+            sealer,
+            opener,
+            assembler: Assembler::new(message::MAX_READ_BYTES),
+            reassembly: Charge::none(),
+            decoder: None,
+            close_after: None,
+            terminal: sender.clone().try_reserve_owned().ok(),
+            inbound: InboundQueue::new(sender),
+            closed: None,
+        })
+    }
+
+    struct NoRequests;
+
+    impl rpc::Handler for NoRequests {
+        fn request(
+            &self,
+            method: String,
+            _: Value,
+        ) -> impl std::future::Future<Output = Result<Value, rpc::RemoteError>> + Send {
+            std::future::ready(Err(rpc::RemoteError::unknown_method(&method)))
+        }
+
+        fn event(&self, _: String, _: Value) {}
+    }
+
+    async fn test_rpc_session() -> (StubRelay, Controller, SecureSession, rpc::RpcHandle) {
+        let stub = StubRelay::start().await.unwrap();
+        let controller = Controller::new(&stub, DeviceKind::Browser).await.unwrap();
+        let (sender, receiver) = mpsc::channel(INBOUND_CAPACITY);
+        let session = SecureSession {
+            inner: Arc::new(SecureSessionInner {
+                key: SessionKey {
+                    peer: PublicKey::from_bytes([1; 32]).device_id(),
+                    session_id: SessionId([0; 16]),
+                },
+                generation: 0,
+                relay: controller.relay_handle(),
+                router: Weak::new(),
+                write_cap: MAX_SESSION_WRITE_BYTES,
+                memory: MemoryBudget::new(64),
+                state: state_on(sender),
+            }),
+        };
+        let rpc = rpc::spawn(
+            session.clone(),
+            receiver,
+            NoRequests,
+            rpc::RpcOptions::default(),
+        );
+        (stub, controller, session, rpc)
+    }
+
+    fn test_reply() -> Value {
+        Value::object([
+            ("kind", Value::from("response")),
+            ("id", Value::Number(1.0)),
+            ("ok", Value::Bool(true)),
+            ("value", Value::Null),
+        ])
+    }
+
+    async fn wait_for_reservation(session: &SecureSession, id: u64) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !lock(&session.inner.state).inbound.awaiting.contains(&id) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_refused_duplicate_keeps_the_original_reply_reservation() {
+        let (_stub, _controller, session, rpc) = test_rpc_session().await;
+        let request = Value::object([
+            ("kind", Value::from("request")),
+            ("id", Value::Number(1.0)),
+            ("method", Value::from("ask")),
+            ("params", Value::Null),
+        ]);
+        session.send_request(1, &request).unwrap();
+        let refused = rpc.request("ask", Value::Null, RequestTimeout::Never).await;
+        assert!(
+            matches!(refused, Err(RpcError::Remote(error)) if error.code.as_deref() == Some(rpc::codes::QUEUE_FULL))
+        );
+        let (rejected, close) = queue_message(
+            &session.inner.state,
+            InboundClass::Reply,
+            Some(1),
+            Inbound::Message(test_reply(), Charge::none()),
+        );
+        assert!(rejected.is_none() && close.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_closing_session_refuses_new_requests_and_delivers_what_it_received() {
+        let (_stub, _controller, session, rpc) = test_rpc_session().await;
+        let first_rpc = rpc.clone();
+        let first = tokio::spawn(async move {
+            first_rpc
+                .request("ask", Value::Null, RequestTimeout::Never)
+                .await
+        });
+        wait_for_reservation(&session, 1).await;
+        session.close_after_received(CloseReason::PeerClosed);
+
+        tokio::select! {
+            refused = rpc.request("ask", Value::Null, RequestTimeout::Never) => {
+                assert_eq!(refused, Err(RpcError::Closed(CloseReason::PeerClosed)));
+            }
+            () = wait_for_reservation(&session, 2) => panic!("a request was sent while the session was closing"),
+        }
+        assert!(!session.is_closed());
+        session.deliver(test_reply(), Charge::none());
+        session.terminate(CloseReason::PeerClosed);
+        assert_eq!(first.await.unwrap(), Ok(Value::Null));
+        assert_eq!(rpc.closed().await, CloseReason::PeerClosed);
+    }
+
+    #[test]
+    fn a_rejected_message_is_dropped_after_the_lock_is_released() {
+        let (sender, _receiver) = mpsc::channel(INBOUND_CAPACITY);
+        let state = state_on(sender);
+        let event = |held| Inbound::Message(Value::Undefined, held);
+        for _ in 0..EVENT_SLOTS {
+            let (rejected, _) =
+                queue_message(&state, InboundClass::Event, None, event(Charge::none()));
+            assert!(rejected.is_none());
+        }
+        let memory = MemoryBudget::new(64);
+        let mut held = Charge::new(&memory, &MemoryBudget::new(64));
+        assert!(held.resize(16));
+        let (rejected, close) = queue_message(&state, InboundClass::Event, None, event(held));
+        assert!(state.try_lock().is_ok());
+        assert!(close.is_none());
+        assert_eq!(memory.used(), 16);
+        drop(rejected);
+        assert_eq!(memory.used(), 0);
+    }
+
+    #[test]
+    fn a_reply_without_a_reservation_ends_the_session_when_the_receiver_is_closed() {
+        let (sender, mut receiver) = mpsc::channel(INBOUND_CAPACITY);
+        let state = state_on(sender);
+        let reply = || {
+            let value = Value::object([
+                ("kind", Value::from("response")),
+                ("id", Value::Number(7.0)),
+                ("ok", Value::Bool(true)),
+            ]);
+            Inbound::Message(value, Charge::none())
+        };
+        let (rejected, close) = queue_message(&state, InboundClass::Reply, Some(7), reply());
+        assert!(rejected.is_some() && close.is_none());
+        receiver.close();
+        let (_, close) = queue_message(&state, InboundClass::Reply, Some(7), reply());
+        assert!(matches!(close, Some((CloseReason::TransportError, _))));
     }
 }

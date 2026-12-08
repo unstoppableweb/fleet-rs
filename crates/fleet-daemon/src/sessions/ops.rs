@@ -73,6 +73,7 @@ pub(super) struct FirstTurnSpec {
     pub(super) delivery: Option<super::hooks::PendingTurnClaim>,
     /// A scheduled send (see [`TurnPlan::scheduled`]).
     pub(super) scheduled: bool,
+    retry_busy: bool,
     pub(super) interactive_person: bool,
     reopen_history: Option<SourceHold>,
     /// Announce a refusal on the session (see `FirstTurn::announce_failure`).
@@ -103,6 +104,7 @@ impl From<FirstTurn> for FirstTurnSpec {
             riders: turn.riders,
             delivery: turn.delivery,
             scheduled: turn.scheduled,
+            retry_busy: turn.retry_busy,
             interactive_person: turn.interactive_person,
             reopen_history: None,
             announce_failure: turn.announce_failure,
@@ -558,6 +560,11 @@ impl Env {
                         Ok(StartTurnOutcome::Started(turn)) => return Ok((turn, false)),
                         Ok(StartTurnOutcome::Held(turn)) => return Ok((turn, true)),
                         Err(CallError::Rejected(e)) => return Err(e),
+                        Err(CallError::Busy(e)) | Ok(StartTurnOutcome::RetryAfterUnsentEnd(e))
+                            if plan.scheduled && options.is_none_or(|o| !o.steer) =>
+                        {
+                            return Err(e.unsent(UnsentCause::Busy));
+                        }
                         Err(CallError::Busy(e)) | Ok(StartTurnOutcome::RetryAfterUnsentEnd(e)) => {
                             return Err(e.not_sent());
                         }
@@ -627,6 +634,7 @@ impl Env {
                                         false,
                                         None,
                                         None,
+                                        Some(&live.generation),
                                     )
                                     .await
                                 }
@@ -914,6 +922,7 @@ impl Env {
             (input, None)
         };
         let copies = undo.and_then(InitialCopies::arm);
+        let retry_busy = plan.scheduled && options.is_none_or(|options| !options.steer);
         let sent = self
             .resume_and_start_inner(
                 claim,
@@ -921,7 +930,7 @@ impl Env {
                 (input, handoff_deferred, copies.clone()),
                 provenance,
                 request,
-                plan,
+                (plan, retry_busy),
             )
             .await;
         if let Some(copies) = copies {
@@ -937,7 +946,7 @@ impl Env {
         (input, handoff_deferred, initial_copies): (TurnInput, bool, Option<Arc<InitialCopies>>),
         provenance: Provenance,
         request: OpenRequest<'_>,
-        mut plan: TurnPlan,
+        (mut plan, retry_busy): (TurnPlan, bool),
     ) -> ServiceResult<TurnId> {
         let id = session.id;
         let applying = plan.hand_off
@@ -1085,6 +1094,7 @@ impl Env {
                     .map(|claim| super::hooks::PendingTurnClaim::new(claim, request.caller.clone()))
             }),
             scheduled: plan.scheduled,
+            retry_busy,
             interactive_person: plan.interactive_person,
             reopen_history,
             announce_failure: false,
@@ -1160,7 +1170,10 @@ impl Env {
         let id = opened.live.id;
         let first = FirstTurnSpec::from(turn);
         let announce = first.announce_failure;
-        let refused = match self.open_again(id, first, request, reopen_guard).await {
+        let refused = match self
+            .open_again(id, &opened.live.generation, first, request, reopen_guard)
+            .await
+        {
             Ok(mut again) => {
                 // A second restart is not tried; the actor did not announce it.
                 if again.reopen.take().is_none() {
@@ -1192,10 +1205,11 @@ impl Env {
     /// when its row is still a visible `parked` one. `Err(None)`: the retry
     /// did not start (a turn raced in, someone else claimed it, or a stop or
     /// a hide came in): the first open's error stands. `Err(Some(e))`: the
-    /// retry failed with `e`.
+    /// retry failed with `e`. It parks only the open of `generation`.
     async fn open_again(
         self: &Arc<Self>,
         id: SessionId,
+        generation: &super::index::Generation,
         first: FirstTurnSpec,
         request: OpenRequest<'_>,
         reopen_guard: Option<&SendGuard>,
@@ -1212,6 +1226,7 @@ impl Env {
                 false,
                 None,
                 None,
+                Some(generation),
             )
             .await
         {
@@ -1280,6 +1295,9 @@ impl Env {
                             floor,
                             Timestamp::now(),
                         );
+                        if notice.code == crate::scheduled::RETRY_EXHAUSTED_CODE {
+                            return emitter.retain_notice(self.store(), notice).await;
+                        }
                         emitter.emit(EventKind::Notice { notice });
                         self.store()
                             .write(WriteCmd::SetSessionEventSeq {
@@ -1676,6 +1694,7 @@ impl Env {
                 announce_failure: f.announce_failure,
                 confirm_startup_effort: f.confirm_startup_effort,
                 scheduled: f.scheduled,
+                retry_busy: f.retry_busy,
                 interactive_person: f.interactive_person,
             }),
             on_failure: OnFailure::Repark,
@@ -2388,7 +2407,11 @@ impl Env {
 
     /// Parks a session. Live: must be idle, parkable and resumable. Already
     /// parked: a no-op.
-    pub(super) async fn park(self: &Arc<Self>, id: SessionId) -> ServiceResult<()> {
+    pub(super) async fn park(
+        self: &Arc<Self>,
+        id: SessionId,
+        expected: Option<&super::index::Generation>,
+    ) -> ServiceResult<()> {
         self.close_session(
             id,
             CloseMode::Park,
@@ -2396,6 +2419,7 @@ impl Env {
             false,
             None,
             None,
+            expected,
         )
         .await
     }
@@ -2418,6 +2442,7 @@ impl Env {
             false,
             None,
             admission,
+            None,
         )
         .await
     }
@@ -2426,8 +2451,16 @@ impl Env {
     /// `ancestor_stopped` notice first, and a session that is still opening
     /// is waited for instead of refused.
     pub(super) async fn stop_as_descendant(self: &Arc<Self>, id: SessionId) -> ServiceResult<()> {
-        self.close_session(id, CloseMode::Stop, ClosePolicy::Stop, true, None, None)
-            .await
+        self.close_session(
+            id,
+            CloseMode::Stop,
+            ClosePolicy::Stop,
+            true,
+            None,
+            None,
+            None,
+        )
+        .await
     }
 
     /// Reads a session row from the store.

@@ -13,13 +13,15 @@ use std::{
 
 use fleet_relay::{
     DeviceId, DeviceInfo, DeviceKind, Identity, Platform, PublicKey,
+    budget::Charge,
     codec::Value,
     envelope::{self, EnvelopeType, SessionId},
     handshake::{
         self, AuthRequest, AuthStage, Grant, Initiator, InitiatorWaitingForHello2, Purpose,
     },
     manager::{
-        self, ConnectError, IncomingSession, MAX_SESSION_WRITE_BYTES, ManagerHandle, ManagerOptions,
+        self, ConnectError, IncomingSession, MAX_SESSION_WRITE_BYTES, ManagerHandle,
+        ManagerOptions, SecureSession,
     },
     message,
     pairing::{self, PairingSecret},
@@ -520,7 +522,7 @@ impl Policy {
 }
 
 #[tokio::test]
-async fn a_message_longer_than_the_inbound_queue_reaches_an_idle_consumer() {
+async fn a_long_message_queues_at_most_32_activity_hints() {
     let stub = StubRelay::start().await.unwrap();
     let mut host = TestHost::start(&stub, Policy::allow(), None).await;
     let controller = Controller::new(&stub, DeviceKind::Browser).await.unwrap();
@@ -530,100 +532,86 @@ async fn a_message_longer_than_the_inbound_queue_reaches_an_idle_consumer() {
         .await
         .unwrap();
     let host_session = host.next_session().await;
-    // Incompressible bytes, so the event travels as more fragments than the
-    // controller's session queue has slots.
-    let mut state = 0x9e37_79b9_u32;
-    let bytes: Vec<u8> = (0..80 * message::FRAGMENT_BODY_BYTES)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 17;
-            state ^= state << 5;
-            state.to_le_bytes()[0]
-        })
-        .collect();
-    host_session
-        .rpc
-        .event("bulk", Value::Bytes(bytes.clone()))
-        .unwrap();
-    // Read nothing until the message is reassembled (or the session closed).
-    let session = &raw.secure_session;
-    timeout(IO_TIMEOUT, async {
-        while !session.is_closed() && (session.buffered_bytes() > 0 || raw.inbound.is_empty()) {
+    let sender = &host_session.transport;
+    let requests = 64;
+    send_requests(&raw, sender, requests, 0).await;
+    // The event is sent as 80 fragments.
+    let bytes = noise(80 * message::FRAGMENT_BODY_BYTES, 0x9e37_79b9);
+    sender.send(&event("bulk", Value::Bytes(bytes))).unwrap();
+    wait_for_len(&raw, requests + 33).await;
+    assert_eq!(drain(&mut raw.inbound), [32, 1, 0, requests, 0, 0]);
+    assert!(!raw.secure_session.is_closed());
+}
+
+/// Waits until `raw`'s queue holds `count` items, or the wait ends. It reads
+/// nothing, so a later check sees every item that the queue took.
+async fn wait_for_len(raw: &IncomingSession, count: usize) {
+    let _ = timeout(IO_TIMEOUT, async {
+        while raw.inbound.len() < count {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
-    .await
-    .unwrap();
-    loop {
-        match timeout(IO_TIMEOUT, raw.inbound.recv()).await.unwrap() {
-            Some(Inbound::Activity) => {}
-            Some(Inbound::Message(event, _)) => {
-                assert_eq!(event.get("payload"), Some(&Value::Bytes(bytes)));
-                break;
+    .await;
+}
+
+/// Sends requests `1..=count` from a raw host transport. After each batch it
+/// waits until the controller's queue holds them, so the stub relay's
+/// 256-frame queue per connection never fills.
+async fn send_requests(raw: &IncomingSession, sender: &SecureSession, count: usize, queued: usize) {
+    for n in 1..=count {
+        sender.send(&request(n)).unwrap();
+        if n % 64 == 0 || n == count {
+            wait_until_queued(raw, queued + n).await;
+        }
+    }
+}
+
+fn request(id: usize) -> Value {
+    Value::object([
+        ("kind", Value::String("request".to_owned())),
+        ("id", Value::Number(f64::from(u32::try_from(id).unwrap()))),
+        ("method", Value::String("test.hold".to_owned())),
+        ("params", Value::Undefined),
+    ])
+}
+
+fn event(name: &str, payload: Value) -> Value {
+    Value::object([
+        ("kind", Value::String("event".to_owned())),
+        ("name", Value::String(name.to_owned())),
+        ("payload", payload),
+    ])
+}
+
+/// Reads every queued item and counts each kind, in this order: `Activity`
+/// hints, events, keepalives, requests, `session.ended` and RPC closes.
+/// Requests must arrive in order, and `session.ended` before the RPC close.
+fn drain(inbound: &mut mpsc::Receiver<Inbound>) -> [usize; 6] {
+    let mut counts = [0; 6];
+    while let Ok(item) = inbound.try_recv() {
+        let Inbound::Message(value, _) = item else {
+            assert_eq!(item, Inbound::Activity);
+            counts[0] += 1;
+            continue;
+        };
+        let name = value.get("name").and_then(Value::as_str);
+        let kind = match value.get("kind").and_then(Value::as_str) {
+            Some("event") if name == Some(rpc::KEEPALIVE_EVENT) => 2,
+            Some("event") if name == Some(session::ENDED_EVENT) => 4,
+            Some("event") => 1,
+            Some("request") => {
+                assert_eq!(value, request(counts[3] + 1));
+                3
             }
-            other => panic!("expected the bulk event, got {other:?}"),
-        }
-    }
-    assert!(!raw.secure_session.is_closed());
-}
-
-/// Sends `count` numbered events from the host to a controller session.
-async fn send_ticks(host_session: &HostSession, count: usize) {
-    for n in 0..count {
-        host_session
-            .rpc
-            .event("tick", Value::Number(f64::from(u32::try_from(n).unwrap())))
-            .unwrap();
-        // Paced in batches, so the stub relay's 256-frame queue per
-        // connection never fills: the stub drops a connection there, where
-        // Canopy's relay would pause the sender. Only the
-        // session's own inbound queue is under test.
-        if n % 128 == 127 {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    }
-}
-
-/// Reads `count` events from `inbound`, in order, skipping activity hints.
-async fn read_ticks(inbound: &mut mpsc::Receiver<Inbound>, count: usize) {
-    let mut next = 0;
-    while next < count {
-        match timeout(IO_TIMEOUT, inbound.recv()).await.unwrap() {
-            Some(Inbound::Activity) => {}
-            Some(Inbound::Message(event, _)) => {
-                assert_eq!(
-                    event.get("payload"),
-                    Some(&Value::Number(f64::from(u32::try_from(next).unwrap())))
-                );
-                next += 1;
+            Some("close") => {
+                assert_eq!(counts[4], 1, "session.ended did not come first");
+                5
             }
-            other => panic!("expected tick {next} of {count}, got {other:?}"),
-        }
+            _ => panic!("unexpected message: {value:?}"),
+        };
+        counts[kind] += 1;
     }
-}
-
-/// A flood within the RPC layer's pending limit reaches a consumer that is
-/// busy for a moment (a snapshot flood of 96 requests on a loaded
-/// CI runner filled a 64-slot queue, and the session closed before the RPC
-/// peer could answer `QUEUE_FULL`).
-#[tokio::test]
-async fn a_busy_consumer_keeps_its_session_within_the_pending_limit() {
-    let stub = StubRelay::start().await.unwrap();
-    let mut host = TestHost::start(&stub, Policy::allow(), None).await;
-    let controller = Controller::new(&stub, DeviceKind::Browser).await.unwrap();
-    host.wait_for_peer(controller.device_id()).await;
-    let mut raw = controller
-        .connect_raw(host.device.device_id.clone(), Purpose::Control, None)
-        .await
-        .unwrap();
-    let host_session = host.next_session().await;
-    // Three times the old queue, well within the pending limit.
-    let flood = 3 * 64;
-    send_ticks(&host_session, flood).await;
-    // Busy: read nothing until the whole flood waits in the queue.
-    wait_until_queued(&raw, flood).await;
-    read_ticks(&mut raw.inbound, flood).await;
-    assert!(!raw.secure_session.is_closed());
+    counts
 }
 
 /// Waits until `raw`'s inbound queue holds `count` items, reading none; fails
@@ -642,11 +630,8 @@ async fn wait_until_queued(raw: &IncomingSession, count: usize) {
     );
 }
 
-/// `Activity` hints from long messages do not take the room of pending
-/// requests: a peer with as many messages in flight as the RPC layer's
-/// pending limit, the first of them long, keeps its session.
 #[tokio::test]
-async fn activity_hints_leave_room_for_every_pending_request() {
+async fn each_kind_of_message_keeps_its_own_slots() {
     let stub = StubRelay::start().await.unwrap();
     let mut host = TestHost::start(&stub, Policy::allow(), None).await;
     let controller = Controller::new(&stub, DeviceKind::Browser).await.unwrap();
@@ -656,38 +641,78 @@ async fn activity_hints_leave_room_for_every_pending_request() {
         .await
         .unwrap();
     let host_session = host.next_session().await;
-    // Two fragments each, so each one may queue an `Activity` hint.
-    let long = Value::Bytes(noise(message::FRAGMENT_BODY_BYTES + 4096, 11));
-    let longs = 64;
-    for n in 0..longs {
-        host_session.rpc.event("long", long.clone()).unwrap();
-        // Below the stub relay's 256-frame queue per connection.
-        if n % 32 == 31 {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+    let sender = &host_session.transport;
+    let bulk = noise(80 * message::FRAGMENT_BODY_BYTES, 11);
+    sender.send(&event("bulk", Value::Bytes(bulk))).unwrap();
+    for _ in 0..64 {
+        sender.send(&event("tick", Value::Undefined)).unwrap();
     }
-    let ticks = rpc::MAX_PENDING - longs;
-    send_ticks(&host_session, ticks).await;
-    // All of them wait in the queue (with any hints), and none is read. The
-    // length counts hints too, so let the last messages land before the check.
-    wait_until_queued(&raw, rpc::MAX_PENDING).await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(
-        !raw.secure_session.is_closed(),
-        "hints took the room of pending requests"
+    let keepalive = event(rpc::KEEPALIVE_EVENT, Value::Undefined);
+    for _ in 0..8 {
+        sender.send(&keepalive).unwrap();
+    }
+    // 32 hints, 30 events and 1 keepalive stay queued.
+    wait_until_queued(&raw, 63).await;
+    send_requests(&raw, sender, rpc::MAX_PENDING, 63).await;
+    let ended = event(session::ENDED_EVENT, Value::Undefined);
+    sender.send(&ended).unwrap();
+    sender
+        .send(&Value::object([
+            ("kind", Value::String("close".to_owned())),
+            ("reason", Value::String("closed".to_owned())),
+        ]))
+        .unwrap();
+    wait_until_queued(&raw, 63 + rpc::MAX_PENDING + 2).await;
+    assert_eq!(drain(&mut raw.inbound), [32, 30, 1, rpc::MAX_PENDING, 1, 1]);
+    assert!(!raw.secure_session.is_closed());
+    sender.close(CloseReason::Closed);
+    assert_eq!(
+        timeout(IO_TIMEOUT, raw.inbound.recv()).await.unwrap(),
+        Some(Inbound::Closed(CloseReason::PeerClosed))
     );
-    let mut seen_long = 0;
-    while seen_long < longs {
-        match timeout(IO_TIMEOUT, raw.inbound.recv()).await.unwrap() {
-            Some(Inbound::Activity) => {}
-            Some(Inbound::Message(event, _)) => {
-                assert_eq!(event.get("payload"), Some(&long));
-                seen_long += 1;
-            }
-            other => panic!("expected long event {seen_long}, got {other:?}"),
+}
+
+#[tokio::test]
+async fn a_conforming_burst_does_not_close_the_session() {
+    let stub = StubRelay::start().await.unwrap();
+    let mut host = TestHost::start(&stub, Policy::allow(), None).await;
+    let controller = Controller::new(&stub, DeviceKind::Browser).await.unwrap();
+    host.wait_for_peer(controller.device_id()).await;
+    let mut raw = controller
+        .connect_raw(host.device.device_id.clone(), Purpose::Control, None)
+        .await
+        .unwrap();
+    let host_session = host.next_session().await;
+    let sender = &host_session.transport;
+    // A bulk event (32 hints), requests with 29 events and 1 keepalive, then `session.ended`.
+    let mut sent: Vec<Value> = (1..=rpc::MAX_PENDING).map(request).collect();
+    for n in (1..=29_u32).rev() {
+        let named = event(&format!("e{n}"), Value::from(n));
+        sent.insert(34 * n as usize + 38, named);
+    }
+    sent.insert(500, event(rpc::KEEPALIVE_EVENT, Value::Undefined));
+    sent.push(event(session::ENDED_EVENT, Value::Undefined));
+    let bulk = noise(80 * message::FRAGMENT_BODY_BYTES, 7);
+    sent.insert(0, event("bulk", Value::Bytes(bulk)));
+    sender.send(&sent[0]).unwrap();
+    wait_for_len(&raw, 33).await;
+    let queued = raw.inbound.len();
+    for (n, message) in sent[1..].iter().enumerate() {
+        sender.send(message).unwrap();
+        if n % 64 == 63 {
+            wait_until_queued(&raw, queued + n + 1).await;
         }
     }
-    read_ticks(&mut raw.inbound, ticks).await;
+    wait_for_len(&raw, queued + sent.len() - 1).await;
+    let (mut received, mut hints) = (Vec::new(), 0);
+    while let Ok(item) = raw.inbound.try_recv() {
+        match item {
+            Inbound::Message(value, _) => received.push(value),
+            _ => hints += 1,
+        }
+    }
+    assert_eq!(hints, 32);
+    assert_eq!(received, sent);
     assert!(!raw.secure_session.is_closed());
 }
 
@@ -704,7 +729,9 @@ async fn a_consumer_further_behind_than_its_queue_is_closed_at_once() {
         .await
         .unwrap();
     let host_session = host.next_session().await;
-    send_ticks(&host_session, manager::INBOUND_CAPACITY + 16).await;
+    let sender = &host_session.transport;
+    send_requests(&raw, sender, rpc::MAX_PENDING, 0).await;
+    sender.send(&request(rpc::MAX_PENDING + 1)).unwrap();
     // Read nothing until it closes: reading would free the queue.
     assert!(
         timeout(IO_TIMEOUT, async {
@@ -724,6 +751,147 @@ async fn a_consumer_further_behind_than_its_queue_is_closed_at_once() {
         }
     };
     assert_eq!(closed, CloseReason::TransportError);
+}
+
+/// A reply to a request that this side sent has a slot of its own: it
+/// arrives also when the peer's requests fill their slots.
+#[tokio::test]
+async fn a_reply_is_admitted_when_the_request_class_is_full() {
+    let stub = StubRelay::start().await.unwrap();
+    let (host, _controller, mut raw, host_session) = raw_session(&stub).await;
+    let _peer = send_held_request(&raw, &host).await;
+    let sender = &host_session.transport;
+    send_requests(&raw, sender, rpc::MAX_PENDING, 0).await;
+    sender.send(&response(1)).unwrap();
+    wait_until_queued(&raw, rpc::MAX_PENDING + 1).await;
+    let mut last = None;
+    while let Ok(Inbound::Message(value, _)) = raw.inbound.try_recv() {
+        last = Some(value);
+    }
+    assert_eq!(last, Some(response(1)));
+    assert!(!raw.secure_session.is_closed());
+}
+
+/// A reply without a reservation, and a second copy of a reply, are dropped
+/// and take no slot.
+#[tokio::test]
+async fn a_reply_without_a_reservation_takes_no_slot() {
+    let stub = StubRelay::start().await.unwrap();
+    let (host, _controller, mut raw, host_session) = raw_session(&stub).await;
+    let _peer = send_held_request(&raw, &host).await;
+    for message in [response(7), response(1), response(1), request(1)] {
+        host_session.transport.send(&message).unwrap();
+    }
+    // Messages arrive in order: the request comes after every reply.
+    wait_until_queued(&raw, 2).await;
+    let mut received = Vec::new();
+    while let Ok(Inbound::Message(value, _)) = raw.inbound.try_recv() {
+        received.push(value);
+    }
+    assert_eq!(received, [response(1), request(1)]);
+    assert!(!raw.secure_session.is_closed());
+}
+
+/// A message that the RPC parser refuses reaches the parser when the reply slots are full.
+#[tokio::test]
+async fn a_message_that_the_parser_refuses_reaches_it_when_the_reply_slots_are_full() {
+    let stub = StubRelay::start().await.unwrap();
+    let (_host, _controller, raw, host_session) = raw_session(&stub).await;
+    let (peer, _keep) = requesting_peer(&raw);
+    // The host answers each unknown method at once.
+    for batch in 1..=rpc::MAX_PENDING / 64 {
+        for _ in 0..64 {
+            let peer = peer.clone();
+            tokio::spawn(async move {
+                peer.request("test.unknown", Value::Undefined, RequestTimeout::Never)
+                    .await
+            });
+        }
+        wait_until_queued(&raw, batch * 64).await;
+    }
+    let malformed = Value::object([
+        ("kind", Value::String("response".to_owned())),
+        ("id", Value::Number(1.0)),
+    ]);
+    host_session.transport.send(&malformed).unwrap();
+    // Read nothing until it is queued: reading would free a slot.
+    wait_until_queued(&raw, rpc::MAX_PENDING + 1).await;
+    let parser = rpc::spawn(
+        raw.secure_session,
+        raw.inbound,
+        NoRequests,
+        RpcOptions::default(),
+    );
+    assert_eq!(
+        timeout(IO_TIMEOUT, parser.closed()).await.unwrap(),
+        CloseReason::ProtocolError
+    );
+}
+
+/// Starts a host and a raw controller session to it. Keep the controller:
+/// the session ends with it.
+async fn raw_session(stub: &StubRelay) -> (TestHost, Controller, IncomingSession, HostSession) {
+    let mut host = TestHost::start(stub, Policy::allow(), None).await;
+    let controller = Controller::new(stub, DeviceKind::Browser).await.unwrap();
+    host.wait_for_peer(controller.device_id()).await;
+    let raw = controller
+        .connect_raw(host.device.device_id.clone(), Purpose::Control, None)
+        .await
+        .unwrap();
+    let host_session = host.next_session().await;
+    (host, controller, raw, host_session)
+}
+
+type Peer = (RpcHandle, mpsc::Sender<Inbound>);
+
+/// An RPC peer that sends requests through `raw`'s session but reads from a
+/// channel of its own, so the test reads `raw`'s queue. Keep the sender: the
+/// peer closes the session when its channel ends.
+fn requesting_peer(raw: &IncomingSession) -> Peer {
+    let (keep, inbound) = mpsc::channel(1);
+    let options = RpcOptions::default();
+    let peer = rpc::spawn(raw.secure_session.clone(), inbound, NoRequests, options);
+    (peer, keep)
+}
+
+/// Sends request 1 (`test.hold`, never answered by the host) from a
+/// [`requesting_peer`], and waits until the host has it.
+async fn send_held_request(raw: &IncomingSession, host: &TestHost) -> Peer {
+    let (peer, keep) = requesting_peer(raw);
+    let request = peer.clone();
+    tokio::spawn(async move {
+        request
+            .request("test.hold", Value::Undefined, RequestTimeout::Never)
+            .await
+    });
+    timeout(IO_TIMEOUT, async {
+        while !host.rpc_calls().iter().any(|method| method == "test.hold") {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    (peer, keep)
+}
+
+fn response(id: u32) -> Value {
+    Value::object([
+        ("kind", Value::String("response".to_owned())),
+        ("id", Value::Number(f64::from(id))),
+        ("ok", Value::Bool(true)),
+        ("value", Value::Undefined),
+    ])
+}
+
+struct NoRequests;
+
+impl Handler for NoRequests {
+    async fn request(&self, method: String, _params: Value) -> Result<Value, RemoteError> {
+        tokio::task::yield_now().await;
+        Err(RemoteError::unknown_method(&method))
+    }
+
+    fn event(&self, _name: String, _payload: Value) {}
 }
 
 /// Incompressible bytes, so a message's size on the wire is its size.
@@ -861,6 +1029,33 @@ async fn a_full_relay_queue_refuses_messages_without_closing_sessions() {
     );
 }
 
+#[tokio::test]
+async fn a_refused_request_keeps_no_reply_reservation() {
+    let stub = StubRelay::start().await.unwrap();
+    let (_host, controller, mut raw, host_session) = raw_session(&stub).await;
+    stub.pause_reading(controller.device_id(), true);
+    let request = Value::object([
+        ("kind", Value::from("request")),
+        ("id", Value::Number(77.0)),
+        ("method", Value::from("test.hold")),
+        ("params", Value::Bytes(noise(1024 * 1024, 0x9e37_79b9))),
+    ]);
+    let transport = &raw.secure_session;
+    let refusal = (0..80).find_map(|_| transport.send(&request).err());
+    assert_eq!(refusal, Some(rpc::SendError::Busy));
+    assert_eq!(
+        transport.send_request(77, &request),
+        Err(rpc::SendError::Busy)
+    );
+    let marker = event("test.marker", Value::Null);
+    host_session.transport.send(&response(77)).unwrap();
+    host_session.transport.send(&marker).unwrap();
+    wait_until_queued(&raw, 1).await;
+    let first = raw.inbound.try_recv().unwrap();
+    assert_eq!(first, Inbound::Message(marker, Charge::none()));
+    assert!(!raw.secure_session.is_closed());
+}
+
 struct TestHost {
     device: DeviceInfo,
     _identity: Arc<Identity>,
@@ -876,6 +1071,7 @@ struct TestHost {
 
 struct HostSession {
     rpc: RpcHandle,
+    transport: SecureSession,
     session_id: SessionId,
     purpose: Purpose,
     grant: Option<Grant>,
@@ -943,6 +1139,7 @@ impl TestHost {
                     Arc::clone(&call_log),
                     Arc::clone(&hello_log),
                 );
+                let transport = incoming.secure_session.clone();
                 let rpc = rpc::spawn(
                     incoming.secure_session,
                     incoming.inbound,
@@ -952,6 +1149,7 @@ impl TestHost {
                 if sessions_tx
                     .send(HostSession {
                         rpc,
+                        transport,
                         session_id,
                         purpose,
                         grant,

@@ -77,6 +77,7 @@ fn fleet() -> Model {
                     resets_at: Some(now / 1_000 + 30 * 60),
                     kind: UsageLimitKind::Account,
                     endpoint: None,
+                    short_retry: false,
                 }),
             )
         } else if !top && under_shutdown_tree && !crash_delegate {
@@ -90,6 +91,7 @@ fn fleet() -> Model {
                     resets_at: None,
                     kind: UsageLimitKind::Unknown,
                     endpoint: None,
+                    short_retry: false,
                 }),
             )
         } else if top && n == 2 {
@@ -99,6 +101,7 @@ fn fleet() -> Model {
                     resets_at: None,
                     kind: UsageLimitKind::Unknown,
                     endpoint: None,
+                    short_retry: false,
                 }),
             )
         } else {

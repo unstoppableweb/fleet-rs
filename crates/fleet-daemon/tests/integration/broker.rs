@@ -10587,36 +10587,37 @@ async fn base_branch_tools_bind_scope_and_require_explicit_clear() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_delegation_run_that_fails_on_a_usage_limit_gets_no_resume_of_its_own() {
     let rig = rig(limits()).await;
-    let root = rig.root("fake").await;
-    rig.send(
-        root.id,
-        &directive(
-            "fleet_delegate",
-            &json!({"prompt": "!limit 100\n!fail limit", "description": "limited"}),
-        ),
-    )
-    .await;
-    let failed = wait_for("the delegation failed", || async {
-        rig.delegations(root.id)
-            .await
-            .into_iter()
-            .find(|d| d.status == DelegationStatus::Failed)
-    })
-    .await;
-    // The parent hears of the failure; the delegate gets no "continue".
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let resumes = rig
-        .kernel
-        .scheduled
-        .list(
-            Some(failed.child),
-            Vec::new(),
-            fleet_protocol::PageRequest::default(),
+    for prompt in ["!limit 100\n!fail limit", "!fail-retry 429"] {
+        let root = rig.root("fake").await;
+        rig.send(
+            root.id,
+            &directive(
+                "fleet_delegate",
+                &json!({"prompt": prompt, "description": "limited"}),
+            ),
         )
-        .await
-        .unwrap()
-        .items;
-    assert!(resumes.is_empty(), "{resumes:?}");
+        .await;
+        let failed = wait_for("the delegation failed", || async {
+            rig.delegations(root.id)
+                .await
+                .into_iter()
+                .find(|d| d.status == DelegationStatus::Failed)
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let resumes = rig
+            .kernel
+            .scheduled
+            .list(
+                Some(failed.child),
+                Vec::new(),
+                fleet_protocol::PageRequest::default(),
+            )
+            .await
+            .unwrap()
+            .items;
+        assert!(resumes.is_empty(), "{prompt}: {resumes:?}");
+    }
 }
 
 /// A parent's message steered into its busy delegate is the agent's, not the

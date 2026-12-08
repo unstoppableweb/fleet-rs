@@ -15,6 +15,8 @@ pub(crate) enum UnsentCause {
     OpeningInProgress,
     StartupEffortRefused,
     WaitExpiryCheck,
+    /// A running turn refused a scheduled send that does not steer.
+    Busy,
 }
 
 /// An error a service returns to a request.

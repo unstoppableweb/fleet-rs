@@ -138,7 +138,7 @@ pub(crate) fn from_result(r: &ResultMsg, now: i64) -> Option<(String, LimitNotic
 
 /// Whether a result's text is an authentication failure: an expired or
 /// invalid login or key, whatever HTTP status it came with.
-fn is_auth_failure(text: &str) -> bool {
+pub(crate) fn is_auth_failure(text: &str) -> bool {
     let text = text.to_ascii_lowercase();
     text.starts_with("failed to authenticate")
         || [
