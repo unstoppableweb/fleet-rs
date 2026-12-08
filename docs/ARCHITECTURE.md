@@ -1413,21 +1413,36 @@ daemon restart without a persisted counter or deleted-child records.
     other), is settling (starting, resuming or closing: every send waits,
     steers too), or is running a turn (only a send that does not steer
     waits; a steer goes into the running turn). `SessionManager::activity` is
-    the index read behind this. A waiting send looks again every second for
-    up to 2 min, then fires anyway (a still-busy session refuses it
-    `conflict`). So an overdue send that races restart recovery's resume of
+    the index read behind this. Fleet checks a settling session every second
+    until the settling deadline. Fleet then attempts delivery. A session that is
+    still settling can refuse the send with `conflict`. For a send that does not
+    steer, Fleet checks a running turn every 5 s with no limit. Fleet sends when
+    the turn ends. A failed send an agent made posts one `scheduled_send_failed`
+    notice to the session that made it
+    (`ScheduledCreator::Session.notify`, the caller's attributed session,
+    never an authority; none when fleet does not know it; best effort, so a
+    stop right after the failure can lose it). A record whose session row
+    is deleted (the delete cascades to the stored record) ends in memory
+    when a due-time, reservation or outcome write for it fails
+    (`end_gone`): it leaves the line, its usage group moves on, the end is
+    announced, and a record without an outcome fails `not_found`. So an overdue send that races restart recovery's resume of
     its session is still sent, and busy targets never hold the slots of
     sends that can go. A session that turns busy or
     starts resuming between that look and delivery is waited for by the send
     itself (`TurnPlan.wait_until`, `SCHEDULED_RACE_WAIT`, 10 s: on
     `slot_changed` while `Opening`, polling a busy actor every 250 ms; for a
     scheduled send the actor answers `Busy` before it checks `if_state`), so
-    `if_state` is always checked against the state it delivers in. A scheduled `Human` send keeps a person's reopen
+    `if_state` is always checked against the state it delivers in. A send
+    that does not steer and still meets `Busy` when that wait ends, or that
+    the harness refuses as busy before it takes the input
+    (`RetryAfterUnsentEnd`), gets `UnsentCause::Busy` and goes back to `pending` behind a 5 s look, if a
+    client made it; a usage-limit retry fails `conflict`. A scheduled `Human` send keeps a person's reopen
     and stop rules but is not their live reply (`TurnPlan.scheduled`): it
     settles no open async question or kept plan and does not mark the session
     seen by a person (the orchestrator's call; the owner may overrule it).
-    Only cancellation caused by daemon shutdown before dispatch puts the
-    record back to `pending` with no turn; the next start sends it once.
+    Only cancellation caused by daemon shutdown before dispatch (the next
+    start sends it once) and that `Busy` put the record back to `pending`
+    with no turn.
     At most 100 open records per session, 10 000 in
     all and 64 MiB of their text are held (`ResourceExhausted` beyond); the
     whole records stay in memory, so that bound is the memory bound.
@@ -2119,6 +2134,8 @@ either says `rate`. Otherwise it is `unknown`. The gateway says `account` for a
 rejected unified window or an exhausted Codex window. It says `rate` for
 `anthropic-ratelimit-{requests,tokens,input-tokens,output-tokens}-*` headers
 when no unified window is rejected (`endpoints/rate_limit.rs`, `merge`).
+If the kind is `unknown`, discard the selected reset when it is more than two
+hours ahead.
 
 **Such a turn schedules its own "continue".** The session actor notes a harness
 notice before the usage banner's dedup can drop a repeat. It checks for a routed

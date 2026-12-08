@@ -1148,6 +1148,7 @@ impl Env {
                     announce_failure: true,
                     confirm_startup_effort,
                     scheduled: false,
+                    retry_busy: false,
                     interactive_person: matches!(ctx.caller, crate::ctx::Caller::Person),
                 }
             });

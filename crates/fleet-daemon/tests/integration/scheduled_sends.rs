@@ -1655,6 +1655,81 @@ async fn sends_due_while_their_session_resumes_wait_in_line_and_go_one_by_one() 
     kernel.shutdown().await;
 }
 
+// A plain send due while its session runs a long turn waits for the whole
+// turn (no two-minute limit) and is sent when it ends; a steer still joins
+// the running turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_send_due_during_a_long_turn_waits_for_its_end() {
+    let (home, cwd) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let clock = ManualClock::new(T0);
+    let drivers = DriverRegistry::new().with(Arc::new(FakeDriver::new(FakeConfig {
+        steer: true,
+        ..FakeConfig::default()
+    })) as Arc<dyn HarnessDriver>);
+    let kernel = open_with(home.path(), Arc::clone(&clock), drivers).await;
+    let id = session(&kernel, cwd.path()).await;
+    let first = kernel
+        .sessions
+        .send_turn(&RequestCtx::internal(), id, TurnInput::text("!wait"))
+        .await
+        .expect("first turn starts");
+    let plain = schedule(
+        &kernel,
+        id,
+        "after the turn",
+        SendOptions::default(),
+        Timestamp(T0.0 + 60_000),
+    )
+    .await;
+    // 300 s of fake time while the turn runs.
+    for _ in 0..300 {
+        clock.advance(Duration::from_secs(1));
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let waiting = kernel.scheduled.get(plain.id).await.unwrap();
+    assert_eq!(
+        waiting.state,
+        ScheduledState::Pending,
+        "{:?}",
+        waiting.error
+    );
+
+    // A steer joins the running turn (and ends its wait).
+    let steer = schedule(
+        &kernel,
+        id,
+        "steer",
+        SendOptions {
+            if_state: None,
+            steer: true,
+        },
+        Timestamp(T0.0 + 360_000),
+    )
+    .await;
+    clock.advance(MINUTE);
+    let steered = final_record(&kernel, steer.id).await;
+    assert_eq!(steered.state, ScheduledState::Sent, "{:?}", steered.error);
+    assert_eq!(steered.turn, Some(first));
+    crate::wait::turn_ended(&kernel, id, first).await;
+
+    let sent = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let s = kernel.scheduled.get(plain.id).await.unwrap();
+            if s.state.is_terminal() {
+                return s;
+            }
+            clock.advance(Duration::from_secs(1));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the waiting send was sent after the turn");
+    assert_eq!(sent.state, ScheduledState::Sent, "{:?}", sent.error);
+    assert_ne!(sent.turn, Some(first));
+    crate::wait::turn_ended(&kernel, id, sent.turn.unwrap()).await;
+    kernel.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_send_cut_off_by_shutdown_in_admission_fires_once_after_restart() {
     let (home, cwd) = (TempDir::new().unwrap(), TempDir::new().unwrap());
@@ -1744,6 +1819,7 @@ async fn a_creator_narrowed_while_its_send_waits_for_admission_opens_no_harness(
         PermissionMode::Ask,
     );
     kernel.sessions.park(b).await.unwrap();
+    let mut sub = subscribe(&kernel);
     let send = request_schedule(
         &kernel,
         &session_ctx(creator_session, creator),
@@ -1782,6 +1858,27 @@ async fn a_creator_narrowed_while_its_send_waits_for_admission_opens_no_harness(
         driver.opens.load(std::sync::atomic::Ordering::SeqCst),
         4,
         "only A's resume opened after the creator's session"
+    );
+    // The creator is told once, with the code and the send id.
+    let mut notices = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(delivery) = sub.next().await {
+            if let Delivery::Event(e) = delivery
+                && let EventBody::Session { event, .. } = &*e.body
+                && let fleet_core::event::EventKind::Notice { notice } = &event.kind
+                && notice.code == "scheduled_send_failed"
+            {
+                notices.push((event.session, notice.message.clone()));
+            }
+        }
+    })
+    .await;
+    assert_eq!(
+        notices,
+        [(
+            creator_session,
+            format!("scheduled send {} failed: unauthorized", send.id)
+        )]
     );
     kernel.shutdown().await;
 }
@@ -4308,6 +4405,7 @@ async fn bulk_usage_resume_reuses_only_the_callers_unedited_send_due_in_time() {
         tree: vec![agent],
         floor: PermissionMode::Ask,
         process: None,
+        notify: None,
     };
     let expedite_as = async |creator| {
         kernel
@@ -5426,6 +5524,7 @@ async fn session_callers_can_schedule_only_within_their_creator_floor() {
                 pid: process.pid,
                 start_time: process.start_time,
             }),
+            notify: Some(ask),
         })
     );
     assert_eq!(listed(&kernel, ask).await, [allowed]);
@@ -5697,6 +5796,7 @@ async fn only_the_creator_tree_can_update_or_cancel_its_scheduled_sends() {
             pid: process.pid,
             start_time: process.start_time,
         }),
+        notify: None,
     });
     {
         let store = Store::open(Paths::new(home.path()).db, StoreConfig::default()).unwrap();
@@ -6098,32 +6198,16 @@ async fn a_due_send_waiting_on_a_busy_target_rechecks_authority_before_delivery(
     )
     .await;
 
-    clock.advance(2 * MINUTE);
-    let sending = wait_for("busy send to pass its deferral window", || async {
-        let current = kernel.scheduled.get(send.id).await.unwrap();
-        if current.state == ScheduledState::Pending {
-            clock.advance(Duration::from_mins(3));
-            None
-        } else {
-            Some(current)
-        }
-    })
-    .await;
-    assert_eq!(sending.state, ScheduledState::Sending);
+    // A running turn holds the send beyond two minutes.
+    clock.advance(5 * MINUTE);
+    tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(
-        kernel.sessions.activity(target),
-        fleet_daemon::sessions::Activity::Busy
-    );
-    assert_eq!(
-        kernel.sessions.get(target).await.unwrap().permission_mode,
-        PermissionMode::Ask
+        kernel.scheduled.get(send.id).await.unwrap().state,
+        ScheduledState::Pending
     );
     assert_eq!(turns_started(&kernel, target).await, [active]);
 
-    // There is no public signal for the first internal Busy response. The
-    // Sending + Busy state is deterministic: no scheduled turn can start
-    // until this held target turn settles, so raise its mode before release.
-
+    // The delivery checks the creator's authority when the turn ends.
     kernel
         .sessions
         .update_settings(
@@ -6135,16 +6219,414 @@ async fn a_due_send_waiting_on_a_busy_target_rechecks_authority_before_delivery(
         )
         .await
         .expect("raise target mode while the scheduled send waits");
-    let refused = final_record(&kernel, send.id).await;
-    assert_eq!(refused.state, ScheduledState::Failed);
-    assert_eq!(refused.error.unwrap().code, "unauthorized");
-    assert_eq!(turns_started(&kernel, target).await, [active]);
     kernel
         .sessions
         .interrupt(target)
         .await
         .expect("release held target turn");
     crate::wait::turn_ended(&kernel, target, active).await;
+    let refused = wait_for("the waiting send to be refused", || async {
+        let current = kernel.scheduled.get(send.id).await.unwrap();
+        if current.state.is_terminal() {
+            Some(current)
+        } else {
+            clock.advance(Duration::from_secs(5));
+            None
+        }
+    })
+    .await;
+    assert_eq!(refused.state, ScheduledState::Failed);
+    assert_eq!(refused.error.unwrap().code, "unauthorized");
+    assert_eq!(turns_started(&kernel, target).await, [active]);
+    kernel.shutdown().await;
+}
+
+// A turn that starts after the scheduler's check and before delivery: the
+// send goes back to pending after the race wait and is sent when the turn ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_turn_started_before_delivery_puts_the_send_back_to_pending() {
+    let (home, cwd) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let clock = ManualClock::new(T0);
+    let kernel = open(home.path(), Arc::clone(&clock)).await;
+    let target = session(&kernel, cwd.path()).await;
+    let send = schedule(
+        &kernel,
+        target,
+        "after the turn",
+        SendOptions::default(),
+        Timestamp(T0.0 + 60_000),
+    )
+    .await;
+    let (reached, release) = kernel.scheduled.delivery_gate().arm();
+    clock.advance(2 * MINUTE);
+    tokio::time::timeout(Duration::from_secs(20), reached)
+        .await
+        .expect("the send reaches the delivery gate")
+        .expect("the gate reports its arrival");
+    let active = kernel
+        .sessions
+        .send_turn(&RequestCtx::internal(), target, TurnInput::text("!wait"))
+        .await
+        .expect("hold target busy");
+    wait_for("target turn is running", || async {
+        matches!(
+            kernel.sessions.get(target).await.unwrap().state,
+            fleet_core::model::SessionState::Running { turn } if turn == active
+        )
+        .then_some(())
+    })
+    .await;
+    release.send(()).expect("release the delivery");
+    let back = wait_for("the send to leave sending", || async {
+        let current = kernel.scheduled.get(send.id).await.unwrap();
+        (current.state != ScheduledState::Sending).then_some(current)
+    })
+    .await;
+    assert_eq!(back.state, ScheduledState::Pending, "{back:?}");
+
+    kernel.sessions.interrupt(target).await.unwrap();
+    crate::wait::turn_ended(&kernel, target, active).await;
+    let sent = wait_for("the send to be sent", || async {
+        let current = kernel.scheduled.get(send.id).await.unwrap();
+        if current.state.is_terminal() {
+            Some(current)
+        } else {
+            clock.advance(Duration::from_secs(5));
+            None
+        }
+    })
+    .await;
+    assert_eq!(sent.state, ScheduledState::Sent, "{sent:?}");
+    kernel.shutdown().await;
+}
+
+// The failure notice goes only to the session that made the send.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_send_notifies_only_the_session_that_made_it() {
+    let (home, cwd) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let clock = ManualClock::new(T0);
+    let kernel = open(home.path(), Arc::clone(&clock)).await;
+    let creator_session = session_with_mode(&kernel, cwd.path(), PermissionMode::Ask).await;
+    let other_session = session_with_mode(&kernel, cwd.path(), PermissionMode::Ask).await;
+    let target = session(&kernel, cwd.path()).await;
+    let process = current_process();
+    let _creator = kernel.deps.credentials.bind_process(
+        process.pid,
+        process.start_time,
+        creator_session,
+        PermissionMode::Ask,
+    );
+    let _other = kernel.deps.credentials.bind_process(
+        process.pid,
+        process.start_time,
+        other_session,
+        PermissionMode::Ask,
+    );
+    let mut sub = subscribe(&kernel);
+    let send = request_schedule(
+        &kernel,
+        &session_ctx(creator_session, process),
+        target,
+        "from one of two sessions",
+        Timestamp(T0.0 + 60_000),
+    )
+    .await;
+    kernel
+        .deps
+        .credentials
+        .lower_floor(process, PermissionMode::Plan);
+    clock.advance(2 * MINUTE);
+    let failed = final_record(&kernel, send.id).await;
+    assert_eq!(failed.state, ScheduledState::Failed, "{failed:?}");
+
+    let mut notices = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(delivery) = sub.next().await {
+            if let Delivery::Event(e) = delivery
+                && let EventBody::Session { event, .. } = &*e.body
+                && let fleet_core::event::EventKind::Notice { notice } = &event.kind
+                && notice.code == "scheduled_send_failed"
+            {
+                notices.push(event.session);
+            }
+        }
+    })
+    .await;
+    assert_eq!(notices, [creator_session]);
+    kernel.shutdown().await;
+}
+
+// The session of a pending send is deleted: the scheduler drops that send
+// and goes on to the next one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_send_to_a_deleted_session_does_not_stop_later_sends() {
+    let (home, cwd) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let clock = ManualClock::new(T0);
+    let kernel = open(home.path(), Arc::clone(&clock)).await;
+    let deleted = session(&kernel, cwd.path()).await;
+    let other = session(&kernel, cwd.path()).await;
+    let lost = schedule(
+        &kernel,
+        deleted,
+        "to a deleted session",
+        SendOptions::default(),
+        Timestamp(T0.0 + 60_000),
+    )
+    .await;
+    let later = schedule(
+        &kernel,
+        other,
+        "after it",
+        SendOptions::default(),
+        Timestamp(T0.0 + 90_000),
+    )
+    .await;
+    kernel.sessions.park(deleted).await.unwrap();
+    kernel
+        .deps
+        .store
+        .write(WriteCmd::DeleteSession(deleted))
+        .await
+        .unwrap();
+    clock.advance(2 * MINUTE);
+    let sent = final_record(&kernel, later.id).await;
+    assert_eq!(sent.state, ScheduledState::Sent, "{sent:?}");
+    assert!(
+        kernel
+            .scheduled
+            .get(lost.id)
+            .await
+            .is_err_and(|error| error.code == ErrorCode::NotFound)
+    );
+    kernel.shutdown().await;
+}
+
+// The harness refuses the start as busy before it takes the input: the send
+// goes back to pending, the same as when the actor is busy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_harness_busy_refusal_puts_the_send_back_to_pending() {
+    let (home, cwd) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let clock = ManualClock::new(T0);
+    let kernel = open(home.path(), Arc::clone(&clock)).await;
+    let mut req = CreateSession {
+        mcp_servers: None,
+        harness: HarnessRef::new(HarnessKind::Fake),
+        worktree: None,
+        cwd: Some(cwd.path().to_owned()),
+        model: None,
+        reasoning_effort: None,
+        speed: None,
+        permission_mode: Some(PermissionMode::Ask),
+        endpoint: None,
+        title: None,
+        no_endpoint: false,
+        plugins: None,
+        disabled_skills: Vec::new(),
+        initial_prompt: None,
+    };
+    req.harness.agent = Some("fake:busy_implement=1".into());
+    let target = kernel
+        .sessions
+        .create(&RequestCtx::internal(), req)
+        .await
+        .expect("create")
+        .id;
+    let send = schedule(
+        &kernel,
+        target,
+        fleet_core::plan::IMPLEMENT_PROMPT,
+        SendOptions::default(),
+        Timestamp(T0.0 + 60_000),
+    )
+    .await;
+    clock.advance(2 * MINUTE);
+    // Reserved, then refused at once: wait for both writes, not for `sending`.
+    let back = wait_for("the reservation and its outcome", || async {
+        let current = kernel.scheduled.get(send.id).await.unwrap();
+        (current.revision >= send.revision + 2 && current.state != ScheduledState::Sending)
+            .then_some(current)
+    })
+    .await;
+    assert_eq!(back.state, ScheduledState::Pending, "{back:?}");
+    assert_eq!(back.turn, None);
+    kernel.shutdown().await;
+}
+
+// A harness that refuses a cold start as busy puts the send back to pending.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cold_start_refused_as_busy_puts_the_send_back_to_pending() {
+    let (home, cwd) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let clock = ManualClock::new(T0);
+    let kernel = open(home.path(), Arc::clone(&clock)).await;
+    let mut req = CreateSession {
+        mcp_servers: None,
+        harness: HarnessRef::new(HarnessKind::Fake),
+        worktree: None,
+        cwd: Some(cwd.path().to_owned()),
+        model: None,
+        reasoning_effort: None,
+        speed: None,
+        permission_mode: Some(PermissionMode::Ask),
+        endpoint: None,
+        title: None,
+        no_endpoint: false,
+        plugins: None,
+        disabled_skills: Vec::new(),
+        initial_prompt: None,
+    };
+    req.harness.agent = Some("fake:busy_implement=1".into());
+    let target = kernel
+        .sessions
+        .create(&RequestCtx::internal(), req)
+        .await
+        .expect("create")
+        .id;
+    kernel.sessions.park(target).await.unwrap();
+    let send = schedule(
+        &kernel,
+        target,
+        fleet_core::plan::IMPLEMENT_PROMPT,
+        SendOptions::default(),
+        Timestamp(T0.0 + 60_000),
+    )
+    .await;
+    clock.advance(2 * MINUTE);
+    let back = wait_for("the reservation and its outcome", || async {
+        let current = kernel.scheduled.get(send.id).await.unwrap();
+        (current.revision >= send.revision + 2 && current.state != ScheduledState::Sending)
+            .then_some(current)
+    })
+    .await;
+    assert_eq!(back.state, ScheduledState::Pending, "{back:?}");
+    assert_eq!(back.turn, None);
+    kernel.shutdown().await;
+}
+
+// The session of the endpoint's probe candidate is deleted: the other usage
+// retry on that endpoint becomes the candidate and is sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deleted_probe_candidate_lets_the_next_usage_retry_go() {
+    let (home, cwd) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let clock = ManualClock::new(T0);
+    let kernel = open_endpoint_routing_fake(home.path(), Arc::clone(&clock)).await;
+    let sessions = [
+        session(&kernel, cwd.path()).await,
+        session(&kernel, cwd.path()).await,
+    ];
+    let endpoint = create_endpoint(&kernel).await;
+    for id in &sessions {
+        set_endpoint(&kernel, *id, endpoint).await;
+    }
+    let stop_at = Timestamp(T0.0 - 3_600_000);
+    let rows = futures::future::join_all(sessions.iter().map(|id| async {
+        with_usage_stop(
+            kernel.sessions.get(*id).await.unwrap(),
+            stop_at,
+            None,
+            UsageLimitKind::Unknown,
+        )
+    }))
+    .await;
+    // The earlier due time makes the first one the candidate.
+    let sends = [60_000, 90_000].map(|after| {
+        seeded_usage_send(
+            &rows[usize::from(after != 60_000)],
+            Timestamp(T0.0 + after),
+            stop_at,
+            1,
+            fleet_daemon::scheduled::USAGE_RESUME_TEXT,
+        )
+    });
+    kernel.shutdown().await;
+    seed_scheduled_rows(home.path(), rows, sends.to_vec()).await;
+
+    let kernel = open_endpoint_routing_fake(home.path(), Arc::clone(&clock)).await;
+    kernel
+        .deps
+        .store
+        .write(WriteCmd::DeleteSession(sessions[0]))
+        .await
+        .unwrap();
+    let sibling = wait_for("the other retry to be sent", || async {
+        let current = kernel.scheduled.get(sends[1].id).await.unwrap();
+        if current.state.is_terminal() {
+            Some(current)
+        } else {
+            clock.advance(Duration::from_secs(10));
+            None
+        }
+    })
+    .await;
+    assert_eq!(sibling.state, ScheduledState::Sent, "{sibling:?}");
+    kernel.shutdown().await;
+}
+
+// The target's session is deleted after the send is reserved: the send is
+// announced failed and its creator gets the notice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delete_after_reservation_announces_the_failure_and_notifies() {
+    let (home, cwd) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let clock = ManualClock::new(T0);
+    let kernel = open(home.path(), Arc::clone(&clock)).await;
+    let creator_session = session(&kernel, cwd.path()).await;
+    let target = session(&kernel, cwd.path()).await;
+    let process = current_process();
+    let _binding = kernel.deps.credentials.bind_process(
+        process.pid,
+        process.start_time,
+        creator_session,
+        PermissionMode::Ask,
+    );
+    let send = request_schedule(
+        &kernel,
+        &session_ctx(creator_session, process),
+        target,
+        "to a session deleted later",
+        Timestamp(T0.0 + 60_000),
+    )
+    .await;
+    kernel.sessions.park(target).await.unwrap();
+    let mut sub = subscribe(&kernel);
+    let (reached, release) = kernel.scheduled.delivery_gate().arm();
+    clock.advance(2 * MINUTE);
+    tokio::time::timeout(Duration::from_secs(20), reached)
+        .await
+        .expect("the send reaches the delivery gate")
+        .expect("the gate reports its arrival");
+    kernel
+        .deps
+        .store
+        .write(WriteCmd::DeleteSession(target))
+        .await
+        .unwrap();
+    release.send(()).expect("release the delivery");
+
+    let (mut failed, mut notices) = (Vec::new(), Vec::new());
+    let _ = tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(delivery) = sub.next().await {
+            let Delivery::Event(e) = delivery else {
+                continue;
+            };
+            match &*e.body {
+                EventBody::ScheduledSendUpserted(record)
+                    if record.id == send.id && record.state == ScheduledState::Failed =>
+                {
+                    failed.push(record.error.clone().map(|error| error.code));
+                }
+                EventBody::Session { event, .. } => {
+                    if let fleet_core::event::EventKind::Notice { notice } = &event.kind
+                        && notice.code == "scheduled_send_failed"
+                    {
+                        notices.push(event.session);
+                    }
+                }
+                _ => {}
+            }
+        }
+    })
+    .await;
+    assert_eq!(failed, [Some("not_found".into())]);
+    assert_eq!(notices, [creator_session]);
     kernel.shutdown().await;
 }
 
@@ -6190,6 +6672,7 @@ async fn creator_tree_memory_counts_against_the_scheduler_budget_after_restart()
             tree: vec![SessionId::new()],
             floor: PermissionMode::Plan,
             process: None,
+            notify: None,
         }),
         state: ScheduledState::Pending,
         turn: None,
@@ -6224,6 +6707,7 @@ async fn creator_tree_memory_counts_against_the_scheduler_budget_after_restart()
                 tree: vec![SessionId::new()],
                 floor: PermissionMode::Ask,
                 process: None,
+                notify: None,
             },
         )
         .await
@@ -6268,6 +6752,7 @@ fn event_bus_stats_include_scheduled_creator_tree_capacity() {
         tree,
         floor: PermissionMode::Ask,
         process: None,
+        notify: None,
     });
     let with_creator = EventBus::new(Epoch(1), BusConfig::default());
     with_creator.publish(EventBody::ScheduledSendUpserted(Box::new(send)));
