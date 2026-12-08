@@ -7,6 +7,11 @@ use std::{
     time::Duration,
 };
 
+use futures::{
+    FutureExt, StreamExt,
+    future::{AbortHandle, AbortRegistration, Abortable},
+    stream::FuturesUnordered,
+};
 use tokio::{
     sync::{Notify, mpsc, oneshot, watch},
     task::JoinSet,
@@ -125,6 +130,11 @@ pub trait Transport: Send + Sync + 'static {
         self.send(message)
     }
 
+    /// Start a request. Return a wait only if admission is deferred.
+    fn start_request(&self, id: u64, message: Value) -> Result<Option<DeferredRequest>, SendError> {
+        self.send_request(id, &message).map(|()| None)
+    }
+
     /// Releases the reply slot of request `id`. Call this only after a
     /// successful [`Transport::send_request`], when the request or session ends.
     fn finish_request(&self, _id: u64) {}
@@ -145,6 +155,34 @@ pub trait Transport: Send + Sync + 'static {
     /// [`CloseReason::sends_abort`], frees it and delivers
     /// [`Inbound::Closed`]. Idempotent.
     fn close(&self, reason: CloseReason);
+}
+
+/// Wait for admission of a queued request.
+#[expect(missing_debug_implementations, reason = "opaque receiver")]
+pub struct DeferredRequest {
+    pub abort: AbortHandle,
+    pub registration: AbortRegistration,
+    pub ack: oneshot::Receiver<Result<ReplyLease, SendError>>,
+}
+
+/// Release the reply slot when this value drops.
+#[expect(missing_debug_implementations, reason = "opaque transport")]
+pub struct ReplyLease {
+    transport: Arc<dyn Transport>,
+    id: u64,
+}
+
+impl ReplyLease {
+    /// Make a lease for a request that the transport admitted.
+    pub fn new(transport: Arc<dyn Transport>, id: u64) -> Self {
+        Self { transport, id }
+    }
+}
+
+impl Drop for ReplyLease {
+    fn drop(&mut self) {
+        self.transport.finish_request(self.id);
+    }
 }
 
 /// What a session delivers to its RPC peer, in arrival order.
@@ -430,6 +468,24 @@ enum Command {
 struct PendingRequest {
     response: oneshot::Sender<Result<Value, RpcError>>,
     deadline: Option<Instant>,
+    admission: Option<RequestAdmission>,
+}
+
+enum RequestAdmission {
+    Direct,
+    Waiting(AbortHandle),
+    Leased(ReplyLease),
+}
+
+impl PendingRequest {
+    fn release(&mut self, transport: &impl Transport, id: u64) {
+        match self.admission.take() {
+            Some(RequestAdmission::Direct) => transport.finish_request(id),
+            Some(RequestAdmission::Waiting(abort)) => abort.abort(),
+            Some(RequestAdmission::Leased(lease)) => drop(lease),
+            None => {}
+        }
+    }
 }
 
 enum Message {
@@ -506,6 +562,7 @@ async fn run_peer<T: Transport, H: Handler>(
     let mut last_inbound_at = Instant::now();
     let mut next_id = 1_u64;
     let mut pending = HashMap::<u64, PendingRequest>::new();
+    let mut admissions = FuturesUnordered::new();
     let mut request_deadlines = BTreeSet::<(Instant, u64)>::new();
     let mut request_timeout = Box::pin(tokio::time::sleep_until(Instant::now()));
     // Each request's charge stays with its result until the answer is sent.
@@ -552,8 +609,8 @@ async fn run_peer<T: Transport, H: Handler>(
                                 }
                             }
                             Message::Success { id, value } => {
-                                if let Some(pending_request) = pending.remove(&id) {
-                                    transport.finish_request(id);
+                                if let Some(mut pending_request) = pending.remove(&id) {
+                                    pending_request.release(&transport, id);
                                     if let Some(deadline) = pending_request.deadline {
                                         request_deadlines.remove(&(deadline, id));
                                         let next = request_deadlines
@@ -565,8 +622,8 @@ async fn run_peer<T: Transport, H: Handler>(
                                 }
                             }
                             Message::Failure { id, error } => {
-                                if let Some(pending_request) = pending.remove(&id) {
-                                    transport.finish_request(id);
+                                if let Some(mut pending_request) = pending.remove(&id) {
+                                    pending_request.release(&transport, id);
                                     if let Some(deadline) = pending_request.deadline {
                                         request_deadlines.remove(&(deadline, id));
                                         let next = request_deadlines
@@ -615,8 +672,16 @@ async fn run_peer<T: Transport, H: Handler>(
                         let id = next_id;
                         next_id += 1;
                         let message = request_message(id, &method, params);
-                        let error = match transport.send_request(id, &message) {
-                            Ok(()) => {
+                        let error = match transport.start_request(id, message) {
+                            Ok(wait) => {
+                                let admission = if let Some(DeferredRequest { abort, registration, ack }) = wait {
+                                    admissions.push(Abortable::new(ack, registration).map(move |result| {
+                                        (id, result.ok().map(|ack| ack.unwrap_or(Err(SendError::Closed))))
+                                    }));
+                                    RequestAdmission::Waiting(abort)
+                                } else {
+                                    RequestAdmission::Direct
+                                };
                                 let deadline = match timeout {
                                     RequestTimeout::Default => Some(options.request_timeout),
                                     RequestTimeout::After(duration) => Some(duration),
@@ -628,16 +693,14 @@ async fn run_peer<T: Transport, H: Handler>(
                                     }
                                     request_deadlines.insert((deadline, id));
                                 }
-                                pending.insert(id, PendingRequest { response, deadline });
+                                pending.insert(id, PendingRequest { response, deadline, admission: Some(admission) });
                                 continue;
                             }
-                            Err(SendError::Unencodable) => RpcError::Unencodable,
-                            Err(SendError::Busy) => queue_full_error(),
-                            Err(SendError::Closing(reason)) => RpcError::Closed(reason),
                             Err(SendError::Closed) => {
                                 let _ = response.send(Err(RpcError::Closed(CloseReason::TransportError)));
                                 break (CloseReason::TransportError, false);
                             }
+                            Err(error) => request_send_error(error),
                         };
                         let _ = response.send(Err(error));
                     }
@@ -652,12 +715,28 @@ async fn run_peer<T: Transport, H: Handler>(
                     None => break (CloseReason::Shutdown, false),
                 }
             }
+            Some((id, result)) = admissions.next(), if !admissions.is_empty() => {
+                match (result, pending.get_mut(&id)) {
+                    (Some(Ok(lease)), Some(request)) => request.admission = Some(RequestAdmission::Leased(lease)),
+                    (Some(Err(error)), Some(_)) => {
+                        let Some(request) = pending.remove(&id) else { continue };
+                        if let Some(deadline) = request.deadline {
+                            request_deadlines.remove(&(deadline, id));
+                        }
+                        let _ = request.response.send(Err(request_send_error(error)));
+                        if error == SendError::Closed {
+                            break (CloseReason::TransportError, false);
+                        }
+                    }
+                    _ => {}
+                }
+            }
             () = cancelled.notified() => {
                 pending.retain(|id, request| {
                     if !request.response.is_closed() {
                         return true;
                     }
-                    transport.finish_request(*id);
+                    request.release(&transport, *id);
                     if let Some(deadline) = request.deadline {
                         request_deadlines.remove(&(deadline, *id));
                     }
@@ -674,8 +753,8 @@ async fn run_peer<T: Transport, H: Handler>(
                         break;
                     }
                     request_deadlines.remove(&(deadline, id));
-                    if let Some(pending_request) = pending.remove(&id) {
-                        transport.finish_request(id);
+                    if let Some(mut pending_request) = pending.remove(&id) {
+                        pending_request.release(&transport, id);
                         let timeout_error = RemoteError::new(codes::TIMEOUT, TIMEOUT_MESSAGE);
                         let _ = pending_request.response.send(Err(RpcError::Remote(timeout_error)));
                     }
@@ -734,11 +813,20 @@ async fn run_peer<T: Transport, H: Handler>(
     }
     transport.close(reason);
     served.abort_all();
-    for (id, pending_request) in pending.drain() {
-        transport.finish_request(id);
+    for (id, mut pending_request) in pending.drain() {
+        pending_request.release(&transport, id);
         let _ = pending_request.response.send(Err(RpcError::Closed(reason)));
     }
     closed_state.send_replace(Some(reason));
+}
+
+fn request_send_error(error: SendError) -> RpcError {
+    match error {
+        SendError::Unencodable => RpcError::Unencodable,
+        SendError::Busy => queue_full_error(),
+        SendError::Closing(reason) => RpcError::Closed(reason),
+        SendError::Closed => RpcError::Closed(CloseReason::TransportError),
+    }
 }
 
 // Retry only whole-message refusals: no bytes or counters advance on Busy.

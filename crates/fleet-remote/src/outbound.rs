@@ -1,5 +1,5 @@
 //! A host-wide bounded writer. Answers reserve space before handlers run.
-//! The same bucket charges answers, pushes, keepalives and RPC refusals.
+//! Use one budget for requests, answers, pushes, keepalives and RPC refusals.
 //!
 //! The RPC task calls [`Transport::send`] and reads the session's inbound
 //! queue. A slow send stops those reads, and a full inbound queue closes the
@@ -31,10 +31,11 @@ use std::{
 use fleet_relay::{
     codec::Value,
     message,
-    rpc::{CloseReason, SendError, Transport},
+    rpc::{CloseReason, DeferredRequest, ReplyLease, SendError, Transport},
 };
+use futures::future::AbortHandle;
 use tokio::{
-    sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch},
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch},
     task::JoinHandle,
     time::Instant,
 };
@@ -78,6 +79,13 @@ struct Write {
     // A prepared answer: the transport encodes it off the async workers.
     large: bool,
     _answer: Option<OwnedSemaphorePermit>,
+    request: Option<RequestWrite>,
+}
+
+struct RequestWrite {
+    id: u64,
+    abort: AbortHandle,
+    ack: oneshot::Sender<Result<ReplyLease, SendError>>,
 }
 
 struct Reservation {
@@ -213,7 +221,8 @@ impl Outbound {
                 // Charge the encoded fragments, including crypto, envelope
                 // and relay headers. All sessions share this one bucket.
                 let mut sent_push = false;
-                {
+                let request = write.request.take();
+                if request.as_ref().is_none_or(|item| !item.abort.is_aborted()) {
                     let last_push = lock(&write.session.state).last_push;
                     if write.push
                         && let Some(last) = last_push
@@ -236,7 +245,23 @@ impl Outbound {
                     if !delay.is_zero() {
                         tokio::time::sleep(delay).await;
                     }
-                    if !write.push || (write.session.authorized)() {
+                    if let Some(request) = request {
+                        let closing = lock(&write.session.state).closing;
+                        if !request.abort.is_aborted() {
+                            let transport = &write.session.transport;
+                            let result = match closing {
+                                Some(reason) => Err(SendError::Closing(reason)),
+                                None => transport
+                                    .send_request(request.id, &write.message)
+                                    .map(|()| ReplyLease::new(Arc::clone(transport), request.id)),
+                            };
+                            #[cfg(feature = "perf")]
+                            if result.is_ok() {
+                                perf::sent(write.cost.bytes, write.cost.frames);
+                            }
+                            let _ = request.ack.send(result);
+                        }
+                    } else if !write.push || (write.session.authorized)() {
                         // A relay queue can briefly fill from handshakes too.
                         // Keep this answer in its bounded slot until it fits.
                         let deadline = Instant::now() + Duration::from_secs(2);
@@ -454,6 +479,7 @@ impl Transport for QueuedTransport {
             push,
             large,
             _answer: slot.1,
+            request: None,
         });
         #[cfg(feature = "perf")]
         perf::queued(QUEUED_MESSAGES - self.outbound.queue.capacity());
@@ -464,16 +490,37 @@ impl Transport for QueuedTransport {
         Ok(())
     }
 
-    // The inner transport sends the request at once and reserves its reply slot.
-    fn send_request(&self, id: u64, message: &Value) -> Result<(), SendError> {
-        if lock(&self.session.state).closing.is_some() {
-            return Err(SendError::Closed);
+    fn start_request(&self, id: u64, message: Value) -> Result<Option<DeferredRequest>, SendError> {
+        let cost = cost(&message)?;
+        let mut state = lock(&self.session.state);
+        if let Some(reason) = state.closing {
+            return Err(SendError::Closing(reason));
         }
-        self.session.transport.send_request(id, message)
-    }
-
-    fn finish_request(&self, id: u64) {
-        self.session.transport.finish_request(id);
+        let slot = self.outbound.queue.clone().try_reserve_owned();
+        let slot = slot.map_err(|error| match error {
+            mpsc::error::TrySendError::Closed(_) => SendError::Closed,
+            mpsc::error::TrySendError::Full(_) => SendError::Busy,
+        })?;
+        let (abort, registration) = AbortHandle::new_pair();
+        let (ack, receiver) = oneshot::channel();
+        let wait = DeferredRequest {
+            abort: abort.clone(),
+            registration,
+            ack: receiver,
+        };
+        state.pending += 1;
+        slot.send(Write {
+            session: Arc::clone(&self.session),
+            message,
+            cost,
+            push: false,
+            large: false,
+            _answer: None,
+            request: Some(RequestWrite { id, abort, ack }),
+        });
+        #[cfg(feature = "perf")]
+        perf::queued(QUEUED_MESSAGES - self.outbound.queue.capacity());
+        Ok(Some(wait))
     }
 
     fn close(&self, reason: CloseReason) {
@@ -785,6 +832,7 @@ pub mod perf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fleet_relay::rpc::{self, Handler, RemoteError, RequestTimeout, RpcOptions};
     use std::sync::atomic::{AtomicBool, Ordering};
 
     #[test]
@@ -830,15 +878,16 @@ mod tests {
         }
     }
 
-    /// Records each request and its release with the request id.
+    /// Record markers, request IDs and reply slot releases.
     struct Requests(Arc<Mutex<Vec<(&'static str, u64)>>>);
     impl Transport for Requests {
         fn send(&self, _: &Value) -> Result<(), SendError> {
+            lock(&self.0).push(("marker", 0));
             Ok(())
         }
         fn send_request(&self, id: u64, _: &Value) -> Result<(), SendError> {
             lock(&self.0).push(("request", id));
-            Ok(())
+            (id != 2).then_some(()).ok_or(SendError::Busy)
         }
         fn finish_request(&self, id: u64) {
             lock(&self.0).push(("finish", id));
@@ -847,14 +896,79 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_queued_request_gets_its_reply() {
+    async fn a_late_request_success_releases_its_reply_slot_without_a_receiver() {
         let (outbound, writer) = Outbound::start();
         let calls = Arc::new(Mutex::new(Vec::new()));
         let transport = outbound.session(Requests(Arc::clone(&calls)), || true);
-        let request = Value::object([("kind", Value::from("request"))]);
-        transport.send_request(7, &request).unwrap();
-        transport.finish_request(7);
-        assert_eq!(*lock(&calls), [("request", 7), ("finish", 7)]);
+        let start = |id| transport.start_request(id, Value::Null).unwrap().unwrap();
+        drop(start(1).ack);
+        let refused = start(2);
+        assert!(matches!(refused.ack.await.unwrap(), Err(SendError::Busy)));
+        // A late success with no receiver releases its slot; a Busy admission releases nothing.
+        assert_eq!(
+            *lock(&calls),
+            [("request", 1), ("finish", 1), ("request", 2)]
+        );
+        writer.stop().await;
+    }
+
+    impl Handler for Requests {
+        fn request(&self, _: String, _: Value) -> impl Future<Output = Result<Value, RemoteError>> {
+            std::future::ready(Ok(Value::Null))
+        }
+        fn event(&self, _: String, _: Value) {}
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_queued_request_uses_the_shared_writer() {
+        use fleet_relay::budget::Charge;
+        let (outbound, writer) = Outbound::start();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let other = outbound.session(Requests(Arc::clone(&calls)), || true);
+        lock(&other.session.state).pending = 1;
+        let preload = Write {
+            session: other.session,
+            message: Value::Null,
+            cost: Cost {
+                bytes: 0,
+                frames: 2000,
+            },
+            push: false,
+            large: false,
+            _answer: None,
+            request: None,
+        };
+        assert!(outbound.queue.try_send(preload).is_ok());
+        let (inbound, incoming) = mpsc::channel(1);
+        let queued = outbound.session(Requests(Arc::clone(&calls)), || true);
+        let handler = Requests(Arc::clone(&calls));
+        let rpc = rpc::spawn(queued.clone(), incoming, handler, RpcOptions::default());
+        let mut waiting = std::pin::pin!(rpc.request("probe", Value::Null, RequestTimeout::Never));
+        assert!(futures::poll!(&mut waiting).is_pending());
+        tokio::time::advance(Duration::from_secs_f64(0.5 / FRAMES_PER_SECOND)).await;
+        assert_eq!(
+            *lock(&calls),
+            [("marker", 0)],
+            "inner request ran before the shared frame refill"
+        );
+        let mut cancelled = Box::pin(rpc.request("cancel", Value::Null, RequestTimeout::Never));
+        assert!(futures::poll!(&mut cancelled).is_pending());
+        tokio::task::yield_now().await;
+        assert_eq!(lock(&queued.session.state).pending, 2);
+        drop(cancelled);
+        rpc.event("marker", Value::Null).unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let value = Value::from("probe reply");
+        let message = rpc::Inbound::Message(reply(1.0, value.clone()), Charge::none());
+        inbound.try_send(message).unwrap();
+        assert_eq!(waiting.await.unwrap(), value);
+        let oversize = Value::Bytes(vec![0; fleet_relay::manager::MAX_SESSION_WRITE_BYTES]);
+        let oversized = rpc.request("oversize", oversize, RequestTimeout::Default);
+        assert_eq!(oversized.await, Err(rpc::RpcError::Unencodable));
+        assert_eq!(
+            *lock(&calls),
+            [("marker", 0), ("request", 1), ("marker", 0), ("finish", 1)]
+        );
         writer.stop().await;
     }
 
