@@ -957,6 +957,15 @@ impl McpAuthService {
         })
     }
 
+    /// The server a live sign-in attempt is for, for audit lines.
+    pub(crate) fn attempt_server(&self, attempt: McpSignInId) -> Option<McpServerName> {
+        self.inner
+            .lock()
+            .attempts_by_id
+            .get(&attempt)
+            .map(|attempt| attempt.name.clone())
+    }
+
     /// Returns the stable, non-secret identity of the current OAuth sign-in.
     pub fn sign_in_id(&self, name: &McpServerName) -> Option<McpSignInId> {
         self.inner

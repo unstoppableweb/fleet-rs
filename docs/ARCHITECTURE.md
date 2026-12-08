@@ -529,9 +529,9 @@ daemon restart without a persisted counter or deleted-child records.
     authority narrowed, but the check after the open closes it, and no turn
     runs without the later checks.
 
-    *Usage-limit stop.* A turn that a usage limit ends `Failed` writes cause
+    *Usage-limit stop.* A failed turn with limit evidence or a retry hint writes
     `usage_limit`, `mid_turn: true` and `limit: UsageLimitStop { resets_at,
-    kind, endpoint }` at the turn end. It writes this whether or not automatic
+    kind, endpoint, short_retry }` at the turn end. It writes this whether or not automatic
     retry is on. It writes nothing when a person's Stop closes the session, or
     for a delegate turn inside an active delegation run. A shutdown or crash
     keeps `cause`, `limit` and `at` (`merge_interruption`) and ORs in
@@ -714,7 +714,7 @@ daemon restart without a persisted counter or deleted-child records.
     | --- | --- | --- |
     | Record | Each dispatch owns a row keyed by session and turn. The turnless marker is a separate row. A reopen issues an opening nonce and binds its marker to the observed process (PID and start time), never to a replacement. Failure class and exit proof belong to the exact row. Retrying a failure write retains the original owner and does not remove a binding. | A checkpoint never prevents a send or resume. |
     | Check | Refuse if any unresolved row exists or the lookup fails. | Check all outgoing rows. On a blocking row or lookup error, defer only the handoff. A live or cold send runs on the current harness, leaves the handoff pending, and posts the notice. |
-    | Reconcile | Repair only the matching turn; never remove or downgrade another turn's evidence. A clean durable native end clears its own promotion or checkpoint-write-only failure and may clear a stale turnless marker. A local end with late closure does not settle a checkpoint-write-only failure. Any other write failure needs proof of native history agreement. | Confirmed exit covers the actor's owned turns. A bound turnless marker requires the exact PID and start time; the opening actor can certify an unbound marker with its nonce. Each proof write has five seconds, with one retry using the same identity. An expected marker with no matching row is not an acknowledgment: the close reports the failure, the marker record stays unresolved and holds no dispatch, and only a failed turn proof holds dispatch until its retry succeeds. With proof, proceed silently if Fleet holds the complete transcript (including recovery of the only missing end); otherwise name the possible gap in a notice. A reap alone proves quiet, not completeness. |
+    | Reconcile | Repair only the matching turn; never remove or downgrade another turn's evidence. A clean durable native end clears its own promotion or checkpoint-write-only failure and may clear a stale turnless marker. A local end with late closure does not settle a checkpoint-write-only failure. Any other write failure needs proof of native history agreement. | Confirmed exit covers the actor's owned turns. A bound turnless marker requires the exact PID and start time; the opening actor can certify an unbound marker with its nonce. Each proof write has five seconds, with one retry using the same identity. The turnless marker proof checks its time budget once, before its first inline try. Before 20 seconds have passed it makes up to two tries, and the second can start after 20 seconds; at or after 20 seconds it makes one try. The budget starts when the close begins, or after the process exit wait when no close is in progress; a refused close leaves no start. After a timeout or a transient store error (SQLite, full disk or commit failure), a background retry writes it again about once a second for a fixed number of tries; it needs a non-empty claim count of the session that stays unchanged, and a lasting store error (a refusal is one), shutdown or a change of that claim count (such as an opening) stops it. A proof write that timed out can still commit later; the store owner guard stops it from changing the marker of another owner. A later failure write leaves a proven marker that already records a failure as it is. An expected marker with no matching row is not an acknowledgment: the close reports the failure, the marker record stays unresolved and holds no dispatch, and only a failed turn proof holds dispatch until its retry succeeds. With proof, proceed silently if Fleet holds the complete transcript (including recovery of the only missing end); otherwise name the possible gap in a notice. A reap alone proves quiet, not completeness. |
     | Report | Keep each unconfirmed dispatch under its turn ID and capture its native conversation at dispatch. ACP checks only reports for the conversation it would fork. Remove the matching report on reconciliation with exit proof and a durable outcome, or on a matching clean durable native end. Detail shows the newest remaining report. | Never replay an unconfirmed dispatch. |
 
     - *Claude and ACP snapshot model.* Preflight refuses an unsettled source
@@ -1413,21 +1413,36 @@ daemon restart without a persisted counter or deleted-child records.
     other), is settling (starting, resuming or closing: every send waits,
     steers too), or is running a turn (only a send that does not steer
     waits; a steer goes into the running turn). `SessionManager::activity` is
-    the index read behind this. A waiting send looks again every second for
-    up to 2 min, then fires anyway (a still-busy session refuses it
-    `conflict`). So an overdue send that races restart recovery's resume of
+    the index read behind this. Fleet checks a settling session every second
+    until the settling deadline. Fleet then attempts delivery. A session that is
+    still settling can refuse the send with `conflict`. For a send that does not
+    steer, Fleet checks a running turn every 5 s with no limit. Fleet sends when
+    the turn ends. A failed send an agent made posts one `scheduled_send_failed`
+    notice to the session that made it
+    (`ScheduledCreator::Session.notify`, the caller's attributed session,
+    never an authority; none when fleet does not know it; best effort, so a
+    stop right after the failure can lose it). A record whose session row
+    is deleted (the delete cascades to the stored record) ends in memory
+    when a due-time, reservation or outcome write for it fails
+    (`end_gone`): it leaves the line, its usage group moves on, the end is
+    announced, and a record without an outcome fails `not_found`. So an overdue send that races restart recovery's resume of
     its session is still sent, and busy targets never hold the slots of
     sends that can go. A session that turns busy or
     starts resuming between that look and delivery is waited for by the send
     itself (`TurnPlan.wait_until`, `SCHEDULED_RACE_WAIT`, 10 s: on
     `slot_changed` while `Opening`, polling a busy actor every 250 ms; for a
     scheduled send the actor answers `Busy` before it checks `if_state`), so
-    `if_state` is always checked against the state it delivers in. A scheduled `Human` send keeps a person's reopen
+    `if_state` is always checked against the state it delivers in. A send
+    that does not steer and still meets `Busy` when that wait ends, or that
+    the harness refuses as busy before it takes the input
+    (`RetryAfterUnsentEnd`), gets `UnsentCause::Busy` and goes back to `pending` behind a 5 s look, if a
+    client made it; a usage-limit retry fails `conflict`. A scheduled `Human` send keeps a person's reopen
     and stop rules but is not their live reply (`TurnPlan.scheduled`): it
     settles no open async question or kept plan and does not mark the session
     seen by a person (the orchestrator's call; the owner may overrule it).
-    Only cancellation caused by daemon shutdown before dispatch puts the
-    record back to `pending` with no turn; the next start sends it once.
+    Only cancellation caused by daemon shutdown before dispatch (the next
+    start sends it once) and that `Busy` put the record back to `pending`
+    with no turn.
     At most 100 open records per session, 10 000 in
     all and 64 MiB of their text are held (`ResourceExhausted` beyond); the
     whole records stay in memory, so that bound is the memory bound.
@@ -1458,8 +1473,24 @@ daemon restart without a persisted counter or deleted-child records.
     - A known reset `R` with kind `rate`, a `Retry-After` of 1 to 60 s and no
       other reset source: `R` plus a session stagger under 30 s.
     - A known reset `R` in any other case: `R` plus 60 s plus a session
-      stagger under 120 s.
-    - Unknown reset: now plus the ladder step for `attempt` plus a session
+      stagger under 120 s. If the kind is unknown, ignore a reset more than
+      two hours away.
+    - For a bare 429, the daemon reads the cached quota for the account that
+      served the turn. If a full quota window gives a reset, use that reset.
+    - A retry hint without limit details uses kind `rate` and delays of 1, 2,
+      5, 10 and 10 minutes plus a session stagger under 30 s.
+      A `Retry-After` header on a 503 or 408 does not change the wait.
+      If all five retries fail, the daemon posts a notice and stops the sequence.
+      After a restart of fleetd, a pending retry keeps its due time and its
+      count of tries starts again. A new failure counts its tries from the first.
+      The daemon does not retry an exhausted stop after restart. Attempts from
+      the other sequence do not count as short tries.
+      The daemon keeps the notice in the session's Fleet
+      transcript and in its parent's Fleet transcript, if it has a parent.
+      The daemon does not send the notice to the parent model.
+      The notice after the last try is best effort: it can be lost if fleetd stops right after the last failure.
+      A retry is dropped when the limit of scheduled sends is full, as before.
+    - Other unknown resets: now plus the ladder step for `attempt` and a session
       stagger under 30 s. The ladder is 5, 10, 20 and 40 minutes, then 60
       minutes for every later attempt.
     Automatic retry due times are at least 60 s from now and at most 366 days
@@ -1467,9 +1498,10 @@ daemon restart without a persisted counter or deleted-child records.
     work"). The session stagger is a hash of the session id, so it is the same
     after a restart.
     - *Probe group.* Only automatic retries (no `creator`) with no known
-      reset join a group; a retry a person or agent moved never does. The group key
-      is the session's endpoint id. The group's earliest due retry is the
-      probe. Its own resume turn is the probe: no synthetic request is sent.
+      reset can join a group. Short retries do not join a group.
+      The group key is the session's endpoint id. The first retry due in the
+      group is the probe. The scheduler uses that turn as the probe. It does
+      not send a separate request.
       The other retries are held. A held retry stays `pending` and is not
       due. Its due time shows the group's next time plus a stagger under 30 s.
     - A probe turn that completes releases the retries held when it started.
@@ -1477,6 +1509,8 @@ daemon restart without a persisted counter or deleted-child records.
       order. Fresh retries keep their backoff and join the next probe cycle.
     - A probe turn that hits the limit again moves the group to `waiting`
       until the probe's new due time. The held retries follow that time.
+      If the turn qualifies for a short retry, the scheduler hands the probe
+      to the next held retry instead.
     - A probe turn that ends without completing (other than a new limit hit),
       a refused send, a cancel, or no turn end within 30 minutes hands the
       probe to the next held retry at its due time. There is no mass release.
@@ -1484,8 +1518,8 @@ daemon restart without a persisted counter or deleted-child records.
       A failed write during handoff leaves the group blocked until retiming
       succeeds on retry.
     - Group state is in memory. On start, the scheduler rebuilds it from the
-      pending unknown-reset retries. Overdue retries of one endpoint wait
-      behind one probe.
+      pending retries with no known reset, other than short retries.
+      Overdue retries in the same group wait behind one probe.
     - *Cancel.* A pending retry is cancelled as `superseded` when the session
       moves on. A deferred retry that is superseded leaves a `cancelled` record.
       A cancel never removes a hit newer than the caller's mark, so the send's
@@ -1499,6 +1533,9 @@ daemon restart without a persisted counter or deleted-child records.
         accepted. It cancels the sends of the stop it observed before it
         waited for the scheduler, so a newer usage hit that landed during the
         wait keeps its retry.
+      - An accepted interrupt cancels the short retry for its turn. It does
+        so even if the turn fails before the harness accepts the interrupt.
+        Restart does not restore that retry.
       - An explicit resume that succeeds. It also clears the record. A failed
         resume keeps the record (`resume_error`) and the retry.
       - An interrupted usage-limit resume with a continuation schedules a
@@ -2099,6 +2136,8 @@ either says `rate`. Otherwise it is `unknown`. The gateway says `account` for a
 rejected unified window or an exhausted Codex window. It says `rate` for
 `anthropic-ratelimit-{requests,tokens,input-tokens,output-tokens}-*` headers
 when no unified window is rejected (`endpoints/rate_limit.rs`, `merge`).
+If the kind is `unknown`, discard the selected reset when it is more than two
+hours ahead.
 
 **Such a turn schedules its own "continue".** The session actor notes a harness
 notice before the usage banner's dedup can drop a repeat. It checks for a routed
@@ -3123,6 +3162,26 @@ that harness is gone or at its usage limit and costs no model call.
     refusal is logged at `warn` (`fleet::audit`). The person and the daemon
     itself pass. The contract tests hold the table to the plan's list for
     every method, and send every person-only method over a real socket.
+  - *Opt-in: agent MCP sign-in.* `[mcp_servers] agent_sign_in = true` in
+    `config.toml` (off by default) lets a local agent session
+    (`Caller::Session`) through the four methods on
+    `policy::AGENT_MCP_SIGN_IN`: `start_mcp_sign_in`, `wait_mcp_sign_in`,
+    `finish_mcp_sign_in` and `cancel_mcp_sign_in` (`fleet mcp-server
+    login`). They stay `Person(AccountBinding)` in the table: `enforce` takes
+    the daemon's `policy::AgentGrants` and admits only that caller kind and
+    those methods. `Remote` and `Unverified` callers are still refused, and
+    so is everything else, `mcp_sign_out` included: signing out deletes a
+    grant the person's sessions use and revokes it at the provider, which an
+    agent cannot undo by asking the person to approve. Canopy sign-in, Remote
+    Control pairing and the managed-server and secret changes stay the
+    person's too. The OAuth flow is unchanged, so the person still approves
+    each sign-in in the browser. The kernel writes an `info` `fleet::audit`
+    line, `allowed: agent MCP sign-in`, naming the session and the server
+    (from the attempt for wait, finish and cancel), and fleetd logs at start
+    when the setting is on. fleetd reads it once at start from `config.toml`
+    only: no method, MCP tool or stored setting changes it. An agent that can
+    edit `config.toml` can turn it on for the next start, as it can any key
+    there ("What it does not stop").
   - *Reach: no more autonomy than the caller.* The broker's message rule
     (§9) holds for socket callers too (`reach::Reach`). A caller's *floor*
     comes from its process tree, never a credential:
@@ -5532,10 +5591,11 @@ engine answers every `can_use_tool` except `AskUserQuestion` immediately with
 `{behavior: "allow", updatedInput: <the original input>}`. It creates no pending
 approval and forwards no permission suggestions (in particular no user/project
 settings writes). A structured `permission_auto_approved` info log identifies the
-session, CLI request and tool; a notice also records the decision in the event
-journal. Questions, including an unparseable `AskUserQuestion` input, still go to
-the person. `Ask`, `AcceptEdits` and `Plan` retain their approval flow, including
-plan-mode writes and `ExitPlanMode` (which a delegate's daemon denies, see
+session, CLI request and tool. The adapter's success notice stays internal and
+does not enter the session event journal. Questions, including an unparseable
+`AskUserQuestion` input, still go to the person. `Ask`, `AcceptEdits` and `Plan`
+retain their approval flow, including plan-mode writes and `ExitPlanMode`
+(which a delegate's daemon denies, see
 "Plan mode"). A requested tightening disables auto-approval
 as soon as the engine receives the mode command, before its acknowledgement.
 Cancellation takes precedence: the Claude handle marks interruption before
@@ -5580,9 +5640,10 @@ restart before the next turn (`permission_mode_deferred`). Tools the daemon
 routes by its own policy (`fleet_harness::DAEMON_ROUTED_TOOLS`: `AskUserQuestion`,
 a delegate's `ExitPlanMode`) reach the daemon, except for Antigravity FullAccess
 permission requests. Actual question forms still require a person.
-No state transition to `AwaitingApproval` is published for a
-successful auto-approval. Auto-approval records omit tool input, prompts, paths
-and permission suggestions. Tool items still contain the tool input.
+A successful auto-approval publishes neither an `AwaitingApproval` state
+transition nor a `permission_auto_approved` notice. The daemon logs its
+automatic decisions. Logs omit tool input, prompts, paths and permission
+suggestions. Tool items still contain the tool input.
 
 `get_session_detail` supplies the live pending approval snapshot independently of
 the bounded journal. CLI `session show` lists each `req_` id in text and adds
@@ -6602,8 +6663,8 @@ turn. A later refusal cannot block an otherwise eligible first request. Fleet
 keeps a bounded history of tool IDs for the session. If it cannot track a new
 ID, it cancels the request. The 32-request turn limit does not apply to
 Antigravity. This policy also covers permission requests for `AskUserQuestion`
-and `ExitPlanMode`; actual question forms still require a person. The
-`permission_auto_approved` notice is generic and contains no command text.
+and `ExitPlanMode`; actual question forms still require a person. The adapter's
+`permission_auto_approved` notice stays internal.
 A running delegate keeps its mode after its parent is downgraded.
 An oversized reject-only permission request can receive a JSON-RPC internal error instead of `cancelled`.
 A duplicate permission request is answered when the event sink takes its cancellation.
@@ -7341,7 +7402,7 @@ no longer signals a group after its leader is reaped, and the restart sweep
 no longer signals saved pids (see "Process teardown model" in §4).
 Phase 03 added the model guard. The guard applies and confirms the model
 before every prompt (below). (`[antigravity] binary`,
-default `agy` on `PATH`; `telemetry`, default `false`). It is a profile on the
+default `agy` on `PATH`, then fixed bin dirs chosen at startup, off when set; `telemetry`, default `false`). It is a profile on the
 generic ACP harness, not a new `HarnessKind`.
 A process-free daemon config test checks that omitting `telemetry` adds
 `--disable-telemetry`.
@@ -10321,7 +10382,9 @@ rather than implementing those pieces again.
 **Sign-in and token life (D6).** `fleet mcp-server login <name>` asks the
 daemon to start an attempt; the daemon returns an attempt id, authorization
 URL, exact redirect URI and expiry, but the CLI opens the browser (or lets a
-headless user paste the callback URL). There is one attempt per server, it
+headless user paste the callback URL). The sign-in methods are the person's
+unless `[mcp_servers] agent_sign_in` lets local agent sessions call them
+(§4, "Callers"); sign-out stays the person's. There is one attempt per server, it
 expires after ten minutes, and a new attempt replaces it. Active and retained
 attempts are capped at 256 globally and eight per server; completed results are
 pruned oldest first, with one maintenance task enforcing the ten-minute TTL.

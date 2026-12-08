@@ -134,6 +134,12 @@ async fn run(args: Args) -> anyhow::Result<()> {
     {
         tracing::warn!("{GOOGLE_ACCOUNT_RISK_NOTICE}");
     }
+    if file_config.mcp_servers.agent_sign_in {
+        tracing::info!(
+            target: "fleet::audit",
+            "[mcp_servers] agent_sign_in is on: local agent sessions may start MCP OAuth sign-in"
+        );
+    }
 
     let orphans = OrphanRegistry::in_run_dir(&paths.run_dir).context("open orphan registry")?;
     let sweeper = orphans.clone();

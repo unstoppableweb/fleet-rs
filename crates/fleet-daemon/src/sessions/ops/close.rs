@@ -17,6 +17,7 @@ use crate::error::{ServiceError, ServiceResult};
 use crate::reach::Reach;
 
 impl Env {
+    #[expect(clippy::too_many_arguments, reason = "one close path for every caller")]
     pub(in crate::sessions) async fn close_session(
         self: &Arc<Self>,
         id: SessionId,
@@ -25,6 +26,7 @@ impl Env {
         ancestor: bool,
         tree_stop: Option<Arc<super::tree::TreeStop>>,
         admission: Option<(&Reach, &Caller)>,
+        expected: Option<&super::super::index::Generation>,
     ) -> ServiceResult<()> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(40);
         let mut admitted = None;
@@ -34,6 +36,11 @@ impl Env {
             self.close_pauses.observed.pause(id).await;
             match slot {
                 Some(Slot::Live(live)) => {
+                    if expected.is_some_and(|expected| *expected != live.generation) {
+                        return Err(ServiceError::conflict(
+                            "the session was replaced; read its current state and try again",
+                        ));
+                    }
                     if let Some((reach, caller)) = admission
                         && admitted.as_ref() != Some(&live.generation)
                     {

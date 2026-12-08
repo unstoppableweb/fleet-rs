@@ -1530,7 +1530,7 @@ impl SessionManager {
     /// Parks a session (releases its process; resumable). Only an idle,
     /// parkable session can be parked; parking a parked session is a no-op.
     pub async fn park(&self, id: SessionId) -> ServiceResult<()> {
-        self.env.park(id).await
+        self.env.park(id, None).await
     }
 
     /// Stops a session. Its children (if any) keep running.
@@ -1570,6 +1570,7 @@ impl SessionManager {
                             false,
                             None,
                             admission,
+                            None,
                         )
                         .await
                 }

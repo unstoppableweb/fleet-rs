@@ -900,7 +900,9 @@ impl SessionManager {
             if let Some(scheduled) = self.env.scheduled() {
                 let creator = authority.map_or(
                     fleet_core::scheduled::ScheduledCreator::Unknown,
-                    |(_, authority)| crate::scheduled::creator_for(authority),
+                    |(_, authority)| {
+                        crate::scheduled::creator_for(authority, ctx.caller.session().copied())
+                    },
                 );
                 let results = scheduled
                     .expedite_usage_resumes(&usage_items, creator)

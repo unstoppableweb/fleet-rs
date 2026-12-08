@@ -45,6 +45,10 @@
 //! [mcp]
 //! max_subscriptions = 256       # per MCP bridge connection (others: 64)
 //!
+//! [mcp_servers]                 # managed MCP servers (`fleet mcp-server`)
+//! agent_sign_in = false         # default; true lets local agent sessions start, wait for,
+//!                               # finish and cancel OAuth sign-in (read at start; see below)
+//!
 //! [canopy]
 //! origin = "https://app.unstoppable.ai" # default; staging or loopback may be set here
 //! [agents.build]                # build environment of fleet-run agents (ARCHITECTURE section 7)
@@ -57,7 +61,7 @@
 //! account_proxy = "cpa"         # route Claude sessions through the connection (or: endpoint = "<profile>")
 //! quota_account_proxy = "cpa"   # read the account quota of Claude sessions routed through
 //!                               # this [[account_proxy]] (its management_key; default: off)
-//! binary = "claude"             # default; bare names resolve on PATH
+//! binary = "claude"             # default; unset: PATH, then fixed dirs (below)
 //! extra_args = ["--effort", "low"]
 //! setting_sources = ["project"] # user | project | local (default: none; see below)
 //!
@@ -101,7 +105,7 @@
 //! delegates = true              # default; opt out with false to control cost and quota
 //! auto_resume = true            # default; false skips automatic recovery and usage retries
 //! # account_proxy = "cpa"       # optional Gemini API-key mode; native by default
-//! binary = "agy"                # default; bare names resolve on PATH
+//! binary = "agy"                # default; unset: PATH, then fixed dirs (below)
 //! telemetry = false             # default: pass --disable-telemetry
 //! # quota_account_proxy = "cpa" # read the account quota through this
 //!                               # [[account_proxy]]'s management_key (default: off)
@@ -117,6 +121,11 @@
 //!
 //! Unknown keys are rejected: a typo in a config that silently does nothing
 //! is worse than a daemon that refuses to start with a pointed message.
+//!
+//! Without `binary` (or `[acp] node`), fleetd runs the bare name from `PATH`,
+//! else the first executable in `/opt/homebrew/bin`, `/usr/local/bin`,
+//! `~/.local/bin` or `~/.cargo/bin`. It chooses once at startup: restart fleetd
+//! after an install. An explicit value, even `binary = "claude"`, turns this off.
 //!
 //! The account proxy is simpler without this file: `fleet proxy set --url
 //! <url> [--key-ref <ref>]` (or the GUI) checks a proxy and stores one
@@ -167,6 +176,16 @@
 //! (`item_flush_interval`, `blob_gc_interval`, `blob_gc_min_age`,
 //! `catalog_quiet`, `catalog_cap`, `handoff_context_bytes`) are internal
 //! tuning, read once at start.
+//!
+//! `[mcp_servers] agent_sign_in = true` lets a local agent session (one
+//! fleet runs, never Remote Control or a caller fleetd cannot verify) call the
+//! four managed-MCP OAuth sign-in methods, which are otherwise the person's
+//! alone: start, wait, finish and cancel (`fleet mcp-server login`). The
+//! person still approves each sign-in in the browser, and each call is audited
+//! (`fleet::audit`) with the session and the server. Signing out and every
+//! other person-only method stay the person's. It is read once at start, and
+//! only from this file: no command, MCP tool or stored setting changes it
+//! (ARCHITECTURE section 4, "Callers").
 
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
@@ -206,6 +225,7 @@ pub(crate) struct FileConfig {
     pub(crate) account_proxy: Vec<AccountProxyConfig>,
     pub(crate) gateway: GatewaySection,
     pub(crate) mcp: McpSection,
+    pub(crate) mcp_servers: McpServersSection,
     pub(crate) canopy: CanopySection,
     pub(crate) agents: crate::build_guard::AgentsSection,
 }
@@ -238,6 +258,15 @@ pub(crate) struct McpSection {
     /// Live subscriptions one MCP bridge connection may hold (default 256;
     /// other clients get 64). Each waiting MCP tool holds one.
     pub(crate) max_subscriptions: Option<usize>,
+}
+
+/// `[mcp_servers]`: what agents may do with the managed MCP servers.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct McpServersSection {
+    /// Let local agent sessions start, wait for, finish and cancel OAuth
+    /// sign-in (default false: the person's alone).
+    pub(crate) agent_sign_in: bool,
 }
 
 /// `[canopy]`: the validated Canopy web origin.
@@ -415,13 +444,17 @@ impl ClaudeSection {
 
 impl FileConfig {
     /// The `[daemon]` table plus what the kernel takes from other tables
-    /// (`[claude] setting_sources`, the fallback for its stored choice).
+    /// (`[claude] setting_sources`, the fallback for its stored choice;
+    /// `[mcp_servers] agent_sign_in`).
     pub(crate) fn daemon_config(&self) -> DaemonConfig {
         DaemonConfig {
             claude_setting_sources: self.claude.setting_sources(),
             canopy_origin: self.canopy.origin.clone(),
             antigravity_delegates: self.antigravity.delegates,
             antigravity_auto_resume: self.antigravity.auto_resume,
+            agent_grants: fleet_daemon::policy::AgentGrants {
+                mcp_sign_in: self.mcp_servers.agent_sign_in,
+            },
             ..self.daemon.clone()
         }
     }
@@ -531,12 +564,14 @@ fn codex_config(
     let mut codex = CodexConfig::default();
     if let Some(binary) = &section.binary {
         codex.binary.clone_from(binary);
+    } else {
+        codex.binary = default_binary("codex");
     }
     codex.connection.initialize_timeout = codex_initialize_timeout(
         codex.connection.initialize_timeout,
         std::env::var(CODEX_INITIALIZE_TIMEOUT_ENV).ok().as_deref(),
     );
-    warn_if_unresolvable("codex", &codex.binary);
+    warn_if_unresolvable("codex", &codex.binary, section.binary.is_none());
     // Kept beside the child registry: a restart sweeps the old app-server,
     // and this keeps its unconfirmed threads refused until it is gone.
     codex.quarantine_log = Some(
@@ -569,7 +604,7 @@ fn codex_config(
 /// it; with the daemon's supervisor, so `fake:proc=1` sessions hold real
 /// supervised children). Real drivers are registered **even when their binary is not found**:
 /// the daemon is long-lived, the CLI may be installed or `PATH` fixed after
-/// it started, and drivers resolve the binary at spawn time, so a missing
+/// it started, and bare names resolve at spawn (fixed-dir paths at startup), so a missing
 /// binary surfaces as a clear per-session spawn error (and a startup warning
 /// here) instead of making the whole daemon refuse to start. A driver is
 /// skipped only when the config disables it (or, for ACP, lists no agents).
@@ -589,12 +624,14 @@ pub(crate) fn build_drivers(
         let mut claude = ClaudeConfig::default();
         if let Some(binary) = &cfg.claude.binary {
             claude.binary.clone_from(binary);
+        } else {
+            claude.binary = default_binary("claude");
         }
         claude.extra_args = cfg.claude.extra_args.iter().map(OsString::from).collect();
         // The driver's own default; the daemon names the sources in force on
         // every launch (`SessionSpec::setting_sources`), which wins.
         claude.setting_sources = cfg.claude.setting_sources().unwrap_or_default();
-        warn_if_unresolvable("claude", &claude.binary);
+        warn_if_unresolvable("claude", &claude.binary, cfg.claude.binary.is_none());
         registry = registry.with(Arc::new(ClaudeDriver::new(claude, supervisor.clone())));
         names.push("claude".to_owned());
     }
@@ -639,7 +676,7 @@ fn build_acp(
     let node = section
         .node
         .clone()
-        .unwrap_or_else(|| PathBuf::from("node"));
+        .unwrap_or_else(|| default_binary("node"));
     let prefix = section.prefix.clone().unwrap_or_else(|| home.join("acp"));
     // A custom entry with a preset's id replaces that preset (as before), so
     // the preset is not built at all (no agy home is made for it). Two custom
@@ -730,7 +767,7 @@ fn build_acp(
         }
     }
     if uses_node {
-        warn_if_unresolvable("acp node", &node);
+        warn_if_unresolvable("acp node", &node, section.node.is_none());
     }
 
     let mut config = AcpDriverConfig::default();
@@ -744,7 +781,7 @@ fn build_antigravity(section: &AntigravitySection, home: &Path) -> AcpAgentConfi
     let agy = section
         .binary
         .clone()
-        .unwrap_or_else(|| PathBuf::from("agy"));
+        .unwrap_or_else(|| default_binary("agy"));
     let gemini_dir = match agy_home(home, false) {
         Ok(dir) => dir,
         Err(error) => {
@@ -757,9 +794,7 @@ fn build_antigravity(section: &AntigravitySection, home: &Path) -> AcpAgentConfi
             return agent;
         }
     };
-    let available = resolves_with(&agy, |path| {
-        path.is_file() && fs::access(path, Access::EXEC_OK).is_ok()
-    });
+    let available = resolves(&agy);
     let routed = agy_home(home, true)
         .inspect_err(|error| {
             tracing::warn!(error = %format!("{error:#}"), "Antigravity endpoint routing is off");
@@ -855,10 +890,14 @@ fn gemini_settings(dir: &rustix::fd::OwnedFd) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Whether `binary` names an existing file (paths) or is found on `PATH`
+/// Whether `binary` names an executable file (paths) or is found on `PATH`
 /// (bare names).
 pub(crate) fn resolves(binary: &Path) -> bool {
-    resolves_with(binary, Path::is_file)
+    resolves_with(binary, is_executable)
+}
+
+fn is_executable(path: &Path) -> bool {
+    path.is_file() && fs::access(path, Access::EXEC_OK).is_ok()
 }
 
 fn resolves_with(binary: &Path, accepts: impl Fn(&Path) -> bool) -> bool {
@@ -869,16 +908,48 @@ fn resolves_with(binary: &Path, accepts: impl Fn(&Path) -> bool) -> bool {
         .is_some_and(|path| std::env::split_paths(&path).any(|dir| accepts(&dir.join(binary))))
 }
 
-fn warn_if_unresolvable(what: &str, binary: &Path) {
+/// Searched in order for a default harness name not on `PATH`; `~` is `$HOME`.
+const BIN_DIRS: &str = "/opt/homebrew/bin:/usr/local/bin:~/.local/bin:~/.cargo/bin";
+
+/// The [`BIN_DIRS`] searched, as written and as paths (`~/` needs an absolute `$HOME`).
+fn bin_dirs() -> Vec<(&'static str, PathBuf)> {
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    let dirs = BIN_DIRS
+        .split(':')
+        .map(|dir| (dir, home.join(dir.trim_start_matches("~/"))));
+    dirs.filter(|(_, dir)| dir.is_absolute()).collect()
+}
+
+fn default_binary(name: &str) -> PathBuf {
+    let dirs: Vec<PathBuf> = bin_dirs().into_iter().map(|(_, dir)| dir).collect();
+    locate_bare(name.into(), std::env::var_os("PATH").as_deref(), &dirs)
+}
+
+/// A bare `binary` not on `path` becomes the first executable of that name in `dirs`, else is kept.
+fn locate_bare(binary: PathBuf, path: Option<&std::ffi::OsStr>, dirs: &[PathBuf]) -> PathBuf {
+    let on_path =
+        |p: &std::ffi::OsStr| std::env::split_paths(p).any(|d| is_executable(&d.join(&binary)));
+    if binary.components().count() > 1 || binary.is_absolute() || path.is_some_and(on_path) {
+        return binary;
+    }
+    dirs.iter()
+        .map(|dir| dir.join(&binary))
+        .find(|p| is_executable(p))
+        .unwrap_or(binary)
+}
+
+fn warn_if_unresolvable(what: &str, binary: &Path, searched: bool) {
     if !resolves(binary) {
-        warn_missing_binary(what, binary);
+        warn_missing_binary(what, binary, searched);
     }
 }
 
-fn warn_missing_binary(what: &str, binary: &Path) {
+fn warn_missing_binary(what: &str, binary: &Path, searched: bool) {
+    let dirs: Vec<_> = bin_dirs().into_iter().map(|(dir, _)| dir).collect();
     tracing::warn!(
         driver = what,
         binary = %binary.display(),
+        fallback_dirs = searched.then(|| dirs.join(", ")),
         "binary not found; sessions for this harness will fail to start until it is installed"
     );
 }
@@ -1538,6 +1609,31 @@ esac
         assert!(!resolves(Path::new("definitely-not-a-real-binary-xyz")));
         assert!(!resolves(Path::new("/definitely/not/here")));
         assert!(resolves(Path::new("/bin/sh")));
+    }
+
+    #[test]
+    fn bare_default_names_try_path_then_fixed_dirs_in_order_and_need_execute() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = tempfile::tempdir().unwrap();
+        let dir = |name: &str, mode: u32| {
+            let dir = root.path().join(name);
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join("h"), "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(dir.join("h"), std::fs::Permissions::from_mode(mode)).unwrap();
+            dir
+        };
+        let (on_path, plain_on_path) = (dir("p1", 0o755), dir("p2", 0o644));
+        let fixed = [dir("d1", 0o644), dir("d2", 0o755), dir("d3", 0o755)];
+        let bare = PathBuf::from("h");
+        let locate =
+            |path: &Path, dirs: &[PathBuf]| locate_bare(bare.clone(), Some(path.as_os_str()), dirs);
+        assert_eq!(locate(&on_path, &fixed), bare);
+        // Not executable in d1 or on PATH: skipped; d2 comes before d3.
+        assert_eq!(locate_bare(bare.clone(), None, &fixed), fixed[1].join("h"));
+        assert_eq!(locate(&plain_on_path, &fixed), fixed[1].join("h"));
+        assert_eq!(locate(&plain_on_path, &[]), bare);
+        // The startup warning uses the same check as the choice.
+        assert!(!resolves(&fixed[0].join("h")) && resolves(&fixed[1].join("h")));
     }
 
     /// Gate item 5 (macOS): the agy home levels fleetd creates carry no ACL

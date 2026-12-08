@@ -101,7 +101,7 @@ pub(crate) const COMPACT_GRACE: Duration = Duration::from_secs(15);
 /// exit). Only the CLI's own end confirms that a compaction is over.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EndBy {
-    Native,
+    Native(Option<u16>),
     Fleet,
     Reaped,
 }
@@ -749,6 +749,7 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
         let Some(turn) = turn else {
             return;
         };
+        let native = matches!(by, EndBy::Native(_));
         self.interrupt_deadline = None;
         let compaction = self.compact_turn.take() == Some(turn);
         let unreported = compaction && !self.compact_seen;
@@ -756,14 +757,14 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
             // Fleet ended it (the watchdog, a close, an exit) before the CLI
             // reported the compaction: the CLI may still compact, until the
             // process is reaped.
-            let step = if by == EndBy::Native || !unreported {
+            let step = if native || !unreported {
                 CompactionStep::Confirmed
             } else {
                 CompactionStep::Abandoned
             };
             self.shared.compaction_step(step);
         }
-        if by != EndBy::Native {
+        if !native {
             // Its native tail is still to come, and nothing in the CLI's
             // stream says which turn a later frame belongs to: this process
             // takes no compaction and gives no fork any more (review
@@ -795,9 +796,12 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
         self.cancel_approvals(true).await;
         self.shared.denied.lock().clear();
         let fork_point = self.fork_point.take().filter(|(ended, _)| *ended == turn);
-        if by == EndBy::Native {
+        if native {
             *self.shared.history_fork_point.lock() = fork_point;
             *self.shared.history_closed_turn.lock() = Some(turn);
+        }
+        if let EndBy::Native(Some(status)) = by {
+            self.send_event(HarnessEvent::RetryHint { status }).await;
         }
         if self
             .sink
@@ -1577,10 +1581,20 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
             })
             .await;
         }
+        let retry_status = match &outcome {
+            TurnOutcome::Failed { message, retryable } if *retryable => parsed
+                .api_error_status
+                .as_ref()
+                .and_then(Value::as_u64)
+                .and_then(|status| u16::try_from(status).ok())
+                .filter(|&status| status != 429 || !crate::rate_limit::is_auth_failure(message)),
+            _ => None,
+        };
         let mut usage = normalize::usage_of(&parsed, cost);
         usage.tokens = tokens;
         self.settle_steers(&parsed.user_message_uuids, turn).await;
-        self.end_turn(EndBy::Native, outcome, Some(usage)).await;
+        self.end_turn(EndBy::Native(retry_status), outcome, Some(usage))
+            .await;
     }
 
     /// Accounts for the steering messages a finished turn consumed. The CLI
@@ -1786,7 +1800,7 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
                     } else {
                         TurnOutcome::Completed
                     };
-                    self.end_turn(EndBy::Native, outcome, None).await;
+                    self.end_turn(EndBy::Native(None), outcome, None).await;
                 }
             }
             _ => {}

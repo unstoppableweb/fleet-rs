@@ -1548,6 +1548,180 @@ async fn an_open_without_the_tool_turns_focus_mode_off() {
     }
 }
 
+struct FocusCodex(FakeDriver);
+
+#[async_trait]
+impl HarnessDriver for FocusCodex {
+    fn kind(&self) -> HarnessKind {
+        HarnessKind::Codex
+    }
+
+    fn capabilities(&self, agent: Option<&str>) -> Capabilities {
+        self.0.capabilities(agent)
+    }
+
+    async fn open(
+        &self,
+        mut spec: SessionSpec,
+        sink: EventSink,
+    ) -> Result<Arc<dyn HarnessSession>, HarnessError> {
+        let transition = !spec.plugin_roots.is_empty();
+        if spec.resume.is_none() || transition {
+            spec.resume = Some(NativeRef {
+                id: Some(format!("codex-{}-{transition}", spec.session)),
+                extra: serde_json::json!({
+                    "dynamic_tools": ["fleet_delegate", "fleet_send_focused_response"],
+                }),
+            });
+        }
+        self.0.open(spec, sink).await
+    }
+}
+
+async fn parked_codex_in_focus_mode() -> (Rig, SessionId, NativeRef) {
+    let drivers = DriverRegistry::new().with(Arc::new(FocusCodex(FakeDriver::default())));
+    let rig = rig_with(limits(8, 4), drivers).await;
+    let mut req = rig.req(None, None);
+    req.harness = HarnessRef::new(HarnessKind::Codex);
+    let id = rig
+        .kernel
+        .sessions
+        .create(&RequestCtx::internal(), req)
+        .await
+        .unwrap()
+        .id;
+    let turn = rig.send(id, "hello").await.unwrap();
+    wait::turn_ended(&rig.kernel, id, turn).await;
+    set_focus(&rig.kernel, id, true).await.unwrap();
+    rig.kernel.sessions.park(id).await.unwrap();
+    let mut row = rig.kernel.sessions.get(id).await.unwrap();
+    assert_eq!(row.state, SessionState::Parked);
+    assert!(row.focus);
+    assert!(row.native.id.is_some());
+    row.native.extra = serde_json::json!({"dynamic_tools": ["fleet_delegate"]});
+    let native = row.native.clone();
+    rig.kernel
+        .deps
+        .store
+        .write(fleet_store::WriteCmd::UpsertSession(row))
+        .await
+        .unwrap();
+    (rig, id, native)
+}
+
+fn is_focus_off_notice(body: &EventBody, id: SessionId) -> bool {
+    let EventBody::Session { event, .. } = body else {
+        return false;
+    };
+    event.session == id
+        && matches!(&event.kind, EventKind::Notice { notice } if notice.code == "focus_mode_off")
+}
+
+async fn assert_no_focus_off_notice(sub: &mut Subscription, id: SessionId) {
+    while let Ok(body) = tokio::time::timeout(Duration::from_millis(200), next_body(sub)).await {
+        assert!(
+            !is_focus_off_notice(&body, id),
+            "Unexpected Focus Mode notice"
+        );
+    }
+}
+
+/// A plugin transition keeps Focus Mode on when the new thread declares the current tools.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_plugin_transition_keeps_focus_mode_when_the_new_thread_has_the_tool() {
+    use fleet_core::plugins::{PluginPatch, PluginSource};
+    use fleet_daemon::plugins::SelectionChange;
+
+    let (rig, id, native) = parked_codex_in_focus_mode().await;
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../fleet-plugins/tests/fixtures/codeword/codex");
+    let (plugin, _) = rig
+        .kernel
+        .deps
+        .plugins
+        .add(PluginSource::Path { path, root: None })
+        .await
+        .unwrap();
+    rig.kernel
+        .sessions
+        .change_plugins(
+            id,
+            SelectionChange::Patch(PluginPatch {
+                enable: vec![plugin.name],
+                ..PluginPatch::default()
+            }),
+        )
+        .await
+        .unwrap();
+    let mut sub = rig.subscribe();
+    let turn = rig.send(id, "hello").await.unwrap();
+    wait::turn_ended(&rig.kernel, id, turn).await;
+    let row = rig.kernel.sessions.get(id).await.unwrap();
+    assert!(row.native.id.is_some());
+    assert_ne!(row.native.id, native.id);
+    assert_eq!(
+        row.native.extra["dynamic_tools"],
+        serde_json::json!(["fleet_delegate", "fleet_send_focused_response"])
+    );
+    assert!(row.focus, "Focus Mode is off");
+    assert_no_focus_off_notice(&mut sub, id).await;
+}
+
+/// A failed handoff keeps Focus Mode on and emits no `focus_mode_off` notice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_handoff_keeps_focus_mode_and_posts_no_off_notice() {
+    use fleet_core::Change;
+    use fleet_protocol::HandoffChange;
+
+    let drivers = fake(FakeConfig::default()).with(Arc::new(ProbeDriver {
+        probe: Arc::new(Probe::default()),
+        resume: false,
+        kind: HarnessKind::Claude,
+    }));
+    let rig = rig_with(limits(8, 4), drivers).await;
+    let id = rig.create(None, None).await.id;
+    set_focus(&rig.kernel, id, true).await.unwrap();
+    let turn = rig.send(id, "hello").await.unwrap();
+    wait::turn_ended(&rig.kernel, id, turn).await;
+    rig.kernel
+        .sessions
+        .queue_handoff(
+            true,
+            id,
+            HandoffChange::Queue {
+                harness: HarnessRef::new(HarnessKind::Claude),
+                force: false,
+                covers: None,
+            },
+            Change::Keep,
+            Change::Keep,
+        )
+        .await
+        .unwrap();
+    rig.kernel.sessions.fail_next_handoff_commits(2);
+    let mut sub = rig.subscribe();
+    let error = rig
+        .send(id, "switch")
+        .await
+        .expect_err("handoff commit failed");
+    assert!(error.not_sent, "{error:?}");
+    let row = wait_for("handoff session parked", || async {
+        if rig.kernel.sessions.is_live(id) {
+            return None;
+        }
+        let row = rig.kernel.sessions.get(id).await.unwrap();
+        (row.state == SessionState::Parked).then_some(row)
+    })
+    .await;
+    assert_eq!(row.harness.kind, HarnessKind::Fake);
+    assert!(
+        row.handoff
+            .is_some_and(|handoff| handoff.applying.is_some())
+    );
+    assert!(row.focus);
+    assert_no_focus_off_notice(&mut sub, id).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn focus_enable_waiting_for_handoff_requires_the_new_grant() {
     use fleet_core::Change;
@@ -3665,7 +3839,7 @@ struct Probe {
     reject_duplicate_response: std::sync::atomic::AtomicBool,
     interrupt_refused: std::sync::atomic::AtomicBool,
     interrupt_approval: std::sync::Mutex<Option<ApprovalRequest>>,
-    interrupt_response: tokio::sync::Notify,
+    response_recorded: tokio::sync::Notify,
     /// When set, `open` announces itself on `entered` and waits for `release`.
     gate: Option<Gate>,
     /// When set, `respond_checked` waits the same way before it checks its
@@ -3762,6 +3936,22 @@ impl Probe {
 
     fn decisions(&self) -> Vec<(RequestId, Decision)> {
         self.decisions.lock().unwrap().clone()
+    }
+
+    async fn wait_for_decision(&self, request: RequestId) {
+        tokio::time::timeout(WAIT, async {
+            while !self
+                .decisions
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(id, _)| *id == request)
+            {
+                self.response_recorded.notified().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for the decision for {request}"));
     }
 }
 
@@ -4278,7 +4468,7 @@ impl HarnessSession for ProbeSession {
                 .emit(EventKind::ApprovalRequested { request })
                 .await
                 .map_err(|_| HarnessError::Closed)?;
-            self.probe.interrupt_response.notified().await;
+            self.probe.response_recorded.notified().await;
         }
         Ok(())
     }
@@ -4301,7 +4491,7 @@ impl HarnessSession for ProbeSession {
                 "scripted response failure".to_owned(),
             ));
         }
-        self.probe.interrupt_response.notify_one();
+        self.probe.response_recorded.notify_one();
         Ok(())
     }
 
@@ -7257,6 +7447,50 @@ async fn model_choice_lifecycle_stop_allows_index_writer() {
         .expect("stop did not finish")
         .unwrap();
     assert!(writer.await.unwrap(), "the index writer did not get in");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn model_choice_lifecycle_reaffirm_parks_only_the_checked_generation() {
+    let probe = Arc::new(Probe {
+        confirm_parked_choice: true,
+        ..Probe::default()
+    });
+    let rig = rig_with(limits(4, 4), probe_registry(&probe, true)).await;
+    let id = parked_model_choice(&rig, &probe).await.id;
+    let sessions = &rig.kernel.sessions;
+    let ctx = RequestCtx::internal();
+    let sqlite = rusqlite::Connection::open(Paths::new(rig.home.path()).db).unwrap();
+    reject_confirmation(&sqlite);
+    sessions.resume(&ctx, id, StopScope::Session).await.unwrap();
+    after_queued_model_report(&rig, &probe, id).await;
+    assert!(
+        choose_parked_model(&rig, id, "unknown-result", "high")
+            .await
+            .is_err()
+    );
+    let live = sessions.get(id).await.unwrap();
+    let attempt = live.model_choice_attempt().unwrap();
+    assert_eq!(attempt.phase, fleet_core::model::ModelChoicePhase::Orphaned);
+    let revision = attempt.intent.revision;
+    sqlite
+        .execute_batch("DROP TRIGGER reject_confirmation")
+        .unwrap();
+    let request = || RequestBody::ReaffirmModelChoice { id, revision };
+    // A reaffirmation parks only the session generation it checked.
+    let (reached, release) = sessions.close_pauses().observed.arm(id);
+    let reaffirm = rig.kernel.handle(&ctx, request());
+    let replace = async {
+        reached.await.unwrap();
+        rig.kernel.handle(&ctx, request()).await.unwrap();
+        sessions.resume(&ctx, id, StopScope::Session).await.unwrap();
+        assert!(sessions.is_live(id), "the later session is live");
+        release.send(()).unwrap();
+    };
+    let (result, ()) = tokio::time::timeout(WAIT, async { tokio::join!(reaffirm, replace) })
+        .await
+        .expect("the reaffirmation did not finish");
+    assert!(sessions.is_live(id), "the later session stays live");
+    assert_eq!(result.unwrap_err().code, ErrorCode::Conflict);
 }
 
 #[tokio::test]
@@ -17360,14 +17594,33 @@ async fn full_access_auto_approves_fallback_without_waiting_for_a_person() {
         ],
     );
     let id = request.id;
-    probe
-        .sink(session.id)
-        .emit(EventKind::ApprovalRequested { request })
+    let sink = probe.sink(session.id);
+    sink.emit(EventKind::ApprovalRequested { request })
         .await
         .unwrap();
-    let events = collect_until(&mut sub, |l| l == "notice:permission_auto_approved").await;
+    for (code, message) in [
+        (
+            "permission_auto_approved",
+            "Tool permission auto-approved in full access",
+        ),
+        ("test_marker", "after the permission notices"),
+    ] {
+        sink.emit(EventKind::Notice {
+            notice: fleet_core::event::Notice {
+                severity: fleet_core::event::Severity::Info,
+                code: code.into(),
+                message: message.into(),
+                limit: None,
+                compaction: None,
+            },
+        })
+        .await
+        .unwrap();
+    }
+    let events = collect_until(&mut sub, |l| l == "notice:test_marker").await;
+    let labels = labels(&events);
     assert!(
-        !labels(&events)
+        !labels
             .iter()
             .any(|l| l == "approval_requested" || l == "upsert:awaitingapproval")
     );
@@ -17390,6 +17643,12 @@ async fn full_access_auto_approves_fallback_without_waiting_for_a_person() {
                 message: None
             }
         )]
+    );
+    assert!(
+        !labels
+            .iter()
+            .any(|l| l == "notice:permission_auto_approved"),
+        "automatic permission success was published in session events: {labels:?}"
     );
     rig.kernel.shutdown().await;
 }
@@ -17421,12 +17680,15 @@ async fn full_access_reports_the_adapter_cancellation_instead_of_approval() {
         .await
         .unwrap();
     let events = collect_until(&mut sub, |label| {
-        label == "notice:permission_auto_cancelled" || label == "notice:permission_auto_approved"
+        label == "notice:permission_auto_cancelled"
     })
     .await;
-    assert_eq!(
-        labels(&events).last().unwrap(),
-        "notice:permission_auto_cancelled"
+    let labels = labels(&events);
+    assert!(
+        !labels
+            .iter()
+            .any(|label| label == "notice:permission_auto_approved"),
+        "{labels:?}"
     );
     assert_eq!(probe.decisions(), vec![(id, Decision::Cancelled)]);
     rig.kernel.shutdown().await;
@@ -17455,19 +17717,26 @@ async fn full_access_waits_for_a_self_deadlined_approval_outcome() {
         vec![offered("once", DecisionEffect::AllowOnce)],
     );
     let id = request.id;
-    probe
-        .sink(session.id)
-        .emit(EventKind::ApprovalRequested { request })
+    let sink = probe.sink(session.id);
+    sink.emit(EventKind::ApprovalRequested { request })
         .await
         .unwrap();
-    let events = collect_until(&mut sub, |label| {
-        label == "notice:permission_auto_approved"
-            || label == "notice:permission_auto_approve_failed"
+    probe.wait_for_decision(id).await;
+    sink.emit(EventKind::TurnEnded {
+        turn,
+        outcome: TurnOutcome::Completed,
+        usage: None,
     })
-    .await;
-    assert_eq!(
-        labels(&events).last().unwrap(),
-        "notice:permission_auto_approved"
+    .await
+    .unwrap();
+    let events = collect_until(&mut sub, |label| label.starts_with("turn_ended:")).await;
+    let labels = labels(&events);
+    assert_eq!(labels.last().unwrap(), "turn_ended:completed");
+    assert!(
+        !labels
+            .iter()
+            .any(|label| label == "notice:permission_auto_approve_failed"),
+        "{labels:?}"
     );
     assert_eq!(
         probe.decisions(),
@@ -18578,10 +18847,7 @@ async fn review_regression_interrupt_cancels_late_and_stale_full_access_permissi
     let id = request.id;
     *probe.interrupt_approval.lock().unwrap() = Some(request);
     rig.kernel.sessions.interrupt(session.id).await.unwrap();
-    collect_until(&mut sub, |l| {
-        l == "notice:permission_auto_cancelled" || l == "notice:permission_auto_approved"
-    })
-    .await;
+    collect_until(&mut sub, |l| l == "notice:permission_auto_cancelled").await;
     assert_eq!(
         probe.decisions(),
         vec![(id, Decision::Cancelled)],
@@ -18608,10 +18874,7 @@ async fn review_regression_interrupt_cancels_late_and_stale_full_access_permissi
         .emit(EventKind::ApprovalRequested { request: stale })
         .await
         .unwrap();
-    collect_until(&mut sub, |l| {
-        l == "notice:permission_auto_cancelled" || l == "notice:permission_auto_approved"
-    })
-    .await;
+    collect_until(&mut sub, |l| l == "notice:permission_auto_cancelled").await;
     assert_eq!(
         probe.decisions().last(),
         Some(&(stale_id, Decision::Cancelled))
@@ -18628,7 +18891,7 @@ async fn review_regression_interrupt_cancels_late_and_stale_full_access_permissi
         .emit(EventKind::ApprovalRequested { request: live })
         .await
         .unwrap();
-    collect_until(&mut sub, |l| l == "notice:permission_auto_approved").await;
+    probe.wait_for_decision(live_id).await;
     assert_eq!(
         probe.decisions().last(),
         Some(&(
