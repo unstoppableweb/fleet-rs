@@ -3140,6 +3140,26 @@ that harness is gone or at its usage limit and costs no model call.
     refusal is logged at `warn` (`fleet::audit`). The person and the daemon
     itself pass. The contract tests hold the table to the plan's list for
     every method, and send every person-only method over a real socket.
+  - *Opt-in: agent MCP sign-in.* `[mcp_servers] agent_sign_in = true` in
+    `config.toml` (off by default) lets a local agent session
+    (`Caller::Session`) through the four methods on
+    `policy::AGENT_MCP_SIGN_IN`: `start_mcp_sign_in`, `wait_mcp_sign_in`,
+    `finish_mcp_sign_in` and `cancel_mcp_sign_in` (`fleet mcp-server
+    login`). They stay `Person(AccountBinding)` in the table: `enforce` takes
+    the daemon's `policy::AgentGrants` and admits only that caller kind and
+    those methods. `Remote` and `Unverified` callers are still refused, and
+    so is everything else, `mcp_sign_out` included: signing out deletes a
+    grant the person's sessions use and revokes it at the provider, which an
+    agent cannot undo by asking the person to approve. Canopy sign-in, Remote
+    Control pairing and the managed-server and secret changes stay the
+    person's too. The OAuth flow is unchanged, so the person still approves
+    each sign-in in the browser. The kernel writes an `info` `fleet::audit`
+    line, `allowed: agent MCP sign-in`, naming the session and the server
+    (from the attempt for wait, finish and cancel), and fleetd logs at start
+    when the setting is on. fleetd reads it once at start from `config.toml`
+    only: no method, MCP tool or stored setting changes it. An agent that can
+    edit `config.toml` can turn it on for the next start, as it can any key
+    there ("What it does not stop").
   - *Reach: no more autonomy than the caller.* The broker's message rule
     (§9) holds for socket callers too (`reach::Reach`). A caller's *floor*
     comes from its process tree, never a credential:
@@ -10338,7 +10358,9 @@ rather than implementing those pieces again.
 **Sign-in and token life (D6).** `fleet mcp-server login <name>` asks the
 daemon to start an attempt; the daemon returns an attempt id, authorization
 URL, exact redirect URI and expiry, but the CLI opens the browser (or lets a
-headless user paste the callback URL). There is one attempt per server, it
+headless user paste the callback URL). The sign-in methods are the person's
+unless `[mcp_servers] agent_sign_in` lets local agent sessions call them
+(§4, "Callers"); sign-out stays the person's. There is one attempt per server, it
 expires after ten minutes, and a new attempt replaces it. Active and retained
 attempts are capped at 256 globally and eight per server; completed results are
 pruned oldest first, with one maintenance task enforcing the ten-minute TTL.
