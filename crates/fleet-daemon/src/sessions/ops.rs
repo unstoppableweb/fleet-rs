@@ -1033,7 +1033,8 @@ impl Env {
         {
             return Err(ServiceError::conflict(format!(
                 "session {id} is parked; what was sent waits for its person's next turn"
-            )));
+            ))
+            .not_sent());
         }
         // An unguarded send keeps the established behavior of dismissing an
         // interruption before it opens. A guarded cold send leaves the
@@ -1064,6 +1065,13 @@ impl Env {
         };
         plan.riders.extend(prepared.riders);
         let turn = plan.turn.unwrap_or_default();
+        // An explicit send gates the launch itself, as `resume_session` does. A
+        // chosen model keeps its own check before the actor (`open_session`).
+        let chosen = session.model_hold.as_ref().is_some_and(|hold| hold.chosen);
+        let launch = plan
+            .guard
+            .clone()
+            .filter(|_| plan.explicit && reopening.is_none() && !chosen);
         let first = FirstTurnSpec {
             initial_copies,
             turn,
@@ -1091,7 +1099,7 @@ impl Env {
         };
         let by_person = matches!(first.provenance, Provenance::Human) && !plan.scheduled;
         let live = self
-            .open_cold(claim, session, Some(first), request, None)
+            .open_cold(claim, session, Some(first), request, launch.as_ref())
             .await?;
         if by_person {
             live.seen_by_person();

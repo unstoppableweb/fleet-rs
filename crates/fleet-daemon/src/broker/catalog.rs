@@ -270,8 +270,11 @@ conversation; this tool returns only an acceptance receipt (`delivery`: `started
 `queued` behind its current turn, or `held_until_next_turn`), never its reply. A parked recipient is \
 woken by default and your message starts its turn (`started_turn`). With `wake: false` it is not woken: \
 the message is `held_until_next_turn` and leads its next turn. A parked delegate (a session with a \
-parent) is never woken: the message is held the same way. If the wake fails, the message is held the \
-same way and `note` gives the error code; `note` appears only when a wake failed. A turn your message starts on a \
+parent) is never woken: the message is held the same way. If the wake is refused, the message is held \
+the same way and `note` gives the error code; `note` appears only when a wake was refused. A refusal \
+because the recipient stopped, failed or now has more autonomy than you is an error, and nothing is \
+held. If the outcome is unknown (the message may have reached the recipient), the tool fails with \
+`runtime_error` \"outcome unknown: do not resend blindly\". A turn your message starts on a \
 top-level session carries your message (and any other agents' messages queued for it), but none of the \
 delegate reports held for that session's person. \
 You cannot message yourself, sessions \

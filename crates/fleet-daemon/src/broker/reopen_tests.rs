@@ -2093,6 +2093,15 @@ impl Rig {
     }
 
     async fn root_with_harness(&self, kind: HarnessKind, agent: &str) -> SessionId {
+        self.root_with_mode(kind, agent, None).await
+    }
+
+    async fn root_with_mode(
+        &self,
+        kind: HarnessKind,
+        agent: &str,
+        permission_mode: Option<fleet_core::model::PermissionMode>,
+    ) -> SessionId {
         let req = CreateSession {
             speed: None,
             mcp_servers: None,
@@ -2103,7 +2112,7 @@ impl Rig {
             worktree: Some(self.worktree),
             cwd: None,
             model: None,
-            permission_mode: None,
+            permission_mode,
             endpoint: None,
             title: None,
             no_endpoint: false,
@@ -2604,10 +2613,10 @@ async fn an_agent_message_to_a_parked_delegate_is_held() {
     rig.kernel.shutdown().await;
 }
 
-/// The wake checks the sender's authority at delivery; a refused wake holds the
-/// message with a note.
+/// The wake checks the sender's authority at delivery; a refused wake is an
+/// error and holds nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_wake_refused_at_delivery_holds_the_message_with_a_note() {
+async fn a_wake_refused_at_delivery_is_refused_and_holds_nothing() {
     let rig = Rig::new().await;
     let root = rig.root().await;
     let peer = rig.root().await;
@@ -2643,20 +2652,233 @@ async fn a_wake_refused_at_delivery_holds_the_message_with_a_note() {
         .unwrap();
     send.send(()).unwrap();
     let reply = call.await.unwrap();
-    assert!(!reply.is_error, "{}", reply.text);
-    let out: Value = serde_json::from_str(&reply.text).unwrap();
-    assert_eq!(out["delivery"], "held_until_next_turn", "{out}");
-    assert_eq!(
-        out["note"], "not woken (policy_blocked); the message is held for its next turn",
-        "{out}"
+    assert!(
+        reply.is_error && reply.text.contains("more autonomy"),
+        "{}",
+        reply.text
     );
+    assert_eq!(rig.state(root).await, SessionState::Parked);
+    rig.person_writes(root, "back again").await;
     assert!(
         !rig.user_texts(root)
             .await
             .iter()
             .any(|t| t.contains("narrowed note")),
-        "nothing was delivered"
+        "nothing was delivered or held"
     );
+    rig.kernel.shutdown().await;
+}
+
+/// A wake whose turn may have reached the agent is an error, and the message
+/// is not held for a second delivery.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wake_with_an_unknown_outcome_is_not_held_again() {
+    let rig = Rig::new().await;
+    let root = rig.root_with("fake:chunks=1,dispatch_gate=1").await;
+    let peer = rig.root().await;
+    rig.person_writes(root, "hello").await;
+    rig.kernel.sessions.park(root).await.unwrap();
+    let (transport, mut sends) = tokio::sync::mpsc::unbounded_channel();
+    *rig.probe.dispatch.lock() = Some(transport);
+    let kernel = Arc::clone(&rig.kernel);
+    let call = tokio::spawn(async move {
+        kernel
+            .broker
+            .tool_host(peer)
+            .call(
+                ToolCallCtx::default(),
+                "fleet_send_message",
+                json!({"to": root, "message": "unknown note"}),
+            )
+            .await
+    });
+    let sent = tokio::time::timeout(WAIT, sends.recv())
+        .await
+        .expect("the wake dispatched")
+        .unwrap();
+    sent.reply
+        .send(Err(HarnessError::Protocol("synthetic start error".into())))
+        .unwrap();
+    let reply = call.await.unwrap();
+    assert!(
+        reply.is_error
+            && reply
+                .text
+                .contains("outcome unknown: do not resend blindly"),
+        "{}",
+        reply.text
+    );
+
+    let kernel = Arc::clone(&rig.kernel);
+    let person = tokio::spawn(async move {
+        kernel
+            .sessions
+            .send_turn(&RequestCtx::internal(), root, TurnInput::text("back again"))
+            .await
+    });
+    let next = tokio::time::timeout(WAIT, sends.recv())
+        .await
+        .expect("the person's turn dispatched")
+        .unwrap();
+    let text = format!("{:?}", next.input.content);
+    next.reply.send(Ok(())).unwrap();
+    person.await.unwrap().unwrap();
+    assert!(
+        text.contains("back again") && !text.contains("unknown note"),
+        "{text}"
+    );
+    rig.kernel.shutdown().await;
+}
+
+/// The sender's authority gates the launch of a wake: a refusal there leaves
+/// the recipient parked, not open without a turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wake_refused_at_launch_leaves_the_recipient_parked() {
+    use fleet_core::model::PermissionMode;
+    let rig = Rig::new().await;
+    let full = Some(PermissionMode::FullAccess);
+    let root = rig
+        .root_with_mode(HarnessKind::Fake, "fake:chunks=1", full)
+        .await;
+    let peer = rig
+        .root_with_mode(HarnessKind::Fake, "fake:chunks=1", full)
+        .await;
+    let mode = |id, mode| {
+        let sessions = &rig.kernel.sessions;
+        async move {
+            let keep = || fleet_core::Change::Keep;
+            sessions
+                .update_settings(id, keep(), keep(), Some(mode), None)
+                .await
+                .unwrap();
+        }
+    };
+    rig.person_writes(root, "hello").await;
+    rig.kernel.sessions.park(root).await.unwrap();
+    let turns = rig.user_texts(root).await.len();
+    let (prepared, release) = rig.kernel.sessions.reopen_prepared_pause().arm(root);
+    let kernel = Arc::clone(&rig.kernel);
+    let call = tokio::spawn(async move {
+        kernel
+            .broker
+            .tool_host(peer)
+            .call(
+                ToolCallCtx::default(),
+                "fleet_send_message",
+                json!({"to": root, "message": "launch note"}),
+            )
+            .await
+    });
+    tokio::time::timeout(WAIT, prepared)
+        .await
+        .expect("the wake reached the launch")
+        .unwrap();
+    // The sender's authority is checked at the launch.
+    mode(peer, PermissionMode::Ask).await;
+    release.send(()).unwrap();
+    let reply = call.await.unwrap();
+    assert_eq!(
+        rig.state(root).await,
+        SessionState::Parked,
+        "{}",
+        reply.text
+    );
+    assert!(reply.is_error, "{}", reply.text);
+    assert_eq!(rig.user_texts(root).await.len(), turns, "no turn started");
+    rig.kernel.shutdown().await;
+}
+
+/// A stop is a refusal, not an accepted hold. A wake that fails after the
+/// recipient parked holds the message with a note.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wake_follows_the_state_after_a_refusal() {
+    let rig = Rig::new().await;
+    let stopped = rig.root().await;
+    let parked = rig.root().await;
+    let peer = rig.root().await;
+    rig.person_writes(stopped, "hello").await;
+    rig.person_writes(parked, "hello").await;
+    rig.kernel.sessions.park(stopped).await.unwrap();
+    let send = |to: SessionId, message: &'static str| {
+        let kernel = Arc::clone(&rig.kernel);
+        tokio::spawn(async move {
+            kernel
+                .broker
+                .tool_host(peer)
+                .call(
+                    ToolCallCtx::default(),
+                    "fleet_send_message",
+                    json!({"to": to, "message": message}),
+                )
+                .await
+        })
+    };
+
+    let (sending, resume) = rig.inner().gates.peer_sending.arm(stopped);
+    let call = send(stopped, "stopped note");
+    tokio::time::timeout(WAIT, sending).await.unwrap().unwrap();
+    rig.kernel.sessions.stop(stopped).await.unwrap();
+    resume.send(()).unwrap();
+    let to_stopped = call.await.unwrap();
+
+    let (sending, resume) = rig.inner().gates.peer_sending.arm(parked);
+    let call = send(parked, "parked note");
+    tokio::time::timeout(WAIT, sending).await.unwrap().unwrap();
+    rig.kernel.sessions.park(parked).await.unwrap();
+    *rig.probe.fail_open.lock() = Some(parked);
+    resume.send(()).unwrap();
+    let to_parked = call.await.unwrap();
+    let held = serde_json::from_str::<Value>(&to_parked.text).ok();
+
+    assert!(
+        to_stopped.is_error
+            && !to_parked.is_error
+            && held
+                .as_ref()
+                .is_some_and(|out| out["delivery"] == "held_until_next_turn"
+                    && out["note"]
+                        == "not woken (runtime_error); the message is held for its next turn"),
+        "stop: {}; idle then parked: {}",
+        to_stopped.text,
+        to_parked.text
+    );
+    assert_eq!(rig.state(parked).await, SessionState::Parked);
+    rig.kernel.shutdown().await;
+}
+
+/// A peer message never resumes a parked delegate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delegate_that_parks_before_a_peer_message_is_not_resumed() {
+    let rig = Rig::new().await;
+    let root = rig.root().await;
+    let peer = rig.root().await;
+    let child = rig.long_delegate(root).await;
+    rig.finish(root, child).await;
+    rig.wait_state(child, &SessionState::Idle).await;
+    let turns = rig.user_texts(child).await.len();
+    let (sending, resume) = rig.inner().gates.peer_sending.arm(child);
+    let kernel = Arc::clone(&rig.kernel);
+    let call = tokio::spawn(async move {
+        kernel
+            .broker
+            .tool_host(peer)
+            .call(
+                ToolCallCtx::default(),
+                "fleet_send_message",
+                json!({"to": child, "message": "late note"}),
+            )
+            .await
+    });
+    tokio::time::timeout(WAIT, sending).await.unwrap().unwrap();
+    rig.kernel.sessions.park(child).await.unwrap();
+    resume.send(()).unwrap();
+    let reply = call.await.unwrap();
+    assert!(!reply.is_error, "{}", reply.text);
+    let out: Value = serde_json::from_str(&reply.text).unwrap();
+    assert_eq!(out["delivery"], "held_until_next_turn", "{out}");
+    assert!(out.get("note").is_none(), "{out}");
+    assert_eq!(rig.state(child).await, SessionState::Parked);
+    assert_eq!(rig.user_texts(child).await.len(), turns, "no turn started");
     rig.kernel.shutdown().await;
 }
 

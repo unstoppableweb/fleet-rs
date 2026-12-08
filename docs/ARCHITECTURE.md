@@ -5470,8 +5470,9 @@ reports wait for its person's next turn, which resumes it: a report never
 resumes a person's tab, even when it was parked between being read as live and
 the turn being sent (`resume_and_start` refuses; the report is held for that
 turn). An agent's `fleet_send_message` wakes a parked tab by default, as an
-explicit send does; with `wake: false`, or when the wake fails, the message is
-held for that turn the same way. The starting slots (`max_starting`)
+explicit send does; with `wake: false`, or when the wake is refused, the
+message is held for that turn the same way (a stopped recipient or an unknown
+outcome is an error instead). The starting slots (`max_starting`)
 are a pool of the same kind with the same two lanes (and no eviction), so a
 person's start does not wait behind delegates admitted together; a start that
 waits out its deadline there is refused saying so, not with the live-session
@@ -8825,13 +8826,21 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   do widens it: `fleet_send_message` is refused when the recipient's
   `permission_mode` ranks above the sender's (a message makes the recipient
   act on its own authority, so a narrowed child could otherwise steer its
-  `full_access` parent), a message to a parked session is held for its next
-  turn instead of resuming it, each sender may send a burst of
-  `send_message_burst` (10) messages and then one per `send_message_interval`
-  (3 s; see "Limits"), and a named worktree for a delegate must be the parent's
-  own or one fleet created (never a checkout the user attached from their own
-  repository) and caps the delegate at `ask` when it differs from the
-  parent's (`new` is a fresh checkout nobody else uses, so it does not).
+  `full_access` parent). A message wakes a parked top-level session by
+  default, as an explicit send does, and the sender's authority is checked
+  again before the launch. With `wake: false` the message is held for its next
+  turn. A message never resumes a parked delegate. A message is held only
+  after a definite refusal: a recipient that stopped, failed, was removed or
+  now has more autonomy than the sender refuses it. An outcome that may have
+  reached the agent is an error and is never held again. Each sender may send
+  a burst of `send_message_burst` (10) messages and then one per
+  `send_message_interval` (3 s; see "Limits"). There is no per-recipient wake
+  rate: each wake by `fleet_send_message` is a cold start, bounded by the
+  per-sender rate limit and by live-session admission. A named worktree for a
+  delegate must be the parent's own or one fleet created (never a checkout the
+  user attached from their own repository) and caps the delegate at `ask` when
+  it differs from the parent's (`new` is a fresh checkout nobody else uses, so
+  it does not).
 - **Deep nesting** (Canopy parity and beyond): any delegate may itself
   delegate, on any harness, to a configurable depth (default 10, hard
   ceiling 32; Canopy: 1–10). Guardrails that keep deep trees bounded:

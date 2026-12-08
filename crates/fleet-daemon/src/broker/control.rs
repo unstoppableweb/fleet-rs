@@ -615,6 +615,10 @@ impl Inner {
             let processes = processes.clone();
             Box::pin(async move {
                 let row = inner.sessions.get(to).await?;
+                // A peer message never resumes a parked delegate.
+                if row.parent.is_some() && row.state == SessionState::Parked {
+                    return Err(ServiceError::conflict("the session is parked").not_sent());
+                }
                 let theirs = inner.sessions.autonomy(to, row.permission_mode).ceiling;
                 let mine = inner
                     .reach
@@ -1052,16 +1056,18 @@ impl Inner {
                     .await
                 {
                     Ok(_) => "started_turn",
-                    // A failed wake holds the message; the note has only the fixed code.
-                    Err(e) if target.state == SessionState::Parked => {
-                        let code = ToolError::from(e).code;
-                        note = Some(format!(
-                            "not woken ({code}); the message is held for its next turn"
+                    // A wake whose turn may have reached the agent is never held
+                    // again; a failed open is before any turn.
+                    Err(e) if !(e.not_sent || e.harness_open) => {
+                        return Err(ToolError::new(
+                            "runtime_error",
+                            "outcome unknown: do not resend blindly",
                         ));
-                        self.hold_for_parked(&target, me.id, &text, &authority)?
                     }
-                    // It was parked in the meantime: held for its next turn.
-                    Err(e) if e.code == ErrorCode::Conflict => {
+                    // Refused by reach at delivery: nothing is delivered or queued.
+                    Err(e) if e.code == ErrorCode::Unauthorized => return Err(e.into()),
+                    // A definite refusal follows the state read again, not the first read.
+                    Err(e) => {
                         #[cfg(test)]
                         self.gates.peer_conflict_read.pause(to).await;
                         let current = self
@@ -1072,14 +1078,25 @@ impl Inner {
                                 ToolError::read_unavailable("the recipient's session state")
                             })?
                             .ok_or_else(|| ToolError::not_found(format!("no session {to}")))?;
+                        // A recipient that stopped, failed or was removed refuses the
+                        // wake: nothing is held.
+                        if current.hidden {
+                            return Err(e.into());
+                        }
                         if current.state == SessionState::Parked {
+                            // A refused wake says so, with only the fixed code.
+                            note = wake.then(|| {
+                                let code = ToolError::from(e).code;
+                                format!("not woken ({code}); the message is held for its next turn")
+                            });
                             self.hold_for_parked(&target, me.id, &text, &authority)?
-                        } else {
+                        } else if current.state.is_live() && e.code == ErrorCode::Conflict {
                             self.deliver_to_busy(&target, me.id, &text, input(), &guard, &authority)
                                 .await?
+                        } else {
+                            return Err(e.into());
                         }
                     }
-                    Err(e) => return Err(e.into()),
                 }
             }
             _ => {
