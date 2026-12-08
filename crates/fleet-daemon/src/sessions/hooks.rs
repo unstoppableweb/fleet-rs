@@ -75,6 +75,7 @@ pub struct TurnEnd {
     pub turn: TurnId,
     /// How it ended.
     pub outcome: TurnOutcome,
+    pub(crate) retry: bool,
     /// A local transcript end does not prove the provider stopped.
     pub source: TurnEndSource,
     pub(crate) owned: Option<OwnedEnd>,

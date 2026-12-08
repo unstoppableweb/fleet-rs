@@ -38,6 +38,7 @@ use super::state::{
 };
 use super::{HookEvent, Inner};
 use crate::error::{ServiceError, ServiceResult};
+use crate::scheduled::{RETRY_TRIES, short_retry_delay};
 use crate::sessions::{OpenGrant, OwnedEnd, Reopen, ReopenId, SessionEnd, TurnEnd, TurnEndSource};
 
 /// Longest failure reason kept in a record, in characters.
@@ -54,6 +55,7 @@ const STARTUP_WAKE_BUDGET: Duration = Duration::from_secs(30);
 const REOPEN_SETTLEMENT_BUDGET: Duration = Duration::from_secs(60);
 /// A harness must start its background-task follow-up within this wait.
 pub(super) const BACKGROUND_WAIT_LIMIT: Duration = Duration::from_hours(1);
+const RETRY_TEXT: &str = "The provider refused your last turn. Continue where you left off.";
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum CutoverSeed {
@@ -468,6 +470,7 @@ impl Inner {
             return;
         };
         let root = run.rec.root;
+        let parent = run.rec.parent;
         if let Some(notices) = st.notices.get_mut(&child) {
             notices.unsteer(Some(ev.turn));
         }
@@ -483,7 +486,16 @@ impl Inner {
                 || st.kids_of(child) > 0
                 || Self::report_work(&st, child)
                 || st.has_waiting_person_send(root, child));
-        if !waiting {
+        let retry_turn = ev.retry
+            && !ev.closing
+            && matches!(ev.outcome, TurnOutcome::Failed { .. })
+            && matches!(proof.evidence, EndEvidence::Confirmed(_))
+            && !self.closing()
+            && st
+                .runs
+                .get(&child)
+                .is_some_and(|run| u32::from(run.retries) < RETRY_TRIES);
+        if !waiting && !retry_turn {
             self.begin_durable_settlement_with(&mut st, child, outcome, Some(proof));
             return;
         }
@@ -496,6 +508,14 @@ impl Inner {
         };
         run.settling = true;
         let wait = Uuid::now_v7();
+        let wait = if retry_turn {
+            uuid::Builder::from_custom_bytes(*wait.as_bytes()).into_uuid()
+        } else {
+            wait
+        };
+        if outcome.status == DelegationStatus::Completed {
+            run.retries = 0;
+        }
         let background = ev.background;
         let inner = Arc::clone(self);
         tokio::spawn(async move {
@@ -539,7 +559,7 @@ impl Inner {
                 }
                 retry = (retry * 2).min(Duration::from_secs(2));
             }
-            let launched = {
+            let (launched, deadline) = {
                 let mut st = inner.state.lock();
                 let Some(run) = st.runs.get_mut(&child).filter(|run| {
                     run.matches_owner(proof.key) && run.observed_turn() == Some(stamp)
@@ -558,23 +578,63 @@ impl Inner {
                     turn: proof.turn,
                     evidence: EndEvidence::Waiting(wait),
                 });
-                if background {
+                let deadline = retry_turn.then(|| {
+                    run.retries += 1;
+                    tokio::time::Instant::now()
+                        + Duration::from_millis(
+                            short_retry_delay(u32::from(run.retries), child).cast_unsigned(),
+                        )
+                });
+                if background && !retry_turn {
                     inner.wait_for_background(child, run);
                 }
                 run.rec.phase = DelegationPhase::Idle;
                 run.rec.updated_at = Timestamp::now();
                 inner.persist.upsert(run.rec.clone());
                 st.release_slot(child);
+                if retry_turn && let Some(ended) = st.ends.get(&child) {
+                    let outcome =
+                        Outcome::new(ended.status, Some(ended.reason.clone())).silent(ended.silent);
+                    inner.begin_durable_settlement(&mut st, child, outcome);
+                    return;
+                }
                 if let Some((from, text, authority)) = st.take_followup(child) {
                     st.enqueue_resume(root, child, from, text, false, authority);
                 }
                 inner.reconcile_parent_wait_locked(&mut st, child);
                 let launched = inner.pump(&mut st, root, inner.limits().tree_concurrency_cap());
                 inner.publish_waits(&mut st);
-                launched
+                (launched, deadline)
             };
             inner.launch(launched);
             inner.after_idle(child);
+            let Some(deadline) = deadline else { return };
+            tokio::select! {
+                () = inner.deps.shutdown.cancelled() => return,
+                () = tokio::time::sleep_until(deadline) => {}
+            }
+            let launched = {
+                let mut st = inner.state.lock();
+                if inner.closing()
+                    || !st.runs.get(&child).is_some_and(|run| {
+                        !run.settling
+                            && run.pending_end.is_none()
+                            && run.rec.generation == stamp.generation
+                            && run.turn == Some(stamp)
+                            && run.observed_turn() == Some(stamp)
+                            && run.owned_wait.is_some_and(|end| {
+                                end.turn == proof.turn && end.evidence == EndEvidence::Waiting(wait)
+                            })
+                    })
+                {
+                    return;
+                }
+                st.enqueue_resume(root, child, parent, RETRY_TEXT.into(), false, None);
+                let launched = inner.pump(&mut st, root, inner.limits().tree_concurrency_cap());
+                inner.publish_waits(&mut st);
+                launched
+            };
+            inner.launch(launched);
         });
     }
 
@@ -610,8 +670,10 @@ impl Inner {
             || run.queued_followup.is_some()
             || run.rec.waiting_on.is_some()
             || run.wake_queued
-            || run.wait_completion.as_ref().is_none_or(|(stamp, _)| {
-                run.observed_turn() != Some(*stamp) || stamp.generation != run.rec.generation
+            || run.wait_completion.as_ref().is_none_or(|(stamp, outcome)| {
+                outcome.status != DelegationStatus::Completed
+                    || run.observed_turn() != Some(*stamp)
+                    || stamp.generation != run.rec.generation
             })
         {
             return;
@@ -1739,6 +1801,7 @@ impl Inner {
                 run.background_wait = None;
                 run.wake_queued = false;
                 run.live_ticket = None;
+                run.retries = 0;
             }
             st.bind_notice_generation(child, generation + 1);
             st.enqueue_resume(root, child, from, text, true, authority);
