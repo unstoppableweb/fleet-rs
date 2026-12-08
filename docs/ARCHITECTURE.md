@@ -2099,6 +2099,8 @@ either says `rate`. Otherwise it is `unknown`. The gateway says `account` for a
 rejected unified window or an exhausted Codex window. It says `rate` for
 `anthropic-ratelimit-{requests,tokens,input-tokens,output-tokens}-*` headers
 when no unified window is rejected (`endpoints/rate_limit.rs`, `merge`).
+If the kind is `unknown`, discard the selected reset when it is more than two
+hours ahead.
 
 **Such a turn schedules its own "continue".** The session actor notes a harness
 notice before the usage banner's dedup can drop a repeat. It checks for a routed
