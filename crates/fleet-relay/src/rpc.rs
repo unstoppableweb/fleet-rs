@@ -115,6 +115,16 @@ pub trait Transport: Send + Sync + 'static {
     /// it with [`CloseReason::TransportError`], or it was already closed).
     fn send(&self, message: &Value) -> Result<(), SendError>;
 
+    /// Sends request `id`. A transport can keep a slot for its reply before
+    /// it sends; [`SendError::Busy`] then means it has no slot free.
+    fn send_request(&self, _id: u64, message: &Value) -> Result<(), SendError> {
+        self.send(message)
+    }
+
+    /// Releases the reply slot of request `id`: called once after each
+    /// [`Transport::send_request`], when the request ends or the session ends.
+    fn finish_request(&self, _id: u64) {}
+
     /// Sends `message` only if `admit` still returns true at the moment the
     /// transport commits to it, after any encoding. `Ok(false)` means it was
     /// refused and nothing was sent. A caller whose access can end while a
@@ -518,6 +528,7 @@ async fn run_peer<T: Transport, H: Handler>(
                             }
                             Message::Success { id, value } => {
                                 if let Some(pending_request) = pending.remove(&id) {
+                                    transport.finish_request(id);
                                     if let Some(deadline) = pending_request.deadline {
                                         request_deadlines.remove(&(deadline, id));
                                         let next = request_deadlines
@@ -530,6 +541,7 @@ async fn run_peer<T: Transport, H: Handler>(
                             }
                             Message::Failure { id, error } => {
                                 if let Some(pending_request) = pending.remove(&id) {
+                                    transport.finish_request(id);
                                     if let Some(deadline) = pending_request.deadline {
                                         request_deadlines.remove(&(deadline, id));
                                         let next = request_deadlines
@@ -575,7 +587,7 @@ async fn run_peer<T: Transport, H: Handler>(
                         next_id += 1;
                         let message = request_message(id, &method, params);
                         pending.insert(id, PendingRequest { response, deadline: None });
-                        match transport.send(&message) {
+                        match transport.send_request(id, &message) {
                             Ok(()) => {
                                 let duration = match timeout {
                                     RequestTimeout::Default => Some(options.request_timeout),
@@ -597,11 +609,13 @@ async fn run_peer<T: Transport, H: Handler>(
                                 }
                             }
                             Err(SendError::Unencodable) => {
+                                transport.finish_request(id);
                                 if let Some(pending_request) = pending.remove(&id) {
                                     let _ = pending_request.response.send(Err(RpcError::Unencodable));
                                 }
                             }
                             Err(SendError::Busy) => {
+                                transport.finish_request(id);
                                 if let Some(pending_request) = pending.remove(&id) {
                                     let _ = pending_request.response.send(Err(queue_full_error()));
                                 }
@@ -628,6 +642,7 @@ async fn run_peer<T: Transport, H: Handler>(
                     }
                     request_deadlines.remove(&(deadline, id));
                     if let Some(pending_request) = pending.remove(&id) {
+                        transport.finish_request(id);
                         let timeout_error = RemoteError::new(codes::TIMEOUT, TIMEOUT_MESSAGE);
                         let _ = pending_request.response.send(Err(RpcError::Remote(timeout_error)));
                     }
@@ -686,7 +701,8 @@ async fn run_peer<T: Transport, H: Handler>(
     }
     transport.close(reason);
     served.abort_all();
-    for (_, pending_request) in pending.drain() {
+    for (id, pending_request) in pending.drain() {
+        transport.finish_request(id);
         let _ = pending_request.response.send(Err(RpcError::Closed(reason)));
     }
     closed_state.send_replace(Some(reason));
@@ -707,56 +723,73 @@ async fn send_final<T: Transport>(transport: &T, message: &Value) -> Result<(), 
 }
 
 fn parse_message(mut value: Value) -> Option<Message> {
-    let kind = match value.get("kind")?.as_str()? {
-        "request" => "request",
-        "response" => "response",
-        "event" => "event",
-        "close" => "close",
-        _ => return None,
-    };
-    match kind {
+    Some(match message_shape(&value)? {
+        MessageShape::Request(id, method) => {
+            let method = method.to_owned();
+            let params = take(&mut value, "params")?;
+            Message::Request { id, method, params }
+        }
+        MessageShape::Success(id) => {
+            let value = take(&mut value, "value").unwrap_or(Value::Undefined);
+            Message::Success { id, value }
+        }
+        MessageShape::Failure(id, message, code) => {
+            let (message, code) = (message.to_owned(), code.map(str::to_owned));
+            let error = RemoteError { message, code };
+            Message::Failure { id, error }
+        }
+        MessageShape::Event(name) => {
+            let name = name.to_owned();
+            let payload = take(&mut value, "payload")?;
+            Message::Event { name, payload }
+        }
+        MessageShape::Close => Message::Close,
+    })
+}
+
+/// The wire shape of a message that the RPC peer accepts (wire spec §7).
+pub(crate) enum MessageShape<'value> {
+    Request(u64, &'value str),
+    Success(u64),
+    Failure(u64, &'value str, Option<&'value str>),
+    Event(&'value str),
+    Close,
+}
+
+/// Reads the wire shape of a message, or `None` when the RPC peer rejects
+/// it. The inbound queue uses the same check to classify each message.
+pub(crate) fn message_shape(value: &Value) -> Option<MessageShape<'_>> {
+    Some(match value.get("kind")?.as_str()? {
         "request" => {
             let id = parse_id(value.get("id")?)?;
-            let method = nonempty_string(value.get("method")?)?.to_owned();
-            Some(Message::Request {
-                id,
-                method,
-                params: take(&mut value, "params")?,
-            })
+            let method = nonempty_string(value.get("method")?)?;
+            value.get("params")?;
+            MessageShape::Request(id, method)
         }
         "response" => {
             let id = parse_id(value.get("id")?)?;
             if value.get("ok")?.as_bool()? {
-                Some(Message::Success {
-                    id,
-                    value: take(&mut value, "value").unwrap_or(Value::Undefined),
-                })
-            } else {
-                let error = value.get("error")?;
-                let message = error.get("message")?.as_str()?.to_owned();
-                let code = match error.get("code") {
-                    Some(Value::String(code)) => Some(code.clone()),
-                    Some(Value::Undefined) | None => None,
-                    Some(_) => return None,
-                };
-                Some(Message::Failure {
-                    id,
-                    error: RemoteError { message, code },
-                })
+                return Some(MessageShape::Success(id));
             }
+            let error = value.get("error")?;
+            let code = match error.get("code") {
+                Some(Value::String(code)) => Some(code.as_str()),
+                Some(Value::Undefined) | None => None,
+                Some(_) => return None,
+            };
+            MessageShape::Failure(id, error.get("message")?.as_str()?, code)
         }
         "event" => {
-            let name = nonempty_string(value.get("name")?)?.to_owned();
-            Some(Message::Event {
-                name,
-                payload: take(&mut value, "payload")?,
-            })
+            let name = nonempty_string(value.get("name")?)?;
+            value.get("payload")?;
+            MessageShape::Event(name)
         }
-        _ => {
+        "close" => {
             value.get("reason")?.as_str()?;
-            Some(Message::Close)
+            MessageShape::Close
         }
-    }
+        _ => return None,
+    })
 }
 
 /// Moves a key's value out of an object (the first, as [`Value::get`] finds),
@@ -888,6 +921,8 @@ mod tests {
     struct TestTransport {
         outbound: mpsc::Sender<Value>,
         close_reason: Arc<Mutex<Option<CloseReason>>>,
+        /// Each reservation and release, with its request id.
+        calls: Arc<Mutex<Vec<(&'static str, u64)>>>,
     }
 
     impl Transport for TestTransport {
@@ -895,6 +930,15 @@ mod tests {
             self.outbound
                 .try_send(message.clone())
                 .map_err(|_| SendError::Closed)
+        }
+
+        fn send_request(&self, id: u64, message: &Value) -> Result<(), SendError> {
+            self.calls.lock().expect("test lock").push(("reserve", id));
+            self.send(message)
+        }
+
+        fn finish_request(&self, id: u64) {
+            self.calls.lock().expect("test lock").push(("release", id));
         }
 
         fn close(&self, reason: CloseReason) {
@@ -937,6 +981,7 @@ mod tests {
         let transport = TestTransport {
             outbound: outbound_tx,
             close_reason: close_reason.clone(),
+            calls: Arc::default(),
         };
         (
             spawn(transport, inbound_rx, handler, options),
@@ -1327,5 +1372,45 @@ mod tests {
         );
         handle.close(CloseReason::Closed);
         assert_eq!(handle.closed().await, CloseReason::Closed);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reservation_is_released_on_completion_and_on_timeout() {
+        let (inbound, inbound_rx) = mpsc::channel(8);
+        let (outbound, mut sent) = mpsc::channel(8);
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let transport = TestTransport {
+            outbound,
+            close_reason: Arc::default(),
+            calls: calls.clone(),
+        };
+        let handle = spawn(transport, inbound_rx, NoopHandler, RpcOptions::default());
+        let mut requests = Vec::new();
+        let after = RequestTimeout::After(Duration::from_secs(1));
+        for timeout in [RequestTimeout::Never, after, RequestTimeout::Never] {
+            let handle = handle.clone();
+            requests.push(tokio::spawn(async move {
+                handle.request("ask", Value::Null, timeout).await
+            }));
+            let _ = sent.recv().await.expect("request message");
+        }
+        let response = inbound_message(Value::object([
+            ("kind", Value::String("response".to_owned())),
+            ("id", Value::Number(1.0)),
+            ("ok", Value::Bool(true)),
+        ]));
+        inbound.send(response).await.expect("response");
+        assert!(requests.remove(0).await.expect("request 1").is_ok());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(requests.remove(0).await.expect("request 2").is_err());
+        // Request 3 is released when the session closes.
+        handle.close(CloseReason::Closed);
+        assert_eq!(handle.closed().await, CloseReason::Closed);
+        let reserved = [1, 2, 3].map(|id| ("reserve", id));
+        let released = [1, 2, 3].map(|id| ("release", id));
+        assert_eq!(
+            calls.lock().expect("test lock")[..],
+            [reserved, released].concat()
+        );
     }
 }

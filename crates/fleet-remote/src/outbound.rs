@@ -464,6 +464,18 @@ impl Transport for QueuedTransport {
         Ok(())
     }
 
+    // The inner transport sends the request at once and reserves its reply slot.
+    fn send_request(&self, id: u64, message: &Value) -> Result<(), SendError> {
+        if lock(&self.session.state).closing.is_some() {
+            return Err(SendError::Closed);
+        }
+        self.session.transport.send_request(id, message)
+    }
+
+    fn finish_request(&self, id: u64) {
+        self.session.transport.finish_request(id);
+    }
+
     fn close(&self, reason: CloseReason) {
         let mut state = lock(&self.session.state);
         if state.closing.is_none() {
@@ -816,6 +828,34 @@ mod tests {
         fn close(&self, _: CloseReason) {
             self.closed.store(true, Ordering::Relaxed);
         }
+    }
+
+    /// Records each request and its release with the request id.
+    struct Requests(Arc<Mutex<Vec<(&'static str, u64)>>>);
+    impl Transport for Requests {
+        fn send(&self, _: &Value) -> Result<(), SendError> {
+            Ok(())
+        }
+        fn send_request(&self, id: u64, _: &Value) -> Result<(), SendError> {
+            lock(&self.0).push(("request", id));
+            Ok(())
+        }
+        fn finish_request(&self, id: u64) {
+            lock(&self.0).push(("finish", id));
+        }
+        fn close(&self, _: CloseReason) {}
+    }
+
+    #[tokio::test]
+    async fn a_queued_request_gets_its_reply() {
+        let (outbound, writer) = Outbound::start();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let transport = outbound.session(Requests(Arc::clone(&calls)), || true);
+        let request = Value::object([("kind", Value::from("request"))]);
+        transport.send_request(7, &request).unwrap();
+        transport.finish_request(7);
+        assert_eq!(*lock(&calls), [("request", 7), ("finish", 7)]);
+        writer.stop().await;
     }
 
     #[tokio::test]

@@ -765,6 +765,147 @@ async fn a_consumer_further_behind_than_its_queue_is_closed_at_once() {
     assert_eq!(closed, CloseReason::TransportError);
 }
 
+/// A reply to a request that this side sent has a slot of its own: it
+/// arrives also when the peer's requests fill their slots.
+#[tokio::test]
+async fn a_reply_is_admitted_when_the_request_class_is_full() {
+    let stub = StubRelay::start().await.unwrap();
+    let (host, _controller, mut raw, host_session) = raw_session(&stub).await;
+    let _peer = send_held_request(&raw, &host).await;
+    let sender = &host_session.transport;
+    send_requests(&raw, sender, rpc::MAX_PENDING, 0).await;
+    sender.send(&response(1)).unwrap();
+    wait_until_queued(&raw, rpc::MAX_PENDING + 1).await;
+    let mut last = None;
+    while let Ok(Inbound::Message(value, _)) = raw.inbound.try_recv() {
+        last = Some(value);
+    }
+    assert_eq!(last, Some(response(1)));
+    assert!(!raw.secure_session.is_closed());
+}
+
+/// A reply without a reservation, and a second copy of a reply, are dropped
+/// and take no slot.
+#[tokio::test]
+async fn a_reply_without_a_reservation_takes_no_slot() {
+    let stub = StubRelay::start().await.unwrap();
+    let (host, _controller, mut raw, host_session) = raw_session(&stub).await;
+    let _peer = send_held_request(&raw, &host).await;
+    for message in [response(7), response(1), response(1), request(1)] {
+        host_session.transport.send(&message).unwrap();
+    }
+    // Messages arrive in order: the request comes after every reply.
+    wait_until_queued(&raw, 2).await;
+    let mut received = Vec::new();
+    while let Ok(Inbound::Message(value, _)) = raw.inbound.try_recv() {
+        received.push(value);
+    }
+    assert_eq!(received, [response(1), request(1)]);
+    assert!(!raw.secure_session.is_closed());
+}
+
+/// A message that the RPC parser refuses reaches the parser when the reply slots are full.
+#[tokio::test]
+async fn a_message_that_the_parser_refuses_reaches_it_when_the_reply_slots_are_full() {
+    let stub = StubRelay::start().await.unwrap();
+    let (_host, _controller, raw, host_session) = raw_session(&stub).await;
+    let (peer, _keep) = requesting_peer(&raw);
+    // The host answers each unknown method at once.
+    for batch in 1..=rpc::MAX_PENDING / 64 {
+        for _ in 0..64 {
+            let peer = peer.clone();
+            tokio::spawn(async move {
+                peer.request("test.unknown", Value::Undefined, RequestTimeout::Never)
+                    .await
+            });
+        }
+        wait_until_queued(&raw, batch * 64).await;
+    }
+    let malformed = Value::object([
+        ("kind", Value::String("response".to_owned())),
+        ("id", Value::Number(1.0)),
+    ]);
+    host_session.transport.send(&malformed).unwrap();
+    // Read nothing until it is queued: reading would free a slot.
+    wait_until_queued(&raw, rpc::MAX_PENDING + 1).await;
+    let parser = rpc::spawn(
+        raw.secure_session,
+        raw.inbound,
+        NoRequests,
+        RpcOptions::default(),
+    );
+    assert_eq!(
+        timeout(IO_TIMEOUT, parser.closed()).await.unwrap(),
+        CloseReason::ProtocolError
+    );
+}
+
+/// Starts a host and a raw controller session to it. Keep the controller:
+/// the session ends with it.
+async fn raw_session(stub: &StubRelay) -> (TestHost, Controller, IncomingSession, HostSession) {
+    let mut host = TestHost::start(stub, Policy::allow(), None).await;
+    let controller = Controller::new(stub, DeviceKind::Browser).await.unwrap();
+    host.wait_for_peer(controller.device_id()).await;
+    let raw = controller
+        .connect_raw(host.device.device_id.clone(), Purpose::Control, None)
+        .await
+        .unwrap();
+    let host_session = host.next_session().await;
+    (host, controller, raw, host_session)
+}
+
+type Peer = (RpcHandle, mpsc::Sender<Inbound>);
+
+/// An RPC peer that sends requests through `raw`'s session but reads from a
+/// channel of its own, so the test reads `raw`'s queue. Keep the sender: the
+/// peer closes the session when its channel ends.
+fn requesting_peer(raw: &IncomingSession) -> Peer {
+    let (keep, inbound) = mpsc::channel(1);
+    let options = RpcOptions::default();
+    let peer = rpc::spawn(raw.secure_session.clone(), inbound, NoRequests, options);
+    (peer, keep)
+}
+
+/// Sends request 1 (`test.hold`, never answered by the host) from a
+/// [`requesting_peer`], and waits until the host has it.
+async fn send_held_request(raw: &IncomingSession, host: &TestHost) -> Peer {
+    let (peer, keep) = requesting_peer(raw);
+    let request = peer.clone();
+    tokio::spawn(async move {
+        request
+            .request("test.hold", Value::Undefined, RequestTimeout::Never)
+            .await
+    });
+    timeout(IO_TIMEOUT, async {
+        while !host.rpc_calls().iter().any(|method| method == "test.hold") {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    (peer, keep)
+}
+
+fn response(id: u32) -> Value {
+    Value::object([
+        ("kind", Value::String("response".to_owned())),
+        ("id", Value::Number(f64::from(id))),
+        ("ok", Value::Bool(true)),
+        ("value", Value::Undefined),
+    ])
+}
+
+struct NoRequests;
+
+impl Handler for NoRequests {
+    async fn request(&self, method: String, _params: Value) -> Result<Value, RemoteError> {
+        tokio::task::yield_now().await;
+        Err(RemoteError::unknown_method(&method))
+    }
+
+    fn event(&self, _name: String, _payload: Value) {}
+}
+
 /// Incompressible bytes, so a message's size on the wire is its size.
 fn noise(len: usize, mut state: u32) -> Vec<u8> {
     (0..len)
