@@ -5835,6 +5835,185 @@ async fn a_send_to_a_deleted_session_does_not_stop_later_sends() {
     kernel.shutdown().await;
 }
 
+// The harness refuses the start as busy before it takes the input: the send
+// goes back to pending, the same as when the actor is busy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_harness_busy_refusal_puts_the_send_back_to_pending() {
+    let (home, cwd) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let clock = ManualClock::new(T0);
+    let kernel = open(home.path(), Arc::clone(&clock)).await;
+    let mut req = CreateSession {
+        mcp_servers: None,
+        harness: HarnessRef::new(HarnessKind::Fake),
+        worktree: None,
+        cwd: Some(cwd.path().to_owned()),
+        model: None,
+        reasoning_effort: None,
+        speed: None,
+        permission_mode: Some(PermissionMode::Ask),
+        endpoint: None,
+        title: None,
+        no_endpoint: false,
+        plugins: None,
+        disabled_skills: Vec::new(),
+        initial_prompt: None,
+    };
+    req.harness.agent = Some("fake:busy_implement=1".into());
+    let target = kernel
+        .sessions
+        .create(&RequestCtx::internal(), req)
+        .await
+        .expect("create")
+        .id;
+    let send = schedule(
+        &kernel,
+        target,
+        fleet_core::plan::IMPLEMENT_PROMPT,
+        SendOptions::default(),
+        Timestamp(T0.0 + 60_000),
+    )
+    .await;
+    clock.advance(2 * MINUTE);
+    // Reserved, then refused at once: wait for both writes, not for `sending`.
+    let back = wait_for("the reservation and its outcome", || async {
+        let current = kernel.scheduled.get(send.id).await.unwrap();
+        (current.revision >= send.revision + 2 && current.state != ScheduledState::Sending)
+            .then_some(current)
+    })
+    .await;
+    assert_eq!(back.state, ScheduledState::Pending, "{back:?}");
+    assert_eq!(back.turn, None);
+    kernel.shutdown().await;
+}
+
+// The session of the endpoint's probe candidate is deleted: the other usage
+// retry on that endpoint becomes the candidate and is sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deleted_probe_candidate_lets_the_next_usage_retry_go() {
+    let (home, cwd) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let clock = ManualClock::new(T0);
+    let kernel = open_endpoint_routing_fake(home.path(), Arc::clone(&clock)).await;
+    let sessions = [
+        session(&kernel, cwd.path()).await,
+        session(&kernel, cwd.path()).await,
+    ];
+    let endpoint = create_endpoint(&kernel).await;
+    for id in &sessions {
+        set_endpoint(&kernel, *id, endpoint).await;
+    }
+    let stop_at = Timestamp(T0.0 - 3_600_000);
+    let rows = futures::future::join_all(sessions.iter().map(|id| async {
+        with_usage_stop(
+            kernel.sessions.get(*id).await.unwrap(),
+            stop_at,
+            None,
+            UsageLimitKind::Unknown,
+        )
+    }))
+    .await;
+    // The earlier due time makes the first one the candidate.
+    let sends = [60_000, 90_000].map(|after| {
+        seeded_usage_send(
+            &rows[usize::from(after != 60_000)],
+            Timestamp(T0.0 + after),
+            stop_at,
+            1,
+            fleet_daemon::scheduled::USAGE_RESUME_TEXT,
+        )
+    });
+    kernel.shutdown().await;
+    seed_scheduled_rows(home.path(), rows, sends.to_vec()).await;
+
+    let kernel = open_endpoint_routing_fake(home.path(), Arc::clone(&clock)).await;
+    kernel
+        .deps
+        .store
+        .write(WriteCmd::DeleteSession(sessions[0]))
+        .await
+        .unwrap();
+    let sibling = wait_for("the other retry to be sent", || async {
+        let current = kernel.scheduled.get(sends[1].id).await.unwrap();
+        if current.state.is_terminal() {
+            Some(current)
+        } else {
+            clock.advance(Duration::from_secs(10));
+            None
+        }
+    })
+    .await;
+    assert_eq!(sibling.state, ScheduledState::Sent, "{sibling:?}");
+    kernel.shutdown().await;
+}
+
+// The target's session is deleted after the send is reserved: the send is
+// announced failed and its creator gets the notice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delete_after_reservation_announces_the_failure_and_notifies() {
+    let (home, cwd) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let clock = ManualClock::new(T0);
+    let kernel = open(home.path(), Arc::clone(&clock)).await;
+    let creator_session = session(&kernel, cwd.path()).await;
+    let target = session(&kernel, cwd.path()).await;
+    let process = current_process();
+    let _binding = kernel.deps.credentials.bind_process(
+        process.pid,
+        process.start_time,
+        creator_session,
+        PermissionMode::Ask,
+    );
+    let send = request_schedule(
+        &kernel,
+        &session_ctx(creator_session, process),
+        target,
+        "to a session deleted later",
+        Timestamp(T0.0 + 60_000),
+    )
+    .await;
+    kernel.sessions.park(target).await.unwrap();
+    let mut sub = subscribe(&kernel);
+    let (reached, release) = kernel.scheduled.delivery_gate().arm();
+    clock.advance(2 * MINUTE);
+    tokio::time::timeout(Duration::from_secs(20), reached)
+        .await
+        .expect("the send reaches the delivery gate")
+        .expect("the gate reports its arrival");
+    kernel
+        .deps
+        .store
+        .write(WriteCmd::DeleteSession(target))
+        .await
+        .unwrap();
+    release.send(()).expect("release the delivery");
+
+    let (mut failed, mut notices) = (Vec::new(), Vec::new());
+    let _ = tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(delivery) = sub.next().await {
+            let Delivery::Event(e) = delivery else {
+                continue;
+            };
+            match &*e.body {
+                EventBody::ScheduledSendUpserted(record)
+                    if record.id == send.id && record.state == ScheduledState::Failed =>
+                {
+                    failed.push(record.error.clone().map(|error| error.code));
+                }
+                EventBody::Session { event, .. } => {
+                    if let fleet_core::event::EventKind::Notice { notice } = &event.kind
+                        && notice.code == "scheduled_send_failed"
+                    {
+                        notices.push(event.session);
+                    }
+                }
+                _ => {}
+            }
+        }
+    })
+    .await;
+    assert_eq!(failed, [Some("not_found".into())]);
+    assert_eq!(notices, [creator_session]);
+    kernel.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn creator_tree_memory_counts_against_the_scheduler_budget_after_restart() {
     let (home, cwd) = (TempDir::new().unwrap(), TempDir::new().unwrap());

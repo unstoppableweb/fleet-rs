@@ -847,8 +847,8 @@ for example `state_mismatch`), `outcome_unknown` or `cancelled`. A send that cam
 sent once at start. A send due while its session is starting or resuming, or is getting
 another scheduled send, waits up to 2 minutes; while the session runs a turn, a send without
 `steer` waits until the turn ends, with no limit (also when the turn starts just before
-delivery), and a `steer` send goes into the running turn. It then checks `if_state` against the
-state it is delivered in. A send whose session was deleted fails `not_found`. When a send that an
+delivery, or the harness is still busy), and a `steer` send goes into the running turn. It then checks `if_state` against the
+state it is delivered in. A send whose session is deleted at any time fails `not_found`. When a send that an
 agent made ends `failed`, the session that made it gets one `scheduled_send_failed` notice, if
 fleet knows that session. A send that
 shutdown cut off before anything reached the session goes back to `pending`; one cut off

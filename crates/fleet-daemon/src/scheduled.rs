@@ -37,7 +37,7 @@ use fleet_core::{EndpointId, ScheduledSendId, SessionId, Timestamp, TurnId};
 use fleet_protocol::event::EventBody;
 use fleet_protocol::{ErrorCode, Page, PageRequest};
 use fleet_store::scheduled::{self, ScheduledFilter};
-use fleet_store::{Store, WriteCmd};
+use fleet_store::{Store, WriteCmd, sessions};
 use futures::future::BoxFuture;
 use outcome::{DeliveryEvidence, DeliveryOutcome, classify_scheduled_send};
 #[cfg(feature = "test-support")]
@@ -1462,7 +1462,14 @@ impl ScheduledSendService {
         let changed = send.due_at != due_at;
         if changed {
             send.due_at = due_at;
-            self.persist(&mut send, now).await?;
+            if let Err(error) = self.persist(&mut send, now).await {
+                if !self.row_gone(send.session).await {
+                    return Err(error);
+                }
+                // Boxed: ending it can move its group, which comes back here.
+                Box::pin(self.end_gone(open, send, now)).await;
+                return Ok(());
+            }
         }
         open.remove(id);
         open.insert(send.clone());
@@ -2196,24 +2203,9 @@ impl ScheduledSendService {
                 group.candidate = candidate;
                 group.waiting_probe = waiting_probe;
             }
-            // Its session was deleted, and its stored record with it: drop
-            // it here too, or it stays first in line and stops the scheduler.
-            if let Ok(None) = self
-                .store
-                .read(move |conn| fleet_store::sessions::get(conn, session))
-                .await
-            {
-                open.remove(id);
-                open.forget_usage(id);
-                send.state = ScheduledState::Failed;
-                send.turn = None;
-                send.error = Some(ScheduledError {
-                    code: "not_found".into(),
-                    message: format!("session {session} was deleted"),
-                });
-                self.announce(&send);
-                drop(open);
-                self.notify_creator(&send);
+            // A deleted session: end the record, or it stays first in line.
+            if self.row_gone(session).await {
+                self.end_gone(&mut open, send, now).await;
                 return Ok(());
             }
             return Err(error);
@@ -2507,12 +2499,10 @@ impl ScheduledSendService {
                 Ok(()) => {
                     open.remove(send.id);
                     if send.state == ScheduledState::Pending {
+                        tracing::info!(id = %send.id, session = %send.session, ?row, "scheduled send put back: the daemon is stopping or the session is busy");
                         open.insert(send.clone());
                         if row == DeliveryOutcome::Busy {
-                            tracing::info!(id = %send.id, session = %send.session, "scheduled send put back: its session is running a turn");
                             open.defer(send.due_at, send.id, now, true);
-                        } else {
-                            tracing::info!(id = %send.id, session = %send.session, "scheduled send put back: the daemon is stopping");
                         }
                     } else {
                         open.capacity_freed(send.session, now);
@@ -2562,16 +2552,11 @@ impl ScheduledSendService {
                     tracing::warn!(%error, id = %send.id, attempt, "could not record a scheduled send's outcome");
                 }
             }
-            // The session (and with it the record) may be gone: then every
-            // try fails the same way and the record is dropped below. Any
-            // other read failure is the same fault as the write's: keep trying.
-            if self
-                .sessions
-                .get(send.session)
-                .await
-                .is_err_and(|e| e.code == ErrorCode::NotFound)
-            {
-                break;
+            // The session (and with it the record) may be deleted: then every
+            // try fails the same way, so end the record with this outcome.
+            if self.row_gone(send.session).await {
+                let now = self.clock.now();
+                return self.end_gone(&mut *self.open.lock().await, send, now).await;
             }
             if receipt_row == Some(DeliveryOutcome::ReceiptRetired) || attempt >= FINISH_ATTEMPTS {
                 break;
@@ -3417,6 +3402,40 @@ impl ScheduledSendService {
     fn announce(&self, send: &ScheduledSend) {
         self.bus
             .publish(EventBody::ScheduledSendUpserted(Box::new(send.clone())));
+    }
+
+    /// Whether the row of `session` is deleted (a read error is not a delete).
+    async fn row_gone(&self, session: SessionId) -> bool {
+        let row = self.store.read(move |conn| sessions::get(conn, session));
+        matches!(row.await, Ok(None))
+    }
+
+    /// Ends, in memory only, a record whose session row (and so its stored
+    /// record) is deleted. A record without an outcome fails `not_found`.
+    async fn end_gone(&self, open: &mut Open, mut send: ScheduledSend, now: Timestamp) {
+        if !send.state.is_terminal() {
+            send.state = ScheduledState::Failed;
+            send.turn = None;
+            send.error = Some(ScheduledError {
+                code: "not_found".into(),
+                message: format!("session {} was deleted", send.session),
+            });
+        }
+        open.remove(send.id);
+        open.capacity_freed(send.session, now);
+        let probe = send
+            .turn
+            .and_then(|turn| open.usage_probe_turns.get(&(send.session, turn)).copied());
+        if let Some(endpoint) = probe {
+            self.handoff_probe(open, endpoint, send.id, now).await;
+        } else if let Err(error) = self.detach_usage_retry(open, send.id, now).await {
+            tracing::warn!(%error, id = %send.id, "could not advance the usage probe after a deleted session");
+        }
+        self.superseded_usage.lock().remove(&send.id);
+        self.announce(&send);
+        if send.state == ScheduledState::Failed {
+            self.notify_creator(&send);
+        }
     }
 
     /// Tells the agent session that made a failed send why, once, as a

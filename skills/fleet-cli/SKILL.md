@@ -546,9 +546,9 @@ now), then `sent` (with its `turn`), `failed` (with `error.code`, for example
 while fleetd was down is sent once, when it starts. A send due while its session is starting
 or resuming, or is getting another scheduled send, waits up to 2 minutes for that; while the
 session runs a turn, a send without `--steer` waits until the turn ends, with no limit (also
-when the turn starts just before delivery), and a `--steer` send goes into the running turn.
+when the turn starts just before delivery, or the harness is still busy), and a `--steer` send goes into the running turn.
 It then checks `--if-state` against the state it is delivered in (it fails `conflict` if the
-session is still starting). A send whose session was deleted fails `not_found`. When a send that
+session is still starting). A send whose session is deleted at any time fails `not_found`. When a send that
 an agent made ends `failed`, fleet posts one `scheduled_send_failed` notice with the send id and
 the error code to the session that made it, if fleet knows that session. A send that fleetd's shutdown cut off before anything reached the session goes back to
 `pending` and is sent once at the next start. One that was being sent when fleetd stopped

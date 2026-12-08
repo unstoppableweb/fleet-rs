@@ -560,7 +560,7 @@ impl Env {
                         Ok(StartTurnOutcome::Started(turn)) => return Ok((turn, false)),
                         Ok(StartTurnOutcome::Held(turn)) => return Ok((turn, true)),
                         Err(CallError::Rejected(e)) => return Err(e),
-                        Err(CallError::Busy(e))
+                        Err(CallError::Busy(e)) | Ok(StartTurnOutcome::RetryAfterUnsentEnd(e))
                             if plan.scheduled && options.is_none_or(|o| !o.steer) =>
                         {
                             return Err(e.unsent(UnsentCause::Busy));
