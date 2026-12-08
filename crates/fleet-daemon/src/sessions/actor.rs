@@ -1532,6 +1532,7 @@ pub(super) struct Actor {
     /// The running turn hit a usage or rate limit (a `rate_limited` error
     /// notice): when it resets (Unix seconds), if the harness said.
     limit_hit: Option<LimitHit>,
+    retry_hint: Option<u16>,
     last_usage_stop_at: Option<Timestamp>,
     usage_turn_started: Option<(TurnId, std::time::Instant)>,
     /// `final_message` is a proposed plan: a later message does not replace
@@ -1734,6 +1735,7 @@ impl Actor {
             cut_turn: false,
             final_message: None,
             limit_hit: None,
+            retry_hint: None,
             last_usage_stop_at,
             usage_turn_started: None,
             final_is_plan: false,
@@ -4780,6 +4782,7 @@ impl Actor {
         self.pending_restart_continuation = None;
         self.usage_turn_started = None;
         self.limit_hit = None;
+        self.retry_hint = None;
         *self.live.turn_mode.lock() = None;
         self.sync_phase();
         self.live.row.lock().last_turn = self.prior_last_turn.take();
@@ -7460,6 +7463,7 @@ impl Actor {
             HarnessEvent::BackgroundWork { tasks, truncated } => {
                 self.on_background(tasks, truncated);
             }
+            HarnessEvent::RetryHint { status } => self.retry_hint = Some(status),
             HarnessEvent::AutomaticWithdrawn { at_open } => self.on_automatic_withdrawn(at_open),
             HarnessEvent::ModelFault {
                 origin,
@@ -7579,6 +7583,7 @@ impl Actor {
                 });
         self.usage_turn_started = Some((turn, started_at));
         self.limit_hit = None;
+        self.retry_hint = None;
     }
 
     /// The session's harness for its quota: a session that named no agent
@@ -9469,12 +9474,14 @@ impl Actor {
         #[cfg(feature = "test-support")]
         self.env.turn_end_pause.pause(self.id).await;
         let harness_limit = if known { self.limit_hit.take() } else { None };
+        let retryable = matches!(outcome, TurnOutcome::Failed { retryable, .. } if retryable);
+        let retry_hinted = known && self.retry_hint.take().is_some() && retryable;
         let stop_evidence = if known
             && !compacting
             && (routed_limit.is_some()
                 || (routed_generation.is_none()
-                    && harness_limit.is_some()
-                    && matches!(outcome, TurnOutcome::Failed { .. })))
+                    && (retry_hinted
+                        || harness_limit.is_some() && matches!(outcome, TurnOutcome::Failed { .. }))))
             // Asked before `turn_ended` settles the run, while it is active.
             && !(delegate && self.env.hooks().is_some_and(|h| h.in_delegation_run(self.id)))
             && !self.closing.as_ref().is_some_and(|closing| {
@@ -9486,18 +9493,23 @@ impl Actor {
                 routed_limit.unwrap_or_else(|| {
                     let (resets_at, kind) =
                         harness_limit.map_or((None, None), |hit| (hit.resets_at, hit.kind));
-                    self.env.deps.endpoints.usage_limit_evidence(
+                    let bare_hint = retry_hinted && resets_at.is_none() && kind.is_none();
+                    let merged = self.env.deps.endpoints.usage_limit_evidence(
                         self.id,
                         usage_turn_started,
                         resets_at,
                         kind,
                         applied_model.as_deref(),
-                    )
+                    );
+                    if bare_hint && merged.0.is_none() && merged.1 != UsageLimitKind::Account {
+                        return (None, UsageLimitKind::Rate, true);
+                    }
+                    merged
                 });
             // No source named a reset: the account's own quota may (a cached
             // read, so the actor never waits on the network).
             // The turn start warmed the cache (`quota_notices`).
-            if resets_at.is_none() && routed_limit.is_none() {
+            if resets_at.is_none() && routed_limit.is_none() && !short_retry_after {
                 // The model and the account the stopped turn ran on (an
                 // unknown model: only whole-account windows count).
                 let harness = self.quota_harness();

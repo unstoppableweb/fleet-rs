@@ -529,7 +529,7 @@ daemon restart without a persisted counter or deleted-child records.
     authority narrowed, but the check after the open closes it, and no turn
     runs without the later checks.
 
-    *Usage-limit stop.* A turn that a usage limit ends `Failed` writes cause
+    *Usage-limit stop.* A failed turn with limit evidence or a retry hint writes
     `usage_limit`, `mid_turn: true` and `limit: UsageLimitStop { resets_at,
     kind, endpoint }` at the turn end. It writes this whether or not automatic
     retry is on. It writes nothing when a person's Stop closes the session, or
@@ -1459,7 +1459,10 @@ daemon restart without a persisted counter or deleted-child records.
       other reset source: `R` plus a session stagger under 30 s.
     - A known reset `R` in any other case: `R` plus 60 s plus a session
       stagger under 120 s.
-    - Unknown reset: now plus the ladder step for `attempt` plus a session
+    - A retry hint without limit details uses kind `rate` and delays of 1, 2,
+      5, 10 and 10 minutes plus a session stagger under 30 s. If all five
+      retries fail, the daemon posts a notice and stops the sequence.
+    - Other unknown resets: now plus the ladder step for `attempt` and a session
       stagger under 30 s. The ladder is 5, 10, 20 and 40 minutes, then 60
       minutes for every later attempt.
     Automatic retry due times are at least 60 s from now and at most 366 days

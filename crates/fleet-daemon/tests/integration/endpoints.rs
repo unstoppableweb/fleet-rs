@@ -6100,6 +6100,42 @@ async fn late_429_sent_before_success_does_not_override_a_newer_429() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retry_hint_preserves_gateway_account_evidence() {
+    let (rig, stub) = limit_test_rig().await;
+    let (session, endpoint) = limit_test_session(&rig).await;
+    let turn = start_held_turn(&rig, session.id, "!wait\n!limit 100\n!fail-retry 429").await;
+    let reset = LIMIT_TEST_NOW + 3600;
+    respond_with_headers(
+        &stub,
+        &endpoint,
+        429,
+        &[
+            ("anthropic-ratelimit-unified-status", "rejected"),
+            ("anthropic-ratelimit-unified-reset", &reset.to_string()),
+        ],
+    )
+    .await;
+
+    let retry = finish_limit_turn(&rig, session.id, turn).await;
+    rig.kernel.shutdown().await;
+    let floor = (reset + 60) * 1000;
+    assert!(
+        (floor..floor + 120_000).contains(&retry.due_at.as_millis()),
+        "due {:?} must be in [{floor}, {})",
+        retry.due_at,
+        floor + 120_000
+    );
+    assert!(matches!(
+        retry.created_by,
+        fleet_core::scheduled::ScheduledBy::UsageLimit {
+            resets_at: Some(at),
+            limit_kind: UsageLimitKind::Account,
+            ..
+        } if at == reset
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn later_429_without_reset_keeps_the_latest_valid_reset() {
     let (rig, stub) = limit_test_rig().await;
     let (session, endpoint) = limit_test_session(&rig).await;

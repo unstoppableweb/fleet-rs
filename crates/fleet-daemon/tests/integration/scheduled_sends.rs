@@ -1978,6 +1978,157 @@ async fn unknown_usage_retries_follow_the_five_minute_ladder_and_hour_cap() {
     kernel.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retryable_provider_failure_is_tried_five_times_then_stops_with_one_notice() {
+    let (home, cwd) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let clock = ManualClock::new(T0);
+    let kernel = open(home.path(), Arc::clone(&clock)).await;
+    let id = session(&kernel, cwd.path()).await;
+    let mut sub = subscribe(&kernel);
+
+    failing_turn(&kernel, id, "!fail-retry 429").await;
+    for (index, seconds) in [60_i64, 120, 300, 600, 600].into_iter().enumerate() {
+        let attempt = u32::try_from(index + 1).unwrap();
+        let retry = wait_for("the next retry", || async {
+            usage_resumes(&kernel, id).await.into_iter().find(|send| {
+                send.state == ScheduledState::Pending
+                    && matches!(
+                        &send.created_by,
+                        ScheduledBy::UsageLimit {
+                            attempt: actual,
+                            resets_at: None,
+                            limit_kind: UsageLimitKind::Rate,
+                            ..
+                        } if *actual == attempt
+                    )
+            })
+        })
+        .await;
+        let floor = clock.now().as_millis() + seconds * 1000;
+        assert!(
+            (floor..floor + 30_000).contains(&retry.due_at.as_millis()),
+            "try {attempt} due {:?} must be in [{floor}, {})",
+            retry.due_at,
+            floor + 30_000
+        );
+        let retry = kernel
+            .scheduled
+            .update(
+                retry.id,
+                ScheduledUpdate {
+                    due_at: None,
+                    text: Some("!fail-retry 429".into()),
+                    expected_revision: None,
+                },
+            )
+            .await
+            .unwrap();
+        let wait = retry.due_at.as_millis() - clock.now().as_millis();
+        clock.advance(Duration::from_millis(u64::try_from(wait).unwrap()));
+        let sent = final_record(&kernel, retry.id).await;
+        assert_eq!(sent.state, ScheduledState::Sent);
+        crate::wait::turn_ended(&kernel, id, sent.turn.unwrap()).await;
+    }
+    let (mut notices, mut quiet) = (0, Duration::from_secs(10));
+    while let Ok(Some(Delivery::Event(delivery))) = tokio::time::timeout(quiet, sub.next()).await {
+        if let EventBody::Session { event, .. } = &*delivery.body
+            && event.session == id
+            && let fleet_core::event::EventKind::Notice { notice } = &event.kind
+            && notice.code == "retry_exhausted"
+        {
+            assert_eq!(
+                notice.message,
+                "The provider kept refusing the turn; there are no more automatic tries."
+            );
+            notices += 1;
+            quiet = Duration::from_millis(500);
+        }
+    }
+    assert_eq!(notices, 1, "one notice after the last try");
+    assert!(
+        usage_resumes(&kernel, id)
+            .await
+            .iter()
+            .all(|send| send.state != ScheduledState::Pending),
+        "no sixth try"
+    );
+    kernel.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_person_can_cancel_a_provider_retry_and_a_400_schedules_none() {
+    let (home, cwd) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let clock = ManualClock::new(T0);
+    let kernel = open(home.path(), Arc::clone(&clock)).await;
+    let id = session(&kernel, cwd.path()).await;
+
+    failing_turn(&kernel, id, "!fail-retry 429").await;
+    let retry = wait_for("the retry", || async {
+        usage_resumes(&kernel, id).await.into_iter().next()
+    })
+    .await;
+    let response = kernel
+        .handle(
+            &RequestCtx::internal(),
+            fleet_protocol::RequestBody::SendTurn {
+                if_busy: fleet_protocol::request::SendTurnIfBusy::Queue,
+                session: id,
+                input: TurnInput::text("I'm back"),
+                options: SendOptions::default(),
+                source_label: None,
+            },
+        )
+        .await
+        .unwrap();
+    let fleet_protocol::ResponseBody::TurnStarted { turn } = response else {
+        panic!("not a turn: {response:?}");
+    };
+    let cancelled = final_record(&kernel, retry.id).await;
+    assert_eq!(cancelled.state, ScheduledState::Cancelled);
+    assert_eq!(cancelled.error.unwrap().code, "superseded");
+    crate::wait::turn_ended(&kernel, id, turn).await;
+
+    failing_turn(&kernel, id, "!fail 400").await;
+    assert!(kernel.sessions.get(id).await.unwrap().interrupted.is_none());
+    assert_eq!(usage_resumes(&kernel, id).await.len(), 1);
+    kernel.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bare_429_limit_takes_the_short_retry_ladder() {
+    let (home, cwd) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let clock = ManualClock::new(T0);
+    let kernel = open(home.path(), Arc::clone(&clock)).await;
+    let id = session(&kernel, cwd.path()).await;
+
+    failing_turn(&kernel, id, "!limit 100\n!fail-retry 429").await;
+    let retry = wait_for("the retry", || async {
+        usage_resumes(&kernel, id).await.into_iter().next()
+    })
+    .await;
+    let floor = T0.0 + 60_000;
+    assert!(
+        (floor..floor + 30_000).contains(&retry.due_at.as_millis()),
+        "due {:?} must be in [{floor}, {})",
+        retry.due_at,
+        floor + 30_000
+    );
+
+    let resets = T0.0 / 1000 + 3600;
+    let prompt = format!("!limit 100 {resets}\n!fail-retry 429");
+    failing_turn(&kernel, id, &prompt).await;
+    let moved = wait_for("the retry moved", || async {
+        usage_resumes(&kernel, id)
+            .await
+            .into_iter()
+            .find(|s| s.revision > retry.revision)
+    })
+    .await;
+    let known_reset_floor = resets * 1000 + 60_000;
+    assert!((known_reset_floor..known_reset_floor + 120_000).contains(&moved.due_at.as_millis()));
+    kernel.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn overdue_unknown_retries_share_one_probe_and_release_at_dispatch_spacing() {
     let (home, cwd) = (TempDir::new().unwrap(), TempDir::new().unwrap());

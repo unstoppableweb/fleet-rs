@@ -25,7 +25,7 @@ use std::time::Duration;
 
 use compact_str::CompactString;
 use fleet_core::attachment::MAX_PER_MESSAGE;
-use fleet_core::event::{Provenance, TurnInput};
+use fleet_core::event::{Notice, Provenance, Severity, TurnInput};
 use fleet_core::limits::MAX_PROMPT_BYTES;
 use fleet_core::model::{InterruptionCause, UsageLimitKind};
 use fleet_core::model::{SendOptions, SessionStateKind};
@@ -95,6 +95,9 @@ const USAGE_RESUME_MARGIN_MS: i64 = 60_000;
 const USAGE_RESUME_BACKOFF_MS: i64 = 5 * 60_000;
 /// The longest unknown-reset wait.
 const USAGE_RESUME_MAX_BACKOFF_MS: i64 = 60 * 60_000;
+const RETRY_TRIES: u32 = 5;
+const RETRY_EXHAUSTED_TEXT: &str =
+    "The provider kept refusing the turn; there are no more automatic tries.";
 /// Probe turns that do not end within this window hand the endpoint to the
 /// next held retry.
 const USAGE_PROBE_TIMEOUT_MS: i64 = 30 * 60_000;
@@ -2837,14 +2840,6 @@ impl ScheduledSendService {
 
     async fn schedule_usage_resume(&self, hit: UsageLimitHit) -> ServiceResult<()> {
         let row = self.sessions.get(hit.session).await?;
-        if row.hidden {
-            let mut marks = self.usage_marks.lock();
-            if matches!(marks.get(&hit.session), Some(Mark::Hit { turn, .. }) if *turn == hit.turn)
-            {
-                marks.remove(&hit.session);
-            }
-            return Ok(());
-        }
         let attempt = {
             let open = self.open.lock().await;
             if !self.is_current_usage_hit(hit.session, hit.turn) {
@@ -2855,6 +2850,27 @@ impl ScheduledSendService {
                 _ => 1,
             }
         };
+        if row.hidden || (hit.short_retry_after && hit.resets_at.is_none() && attempt > RETRY_TRIES)
+        {
+            let cleared = {
+                let mut marks = self.usage_marks.lock();
+                matches!(marks.get(&hit.session), Some(Mark::Hit { turn, .. }) if *turn == hit.turn)
+                    && marks.remove(&hit.session).is_some()
+            };
+            if row.hidden || !cleared {
+                return Ok(());
+            }
+            self.resolve_usage_turn(hit.session, hit.turn, false, hit.endpoint)
+                .await?;
+            let notice = Notice {
+                severity: Severity::Warning,
+                code: "retry_exhausted".into(),
+                message: RETRY_EXHAUSTED_TEXT.into(),
+                limit: None,
+                compaction: None,
+            };
+            return self.sessions.post_notice(hit.session, notice).await;
+        }
         self.save_usage_resume(
             hit.session,
             row.project_id,
@@ -3359,8 +3375,7 @@ impl ScheduledSendService {
     }
 }
 
-/// When a usage-limit retry is sent. Known resets get one minute plus a
-/// stable session stagger. Unknown resets use a capped five-minute ladder.
+/// When a usage-limit retry is sent, with a stable session stagger.
 fn usage_resume_due(
     now: Timestamp,
     session: SessionId,
@@ -3379,6 +3394,7 @@ fn usage_resume_due(
             .saturating_mul(1000)
             .saturating_add(USAGE_RESUME_MARGIN_MS)
             .saturating_add(usage_stagger_ms(session, 120_000)),
+        None if short_retry_after => now_ms.saturating_add(short_retry_delay(attempt, session)),
         None => {
             let doublings = attempt.saturating_sub(1).min(4);
             let wait = USAGE_RESUME_BACKOFF_MS
@@ -3394,6 +3410,12 @@ fn usage_resume_due(
             .max(floor)
             .min(now_ms.saturating_add(MAX_AHEAD_MS)),
     )
+}
+
+/// Delay in milliseconds for a retryable provider failure.
+pub fn short_retry_delay(attempt: u32, session: SessionId) -> i64 {
+    [60_000, 120_000, 300_000, 600_000, 600_000][attempt.clamp(1, RETRY_TRIES) as usize - 1]
+        + usage_stagger_ms(session, 30_000)
 }
 
 fn usage_stagger_ms(session: SessionId, span_ms: i64) -> i64 {
@@ -3595,4 +3617,16 @@ fn code_name(code: ErrorCode) -> CompactString {
         .ok()
         .and_then(|v| v.as_str().map(CompactString::from))
         .unwrap_or_else(|| "internal".into())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn short_retry_delay_caps_and_staggers() {
+        let id = super::SessionId::from_uuid(uuid::Uuid::from_u128(1));
+        let delays = [60_000, 120_000, 300_000, 600_000, 600_000, 600_000, 600_000];
+        for (attempt, base) in [1, 2, 3, 4, 5, 6, u32::MAX].into_iter().zip(delays) {
+            assert!((base..base + 30_000).contains(&super::short_retry_delay(attempt, id)));
+        }
+    }
 }
