@@ -706,24 +706,34 @@ async fn a_conforming_burst_does_not_close_the_session() {
         .unwrap();
     let host_session = host.next_session().await;
     let sender = &host_session.transport;
-    // All requests, with 30 events and 1 keepalive between them, then `session.ended`.
+    // A bulk event (32 hints), requests with 29 events and 1 keepalive, then `session.ended`.
     let mut sent: Vec<Value> = (1..=rpc::MAX_PENDING).map(request).collect();
-    for n in (1..=30_u32).rev() {
-        sent.insert(34 * n as usize + 4, event(&format!("e{n}"), Value::from(n)));
+    for n in (1..=29_u32).rev() {
+        let named = event(&format!("e{n}"), Value::from(n));
+        sent.insert(34 * n as usize + 38, named);
     }
     sent.insert(500, event(rpc::KEEPALIVE_EVENT, Value::Undefined));
     sent.push(event(session::ENDED_EVENT, Value::Undefined));
-    for (n, message) in sent.iter().enumerate() {
+    let bulk = noise(80 * message::FRAGMENT_BODY_BYTES, 7);
+    sent.insert(0, event("bulk", Value::Bytes(bulk)));
+    sender.send(&sent[0]).unwrap();
+    wait_for_len(&raw, 33).await;
+    let queued = raw.inbound.len();
+    for (n, message) in sent[1..].iter().enumerate() {
         sender.send(message).unwrap();
         if n % 64 == 63 {
-            wait_until_queued(&raw, n + 1).await;
+            wait_until_queued(&raw, queued + n + 1).await;
         }
     }
-    wait_for_len(&raw, sent.len()).await;
-    let mut received = Vec::new();
-    while let Ok(Inbound::Message(value, _)) = raw.inbound.try_recv() {
-        received.push(value);
+    wait_for_len(&raw, queued + sent.len() - 1).await;
+    let (mut received, mut hints) = (Vec::new(), 0);
+    while let Ok(item) = raw.inbound.try_recv() {
+        match item {
+            Inbound::Message(value, _) => received.push(value),
+            _ => hints += 1,
+        }
     }
+    assert_eq!(hints, 32);
     assert_eq!(received, sent);
     assert!(!raw.secure_session.is_closed());
 }

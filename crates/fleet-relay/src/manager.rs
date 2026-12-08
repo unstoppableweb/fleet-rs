@@ -909,6 +909,9 @@ impl InboundQueue {
                 self.queued[read as usize] -= 1;
             }
         }
+        if self.sender.is_closed() {
+            return Err((Some(CloseReason::TransportError), inbound));
+        }
         if self.queued[class as usize] >= class.limit() {
             let close =
                 matches!(class, InboundClass::Request).then_some(CloseReason::TransportError);
@@ -2216,6 +2219,19 @@ fn expire_handshakes(router: &Arc<Mutex<ManagerState>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_closed_receiver_ends_the_session_when_the_event_class_is_full() {
+        let (sender, mut receiver) = mpsc::channel(INBOUND_CAPACITY);
+        let _terminal = sender.clone().try_reserve_owned().unwrap();
+        let mut queue = InboundQueue::new(sender);
+        for _ in 0..EVENT_SLOTS {
+            assert!(queue.send(InboundClass::Event, Inbound::Activity).is_ok());
+        }
+        receiver.close();
+        let last = queue.send(InboundClass::Event, Inbound::Activity);
+        assert!(matches!(last, Err((Some(CloseReason::TransportError), _))));
+    }
 
     #[test]
     fn an_unnamed_message_is_queued_with_the_requests() {
