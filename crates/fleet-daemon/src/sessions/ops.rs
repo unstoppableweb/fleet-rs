@@ -629,6 +629,7 @@ impl Env {
                                         false,
                                         None,
                                         None,
+                                        None,
                                     )
                                     .await
                                 }
@@ -1203,6 +1204,7 @@ impl Env {
                 CloseMode::Park,
                 ClosePolicy::RequestPark(request.origin),
                 false,
+                None,
                 None,
                 None,
             )
@@ -2381,7 +2383,11 @@ impl Env {
 
     /// Parks a session. Live: must be idle, parkable and resumable. Already
     /// parked: a no-op.
-    pub(super) async fn park(self: &Arc<Self>, id: SessionId) -> ServiceResult<()> {
+    pub(super) async fn park(
+        self: &Arc<Self>,
+        id: SessionId,
+        expected: Option<&super::index::Generation>,
+    ) -> ServiceResult<()> {
         self.close_session(
             id,
             CloseMode::Park,
@@ -2389,6 +2395,7 @@ impl Env {
             false,
             None,
             None,
+            expected,
         )
         .await
     }
@@ -2411,6 +2418,7 @@ impl Env {
             false,
             None,
             admission,
+            None,
         )
         .await
     }
@@ -2419,8 +2427,16 @@ impl Env {
     /// `ancestor_stopped` notice first, and a session that is still opening
     /// is waited for instead of refused.
     pub(super) async fn stop_as_descendant(self: &Arc<Self>, id: SessionId) -> ServiceResult<()> {
-        self.close_session(id, CloseMode::Stop, ClosePolicy::Stop, true, None, None)
-            .await
+        self.close_session(
+            id,
+            CloseMode::Stop,
+            ClosePolicy::Stop,
+            true,
+            None,
+            None,
+            None,
+        )
+        .await
     }
 
     /// Reads a session row from the store.

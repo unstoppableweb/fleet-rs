@@ -7433,6 +7433,50 @@ async fn model_choice_lifecycle_stop_allows_index_writer() {
     assert!(writer.await.unwrap(), "the index writer did not get in");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn model_choice_lifecycle_reaffirm_parks_only_the_checked_generation() {
+    let probe = Arc::new(Probe {
+        confirm_parked_choice: true,
+        ..Probe::default()
+    });
+    let rig = rig_with(limits(4, 4), probe_registry(&probe, true)).await;
+    let id = parked_model_choice(&rig, &probe).await.id;
+    let sessions = &rig.kernel.sessions;
+    let ctx = RequestCtx::internal();
+    let sqlite = rusqlite::Connection::open(Paths::new(rig.home.path()).db).unwrap();
+    reject_confirmation(&sqlite);
+    sessions.resume(&ctx, id, StopScope::Session).await.unwrap();
+    after_queued_model_report(&rig, &probe, id).await;
+    assert!(
+        choose_parked_model(&rig, id, "unknown-result", "high")
+            .await
+            .is_err()
+    );
+    let live = sessions.get(id).await.unwrap();
+    let attempt = live.model_choice_attempt().unwrap();
+    assert_eq!(attempt.phase, fleet_core::model::ModelChoicePhase::Orphaned);
+    let revision = attempt.intent.revision;
+    sqlite
+        .execute_batch("DROP TRIGGER reject_confirmation")
+        .unwrap();
+    let request = || RequestBody::ReaffirmModelChoice { id, revision };
+    // A reaffirmation parks only the session generation it checked.
+    let (reached, release) = sessions.close_pauses().observed.arm(id);
+    let reaffirm = rig.kernel.handle(&ctx, request());
+    let replace = async {
+        reached.await.unwrap();
+        rig.kernel.handle(&ctx, request()).await.unwrap();
+        sessions.resume(&ctx, id, StopScope::Session).await.unwrap();
+        assert!(sessions.is_live(id), "the later session is live");
+        release.send(()).unwrap();
+    };
+    let (result, ()) = tokio::time::timeout(WAIT, async { tokio::join!(reaffirm, replace) })
+        .await
+        .expect("the reaffirmation did not finish");
+    assert!(sessions.is_live(id), "the later session stays live");
+    assert_eq!(result.unwrap_err().code, ErrorCode::Conflict);
+}
+
 #[tokio::test]
 async fn model_choice_lifecycle_close_gates_on_a_pending_confirmation() {
     let probe = Arc::new(Probe {
