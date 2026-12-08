@@ -938,11 +938,16 @@ impl InboundQueue {
     fn send(
         &mut self,
         class: InboundClass,
+        reply: Option<u64>,
         inbound: Inbound,
     ) -> Result<(), (Option<CloseReason>, Inbound)> {
         self.reap();
+        // A closed receiver ends the session before the reply check.
         if self.sender.is_closed() {
             return Err((Some(CloseReason::TransportError), inbound));
+        }
+        if reply.is_some_and(|id| !self.awaiting.remove(&id)) {
+            return Err((None, inbound));
         }
         if self.queued[class as usize] >= class.limit() {
             let close =
@@ -1143,11 +1148,7 @@ fn queue_message(
     if state.closed.is_some() {
         return (Some(inbound), None);
     }
-    // The first reply to a waiting request takes its slot: other replies are dropped.
-    if reply.is_some_and(|id| !state.inbound.awaiting.remove(&id)) {
-        return (Some(inbound), None);
-    }
-    match state.inbound.send(class, inbound) {
+    match state.inbound.send(class, reply, inbound) {
         Ok(()) => (None, None),
         Err((reason, rejected)) => (
             Some(rejected),
@@ -1198,7 +1199,7 @@ fn process_inbound_locked(
         // class full is dropped.
         let _ = state
             .inbound
-            .send(InboundClass::Activity, Inbound::Activity);
+            .send(InboundClass::Activity, None, Inbound::Activity);
         return Ok(());
     };
     // The routing task only reassembles: the decode task inflates and decodes.
@@ -1328,10 +1329,6 @@ impl SecureSession {
         if admit.is_some_and(|admit| !admit()) {
             return Ok(false);
         }
-        // Reserve the reply slot before the request can reach the peer.
-        if let Some(id) = reply {
-            state.inbound.reserve(id)?;
-        }
         // Reserve the whole message's frames before sealing anything, so a
         // full queue refuses it whole and the counters stay in step.
         let frame_bytes = fragments
@@ -1356,6 +1353,10 @@ impl SecureSession {
                 return Err(SendError::Closed);
             }
         };
+        // The reply slot is reserved after the relay accepts the frame.
+        if let Some(id) = reply {
+            state.inbound.reserve(id)?;
+        }
 
         for fragment in fragments {
             let Ok(sealed) = state.sealer.seal(&fragment) else {
@@ -2277,10 +2278,14 @@ mod tests {
         let _terminal = sender.clone().try_reserve_owned().unwrap();
         let mut queue = InboundQueue::new(sender);
         for _ in 0..EVENT_SLOTS {
-            assert!(queue.send(InboundClass::Event, Inbound::Activity).is_ok());
+            assert!(
+                queue
+                    .send(InboundClass::Event, None, Inbound::Activity)
+                    .is_ok()
+            );
         }
         receiver.close();
-        let last = queue.send(InboundClass::Event, Inbound::Activity);
+        let last = queue.send(InboundClass::Event, None, Inbound::Activity);
         assert!(matches!(last, Err((Some(CloseReason::TransportError), _))));
     }
 
@@ -2295,8 +2300,7 @@ mod tests {
         assert!(matches!(class, InboundClass::Invalid) && reply.is_none());
     }
 
-    #[test]
-    fn a_rejected_message_is_dropped_after_the_lock_is_released() {
+    fn state_on(sender: mpsc::Sender<Inbound>) -> Mutex<SecureSessionState> {
         let keys = handshake::SessionKeys {
             initiator_to_responder: [1; 32],
             responder_to_initiator: [2; 32],
@@ -2304,8 +2308,7 @@ mod tests {
         };
         let (sealer, opener) =
             channel::pair(&keys, handshake::Role::Responder, &SessionId([0; 16])).unwrap();
-        let (sender, _receiver) = mpsc::channel(INBOUND_CAPACITY);
-        let state = Mutex::new(SecureSessionState {
+        Mutex::new(SecureSessionState {
             sealer,
             opener,
             assembler: Assembler::new(message::MAX_READ_BYTES),
@@ -2315,7 +2318,13 @@ mod tests {
             terminal: sender.clone().try_reserve_owned().ok(),
             inbound: InboundQueue::new(sender),
             closed: None,
-        });
+        })
+    }
+
+    #[test]
+    fn a_rejected_message_is_dropped_after_the_lock_is_released() {
+        let (sender, _receiver) = mpsc::channel(INBOUND_CAPACITY);
+        let state = state_on(sender);
         let event = |held| Inbound::Message(Value::Undefined, held);
         for _ in 0..EVENT_SLOTS {
             let (rejected, _) =
@@ -2331,5 +2340,24 @@ mod tests {
         assert_eq!(memory.used(), 16);
         drop(rejected);
         assert_eq!(memory.used(), 0);
+    }
+
+    #[test]
+    fn a_reply_without_a_reservation_ends_the_session_when_the_receiver_is_closed() {
+        let (sender, mut receiver) = mpsc::channel(INBOUND_CAPACITY);
+        let state = state_on(sender);
+        let reply = || {
+            let value = Value::object([
+                ("kind", Value::from("response")),
+                ("id", Value::Number(7.0)),
+                ("ok", Value::Bool(true)),
+            ]);
+            Inbound::Message(value, Charge::none())
+        };
+        let (rejected, close) = queue_message(&state, InboundClass::Reply, Some(7), reply());
+        assert!(rejected.is_some() && close.is_none());
+        receiver.close();
+        let (_, close) = queue_message(&state, InboundClass::Reply, Some(7), reply());
+        assert!(matches!(close, Some((CloseReason::TransportError, _))));
     }
 }

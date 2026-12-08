@@ -13,6 +13,7 @@ use std::{
 
 use fleet_relay::{
     DeviceId, DeviceInfo, DeviceKind, Identity, Platform, PublicKey,
+    budget::Charge,
     codec::Value,
     envelope::{self, EnvelopeType, SessionId},
     handshake::{
@@ -1049,6 +1050,33 @@ async fn a_full_relay_queue_refuses_messages_without_closing_sessions() {
             .await
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn a_refused_request_keeps_no_reply_reservation() {
+    let stub = StubRelay::start().await.unwrap();
+    let (_host, controller, mut raw, host_session) = raw_session(&stub).await;
+    stub.pause_reading(controller.device_id(), true);
+    let request = Value::object([
+        ("kind", Value::from("request")),
+        ("id", Value::Number(77.0)),
+        ("method", Value::from("test.hold")),
+        ("params", Value::Bytes(noise(1024 * 1024, 0x9e37_79b9))),
+    ]);
+    let transport = &raw.secure_session;
+    let refusal = (0..80).find_map(|_| transport.send(&request).err());
+    assert_eq!(refusal, Some(rpc::SendError::Busy));
+    assert_eq!(
+        transport.send_request(77, &request),
+        Err(rpc::SendError::Busy)
+    );
+    let marker = event("test.marker", Value::Null);
+    host_session.transport.send(&response(77)).unwrap();
+    host_session.transport.send(&marker).unwrap();
+    wait_until_queued(&raw, 1).await;
+    let first = raw.inbound.try_recv().unwrap();
+    assert_eq!(first, Inbound::Message(marker, Charge::none()));
+    assert!(!raw.secure_session.is_closed());
 }
 
 struct TestHost {
