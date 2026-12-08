@@ -581,11 +581,12 @@ async fn open_session_inner(
         .hooks()
         .map(|hooks| hooks.opened(&session, &caps))
         .unwrap_or_default();
-    // Whether this agent can use the focused-response tool: in-band tools
-    // (not on a started Codex thread that recorded none) or the HTTP route.
-    let fleet_tools = grant.tools.as_ref().is_some_and(|tools| {
-        tools.http.is_some() || (caps.in_band_tools && !super::focus::codex_route_only(&session))
-    }) && !super::focus::old_codex_thread(&session);
+    // The inputs of the focused-response tool rule; the opened thread completes it below.
+    let tools_given = grant.tools.is_some();
+    let tools_http = grant
+        .tools
+        .as_ref()
+        .is_some_and(|tools| tools.http.is_some());
     // Read before the profile is consumed by the activation.
     let endpoint_models = endpoint
         .as_ref()
@@ -1229,10 +1230,25 @@ async fn open_session_inner(
         .await;
     }
     let resumable = caps.resume && session.native.id.is_some();
+    // The session has the focused-response tool when the thread it opened has it:
+    // in-band tools (not on a started Codex thread that recorded none) or the HTTP route.
+    let fleet_tools = tools_given
+        && (tools_http || (caps.in_band_tools && !super::focus::codex_route_only(&session)))
+        && !super::focus::old_codex_thread(&session);
     // Focus Mode needs the tool: an open that cannot give it ends Focus Mode.
     let focus_off = session.focus && !fleet_tools;
     if focus_off {
         session.focus = false;
+        // Sent with the startup notices, which the actor emits after the open commits.
+        notices.push(Notice {
+            severity: fleet_core::event::Severity::Warning,
+            code: "focus_mode_off".into(),
+            message: "Focus Mode is off: this session's agent did not get \
+                      fleet_send_focused_response when it started"
+                .into(),
+            limit: None,
+            compaction: None,
+        });
     }
     let (tx, rx) = mpsc::channel(COMMAND_CAPACITY);
     let mut live = Live::new(
@@ -1309,22 +1325,6 @@ async fn open_session_inner(
     env.actor_tasks.lock().push(task);
     #[cfg(not(any(test, feature = "test-support")))]
     drop(task);
-    if focus_off {
-        let env = Arc::clone(&env);
-        tokio::spawn(async move {
-            let notice = Notice {
-                severity: fleet_core::event::Severity::Warning,
-                code: "focus_mode_off".into(),
-                message: "Focus Mode is off: this session's agent did not get \
-                          fleet_send_focused_response when it started"
-                    .into(),
-                limit: None,
-                compaction: None,
-            };
-            let _ = env.post_notice(live_id, notice).await;
-        });
-    }
-
     let ready = if is_fork {
         tokio::time::timeout(Duration::from_secs(5), ready_rx)
             .await

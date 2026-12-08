@@ -365,9 +365,15 @@ impl Conn {
         let method = body.method();
         let authority = crate::policy::authority(&body);
         crate::policy::audit(&self.caller, self.id, &self.client, &body, authority);
-        if let Err(refused) =
-            crate::policy::enforce(&self.caller, self.id, &self.client, method, authority)
-        {
+        // A grant's own audit line is the kernel's, which can name the server.
+        if let Err(refused) = crate::policy::enforce(
+            &self.caller,
+            self.id,
+            &self.client,
+            method,
+            authority,
+            self.shared.kernel.deps.config.agent_grants,
+        ) {
             return self.reply(id, Err(refused.into())).await;
         }
         match body {

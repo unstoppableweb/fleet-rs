@@ -158,6 +158,12 @@ Tools that bind an account, change credentials or traffic routing, load code int
 person's sessions (`fleet_import_apply`, dry runs included), or stop the daemon are the
 person's alone: fleetd refuses them to an agent session and to the HTTP endpoint with
 `Unauthorized` and words that say to ask the person. Do not work around it.
+Managed MCP server sign-in is one opt-in exception, and it has no MCP tool: when the
+person sets `[mcp_servers] agent_sign_in = true` in fleetd's `config.toml`, an agent
+session may run `fleet mcp-server login <name>` from its shell when the person asks. The
+person still approves in the browser; fleetd audits each call with the session and the
+server. Sign-out and every other person-only action stay the person's, and the HTTP
+endpoint and Remote Control are still refused. Never turn the setting on yourself.
 
 Autonomy limits apply to these tools too. An agent may send to, steer, schedule a send for,
 or change the settings or endpoint of another session (`fleet_session_send`,
@@ -507,7 +513,8 @@ again until its cause (a login, a setting) is fixed. In the transcript, items of
 
 A `wait=true` call never errors on a slow turn: on timeout the turn keeps running and you
 get `status: timeout`. In `full_access`, Fleet can auto-approve tool permissions with a
-one-time allow (Claude, Codex and ACP), with `permission_auto_approved` logs/events.
+one-time allow (Claude, Codex and ACP). Fleet logs daemon-handled allows as
+`permission_auto_approved` but publishes no success notice in session events.
 Questions still go to the person. Claude and Codex cancel requests that have no allow
 option (`permission_auto_cancelled`). For agents other than Antigravity, ACP requests with
 only reject options go to the person (`fleet_session_approve`). For those agents, requests
@@ -533,8 +540,8 @@ binary and its working directory. Fleet does not check the tool kind, title, com
 MCP server, or arguments for automatic approval. Fleet selects `allow_once` for the
 first request of a live tool with unambiguous turn ownership. It cancels other
 permission requests without a card. This includes requests with no `allow_once` option.
-Actual question forms still need the person. The `permission_auto_approved` notice is generic
-and contains no command text. A running delegate keeps its mode after its parent is downgraded.
+Actual question forms still need the person. A running delegate keeps its mode after
+its parent is downgraded.
 
 ### Approvals
 
@@ -844,10 +851,14 @@ on disk only; a pasted upload is refused. It returns the record: `id` (`sch_...`
 `due_at` (ms since the epoch), `revision`.
 States: `pending`, then `sending`, then `sent` (with `turn`), `failed` (with `error.code`,
 for example `state_mismatch`), `outcome_unknown` or `cancelled`. A send that came due while fleetd was down is
-sent once at start. A send due while its session is starting or resuming, or is getting
-another scheduled send, waits up to 2 minutes; while the session runs a turn, a send without
-`steer` waits too, and a `steer` send goes into the running turn. It then checks `if_state`
-against the state it is delivered in. One that
+sent once at start. Fleet waits for the session to start, resume, or complete another
+scheduled send, up to the settling deadline. Without `steer`, Fleet waits until the running
+turn ends, with no limit. Fleet retries a send without `steer` if the harness refuses it as busy.
+With `steer`, the send joins the running turn. Fleet checks `if_state` at delivery.
+A send whose session is deleted fails `not_found`, unless its outcome is already known.
+Deletion removes the stored record but does not change a `sent` or `outcome_unknown` outcome.
+When a send that an agent made ends `failed`, the session that made it gets one `scheduled_send_failed` notice, if
+fleet knows that session. A send that
 shutdown cut off before anything reached the session goes back to `pending`; one cut off
 mid-send without a known outcome is `outcome_unknown`, never sent twice. If an idle park
 or harness handoff closes the actor before dispatch, Fleet resolves the session again and

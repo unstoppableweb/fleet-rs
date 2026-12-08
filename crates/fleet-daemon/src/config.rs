@@ -471,6 +471,11 @@ pub struct DaemonConfig {
     /// Whether an agent may launch Antigravity.
     #[serde(skip)]
     pub antigravity_delegates: bool,
+    /// Person-only methods the person lets local agent sessions call (not a
+    /// `[daemon]` key: fleetd fills it in from `[mcp_servers] agent_sign_in`).
+    /// Read at start only; no method changes it.
+    #[serde(skip)]
+    pub agent_grants: crate::policy::AgentGrants,
     /// Allow automatic startup continuations and usage-limit retries for Antigravity (default true).
     #[serde(skip)]
     pub antigravity_auto_resume: bool,
@@ -685,6 +690,7 @@ impl Default for DaemonConfig {
             delegation: true,
             antigravity_delegates: true,
             antigravity_auto_resume: true,
+            agent_grants: crate::policy::AgentGrants::default(),
             mcp_http: McpHttpConfig::default(),
             plugins: PluginsConfig::default(),
             claude_setting_sources: None,

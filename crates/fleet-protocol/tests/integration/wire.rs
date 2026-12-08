@@ -441,6 +441,29 @@ fn session_detail_turn_user_items_are_optional_and_additive() {
 }
 
 #[test]
+fn scheduled_creator_notice_session_is_optional_and_additive() {
+    use fleet_core::scheduled::ScheduledCreator;
+    let creator = ScheduledCreator::Session {
+        tree: vec![session_id()],
+        floor: fleet_core::model::PermissionMode::Ask,
+        process: None,
+        notify: Some(session_id()),
+    };
+    round_trip(&creator);
+
+    let mut older = serde_json::to_value(&creator).unwrap();
+    assert!(older.as_object_mut().unwrap().remove("notify").is_some());
+    let decoded: ScheduledCreator = serde_json::from_value(older).unwrap();
+    assert!(matches!(
+        decoded,
+        ScheduledCreator::Session { notify: None, .. }
+    ));
+
+    let without = serde_json::to_value(&decoded).unwrap();
+    assert!(without.get("notify").is_none());
+}
+
+#[test]
 fn daemon_status_caller_views_are_optional_and_additive() {
     let mut status = all_responses()
         .into_iter()

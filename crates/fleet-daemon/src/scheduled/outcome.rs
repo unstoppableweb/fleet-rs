@@ -26,6 +26,7 @@ pub(crate) enum DeliveryOutcome {
     Shutdown,
     Superseded,
     AutomaticResumeDisabled,
+    Busy,
 }
 
 pub(crate) fn classify_scheduled_send(evidence: DeliveryEvidence<'_>) -> DeliveryOutcome {
@@ -49,6 +50,7 @@ pub(crate) fn classify_scheduled_send(evidence: DeliveryEvidence<'_>) -> Deliver
                 DeliveryOutcome::Rejected
             }
             Some(UnsentCause::WaitExpiryCheck) => DeliveryOutcome::Rejected,
+            Some(UnsentCause::Busy) => DeliveryOutcome::Busy,
             None if error.not_sent => DeliveryOutcome::Rejected,
             None => DeliveryOutcome::Unknown,
         },

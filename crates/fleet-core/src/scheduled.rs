@@ -31,6 +31,10 @@ pub enum ScheduledCreator {
         /// Its harness process, while that process lives.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         process: Option<CreatorProcess>,
+        /// The session that made the send, when fleet knows it: the target
+        /// of its failure notice, never an authority.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        notify: Option<SessionId>,
     },
     /// A creator newer than this build.
     #[serde(other)]

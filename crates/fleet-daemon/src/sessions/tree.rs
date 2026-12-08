@@ -93,6 +93,7 @@ impl Env {
             false,
             Some(stopping),
             None,
+            None,
         )
         .await?;
         let mut attempted: HashSet<SessionId> = HashSet::new();

@@ -5172,17 +5172,168 @@ async fn close_reports_an_unmatched_turnless_exit_proof() {
 // A park reports a refused turnless exit proof, and the next send resumes the parked session.
 #[tokio::test]
 async fn park_with_a_refused_turnless_exit_proof_keeps_the_session_resumable() {
-    park_with_a_refused_turnless_exit_proof(false).await;
+    park_with_a_refused_turnless_exit_proof(false, false).await;
 }
 
 // A park with a refused turnless exit proof settles the turn checkpoint.
 #[tokio::test]
 async fn park_with_a_refused_turnless_exit_proof_settles_the_turn_checkpoint() {
-    assert_eq!(park_with_a_refused_turnless_exit_proof(true).await, None);
+    assert_eq!(
+        park_with_a_refused_turnless_exit_proof(true, false).await,
+        None
+    );
 }
 
-// Parks a session whose turnless exit proof is refused; returns the pending dispatch turn after the park.
-async fn park_with_a_refused_turnless_exit_proof(drop_before_exit: bool) -> Option<TurnId> {
+// A park whose turnless exit proof fails until the store recovers settles the turn and the marker.
+#[tokio::test]
+async fn park_with_a_transient_turnless_exit_proof_settles_the_turn_and_the_marker() {
+    assert_eq!(
+        park_with_a_refused_turnless_exit_proof(true, true).await,
+        None
+    );
+}
+
+// An exit inside a handoff close counts the proof budget from the close start: one inline try.
+#[tokio::test]
+async fn an_exit_inside_a_handoff_close_counts_the_proof_budget_from_the_close_start() {
+    let rig = rig().await;
+    let (sqlite, source) = bound_marker_source(&rig).await;
+    let sessions = &rig.kernel.sessions;
+    let id = rig.create().await.id;
+    rig.queue(id, CLAUDE, None, false).await.unwrap();
+    rig.turn(id, "use the outgoing harness").await.unwrap();
+    rig.queue(id, FAKE, None, false).await.unwrap();
+    let (reached, release) = sessions.handoff_final_drain_pause().arm(id);
+    let sending = send_guarded(&rig, id, TurnInput::text("go"), None);
+    tokio::time::timeout(WAIT, reached).await.unwrap().unwrap();
+    copy_marker_with_a_failing_proof(&sqlite, source, id);
+    let (second_try, release_second) = sessions.checkpoint_retry_pause().arm(id);
+    let sink = rig.log.sinks.lock().last().unwrap().clone();
+    sink.send(fleet_harness::HarnessEvent::Exited { error: None })
+        .await
+        .unwrap();
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(21)).await;
+    tokio::time::resume();
+    release.send(()).unwrap();
+    // A second inline try waits at the retry pause.
+    let one_try = tokio::select! {
+        result = tokio::time::timeout(WAIT, sending) => { result.unwrap().unwrap().ok(); true }
+        _ = second_try => false,
+    };
+    let _ = release_second.send(());
+    assert!(one_try, "the proof made a second inline try");
+}
+
+// An exit with no close starts the proof budget after the process exit wait: two inline tries.
+#[tokio::test]
+async fn an_exit_with_no_close_starts_the_proof_budget_after_the_exit_wait() {
+    let rig = rig().await;
+    let (sqlite, id) = claude_session_with_a_failing_marker_proof(&rig).await;
+    let (second_try, release_second) = rig.kernel.sessions.checkpoint_retry_pause().arm(id);
+    // The terminal transition's store write waits on this lock; the live row already shows it.
+    // On a failure `sqlite` drops before `rig` (reverse order), which rolls back and frees it.
+    sqlite.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let sink = rig.log.sinks.lock().last().unwrap().clone();
+    sink.send(fleet_harness::HarnessEvent::Exited { error: None })
+        .await
+        .unwrap();
+    rig.wait(id, "parked", |row| row.state == SessionState::Parked)
+        .await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(21)).await;
+    tokio::time::resume();
+    sqlite.execute_batch("COMMIT").unwrap();
+    let second = tokio::time::timeout(WAIT, second_try).await;
+    let _ = release_second.send(());
+    assert!(second.is_ok(), "the proof made no second inline try");
+}
+
+// A refused close leaves no proof budget start: a later exit with no close makes two inline tries.
+#[tokio::test]
+async fn a_refused_close_leaves_no_proof_budget_start() {
+    let rig = rig().await;
+    let (_sqlite, id) = claude_session_with_a_failing_marker_proof(&rig).await;
+    let sink = rig.log.sinks.lock().last().unwrap().clone();
+    sink.send(fleet_harness::HarnessEvent::BackgroundWork {
+        tasks: vec![fleet_core::background::BackgroundTask::new(
+            "late",
+            fleet_core::background::BackgroundKind::Shell,
+            "x",
+        )],
+        truncated: false,
+    })
+    .await
+    .unwrap();
+    rig.wait(id, "background work", |row| !row.background.is_empty())
+        .await;
+    let refused = rig.kernel.sessions.park(id).await;
+    assert!(refused.is_err(), "background work refuses the park");
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(21)).await;
+    tokio::time::resume();
+    let (second_try, release_second) = rig.kernel.sessions.checkpoint_retry_pause().arm(id);
+    sink.send(fleet_harness::HarnessEvent::Exited { error: None })
+        .await
+        .unwrap();
+    let second = tokio::time::timeout(WAIT, second_try).await;
+    let _ = release_second.send(());
+    assert!(second.is_ok(), "the refused close lowered the inline tries");
+}
+
+// A live Claude session whose bound marker proof fails transiently, and a store connection.
+async fn claude_session_with_a_failing_marker_proof(
+    rig: &Rig,
+) -> (rusqlite::Connection, SessionId) {
+    let (sqlite, source) = bound_marker_source(rig).await;
+    let id = rig.create().await.id;
+    rig.queue(id, CLAUDE, None, false).await.unwrap();
+    rig.turn(id, "use the outgoing harness").await.unwrap();
+    copy_marker_with_a_failing_proof(&sqlite, source, id);
+    (sqlite, id)
+}
+
+// Another session's failed reopen marker gives this process's marker binding.
+async fn bound_marker_source(rig: &Rig) -> (rusqlite::Connection, SessionId) {
+    rig.log.report_history_pid.store(true, Ordering::Release);
+    let sqlite = rusqlite::Connection::open(Paths::new(rig.home.path()).db).unwrap();
+    sqlite.busy_timeout(WAIT).unwrap();
+    let source = rig.create().await.id;
+    rig.queue(source, CLAUDE, None, false).await.unwrap();
+    rig.turn(source, "use the outgoing harness").await.unwrap();
+    rig.kernel.sessions.park(source).await.unwrap();
+    reject_reopen_marker(&sqlite);
+    rig.turn(source, "bind a failed marker").await.unwrap();
+    sqlite
+        .execute_batch("DROP TRIGGER reject_reopen_marker;")
+        .unwrap();
+    rig.log
+        .confirmed_history_exit
+        .store(true, Ordering::Release);
+    (sqlite, source)
+}
+
+// Copies the bound marker of `from` to `to`; each marker proof write then fails transiently.
+fn copy_marker_with_a_failing_proof(sqlite: &rusqlite::Connection, from: SessionId, to: SessionId) {
+    sqlite
+        .execute(
+            "CREATE TEMP TABLE marker AS SELECT * FROM session_history_pending \
+             WHERE session_id = ?1 AND turn_id IS NULL",
+            [from.as_bytes()],
+        )
+        .unwrap();
+    sqlite
+        .execute("UPDATE temp.marker SET session_id = ?1", [to.as_bytes()])
+        .unwrap();
+    sqlite.execute_batch("INSERT OR IGNORE INTO main.session_history_pending SELECT * FROM temp.marker; CREATE TRIGGER fail_marker_proof BEFORE UPDATE OF process_exited ON session_history_pending WHEN OLD.turn_id IS NULL BEGIN SELECT json('synthetic proof write failure'); END;").unwrap();
+}
+
+// Parks a session whose turnless exit proof is refused (or, when `transient`, fails until a
+// trigger is dropped); returns the pending dispatch turn after the park.
+async fn park_with_a_refused_turnless_exit_proof(
+    drop_before_exit: bool,
+    transient: bool,
+) -> Option<TurnId> {
     let rig = rig().await;
     rig.log.report_history_pid.store(true, Ordering::Release);
     let id = rig.create().await.id;
@@ -5235,22 +5386,38 @@ async fn park_with_a_refused_turnless_exit_proof(drop_before_exit: bool) -> Opti
     }
     let (result, ()) = tokio::join!(sessions.park(id), async {
         tokio::time::timeout(WAIT, waiting).await.unwrap().unwrap();
-        assert_eq!(
-            sqlite
-                .execute(
-                    "UPDATE session_history_pending SET process_start_time = zeroblob(8) \
+        if transient {
+            sqlite.execute_batch("CREATE TRIGGER fail_marker_proof BEFORE UPDATE OF process_exited ON session_history_pending WHEN OLD.turn_id IS NULL BEGIN SELECT json('synthetic proof write failure'); END;").unwrap();
+        } else {
+            assert_eq!(
+                sqlite
+                    .execute(
+                        "UPDATE session_history_pending SET process_start_time = zeroblob(8) \
              WHERE session_id = ?1 AND turn_id IS NULL AND process_pid IS NOT NULL",
-                    [id.as_bytes()],
-                )
-                .unwrap(),
-            1
-        );
+                        [id.as_bytes()],
+                    )
+                    .unwrap(),
+                1
+            );
+        }
         release.send(()).unwrap();
     });
     if !drop_before_exit {
         drop_end_trigger();
     }
-    assert!(!turnless_exit_proven(&rig.kernel.deps.store, id).await);
+    let proven = || turnless_exit_proven(&rig.kernel.deps.store, id);
+    assert!(!proven().await);
+    if transient {
+        sqlite
+            .execute_batch("DROP TRIGGER fail_marker_proof;")
+            .unwrap();
+        let settled = tokio::time::timeout(WAIT, async {
+            while !proven().await {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        });
+        assert!(settled.await.is_ok(), "the marker proof retry settles");
+    }
     assert_eq!(rig.get(id).await.state, SessionState::Parked);
     let pending = rig
         .kernel

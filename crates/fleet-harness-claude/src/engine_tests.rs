@@ -221,6 +221,7 @@ fn tag(e: &HarnessEvent) -> String {
         HarnessEvent::BackgroundWork { tasks, .. } => format!("background:{}", tasks.len()),
         HarnessEvent::AutomaticWithdrawn { at_open } => format!("withdrawn:{at_open}"),
         HarnessEvent::ModelFault { standing, .. } => format!("model_fault:{standing}"),
+        HarnessEvent::RetryHint { status } => format!("retry_hint:{status}"),
         HarnessEvent::SteerEcho { .. } => "steer_echo".into(),
         HarnessEvent::InputSettled { item, .. } => format!("settled:{}", item.is_some()),
         HarnessEvent::HistoryTurnClosed(_) => "history_turn_closed".into(),
@@ -1800,6 +1801,12 @@ async fn usage_limit_rejections_say_so_once_with_their_reset_time() {
             matches!(turn_ends(&evs).as_slice(), [TurnOutcome::Failed { .. }]),
             "{fixture}"
         );
+        if fixture == "auth_expired_429" {
+            assert!(
+                !evs.iter()
+                    .any(|event| matches!(event, HarnessEvent::RetryHint { .. }))
+            );
+        }
     }
 }
 
@@ -1818,6 +1825,13 @@ async fn a_bare_429_does_not_claim_an_account_or_rate_limit_kind() {
         [(Some(100), None, None)],
         "an HTTP status alone is not kind evidence"
     );
+    assert!(matches!(
+        evs.last_chunk::<2>(),
+        Some([
+            HarnessEvent::RetryHint { status: 429 },
+            HarnessEvent::Event(EventKind::TurnEnded { .. })
+        ])
+    ));
 }
 
 #[tokio::test(start_paused = true)]

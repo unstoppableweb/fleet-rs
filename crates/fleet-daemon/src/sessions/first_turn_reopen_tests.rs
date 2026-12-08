@@ -243,3 +243,58 @@ async fn a_retry_that_fails_to_open_keeps_the_session_and_announces_it() {
     );
     rig.kernel.shutdown().await;
 }
+
+/// The retry parks only the open it checked; a later session of the same id
+/// stays live.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_retry_parks_only_the_session_it_opened() {
+    let rig = Rig::new().await;
+    let id = Rig::create(Arc::clone(&rig.kernel), rig.workdir(), "first")
+        .await
+        .expect("create")
+        .id;
+    tokio::time::timeout(WAIT, async {
+        while rig.user_texts(id).await != ["first"] || rig.state(id).await != SessionState::Idle {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the initial prompt ran");
+    let sessions = &rig.kernel.sessions;
+    sessions.park(id).await.expect("park");
+    sessions.reopen_first_turn().arm(id);
+    let (gate, release) = sessions.close_pauses().observed.arm(id);
+    let ctx = RequestCtx::internal();
+    let send = sessions.send_turn(&ctx, id, TurnInput::text("never runs"));
+    let replace = async {
+        reached(gate).await;
+        sessions.stop(id).await.expect("stop");
+        sessions
+            .resume(&ctx, id, fleet_protocol::StopScope::Session)
+            .await
+            .expect("resume");
+        let later = sessions
+            .env
+            .index
+            .live(id)
+            .expect("the later session is live");
+        release.send(()).unwrap();
+        later
+    };
+    let (sent, later) = Box::pin(tokio::time::timeout(WAIT, async {
+        tokio::join!(send, replace)
+    }))
+    .await
+    .expect("the send did not finish");
+    assert!(
+        sessions
+            .env
+            .index
+            .live(id)
+            .is_some_and(|live| Arc::ptr_eq(&live, &later)),
+        "the later session stays live"
+    );
+    assert_eq!(rig.user_texts(id).await, ["first"], "nothing more ran");
+    assert!(sent.is_err(), "the first turn's error stands: {sent:?}");
+    rig.kernel.shutdown().await;
+}

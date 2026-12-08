@@ -363,6 +363,7 @@ async fn a_usage_stop_is_durable_even_when_automatic_retry_is_off() {
             resets_at: Some(resets_at),
             kind: UsageLimitKind::Unknown,
             endpoint: None,
+            short_retry: false,
         })
     );
 
