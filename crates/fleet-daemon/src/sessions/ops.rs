@@ -73,6 +73,7 @@ pub(super) struct FirstTurnSpec {
     pub(super) delivery: Option<super::hooks::PendingTurnClaim>,
     /// A scheduled send (see [`TurnPlan::scheduled`]).
     pub(super) scheduled: bool,
+    retry_busy: bool,
     pub(super) interactive_person: bool,
     reopen_history: Option<SourceHold>,
     /// Announce a refusal on the session (see `FirstTurn::announce_failure`).
@@ -103,6 +104,7 @@ impl From<FirstTurn> for FirstTurnSpec {
             riders: turn.riders,
             delivery: turn.delivery,
             scheduled: turn.scheduled,
+            retry_busy: turn.retry_busy,
             interactive_person: turn.interactive_person,
             reopen_history: None,
             announce_failure: turn.announce_failure,
@@ -921,6 +923,7 @@ impl Env {
             (input, None)
         };
         let copies = undo.and_then(InitialCopies::arm);
+        let retry_busy = plan.scheduled && options.is_none_or(|options| !options.steer);
         let sent = self
             .resume_and_start_inner(
                 claim,
@@ -928,7 +931,7 @@ impl Env {
                 (input, handoff_deferred, copies.clone()),
                 provenance,
                 request,
-                plan,
+                (plan, retry_busy),
             )
             .await;
         if let Some(copies) = copies {
@@ -944,7 +947,7 @@ impl Env {
         (input, handoff_deferred, initial_copies): (TurnInput, bool, Option<Arc<InitialCopies>>),
         provenance: Provenance,
         request: OpenRequest<'_>,
-        mut plan: TurnPlan,
+        (mut plan, retry_busy): (TurnPlan, bool),
     ) -> ServiceResult<TurnId> {
         let id = session.id;
         let applying = plan.hand_off
@@ -1087,6 +1090,7 @@ impl Env {
                     .map(|claim| super::hooks::PendingTurnClaim::new(claim, request.caller.clone()))
             }),
             scheduled: plan.scheduled,
+            retry_busy,
             interactive_person: plan.interactive_person,
             reopen_history,
             announce_failure: false,
@@ -1674,6 +1678,7 @@ impl Env {
                 announce_failure: f.announce_failure,
                 confirm_startup_effort: f.confirm_startup_effort,
                 scheduled: f.scheduled,
+                retry_busy: f.retry_busy,
                 interactive_person: f.interactive_person,
             }),
             on_failure: OnFailure::Repark,

@@ -5886,6 +5886,56 @@ async fn a_harness_busy_refusal_puts_the_send_back_to_pending() {
     kernel.shutdown().await;
 }
 
+// A harness that refuses a cold start as busy puts the send back to pending.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cold_start_refused_as_busy_puts_the_send_back_to_pending() {
+    let (home, cwd) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let clock = ManualClock::new(T0);
+    let kernel = open(home.path(), Arc::clone(&clock)).await;
+    let mut req = CreateSession {
+        mcp_servers: None,
+        harness: HarnessRef::new(HarnessKind::Fake),
+        worktree: None,
+        cwd: Some(cwd.path().to_owned()),
+        model: None,
+        reasoning_effort: None,
+        speed: None,
+        permission_mode: Some(PermissionMode::Ask),
+        endpoint: None,
+        title: None,
+        no_endpoint: false,
+        plugins: None,
+        disabled_skills: Vec::new(),
+        initial_prompt: None,
+    };
+    req.harness.agent = Some("fake:busy_implement=1".into());
+    let target = kernel
+        .sessions
+        .create(&RequestCtx::internal(), req)
+        .await
+        .expect("create")
+        .id;
+    kernel.sessions.park(target).await.unwrap();
+    let send = schedule(
+        &kernel,
+        target,
+        fleet_core::plan::IMPLEMENT_PROMPT,
+        SendOptions::default(),
+        Timestamp(T0.0 + 60_000),
+    )
+    .await;
+    clock.advance(2 * MINUTE);
+    let back = wait_for("the reservation and its outcome", || async {
+        let current = kernel.scheduled.get(send.id).await.unwrap();
+        (current.revision >= send.revision + 2 && current.state != ScheduledState::Sending)
+            .then_some(current)
+    })
+    .await;
+    assert_eq!(back.state, ScheduledState::Pending, "{back:?}");
+    assert_eq!(back.turn, None);
+    kernel.shutdown().await;
+}
+
 // The session of the endpoint's probe candidate is deleted: the other usage
 // retry on that endpoint becomes the candidate and is sent.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

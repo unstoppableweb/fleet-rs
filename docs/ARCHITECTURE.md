@@ -1413,11 +1413,12 @@ daemon restart without a persisted counter or deleted-child records.
     other), is settling (starting, resuming or closing: every send waits,
     steers too), or is running a turn (only a send that does not steer
     waits; a steer goes into the running turn). `SessionManager::activity` is
-    the index read behind this. A waiting send looks again every second for
-    up to 2 min, then fires anyway (a still-settling session refuses it
-    `conflict`); one held by a running turn looks again every 5 s with no
-    limit, so it is sent when the turn ends. A failed send an agent made
-    posts one `scheduled_send_failed` notice to the session that made it
+    the index read behind this. Fleet checks a settling session every second
+    until the settling deadline. Fleet then attempts delivery. A session that is
+    still settling can refuse the send with `conflict`. For a send that does not
+    steer, Fleet checks a running turn every 5 s with no limit. Fleet sends when
+    the turn ends. A failed send an agent made posts one `scheduled_send_failed`
+    notice to the session that made it
     (`ScheduledCreator::Session.notify`, the caller's attributed session,
     never an authority; none when fleet does not know it; best effort, so a
     stop right after the failure can lose it). A record whose session row

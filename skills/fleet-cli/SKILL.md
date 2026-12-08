@@ -543,13 +543,14 @@ due time through the same path as `fleet session send`: a parked session is resu
 Each send has an id (`sch_...`) and a state: `pending` (waiting), `sending` (being sent
 now), then `sent` (with its `turn`), `failed` (with `error.code`, for example
 `state_mismatch` when `--if-state` did not match), `outcome_unknown` or `cancelled`. A send that came due
-while fleetd was down is sent once, when it starts. A send due while its session is starting
-or resuming, or is getting another scheduled send, waits up to 2 minutes for that; while the
-session runs a turn, a send without `--steer` waits until the turn ends, with no limit (also
-when the turn starts just before delivery, or the harness is still busy), and a `--steer` send goes into the running turn.
-It then checks `--if-state` against the state it is delivered in (it fails `conflict` if the
-session is still starting). A send whose session is deleted at any time fails `not_found`. When a send that
-an agent made ends `failed`, fleet posts one `scheduled_send_failed` notice with the send id and
+while fleetd was down is sent once, when it starts. Fleet waits for the session to start,
+resume, or complete another scheduled send, up to the settling deadline. Without `--steer`,
+Fleet waits until the running turn ends, with no limit. Fleet retries a send without
+`--steer` if the harness refuses it as busy. With `--steer`, the send joins the running turn. Fleet checks
+`--if-state` at delivery. The send fails `conflict` if the session is still starting.
+A send whose session is deleted fails `not_found`, unless its outcome is already known.
+Deletion removes the stored record but does not change a `sent` or `outcome_unknown` outcome.
+When a send that an agent made ends `failed`, fleet posts one `scheduled_send_failed` notice with the send id and
 the error code to the session that made it, if fleet knows that session. A send that fleetd's shutdown cut off before anything reached the session goes back to
 `pending` and is sent once at the next start. One that was being sent when fleetd stopped
 (it may have reached the session) is marked `outcome_unknown` rather than sent twice.
