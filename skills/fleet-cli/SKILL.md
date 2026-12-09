@@ -1452,6 +1452,7 @@ fleet harnesses set claude --setting-sources default         # forget the choice
   stopped at limit: <limit>`; an error the harness reported mid-turn is `error: <message>`
   (`error (<code>): ...`). In `--json` they are items with `body.type` `turn_end` (with
   `outcome`, `message`, `retryable`) or `notice`. A completed turn leaves no line.
+  For eligible Codex stream disconnects, transcript JSON shows `retryable: true` and wait output marks the failure retryable; Fleet does not resend the turn.
   Codex todo updates include the provider's explanation when present; they are not
   proposed plans.
 - `fleet session attach <ses> [--tail N]` prints the last N items (default 50, max 500)

@@ -557,7 +557,10 @@ impl TurnError {
                     | "responseTooManyFailedAttempts"
                     | "flexUnavailable"
             )
-        )
+        ) || (matches!(self.info_name(), None | Some("other"))
+            && self
+                .message
+                .starts_with("stream disconnected before completion"))
     }
 
     /// Message plus detail for display.
@@ -863,6 +866,8 @@ mod tests {
 
     #[test]
     fn responses_ignore_unknown_fields() {
+        use crate::protocol::notifications::{Notification, decode};
+
         let r: ThreadOpenResponse = serde_json::from_value(json!({
             "thread": {"id": "t1", "modelProvider": "openai", "brandNew": 1, "turns": []},
             "model": "m", "sandbox": {"type": "readOnly"}
@@ -873,6 +878,14 @@ mod tests {
             serde_json::from_value(json!({"turn": {"id": "u", "status": "weird", "items": []}}))
                 .unwrap();
         assert_eq!(t.turn.status, TurnStatus::Other);
+
+        let params = format!(
+            r#"{{"turn":{{"id":"u","status":"failed","durationMs":"{}"}}}}"#,
+            "x".repeat(256 * 1024)
+        );
+        let raw = serde_json::from_str(&params).unwrap();
+        assert!(matches!(decode("turn/completed", Some(raw)).unwrap(),
+            Notification::TurnCompleted(turn) if turn.id == "u" && turn.status == TurnStatus::Failed));
     }
 
     #[test]
@@ -911,6 +924,11 @@ mod tests {
             serde_json::from_value(json!({"message": "x", "codexErrorInfo": "usageLimitExceeded"}))
                 .unwrap();
         assert!(!e.retryable());
+        let error: TurnError = serde_json::from_value(json!({
+            "message": "stream disconnected before completion: stream closed before response.completed"
+        }))
+        .unwrap();
+        assert!(error.retryable());
     }
 
     /// Every field we send exists in the pinned (stable) schema, so a codex
