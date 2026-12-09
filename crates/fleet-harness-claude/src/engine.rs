@@ -45,7 +45,7 @@ use fleet_harness::{
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{Semaphore, mpsc, oneshot, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -144,6 +144,7 @@ enum Out {
 struct ManagedMcpLine {
     id: String,
     shared: Arc<Shared>,
+    _slot: OwnedSemaphorePermit,
 }
 
 impl Drop for ManagedMcpLine {
@@ -423,6 +424,7 @@ where
         cmd_open: true,
         tracker: TaskTracker::new(),
         managed,
+        managed_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_TOOL_CALLS + 1)),
         managed_notifications: None,
         token: CancellationToken::new(),
         ctx,
@@ -569,6 +571,7 @@ struct Actor<R> {
     cmd_open: bool,
     tracker: TaskTracker,
     managed: Option<Arc<ManagedMcp>>,
+    managed_slots: Arc<Semaphore>,
     managed_notifications: Option<mpsc::Receiver<ManagedMcpNotification>>,
     token: CancellationToken,
     ctx: Arc<TaskCtx>,
@@ -2533,15 +2536,17 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
         };
         let cancellation =
             message.get("id").is_none() && message["method"] == "notifications/cancelled";
-        if !cancellation && sender.capacity() <= 1 {
+        if !cancellation && (sender.capacity() <= 1 || self.managed_slots.available_permits() <= 1)
+        {
             return false;
         }
+        let Ok(slot) = Arc::clone(&self.managed_slots).try_acquire_owned() else {
+            return false;
+        };
         let cancel = admission.child_token();
         {
             let mut inflight = self.shared.inflight.lock();
-            if inflight.contains_key(id)
-                || inflight.len() >= MAX_CONCURRENT_TOOL_CALLS + usize::from(cancellation)
-            {
+            if inflight.contains_key(id) {
                 return false;
             }
             inflight.insert(id.to_owned(), cancel.clone());
@@ -2549,6 +2554,7 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
         let guard = ManagedMcpLine {
             id: id.to_owned(),
             shared: Arc::clone(&self.shared),
+            _slot: slot,
         };
         let inner_id = message.get("id").cloned();
         let (reply, receive) = oneshot::channel();

@@ -10323,11 +10323,14 @@ the project defaults and per-session selection. `fleet project plugins` and
 `fleet session plugins` patch them with `--enable-mcp` and `--disable-mcp`;
 `fleet session new --mcp-server` supplies an independent session override, and
 without it the project default applies. Fleet configures Claude's managed servers separately from plugin MCP servers.
+At a Claude turn boundary, a change to the managed fingerprint revokes the entire managed admission until Fleet restarts the session.
+If Fleet cannot read the stored selection at a Claude turn boundary, it refuses the turn and returns a restart notice.
 Fleet starts each admitted managed stdio server with a minimal safe environment and that server's configured assignments.
-A managed stdio request fails at the 60-second deadline without stopping a responsive server.
+Fleet checks a 60-second deadline for managed stdio calls. An outstanding pipe write can delay completion for that admission until the write's own timeout, which closes that connection. No other session or server is touched.
 The Claude help probe and sessions that do not select a server keep their existing environment inheritance.
 A process running as the same user may be able to read a server process's environment.
 A successful orderly close confirms that the managed server exited. Fleet returns an error if it cannot confirm exit.
+After the daemon restarts, Fleet does not remember an unconfirmed managed server exit.
 After a hard daemon crash, a server that ignores stdin EOF may survive; the orphan registry reports survivors and does not signal saved PIDs.
 For Codex and ACP, the actor appends managed specs to plugin MCP specs at open and at the next-turn boundary. Stdio values
 reach the child environment, while HTTP `none`, bearer and other static headers

@@ -396,6 +396,25 @@ fn rig(opts: RigOptions) -> Rig {
 
 #[tokio::test]
 async fn managed_dispatch_replies_to_rejections_and_cancels_at_capacity() {
+    use tokio::sync::Notify;
+
+    #[derive(Default)]
+    struct HeldTool {
+        entered: Notify,
+        release: Notify,
+    }
+    #[async_trait]
+    impl ToolHost for HeldTool {
+        fn tools(&self) -> Vec<ToolDef> {
+            Vec::new()
+        }
+        async fn call(&self, _: fleet_harness::ToolCallCtx, _: &str, _: Value) -> ToolOutput {
+            self.entered.notify_one();
+            self.release.notified().await;
+            ToolOutput::ok("held")
+        }
+    }
+    let builtin = Arc::new(HeldTool::default());
     let (sender, mut requests) = mpsc::channel(17);
     let managed = Arc::new(ManagedMcp {
         servers: vec![("managed".into(), sender)],
@@ -404,6 +423,7 @@ async fn managed_dispatch_replies_to_rejections_and_cancels_at_capacity() {
     });
     let mut rig = rig(RigOptions {
         managed: Some(managed.clone()),
+        tools: Some(builtin.clone()),
         ..RigOptions::default()
     });
     let cli = &mut rig.cli;
@@ -423,11 +443,17 @@ async fn managed_dispatch_replies_to_rejections_and_cancels_at_capacity() {
         cli.send(&ask(&id.to_string(), call.clone())).await;
     }
     cli.send(&ask("extra", call.clone())).await;
+    let tool = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"held"}});
+    cli.send(&frame("builtin", "fleet", tool)).await;
+    tokio::time::timeout(T, builtin.entered.notified())
+        .await
+        .unwrap();
+    cli.send(&ask("builtin", call.clone())).await;
     let cancel =
         json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}});
     cli.send(&ask("cancel", cancel.clone())).await;
     cli.send(&frame("barrier", "unknown", call.clone())).await;
-    for id in ["oversized", "0", "extra"] {
+    for id in ["oversized", "0", "extra", "builtin"] {
         let response = cli.recv().await["response"].take();
         assert_eq!(response["request_id"], id);
         assert_eq!(response["error"], MANAGED_STDIO_UNAVAILABLE);
@@ -445,6 +471,8 @@ async fn managed_dispatch_replies_to_rejections_and_cancels_at_capacity() {
     let closed = cli.recv().await;
     assert_eq!(closed["response"]["request_id"], "closed");
     assert_eq!(closed["response"]["error"], MANAGED_STDIO_UNAVAILABLE);
+    builtin.release.notify_one();
+    assert_eq!(cli.recv().await["response"]["request_id"], "builtin");
 }
 
 #[tokio::test]
