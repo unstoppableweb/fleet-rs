@@ -7559,13 +7559,13 @@ async fn model_choice_lifecycle_reaffirm_parks_only_the_checked_generation() {
     // A reaffirmation parks only the session generation it checked.
     let (reached, release) = sessions.close_pauses().observed.arm(id);
     let reaffirm = Box::pin(rig.kernel.handle(&ctx, request()));
-    let replace = async {
+    let replace = Box::pin(async {
         reached.await.unwrap();
         rig.kernel.handle(&ctx, request()).await.unwrap();
         sessions.resume(&ctx, id, StopScope::Session).await.unwrap();
         assert!(sessions.is_live(id), "the later session is live");
         release.send(()).unwrap();
-    };
+    });
     let (result, ()) = tokio::time::timeout(WAIT, async { tokio::join!(reaffirm, replace) })
         .await
         .expect("the reaffirmation did not finish");
