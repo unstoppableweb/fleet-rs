@@ -1397,6 +1397,7 @@ mod decision_tests {
 
     /// A record whose pid is now fleetd's own is gone (it cannot be fleetd
     /// itself); one whose group is fleetd's own proves nothing.
+    #[cfg(unix)]
     #[test]
     fn a_record_with_fleetds_own_pid_is_gone_and_its_own_group_is_unknown() {
         let dir = tempfile::tempdir().expect("tempdir");

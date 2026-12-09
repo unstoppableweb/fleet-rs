@@ -33,6 +33,7 @@ async fn pair() -> (Client, Fake<DuplexStream>) {
     pair_with(Script::default(), options).await
 }
 
+#[cfg(unix)]
 async fn connect_session_only(
     script: Script,
     options: ConnectOptions,
@@ -129,6 +130,7 @@ async fn session_credential_adds_a_verifiable_session_proof() {
     assert!(session_proof.proof.verify(&secret, &fake.nonce));
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn session_only_connect_works_without_a_token_file() {
     let session = SessionId::new();
@@ -152,6 +154,7 @@ async fn session_only_connect_works_without_a_token_file() {
     assert!(proof.proof.verify(&secret, &fake.nonce));
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn session_only_rejection_explains_credential_mode() {
     let options = ConnectOptions {
@@ -171,6 +174,7 @@ async fn session_only_rejection_explains_credential_mode() {
     assert!(fake.is_err());
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn connect_or_spawn_does_not_spawn_when_session_home_matches() {
     session_home_spawn_policy("same").await;
@@ -200,6 +204,7 @@ async fn session_home_spawn_policy(mode: &str) {
     let directory = tempfile::tempdir().unwrap();
     let session_home = directory.path().join("session-home");
     let target_home = match mode {
+        #[cfg(unix)]
         "same" => {
             let alias = directory.path().join("session-home-alias");
             std::fs::create_dir_all(&session_home).unwrap();

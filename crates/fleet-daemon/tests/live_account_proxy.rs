@@ -4,6 +4,7 @@
 //! Claude 429 to check rate-limit observation. This proves the base-URL swap,
 //! affinity headers, held-back harness headers, attribution capture and the
 //! 429 observer without a provider account or tokens.
+#![cfg(unix)]
 //!
 //! ```text
 //! FLEET_LIVE_TESTS=1 cargo test -p fleet-daemon --features live --test live_account_proxy -- --ignored --nocapture

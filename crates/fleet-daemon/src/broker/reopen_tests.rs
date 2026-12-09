@@ -3186,6 +3186,7 @@ async fn peer_wake_holds_mail_after_saved_speed_refusal() {
     .unwrap();
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn chosen_model_peer_wake_holds_mail_after_build_refusal() {
     use fleet_core::model::ModelHold;

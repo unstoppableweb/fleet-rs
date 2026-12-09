@@ -1122,6 +1122,7 @@ mod tests {
         assert!(driver.agents()[0].unavailable_reason.is_some());
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn default_antigravity_home_must_be_a_real_utf8_directory() {
         use fleet_core::model::HarnessKind;
@@ -1205,6 +1206,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn antigravity_spawn_with_the_real_build_guard_excludes_forbidden_environment() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -1282,6 +1284,7 @@ esac
         assert_eq!(actual, expected);
     }
 
+    #[cfg(unix)]
     #[test]
     fn antigravity_gemini_settings_are_only_in_the_routed_home() {
         let cfg = parse(
@@ -1313,6 +1316,7 @@ esac
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn antigravity_routed_settings_refuse_a_symlink() {
         let home = tempfile::tempdir().unwrap();
@@ -1627,6 +1631,7 @@ esac
         assert!(resolves(Path::new("/bin/sh")));
     }
 
+    #[cfg(unix)]
     #[test]
     fn bare_default_names_try_path_then_fixed_dirs_in_order_and_need_execute() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -1686,6 +1691,7 @@ esac
 
     /// Gate re-check item 5: the home is checked before anything below it
     /// is created: a group-writable home is refused and left untouched.
+    #[cfg(unix)]
     #[test]
     fn agy_home_refuses_a_group_writable_home_before_creating() {
         use std::os::unix::fs::PermissionsExt as _;

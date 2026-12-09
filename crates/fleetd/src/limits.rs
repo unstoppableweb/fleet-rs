@@ -74,7 +74,7 @@ pub(crate) fn raise_nofile(_cap: u64) -> Nofile {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(unix, test))]
 mod tests {
     use super::*;
 

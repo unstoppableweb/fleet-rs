@@ -75,22 +75,16 @@ impl Namespace {
     ) -> Result<Identity> {
         unsupported()
     }
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "compile-only stub matching the Unix Namespace API"
-        )
+    #[expect(
+        dead_code,
+        reason = "compile-only stub matching the Unix Namespace API"
     )]
     pub(super) fn create(&self, _: &str, _: &LiveFiles) -> Result<(File, Identity)> {
         unsupported()
     }
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "compile-only stub matching the Unix Namespace API"
-        )
+    #[expect(
+        dead_code,
+        reason = "compile-only stub matching the Unix Namespace API"
     )]
     pub(super) fn rename(&self, _: &str, _: &str, _: Identity, _: &LiveFiles) -> Result<()> {
         unsupported()

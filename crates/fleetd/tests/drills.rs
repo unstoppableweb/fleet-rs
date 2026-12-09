@@ -7,6 +7,7 @@
 //! running, no session stuck "live", no delegation stuck "running", nothing
 //! held that blocks the next action, and clients are told what to do.
 
+#![cfg(unix)]
 #![expect(
     clippy::unwrap_used,
     clippy::expect_used,

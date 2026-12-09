@@ -99,5 +99,5 @@ pub use env::spawn_env_for_test;
 pub use plugin_dir::{checked_fleet_home, private_level};
 pub use session::AcpSession;
 
-#[cfg(test)]
+#[cfg(all(unix, test))]
 use ::tempfile as test_tempdir;

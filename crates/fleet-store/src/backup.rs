@@ -6,7 +6,7 @@
 //! and exclude live files. Unsupported identity operations fail closed.
 
 use std::fs::{self, Metadata};
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -348,15 +348,14 @@ fn parent(path: &Path) -> &Path {
         .unwrap_or(Path::new("."))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn sync_parent(path: &Path) -> io::Result<()> {
     File::open(parent(path))?.sync_all()
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn options() -> io::Result<OpenOptions> {
     let mut options = OpenOptions::new();
-    #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
         options.mode(0o600).custom_flags(
@@ -367,7 +366,7 @@ fn options() -> io::Result<OpenOptions> {
     Ok(options)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn regular_identity(path: &Path) -> io::Result<Option<Identity>> {
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_file() => {
@@ -397,7 +396,7 @@ struct LiveFiles {
 
 impl LiveFiles {
     #[cfg_attr(
-        all(not(unix), not(test)),
+        not(unix),
         expect(
             dead_code,
             reason = "live-file pinning is only invoked on Unix while non-Unix backup namespaces fail closed"
@@ -448,7 +447,7 @@ impl LiveFiles {
         Ok(false)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn unlink(&self, path: &Path, identity: Identity) -> io::Result<()> {
         if self.protects(identity)? {
             return Ok(());
@@ -466,7 +465,7 @@ impl LiveFiles {
 /// Local interruption hooks also exercise production ordering without globals.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[cfg_attr(
-    all(not(unix), not(test)),
+    not(unix),
     expect(
         dead_code,
         reason = "namespace boundary variants are only constructed on Unix"

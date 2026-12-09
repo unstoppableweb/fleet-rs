@@ -62,7 +62,7 @@ pub(super) static LOCK: parking_lot::RwLock<()> = parking_lot::RwLock::new(());
 // size. OAuth entries contain access/refresh JWTs and validated discovery
 // metadata; each upstream response is capped at 256 KiB, and their aggregate
 // stays bounded.
-#[cfg(any(unix, test))]
+#[cfg(unix)]
 fn entry_limit(id: &str) -> usize {
     super::sealed::sealed_len(super::sealed::plaintext_limit(id))
 }

@@ -3,6 +3,7 @@
 
 use crate::common;
 
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
@@ -74,6 +75,7 @@ fn refs(mirror: &Path) -> Result<Vec<String>> {
 }
 
 /// A file under `objects/` (a pack or a loose object).
+#[cfg(unix)]
 fn first_object_file(objects: &Path) -> Result<PathBuf> {
     for entry in std::fs::read_dir(objects)? {
         let path = entry?.path();
@@ -148,14 +150,17 @@ async fn a_seeded_mirror_looks_like_a_cloned_one_and_fetches_from_the_url() -> R
     );
 
     // No download: the object files are the seed's own, hard-linked.
-    let object = first_object_file(&w.seed.join(".git").join("objects"))?;
-    let rel = object.strip_prefix(w.seed.join(".git"))?;
-    let linked = std::fs::metadata(w.mirror.join(rel))?;
-    let original = std::fs::metadata(&object)?;
-    assert_eq!(
-        (linked.dev(), linked.ino()),
-        (original.dev(), original.ino())
-    );
+    #[cfg(unix)]
+    {
+        let object = first_object_file(&w.seed.join(".git").join("objects"))?;
+        let rel = object.strip_prefix(w.seed.join(".git"))?;
+        let linked = std::fs::metadata(w.mirror.join(rel))?;
+        let original = std::fs::metadata(&object)?;
+        assert_eq!(
+            (linked.dev(), linked.ino()),
+            (original.dev(), original.ino())
+        );
+    }
 
     // Behind by the commit the upstream made after the seed was cloned; one
     // fetch from the URL brings it up to date.

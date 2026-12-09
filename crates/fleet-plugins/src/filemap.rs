@@ -438,6 +438,7 @@ mod tests {
     /// N4: a source entry is opened without following a link and checked
     /// on the opened handle, so a swapped entry (a symlink, a fifo) is never
     /// followed or read.
+    #[cfg(unix)]
     #[test]
     fn swapped_entries_are_never_followed_or_read() {
         let dir = tempfile::tempdir().unwrap();

@@ -1,6 +1,7 @@
 //! Cargo runs test binaries in sequence. Keep the churn latency test in its
 //! own binary so other CLI tests cannot launch competing daemons and children.
 
+#![cfg(unix)]
 #![expect(
     clippy::unwrap_used,
     clippy::expect_used,

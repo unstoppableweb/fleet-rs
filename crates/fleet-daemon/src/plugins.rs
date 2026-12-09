@@ -2505,6 +2505,7 @@ mod tests {
 
     /// Gate item 3: a symlink at any component of a git sub-directory, or a
     /// local plugin folder that is a symlink, is refused.
+    #[cfg(unix)]
     #[tokio::test]
     async fn plugin_sources_are_read_without_following_symlinks() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2529,6 +2530,7 @@ mod tests {
     /// Gate re-check item 2: marketplace discovery never follows a symlink
     /// (at `plugins/`, a candidate, a marker, or any component of a listed
     /// `source`), and caps the `marketplace.json` read.
+    #[cfg(unix)]
     #[test]
     fn marketplace_candidates_never_follow_symlinks() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2579,6 +2581,7 @@ mod tests {
     }
 
     /// A FIFO handle stays a FIFO after the path names a regular file.
+    #[cfg(unix)]
     #[test]
     fn marketplace_json_checks_the_opened_handle() {
         use rustix::fs::{CWD, Mode, OFlags, openat};
