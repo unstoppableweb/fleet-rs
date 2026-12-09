@@ -392,7 +392,10 @@ struct UnassignedFrame {
 
 impl UnassignedTurn {
     fn completion(self) -> Option<TurnCompletion> {
-        self.completion
+        self.completion.map(|mut completion| {
+            completion.0.id = self.native;
+            completion
+        })
     }
 }
 
@@ -411,8 +414,13 @@ fn turn_completion(mut info: TurnInfo, buffered: bool) -> TurnCompletion {
         .split_ascii_whitespace();
     let name = code.and_then(|code| names.find(|known| *known == code));
     let name = name.unwrap_or("unknown");
-    let details = error.and_then(|err| err.additional_details.as_deref());
-    let stream_closed = details == Some("stream closed before response.completed");
+    let reason = "stream closed before response.completed";
+    let stream_closed = error.is_some_and(|err| {
+        let message = err.message.as_str();
+        let prefix = "stream disconnected before completion: ";
+        err.additional_details.as_deref() == Some(reason)
+            || message.strip_prefix(prefix).unwrap_or(message) == reason
+    });
     let retryable = error.is_some_and(crate::protocol::requests::TurnError::retryable);
     (info, name, status, stream_closed, retryable)
 }
@@ -581,15 +589,13 @@ impl Engine {
         out: &mut Vec<EventKind>,
         actions: &mut Vec<Action>,
     ) -> bool {
-        let note = match decode_notification(method, params) {
-            Ok(note) => note,
-            Err(err) => {
-                // Report each malformed method once per session.
-                if self.warned.insert(method.to_owned()) {
-                    out.push(notice(Severity::Warning, "decode_error", err.to_string()));
-                }
-                return false;
+        let Ok(note) = decode_notification(method, params) else {
+            // Report each malformed method once per session.
+            if self.warned.insert(method.to_owned()) {
+                let message = "Invalid params".to_owned();
+                out.push(notice(Severity::Warning, "decode_error", message));
             }
+            return false;
         };
         // Proof first, before the frame is routed to a turn: a turn that
         // ended before its start reply drops its frames, not its proof.
@@ -1260,12 +1266,14 @@ impl Engine {
     fn remember_unassigned(
         &mut self,
         native: &str,
-        completion: Option<TurnCompletion>,
+        completion: Option<TurnInfo>,
         out: &mut Vec<EventKind>,
     ) {
-        if let Some(turn) = self.unassigned_turn(native, out) {
-            turn.started |= completion.is_none() && turn.completion.is_none();
-            turn.completion = turn.completion.take().or(completion);
+        if let Some(turn) = self.unassigned_turn(native, out)
+            && turn.completion.is_none()
+        {
+            turn.started |= completion.is_none();
+            turn.completion = completion.map(|info| turn_completion(info, true));
         }
     }
 
@@ -1488,7 +1496,7 @@ impl Engine {
             .and_then(|t| t.codex.clone())
     }
 
-    fn turn_completed(&mut self, info: TurnInfo, out: &mut Vec<EventKind>) {
+    fn turn_completed(&mut self, mut info: TurnInfo, out: &mut Vec<EventKind>) {
         let mut st = self.shared.lock();
         if let Some(fleet) = self.ended_prompts.iter().find_map(|(fleet, native)| {
             (native.as_deref() == Some(info.id.as_str())).then_some(*fleet)
@@ -1530,8 +1538,8 @@ impl Engine {
             tracing::debug!(turn = %info.id, "turn/completed has no matching active turn");
             drop(st);
             if retain {
-                let native = info.id.clone();
-                self.remember_unassigned(&native, Some(turn_completion(info, true)), out);
+                let native = std::mem::take(&mut info.id);
+                self.remember_unassigned(&native, Some(info), out);
             }
             return;
         }

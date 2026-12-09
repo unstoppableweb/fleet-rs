@@ -1250,6 +1250,50 @@ fn failed_completion_preserves_retryability_in_either_order() {
 }
 
 #[test]
+fn usage_limit_completion_notifies_once_in_either_order() {
+    let completion = json!({"method": "turn/completed", "params": {"threadId": "th-1", "turn": {
+        "id": "native-turn", "status": "failed",
+        "error": {"message": "usage limit reached", "codexErrorInfo": "usageLimitExceeded"}
+    }}});
+    let check = |replay: &Replay, expected| {
+        let limits: Vec<_> = replay
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                EventKind::Notice { notice } if notice.code == "rate_limited" => {
+                    Some(notice.limit.as_ref().and_then(|limit| limit.kind))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(limits, vec![Some(UsageLimitKind::Account); expected]);
+        let ends: Vec<_> = replay
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                EventKind::TurnEnded { turn, .. } => Some(*turn),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ends, vec![replay.fleet_turn; expected]);
+    };
+    for early in [true, false] {
+        let mut replay = Replay::new(true, &[]);
+        if early {
+            replay.feed(&completion);
+            check(&replay, 0);
+        }
+        replay.accept_turn(replay.fleet_turn, "native-turn");
+        if !early {
+            replay.feed(&completion);
+        }
+        check(&replay, 1);
+        replay.feed(&completion);
+        check(&replay, 1);
+    }
+}
+
+#[test]
 fn a_usage_limit_failure_names_the_full_window_and_its_reset_after_a_sparse_update() {
     // The connection merges the account's windows: a full snapshot, then a
     // sparse update that leaves the full 5-hour window out.

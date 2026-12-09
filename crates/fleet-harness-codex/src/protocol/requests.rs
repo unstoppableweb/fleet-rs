@@ -472,6 +472,7 @@ pub struct TurnInfo {
     /// Failure detail.
     #[serde(default)]
     pub error: Option<TurnError>,
+    #[serde(default, deserialize_with = "turn_duration_ms")]
     pub(crate) duration_ms: Option<i64>,
     #[serde(
         default,
@@ -479,6 +480,11 @@ pub struct TurnInfo {
         deserialize_with = "unrepresented_turn_items"
     )]
     pub(crate) has_items: bool,
+}
+
+fn turn_duration_ms<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<i64>, D::Error> {
+    let raw = Box::<serde_json::value::RawValue>::deserialize(input)?;
+    Ok(raw.get().parse().ok())
 }
 
 fn unrepresented_turn_items<'de, D: serde::Deserializer<'de>>(input: D) -> Result<bool, D::Error> {
@@ -873,10 +879,12 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(r.thread.id, "t1");
-        let t: TurnStartResponse =
-            serde_json::from_value(json!({"turn": {"id": "u", "status": "weird", "items": []}}))
-                .unwrap();
+        let t: TurnStartResponse = serde_json::from_value(json!({
+            "turn": {"id": "u", "status": "weird", "items": [], "durationMs": "unavailable"}
+        }))
+        .unwrap();
         assert_eq!(t.turn.status, TurnStatus::Other);
+        assert_eq!(t.turn.duration_ms, None);
     }
 
     #[test]
