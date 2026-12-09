@@ -410,11 +410,20 @@ async fn recurring_restart_never_replays_a_reserved_or_accepted_turn() {
             .unwrap();
     }
     let pending = recurring(&kernel, target, "not dispatched before shutdown").await;
+    let control = request_schedule(
+        &kernel,
+        &RequestCtx::internal(),
+        receipt_target,
+        "overdue control",
+        Timestamp(T0.0 + 90_000),
+    )
+    .await;
     kernel.shutdown().await;
     drop(kernel);
     clock.advance(31 * 24 * 60 * MINUTE + Duration::from_secs(9));
     let kernel = open_unstarted(home.path(), Arc::clone(&clock)).await;
     let next_due = Timestamp(clock.now().0 + 51_000);
+    let receipt_turn = rows[1].1;
     for (id, turn, accepted) in rows {
         let (next, last) = occurrence(&kernel, id).await;
         assert_eq!(next.due_at, next_due);
@@ -423,9 +432,6 @@ async fn recurring_restart_never_replays_a_reserved_or_accepted_turn() {
             if accepted { "sent" } else { "outcome_unknown" }
         );
         assert_eq!(last["turn"], serde_json::to_value(turn).unwrap());
-        if accepted {
-            assert_eq!(turns_started(&kernel, receipt_target).await, [turn]);
-        }
     }
     kernel.start_scheduled_sends();
     let (next, last) = occurrence(&kernel, pending.id).await;
@@ -433,6 +439,13 @@ async fn recurring_restart_never_replays_a_reserved_or_accepted_turn() {
     let turn = serde_json::from_value(last["turn"].clone()).unwrap();
     crate::wait::turn_ended(&kernel, target, turn).await;
     assert_eq!(turns_started(&kernel, target).await, [turn]);
+    let control = final_record(&kernel, control.id).await;
+    let control_turn = control.turn.unwrap();
+    assert_eq!(control.state, ScheduledState::Sent);
+    crate::wait::turn_ended(&kernel, receipt_target, control_turn).await;
+    let turns = turns_started(&kernel, receipt_target).await;
+    assert_eq!(turns.len(), 2);
+    assert!(turns.contains(&receipt_turn) && turns.contains(&control_turn));
     kernel.shutdown().await;
 }
 

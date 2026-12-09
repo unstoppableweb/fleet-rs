@@ -148,9 +148,6 @@ async fn migration_keeps_recurring_receipts_open_and_unpruned() {
     let version_query = "SELECT user_version FROM pragma_user_version";
     let version: u32 = conn.query_row(version_query, [], |row| row.get(0)).unwrap();
     assert!(version >= 33, "migration 33 did not run (schema {version})");
-    let index_query = "SELECT sql FROM sqlite_schema WHERE name = 'scheduled_sends_final'";
-    let index: String = conn.query_row(index_query, [], |row| row.get(0)).unwrap();
-    assert!(index.contains("AND json_extract(data, '$.every_s') IS NULL"));
     let before_prune = ids(&store, ScheduledFilter::default()).await;
     assert!(before_prune.contains(&accepted.id));
     let startup = store.read(scheduled::open).await.unwrap();

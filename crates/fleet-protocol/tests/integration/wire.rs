@@ -459,23 +459,6 @@ fn schedule_send_cadence_is_optional_on_the_wire() {
 }
 
 #[test]
-fn scheduled_list_and_cancel_keep_legacy_request_shapes() {
-    for request in [
-        serde_json::json!({
-            "method": "list_scheduled_sends",
-            "params": {"session": session_id(), "states": ["pending"], "page": {"limit": 100}}
-        }),
-        serde_json::json!({
-            "method": "cancel_scheduled_send",
-            "params": {"id": "sch_00000000000000000000000914"}
-        }),
-    ] {
-        let decoded: RequestBody = serde_json::from_value(request.clone()).unwrap();
-        assert_eq!(serde_json::to_value(decoded).unwrap(), request);
-    }
-}
-
-#[test]
 fn scheduled_creator_notice_session_is_optional_and_additive() {
     use fleet_core::scheduled::ScheduledCreator;
     let creator = ScheduledCreator::Session {

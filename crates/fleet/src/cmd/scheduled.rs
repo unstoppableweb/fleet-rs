@@ -1,5 +1,6 @@
 //! `fleet session schedule` and `fleet scheduled list|show|cancel|update`.
 
+use std::collections::{HashMap, hash_map::Entry};
 use std::process::ExitCode;
 
 use anyhow::{Context as _, Result, bail};
@@ -130,19 +131,31 @@ async fn list(
     session: Option<fleet_core::SessionId>,
     states: Vec<ScheduledState>,
 ) -> Result<()> {
-    let mut sends = Vec::new();
+    let mut sends = HashMap::<_, ScheduledSend>::new();
     let mut page = PageRequest::default();
     loop {
         let got = client
             .list_scheduled_sends(session, states.clone(), page.clone())
             .await
             .context("list scheduled sends")?;
-        sends.extend(got.items);
+        for send in got.items {
+            match sends.entry(send.id) {
+                Entry::Occupied(mut entry) if entry.get().revision < send.revision => {
+                    entry.insert(send);
+                }
+                Entry::Vacant(entry) => {
+                    entry.insert(send);
+                }
+                Entry::Occupied(_) => {}
+            }
+        }
         match got.next {
             Some(next) => page.after = Some(next),
             None => break,
         }
     }
+    let mut sends: Vec<_> = sends.into_values().collect();
+    sends.sort_unstable_by_key(|send| (send.due_at, send.id));
     if ctx.json {
         json(&sends)?;
         return Ok(());

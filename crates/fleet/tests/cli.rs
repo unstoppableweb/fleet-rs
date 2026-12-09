@@ -8147,6 +8147,58 @@ fn scheduled_sends_round_trip_through_the_cli() {
     assert!(String::from_utf8_lossy(&again.stderr).contains("not pending"));
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn scheduled_list_keeps_the_highest_revision_across_pages() {
+    use fleet_core::event::TurnInput;
+    use fleet_core::{ScheduledSendId, SessionId};
+    use fleet_protocol::{PageRequest, RequestBody};
+    use serde_json::json;
+
+    let session = SessionId::new();
+    let recurring = ScheduledSendId::new();
+    let other = ScheduledSendId::new();
+    let row = |id, due_at, revision| {
+        json!({
+            "id": id, "session": session, "input": TurnInput::text("test"), "every_s": 60,
+            "state": "pending", "created_by": {"kind": "client", "client": "test"},
+            "due_at": due_at, "created_at": 0, "updated_at": 0, "revision": revision,
+        })
+    };
+    let request = |after| RequestBody::ListScheduledSends {
+        session: None,
+        states: Vec::new(),
+        page: PageRequest {
+            after,
+            ..PageRequest::default()
+        },
+    };
+    let first = json!({"items": [row(recurring, 10, 1)], "next": "second"});
+    let second = json!({"items": [row(other, 20, 1), row(recurring, 30, 2)], "next": "third"});
+    let third = json!({"items": [row(recurring, 40, 1)]});
+    let reply = |page| json!({"ok": {"type": "scheduled_sends", "data": page}});
+    let output = Box::pin(run_scripted_cli(
+        &["--json", "scheduled", "list", "--all"],
+        [
+            (request(None), reply(first)),
+            (request(Some("second".into())), reply(second)),
+            (request(Some("third".into())), reply(third)),
+        ],
+    ))
+    .await;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let rows: Vec<Value> = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["id"], json!(other));
+    assert_eq!(rows[1]["id"], json!(recurring));
+    assert_eq!(rows[1]["revision"], 2);
+    assert_eq!(rows[1]["due_at"], 30);
+}
+
 #[test]
 fn cli_steer_unsupported_is_distinct_from_plain_send_conflict() {
     let f = Fleet::new();

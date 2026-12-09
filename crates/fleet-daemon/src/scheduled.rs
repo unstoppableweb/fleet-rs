@@ -62,6 +62,7 @@ const KEEP_FINAL: Duration = Duration::from_hours(30 * 24);
 /// frame, leaving room for the envelope and the codec's own expansion.
 const MAX_PAGE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_ERROR_BYTES: usize = 1024;
+const OCCURRENCE_ERROR_RESERVE: usize = MAX_ERROR_BYTES + 32;
 /// How long a due send waits, in line and without a delivery slot, for its
 /// session to finish resuming or another send to it (then it fires anyway,
 /// and a still-settling session refuses it `conflict`). A running turn holds
@@ -418,14 +419,14 @@ impl Open {
                 "fleet already has {MAX_OPEN} pending scheduled sends"
             ));
         }
-        if self.bytes + added > MAX_OPEN_BYTES {
+        if (new || added > 0) && self.bytes + added > MAX_OPEN_BYTES {
             return full("pending scheduled sends already use 64 MiB of memory");
         }
         Ok(())
     }
 }
 
-/// Approximate memory cost of text, paths, creator tree, and the last error.
+/// Approximate cost of text, paths, creator tree, and reserved error space.
 fn weight(send: &ScheduledSend) -> usize {
     let text: usize = send
         .input
@@ -449,11 +450,11 @@ fn weight(send: &ScheduledSend) -> usize {
         .map(|a| a.path.as_os_str().len())
         .sum::<usize>()
         + tree
-        + send
-            .last_occurrence
-            .as_ref()
-            .and_then(|last| last.error.as_ref())
-            .map_or(0, |error| error.code.len() + error.message.len())
+        + if send.every_s.is_some() {
+            OCCURRENCE_ERROR_RESERVE
+        } else {
+            0
+        }
 }
 
 fn is_automatic_usage_retry(send: &ScheduledSend) -> bool {
@@ -3891,6 +3892,43 @@ fn code_name(code: ErrorCode) -> CompactString {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn recurring_failure_keeps_its_admitted_weight() -> serde_json::Result<()> {
+        use super::{
+            MAX_ERROR_BYTES, MAX_OPEN_BYTES, Open, ScheduledError, ScheduledOccurrence,
+            ScheduledSend, ScheduledSendId, ScheduledState, SessionId, TurnInput, weight,
+        };
+
+        let session = SessionId::new();
+        let mut send: ScheduledSend = serde_json::from_value(serde_json::json!({
+            "id": ScheduledSendId::new(), "session": session, "input": TurnInput::text("test"),
+            "created_by": {"kind": "client", "client": "test"}, "state": "pending",
+            "every_s": 60, "due_at": 1, "created_at": 0, "updated_at": 0, "revision": 1,
+        }))?;
+        let admitted = weight(&send);
+        let mut open = Open {
+            bytes: MAX_OPEN_BYTES - admitted,
+            ..Open::default()
+        };
+        assert!(open.room_for(session, true, admitted).is_ok());
+        open.insert(send.clone());
+        send.last_occurrence = Some(Box::new(ScheduledOccurrence {
+            due_at: send.due_at,
+            state: ScheduledState::Failed,
+            turn: None,
+            error: Some(ScheduledError {
+                code: "state_mismatch".into(),
+                message: "x".repeat(MAX_ERROR_BYTES),
+            }),
+        }));
+        open.insert(send);
+        assert_eq!(open.bytes, MAX_OPEN_BYTES);
+        open.bytes += 1;
+        assert!(open.room_for(session, false, 0).is_ok());
+        assert!(open.room_for(session, false, 1).is_err());
+        Ok(())
+    }
+
     #[test]
     fn short_retry_delay_caps_and_staggers() {
         let id = super::SessionId::from_uuid(uuid::Uuid::from_u128(1));

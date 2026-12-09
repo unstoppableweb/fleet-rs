@@ -852,6 +852,7 @@ A recurring send keeps one ID. Fleet combines missed intervals into one send.
 The next due time follows the fixed interval. Changing the due time of a pending schedule resets the cadence.
 A refusal consumes an occurrence. List and show report `every_s`,
 the next `due_at`, and `last_occurrence` when available. Cancel while the send is pending.
+List pages reflect live data. Keep only the highest revision for each schedule ID across pages.
 When it is due the daemon sends it through `fleet_session_send`'s path: it resumes a parked
 session, and checks `if_state` and `steer` and reads attachments then. It holds text and files
 on disk only; a pasted upload is refused. It returns the record: `id` (`sch_...`), `state`,
