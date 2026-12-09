@@ -742,6 +742,7 @@ fn line_of(pos: Pos, item: &Item) -> Option<Line> {
         | ItemBody::Reasoning { .. }
         | ItemBody::AccountTransition(_)
         | ItemBody::SessionCreated { .. }
+        | ItemBody::SessionLabels { .. }
         | ItemBody::SessionState { .. } => return None,
     };
     clip(&mut text, MESSAGE_CLIP);

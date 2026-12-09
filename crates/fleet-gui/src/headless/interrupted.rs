@@ -656,6 +656,7 @@ fn demo_session(row: &crate::model::SessionRow) -> fleet_core::model::Session {
         model_hold: None,
         model_choice: None,
         handoff: None,
+        labels: fleet_core::session_labels::SessionLabels::default(),
         native_sign_in: None,
         last_turn: None,
         interrupted: row.interrupted.clone(),

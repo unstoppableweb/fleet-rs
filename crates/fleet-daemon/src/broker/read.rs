@@ -770,6 +770,7 @@ fn session_json(s: &Session, me: SessionId) -> Value {
         "harness": harness_name(s),
         "state": state_name(s),
         "depth": s.depth,
+        "labels": s.labels,
         "you": s.id == me,
     });
     if let Some(parent) = s.parent {
@@ -858,6 +859,7 @@ mod tests {
             model_hold: None,
             model_choice: None,
             handoff: None,
+            labels: fleet_core::session_labels::SessionLabels::default(),
             native_sign_in: None,
             last_turn: None,
             interrupted: Some(Box::new(Interruption {

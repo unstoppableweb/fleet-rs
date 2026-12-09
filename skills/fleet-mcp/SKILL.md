@@ -252,6 +252,8 @@ Read-only (safe to call freely):
   Only a person can release it by stopping that session.
 - `fleet_session_transcript` - paged history, newest last; a turn that failed or was
   interrupted is a `turn_end` item where it stopped (`status` the outcome, `text` the reason).
+  A label change is a `session_labels` item. Session rows include the current
+  `labels` map. The map is `{}` when the session has no labels.
   A focused response (an agent's reply sent for Focus Mode) reads as an assistant message
   whose text starts with a bold `Focused Response` line.
 - `fleet_session_wait` - wait for a running turn to end or need an approval. On an idle

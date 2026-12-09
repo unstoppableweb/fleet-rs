@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use fleet_core::event::{Item, TurnInput};
+use fleet_core::event::TurnInput;
 use fleet_core::model::{Delegation, DelegationResult, DelegationStatus, Session};
 use fleet_core::{ItemId, ReservationId, SessionId, Timestamp, TurnId};
 use parking_lot::MutexGuard;
@@ -409,12 +409,7 @@ impl Write {
             {
                 return Err(refused("reservation_stale"));
             }
-            let id = session.id;
-            let item = Item::session_created(id, session.created_at);
-            let row = WriteCmd::Batch(vec![
-                WriteCmd::UpsertSession(*session),
-                WriteCmd::UpsertItem { session: id, item },
-            ]);
+            let row = WriteCmd::create_session(*session);
             return Ok(Prepared::Materialize {
                 record_json: serde_json::to_string(record)?,
                 admission,

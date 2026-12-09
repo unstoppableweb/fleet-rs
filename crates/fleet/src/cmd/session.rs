@@ -1048,6 +1048,7 @@ async fn new(ctx: &Ctx, client: &Client, args: SessionNew) -> Result<ExitCode> {
         (!args.mcp_server.is_empty()).then(|| args.mcp_server.iter().map(Into::into).collect());
     let mut request = CreateSession {
         harness,
+        labels: fleet_core::session_labels::SessionLabels::default(),
         worktree,
         cwd,
         model: args.model.map(Into::into),

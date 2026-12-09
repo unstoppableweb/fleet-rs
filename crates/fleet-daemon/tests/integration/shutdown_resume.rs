@@ -95,6 +95,7 @@ impl Rig {
             .create(
                 &RequestCtx::internal(),
                 CreateSession {
+                    labels: fleet_core::session_labels::SessionLabels::default(),
                     speed: None,
                     mcp_servers: None,
                     harness: HarnessRef {
@@ -723,6 +724,7 @@ fn legacy(
         model_hold: None,
         model_choice: None,
         handoff: None,
+        labels: fleet_core::session_labels::SessionLabels::default(),
         native_sign_in: None,
         hidden: false,
         last_turn: None,

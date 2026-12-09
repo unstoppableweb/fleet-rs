@@ -399,6 +399,7 @@ async fn rig_with(limits: Limits) -> Rig {
 
 fn request(agent: &str, worktree: Option<WorktreeId>, cwd: Option<&Path>) -> CreateSession {
     CreateSession {
+        labels: fleet_core::session_labels::SessionLabels::default(),
         speed: None,
         mcp_servers: None,
         harness: HarnessRef {

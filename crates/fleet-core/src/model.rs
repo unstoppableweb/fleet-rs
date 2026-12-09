@@ -974,6 +974,9 @@ pub struct Session {
     pub endpoint: Option<EndpointId>,
     /// Display title.
     pub title: CompactString,
+    /// Current session labels. Absent on older rows and peers.
+    #[serde(default)]
+    pub labels: crate::session_labels::SessionLabels,
     /// Lifecycle state.
     pub state: SessionState,
     /// Resume handle.
