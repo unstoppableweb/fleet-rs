@@ -126,7 +126,7 @@ pub(crate) const STEPS: &[Step] = &[
         sql: include_str!("migrations/0032_pins.sql"),
     },
     Step {
-        sql: include_str!("migrations/0034_session_labels.sql"),
+        sql: include_str!("migrations/0033_session_labels.sql"),
     },
 ];
 
