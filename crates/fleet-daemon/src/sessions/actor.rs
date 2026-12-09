@@ -1401,6 +1401,7 @@ pub(super) struct Actor {
     state: SessionState,
     turn: Option<ActiveTurn>,
     pending_turn: Option<(TurnId, Provenance)>,
+    idle_handoff: Option<Box<super::handoff::IdleHandoff>>,
     held_input: Option<Box<held_input::Queue>>,
     held_start: Option<(held_input::Charge, super::settings::Applied)>,
     accepted_start: Option<(TurnId, bool)>,
@@ -1728,6 +1729,7 @@ impl Actor {
             buffered_history: None,
             buffered_history_checkpoint: false,
             handoff_run: None,
+            idle_handoff: None,
             background_followup: false,
             pending_restart_continuation: None,
             restart_turn: None,
@@ -1812,6 +1814,10 @@ impl Actor {
             self.sync_open_questions().await;
             if let Some(reason) = self.fault.take() {
                 Box::pin(self.stop_faulted(reason)).await;
+                continue;
+            }
+            if self.state == SessionState::Idle && !self.is_busy() && self.idle_handoff.is_some() {
+                Box::pin(self.apply_idle_handoff()).await;
                 continue;
             }
             if self.closing.is_none()
@@ -1922,7 +1928,8 @@ impl Actor {
         // while that turn's sender keeps reach, checked again before each
         // attempt: a refusal commits nothing (the handoff stays queued).
         let applies = startup.handoff.as_ref().is_some_and(|h| !h.way_back);
-        let mut refusal = (applies && startup.first_turn.is_none()).then(|| {
+        let idle = startup.handoff.as_ref().and_then(|h| h.idle.as_ref());
+        let mut refusal = (applies && startup.first_turn.is_none() && idle.is_none()).then(|| {
             ServiceError::unavailable(
                 "the turn that applied the harness handoff was cancelled; nothing was sent",
             )
@@ -1933,6 +1940,7 @@ impl Actor {
             .first_turn
             .as_ref()
             .and_then(|f| f.guard.clone())
+            .or_else(|| idle.and_then(|idle| idle.guard.clone()))
             .filter(|_| startup.handoff.is_some());
         let id = self.id;
         let open_refusal = |error: ServiceError| {
@@ -2113,6 +2121,19 @@ impl Actor {
             }
             if let Some(item) = h.item.take() {
                 self.emitter.emit(EventKind::ItemUpserted { item });
+            }
+            if h.idle.is_some() {
+                let notice = Notice {
+                    severity: Severity::Info,
+                    code: "handoff_applied_at_idle".into(),
+                    message: "Fleet applied the handoff after the turn ended.".into(),
+                    limit: None,
+                    compaction: None,
+                };
+                let result = self.emitter.retain_notice(self.env.store(), notice).await;
+                if let Err(error) = result {
+                    tracing::warn!(session = %self.id, class = ?error.code, "could not record the handoff notice");
+                }
             }
             // Committed: a fork now copies the new harness. Free the slot
             // before the first turn, whose guarded model check needs it.
@@ -2506,7 +2527,7 @@ impl Actor {
                     reply,
                 } = *c;
                 let result = match patch.refuse_at_shutdown(self.env.is_closing()) {
-                    Ok(()) => match guard {
+                    Ok(()) => match &guard {
                         // The edit waited in the actor's queue: checked now,
                         // until no floor was lowered while the check ran,
                         // right before the patch is applied.
@@ -2520,6 +2541,22 @@ impl Actor {
                     },
                     Err(e) => Err(CallError::Rejected(e)),
                 };
+                if patch.handoff.is_some()
+                    && let Ok(row) = &result
+                {
+                    self.idle_handoff = row
+                        .handoff
+                        .as_ref()
+                        .and_then(|state| state.pending.as_ref())
+                        .filter(|pending| patch.by_person && row.state.is_busy() && !pending.force)
+                        .map(|pending| {
+                            Box::new(super::handoff::IdleHandoff {
+                                pending: pending.id,
+                                guard,
+                                cancel: Arc::new(self.env.deps.shutdown.child_token()),
+                            })
+                        });
+                }
                 let _ = reply.send(result);
             }
             Command::Endpoint(c) => self.change_endpoint(c).await,
@@ -2726,6 +2763,47 @@ impl Actor {
                 }
             }
         }
+    }
+
+    async fn apply_idle_handoff(&mut self) {
+        let Some(mut intent) = self.idle_handoff.take() else {
+            return;
+        };
+        if self.closing.is_some()
+            || self.env.is_closing()
+            || !self.rx.is_empty()
+            || self.held_input.is_some()
+            || self.compact_due()
+            || self.live.row.lock().hidden
+            || !matches!(self.handoff_reopen(false, Some(OpenOrigin::Person)), Ok(Some(id)) if id == intent.pending)
+        {
+            return;
+        }
+        self.env
+            .idle_handoff_opens
+            .lock()
+            .insert(self.id, Arc::clone(&intent.cancel));
+        intent.guard = Some(super::open::guard_until_cancelled(
+            (*intent.cancel).clone(),
+            intent.guard.take(),
+            || ServiceError::conflict("the idle handoff was cancelled"),
+        ));
+        let (reply, parked) = oneshot::channel();
+        Box::pin(
+            self.on_command(Command::HandoffPark(Box::new(HandoffParkCmd {
+                pending: intent.pending,
+                attachments: false,
+                guard: intent.guard.clone(),
+                reply,
+            }))),
+        )
+        .await;
+        let env = Arc::clone(&self.env);
+        let id = self.id;
+        let generation = self.live.generation.clone();
+        tokio::spawn(async move {
+            env.open_idle_handoff(id, &generation, intent, parked).await;
+        });
     }
 
     /// Decide and start the park in the actor's command order. The endpoint

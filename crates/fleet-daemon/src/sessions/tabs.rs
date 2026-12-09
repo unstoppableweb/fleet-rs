@@ -335,6 +335,7 @@ impl Env {
             let changed = self.index.slot_changed();
             tokio::pin!(changed);
             changed.as_mut().enable();
+            self.cancel_idle_handoff(id);
             if !matches!(self.index.get(id), Some(Slot::Opening(_))) {
                 break;
             }

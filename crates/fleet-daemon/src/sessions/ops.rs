@@ -17,7 +17,7 @@ use crate::ctx::{Caller, OpenOrigin};
 use crate::reach::{Reach, SendGuard};
 use fleet_core::acp_lifecycle::NativeKey;
 use fleet_core::event::{ApprovalRequest, ContentBlock, ItemBody};
-use fleet_core::event::{Decision, EventKind, Notice, Provenance, TurnInput};
+use fleet_core::event::{Decision, EventKind, Notice, Provenance, Severity, TurnInput};
 use fleet_core::model::{HarnessKind, PermissionMode, Session, SessionState};
 use fleet_core::plan::{self, PendingPlan, PlanAnswer};
 use fleet_core::{RequestId, SessionId, Timestamp, TurnId};
@@ -1147,7 +1147,8 @@ impl Env {
         // Boxed: an open (with a handoff's preparation) would otherwise size
         // the future of every request that may resume a session.
         let opened =
-            Box::pin(self.open_cold_once(claim, session, first, request, reopen_guard)).await?;
+            Box::pin(self.open_cold_once(claim, session, first, request, reopen_guard, None))
+                .await?;
         let opened = self
             .reopen_first_turn(opened, request, reopen_guard)
             .await?;
@@ -1256,9 +1257,94 @@ impl Env {
             tracing::debug!(session = %id, state = ?session.state, hidden = session.hidden, "a first turn that needs a restart found its session changed");
             return Err(None);
         }
-        Box::pin(self.open_cold_once(claim, session, Some(first), request, reopen_guard))
+        Box::pin(self.open_cold_once(claim, session, Some(first), request, reopen_guard, None))
             .await
             .map_err(Some)
+    }
+
+    pub(super) fn idle_handoff_open(&self, id: SessionId) -> Option<Arc<CancellationToken>> {
+        self.idle_handoff_opens.lock().get(&id).cloned()
+    }
+
+    pub(super) fn cancel_idle_handoff(&self, id: SessionId) -> bool {
+        self.idle_handoff_open(id).is_some_and(|cancel| {
+            cancel.cancel();
+            true
+        })
+    }
+
+    pub(super) fn open_idle_handoff<'a>(
+        self: &'a Arc<Self>,
+        id: SessionId,
+        generation: &'a super::index::Generation,
+        intent: Box<super::handoff::IdleHandoff>,
+        parked: tokio::sync::oneshot::Receiver<Result<(), CallError>>,
+    ) -> futures::future::BoxFuture<'a, ()> {
+        Box::pin(async move {
+            let cancel = Arc::clone(&intent.cancel);
+            let failed = matches!(parked.await, Ok(Ok(())))
+                && !self.is_closing()
+                && !cancel.is_cancelled()
+                && self
+                    .try_open_idle_handoff(id, generation, intent, &cancel)
+                    .await;
+            {
+                let mut opens = self.idle_handoff_opens.lock();
+                if opens
+                    .get(&id)
+                    .is_some_and(|current| Arc::ptr_eq(current, &cancel))
+                {
+                    opens.remove(&id);
+                }
+            }
+            if failed && !cancel.is_cancelled() {
+                let notice = Notice {
+                    severity: Severity::Warning,
+                    code: "handoff_idle_open_failed".into(),
+                    message: "Fleet could not open the target harness.".into(),
+                    limit: None,
+                    compaction: None,
+                };
+                let _ = self.post_notice(id, notice).await;
+            }
+            #[cfg(feature = "test-support")]
+            self.idle_handoff_finished.fire(id);
+        })
+    }
+
+    async fn try_open_idle_handoff(
+        self: &Arc<Self>,
+        id: SessionId,
+        generation: &super::index::Generation,
+        intent: Box<super::handoff::IdleHandoff>,
+        cancel: &CancellationToken,
+    ) -> bool {
+        let Ok(claim) = self.claim(id) else {
+            return false;
+        };
+        let Ok(row) = self.load(id).await else {
+            return false;
+        };
+        if row.hidden
+            || row.state != SessionState::Parked
+            || !self.index.was_last_live(id, generation)
+            || !row.handoff.as_ref().is_some_and(|state| {
+                state.applying == Some(intent.pending)
+                    && state
+                        .pending
+                        .as_ref()
+                        .is_some_and(|pending| pending.id == intent.pending)
+            })
+        {
+            return false;
+        }
+        let guard = intent.guard.clone();
+        let wait = Wait::Until(Instant::now());
+        let request = OpenRequest::new(&wait, cancel, OpenOrigin::Person);
+        Box::pin(self.open_cold_once(claim, row, None, request, guard.as_ref(), Some(intent)))
+            .await
+            .and_then(|opened| opened.first_turn)
+            .is_err()
     }
 
     /// Posts `notice` on session `id`: through its actor while it is live,
@@ -1334,6 +1420,7 @@ impl Env {
         mut first: Option<FirstTurnSpec>,
         request: OpenRequest<'_>,
         reopen_guard: Option<&SendGuard>,
+        idle_handoff: Option<Box<super::handoff::IdleHandoff>>,
     ) -> ServiceResult<Opened> {
         let OpenRequest {
             wait,
@@ -1343,9 +1430,10 @@ impl Env {
         } = request;
         let saved_row = session.clone();
         let id = session.id;
+        let auto_apply = idle_handoff.is_some();
+        let apply_pending = auto_apply || first.as_ref().is_some_and(|turn| turn.hand_off);
         let applying_handoff = session.handoff.as_ref().is_some_and(|handoff| {
-            handoff.applying.is_some()
-                || (handoff.pending.is_some() && first.as_ref().is_some_and(|turn| turn.hand_off))
+            handoff.applying.is_some() || (handoff.pending.is_some() && apply_pending)
         });
         let refuse_preflight =
             |error: ServiceError| cold_open_refusal(id, applying_handoff, error.not_sent());
@@ -1368,7 +1456,7 @@ impl Env {
             .handoff
             .as_ref()
             .and_then(|handoff| handoff.pending.as_ref())
-            .filter(|_| first.as_ref().is_some_and(|turn| turn.hand_off))
+            .filter(|_| apply_pending)
             .map_or(&session.harness, |pending| &pending.harness);
         self.check_harness_launch(target, origin)?;
         let reopen_history = match first.as_mut() {
@@ -1441,29 +1529,33 @@ impl Env {
         // fork waits out the handoff (the hold a compaction takes).
         let mut handoff = None;
         let mut open_notices = Vec::new();
-        if let Some(turn) = first.as_mut().filter(|f| f.hand_off)
+        if apply_pending
             && session
                 .handoff
                 .as_ref()
                 .is_some_and(|h| h.pending.is_some())
         {
             let hold = self.source_uses.compact(id)?;
-            match Box::pin(self.prepare_handoff(&session, &turn.input)).await {
+            let attachments = first
+                .as_ref()
+                .is_some_and(|turn| !turn.input.attachments.is_empty());
+            match Box::pin(self.prepare_handoff(&session, attachments)).await {
                 Ok((target, mut open)) => {
                     if let Some(notice) = self.handoff_transcript_notice(id).await {
                         open_notices.push(notice);
                     }
                     session = target;
                     open.hold = Some(hold);
+                    open.idle = idle_handoff;
                     handoff = Some(Box::new(open));
                 }
                 Err((error, code)) => {
-                    if code == fleet_core::handoff::HandoffFailure::Resume {
+                    if auto_apply || code == fleet_core::handoff::HandoffFailure::Resume {
                         return Err(preflight_handoff_refusal(id, &error, code));
                     }
                     // The sender's reach, again, before the failure changes
                     // the row: a sender that lost it changes nothing.
-                    if let Some(guard) = turn.guard.clone()
+                    if let Some(guard) = first.as_ref().and_then(|turn| turn.guard.as_ref())
                         && let Err(e) = self.deps.credentials.settled_check(|| guard()).await
                     {
                         return Err(preflight_handoff_refusal(id, &e, code));
@@ -1534,7 +1626,7 @@ impl Env {
         // Boxed: it lives across the waits below, in every open's future.
         let applying = handoff
             .as_ref()
-            .filter(|h| !h.way_back)
+            .filter(|h| !h.way_back && h.idle.is_none())
             .map(|h| Box::new((h.pending.clone(), h.resumed, h.impacted.clone())));
         let way_back = handoff.as_ref().is_some_and(|h| h.way_back);
         let driver = self

@@ -1197,9 +1197,14 @@ daemon restart without a persisted counter or deleted-child records.
       and that a refused broker notice stays pending.
   - *Handoff* (`update_session_settings` with `handoff`) moves
     a session to **another harness in place**: same id, worktree, transcript,
-    delegates and permission mode. A queued handoff
-    (`Session.handoff.pending`) is applied by the next **unconditional** turn
-    of a person or an agent (`sessions::handoff::may_hand_off`); a
+    delegates and permission mode. If the person queues an unforced handoff
+    during a turn, the actor tries once after settlement, before it accepts new
+    work. It uses the existing handoff park checks and opens the target without
+    input. The commit leaves the context owed for the first real turn. Fleet
+    records a notice when the handoff applies. If the target cannot open, Fleet
+    leaves the old session parked with a notice and keeps the handoff pending.
+    A later **unconditional**, unscheduled turn of a person or an agent can
+    apply a pending handoff (`sessions::handoff::may_hand_off`). A
     conditional or scheduled send, a usage-limit retry, a restart
     continuation and a compaction run on the current harness and leave it
     pending. The actor answers `Reopen` (nothing sent); the send path parks
@@ -1217,15 +1222,15 @@ daemon restart without a persisted counter or deleted-child records.
     user item of that turn shows only the turn's own blocks. A definite
     refusal of that turn keeps `due`, and the next qualifying turn carries
     the context again; otherwise `due` (and a return's earlier entry) goes. A
-    target that does not open refuses the turn, not sent, keeps the old
+    send-driven target that does not open refuses the turn, not sent, keeps the old
     harness parked, drops the pending record (and a failed return's earlier
     entry) and writes a failed transition with a fixed `HandoffFailure` code.
     Background work refuses the request without `force`, and a turn that
     meets work started later is refused the same way; with `force` the work
-    is listed in the transition and the context. Edits wait while a session
-    is opening, so a cancel cannot race the commit; the open holds the
-    source-use slot a compaction takes, so a fork cannot pair the old
-    harness with the new native ref.
+    is listed in the transition and the context. Stop, hide and cancel can
+    cancel an automatic open before its commit. The open holds the source-use
+    slot a compaction takes, so a fork cannot pair the old harness with the new
+    native ref.
   - *Compact* (`compact_session`, `fleet session compact`,
     `fleet_session_compact`) summarizes a **top-level** session's
     conversation **in place**: the session keeps its id, native id,
@@ -2854,10 +2859,11 @@ to the kind's name, so a client built before it (which reads a
 `BackgroundTask`) still decodes the transition. The park's list of stopped
 work is stored on the row with `applying` (`Handoff.stopped`), so the open,
 a failure, a retry after a refused commit and a restart all name it; after
-the commit the owed context reads it from the stored transition. An apply
-commits only with the turn that applied it and while that turn's sender
-keeps reach (checked before each commit attempt); a cancelled turn or a
-refused check commits nothing, and a fail-closed exit revokes every grant of
+the commit the owed context reads it from the stored transition. A send-driven
+apply requires the turn that started it. An automatic apply uses an explicit
+no-input intent tied to the pending ID and the actor it parked. Both paths
+check the requester's reach before each commit attempt. A cancelled request
+or a refused check commits nothing. A fail-closed exit revokes every grant of
 the open (tools, route token, gateway route, session credential) before the
 reply. A cold apply marks `applying` in its `Starting` row, so a crash while
 the target opens is an interrupted apply; until the commit is stored, reads

@@ -1242,9 +1242,10 @@ fn handoff_lines(updated: &Session) -> Vec<String> {
         None => fleet_core::handoff::harness_name(h).to_owned(),
     };
     let mut lines = vec![safe(format!(
-        "session {id}: handoff queued: {} → {}. It applies with {APPLIES}.",
+        "session {id}: handoff queued: {} → {}. {}",
         named(&updated.harness, updated.model.as_deref()),
         named(&pending.harness, pending.model.as_deref()),
+        handoff_timing(pending.force),
     ))];
     lines.extend(fleet_core::handoff::stopped_by(updated).map(|task| {
         safe(format!(
@@ -1783,8 +1784,13 @@ pub(crate) fn harness_name(harness: &HarnessRef) -> String {
     }
 }
 
-/// The turn that applies a pending handoff (`sessions::handoff::may_hand_off`).
-const APPLIES: &str = "the next message that is not conditional or scheduled";
+fn handoff_timing(force: bool) -> &'static str {
+    if force {
+        "A later unconditional, unscheduled send can apply it."
+    } else {
+        "A person's request during a turn can apply when that turn ends. A later unconditional, unscheduled send can apply it if it stays pending."
+    }
+}
 
 /// The `pending handoff:` line of `session show`. The agent and model come
 /// from a request: never raw to a terminal.
@@ -1795,8 +1801,9 @@ fn pending_line(pending: &fleet_core::handoff::PendingHandoff) -> String {
         .map_or_else(String::new, |m| format!(" ({m})"));
     let force = if pending.force { ", forced" } else { "" };
     crate::render::terminal_safe(&format!(
-        "to {}{model}{force}; applies with {APPLIES}",
-        harness_name(&pending.harness)
+        "to {}{model}{force}. {}",
+        harness_name(&pending.harness),
+        handoff_timing(pending.force),
     ))
     .into_owned()
 }

@@ -1284,6 +1284,11 @@ impl SessionManager {
     }
 
     #[cfg(feature = "test-support")]
+    pub fn idle_handoff_finished(&self) -> &env::QueuedProbe {
+        &self.env.idle_handoff_finished
+    }
+
+    #[cfg(feature = "test-support")]
     pub fn lineage_route_wait_pause(&self) -> &env::TestPause {
         &endpoint::LINEAGE_ROUTE_WAIT_PAUSE
     }

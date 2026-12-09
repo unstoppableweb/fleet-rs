@@ -100,6 +100,9 @@ pub(super) struct Env {
     /// session (no deadline): a stop of the session cancels the wait instead
     /// of finding it "starting" for as long as the queue is.
     pub(super) queued_opens: Mutex<HashMap<SessionId, CancellationToken>>,
+    pub(super) idle_handoff_opens: Mutex<HashMap<SessionId, Arc<CancellationToken>>>,
+    #[cfg(feature = "test-support")]
+    pub(super) idle_handoff_finished: QueuedProbe,
     /// The delegation broker's hooks, registered once after construction
     /// (the broker needs the manager, so the manager cannot take it).
     pub(super) hooks: OnceLock<SharedHooks>,
@@ -588,6 +591,9 @@ impl Env {
             },
             attachments: crate::attachments::Attachments::new(&deps.paths),
             queued_opens: Mutex::new(HashMap::new()),
+            idle_handoff_opens: Mutex::new(HashMap::new()),
+            #[cfg(feature = "test-support")]
+            idle_handoff_finished: QueuedProbe::default(),
             deps,
             drivers,
             worktrees,
