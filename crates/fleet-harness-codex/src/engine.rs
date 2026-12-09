@@ -396,6 +396,7 @@ impl UnassignedTurn {
             id: self.native,
             status: self.completion?,
             error: None,
+            duration_ms: None,
             has_items: false,
         })
     }
@@ -1536,7 +1537,25 @@ impl Engine {
             TurnStatus::Interrupted => TurnOutcome::Interrupted,
             TurnStatus::Failed => {
                 let (message, retryable) = match &info.error {
-                    Some(e) => (e.display(), e.retryable()),
+                    Some(error) => {
+                        let name = error.info_name();
+                        let status = name.and_then(|name| {
+                            error.codex_error_info.as_ref()?[name]["httpStatusCode"].as_u64()
+                        });
+                        let known_names = "contextWindowExceeded sessionBudgetExceeded usageLimitExceeded \
+                                           rateLimitExceeded flexUnavailable serverOverloaded cyberPolicy misalignmentPolicyViolation \
+                                           tooManyDenials internalServerError unauthorized badRequest threadRollbackFailed sandboxError \
+                                           other httpConnectionFailed responseStreamConnectionFailed responseStreamDisconnected \
+                                           responseTooManyFailedAttempts activeTurnNotSteerable";
+                        tracing::warn!(
+                            codex_error_info = ?name.map(|name| known_names.split_ascii_whitespace().find(|known_name| *known_name == name).unwrap_or("unknown")),
+                            http_status = ?status.filter(|status| (100..=599).contains(status)),
+                            turn_duration_ms = ?info.duration_ms,
+                            stream_closed_before_response_completed = ?error.additional_details.as_deref().map(|details| details == "stream closed before response.completed"),
+                            "Codex turn failed."
+                        );
+                        (error.display(), error.retryable())
+                    }
                     None => ("turn failed".to_owned(), false),
                 };
                 // A usage or rate limit says so the way Claude's rejected

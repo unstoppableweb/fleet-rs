@@ -472,6 +472,7 @@ pub struct TurnInfo {
     /// Failure detail.
     #[serde(default)]
     pub error: Option<TurnError>,
+    pub(crate) duration_ms: Option<i64>,
     #[serde(
         default,
         rename = "items",
@@ -557,7 +558,10 @@ impl TurnError {
                     | "responseTooManyFailedAttempts"
                     | "flexUnavailable"
             )
-        )
+        ) || (matches!(self.info_name(), None | Some("other"))
+            && self
+                .message
+                .starts_with("stream disconnected before completion"))
     }
 
     /// Message plus detail for display.
@@ -911,6 +915,11 @@ mod tests {
             serde_json::from_value(json!({"message": "x", "codexErrorInfo": "usageLimitExceeded"}))
                 .unwrap();
         assert!(!e.retryable());
+        let error: TurnError = serde_json::from_value(json!({
+            "message": "stream disconnected before completion: stream closed before response.completed"
+        }))
+        .unwrap();
+        assert!(error.retryable());
     }
 
     /// Every field we send exists in the pinned (stable) schema, so a codex
