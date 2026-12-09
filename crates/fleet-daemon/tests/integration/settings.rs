@@ -415,6 +415,7 @@ async fn rig_with(traits: Traits) -> Rig {
 impl Rig {
     fn req(&self, agent: &str, model: Option<&str>, effort: Option<&str>) -> CreateSession {
         CreateSession {
+            labels: fleet_core::session_labels::SessionLabels::default(),
             speed: None,
             mcp_servers: None,
             harness: HarnessRef {

@@ -335,6 +335,7 @@ async fn rig() -> Rig {
 impl Rig {
     fn req(&self, agent: &str, plugins: Option<Vec<&str>>, off: &[&str]) -> CreateSession {
         CreateSession {
+            labels: fleet_core::session_labels::SessionLabels::default(),
             speed: None,
             harness: HarnessRef {
                 kind: HarnessKind::Fake,
@@ -1335,6 +1336,7 @@ async fn sessions_start_from_the_project_default_unless_overridden() {
     );
 
     let create = |plugins: Option<Vec<&str>>, off: Vec<SkillRef>| CreateSession {
+        labels: fleet_core::session_labels::SessionLabels::default(),
         speed: None,
         harness: HarnessRef {
             kind: HarnessKind::Fake,

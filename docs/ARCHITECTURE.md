@@ -264,6 +264,15 @@ daemon restart without a persisted counter or deleted-child records.
   fleet-owned worktree a session started by directory (no `worktree_id`) was
   admitted under, recorded so a resume or fork can tell a checkout reused by
   a later task apart (section 6, "Worktree reuse").
+  The session row JSON stores `labels`. A missing map reads as empty. Session
+  JSON always includes the map. Create accepts the keys `task`, `role`, `phase`,
+  and `group`. Each value has 1 to 128 characters from `[A-Za-z0-9._:/#-]`.
+  The map has at most four keys and 512 value bytes.
+  Create stores a nonempty map with one timed `session_labels` item in the same
+  transaction. The daemon publishes the item and the session row. Empty creates
+  and retries of the same request do not add a label item. A client requires
+  `session.labels` to send a nonempty map. A client without this feature reads
+  each label item as a system message with the same ID and position.
   `last_active_at` moves with every state change and, during a running turn,
   with anything the harness reports (items, deltas, usage, notices), stamped
   at most once a second in memory only (no store write or row event; the

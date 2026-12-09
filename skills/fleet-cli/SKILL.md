@@ -1474,6 +1474,7 @@ fleet harnesses set claude --setting-sources default         # forget the choice
   `project_plugins`); an unknown `kind` is a newer daemon's, ignore it.
 - `fleet session list --json` is the cheap way to poll state. Do not poll in a tight loop;
   prefer `--wait` or `fleet watch`.
+- Session JSON includes `labels`. The map is `{}` when the session has no labels.
 
 ## Delegation (agents starting agents)
 

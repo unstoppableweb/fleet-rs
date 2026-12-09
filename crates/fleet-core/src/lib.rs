@@ -32,6 +32,7 @@ pub mod question;
 pub mod remote;
 pub mod scheduled;
 pub mod session_credential;
+pub mod session_labels;
 pub mod setting_sources;
 pub mod slug;
 pub mod source;

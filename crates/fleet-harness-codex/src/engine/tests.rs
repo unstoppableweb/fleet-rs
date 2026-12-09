@@ -249,6 +249,7 @@ pub(crate) fn digest(event: &EventKind) -> String {
             // Adapters never write these rows: the daemon does.
             ItemBody::TurnEnd(_)
             | ItemBody::SessionCreated { .. }
+            | ItemBody::SessionLabels { .. }
             | ItemBody::SessionState { .. }
             | ItemBody::AccountTransition(_)
             | ItemBody::HarnessTransition(_) => unreachable!("daemon-written item"),
