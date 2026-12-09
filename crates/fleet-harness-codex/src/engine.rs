@@ -381,7 +381,7 @@ impl RecentTurnIds {
 struct UnassignedTurn {
     native: String,
     started: bool,
-    completion: Option<TurnStatus>,
+    completion: Option<TurnCompletion>,
 }
 
 struct UnassignedFrame {
@@ -391,15 +391,30 @@ struct UnassignedFrame {
 }
 
 impl UnassignedTurn {
-    fn completion(self) -> Option<TurnInfo> {
-        Some(TurnInfo {
-            id: self.native,
-            status: self.completion?,
-            error: None,
-            duration_ms: None,
-            has_items: false,
-        })
+    fn completion(self) -> Option<TurnCompletion> {
+        self.completion
     }
+}
+
+type TurnCompletion = (TurnInfo, &'static str, Option<u64>, bool, bool);
+
+fn turn_completion(mut info: TurnInfo, buffered: bool) -> TurnCompletion {
+    let buffered_error = info.error.take_if(|_| buffered);
+    let error = buffered_error.as_ref().or(info.error.as_ref());
+    let code = error.and_then(|err| err.info_name());
+    let status = error
+        .and_then(|err| err.codex_error_info.as_ref()?[code?]["httpStatusCode"].as_u64())
+        .filter(|status| (100..=599).contains(status));
+    let mut names = "contextWindowExceeded sessionBudgetExceeded usageLimitExceeded rateLimitExceeded flexUnavailable serverOverloaded \
+                     cyberPolicy misalignmentPolicyViolation tooManyDenials internalServerError unauthorized badRequest threadRollbackFailed sandboxError \
+                     other httpConnectionFailed responseStreamConnectionFailed responseStreamDisconnected responseTooManyFailedAttempts activeTurnNotSteerable"
+        .split_ascii_whitespace();
+    let name = code.and_then(|code| names.find(|known| *known == code));
+    let name = name.unwrap_or("unknown");
+    let details = error.and_then(|err| err.additional_details.as_deref());
+    let stream_closed = details == Some("stream closed before response.completed");
+    let retryable = error.is_some_and(crate::protocol::requests::TurnError::retryable);
+    (info, name, status, stream_closed, retryable)
 }
 
 pub(crate) struct Engine {
@@ -663,7 +678,7 @@ impl Engine {
                     self.turn_started(&info.id, out);
                 }
             }
-            Notification::TurnCompleted(info) => self.turn_completed(&info, out),
+            Notification::TurnCompleted(info) => self.turn_completed(info, out),
             Notification::ItemStarted(_)
             | Notification::ItemCompleted(_)
             | Notification::TurnPlanUpdated { .. }
@@ -1135,7 +1150,7 @@ impl Engine {
         codex: &str,
         echoed: bool,
         out: &mut Vec<EventKind>,
-    ) -> Option<TurnInfo> {
+    ) -> Option<TurnCompletion> {
         if self.is_ended_prompt_id(codex)
             && self.reply_ids.get(&fleet).is_none_or(|id| id != codex)
             && self.ended_prompts.get(&fleet).and_then(Option::as_deref) != Some(codex)
@@ -1245,12 +1260,12 @@ impl Engine {
     fn remember_unassigned(
         &mut self,
         native: &str,
-        completion: Option<TurnStatus>,
+        completion: Option<TurnCompletion>,
         out: &mut Vec<EventKind>,
     ) {
         if let Some(turn) = self.unassigned_turn(native, out) {
             turn.started |= completion.is_none() && turn.completion.is_none();
-            turn.completion = turn.completion.or(completion);
+            turn.completion = turn.completion.take().or(completion);
         }
     }
 
@@ -1473,7 +1488,7 @@ impl Engine {
             .and_then(|t| t.codex.clone())
     }
 
-    fn turn_completed(&mut self, info: &TurnInfo, out: &mut Vec<EventKind>) {
+    fn turn_completed(&mut self, info: TurnInfo, out: &mut Vec<EventKind>) {
         let mut st = self.shared.lock();
         if let Some(fleet) = self.ended_prompts.iter().find_map(|(fleet, native)| {
             (native.as_deref() == Some(info.id.as_str())).then_some(*fleet)
@@ -1515,16 +1530,18 @@ impl Engine {
             tracing::debug!(turn = %info.id, "turn/completed has no matching active turn");
             drop(st);
             if retain {
-                self.remember_unassigned(&info.id, Some(info.status), out);
+                let native = info.id.clone();
+                self.remember_unassigned(&native, Some(turn_completion(info, true)), out);
             }
             return;
         }
         // The turn stays reserved (sends get `Busy`) until its end below.
         drop(st);
-        self.finish_native_turn(info, out);
+        self.finish_native_turn(&turn_completion(info, false), out);
     }
 
-    fn finish_native_turn(&mut self, info: &TurnInfo, out: &mut Vec<EventKind>) {
+    fn finish_native_turn(&mut self, completion: &TurnCompletion, out: &mut Vec<EventKind>) {
+        let (ref info, code, status, stream_closed, retryable) = *completion;
         // Offered before `TurnEnded`, so the daemon knows of the plan by the
         // time anyone hears the turn ended (a waiting client reads it then);
         // the daemon publishes it after the turn's end, for older clients.
@@ -1536,36 +1553,20 @@ impl Engine {
             TurnStatus::Completed => TurnOutcome::Completed,
             TurnStatus::Interrupted => TurnOutcome::Interrupted,
             TurnStatus::Failed => {
-                let (message, retryable) = match &info.error {
-                    Some(error) => {
-                        let name = error.info_name();
-                        let status = name.and_then(|name| {
-                            error.codex_error_info.as_ref()?[name]["httpStatusCode"].as_u64()
-                        });
-                        let known_names = "contextWindowExceeded sessionBudgetExceeded usageLimitExceeded \
-                                           rateLimitExceeded flexUnavailable serverOverloaded cyberPolicy misalignmentPolicyViolation \
-                                           tooManyDenials internalServerError unauthorized badRequest threadRollbackFailed sandboxError \
-                                           other httpConnectionFailed responseStreamConnectionFailed responseStreamDisconnected \
-                                           responseTooManyFailedAttempts activeTurnNotSteerable";
-                        tracing::warn!(
-                            codex_error_info = ?name.map(|name| known_names.split_ascii_whitespace().find(|known_name| *known_name == name).unwrap_or("unknown")),
-                            http_status = ?status.filter(|status| (100..=599).contains(status)),
-                            turn_duration_ms = ?info.duration_ms,
-                            stream_closed_before_response_completed = ?error.additional_details.as_deref().map(|details| details == "stream closed before response.completed"),
-                            "Codex turn failed."
-                        );
-                        (error.display(), error.retryable())
-                    }
-                    None => ("turn failed".to_owned(), false),
+                tracing::warn!(
+                    codex_error_info = code,
+                    http_status = status,
+                    turn_duration_ms = info.duration_ms,
+                    stream_closed_before_response_completed = stream_closed,
+                    "Codex turn failed."
+                );
+                let message = match &info.error {
+                    Some(error) => error.display(),
+                    None => "turn failed".to_owned(),
                 };
                 // A usage or rate limit says so the way Claude's rejected
                 // limit does, before the turn ends, with when it resets.
-                if let Some(code) = info
-                    .error
-                    .as_ref()
-                    .and_then(crate::protocol::requests::TurnError::info_name)
-                    && matches!(code, "usageLimitExceeded" | "rateLimitExceeded")
-                {
+                if matches!(code, "usageLimitExceeded" | "rateLimitExceeded") {
                     // A full window names itself and its reset; without one, a
                     // rate limit has no window to name.
                     let exhausted = self
