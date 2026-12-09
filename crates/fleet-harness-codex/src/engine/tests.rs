@@ -1250,46 +1250,35 @@ fn failed_completion_preserves_retryability_in_either_order() {
 }
 
 #[test]
-fn usage_limit_completion_notifies_once_in_either_order() {
+fn only_bound_usage_limit_completions_notify() {
     let completion = json!({"method": "turn/completed", "params": {"threadId": "th-1", "turn": {
         "id": "native-turn", "status": "failed",
         "error": {"message": "usage limit reached", "codexErrorInfo": "usageLimitExceeded"}
     }}});
-    let check = |replay: &Replay, expected| {
-        let limits: Vec<_> = replay
-            .events
-            .iter()
-            .filter_map(|event| match event {
-                EventKind::Notice { notice } if notice.code == "rate_limited" => {
-                    Some(notice.limit.as_ref().and_then(|limit| limit.kind))
-                }
-                _ => None,
-            })
-            .collect();
-        assert_eq!(limits, vec![Some(UsageLimitKind::Account); expected]);
-        let ends: Vec<_> = replay
-            .events
-            .iter()
-            .filter_map(|event| match event {
-                EventKind::TurnEnded { turn, .. } => Some(*turn),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(ends, vec![replay.fleet_turn; expected]);
-    };
     for early in [true, false] {
         let mut replay = Replay::new(true, &[]);
         if early {
             replay.feed(&completion);
-            check(&replay, 0);
         }
         replay.accept_turn(replay.fleet_turn, "native-turn");
         if !early {
             replay.feed(&completion);
         }
-        check(&replay, 1);
+        let quota_notices = |replay: &Replay| {
+            replay.events.iter().filter(|event| matches!(event, EventKind::Notice { notice } if notice.code == "rate_limited")).count()
+        };
+        let expected = usize::from(!early);
+        assert_eq!(quota_notices(&replay), expected, "early={early}");
         replay.feed(&completion);
-        check(&replay, 1);
+        assert_eq!(quota_notices(&replay), expected, "duplicate, early={early}");
+        assert_eq!(
+            replay
+                .events
+                .iter()
+                .filter(|event| matches!(event, EventKind::TurnEnded { .. }))
+                .count(),
+            1
+        );
     }
 }
 

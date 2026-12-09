@@ -1574,7 +1574,12 @@ impl Engine {
                 };
                 // A usage or rate limit says so the way Claude's rejected
                 // limit does, before the turn ends, with when it resets.
-                if matches!(code, "usageLimitExceeded" | "rateLimitExceeded") {
+                if let Some(code) = info
+                    .error
+                    .as_ref()
+                    .and_then(crate::protocol::requests::TurnError::info_name)
+                    && matches!(code, "usageLimitExceeded" | "rateLimitExceeded")
+                {
                     // A full window names itself and its reset; without one, a
                     // rate limit has no window to name.
                     let exhausted = self

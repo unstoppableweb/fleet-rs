@@ -510,6 +510,7 @@ and do not conclude the agent is ignoring you: a failure with `retryable: false`
 again until its cause (a login, a setting) is fixed. In the transcript, items of `type`
 `turn_end` (`status` is the outcome, `text` the reason) and `notice` (`status` the severity,
 `code`, `text`) mark where a turn stopped and where the harness reported an error.
+For eligible Codex stream disconnects, session output shows `retryable: true` and wait output marks the failure retryable; Fleet does not resend the turn.
 
 A `wait=true` call never errors on a slow turn: on timeout the turn keeps running and you
 get `status: timeout`. In `full_access`, Fleet can auto-approve tool permissions with a
