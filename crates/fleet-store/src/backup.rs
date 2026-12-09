@@ -396,6 +396,13 @@ struct LiveFiles {
 }
 
 impl LiveFiles {
+    #[cfg_attr(
+        all(not(unix), not(test)),
+        expect(
+            dead_code,
+            reason = "live-file pinning is only invoked on Unix while non-Unix backup namespaces fail closed"
+        )
+    )]
     fn capture(path: &Path, conn: Option<&Connection>) -> io::Result<Self> {
         let mut bases = vec![path.to_owned()];
         if let Ok(resolved) = fs::canonicalize(path) {
@@ -458,6 +465,13 @@ impl LiveFiles {
 
 /// Local interruption hooks also exercise production ordering without globals.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(
+    all(not(unix), not(test)),
+    expect(
+        dead_code,
+        reason = "namespace boundary variants are only constructed on Unix"
+    )
+)]
 pub(crate) enum Boundary {
     GenerationWritten,
     BindingSynced,
@@ -516,7 +530,7 @@ impl Backups {
                     pinned: Vec::new(),
                 },
             )?;
-            return Ok(Self {
+            Ok(Self {
                 database: path.to_owned(),
                 registry_path: append(path, ".fleet-backups.json"),
                 registry_identity: None,
@@ -526,7 +540,7 @@ impl Backups {
                     pinned: Vec::new(),
                 }),
                 namespace,
-            });
+            })
         }
         #[cfg(unix)]
         {

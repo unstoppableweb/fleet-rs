@@ -157,6 +157,13 @@ pub(crate) struct LocalRepair {
         parking_lot::Mutex<Option<std::sync::Arc<crate::sessions::repair::Attempt>>>,
 }
 
+#[cfg_attr(
+    all(not(unix), not(test)),
+    expect(
+        dead_code,
+        reason = "local repair connections are only constructed by the Unix server transport"
+    )
+)]
 impl LocalRepair {
     pub(crate) fn new(uid: u32) -> Self {
         Self {

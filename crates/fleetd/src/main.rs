@@ -70,6 +70,7 @@ fn main() -> ExitCode {
 /// --foreground`), the daemon keeps its caller's session and terminal
 /// signals; the caller check then treats that shared session's other members
 /// as unverified.
+#[cfg(unix)]
 fn lead_own_session() {
     let detach = std::env::args_os().skip(1).any(|arg| arg == "--detach");
     let in_agent_session = [
@@ -82,6 +83,9 @@ fn lead_own_session() {
         let _ = rustix::process::setsid();
     }
 }
+
+#[cfg(not(unix))]
+fn lead_own_session() {}
 
 #[tokio::main]
 async fn daemon_main() -> ExitCode {

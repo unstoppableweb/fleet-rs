@@ -16,7 +16,6 @@ test-support = []
 fleet-core.workspace = true
 fleet-harness.workspace = true
 fleet-plugins.workspace = true
-rustix.workspace = true
 fleet-proc.workspace = true
 agent-client-protocol = { workspace = true, features = ["unstable_end_turn_token_usage", "unstable_session_fork"] }
 async-trait.workspace = true
@@ -36,6 +35,9 @@ time = { version = "0.3.55", features = ["macros", "parsing"] }
 tokio = { workspace = true, features = ["io-std"] }
 tokio-util.workspace = true
 tracing.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
 
 [dev-dependencies]
 fleet-core = { workspace = true, features = ["test-support"] }

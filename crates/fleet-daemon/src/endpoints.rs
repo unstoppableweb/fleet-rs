@@ -784,6 +784,13 @@ pub struct EndpointService {
     proxy_writing: Arc<tokio::sync::Mutex<()>>,
     /// How long an account-proxy check waits.
     proxy_timeout: Duration,
+    #[cfg_attr(
+        all(not(unix), not(test)),
+        expect(
+            dead_code,
+            reason = "account labels are only read by the Unix socket writer"
+        )
+    )]
     labels: labels::Labels,
     quotas: quota::Quotas,
     /// What proxies said about management keys (rejected key fingerprints,

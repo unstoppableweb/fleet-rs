@@ -41,6 +41,13 @@ pub(crate) fn target(unreaped: Option<u32>, leads_group: bool) -> Target {
 /// What a non-reaping look (`waitid(WEXITED | WNOHANG | WNOWAIT)`) says about
 /// a child whose gate is open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    all(not(unix), not(test)),
+    expect(
+        dead_code,
+        reason = "Unix waitid child states are only constructed on Unix"
+    )
+)]
 pub(crate) enum ChildState {
     /// It runs.
     Running,
@@ -88,6 +95,7 @@ pub(crate) fn decide(unreaped: Option<u32>, state: ChildState, leads_group: bool
 /// `std::process::Child` handle, from what the gate saw right before it
 /// closed: only a child seen running or as an unreaped zombie is still ours.
 /// `NotOurs` (reaped by another path) or an unknown state: never. Pure.
+#[cfg(any(unix, test))]
 pub(crate) fn owned_by_handle(state: ChildState) -> bool {
     matches!(state, ChildState::Running | ChildState::Exited)
 }
@@ -250,6 +258,10 @@ mod imp {
     pub(crate) fn child_state(_pid: u32) -> super::ChildState {
         super::ChildState::Unknown
     }
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "matches the Unix signature; SIGCHLD does not exist outside Unix"
+    )]
     pub(crate) fn claim_sigchld() -> std::io::Result<()> {
         Ok(())
     }
@@ -260,6 +272,10 @@ mod imp {
     pub(crate) fn is_own_group(_pgid: u32) -> bool {
         false
     }
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "matches the Unix signature; priorities are a no-op outside Unix"
+    )]
     pub(crate) fn set_group_nice(_pgid: u32, _nice: i32) -> Result<()> {
         // Documented no-op: priorities are not applied outside Unix.
         Ok(())

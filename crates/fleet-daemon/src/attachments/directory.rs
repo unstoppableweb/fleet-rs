@@ -3,11 +3,36 @@
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io;
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+#[cfg(unix)]
 use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, mkdirat, openat, statat, unlinkat};
+
+#[cfg(unix)]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "matches the non-Unix stub, which returns None"
+)]
+pub(super) fn file_ino(meta: &std::fs::Metadata) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt as _;
+    Some(meta.ino())
+}
+
+#[cfg(not(unix))]
+pub(super) fn file_ino(_meta: &std::fs::Metadata) -> Option<u64> {
+    None
+}
+
+#[cfg(not(unix))]
+fn unsupported() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        "attachment workspace is not implemented on this platform",
+    )
+}
 
 #[derive(Debug, Clone)]
 pub(crate) struct Directory {
@@ -17,6 +42,7 @@ pub(crate) struct Directory {
     pub(super) claim_hook: Option<fn(&Path, bool)>,
 }
 
+#[cfg(unix)]
 impl Directory {
     pub(super) fn session(home: &Path, owner: fleet_core::SessionId) -> io::Result<Self> {
         Self::prepare_root(home)?.child(&owner.to_string())
@@ -206,6 +232,105 @@ impl Directory {
     }
 }
 
+#[cfg(not(unix))]
+impl Directory {
+    pub(super) fn session(_home: &Path, _owner: fleet_core::SessionId) -> io::Result<Self> {
+        Err(unsupported())
+    }
+
+    pub(crate) fn prepare_root(_home: &Path) -> io::Result<Self> {
+        Err(unsupported())
+    }
+
+    pub(super) fn home(_home: &Path) -> io::Result<Self> {
+        Err(unsupported())
+    }
+
+    #[expect(
+        clippy::unused_self,
+        reason = "matches the Unix signature while non-Unix attachment workspaces are unimplemented"
+    )]
+    pub(super) fn child(&self, _name: &str) -> io::Result<Self> {
+        Err(unsupported())
+    }
+
+    #[expect(
+        clippy::unused_self,
+        reason = "matches the Unix signature while non-Unix attachment workspaces are unimplemented"
+    )]
+    pub(super) fn existing(&self, _name: &OsStr) -> io::Result<Self> {
+        Err(unsupported())
+    }
+
+    #[expect(
+        clippy::unused_self,
+        reason = "matches the Unix signature while non-Unix attachment workspaces are unimplemented"
+    )]
+    pub(super) fn entries(&self) -> io::Result<Vec<(OsString, u64)>> {
+        Err(unsupported())
+    }
+
+    #[expect(
+        clippy::unused_self,
+        reason = "matches the Unix signature while non-Unix attachment workspaces are unimplemented"
+    )]
+    pub(super) fn verify_child(&self, _name: &OsStr, _child: &Self) -> io::Result<()> {
+        Err(unsupported())
+    }
+
+    #[expect(
+        clippy::unused_self,
+        reason = "matches the Unix signature while non-Unix attachment workspaces are unimplemented"
+    )]
+    pub(super) fn count(&self) -> io::Result<usize> {
+        Err(unsupported())
+    }
+
+    #[expect(
+        clippy::unused_self,
+        reason = "matches the Unix signature while non-Unix attachment workspaces are unimplemented"
+    )]
+    pub(super) fn entry(&self, _name: &OsStr) -> io::Result<File> {
+        Err(unsupported())
+    }
+
+    #[expect(
+        clippy::unused_self,
+        reason = "matches the Unix signature while non-Unix attachment workspaces are unimplemented"
+    )]
+    pub(super) fn create(&self, _name: &str) -> io::Result<File> {
+        Err(unsupported())
+    }
+
+    #[expect(
+        clippy::unused_self,
+        reason = "matches the Unix signature while non-Unix attachment workspaces are unimplemented"
+    )]
+    pub(super) fn with_claim<T>(
+        &self,
+        _name: &OsStr,
+        _expected: &File,
+        _session: &Self,
+        _action: impl FnOnce(&Claim) -> io::Result<T>,
+    ) -> io::Result<T> {
+        Err(unsupported())
+    }
+
+    #[expect(
+        clippy::unused_self,
+        reason = "matches the Unix signature while non-Unix attachment workspaces are unimplemented"
+    )]
+    pub(super) fn claim_in<T>(
+        &self,
+        _name: &OsStr,
+        _expected: &File,
+        _private: Self,
+        _action: impl FnOnce(&Claim) -> io::Result<T>,
+    ) -> io::Result<T> {
+        Err(unsupported())
+    }
+}
+
 #[cfg(target_os = "macos")]
 use fleet_core::macos_acl::has_extended_acl as has_acl;
 
@@ -221,16 +346,18 @@ fn has_acl(file: &File) -> io::Result<bool> {
     Ok(false)
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
 fn has_acl(_: &File) -> io::Result<bool> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
 pub(super) struct Claim {
     private: Directory,
+    #[cfg(unix)]
     key: String,
 }
 
+#[cfg(unix)]
 impl Claim {
     fn new(private: Directory) -> Self {
         Self {
@@ -278,5 +405,40 @@ impl Claim {
                     flags,
                 )?)
             })
+    }
+}
+
+#[cfg(not(unix))]
+impl Claim {
+    pub(super) fn create(_session: &Directory) -> io::Result<(Self, File)> {
+        Err(unsupported())
+    }
+
+    pub(super) fn into_workspace(self) -> Directory {
+        self.private
+    }
+
+    #[expect(
+        clippy::unused_self,
+        reason = "matches the Unix signature while non-Unix attachment workspaces are unimplemented"
+    )]
+    pub(super) fn move_to(&self, _to: &Directory, _name: &OsStr) -> io::Result<()> {
+        Err(unsupported())
+    }
+
+    #[expect(
+        clippy::unused_self,
+        reason = "matches the Unix signature while non-Unix attachment workspaces are unimplemented"
+    )]
+    pub(super) fn discard(&self) -> io::Result<()> {
+        Err(unsupported())
+    }
+
+    #[expect(
+        clippy::unused_self,
+        reason = "matches the Unix signature while non-Unix attachment workspaces are unimplemented"
+    )]
+    pub(super) fn dispose(&self, _expected: &File) -> io::Result<()> {
+        Err(unsupported())
     }
 }

@@ -1,6 +1,5 @@
 use std::fs::File;
 use std::io;
-use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -132,7 +131,7 @@ impl Folder {
                 continue;
             }
             let Ok(file) = dir.entry(&name) else { continue };
-            if file.metadata()?.ino() != ino || !eligible(&file)? {
+            if super::directory::file_ino(&file.metadata()?) != Some(ino) || !eligible(&file)? {
                 continue;
             }
             bound()?;

@@ -20,8 +20,10 @@ serde.workspace = true
 serde_json.workspace = true
 compact_str.workspace = true
 parking_lot.workspace = true
-rustix.workspace = true
 jiff.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

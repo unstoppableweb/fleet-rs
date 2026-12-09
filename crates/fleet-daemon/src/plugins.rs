@@ -2315,12 +2315,14 @@ fn real_file(base: &Path, rel: &str) -> bool {
 }
 
 /// Largest `marketplace.json` read.
+#[cfg(unix)]
 const MAX_MARKETPLACE_BYTES: u64 = 1024 * 1024;
 
 /// The text of `dir/.claude-plugin/marketplace.json`, read through real
 /// folders only and capped at [`MAX_MARKETPLACE_BYTES`]. The file is opened
 /// without following a link and without blocking (a fifo), and its type is
 /// checked on the opened handle.
+#[cfg(unix)]
 fn marketplace_json(dir: &Path) -> Option<String> {
     use rustix::fs::{CWD, Mode, OFlags, openat};
     let folder = real_subdir(dir, Path::new(".claude-plugin")).ok()?;
@@ -2329,6 +2331,12 @@ fn marketplace_json(dir: &Path) -> Option<String> {
     read_marketplace_json(fd.into())
 }
 
+#[cfg(not(unix))]
+fn marketplace_json(_dir: &Path) -> Option<String> {
+    None
+}
+
+#[cfg(unix)]
 fn read_marketplace_json(file: std::fs::File) -> Option<String> {
     use std::io::Read as _;
     if !file.metadata().ok()?.is_file() {

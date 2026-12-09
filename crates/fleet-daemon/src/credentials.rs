@@ -145,15 +145,22 @@ pub(crate) fn os_liveness(identity: ProcessIdentity) -> Liveness {
         Some(start_time) if start_time == identity.start_time => Liveness::Current,
         Some(_) => Liveness::Gone,
         None => {
-            let Some(pid) = i32::try_from(identity.pid)
-                .ok()
-                .and_then(rustix::process::Pid::from_raw)
-            else {
-                return Liveness::Unknown;
-            };
-            match rustix::process::test_kill_process(pid) {
-                Err(errno) if errno == rustix::io::Errno::SRCH => Liveness::Gone,
-                _ => Liveness::Unknown,
+            #[cfg(unix)]
+            {
+                let Some(pid) = i32::try_from(identity.pid)
+                    .ok()
+                    .and_then(rustix::process::Pid::from_raw)
+                else {
+                    return Liveness::Unknown;
+                };
+                match rustix::process::test_kill_process(pid) {
+                    Err(errno) if errno == rustix::io::Errno::SRCH => Liveness::Gone,
+                    _ => Liveness::Unknown,
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                Liveness::Unknown
             }
         }
     }

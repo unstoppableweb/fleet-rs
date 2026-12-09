@@ -36,6 +36,8 @@ hyper.workspace = true
 hyper-util.workspace = true
 http-body-util.workspace = true
 bytes.workspace = true
+
+[target.'cfg(unix)'.dev-dependencies]
 rustix.workspace = true
 
 [lints]

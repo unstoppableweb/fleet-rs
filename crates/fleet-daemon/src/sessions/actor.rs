@@ -1284,6 +1284,13 @@ struct Registration {
 }
 
 impl Registration {
+    #[cfg_attr(
+        not(feature = "test-support"),
+        expect(
+            clippy::unused_async,
+            reason = "awaits the test-support slot pause hook when feature test-support is enabled"
+        )
+    )]
     async fn release(&mut self) {
         self.unregister();
         #[cfg(feature = "test-support")]
@@ -8506,6 +8513,13 @@ impl Actor {
     }
 
     /// A test-injected failure of an owed handoff's store read.
+    #[cfg_attr(
+        not(feature = "test-support"),
+        expect(
+            clippy::unused_self,
+            reason = "reads the test-support fault flag when feature test-support is enabled"
+        )
+    )]
     fn handoff_read_fault(&self) -> bool {
         #[cfg(feature = "test-support")]
         return self
@@ -8827,6 +8841,13 @@ impl Actor {
 
     /// A test-injected failure of a handoff settle write (the proof batch
     /// or a refused send's cleared `due_sent`).
+    #[cfg_attr(
+        not(feature = "test-support"),
+        expect(
+            clippy::unused_self,
+            reason = "reads the test-support fault counter when feature test-support is enabled"
+        )
+    )]
     fn settle_fault(&self) -> bool {
         #[cfg(feature = "test-support")]
         return self

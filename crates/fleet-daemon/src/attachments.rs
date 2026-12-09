@@ -31,7 +31,6 @@ pub(crate) use directory::Directory;
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, Read as _, Write as _};
-use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -689,7 +688,7 @@ impl Attachments {
                     }
                     let reservation = creates.try_lock(key)?;
                     let folder = root.folder(id).ok()?;
-                    (folder.dir.fd.metadata().ok()?.ino() == ino)
+                    (directory::file_ino(&folder.dir.fd.metadata().ok()?) == Some(ino))
                         .then_some((id, (reservation, folder)))
                 })
                 .collect()

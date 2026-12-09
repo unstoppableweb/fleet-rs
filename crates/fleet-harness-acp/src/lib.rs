@@ -43,7 +43,41 @@ mod env;
 mod guard;
 mod lifecycle;
 mod limits;
+#[cfg(unix)]
 mod plugin_dir;
+#[cfg(not(unix))]
+mod plugin_dir {
+    use std::path::{Path, PathBuf};
+
+    use crate::agents::PluginFolders;
+
+    #[derive(Debug)]
+    pub(crate) struct Projected {
+        pub(crate) dir: Option<(PathBuf, (u64, u64))>,
+        pub(crate) skipped: Vec<String>,
+    }
+
+    pub(crate) fn project(
+        _folders: &PluginFolders,
+        _roots: &[PathBuf],
+    ) -> Result<Projected, String> {
+        Err("ACP plugin directory projection is not implemented on this platform".to_owned())
+    }
+
+    /// Resolves and checks `$FLEET_HOME` ownership.
+    pub fn checked_fleet_home(_home: &Path) -> Result<PathBuf, String> {
+        Err("fleet home ownership checks are not implemented on this platform".to_owned())
+    }
+
+    /// Checks or creates one private folder level below `$FLEET_HOME`.
+    pub fn private_level(_dir: &Path) -> Result<(), String> {
+        Err("private folder creation is not implemented on this platform".to_owned())
+    }
+
+    pub(crate) fn is_same_folder(_dir: &Path, _id: (u64, u64)) -> bool {
+        false
+    }
+}
 mod pool;
 mod question_form;
 mod question_number;
