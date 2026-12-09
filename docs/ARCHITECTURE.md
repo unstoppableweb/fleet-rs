@@ -10326,10 +10326,11 @@ without it the project default applies. Fleet configures Claude's managed server
 At a Claude turn boundary, a change to the managed fingerprint revokes the entire managed admission until Fleet restarts the session.
 If Fleet cannot read the stored selection at a Claude turn boundary, it refuses the turn and returns a restart notice.
 Fleet starts each admitted managed stdio server with a minimal safe environment and that server's configured assignments.
-Fleet checks a 60-second deadline for managed stdio calls. An outstanding pipe write can delay completion for that admission until the write's own timeout, which closes that connection. No other session or server is touched.
+Fleet checks a 60-second deadline for managed stdio calls. Managed servers in a session share capacity for calls and cancellations. A stalled pipe write can delay completion in that session, including cancellation on another server, until the write times out and Fleet closes the connection. Other sessions are unaffected.
 The Claude help probe and sessions that do not select a server keep their existing environment inheritance.
 A process running as the same user may be able to read a server process's environment.
 A successful orderly close confirms that the managed server exited. Fleet returns an error if it cannot confirm exit.
+If the driver fails to open after managed servers start, Fleet does not record an unconfirmed exit.
 After the daemon restarts, Fleet does not remember an unconfirmed managed server exit.
 After a hard daemon crash, a server that ignores stdin EOF may survive; the orphan registry reports survivors and does not signal saved PIDs.
 For Codex and ACP, the actor appends managed specs to plugin MCP specs at open and at the next-turn boundary. Stdio values
