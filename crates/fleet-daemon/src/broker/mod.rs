@@ -156,6 +156,7 @@ pub use state::ResumeAttempt;
 use state::{GrantedJob, Job, State};
 
 pub(crate) struct FollowupDispatch {
+    pub(crate) retry_cancel: Option<tokio_util::sync::CancellationToken>,
     owner: Weak<Inner>,
     pub(crate) attempt: ResumeAttempt,
     pub(crate) deadline: Option<tokio::time::Instant>,

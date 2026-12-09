@@ -4449,7 +4449,15 @@ impl Actor {
             if let Some(owner) = owner.filter(|_| !self.owns_committed_turn(turn)) {
                 if committed_input.is_none() {
                     if let Err(failed) = self
-                        .commit_owned_turn(owner, &input, conditions, &dispatch)
+                        .commit_owned_turn(
+                            owner,
+                            &input,
+                            conditions,
+                            &dispatch,
+                            dispatch_fence
+                                .as_ref()
+                                .and_then(|fence| fence.retry_cancel.clone()),
+                        )
                         .await
                     {
                         if failed.outcome == StartOutcome::NotSent && handoff.is_some() {

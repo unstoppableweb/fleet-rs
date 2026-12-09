@@ -204,8 +204,8 @@ does not start, and that run ends `failed`; a delegate still queued for its firs
 not started, and its delegation ends `failed`. The same holds for `fleet_send_message` mail held for a busy or parked
 recipient: it is dropped from the recipient's next turn instead of delivered.
 
-`fleet_delegate_stop`: `delegate`*, `scope` (`session` default: only this delegate, its own
-delegates keep running; `tree`: it and everything below). Stopping is idempotent and, for
+`fleet_delegate_stop`: `delegate`*, `scope` (`session` default: only this delegate;
+`tree`: it and everything below). Stopping is idempotent and, for
 you, final: only a user can reopen it (`fleet session resume`). A
 queued delegate (waiting for a slot or a live session) is cancelled. Its result so far
 stays readable.
@@ -279,7 +279,9 @@ is no tool to change them. Errors name the limit in force.
   makes the recipient act on its own authority).
 - A delegate cannot see your conversation: only the prompt you gave it and whatever it can
   find in the files.
-- Stopping, interrupting or parking a parent does not stop its delegates. Only
+- Stopping only the parent ends pending retries for its delegates. Other
+  delegate work continues. Reopening the parent does not restore a cancelled
+  retry. Interrupting or parking a parent does not stop its delegates. Only
   `fleet_delegate_stop {scope: tree}` (or the CLI's `fleet session stop <ses> --tree`) does.
   Completion notices that could not be delivered are recorded and shown later.
 

@@ -125,6 +125,7 @@ pub(crate) const STEPS: &[Step] = &[
     Step {
         sql: include_str!("migrations/0032_pins.sql"),
     },
+    Step { sql: "" },
 ];
 
 /// Highest schema version this build understands.
@@ -729,6 +730,35 @@ mod tests {
             "{err:?}"
         );
         assert!(is_empty(&conn).unwrap());
+    }
+
+    #[test]
+    fn older_store_reader_refuses_the_retry_wait_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fleet.db");
+        let config = crate::StoreConfig::default();
+        drop(crate::Store::open_with_steps(&path, &config, STEPS).unwrap());
+        let opened = crate::Store::open_with_steps(&path, &config, &STEPS[..32]);
+        assert!(matches!(opened, Err(StoreError::SchemaTooNew { .. })));
+        assert!(matches!(
+            opened,
+            Err(StoreError::SchemaTooNew { found, supported: 32 }) if found == SCHEMA_VERSION
+        ));
+        let conn = Connection::open(&path).unwrap();
+        assert_eq!(user_version(&conn).unwrap(), SCHEMA_VERSION);
+        assert!(!is_empty(&conn).unwrap());
+    }
+
+    #[test]
+    fn older_store_reader_opens_a_compatible_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fleet.db");
+        let config = crate::StoreConfig::default();
+        let compatible = &STEPS[..32];
+        drop(crate::Store::open_with_steps(&path, &config, compatible).unwrap());
+        let opened = crate::Store::open_with_steps(&path, &config, compatible);
+        assert!(opened.is_ok());
+        assert_eq!(opened.unwrap().read_blocking(user_version).unwrap(), 32);
     }
 
     #[test]

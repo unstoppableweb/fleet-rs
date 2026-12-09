@@ -382,7 +382,7 @@ impl Inner {
         options: &SendOptions,
     ) -> ServiceResult<TurnId> {
         let child = attempt.key.child;
-        let (claim, sent) = match self.claim_continuation(attempt).await {
+        let (claim, sent) = match self.claim_continuation(attempt, None).await {
             Ok(claim) => {
                 #[cfg(test)]
                 self.gates.person_wake_claimed.pause(child).await;
@@ -395,6 +395,7 @@ impl Inner {
                         input,
                         options,
                         Arc::new(FollowupDispatch {
+                            retry_cancel: None,
                             owner: Arc::downgrade(&self),
                             attempt,
                             deadline: None,

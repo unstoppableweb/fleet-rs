@@ -1119,8 +1119,9 @@ fleet session deny <ses> <req>                       # keep planning, send nothi
   across a daemon restart while the old process still exists. If the session
   was the last one on that app-server, the park waits for it to stop; if fleet
   cannot confirm the stop, the park fails and the session becomes `failed`.
-- `stop` ends the agent (`--tree` also stops every descendant). Without `--tree`, children
-  keep running. A stopped session is resumed by the next `send` (if it can resume).
+- `stop` ends the agent (`--tree` also stops every descendant). Stopping only the
+  parent ends pending retries for its delegates. Other delegate work continues.
+  A stopped session is resumed by the next `send` (if it can resume).
   A Codex thread unload that is not confirmed is handled as for `park`: the
   session stops, its siblings keep running, and a resume or fork waits for the
   old process (retryable `unavailable` after 60 s). If the session's running
@@ -2003,7 +2004,9 @@ Always stop the daemon you started.
 - A stopped session that can resume is resumed by a `send`; one that cannot is refused with
   the reason. A running session refuses a `send` unless the send qualifies for a hold. `close` hides,
   `stop` ends the agent.
-- `stop` without `--tree` leaves delegates running; `session tree` shows them.
+- Stopping only the parent ends pending retries for its delegates. Other
+  delegate work continues. Reopening the parent does not restore a cancelled
+  retry. `session tree` shows the delegates.
 - `--home` is a global flag (anywhere on the line). A child process that inherits
   `FLEET_HOME` from your shell talks to the same daemon.
 - Never write into `~/.fleet`, `~/.claude`, `~/.codex` or an attached checkout by hand;

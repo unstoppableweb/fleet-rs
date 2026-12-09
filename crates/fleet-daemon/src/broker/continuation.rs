@@ -164,6 +164,7 @@ impl Inner {
     pub(super) async fn claim_continuation(
         &self,
         attempt: ResumeAttempt,
+        retry: Option<&super::state::RetryWait>,
     ) -> ServiceResult<Option<WakeClaim>> {
         let child = attempt.key.child;
         let (proof, end, scope) = {
@@ -177,6 +178,12 @@ impl Inner {
             let scope = (run.turn_life, run.rec.root, run.background_epoch);
             (grant.proof(), run.owned_wait, scope)
         };
+        if retry.is_some_and(|retry| {
+            retry.cancel.is_cancelled()
+                || !end.is_some_and(|end| end.evidence == EndEvidence::Waiting(retry.id))
+        }) {
+            return Err(stale());
+        }
         let Some(end) = end else {
             return Ok(None);
         };
@@ -293,6 +300,13 @@ impl Inner {
                 revision,
                 ..owner
             };
+            if let Some(retry) = run
+                .retry_wait
+                .as_ref()
+                .filter(|retry| retry.id == wake.waiting.wait)
+            {
+                retry.cancel.cancel();
+            }
             if let Some(wait) = run.background_wait.as_mut()
                 && wait.epoch == run.background_epoch
                 && wait.proof == Some(previous)

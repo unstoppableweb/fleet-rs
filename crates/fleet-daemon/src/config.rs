@@ -468,6 +468,8 @@ pub struct DaemonConfig {
     /// into sessions whose harness can serve in-band tools. Off: agents get
     /// no fleet tools and the broker records nothing.
     pub delegation: bool,
+    /// Allow automatic retries for delegate turns with a provider retry hint.
+    pub delegate_retries: bool,
     /// Whether an agent may launch Antigravity.
     #[serde(skip)]
     pub antigravity_delegates: bool,
@@ -688,6 +690,7 @@ impl Default for DaemonConfig {
             idle_exit_after: None,
             fetch_interval: Duration::from_mins(10),
             delegation: true,
+            delegate_retries: true,
             antigravity_delegates: true,
             antigravity_auto_resume: true,
             agent_grants: crate::policy::AgentGrants::default(),

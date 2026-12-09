@@ -4123,6 +4123,10 @@ One SQLite database `$FLEET_HOME/fleet.db`, WAL mode, `synchronous=NORMAL`.
   owners stop, preserving or removing the old database’s WAL/SHM before replacing
   the main file. SQLite cannot reliably identify an unrelated leftover WAL as a
   restore error. A hardlinked snapshot must first be copied to a single-link file.
+- An older daemon refuses to open a store with a newer schema. The store does
+  not support an in-place downgrade. To return to an older daemon, restore a
+  compatible backup. Restoring it may discard all writes after the backup.
+  Do not change the store's schema version to bypass the check.
 - Backup ownership uses a trusted private namespace, `<db>.fleet-backup-state/`,
   verified as owned by the current user with mode 0700. On macOS, extended ACLs
   are also refused when validating private directories/files: their grants can
@@ -8971,7 +8975,12 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   - *Retry wait.* The daemon can retry a delegate turn after a short wait if a
     retryable failure includes a provider retry hint. It allows up to five
     retries. A new turn from the person in the delegate session ends the wait.
-    The wait holds no tree slot.
+    The wait holds no tree slot. `[daemon].delegate_retries` is on by default.
+    When the option is off, the daemon reports the failure without a retry.
+    Stopping only the parent ends its delegates' pending retry waits. Other
+    delegate work continues. Reopening the parent does not restore a cancelled
+    retry. If the daemon cannot tell whether a competing turn started, it keeps
+    that turn's owner and slot.
   - *Slots.* A slot is held from admission until the delegate's turn ends.
     Spawns, follow-ups to idle delegates, and the notice turns of delegate
     parents all take one, in the tree's single FIFO queue; the freed slot goes

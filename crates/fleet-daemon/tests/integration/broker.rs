@@ -10585,7 +10585,13 @@ async fn base_branch_tools_bind_scope_and_require_explicit_clear() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_delegation_run_that_fails_on_a_usage_limit_gets_no_scheduled_resume() {
-    let rig = rig(limits()).await;
+    let rig = rig_with(DaemonConfig {
+        limits: limits().into(),
+        fetch_interval: Duration::from_hours(24),
+        delegate_retries: true,
+        ..DaemonConfig::default()
+    })
+    .await;
     for (prompt, reason) in [
         ("!limit 100\n!fail limit", "limit"),
         ("!fail-retry 429", "429"),
