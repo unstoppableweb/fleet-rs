@@ -450,21 +450,22 @@ fn launch_error(cfg: &ClaudeConfig, error: &ProcError) -> HarnessError {
     }
 }
 
+pub(crate) fn looks_like_auth(s: &str) -> bool {
+    let s = s.to_ascii_lowercase();
+    [
+        "not logged in",
+        "login",
+        "authenticat",
+        "unauthorized",
+        "invalid api key",
+    ]
+    .iter()
+    .any(|needle| s.contains(needle))
+}
+
 /// Enriches a handshake failure with what the process said on stderr.
 fn startup_error(error: HarnessError, child: &Child) -> HarnessError {
     let tail = tail_of(&child.stderr_tail(), STDERR_TAIL_IN_ERROR);
-    let looks_like_auth = |s: &str| {
-        let s = s.to_ascii_lowercase();
-        [
-            "not logged in",
-            "login",
-            "authenticat",
-            "unauthorized",
-            "invalid api key",
-        ]
-        .iter()
-        .any(|needle| s.contains(needle))
-    };
     match error {
         HarnessError::Launch { program, message }
             if looks_like_auth(&format!("{message} {tail}")) =>

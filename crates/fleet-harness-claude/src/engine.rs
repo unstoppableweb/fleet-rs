@@ -789,7 +789,7 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
         // A compaction the CLI reported as failed ends `Failed` whichever
         // path ends its turn (its `result`, `idle`, or the defensive end),
         // and so does one the CLI never reported at all.
-        let outcome = match (self.compact_failed.take(), outcome) {
+        let mut outcome = match (self.compact_failed.take(), outcome) {
             (Some(message), TurnOutcome::Completed) => TurnOutcome::Failed {
                 message,
                 retryable: false,
@@ -808,6 +808,11 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
         // CLI may still be blocked on it, so it is answered (a denial that
         // also stops the CLI) and resolved before the turn is announced over.
         self.cancel_approvals(true).await;
+        if std::mem::take(&mut self.private_startup)
+            && let TurnOutcome::Failed { message, .. } = &mut outcome
+        {
+            *message = "Claude startup diagnostic omitted.".into();
+        }
         self.shared.denied.lock().clear();
         let fork_point = self.fork_point.take().filter(|(ended, _)| *ended == turn);
         if native {
@@ -1133,7 +1138,6 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
             }
             return;
         }
-        self.private_startup = false;
         // A fresh turn: an `idle` still in flight is the previous turn's, and
         // so are the messages still waiting from it.
         self.cli_active = false;
@@ -1562,18 +1566,16 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
                 ..
             }) = self.pending.remove(&id)
         {
-            let message = if self.private_startup {
-                "Claude failed to initialize.".into()
-            } else {
-                match normalize::outcome_of(&parsed, false) {
-                    TurnOutcome::Failed { message, .. } => message,
-                    other => format!("claude ended before initialize: {other:?}"),
-                }
+            let message = match normalize::outcome_of(&parsed, false) {
+                TurnOutcome::Failed { message, .. } => message,
+                other => format!("claude ended before initialize: {other:?}"),
             };
-            let _ = reply.send(Err(HarnessError::Launch {
-                program: "claude".into(),
-                message,
-            }));
+            let _ = reply.send(Err(self.initialize_error(message, |message| {
+                HarnessError::Launch {
+                    program: "claude".into(),
+                    message,
+                }
+            })));
             return;
         }
         let Some(turn) = self.turn_now() else {
@@ -1722,6 +1724,11 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
             SystemKind::Init => {
                 if let Ok(init) = serde_json::from_str::<InitMsg>(text) {
                     self.on_init(init).await;
+                    self.private_startup = self.private_startup
+                        && self
+                            .pending
+                            .values()
+                            .any(|pending| matches!(pending.kind, PendingKind::Init(_)));
                 }
             }
             SystemKind::CommandsChanged => {
@@ -2037,6 +2044,20 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
 
     // ----- control_response / control_cancel_request ----------------------
 
+    fn initialize_error(
+        &self,
+        message: String,
+        fallback: impl FnOnce(String) -> HarnessError,
+    ) -> HarnessError {
+        match self.private_startup {
+            false => fallback(message),
+            true if crate::driver::looks_like_auth(&message) => {
+                HarnessError::Auth("Claude authentication failed.".into())
+            }
+            true => fallback("Claude failed to initialize.".into()),
+        }
+    }
+
     async fn on_control_response(&mut self, frame: &Frame<'_>) {
         let Some(raw) = frame.response else {
             return;
@@ -2050,8 +2071,6 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
         };
         let result = if body.subtype.as_ref() == "success" {
             Ok(())
-        } else if self.private_startup && matches!(pending.kind, PendingKind::Init(_)) {
-            Err("Claude failed to initialize.".into())
         } else {
             Err(body.error.unwrap_or_else(|| "request failed".to_owned()))
         };
@@ -2059,6 +2078,7 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
         match pending.kind {
             PendingKind::Init(reply) => {
                 if result.is_ok() {
+                    self.private_startup &= !self.init_seen;
                     self.record_prompt_version(
                         payload
                             .as_ref()
@@ -2074,7 +2094,10 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
                     let commands = payload.as_mut().and_then(|p| p.get_mut("commands"));
                     self.report_commands(commands.map(Value::take)).await;
                 }
-                let _ = reply.send(result.map_err(HarnessError::Protocol));
+                let _ = reply.send(
+                    result
+                        .map_err(|message| self.initialize_error(message, HarnessError::Protocol)),
+                );
             }
             PendingKind::Effort(effort) => match result {
                 Ok(()) => {

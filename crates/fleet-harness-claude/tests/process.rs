@@ -497,11 +497,21 @@ async fn startup_failure_surfaces_stderr_in_the_launch_error() {
 
 #[tokio::test]
 async fn appended_prompt_is_not_in_initialize_failure_diagnostics() {
+    check_initialize_failure("").await;
+}
+
+#[tokio::test]
+async fn appended_prompt_preserves_initialize_auth_error() {
+    check_initialize_failure("Unauthorized: ").await;
+}
+
+async fn check_initialize_failure(prefix: &str) {
     const MARKER: &str = "fleet-initialize-echo-marker";
     for response in [
         r#"{"type":"control_response","response":{"subtype":"error","request_id":"%s","error":"fleet-initialize-echo-marker"}}"#,
         r#"{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["fleet-initialize-echo-marker"]}"#,
     ] {
+        let response = response.replace(MARKER, &format!("{prefix}{MARKER}"));
         let body = format!(
             r#"IFS= read -r line
 case "$line $*" in *'{MARKER}'*) ;; *) exit 2 ;; esac
@@ -541,7 +551,46 @@ printf '{response}\n' "$id"
             ),
             (false, false, false)
         );
+        assert_eq!(matches!(error, HarnessError::Auth(_)), !prefix.is_empty());
     }
+}
+
+#[tokio::test]
+async fn appended_prompt_is_not_in_first_native_init_diagnostics() {
+    const MARKER: &str = "fleet-native-init-echo-marker";
+    let body = r#"
+IFS= read -r init
+reply_ok "$init"
+IFS= read -r user
+case "$user" in *'"type":"user"'*) ;; *) exit 2 ;; esac
+printf '{"type":"system","subtype":"init","plugin_errors":["fleet-native-init-echo-marker"],"permissionMode":"fleet-native-init-echo-marker"}\n'
+printf '{"type":"assistant","message":{"id":"m1","content":[{"type":"text","text":"ordinary reply"}]}}\n'
+echo 'fleet-native-init-echo-marker' >&2
+exit 3
+"#;
+    let (fx, driver) = Fixture::new(body);
+    let mut spec = fx.spec();
+    spec.system_prompt_append = Some(MARKER.into());
+    let path = fx.dir.path().join("log.txt");
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_writer(std::fs::File::create(&path).unwrap())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let (sink, mut stream) = channel(64);
+    let session = driver.open(spec, sink).await.unwrap();
+    session
+        .start_turn(TurnId::new(), TurnInput::text("go"))
+        .await
+        .unwrap();
+    let events = format!("{:?}", until(&mut stream, is_exit).await);
+    let logs = std::fs::read_to_string(path).unwrap();
+    assert!(events.contains("plugin_error") && events.contains("ordinary reply"));
+    assert!(logs.contains("spawned child"));
+    assert_eq!(
+        (events.contains(MARKER), logs.contains(MARKER)),
+        (false, false)
+    );
 }
 
 #[tokio::test]
