@@ -470,12 +470,18 @@ impl ToolHost for EchoHost {
 async fn initialize_handshake_registers_the_fleet_server() {
     let mut r = rig(RigOptions::default());
     let session = Arc::clone(&r.session);
-    let init = tokio::spawn(async move { session.link().initialize(true).await });
+    let init = tokio::spawn(async move {
+        session
+            .link()
+            .initialize(true, Some("-wire marker\nélan".into()))
+            .await
+    });
     let req = r.cli.recv().await;
     assert_eq!(req["type"], "control_request");
     assert_eq!(
         req["request"],
-        json!({"subtype": "initialize", "hooks": null, "sdkMcpServers": ["fleet"]})
+        json!({"subtype": "initialize", "hooks": null, "sdkMcpServers": ["fleet"],
+               "appendSystemPrompt": "-wire marker\nélan"})
     );
     r.cli.ack(&req, json!({"commands": []})).await;
     init.await.unwrap().unwrap();
@@ -485,7 +491,7 @@ async fn initialize_handshake_registers_the_fleet_server() {
 async fn initialize_without_tools_omits_the_server_list() {
     let mut r = rig(RigOptions::default());
     let session = Arc::clone(&r.session);
-    let init = tokio::spawn(async move { session.link().initialize(false).await });
+    let init = tokio::spawn(async move { session.link().initialize(false, None).await });
     let req = r.cli.recv().await;
     assert_eq!(
         req["request"],
@@ -499,7 +505,7 @@ async fn initialize_without_tools_omits_the_server_list() {
 async fn startup_failure_result_fails_initialize_with_the_cli_error() {
     let mut r = rig(RigOptions::default());
     let session = Arc::clone(&r.session);
-    let init = tokio::spawn(async move { session.link().initialize(false).await });
+    let init = tokio::spawn(async move { session.link().initialize(false, None).await });
     let _req = r.cli.recv().await;
     r.cli.send_fixture("resume_failure").await;
     let err = init.await.unwrap().unwrap_err();
@@ -770,7 +776,7 @@ async fn generated_text_is_flagged_without_being_rewritten_as_a_file() {
     use fleet_core::handoff::InputOrigin;
     let mut rig = rig(RigOptions::default());
     let session = Arc::clone(&rig.session);
-    let init = tokio::spawn(async move { session.link().initialize(false).await });
+    let init = tokio::spawn(async move { session.link().initialize(false, None).await });
     let request = rig.cli.recv().await;
     rig.cli
         .ack(&request, json!({"claude_code_version":"2.1.248"}))
@@ -793,7 +799,7 @@ async fn generated_parts_arrive_in_order_without_native_mentions_on_an_older_or_
     for version in [None, Some("2.1.247"), Some("2.1.248")] {
         let mut rig = rig(RigOptions::default());
         let session = Arc::clone(&rig.session);
-        let init = tokio::spawn(async move { session.link().initialize(false).await });
+        let init = tokio::spawn(async move { session.link().initialize(false, None).await });
         let request = rig.cli.recv().await;
         rig.cli
             .ack(
@@ -888,7 +894,7 @@ async fn an_attachment_with_an_at_token_is_never_silently_omitted() {
             .unwrap(),
         );
         let session = Arc::clone(&rig.session);
-        let init = tokio::spawn(async move { session.link().initialize(false).await });
+        let init = tokio::spawn(async move { session.link().initialize(false, None).await });
         let request = rig.cli.recv().await;
         let reply = version.map_or_else(
             || json!({}),
@@ -2147,7 +2153,7 @@ async fn the_initialize_answer_feeds_the_model_cache() {
         "before any answer"
     );
     let session = Arc::clone(&r.session);
-    let init = tokio::spawn(async move { session.link().initialize(false).await });
+    let init = tokio::spawn(async move { session.link().initialize(false, None).await });
     let req = r.cli.recv().await;
     r.cli
         .ack(
@@ -3091,7 +3097,7 @@ fn entry<'a>(report: &'a CommandReport, name: &str) -> &'a fleet_core::commands:
 /// and returns once the open completed.
 async fn open_with(r: &mut Rig, response: Value) {
     let session = Arc::clone(&r.session);
-    let init = tokio::spawn(async move { session.link().initialize(false).await });
+    let init = tokio::spawn(async move { session.link().initialize(false, None).await });
     let req = r.cli.recv().await;
     r.cli.ack(&req, response).await;
     init.await.unwrap().unwrap();

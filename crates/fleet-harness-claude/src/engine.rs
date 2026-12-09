@@ -129,7 +129,6 @@ fn compaction_of(
 }
 
 /// An item on the stdin queue.
-#[derive(Debug)]
 pub(crate) enum Out {
     /// One complete NDJSON line, `\n` included.
     Line(Vec<u8>),
@@ -138,10 +137,10 @@ pub(crate) enum Out {
 }
 
 /// Commands from the session handle to the actor.
-#[derive(Debug)]
 pub(crate) enum Cmd {
     Initialize {
         sdk_servers: bool,
+        append_system_prompt: Option<String>,
         reply: oneshot::Sender<Result<(), HarnessError>>,
     },
     StartTurn {
@@ -307,10 +306,18 @@ impl Drop for ExitGuard {
 
 impl Link {
     /// Sends `initialize` and waits for the CLI's answer.
-    pub(crate) async fn initialize(&self, sdk_servers: bool) -> Result<(), HarnessError> {
+    pub(crate) async fn initialize(
+        &self,
+        sdk_servers: bool,
+        append_system_prompt: Option<String>,
+    ) -> Result<(), HarnessError> {
         let (reply, rx) = oneshot::channel();
         self.cmd_tx
-            .send(Cmd::Initialize { sdk_servers, reply })
+            .send(Cmd::Initialize {
+                sdk_servers,
+                append_system_prompt,
+                reply,
+            })
             .await
             .map_err(|_| HarnessError::Closed)?;
         rx.await.map_err(|_| HarnessError::Closed)?
@@ -412,6 +419,7 @@ where
         background_truncated: false,
         limits,
         pending: HashMap::new(),
+        private_startup: false,
         next_ctl: 0,
         usage: crate::usage::Tracker::new(fresh, &shared.native.lock().extra),
         cost_baseline: fresh.then_some(0.0),
@@ -552,6 +560,7 @@ struct Actor<R> {
     background_truncated: bool,
     limits: Limits,
     pending: HashMap<String, PendingCtl>,
+    private_startup: bool,
     next_ctl: u64,
     /// Last cumulative `total_cost_usd`; `None` while unknown (resumed).
     cost_baseline: Option<f64>,
@@ -665,7 +674,12 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
 
     // ----- emitting and writing ------------------------------------------
 
-    async fn emit(&mut self, kind: EventKind) {
+    async fn emit(&mut self, mut kind: EventKind) {
+        if self.private_startup
+            && let EventKind::Notice { notice } = &mut kind
+        {
+            notice.message = "Claude startup diagnostic omitted.".into();
+        }
         if self.sink.emit(kind).await.is_err() {
             self.fatal.get_or_insert(EndReason::SinkClosed);
         }
@@ -961,11 +975,17 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
             return;
         }
         match cmd {
-            Cmd::Initialize { sdk_servers, reply } => {
+            Cmd::Initialize {
+                sdk_servers,
+                append_system_prompt,
+                reply,
+            } => {
+                self.private_startup = append_system_prompt.is_some();
                 let servers = [FLEET_MCP_SERVER_NAME];
                 let request = OutRequest::Initialize {
                     hooks: None,
                     sdk_mcp_servers: sdk_servers.then_some(&servers[..]),
+                    append_system_prompt: append_system_prompt.as_deref(),
                 };
                 let timeout = self.limits.startup_timeout;
                 self.send_ctl(request, PendingKind::Init(reply), timeout)
@@ -1113,6 +1133,7 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
             }
             return;
         }
+        self.private_startup = false;
         // A fresh turn: an `idle` still in flight is the previous turn's, and
         // so are the messages still waiting from it.
         self.cli_active = false;
@@ -1541,9 +1562,13 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
                 ..
             }) = self.pending.remove(&id)
         {
-            let message = match normalize::outcome_of(&parsed, false) {
-                TurnOutcome::Failed { message, .. } => message,
-                other => format!("claude ended before initialize: {other:?}"),
+            let message = if self.private_startup {
+                "Claude failed to initialize.".into()
+            } else {
+                match normalize::outcome_of(&parsed, false) {
+                    TurnOutcome::Failed { message, .. } => message,
+                    other => format!("claude ended before initialize: {other:?}"),
+                }
             };
             let _ = reply.send(Err(HarnessError::Launch {
                 program: "claude".into(),
@@ -1812,7 +1837,9 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
     /// of (for example `ExitPlanMode`) is announced.
     async fn on_cli_mode(&mut self, arg: &str) {
         let Some(mode) = permission_mode_from_arg(arg) else {
-            tracing::debug!(session = %self.shared.session, mode = arg, "claude is in a permission mode fleet has no equivalent for");
+            if !self.private_startup {
+                tracing::debug!(session = %self.shared.session, mode = arg, "claude is in a permission mode fleet has no equivalent for");
+            }
             return;
         };
         self.apply_mode(mode).await;
@@ -2023,6 +2050,8 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
         };
         let result = if body.subtype.as_ref() == "success" {
             Ok(())
+        } else if self.private_startup && matches!(pending.kind, PendingKind::Init(_)) {
+            Err("Claude failed to initialize.".into())
         } else {
             Err(body.error.unwrap_or_else(|| "request failed".to_owned()))
         };

@@ -32,6 +32,7 @@ uuid.workspace = true
 fleet-core = { workspace = true, features = ["test-support"] }
 tokio = { workspace = true, features = ["test-util"] }
 tempfile = { package = "fleet-test-tempdir", path = "../../tests/support" }
+tracing-subscriber.workspace = true
 
 [lints]
 workspace = true

@@ -2504,6 +2504,11 @@ changed between turns), `attachments` (files can be attached to a message),
 system prompt: Claude, and an ACP agent that advertises a `_meta` append). Orchestration reads capabilities — **never** branches on the
 harness name.
 
+Fleet sends the Claude append in `initialize.appendSystemPrompt` over stdin.
+Fleet does not add this text to the argument list or environment.
+Fleet omits the replacement prompt and does not set the snapshot policy.
+When Fleet sends an append, it discards stderr and masks startup diagnostic text.
+
 ### Timestamped session history (`session.lifecycle`)
 
 The daemon records each lifecycle transition as an `ItemBody::SessionState`

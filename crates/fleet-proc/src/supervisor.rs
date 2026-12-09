@@ -222,9 +222,8 @@ impl Supervisor {
 
     /// Spawn a child in its own process group.
     ///
-    /// stderr is always piped and drained in the background; stdin/stdout are
-    /// piped or null per the spec. `kill_on_drop` is set as a last resort for
-    /// runtime teardown.
+    /// Each stream is piped or null per the spec. Piped stderr drains in the
+    /// background. `kill_on_drop` is a last resort for runtime teardown.
     pub fn spawn(&self, spec: SpawnSpec) -> Result<Child> {
         self.spawn_with_env_removals(spec, None, &[])
     }
@@ -262,7 +261,7 @@ impl Supervisor {
         cmd.args(&spec.args)
             .stdin(spec.stdin)
             .stdout(spec.stdout)
-            .stderr(std::process::Stdio::piped())
+            .stderr(spec.stderr)
             .kill_on_drop(true);
         if let Some(cwd) = &spec.cwd {
             cmd.current_dir(cwd);

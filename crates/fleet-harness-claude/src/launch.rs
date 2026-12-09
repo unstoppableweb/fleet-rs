@@ -20,7 +20,7 @@ use uuid::Uuid;
 use crate::catalog::EFFORT_LEVELS;
 use crate::config::ClaudeConfig;
 
-/// Longest `--append-system-prompt` value passed on the command line
+/// Longest `--mcp-config` value passed on the command line
 /// (Linux caps a single argument at 128 KiB).
 const MAX_ARG_BYTES: usize = 100 * 1024;
 
@@ -198,16 +198,6 @@ pub(crate) fn plan(cfg: &ClaudeConfig, spec: &SessionSpec) -> Result<Launch, Har
     let allow_full_access = spec.permission_mode == PermissionMode::FullAccess;
     if allow_full_access {
         push("--allow-dangerously-skip-permissions");
-    }
-
-    if let Some(prompt) = &spec.system_prompt_append {
-        if prompt.len() > MAX_ARG_BYTES {
-            return Err(HarnessError::Protocol(format!(
-                "system prompt append is {} bytes; the command-line limit is {MAX_ARG_BYTES}",
-                prompt.len()
-            )));
-        }
-        push(&format!("--append-system-prompt={prompt}"));
     }
 
     let resume = spec.resume.as_ref().and_then(|r| r.id.as_deref());
@@ -773,7 +763,7 @@ mod tests {
         };
         let a = argv(&plan(&cfg, &s).unwrap());
         assert!(a.contains(&"--model=haiku".to_owned()));
-        assert!(a.contains(&"--append-system-prompt=-be terse".to_owned()));
+        assert!(!a.iter().any(|arg| arg.contains("-be terse")));
         let dirs: Vec<_> = a
             .windows(2)
             .filter(|w| w[0] == "--plugin-dir")
@@ -781,16 +771,6 @@ mod tests {
             .collect();
         assert_eq!(dirs, ["/plugins/a", "/plugins/b"]);
         assert_eq!(&a[a.len() - 2..], ["--effort", "low"]);
-    }
-
-    #[test]
-    fn oversize_prompt_is_rejected() {
-        let mut s = spec();
-        s.system_prompt_append = Some("x".repeat(MAX_ARG_BYTES + 1));
-        assert!(matches!(
-            plan(&ClaudeConfig::default(), &s),
-            Err(HarnessError::Protocol(_))
-        ));
     }
 
     #[test]

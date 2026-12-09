@@ -14,7 +14,7 @@ use fleet_harness::tools::FLEET_MCP_SERVER_NAME;
 use fleet_harness::{
     CloseMode, EventSink, HarnessDriver, HarnessError, HarnessSession, ModelsSaved, SessionSpec,
 };
-use fleet_proc::{Child, ExitKind, ProcError, ShutdownLadder, SpawnSpec, Supervisor};
+use fleet_proc::{Child, ExitKind, ProcError, ShutdownLadder, SpawnSpec, StdioMode, Supervisor};
 use parking_lot::Mutex;
 
 use crate::catalog::ModelCache;
@@ -206,10 +206,16 @@ impl HarnessDriver for ClaudeDriver {
                 None => policy.remove(key),
             };
         }
+        let stderr = if spec.system_prompt_append.is_some() {
+            StdioMode::Null
+        } else {
+            StdioMode::Piped
+        };
         let process = SpawnSpec::new(&cfg.binary)
             .args(&launch.args)
             .cwd(&spec.cwd)
             .env(policy)
+            .stderr(stderr)
             .label(format!("claude:{}", spec.session));
         spec.ensure_can_open()?;
         let mut child = self
@@ -287,7 +293,7 @@ impl HarnessDriver for ClaudeDriver {
         // and registers the in-band fleet tool server when there is one.
         let init = tokio::time::timeout(
             cfg.startup_timeout + Duration::from_secs(5),
-            link.initialize(sdk_tools.is_some()),
+            link.initialize(sdk_tools.is_some(), spec.system_prompt_append),
         )
         .await
         .unwrap_or(Err(HarnessError::Timeout("initialize")));
