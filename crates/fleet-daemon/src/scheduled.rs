@@ -61,6 +61,7 @@ const KEEP_FINAL: Duration = Duration::from_hours(30 * 24);
 /// Most record JSON one `list_scheduled_sends` page carries: half the 8 MiB
 /// frame, leaving room for the envelope and the codec's own expansion.
 const MAX_PAGE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_ERROR_BYTES: usize = 1024;
 /// How long a due send waits, in line and without a delivery slot, for its
 /// session to finish resuming or another send to it (then it fires anyway,
 /// and a still-settling session refuses it `conflict`). A running turn holds
@@ -424,8 +425,7 @@ impl Open {
     }
 }
 
-/// What an open record costs in memory, roughly: its text, paths and creator
-/// tree.
+/// Approximate memory cost of text, paths, creator tree, and the last error.
 fn weight(send: &ScheduledSend) -> usize {
     let text: usize = send
         .input
@@ -449,6 +449,11 @@ fn weight(send: &ScheduledSend) -> usize {
         .map(|a| a.path.as_os_str().len())
         .sum::<usize>()
         + tree
+        + send
+            .last_occurrence
+            .as_ref()
+            .and_then(|last| last.error.as_ref())
+            .map_or(0, |error| error.code.len() + error.message.len())
 }
 
 fn is_automatic_usage_retry(send: &ScheduledSend) -> bool {
@@ -2502,6 +2507,12 @@ impl ScheduledSendService {
                 });
             }
             _ => unreachable!("non-terminal scheduled delivery outcome: {row:?}"),
+        }
+        if let Some(error) = &mut send.error
+            && error.message.len() > MAX_ERROR_BYTES
+        {
+            error.message =
+                error.message[..error.message.floor_char_boundary(MAX_ERROR_BYTES)].to_owned();
         }
     }
 

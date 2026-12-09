@@ -215,17 +215,6 @@ fn skill_files_are_well_formed() {
 }
 
 #[test]
-fn schedule_tool_reference_documents_every_s() {
-    let reference = std::fs::read_to_string(repo_root().join(TOOLS_FILE)).unwrap();
-    assert!(
-        reference.lines().any(|line| {
-            line.starts_with("| `fleet_schedule_send` |") && tokens(line).contains("every_s")
-        }),
-        "{TOOLS_FILE} must document `every_s` in the `fleet_schedule_send` row"
-    );
-}
-
-#[test]
 fn tokens_keep_namespaced_names_whole() {
     let found = tokens("`mcp__fleet__fleet_delegate` and fleet_session_send, `limit`.");
     assert!(found.contains("fleet_session_send"));

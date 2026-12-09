@@ -58,6 +58,7 @@ const USAGE_RELEASE_SPACING: Duration = Duration::from_secs(15);
 struct EndpointRoutingFakeDriver {
     inner: FakeDriver,
     as_acp: bool,
+    oversized_resume_error: bool,
 }
 
 #[async_trait]
@@ -94,6 +95,9 @@ impl HarnessDriver for EndpointRoutingFakeDriver {
         spec: SessionSpec,
         sink: EventSink,
     ) -> Result<Arc<dyn HarnessSession>, HarnessError> {
+        if self.oversized_resume_error && spec.resume.is_some() {
+            return Err(HarnessError::Unavailable("€".repeat(3 * 1024 * 1024)));
+        }
         self.inner.open(spec, sink).await
     }
 }
@@ -303,6 +307,38 @@ async fn occurrence(kernel: &Kernel, id: ScheduledSendId) -> (ScheduledSend, ser
     let saved = serde_json::to_value(&send).unwrap();
     assert_eq!(saved["every_s"], 60);
     (send, saved["last_occurrence"].clone())
+}
+
+#[tokio::test]
+async fn recurring_harness_error_keeps_the_next_record_on_the_list() {
+    let (home, cwd) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let clock = ManualClock::new(T0);
+    let drivers = DriverRegistry::new().with(Arc::new(EndpointRoutingFakeDriver {
+        oversized_resume_error: true,
+        ..EndpointRoutingFakeDriver::default()
+    }));
+    let kernel = open_with(home.path(), Arc::clone(&clock), drivers).await;
+    let target = session(&kernel, cwd.path()).await;
+    let ctx = RequestCtx::internal();
+    let input = TurnInput::text("start");
+    let sessions = &kernel.sessions;
+    let turn = sessions.send_turn(&ctx, target, input).await.unwrap();
+    crate::wait::turn_ended(&kernel, target, turn).await;
+    kernel.sessions.park(target).await.unwrap();
+    let send = recurring(&kernel, target, "first").await;
+    let due = Timestamp(T0.0 + 180_000);
+    let later = schedule(&kernel, target, "later", SendOptions::default(), due).await;
+    clock.advance(MINUTE);
+    occurrence(&kernel, send.id).await;
+    let rows = listed(&kernel, target).await;
+    assert_eq!(rows.len(), 2, "both schedules must fit on the first page");
+    assert_eq!([rows[0].id, rows[1].id], [send.id, later.id]);
+    let last = rows[0].last_occurrence.as_ref().unwrap();
+    assert_eq!(last.state, ScheduledState::Failed);
+    let error = last.error.as_ref().unwrap();
+    assert_eq!(error.code, "unavailable");
+    assert!(!error.message.is_empty() && error.message.len() <= 1024);
+    kernel.shutdown().await;
 }
 
 #[tokio::test]
@@ -3994,6 +4030,7 @@ async fn check_antigravity_usage_retries(config: DaemonConfig, refusal: Option<&
         DriverRegistry::new().with(Arc::new(EndpointRoutingFakeDriver {
             inner: acp.clone(),
             as_acp: true,
+            oversized_resume_error: false,
         }))
     } else {
         DriverRegistry::new().with(Arc::new(FakeDriver::default()))
@@ -4047,6 +4084,7 @@ async fn check_antigravity_usage_retries(config: DaemonConfig, refusal: Option<&
             DriverRegistry::new().with(Arc::new(EndpointRoutingFakeDriver {
                 inner: acp,
                 as_acp: true,
+                oversized_resume_error: false,
             })),
         )
         .await;
