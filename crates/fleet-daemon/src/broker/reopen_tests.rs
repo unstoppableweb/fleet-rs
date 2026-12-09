@@ -2944,6 +2944,170 @@ async fn chosen_model_peer_wake_retry_rechecks_authority_before_driver_open() {
     .unwrap();
 }
 
+async fn park_for_handoff(rig: &Rig, recipient: SessionId) {
+    rig.kernel.sessions.park(recipient).await.unwrap();
+    let queued = rig
+        .kernel
+        .sessions
+        .queue_handoff(
+            true,
+            recipient,
+            fleet_protocol::HandoffChange::Queue {
+                harness: HarnessRef::new(HarnessKind::Codex),
+                force: false,
+                covers: None,
+            },
+            fleet_core::Change::Keep,
+            fleet_core::Change::Keep,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        queued.handoff.unwrap().pending.unwrap().harness.kind,
+        HarnessKind::Codex
+    );
+}
+
+#[tokio::test]
+async fn chosen_model_peer_handoff_rechecks_authority_before_driver_open() {
+    use fleet_core::model::{ModelHold, PermissionMode};
+
+    tokio::time::timeout(WAIT, async {
+        let rig = Rig::new().await;
+        let recipient = rig
+            .root_with_mode(
+                HarnessKind::Fake,
+                "fake:chunks=1",
+                Some(PermissionMode::FullAccess),
+            )
+            .await;
+        let peer = rig
+            .root_with_mode(
+                HarnessKind::Fake,
+                "fake:chunks=1",
+                Some(PermissionMode::FullAccess),
+            )
+            .await;
+        park_for_handoff(&rig, recipient).await;
+        let mut saved = rig.kernel.sessions.get(recipient).await.unwrap();
+        saved.model = Some("fake-fast".into());
+        saved.model_hold = Some(Box::new(ModelHold {
+            chosen: true,
+            ..ModelHold::new("the model needs confirmation", None, None)
+        }));
+        rig.inner()
+            .deps
+            .store
+            .write(fleet_store::WriteCmd::UpsertSession(saved))
+            .await
+            .unwrap();
+
+        *rig.probe.fail_open.lock() = Some(recipient);
+        let (starting, release_start) = rig.kernel.sessions.starting_gate().arm(recipient);
+        let call = peer_wake(&rig, peer, recipient, "retry mail");
+        starting.await.unwrap();
+        narrow_peer(&rig, peer).await;
+        release_start.send(()).unwrap();
+        let reply = call.await.unwrap();
+        let probe = *rig.probe.fail_open.lock();
+        let saved = rig.kernel.sessions.get(recipient).await.unwrap();
+        let mail_held = rig.inner().state.lock().mail.contains_key(&recipient);
+        rig.kernel.shutdown().await;
+
+        assert_eq!(
+            probe,
+            Some(recipient),
+            "A refused request starts no launch."
+        );
+        assert!(reply.is_error && reply.text.contains("policy_blocked"));
+        assert_eq!(saved.harness.kind, HarnessKind::Fake);
+        assert_eq!(saved.state, SessionState::Parked);
+        assert!(!mail_held);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn guarded_delegate_handoff_rechecks_authority_before_driver_open() {
+    use fleet_core::event::Provenance;
+    use fleet_core::model::PermissionMode;
+
+    tokio::time::timeout(WAIT, async {
+        let rig = Rig::new().await;
+        let parent = rig
+            .root_with_mode(
+                HarnessKind::Fake,
+                "fake:chunks=1",
+                Some(PermissionMode::FullAccess),
+            )
+            .await;
+        let recipient = rig.long_delegate(parent).await;
+        rig.finish(parent, recipient).await;
+        rig.wait_state(recipient, &SessionState::Idle).await;
+        rig.kernel
+            .sessions
+            .update_settings(
+                recipient,
+                fleet_core::Change::Keep,
+                fleet_core::Change::Keep,
+                Some(PermissionMode::FullAccess),
+                None,
+            )
+            .await
+            .unwrap();
+        park_for_handoff(&rig, recipient).await;
+        let saved = rig.kernel.sessions.get(recipient).await.unwrap();
+        assert_eq!(saved.parent, Some(parent));
+        assert!(saved.model_hold.is_none());
+        let guard = rig.inner().queued_guard(
+            parent,
+            recipient,
+            crate::reach::QueuedAuthority {
+                floor: PermissionMode::FullAccess,
+                processes: crate::reach::HarnessProcesses::default(),
+                senders: vec![parent],
+                followups: Vec::new(),
+            },
+        );
+
+        *rig.probe.fail_open.lock() = Some(recipient);
+        let (starting, release_start) = rig.kernel.sessions.starting_gate().arm(recipient);
+        let kernel = Arc::clone(&rig.kernel);
+        let call = tokio::spawn(async move {
+            kernel
+                .sessions
+                .send_turn_as_guarded(
+                    &RequestCtx::internal(),
+                    recipient,
+                    TurnInput::text("retry mail"),
+                    Provenance::Agent { from: parent },
+                    Some(guard),
+                )
+                .await
+        });
+        starting.await.unwrap();
+        narrow_peer(&rig, parent).await;
+        release_start.send(()).unwrap();
+        let error = call.await.unwrap().unwrap_err();
+        let probe = *rig.probe.fail_open.lock();
+        let saved = rig.kernel.sessions.get(recipient).await.unwrap();
+        rig.kernel.shutdown().await;
+
+        assert_eq!(
+            probe,
+            Some(recipient),
+            "A refused request starts no launch."
+        );
+        assert_eq!(error.code, fleet_protocol::error::ErrorCode::Unauthorized);
+        assert!(error.not_sent);
+        assert_eq!(saved.harness.kind, HarnessKind::Fake);
+        assert_eq!(saved.state, SessionState::Parked);
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn competing_peer_wake_reports_opening_in_progress() {
     tokio::time::timeout(WAIT, async {
@@ -3017,6 +3181,82 @@ async fn peer_wake_holds_mail_after_saved_speed_refusal() {
         );
         assert!(!reply.is_error);
         assert!(mail_held);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn chosen_model_peer_wake_holds_mail_after_build_refusal() {
+    use fleet_core::model::ModelHold;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    tokio::time::timeout(WAIT, async {
+        let mut rig = Rig::new().await;
+        let recipient = rig.root().await;
+        let unguarded = rig.root().await;
+        let peer = rig.root().await;
+        for target in [recipient, unguarded] {
+            rig.kernel.sessions.park(target).await.unwrap();
+            let mut saved = rig.kernel.sessions.get(target).await.unwrap();
+            saved.model = Some("fake-fast".into());
+            saved.model_hold = Some(Box::new(ModelHold {
+                chosen: true,
+                ..ModelHold::new("the model needs confirmation", None, None)
+            }));
+            rig.inner()
+                .deps
+                .store
+                .write(fleet_store::WriteCmd::UpsertSession(saved))
+                .await
+                .unwrap();
+        }
+        let bin = rig.home.join("probe-ferric/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        for name in ["ferric", "cargo"] {
+            let file = bin.join(name);
+            std::fs::write(&file, "").unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        rig.restart().await;
+        rig.resume(peer).await;
+        std::fs::set_permissions(bin.join("cargo"), std::fs::Permissions::from_mode(0o600))
+            .unwrap();
+
+        *rig.probe.fail_open.lock() = Some(recipient);
+        let reply = peer_wake(&rig, peer, recipient, "build refusal")
+            .await
+            .unwrap();
+        let probe = *rig.probe.fail_open.lock();
+        let state = rig.state(recipient).await;
+        let mail_held = rig.inner().state.lock().mail.contains_key(&recipient);
+        *rig.probe.fail_open.lock() = Some(unguarded);
+        let error = rig
+            .kernel
+            .sessions
+            .send_turn(
+                &RequestCtx::internal(),
+                unguarded,
+                TurnInput::text("build refusal"),
+            )
+            .await
+            .unwrap_err();
+        let unguarded_probe = *rig.probe.fail_open.lock();
+        rig.kernel.shutdown().await;
+
+        assert_eq!(error.code, fleet_protocol::error::ErrorCode::Unavailable);
+        assert_eq!(unguarded_probe, Some(unguarded));
+        assert_eq!(
+            probe,
+            Some(recipient),
+            "A refused request starts no launch."
+        );
+        let receipt: Value = serde_json::from_str(&reply.text).unwrap();
+        assert_eq!(receipt["delivery"], "held_until_next_turn");
+        assert!(!reply.is_error);
+        assert_eq!(state, SessionState::Parked);
+        assert!(mail_held);
+        assert!(error.not_sent);
     })
     .await
     .unwrap();

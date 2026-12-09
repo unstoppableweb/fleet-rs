@@ -8885,8 +8885,10 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   `permission_mode` ranks above the sender's (a message makes the recipient
   act on its own authority, so a narrowed child could otherwise steer its
   `full_access` parent). The daemon checks sender authority before each
-  launch attempt and again at dispatch. A peer message wakes an eligible
-  parked top-level session by default. With `wake: false`, or when the
+  launch attempt and again at dispatch. Fleet checks a new delegate child's
+  sender authority at admission and dispatch. The shared pre-driver recheck
+  applies only to existing sessions. A peer message wakes an eligible parked
+  top-level session by default. With `wake: false`, or when the
   recipient is a parked delegate, the tool holds the message for the
   recipient’s next turn. If a wake is in progress and the recipient still
   shows as parked, the tool holds the message and gives the reason in `note`.
