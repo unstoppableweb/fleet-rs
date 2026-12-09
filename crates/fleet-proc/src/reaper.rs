@@ -30,14 +30,17 @@ use std::io;
 use std::process::ExitStatus;
 use std::sync::Arc;
 
-use tokio::process::{ChildStderr, ChildStdin, ChildStdout, Command};
+#[cfg(not(windows))]
+use tokio::process::Command;
+use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
 
 use crate::gate::Gate;
 
 /// Which implementation reaps leaders.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ReaperKind {
-    /// The best one for the platform: kqueue `EVFILT_PROC` on macOS, the
+    /// The best one for the platform: kqueue `EVFILT_PROC` on macOS,
+    /// `RegisterWaitForSingleObject` with Job Objects on Windows, and the
     /// portable path (`pidfd` on Linux) elsewhere. Falls back to the
     /// portable path if the kqueue reaper cannot start.
     #[default]
@@ -62,6 +65,8 @@ impl ReaperKind {
 /// A freshly spawned leader and its pipes.
 pub(crate) struct Spawned {
     pub(crate) pid: u32,
+    #[cfg(windows)]
+    pub(crate) start_time: crate::identity::StartTime,
     /// The only way to signal the child (see [`Gate`]).
     pub(crate) gate: Arc<Gate>,
     pub(crate) leader: Leader,
@@ -74,7 +79,9 @@ pub(crate) struct Spawned {
 pub(crate) enum Leader {
     #[cfg(unix)]
     Polled(PolledLeader),
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    Windows(crate::win_job::WindowsLeader),
+    #[cfg(not(any(unix, windows)))]
     Tokio(TokioLeader),
     #[cfg(target_os = "macos")]
     Kqueue(kqueue::Waiter),
@@ -86,7 +93,9 @@ impl Leader {
         match self {
             #[cfg(unix)]
             Self::Polled(leader) => leader.wait().await,
-            #[cfg(not(unix))]
+            #[cfg(windows)]
+            Self::Windows(leader) => leader.wait().await,
+            #[cfg(not(any(unix, windows)))]
             Self::Tokio(leader) => leader.wait().await,
             #[cfg(target_os = "macos")]
             Self::Kqueue(waiter) => waiter.wait().await,
@@ -169,14 +178,14 @@ fn kill_and_reap(slot: &parking_lot::Mutex<Option<std::process::Child>>, owned: 
     }
 }
 
-/// A leader on targets without the portable path.
-#[cfg(not(unix))]
+/// A leader on targets without the portable or Windows Job Object path.
+#[cfg(not(any(unix, windows)))]
 pub(crate) struct TokioLeader {
     child: tokio::process::Child,
     gate: Arc<Gate>,
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 impl TokioLeader {
     async fn wait(&mut self) -> io::Result<ExitStatus> {
         // No signals exist here (`sys` returns `Unsupported`).
@@ -378,10 +387,11 @@ mod exit_watch {
 
 #[cfg(unix)]
 type RawChild = std::process::Child;
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 type RawChild = tokio::process::Child;
 
 /// Starts the child without registering its pipes or waiting for its exit.
+#[cfg(not(windows))]
 pub(crate) fn start(cmd: &mut Command) -> io::Result<RawChild> {
     #[cfg(unix)]
     return cmd.as_std_mut().spawn();
@@ -391,6 +401,7 @@ pub(crate) fn start(cmd: &mut Command) -> io::Result<RawChild> {
 
 /// Registers the pipes and arranges for the child's exit to be observed.
 /// Must be called inside a Tokio runtime and without the environment lock.
+#[cfg(not(windows))]
 pub(crate) fn register(child: RawChild, kind: ReaperKind) -> io::Result<Spawned> {
     #[cfg(target_os = "macos")]
     if kind == ReaperKind::Auto
@@ -447,7 +458,7 @@ fn register_polled(child: RawChild) -> io::Result<Spawned> {
     })
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn register_polled(mut child: RawChild) -> io::Result<Spawned> {
     let pid = child
         .id()

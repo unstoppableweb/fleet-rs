@@ -112,6 +112,7 @@ tempfile = "3.27"
 # OS.
 rustix = { version = "1.1", features = ["process", "fs", "system"] }
 libc = "0.2"
+windows-sys = "0.61"
 
 # Network / HTTP / MCP.
 hyper = { version = "1.12", features = ["http1", "server", "client"] }

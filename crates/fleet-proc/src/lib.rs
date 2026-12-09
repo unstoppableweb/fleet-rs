@@ -18,8 +18,13 @@
 //!   crashed predecessor left behind, with pid-reuse protection. Groups whose
 //!   leader is already gone are found by enumerating their members.
 //!
-//! Unix (Linux, macOS) is fully supported. Other targets compile with stubs
-//! that return [`ProcError::Unsupported`] for group signalling.
+//! Unix (Linux, macOS) and Windows are supported. On Windows, each child is
+//! spawned suspended via `CreateProcessW` with `CREATE_NO_WINDOW` and assigned
+//! to a per-child Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) before
+//! resume. Fleet registers for exit notification with
+//! `RegisterWaitForSingleObject`. Other targets
+//! compile with stubs that return [`ProcError::Unsupported`] for group
+//! signalling.
 //!
 //! # Reaping cost
 //!
@@ -44,10 +49,10 @@
 //! comment.
 
 #![cfg_attr(
-    target_os = "macos",
+    any(target_os = "macos", windows),
     expect(
         unsafe_code,
-        reason = "macOS process inspection and kqueue reaping require OS calls"
+        reason = "macOS and Windows process supervision and inspection require OS FFI calls"
     )
 )]
 
@@ -64,6 +69,8 @@ mod ring;
 mod spec;
 mod supervisor;
 mod sys;
+#[cfg(windows)]
+mod win_job;
 
 pub use child::{Child, ShutdownLadder, ShutdownOutcome, ShutdownStage};
 
@@ -81,9 +88,11 @@ pub fn claim_sigchld() -> std::io::Result<()> {
 }
 pub use error::{ProcError, Result};
 pub use exit::ExitKind;
+#[cfg(windows)]
+pub use identity::ProcessSnapshot;
 pub use identity::{
-    StartTime, parent_pid, process_exists, process_is_zombie, process_start_time, session_id,
-    start_time_unix_secs,
+    StartTime, parent_pid, parent_pid_async, process_exists, process_is_zombie, process_start_time,
+    session_id, start_time_unix_secs,
 };
 pub use orphan::{Incomplete, OrphanRecord, OrphanRegistry, RunningProcess, SweepReport};
 pub use reaper::ReaperKind;
@@ -94,3 +103,5 @@ pub use supervisor::{
 
 #[cfg(all(test, unix))]
 mod tests;
+#[cfg(all(test, windows))]
+mod win_tests;
