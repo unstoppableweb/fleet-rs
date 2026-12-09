@@ -1213,6 +1213,76 @@ fn failed_turns_carry_message_and_retryability() {
 }
 
 #[test]
+fn failed_completion_preserves_retryability_in_either_order() {
+    let completion = json!({"method": "turn/completed", "params": {"threadId": "th-1", "turn": {
+        "id": "native-turn", "status": "failed",
+        "error": {"message": "disconnected", "codexErrorInfo": {"responseStreamDisconnected": {"httpStatusCode": 502}}}
+    }}});
+    for early in [false, true] {
+        let mut replay = Replay::new(true, &[]);
+        if early {
+            replay.feed(&completion);
+            assert!(
+                !replay
+                    .events
+                    .iter()
+                    .any(|event| matches!(event, EventKind::TurnEnded { .. }))
+            );
+        }
+        replay.accept_turn(replay.fleet_turn, "native-turn");
+        if !early {
+            replay.feed(&completion);
+        }
+        let outcomes: Vec<_> = replay
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                EventKind::TurnEnded { turn, outcome, .. } => Some((*turn, outcome)),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            matches!(outcomes.as_slice(), [(turn, TurnOutcome::Failed { retryable: true, .. })]
+            if *turn == replay.fleet_turn),
+            "early={early}: {outcomes:?}"
+        );
+    }
+}
+
+#[test]
+fn only_bound_usage_limit_completions_notify() {
+    let completion = json!({"method": "turn/completed", "params": {"threadId": "th-1", "turn": {
+        "id": "native-turn", "status": "failed",
+        "error": {"message": "usage limit reached", "codexErrorInfo": "usageLimitExceeded"}
+    }}});
+    for early in [true, false] {
+        let mut replay = Replay::new(true, &[]);
+        if early {
+            replay.feed(&completion);
+        }
+        replay.accept_turn(replay.fleet_turn, "native-turn");
+        if !early {
+            replay.feed(&completion);
+        }
+        let quota_notices = |replay: &Replay| {
+            replay.events.iter().filter(|event| matches!(event, EventKind::Notice { notice } if notice.code == "rate_limited")).count()
+        };
+        let expected = usize::from(!early);
+        assert_eq!(quota_notices(&replay), expected, "early={early}");
+        replay.feed(&completion);
+        assert_eq!(quota_notices(&replay), expected, "duplicate, early={early}");
+        assert_eq!(
+            replay
+                .events
+                .iter()
+                .filter(|event| matches!(event, EventKind::TurnEnded { .. }))
+                .count(),
+            1
+        );
+    }
+}
+
+#[test]
 fn a_usage_limit_failure_names_the_full_window_and_its_reset_after_a_sparse_update() {
     // The connection merges the account's windows: a full snapshot, then a
     // sparse update that leaves the full 5-hour window out.

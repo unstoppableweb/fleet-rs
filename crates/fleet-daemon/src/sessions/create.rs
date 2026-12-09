@@ -1308,6 +1308,7 @@ impl Env {
                 .reopen_first_turn(
                     opened,
                     OpenRequest::new(&wait_of(ctx), &ctx.cancel, open_origin),
+                    None,
                 )
                 .await?;
             if opened.removed {

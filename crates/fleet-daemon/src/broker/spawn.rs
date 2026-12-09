@@ -1595,6 +1595,7 @@ impl Inner {
                         Provenance::Agent { from },
                         Some(guard),
                         dispatch_fence,
+                        false,
                     )
                     .await
                     .map(|_| ())

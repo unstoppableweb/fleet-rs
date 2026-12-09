@@ -27,7 +27,7 @@ use super::notice::mail_input;
 use super::settle::Outcome;
 use super::spawn::launch_ctx;
 use super::state::{Caps, Job, Mail, ResumeJob, Run, State};
-use crate::error::{ServiceError, ServiceResult};
+use crate::error::{ServiceError, ServiceResult, UnsentCause};
 
 /// The refusal of a message to a stopped delegate.
 const STOPPED_DELEGATE: &str =
@@ -617,6 +617,10 @@ impl Inner {
             let processes = processes.clone();
             Box::pin(async move {
                 let row = inner.sessions.get(to).await?;
+                // A peer message never resumes a parked delegate.
+                if row.parent.is_some() && row.state == SessionState::Parked {
+                    return Err(ServiceError::conflict("the session is parked").not_sent());
+                }
                 let theirs = inner.sessions.autonomy(to, row.permission_mode).ceiling;
                 let mine = inner
                     .reach
@@ -633,7 +637,8 @@ impl Inner {
                             "session {to} runs with more autonomy ({theirs:?}) than you ({mine:?}), so your message was not delivered; \
                              report results to your parent by finishing your task (it is notified), not with a message"
                         ),
-                    ))
+                    )
+                    .not_sent())
                 }
             })
         })
@@ -1029,28 +1034,42 @@ impl Inner {
             followups: Vec::new(),
         };
         let guard = self.peer_guard(caller, processes, to);
+        let wake = args.wake.unwrap_or(true) && target.parent.is_none();
+        let mut note = None;
         let delivery = match target.state {
-            // A parked session is never resumed for a message: it is held
-            // and leads the session's next turn.
-            SessionState::Parked => self.hold_for_parked(&target, me.id, &text, &authority)?,
-            SessionState::Idle => {
+            // A parked top-level session is resumed as an explicit send resumes
+            // it (same guard) unless `wake: false`; a parked delegate is held.
+            SessionState::Parked if !wake => {
+                self.hold_for_parked(&target, me.id, &text, &authority)?
+            }
+            SessionState::Idle | SessionState::Parked => {
                 #[cfg(test)]
                 self.gates.peer_sending.pause(to).await;
                 match self
                     .sessions
-                    .send_turn_as_guarded(
+                    .send_turn_with_dispatch_fence(
                         &launch_ctx(self),
                         to,
                         input(),
                         Provenance::Agent { from: me.id },
                         Some(Arc::clone(&guard)),
+                        None,
+                        wake,
                     )
                     .await
                 {
                     Ok(_) => "started_turn",
-                    // It was parked in the meantime (a message never resumes
-                    // it): held for its next turn.
-                    Err(e) if e.code == ErrorCode::Conflict => {
+                    // A wake whose turn may have reached the agent is never held
+                    // again; a failed open is before any turn.
+                    Err(e) if !(e.not_sent || e.harness_open) => return Err(unknown_peer_outcome()),
+                    Err(e)
+                        if e.code == ErrorCode::Unauthorized
+                            && e.unsent_cause != Some(UnsentCause::WakeOpenRefused) =>
+                    {
+                        return Err(e.into());
+                    }
+                    // A definite refusal follows the state read again, not the first read.
+                    Err(e) => {
                         #[cfg(test)]
                         self.gates.peer_conflict_read.pause(to).await;
                         let current = self
@@ -1061,14 +1080,32 @@ impl Inner {
                                 ToolError::read_unavailable("the recipient's session state")
                             })?
                             .ok_or_else(|| ToolError::not_found(format!("no session {to}")))?;
+                        // A recipient that stopped, failed or was removed refuses the
+                        // wake: nothing is held.
+                        if current.hidden {
+                            return Err(e.into());
+                        }
                         if current.state == SessionState::Parked {
+                            note = wake.then(|| {
+                                if let Some(UnsentCause::OpeningInProgress) = e.unsent_cause {
+                                    String::from(
+                                        "a wake is in progress; the message is held for its next turn",
+                                    )
+                                } else {
+                                    let code = ToolError::from(e).code;
+                                    format!(
+                                        "not woken ({code}); the message is held for its next turn"
+                                    )
+                                }
+                            });
                             self.hold_for_parked(&target, me.id, &text, &authority)?
-                        } else {
+                        } else if current.state.is_live() && e.code == ErrorCode::Conflict {
                             self.deliver_to_busy(&target, me.id, &text, input(), &guard, &authority)
                                 .await?
+                        } else {
+                            return Err(e.into());
                         }
                     }
-                    Err(e) => return Err(e.into()),
                 }
             }
             _ => {
@@ -1076,12 +1113,16 @@ impl Inner {
                     .await?
             }
         };
-        Ok(json!({
+        let mut out = json!({
             "ok": true,
             "accepted": true,
             "to": to,
             "delivery": delivery,
-        }))
+        });
+        if let Some(note) = note {
+            out["note"] = note.into();
+        }
+        Ok(out)
     }
 
     /// Holds a message for a parked recipient until its next turn starts.
@@ -1135,7 +1176,8 @@ impl Inner {
                 Ok(()) => return Ok("steered"),
                 // Refused by reach at delivery: nothing is delivered or queued.
                 Err(e) if e.code == ErrorCode::Unauthorized => return Err(e.into()),
-                Err(_) => {}
+                Err(e) if e.not_sent => {}
+                Err(_) => return Err(unknown_peer_outcome()),
             }
         }
         {
@@ -1155,6 +1197,10 @@ impl Inner {
         self.after_idle(target.id);
         Ok("queued")
     }
+}
+
+fn unknown_peer_outcome() -> ToolError {
+    ToolError::new("runtime_error", "outcome unknown: do not resend blindly")
 }
 
 fn capacity_error(cap: u32) -> ToolError {

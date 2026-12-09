@@ -381,7 +381,7 @@ impl RecentTurnIds {
 struct UnassignedTurn {
     native: String,
     started: bool,
-    completion: Option<TurnStatus>,
+    completion: Option<TurnCompletion>,
 }
 
 struct UnassignedFrame {
@@ -391,13 +391,48 @@ struct UnassignedFrame {
 }
 
 impl UnassignedTurn {
-    fn completion(self) -> Option<TurnInfo> {
-        Some(TurnInfo {
-            id: self.native,
-            status: self.completion?,
-            error: None,
-            has_items: false,
+    fn completion(self) -> Option<TurnCompletion> {
+        self.completion.map(|mut completion| {
+            completion.0.id = self.native;
+            completion
         })
+    }
+}
+
+type TurnCompletion = (TurnInfo, &'static str, Option<u64>, bool, bool);
+
+fn turn_completion(mut info: TurnInfo, buffered: bool) -> TurnCompletion {
+    let buffered_error = info.error.take_if(|_| buffered);
+    let error = buffered_error.as_ref().or(info.error.as_ref());
+    let code = error.and_then(|err| err.info_name());
+    let status = error
+        .and_then(|err| err.codex_error_info.as_ref()?[code?]["httpStatusCode"].as_u64())
+        .filter(|status| (100..=599).contains(status));
+    let mut names = "contextWindowExceeded sessionBudgetExceeded usageLimitExceeded rateLimitExceeded flexUnavailable serverOverloaded \
+                     cyberPolicy misalignmentPolicyViolation tooManyDenials internalServerError unauthorized badRequest threadRollbackFailed sandboxError \
+                     other httpConnectionFailed responseStreamConnectionFailed responseStreamDisconnected responseTooManyFailedAttempts activeTurnNotSteerable"
+        .split_ascii_whitespace();
+    let name = code.and_then(|code| names.find(|known| *known == code));
+    let name = name.unwrap_or("unknown");
+    let reason = "stream closed before response.completed";
+    let stream_closed = error.is_some_and(|err| {
+        let message = err.message.as_str();
+        let prefix = "stream disconnected before completion: ";
+        err.additional_details.as_deref() == Some(reason)
+            || message.strip_prefix(prefix).unwrap_or(message) == reason
+    });
+    let retryable = error.is_some_and(crate::protocol::requests::TurnError::retryable);
+    (info, name, status, stream_closed, retryable)
+}
+
+fn warn_failed_completion((info, code, status, stream_closed, _): &TurnCompletion) {
+    if info.status == TurnStatus::Failed {
+        tracing::warn!(
+            codex_error_info = code,
+            http_status = status,
+            stream_closed_before_response_completed = stream_closed,
+            "Codex turn failed."
+        );
     }
 }
 
@@ -565,15 +600,13 @@ impl Engine {
         out: &mut Vec<EventKind>,
         actions: &mut Vec<Action>,
     ) -> bool {
-        let note = match decode_notification(method, params) {
-            Ok(note) => note,
-            Err(err) => {
-                // Report each malformed method once per session.
-                if self.warned.insert(method.to_owned()) {
-                    out.push(notice(Severity::Warning, "decode_error", err.to_string()));
-                }
-                return false;
+        let Ok(note) = decode_notification(method, params) else {
+            // Report each malformed method once per session.
+            if self.warned.insert(method.to_owned()) {
+                let message = "Invalid params".to_owned();
+                out.push(notice(Severity::Warning, "decode_error", message));
             }
+            return false;
         };
         // Proof first, before the frame is routed to a turn: a turn that
         // ended before its start reply drops its frames, not its proof.
@@ -662,7 +695,7 @@ impl Engine {
                     self.turn_started(&info.id, out);
                 }
             }
-            Notification::TurnCompleted(info) => self.turn_completed(&info, out),
+            Notification::TurnCompleted(info) => self.turn_completed(info, out),
             Notification::ItemStarted(_)
             | Notification::ItemCompleted(_)
             | Notification::TurnPlanUpdated { .. }
@@ -1134,7 +1167,7 @@ impl Engine {
         codex: &str,
         echoed: bool,
         out: &mut Vec<EventKind>,
-    ) -> Option<TurnInfo> {
+    ) -> Option<TurnCompletion> {
         if self.is_ended_prompt_id(codex)
             && self.reply_ids.get(&fleet).is_none_or(|id| id != codex)
             && self.ended_prompts.get(&fleet).and_then(Option::as_deref) != Some(codex)
@@ -1166,16 +1199,16 @@ impl Engine {
                 if echoed || self.reply_ids.contains_key(&fleet) {
                     self.replay_history_items(fleet, codex, out);
                 }
-                if self
+                if let Some(completion) = self
                     .take_unassigned(codex)
                     .and_then(UnassignedTurn::completion)
-                    .is_some()
                 {
                     self.ended_prompts.remove(&fleet);
                     let mut st = self.shared.lock();
                     st.unresolved_prompt_count = self.ended_prompts.len();
                     st.complete_turn_history &= !self.ended_native.insert(codex.to_owned());
                     drop(st);
+                    warn_failed_completion(&completion);
                     if self.take_history_identity(fleet, codex) {
                         self.confirm_history_closure(fleet);
                     } else {
@@ -1244,12 +1277,14 @@ impl Engine {
     fn remember_unassigned(
         &mut self,
         native: &str,
-        completion: Option<TurnStatus>,
+        completion: Option<TurnInfo>,
         out: &mut Vec<EventKind>,
     ) {
         if let Some(turn) = self.unassigned_turn(native, out) {
             turn.started |= completion.is_none() && turn.completion.is_none();
-            turn.completion = turn.completion.or(completion);
+            if turn.completion.is_none() {
+                turn.completion = completion.map(|info| turn_completion(info, true));
+            }
         }
     }
 
@@ -1472,7 +1507,7 @@ impl Engine {
             .and_then(|t| t.codex.clone())
     }
 
-    fn turn_completed(&mut self, info: &TurnInfo, out: &mut Vec<EventKind>) {
+    fn turn_completed(&mut self, mut info: TurnInfo, out: &mut Vec<EventKind>) {
         let mut st = self.shared.lock();
         if let Some(fleet) = self.ended_prompts.iter().find_map(|(fleet, native)| {
             (native.as_deref() == Some(info.id.as_str())).then_some(*fleet)
@@ -1486,6 +1521,7 @@ impl Engine {
             } else {
                 self.remember_provisional_end(fleet, &info.id);
             }
+            warn_failed_completion(&turn_completion(info, false));
             return;
         }
         if self
@@ -1495,6 +1531,8 @@ impl Engine {
         {
             self.ended_system = None;
             st.complete_turn_history &= !self.ended_native.insert(info.id.clone());
+            drop(st);
+            warn_failed_completion(&turn_completion(info, false));
             return;
         }
         if self.ended_native.contains(&info.id) {
@@ -1514,16 +1552,18 @@ impl Engine {
             tracing::debug!(turn = %info.id, "turn/completed has no matching active turn");
             drop(st);
             if retain {
-                self.remember_unassigned(&info.id, Some(info.status), out);
+                let native = std::mem::take(&mut info.id);
+                self.remember_unassigned(&native, Some(info), out);
             }
             return;
         }
         // The turn stays reserved (sends get `Busy`) until its end below.
         drop(st);
-        self.finish_native_turn(info, out);
+        self.finish_native_turn(&turn_completion(info, false), out);
     }
 
-    fn finish_native_turn(&mut self, info: &TurnInfo, out: &mut Vec<EventKind>) {
+    fn finish_native_turn(&mut self, completion: &TurnCompletion, out: &mut Vec<EventKind>) {
+        let (ref info, _, _, _, retryable) = *completion;
         // Offered before `TurnEnded`, so the daemon knows of the plan by the
         // time anyone hears the turn ended (a waiting client reads it then);
         // the daemon publishes it after the turn's end, for older clients.
@@ -1535,9 +1575,10 @@ impl Engine {
             TurnStatus::Completed => TurnOutcome::Completed,
             TurnStatus::Interrupted => TurnOutcome::Interrupted,
             TurnStatus::Failed => {
-                let (message, retryable) = match &info.error {
-                    Some(e) => (e.display(), e.retryable()),
-                    None => ("turn failed".to_owned(), false),
+                warn_failed_completion(completion);
+                let message = match &info.error {
+                    Some(error) => error.display(),
+                    None => "turn failed".to_owned(),
                 };
                 // A usage or rate limit says so the way Claude's rejected
                 // limit does, before the turn ends, with when it resets.

@@ -53,7 +53,7 @@ use crate::protocol::requests::{
     ThreadResumeParams, ThreadStartParams,
 };
 use crate::session::{CodexSession, SessionConfig, SessionParts};
-use crate::transition;
+use crate::transition::{self, RolloutLookup, Seed};
 
 /// A process of an earlier daemon run, named by its pid and start time
 /// (together they name one process, also after its pid is reused).
@@ -207,6 +207,8 @@ pub struct CodexDriver {
     /// The cached `model/list` answer.
     catalog: Arc<ModelCatalog>,
     discovery: Arc<ModelDiscovery>,
+    #[cfg(test)]
+    pub(crate) rollout_entry_budget: usize,
 }
 
 struct ModelDiscovery {
@@ -263,6 +265,8 @@ impl CodexDriver {
             cfg: Arc::new(cfg),
             pool,
             catalog: Arc::default(),
+            #[cfg(test)]
+            rollout_entry_budget: transition::MAX_SCANNED_ENTRIES,
         }
     }
 
@@ -796,7 +800,10 @@ impl CodexDriver {
         release_source: bool,
         sink: &EventSink,
     ) -> Result<OpenedThread, HarnessError> {
-        let seed = Self::load_seed(conn, source).await?;
+        let budget = transition::MAX_SCANNED_ENTRIES;
+        #[cfg(test)]
+        let budget = budget.min(self.rollout_entry_budget);
+        let seed = Self::load_seed(conn, source, budget).await?;
         let (response, inbox) = self
             .start_thread(
                 conn,
@@ -877,7 +884,12 @@ impl CodexDriver {
     }
 
     /// The replayable history of `source`, read from its rollout.
-    async fn load_seed(conn: &Connection, source: &str) -> Result<transition::Seed, HarnessError> {
+    async fn load_seed(
+        conn: &Connection,
+        source: &str,
+        budget: usize,
+    ) -> Result<Seed, HarnessError> {
+        use RolloutLookup::{Found, InvalidId, LimitReached, NotFound, Unreadable};
         let home = conn
             .server_info()
             .and_then(|info| info.codex_home.as_deref())
@@ -889,21 +901,24 @@ impl CodexDriver {
                         .to_owned(),
                 )
             })?;
-        let thread = source.to_owned();
-        let loaded = tokio::task::spawn_blocking(move || {
-            let Some(path) = transition::find_rollout(&home, &thread) else {
-                return Ok(None);
+        let source = source.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let message = match transition::find_rollout(&home, &source, budget) {
+                Found(path) => {
+                    return transition::read_seed(&home, &path)
+                        .map_err(|e| HarnessError::Protocol(e.to_string()));
+                }
+                NotFound => format!(
+                    "cannot carry thread `{source}` over to the new plugin selection: its history file was not found under CODEX_HOME"
+                ),
+                LimitReached(root) => format!("The rollout search reached its limit in {root}."),
+                Unreadable(root) => format!("Cannot complete the rollout search in {root}."),
+                InvalidId => "Use a canonical lowercase UUID for the thread ID.".to_owned(),
             };
-            transition::read_seed(&path).map(Some)
+            Err(HarnessError::Protocol(message))
         })
         .await
         .map_err(|e| HarnessError::Protocol(format!("history read task failed: {e}")))?
-        .map_err(|e| HarnessError::Protocol(e.to_string()))?;
-        loaded.ok_or_else(|| {
-            HarnessError::Protocol(format!(
-                "cannot carry thread `{source}` over to the new plugin selection: its history file was not found under CODEX_HOME"
-            ))
-        })
     }
 }
 

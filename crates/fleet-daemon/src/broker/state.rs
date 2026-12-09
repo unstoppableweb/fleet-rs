@@ -1364,9 +1364,8 @@ impl State {
     /// `max_live_sessions` with everyone else instead of pinning interior
     /// sessions until the daemon is full.
     ///
-    /// A top-level session is a user's tab and is never resumed behind the
-    /// user's back, so it stays in memory while it has active delegates or a
-    /// completion notice still to be delivered as a turn of its own. Reports
+    /// The broker keeps a live top-level tab available while it has active
+    /// delegates or a completion notice still needs its own turn. Reports
     /// held for the person's next turn do not pin it: parked, it keeps them
     /// (they lead that turn either way), so a thousand reopened tabs with
     /// unread reports do not hold a thousand harnesses.

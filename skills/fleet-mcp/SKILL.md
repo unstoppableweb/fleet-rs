@@ -510,10 +510,12 @@ and do not conclude the agent is ignoring you: a failure with `retryable: false`
 again until its cause (a login, a setting) is fixed. In the transcript, items of `type`
 `turn_end` (`status` is the outcome, `text` the reason) and `notice` (`status` the severity,
 `code`, `text`) mark where a turn stopped and where the harness reported an error.
+For eligible Codex stream disconnects, session output shows `retryable: true` and wait output marks the failure retryable; Fleet does not resend the turn.
 
 A `wait=true` call never errors on a slow turn: on timeout the turn keeps running and you
 get `status: timeout`. In `full_access`, Fleet can auto-approve tool permissions with a
-one-time allow (Claude, Codex and ACP), with `permission_auto_approved` logs/events.
+one-time allow (Claude, Codex and ACP). Fleet logs daemon-handled allows as
+`permission_auto_approved` but publishes no success notice in session events.
 Questions still go to the person. Claude and Codex cancel requests that have no allow
 option (`permission_auto_cancelled`). For agents other than Antigravity, ACP requests with
 only reject options go to the person (`fleet_session_approve`). For those agents, requests
@@ -539,8 +541,8 @@ binary and its working directory. Fleet does not check the tool kind, title, com
 MCP server, or arguments for automatic approval. Fleet selects `allow_once` for the
 first request of a live tool with unambiguous turn ownership. It cancels other
 permission requests without a card. This includes requests with no `allow_once` option.
-Actual question forms still need the person. The `permission_auto_approved` notice is generic
-and contains no command text. A running delegate keeps its mode after its parent is downgraded.
+Actual question forms still need the person. A running delegate keeps its mode after
+its parent is downgraded.
 
 ### Approvals
 

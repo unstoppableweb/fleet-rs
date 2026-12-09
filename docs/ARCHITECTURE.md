@@ -1623,14 +1623,11 @@ daemon restart without a persisted counter or deleted-child records.
     delivery inspection. That turn is built at the last moment
     (`prepare_turn`, once the session is known to take it), so the held
     reports lead *the person's* turn in their own block headed
-    `[delegate update]`, and no turn of their own starts ahead of it. A
-    resumed (idle) session does not get them as a turn of its own either: like
-    a parked top-level tab it is not acted on behind the user's back. Held
-    reports do not pin the tab (they survive parking and lead the person's
-    turn either way), so many reopened tabs with unread reports do not hold
-    their harnesses. The same holds for a parked tab that `resume_session`
-    starts without a turn: what it had queued is held for the person, not
-    delivered alone. A person's turn or a restart continuation takes a
+    `[delegate update]`, and no turn of their own starts ahead of it.
+    Resuming a tab by itself leaves held delegate reports for the person’s
+    next turn. Held reports do not pin the tab (they survive parking and lead
+    the person's turn either way), so many reopened tabs with unread reports
+    do not hold their harnesses. A person's turn or a restart continuation takes a
     top-level session's held reports: a peer's `fleet_send_message` to it
     runs with the message alone and leaves them for the person (a delegate has no person, so its
     parent's follow-up takes its own held reports).
@@ -5529,10 +5526,13 @@ live, first), then the least recently active; never one with a turn in
 flight or background work, or one that cannot resume (if only such tabs are
 left, the queue waits for a session to end or a person). An async question
 left unanswered does not count as blocked: its turn ends by itself. Its
-reports wait for its person's next turn, which resumes it: a report or an
-agent's message never resumes a person's tab, even when it was parked between
-being read as live and the turn being sent (`resume_and_start` refuses; the
-report or message is held for that turn). The starting slots (`max_starting`)
+reports wait for its person's next turn, which resumes it: a report never
+resumes a person's tab, even when it was parked between being read as live and
+the turn being sent (`resume_and_start` refuses; the report is held for that
+turn). An authorized explicit socket send or default peer wake can reopen a
+parked top-level session. Passive mail and held delegate reports wait for a
+turn on that tab. A peer message to a stopped session returns an error. The
+starting slots (`max_starting`)
 are a pool of the same kind with the same two lanes (and no eviction), so a
 person's start does not wait behind delegates admitted together; a start that
 waits out its deadline there is refused saying so, not with the live-session
@@ -5595,10 +5595,11 @@ engine answers every `can_use_tool` except `AskUserQuestion` immediately with
 `{behavior: "allow", updatedInput: <the original input>}`. It creates no pending
 approval and forwards no permission suggestions (in particular no user/project
 settings writes). A structured `permission_auto_approved` info log identifies the
-session, CLI request and tool; a notice also records the decision in the event
-journal. Questions, including an unparseable `AskUserQuestion` input, still go to
-the person. `Ask`, `AcceptEdits` and `Plan` retain their approval flow, including
-plan-mode writes and `ExitPlanMode` (which a delegate's daemon denies, see
+session, CLI request and tool. The adapter's success notice stays internal and
+does not enter the session event journal. Questions, including an unparseable
+`AskUserQuestion` input, still go to the person. `Ask`, `AcceptEdits` and `Plan`
+retain their approval flow, including plan-mode writes and `ExitPlanMode`
+(which a delegate's daemon denies, see
 "Plan mode"). A requested tightening disables auto-approval
 as soon as the engine receives the mode command, before its acknowledgement.
 Cancellation takes precedence: the Claude handle marks interruption before
@@ -5643,9 +5644,10 @@ restart before the next turn (`permission_mode_deferred`). Tools the daemon
 routes by its own policy (`fleet_harness::DAEMON_ROUTED_TOOLS`: `AskUserQuestion`,
 a delegate's `ExitPlanMode`) reach the daemon, except for Antigravity FullAccess
 permission requests. Actual question forms still require a person.
-No state transition to `AwaitingApproval` is published for a
-successful auto-approval. Auto-approval records omit tool input, prompts, paths
-and permission suggestions. Tool items still contain the tool input.
+A successful auto-approval publishes neither an `AwaitingApproval` state
+transition nor a `permission_auto_approved` notice. The daemon logs its
+automatic decisions. Logs omit tool input, prompts, paths and permission
+suggestions. Tool items still contain the tool input.
 
 `get_session_detail` supplies the live pending approval snapshot independently of
 the bounded journal. CLI `session show` lists each `req_` id in text and adds
@@ -5884,7 +5886,7 @@ locally ended predecessors. A local transcript end does not resolve identity.
   Replay only when independent evidence binds that ID. Apply proof and cleanup
   to that Fleet turn alone, without a second transcript end.
 - **History.** Keep up to eight unassigned native IDs per thread, with at
-  most 256 bytes per ID. Keep only the completion status, not the error text.
+  most 256 bytes per ID. Keep the completion status and fixed-size failure metadata, not error text.
   Evict the oldest unassigned entry when the buffer fills and report the
   retention limit. Keep the last eight ended native IDs, oldest first. A live
   or unresolved reservation keeps its identified native ID separately. Recheck retained
@@ -5908,7 +5910,7 @@ rules. Leave ambiguous evidence unassigned.
 | --- | --- | --- |
 | Active turn and unresolved predecessor records | The handle reserves one active turn. The engine tracks unconfirmed prompt owners by Fleet ID. Keep eight unresolved prompt owners total, including the active prompt. Refuse a new prompt before submission if no record is free. | A local end moves the same owner to predecessor state. A matching reply or echo binds that owner only. Its matching completion, definite start refusal, confirmed unload, or confirmed reap retires it. No deadline retires unresolved ownership. |
 | Pending `turn/start` entry and reply waiter | Submission registers one wire entry for the Fleet owner before the request can produce evidence. The actor takes that same registration; it does not create a second one. At most one waiter per unresolved prompt owner. | Reply, redundant binding evidence for an ended owner, matched completion, or teardown removes the entry and waiter together. The normal RPC deadline is at most 25 s from submission. Allow at most 2 s more for a late reply, also bounded by the archive drain. Final expiry removes both the wire entry and waiter, not unresolved ownership. Pickup discards a registration already released, including one released by an early echo. |
-| Unassigned starts, items and completions | The engine stages frames by thread and native ID, in arrival order: eight IDs, 256 bytes per ID, and at most 32 item or delta frames and 64 KiB of frame data total. Keep one completion status per ID and no error text. | Replay only after independent binding and only up to the first retained completion. An ended owner can consume a matching completion but not transcript items. Recheck a retained start for System ownership once no prompt can own it; adopt only if no completion is retained for it. Warn when dropping unassigned data at the limit; evict the oldest unassigned data first. Never evict an identified live owner. Drop the staging buffer at teardown. |
+| Unassigned starts, items and completions | The engine stages frames by thread and native ID, in arrival order: eight IDs, 256 bytes per ID, and at most 32 item or delta frames and 64 KiB of frame data total. Keep one completion per ID with status and fixed-size failure metadata, but no error text. | Replay only after independent binding and only up to the first retained completion. An ended owner can consume a matching completion but not transcript items. Recheck a retained start for System ownership once no prompt can own it; adopt only if no completion is retained for it. Warn when dropping unassigned data at the limit; evict the oldest unassigned data first. Never evict an identified live owner. Drop the staging buffer at teardown. |
 | Item owners and deltas | An accepted item frame with a proven native turn ID registers its item ID for that Fleet owner. Keep up to 256 IDs, at most 256 bytes each. | Stage native-tagged deltas with the other frames for an unbound owner. Route a frame without a native turn ID only through the proven owner map and only while that owner is active. Drop unknown or retired item IDs; never assign a delta to the current turn by default. Clear the owner's map at its end. |
 | Ended native ID history | The engine keeps eight ended native IDs, oldest first. Unresolved ownership lives in the reservation records, not in this history. | A local end records an identified ID, not proof. A matching completion resolves its owner. Completed IDs suppress replays while retained. Eviction discards history only; an unknown ID cannot bind by absence from history. Teardown drops the history. |
 | Unsolicited System turn | The engine adopts an in-progress start from the uninterrupted live stream of a new thread only while it has observed the stream from creation without losing or evicting identity evidence and no reservation can own that start. A history miss alone is not evidence of a fresh start. | Keep at most one unresolved System owner, active or locally ended, with its exact native ID, apart from the prompt records. Do not adopt another System owner while it is unresolved. A matching completion, confirmed unload, or confirmed reap retires it. No deadline or history eviction retires it. |
@@ -6665,8 +6667,8 @@ turn. A later refusal cannot block an otherwise eligible first request. Fleet
 keeps a bounded history of tool IDs for the session. If it cannot track a new
 ID, it cancels the request. The 32-request turn limit does not apply to
 Antigravity. This policy also covers permission requests for `AskUserQuestion`
-and `ExitPlanMode`; actual question forms still require a person. The
-`permission_auto_approved` notice is generic and contains no command text.
+and `ExitPlanMode`; actual question forms still require a person. The adapter's
+`permission_auto_approved` notice stays internal.
 A running delegate keeps its mode after its parent is downgraded.
 An oversized reject-only permission request can receive a JSON-RPC internal error instead of `cancelled`.
 A duplicate permission request is answered when the event sink takes its cancellation.
@@ -8674,7 +8676,7 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
 | `fleet_delegates` | list my delegates + status |
 | `fleet_delegate_message` | follow-up / steer a delegate |
 | `fleet_delegate_stop` | stop a delegate; `scope: session` (default) or `tree` to also stop its descendants |
-| `fleet_send_message` | send a message to a peer session in my project (acceptance receipt); refused for a recipient with more autonomy than the sender, never wakes a parked session, rate limited per sender |
+| `fleet_send_message` | send a message to a peer session in my project (acceptance receipt); refused for a recipient with more autonomy than the sender, wakes a parked top-level session unless `wake: false` (then held for its next turn; a parked delegate is held too), rate limited per sender |
 | `fleet_sessions` | discover sessions in my project (scoped) |
 | `fleet_session_usage` | read durable token totals and paged turns for my session, project or delegation tree |
 | `fleet_get_base_branch` | read the caller's worktree tracked choice and resolved diff base |
@@ -8886,13 +8888,28 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   do widens it: `fleet_send_message` is refused when the recipient's
   `permission_mode` ranks above the sender's (a message makes the recipient
   act on its own authority, so a narrowed child could otherwise steer its
-  `full_access` parent), a message to a parked session is held for its next
-  turn instead of resuming it, each sender may send a burst of
-  `send_message_burst` (10) messages and then one per `send_message_interval`
-  (3 s; see "Limits"), and a named worktree for a delegate must be the parent's
-  own or one fleet created (never a checkout the user attached from their own
-  repository) and caps the delegate at `ask` when it differs from the
-  parent's (`new` is a fresh checkout nobody else uses, so it does not).
+  `full_access` parent). Fleet checks a new delegate child's sender authority
+  at admission and dispatch. For a peer wake or a guarded reopen of an existing
+  session, Fleet rechecks sender authority before opening the driver. Fleet also
+  checks sender authority at dispatch on those paths. A peer message wakes an
+  eligible parked top-level session by default. With `wake: false`, or when the
+  recipient is a parked delegate, the tool holds the message for the
+  recipient’s next turn. If a wake is in progress and the recipient still
+  shows as parked, the tool holds the message and gives the reason in `note`.
+  If the recipient shows as starting, the tool can return `queued` without a
+  `note`. For a definite unsent refusal unrelated to policy, the tool can
+  hold the message for an eligible parked recipient.
+  The `note` gives the error code. The tool returns an error and holds
+  nothing if the recipient is stopped, failed, or removed, if authority or
+  launch policy blocks the request, or if the outcome is unknown. Each
+  sender may send a burst of `send_message_burst` (10) messages and then one per
+  `send_message_interval` (3 s; see "Limits"). There is no per-recipient wake
+  rate: each wake by `fleet_send_message` is a cold start, bounded by the
+  per-sender rate limit and by live-session admission. A named worktree for a
+  delegate must be the parent's own or one fleet created (never a checkout the
+  user attached from their own repository) and caps the delegate at `ask` when
+  it differs from the parent's (`new` is a fresh checkout nobody else uses, so
+  it does not).
 - **Deep nesting** (Canopy parity and beyond): any delegate may itself
   delegate, on any harness, to a configurable depth (default 10, hard
   ceiling 32; Canopy: 1–10). Guardrails that keep deep trees bounded:
@@ -8958,9 +8975,8 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     Stopping the delegate can end it sooner; interrupt still applies to a running
     follow-up turn. Only Claude currently reports background tasks (§7); Codex
     and ACP keep their existing turn-end behavior.
-    A top-level session in this state (and one with a notice still to be
-    delivered as a turn of its own) is never evicted or idle-parked, since a
-    user's tab is not resumed behind the user's back; an explicit
+    The broker keeps a live top-level tab available while it has active
+    delegates or a completion notice still needs its own turn. An explicit
     `ParkSession` still works. Reports held for the person's next turn do not
     pin it (see "Missed delegate reports"). A **delegate** waiting only on
     delegates is not pinned at all: it is an idle session like any other, evicted
@@ -11087,13 +11103,13 @@ answers `remote_controller_refused`, sends `session.ended` (`revoked` for a
 removed device, `disconnected` for an expired delegation), and then closes
 the session.
 One host-wide writer budgets 8 MiB and 2,000 frames per second.
-It charges answers, pushes, keepalives and refusals to the same budget.
+It uses the same budget for requests, answers, pushes, keepalives and refusals.
 Its queue holds at most 128 messages and four built or waiting answers.
 It refuses a message whose encoded frames exceed 8 MiB.
 Stale pushes share the mirror and coalesce under pressure.
 Their interval starts at 500 ms and can grow to five seconds.
 The relay's session write cap is 32 MiB. Its shared queue holds at most 64 MiB.
-A full relay queue returns `Busy`. The host retries for at most two seconds.
+A full relay queue returns `Busy`. The host retries non-request writes for at most two seconds.
 The stack below defines the wire and memory limits.
 
 ### Remote control: the stack (`fleet-relay`)
@@ -11114,7 +11130,7 @@ One outgoing message, from the top:
 | Message | `message` | Raw DEFLATE from 8 KiB when smaller; 65,470-byte fragments with FINAL and COMPRESSED flags. Fleet reads at most 64 MiB a message (Canopy 256); a larger one ends the session. The writer takes a cap per controller kind (12 MiB for mobile). |
 | Channel | `channel` | AES-256-GCM per direction, nonce `00000000‖u64be(counter)`, AAD `0x20‖sessionId`, strict sequencing; any failure ends the session. |
 | Envelope, handshake | `envelope`, `handshake` | `[type][sessionId][body]`; the signed X25519 handshake (hello1-4, abort) with the initiator's commitment, the length-prefixed transcript, Ed25519 signatures, HKDF traffic keys and the 6-digit SAS. The responder authorizes twice through an `Authorizer` (after hello1, and after hello3 with the same grant) and refuses with Canopy's exact texts, which controllers read as "re-pair". The math is pure functions of the shared secret and the transcript parts, so Canopy-generated vectors test it. |
-| Sessions | `manager` | Routes envelopes by (relay source, session id): admission (4 pending, 8 per peer), the 15 s handshake timer, authorization off the routing loop with a stale-result guard, `unknown_session` aborts (5 s, 256 keys), and teardown when a peer goes offline. Only decryption, the counter check and reassembly run on the routing task; each session's decode task inflates and decodes on a blocking thread. **Memory budgets** cover what a peer holds here (reassembly, messages waiting to be decoded or read, requests whose handlers run): 256 MiB a control session (decoding briefly holds a message about three times: its bytes, the parse and the value), 1 MiB a pair session (open before anyone approves the device), 512 MiB across the manager. A message is charged as it expands (its inflated output chunk by chunk, the reader's own allocations as it parses, then the decoded value's retained size and the materializer's lists before it is materialized), messages waiting to be decoded are limited by the budget rather than a count, and its charge travels with it into the RPC peer until its answer is sent; a session that would go over is closed. A peer's abort or departure closes a session only after what it already sent is delivered. A session is an `rpc::Transport`: a message's fragments are sealed and sent back to back. A message over 32 MiB is refused whole (`Unencodable`), and the whole message's frames are reserved in the relay socket's shared 64 MiB queue before sealing: when it has no room the send fails `Busy` and the session stays open (an RPC request answers `queue_full`; a keepalive or event is skipped). |
+| Sessions | `manager` | Routes envelopes by (relay source, session id): admission (4 pending, 8 per peer), the 15 s handshake timer, authorization off the routing loop with a stale-result guard, `unknown_session` aborts (5 s, 256 keys), and teardown when a peer goes offline. Only decryption, the counter check and reassembly run on the routing task; each session's decode task inflates and decodes on a blocking thread. **Memory budgets** cover what a peer holds here (reassembly, messages waiting to be decoded or read, requests whose handlers run): 256 MiB a control session (decoding briefly holds a message about three times: its bytes, the parse and the value), 1 MiB a pair session (open before anyone approves the device), 512 MiB across the manager. A message is charged as it expands (its inflated output chunk by chunk, the reader's own allocations as it parses, then the decoded value's retained size and the materializer's lists before it is materialized), messages waiting to be decoded are limited by the budget rather than a count, and its charge travels with it into the RPC peer until its answer is sent; a session that would go over is closed. A peer's abort or departure closes a session only after what it already sent is delivered. Each session's inbound queue has a slot limit for each kind of message, and no two kinds share slots. Requests have 1,024 slots, and a session whose request slots are full is closed. Replies have 1,024 slots. A request reserves a reply slot when the relay makes room for its frames. If the caller stops waiting or the request times out, the reservation is released. A reply with no reservation is dropped. A message that the RPC parser refuses has 1 slot. `Activity` hints have 32 slots, events 30 and keepalives 1. `session.ended`, the RPC close and the closed event each have a slot of their own, so `session.ended` arrives before the RPC close. A hint or event that finds its limit full is dropped. A session is an `rpc::Transport`: a message's fragments are sealed and sent back to back. A message over 32 MiB is refused whole (`Unencodable`), and the whole message's frames are reserved in the relay socket's shared 64 MiB queue before sealing: when it has no room the send fails `Busy` and the session stays open (an RPC request answers `queue_full`; a keepalive or event is skipped). |
 | Relay | `relay` | One WebSocket per identity (`tokio-tungstenite` over the caller's rustls config; no native-tls). The relay URL that comes with each token must be `wss` to public addresses, resolved and pinned; with a loopback Canopy origin, loopback `ws`/`wss` too. Two subprotocols (the token rides in the second; the HTTP upgrade is written by hand, because tungstenite's client handshake traces the whole request), `hello` then `ready` within 15 s (an attempt starts only when its `Ready` and `Disconnected` events both have room, so no socket waits unserviced on a full event channel), the peer map, JSON ping every 10 s and dead after 30 s of silence, `device.update` at most once a second, unknown relay messages and error codes tolerated, and backoff 0.5-30 s ×1.5 with jitter, at the maximum when another process holds the identity (`replaced`, 4409). |
 
 Identity (`identity`, `device`): an Ed25519 key loaded from PKCS#8 (v1 or v2;

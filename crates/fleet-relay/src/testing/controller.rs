@@ -162,6 +162,11 @@ impl Controller {
         &self.device.device_id
     }
 
+    #[cfg(test)]
+    pub(crate) fn relay_handle(&self) -> RelayHandle {
+        self.relay.clone()
+    }
+
     /// The synthetic controller's relay-authenticated kind.
     pub const fn kind(&self) -> DeviceKind {
         self.kind

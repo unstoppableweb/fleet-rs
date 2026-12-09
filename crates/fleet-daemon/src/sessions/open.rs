@@ -427,7 +427,7 @@ async fn open_session_inner(
             emitter,
             on_failure,
             Some(SessionState::Starting),
-            error.into(),
+            ServiceError::from(error).not_sent(),
         )
         .await;
     }
@@ -435,12 +435,9 @@ async fn open_session_inner(
     let claimed_model_choice = !is_new
         && existing_acp.is_none()
         && session.model_hold.as_ref().is_some_and(|hold| hold.chosen);
-    let open_guard = launch_guard.as_ref().or_else(|| {
-        first_turn
-            .as_ref()
-            .filter(|_| claimed_model_choice)
-            .and_then(|turn| turn.guard.as_ref())
-    });
+    let open_guard = launch_guard
+        .as_ref()
+        .or_else(|| first_turn.as_ref().filter(|_| !is_new)?.guard.as_ref());
     if claimed_model_choice && let Err(error) = env.check_reopen_guard(open_guard).await {
         return fail(
             &env,
@@ -542,7 +539,7 @@ async fn open_session_inner(
             emitter,
             on_failure,
             Some(SessionState::Starting),
-            error,
+            error.not_sent(),
         )
         .await;
     }
@@ -925,7 +922,16 @@ async fn open_session_inner(
                         | HarnessError::Busy
                         | HarnessError::AuthorityChanged
                 );
+            let provider_refusal = !is_new
+                && open_guard.is_some()
+                && origin == OpenOrigin::Agent
+                && (matches!(e, HarnessError::Auth(_))
+                    || matches!(&e, HarnessError::RestoreRefused(source)
+                        if matches!(source.as_ref(), HarnessError::Auth(_))));
             let mut error = ServiceError::from(e);
+            if provider_refusal {
+                error = error.unsent(UnsentCause::WakeOpenRefused);
+            }
             error.harness_open = true;
             record_failed_open_model_choice(
                 &env,
@@ -1131,23 +1137,23 @@ async fn open_session_inner(
         env.announce_reopened(session.id, was_stopped, Some(guard))
             .await
             .map(|reopening| (Some(reopening), None))
-    } else if let Some(guard) = first_turn
-        .as_ref()
-        .filter(|_| claimed_model_choice)
-        .and_then(|turn| turn.guard.as_ref())
-    {
-        #[cfg(feature = "test-support")]
-        env.turn_checks_pause.pause(session.id).await;
-        let credentials = &env.deps.credentials;
-        credentials
-            .settled_check(|| guard())
-            .await
-            .map(|generation| (None, Some(credentials.authority_epoch(generation))))
-            .map_err(ServiceError::not_sent)
     } else {
         env.check_reopen_guard(open_guard)
             .await
             .map(|()| (None, None))
+    };
+    let reopening = match (reopening, open_guard) {
+        (Ok((reopening, _)), Some(guard)) if claimed_model_choice && first_turn.is_some() => {
+            #[cfg(feature = "test-support")]
+            env.turn_checks_pause.pause(session.id).await;
+            let credentials = &env.deps.credentials;
+            credentials
+                .settled_check(|| guard())
+                .await
+                .map(|generation| (reopening, Some(credentials.authority_epoch(generation))))
+                .map_err(ServiceError::not_sent)
+        }
+        (result, _) => result,
     };
     let (_reopening, choice_authority) = match reopening {
         Ok(reopening) => reopening,

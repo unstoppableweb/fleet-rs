@@ -845,10 +845,11 @@ impl SessionManager {
         provenance: Provenance,
         guard: Option<crate::reach::SendGuard>,
     ) -> ServiceResult<TurnId> {
-        self.send_turn_with_dispatch_fence(ctx, id, input, provenance, guard, None)
+        self.send_turn_with_dispatch_fence(ctx, id, input, provenance, guard, None, false)
             .await
     }
 
+    #[expect(clippy::too_many_arguments, reason = "guard, fence and explicit flag")]
     pub(crate) async fn send_turn_with_dispatch_fence(
         &self,
         ctx: &RequestCtx,
@@ -857,6 +858,7 @@ impl SessionManager {
         provenance: Provenance,
         guard: Option<crate::reach::SendGuard>,
         dispatch_fence: Option<Arc<crate::broker::FollowupDispatch>>,
+        explicit: bool,
     ) -> ServiceResult<TurnId> {
         let origin = OpenOrigin::from_turn(&ctx.caller, &provenance);
         self.env
@@ -869,6 +871,7 @@ impl SessionManager {
                 ops::TurnPlan {
                     guard,
                     dispatch_fence,
+                    explicit,
                     interactive_person: matches!(ctx.caller, crate::ctx::Caller::Person),
                     ..ops::TurnPlan::default()
                 },

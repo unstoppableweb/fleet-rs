@@ -18,13 +18,16 @@ fleet-proc.workspace = true
 async-trait.workspace = true
 compact_str.workspace = true
 futures.workspace = true
+jiff.workspace = true
 parking_lot.workspace = true
+rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
