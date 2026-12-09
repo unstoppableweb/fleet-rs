@@ -10152,8 +10152,10 @@ compatible selection, not just whether it selected any plugin.
 Pins and GC: a session's `PluginLease` pins the effective roots it uses
 (`session:<id>:<n>`), re-pins on a change (new roots first) and releases them,
 and removes its link farm, when its harness is gone (`Admitted::attach`).
-`PluginService::start_gc` collects unpinned roots older than
-`[daemon.plugins] gc_min_age` (1 h) every `gc_interval` (10 min). Never write
+`PluginService::start_gc` checks roots every `gc_interval` (10 min by default).
+Fleet keeps a root with no pins until its modification time is at least 24 hours old by default.
+The `[daemon.plugins] gc_min_age` setting controls this minimum age.
+A path in a prompt does not pin the root. Never write
 to `~/.claude` or `~/.codex`.
 
 ### Importing from another tool (`fleet-import`, `fleet-daemon::import`)

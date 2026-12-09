@@ -1838,6 +1838,46 @@ async fn plugin_mcp_servers_are_run_through_the_spec_with_the_root_substituted_a
 
 // ---- pins and gc ----------------------------------------------------------------
 
+#[tokio::test]
+async fn default_gc_keeps_recent_and_pinned_roots() {
+    use fleet_plugins::{FileMap, FileMapExt as _};
+    use std::time::SystemTime;
+
+    let rig = rig().await;
+    let plugins = &rig.kernel.deps.plugins;
+    let store = plugins.store();
+    let now = SystemTime::now();
+    let cases = [
+        ("recent", 2, false),
+        ("expired", 25, false),
+        ("pinned", 25, true),
+    ];
+    let [recent, expired, pinned] = cases.map(|(name, hours, pinned)| {
+        let mut files = FileMap::new();
+        files
+            .insert_text(
+                ".claude-plugin/plugin.json",
+                format!("{{\"name\":\"{name}\"}}"),
+            )
+            .unwrap();
+        let root = if pinned {
+            store.ingest_map_pinned(&files, "test-owner").unwrap()
+        } else {
+            store.ingest_map(&files).unwrap()
+        };
+        std::fs::File::open(store.root_path(&root))
+            .unwrap()
+            .set_modified(now - Duration::from_hours(hours))
+            .unwrap();
+        root
+    });
+
+    plugins.gc().await.unwrap();
+    assert!(store.contains(&recent), "the 2-hour-old root must stay");
+    assert!(!store.contains(&expired), "GC must collect the old root");
+    assert!(store.contains(&pinned), "the pinned root must stay");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_session_pins_its_effective_roots_releases_them_on_change_and_stop_and_gc_collects() {
     let rig = rig().await;
