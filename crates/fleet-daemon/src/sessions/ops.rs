@@ -441,7 +441,7 @@ impl Env {
         let busy_until = restart_continuation.map_or(plan.wait_until, |_| Some(settling_deadline));
         let mut turn = plan.turn.unwrap_or_default();
         let mut attempts = 0;
-        let mut restart_claim = None;
+        let mut restart_park = None;
         while attempts < MAX_ATTEMPTS {
             if plan.scheduled && request.caller.is_cancelled() {
                 return Err(self.send_cancelled());
@@ -627,7 +627,6 @@ impl Env {
                                     Err(CallError::Busy(e)) => Err(e),
                                 }
                             } else {
-                                let next_claim = self.index.claims(id).map(|claims| claims + 1);
                                 self.close_session(
                                     id,
                                     CloseMode::Park,
@@ -635,10 +634,10 @@ impl Env {
                                     false,
                                     None,
                                     None,
-                                    Some(&live.generation),
+                                    Some((&live.generation, plan.guard.as_ref())),
                                 )
                                 .await
-                                .inspect(|()| restart_claim = next_claim)
+                                .map(|parked| restart_park = parked)
                             };
                             match parked {
                                 Ok(()) => {}
@@ -667,7 +666,8 @@ impl Env {
                     }
                     // A scheduled send waits for the start to settle, then
                     // checks its predicate against the state it delivers in.
-                    if let Some(until) = plan.wait_until
+                    let restart_wait = restart_park.is_some().then_some(settling_deadline);
+                    if let Some(until) = plan.wait_until.or(restart_wait)
                         && Instant::now() < until
                     {
                         attempts -= 1;
@@ -693,8 +693,9 @@ impl Env {
                         ));
                     }
                     if let Ok(claim) = self.claim(id) {
-                        plan.restarted_idle = restart_claim
-                            .is_some_and(|expected| self.index.claims(id) == Some(expected));
+                        plan.restarted_idle = restart_park
+                            .as_ref()
+                            .is_some_and(|parked| self.index.was_last_live(id, parked));
                         // Boxed: the cold path (and a handoff's open) would
                         // otherwise size every send's future.
                         return Box::pin(self.resume_and_start(
@@ -1234,7 +1235,7 @@ impl Env {
                 false,
                 None,
                 None,
-                Some(generation),
+                Some((generation, None)),
             )
             .await
         {
@@ -2427,9 +2428,10 @@ impl Env {
             false,
             None,
             None,
-            expected,
+            expected.map(|generation| (generation, None)),
         )
         .await
+        .map(drop)
     }
 
     /// Stops a session from any state. Only this session: its children (if
@@ -2453,6 +2455,7 @@ impl Env {
             None,
         )
         .await
+        .map(drop)
     }
 
     /// Stops a session because an ancestor was stopped: it is told so with an
@@ -2469,6 +2472,7 @@ impl Env {
             None,
         )
         .await
+        .map(drop)
     }
 
     /// Reads a session row from the store.

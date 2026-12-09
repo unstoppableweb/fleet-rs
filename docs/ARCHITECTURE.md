@@ -3462,8 +3462,8 @@ that harness is gone or at its usage limit and costs no model call.
   attachments or claiming broker notices. A cold session does the same under its
   exclusive index claim, before reopening. Accepted pending turns count as running.
   If a send parks an idle session to apply new plugins or settings, its cold
-  retry checks the original idle state. This applies only to the next claim
-  for that parked session. A separate park does not preserve the idle state.
+  retry checks the original idle state while that park is still current.
+  A separate park does not preserve the idle state.
   `StateMismatch` (`state_mismatch`) carries optional `actual_state` on `ProtoError`
   and has no delivery side effects. `running`/`awaiting_approval` predicates require
   `steer: true`. A steer returns the existing `TurnStarted { turn }` shape with
@@ -3478,8 +3478,8 @@ that harness is gone or at its usage limit and costs no model call.
   unsupported steering still has `steer_mid_turn` and CLI exit 5.
   MCP steer-and-wait snapshots blocking approvals on the returned turn before
   waiting for new events, so an existing approval returns promptly.
-  Conditional sends needing a settings/plugin reopen return `Conflict` rather
-  than parking themselves and changing the state being tested.
+  For a settings or plugin restart, a conditional send parks and resumes the
+  session and keeps the `idle` match only across its own park.
 - Scheduled sends (`feature::SCHEDULED_SENDS`, `scheduled_sends`):
   `schedule_send { session, input, options?, due_at }`,
   `list_scheduled_sends { session?, states?, page }` (soonest due first, keyset

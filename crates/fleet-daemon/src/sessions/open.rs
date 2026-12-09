@@ -1411,6 +1411,7 @@ async fn open_session_inner(
             reply,
             ancestor: false,
             tree_stop: None,
+            guard: None,
         });
         if is_fork {
             let _ = tokio::time::timeout(Duration::from_secs(30), close).await;

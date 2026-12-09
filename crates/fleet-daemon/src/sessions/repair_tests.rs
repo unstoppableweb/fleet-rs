@@ -596,6 +596,7 @@ async fn send_after_parked_mailbox_close(policy: super::super::actor::ClosePolic
                     None,
                 )
                 .await
+                .map(drop)
         }
     });
     let delivery = Box::pin(async {

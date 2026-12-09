@@ -541,6 +541,7 @@ pub(super) enum Command {
         policy: ClosePolicy,
         reply: Reply<()>,
         tree_stop: Option<Arc<super::tree::TreeStop>>,
+        guard: Option<crate::reach::SendGuard>,
         /// Closed because an ancestor was stopped (a tree stop): say so.
         ancestor: bool,
     },
@@ -2608,6 +2609,7 @@ impl Actor {
                 reply,
                 ancestor,
                 tree_stop,
+                guard,
             } => {
                 let policy = if let ClosePolicy::RequestPark(origin) = policy {
                     if let Err(error) = self
@@ -2628,7 +2630,7 @@ impl Actor {
                         "an ancestor session was stopped",
                     );
                 }
-                self.close(mode, policy, reply, tree_stop.as_deref(), None)
+                self.close(mode, policy, reply, tree_stop.as_deref(), guard.as_ref())
                     .await;
                 if ancestor && !self.finished && self.closing.is_none() {
                     self.closing_ancestor = false;
@@ -7002,12 +7004,28 @@ impl Actor {
         } else {
             None
         };
+        let reach = if let Some(guard) = guard.filter(|_| policy != ClosePolicy::Handoff) {
+            match self.env.deps.credentials.settled_check(|| guard()).await {
+                Ok(reach) => Some(reach),
+                Err(error) => {
+                    let _ = reply.send(Err(error.into()));
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        let history = self.env.source_uses.invalidate(self.id).await;
+        if reach.is_some_and(|at| !self.env.deps.credentials.authority_settled(at)) {
+            let _ = reply.send(Err(crate::credentials::authority_unsettled().into()));
+            return;
+        }
         self.close_started = Some(started);
         self.closing = Some(Closing {
             mode,
             policy,
             deadline: None,
-            _history: self.env.source_uses.invalidate(self.id).await,
+            _history: history,
         });
         self.live.set_mailbox_close(match (mode, policy) {
             (_, ClosePolicy::Shutdown { .. }) => MailboxClose::Shutdown,

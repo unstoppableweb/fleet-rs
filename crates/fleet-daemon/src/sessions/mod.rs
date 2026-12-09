@@ -1565,19 +1565,19 @@ impl SessionManager {
         let deadline = start + limit;
         let close = async {
             match mode {
-                fleet_harness::CloseMode::Park => {
-                    self.env
-                        .close_session(
-                            id,
-                            mode,
-                            actor::ClosePolicy::RequestPark(ctx.caller.open_origin()),
-                            false,
-                            None,
-                            admission,
-                            None,
-                        )
-                        .await
-                }
+                fleet_harness::CloseMode::Park => self
+                    .env
+                    .close_session(
+                        id,
+                        mode,
+                        actor::ClosePolicy::RequestPark(ctx.caller.open_origin()),
+                        false,
+                        None,
+                        admission,
+                        None,
+                    )
+                    .await
+                    .map(drop),
                 fleet_harness::CloseMode::Stop => match scope {
                     StopScope::Session => self.env.stop_with_admission(id, admission).await,
                     StopScope::Tree => self.env.stop_tree(id).await,
