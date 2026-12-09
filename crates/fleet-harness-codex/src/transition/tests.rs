@@ -363,6 +363,34 @@ fn rollout_lookup_rejects_symlink_files_and_roots() {
         find_rollout(home.path(), ROLLOUT_V7_ID, 4),
         RolloutLookup::NotFound
     );
+
+    let year_home = tempfile::tempdir().unwrap();
+    let sessions = year_home.path().join("sessions");
+    let year = sessions.join(local.strftime("%Y").to_string());
+    let matching_day = outside.path().join(local.strftime("%m/%d").to_string());
+    std::fs::create_dir(&sessions).unwrap();
+    std::fs::create_dir_all(&matching_day).unwrap();
+    std::fs::write(matching_day.join(target.file_name().unwrap()), "").unwrap();
+    std::os::unix::fs::symlink(outside.path(), &year).unwrap();
+
+    let mut probes = Vec::new();
+    let id = ROLLOUT_V7_ID.parse().unwrap();
+    let suffix = format!("-{id}.jsonl");
+    assert_eq!(
+        exact_rollout(year_home.path(), id, &suffix, |path| {
+            probes.push(path.to_path_buf());
+            std::fs::symlink_metadata(path)
+        }),
+        None
+    );
+    assert_eq!(
+        probes,
+        [sessions, year, year_home.path().join("archived_sessions")]
+    );
+    assert_eq!(
+        find_rollout(year_home.path(), ROLLOUT_V7_ID, 4),
+        RolloutLookup::NotFound
+    );
 }
 
 #[cfg(unix)]

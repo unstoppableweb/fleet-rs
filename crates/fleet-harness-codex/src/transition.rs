@@ -340,7 +340,12 @@ pub(crate) enum RolloutLookup {
     InvalidId,
 }
 
-fn exact_rollout(home: &Path, id: Uuid, suffix: &str) -> Option<PathBuf> {
+fn exact_rollout(
+    home: &Path,
+    id: Uuid,
+    suffix: &str,
+    mut metadata: impl FnMut(&Path) -> io::Result<std::fs::Metadata>,
+) -> Option<PathBuf> {
     if id.get_version_num() != 7 || id.get_variant() != uuid::Variant::RFC4122 {
         return None;
     }
@@ -352,11 +357,16 @@ fn exact_rollout(home: &Path, id: Uuid, suffix: &str) -> Option<PathBuf> {
     let day = Path::new("sessions").join(local.strftime("%Y/%m/%d").to_string());
     [day.as_path(), Path::new("archived_sessions")]
         .into_iter()
-        .map(|dir| home.join(dir).join(&name))
-        .find(|path| {
-            let mut parents = path.ancestors().skip(1).take_while(|part| *part != home);
-            parents.all(|part| std::fs::symlink_metadata(part).is_ok_and(|meta| meta.is_dir()))
-                && std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file())
+        .find_map(|dir| {
+            let mut path = home.to_path_buf();
+            for part in dir {
+                path.push(part);
+                if !metadata(&path).is_ok_and(|meta| meta.is_dir()) {
+                    return None;
+                }
+            }
+            path.push(&name);
+            metadata(&path).ok()?.is_file().then_some(path)
         })
 }
 
@@ -369,7 +379,8 @@ pub(crate) fn find_rollout(codex_home: &Path, thread_id: &str, budget: usize) ->
     // `rollout-<YYYY-MM-DDTHH-MM-SS>-<thread id>.jsonl`: matching the whole
     // shape keeps an id that is the tail of another id from matching.
     let suffix = format!("-{id}.jsonl");
-    if let Some(path) = exact_rollout(codex_home, id, &suffix) {
+    let metadata = |path: &Path| std::fs::symlink_metadata(path);
+    if let Some(path) = exact_rollout(codex_home, id, &suffix, metadata) {
         return RolloutLookup::Found(path);
     }
     let expected_len = ROLLOUT_PREFIX.len() + ROLLOUT_STAMP_LEN + suffix.len();
