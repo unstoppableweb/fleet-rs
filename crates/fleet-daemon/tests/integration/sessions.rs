@@ -8020,8 +8020,10 @@ async fn assert_choice_write_rechecks_authority(send: bool, change: ChoiceAuthor
         use fleet_core::mcp_servers::{
             McpAuth, McpServerConfig, McpServerSource, McpServerTransport, SecretSlot,
         };
+        use std::os::unix::fs::PermissionsExt as _;
         let value = rig.cwd.path().join("value");
         std::fs::write(&value, "synthetic").unwrap();
+        std::fs::set_permissions(&value, std::fs::Permissions::from_mode(0o600)).unwrap();
         let source = fleet_core::endpoint::SecretRef(format!("file:{}", value.display()).into());
         let config = McpServerConfig {
             name: "synthetic".parse().unwrap(),
