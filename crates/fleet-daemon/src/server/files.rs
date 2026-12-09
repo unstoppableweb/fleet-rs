@@ -6,12 +6,17 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write as _};
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use rand::RngExt as _;
+#[cfg(unix)]
 use rustix::fs::{FlockOperation, flock};
+#[cfg(unix)]
 use tokio::net::UnixStream;
 
 use super::ServerError;
@@ -21,18 +26,26 @@ const LOCK_FILE: &str = "fleetd.lock";
 
 /// How long a probe connect may take before the socket counts as live (a
 /// wedged daemon that does not `accept` still owns the socket).
+#[cfg(unix)]
 const PROBE_TIMEOUT: Duration = Duration::from_secs(1);
 
-/// Creates `dir` (and parents) and forces mode 0700 on it.
+/// Creates `dir` (and parents) and forces mode 0700 on Unix.
 pub(super) fn ensure_run_dir(dir: &Path) -> Result<(), ServerError> {
     let io = |source| ServerError::io("prepare run dir", dir, source);
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)
-        .map_err(io)?;
-    // `recursive` leaves an existing directory untouched, so tighten it.
-    fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(io)
+    #[cfg(unix)]
+    {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .map_err(io)?;
+        // `recursive` leaves an existing directory untouched, so tighten it.
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(io)
+    }
+    #[cfg(windows)]
+    {
+        fs::create_dir_all(dir).map_err(io)
+    }
 }
 
 /// Takes the exclusive, advisory single-instance lock for `dir`. The lock is
@@ -40,6 +53,7 @@ pub(super) fn ensure_run_dir(dir: &Path) -> Result<(), ServerError> {
 /// crashed daemon never leaves a stale lock behind.
 pub(super) async fn acquire_lock(dir: &Path, socket: &Path) -> Result<File, ServerError> {
     let path = dir.join(LOCK_FILE);
+    #[cfg(unix)]
     let file = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -47,14 +61,34 @@ pub(super) async fn acquire_lock(dir: &Path, socket: &Path) -> Result<File, Serv
         .mode(0o600)
         .open(&path)
         .map_err(|e| ServerError::io("open lock file", &path, e))?;
-    // Clients briefly take this flock to observe whether an owner exists.
+    #[cfg(windows)]
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&path)
+        .map_err(|e| ServerError::io("open lock file", &path, e))?;
+    // Clients briefly take this lock to observe whether an owner exists.
     // A probe must not reject the actual starter. Keep the retry bounded for
     // real competing daemons, and yield instead of blocking a runtime worker.
     let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
     loop {
-        match flock(&file, FlockOperation::NonBlockingLockExclusive) {
+        #[cfg(unix)]
+        let attempt = match flock(&file, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => Ok(()),
+            Err(rustix::io::Errno::WOULDBLOCK) => Err(None),
+            Err(e) => Err(Some(io::Error::from(e))),
+        };
+        #[cfg(windows)]
+        let attempt = match file.try_lock() {
+            Ok(()) => Ok(()),
+            Err(std::fs::TryLockError::WouldBlock) => Err(None),
+            Err(std::fs::TryLockError::Error(e)) => Err(Some(e)),
+        };
+        match attempt {
             Ok(()) => return Ok(file),
-            Err(rustix::io::Errno::WOULDBLOCK) => {
+            Err(None) => {
                 if tokio::time::Instant::now() >= deadline {
                     return Err(ServerError::AlreadyRunning {
                         socket: socket.to_owned(),
@@ -65,23 +99,34 @@ pub(super) async fn acquire_lock(dir: &Path, socket: &Path) -> Result<File, Serv
                 )
                 .await;
             }
-            Err(e) => return Err(ServerError::io("lock run dir", &path, e.into())),
+            Err(Some(e)) => return Err(ServerError::io("lock run dir", &path, e)),
         }
     }
 }
 
-/// Whether something is accepting connections on the socket at `path`.
+/// Whether something is accepting connections on the socket or named pipe at `path`.
 pub(super) async fn socket_is_live(path: &Path) -> bool {
-    match tokio::time::timeout(PROBE_TIMEOUT, UnixStream::connect(path)).await {
-        Ok(Ok(_stream)) => true,
-        Ok(Err(_)) => false,
-        // Connect did not complete: someone owns it and is not serving.
-        Err(_elapsed) => true,
+    #[cfg(unix)]
+    {
+        match tokio::time::timeout(PROBE_TIMEOUT, UnixStream::connect(path)).await {
+            Ok(Ok(_stream)) => true,
+            Ok(Err(_)) => false,
+            // Connect did not complete: someone owns it and is not serving.
+            Err(_elapsed) => true,
+        }
+    }
+    #[cfg(windows)]
+    {
+        let owned = path.to_owned();
+        tokio::task::spawn_blocking(move || super::win_pipe::probe_pipe_is_live(&owned))
+            .await
+            .unwrap_or(true)
     }
 }
 
 /// Removes a leftover socket file (refuses to delete anything that is not a
 /// socket).
+#[cfg(unix)]
 pub(super) fn remove_socket_file(path: &Path) -> Result<(), ServerError> {
     use std::os::unix::fs::FileTypeExt as _;
     match fs::symlink_metadata(path) {
@@ -102,23 +147,43 @@ pub(super) fn remove_socket_file(path: &Path) -> Result<(), ServerError> {
 }
 
 /// Writes `bytes` to `path` atomically (temp file in the same directory,
-/// created with `mode`, then renamed over the target).
+/// created with `mode` on Unix, then renamed/replaced over the target).
 pub(super) fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), ServerError> {
     let io = |source| ServerError::io("write file", path, source);
     let mut tmp = path.as_os_str().to_owned();
+    #[cfg(unix)]
     tmp.push(format!(".{}.tmp", std::process::id()));
+    #[cfg(windows)]
+    {
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let _ = mode;
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        tmp.push(format!(".{}.{seq}.tmp", std::process::id()));
+    }
     let tmp = PathBuf::from(tmp);
     // A leftover from a crashed run with the same pid.
     let _ = fs::remove_file(&tmp);
     let result = (|| {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(mode)
-            .open(&tmp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        fs::rename(&tmp, path)
+        #[cfg(unix)]
+        {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(mode)
+                .open(&tmp)?;
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            fs::rename(&tmp, path)
+        }
+        #[cfg(windows)]
+        {
+            let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            // Close the handle before `MoveFileExW`.
+            drop(file);
+            super::win_pipe::atomic_replace_file(&tmp, path)
+        }
     })();
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
@@ -139,7 +204,7 @@ pub(super) fn new_token() -> String {
     out
 }
 
-/// Owns the daemon's on-disk presence: removes the socket and discovery
+/// Owns the daemon's on-disk presence: removes the socket (Unix) and discovery
 /// files when dropped (also when the `run` future is cancelled or panics) and
 /// holds the single-instance lock until then.
 #[derive(Debug)]
@@ -152,12 +217,58 @@ pub(super) struct FilesGuard {
 
 impl Drop for FilesGuard {
     fn drop(&mut self) {
-        for path in [&self.socket, &self.discovery, &self.mcp_token] {
+        #[cfg(unix)]
+        let paths = [&self.socket, &self.discovery, &self.mcp_token];
+        // On Windows `self.socket` is a kernel named pipe (`\\.\pipe\...`), not
+        // a filesystem path.
+        #[cfg(windows)]
+        let paths = [&self.discovery, &self.mcp_token];
+        for path in paths {
             if let Err(e) = fs::remove_file(path)
                 && e.kind() != io::ErrorKind::NotFound
             {
                 tracing::warn!(path = %path.display(), error = %e, "failed to remove runtime file");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Paths;
+    use crate::server::InstanceLock;
+
+    #[tokio::test]
+    async fn instance_lock_is_exclusive_and_released_on_drop() {
+        let dir = crate::test_tempdir::tempdir().expect("tempdir");
+        let paths = Paths::new(dir.path());
+        let first = InstanceLock::acquire(&paths)
+            .await
+            .expect("acquire first lock");
+        assert!(paths.run_dir.join("starting.json").is_file());
+
+        let second = InstanceLock::acquire(&paths)
+            .await
+            .expect_err("second lock must fail");
+        assert!(matches!(second, ServerError::AlreadyRunning { .. }));
+
+        drop(first);
+        assert!(!paths.run_dir.join("starting.json").exists());
+
+        let third = InstanceLock::acquire(&paths)
+            .await
+            .expect("reacquire after drop");
+        drop(third);
+    }
+
+    #[test]
+    fn write_atomic_creates_and_replaces_file() {
+        let dir = crate::test_tempdir::tempdir().expect("tempdir");
+        let path = dir.path().join("daemon.json");
+        write_atomic(&path, b"first", 0o600).expect("write first");
+        assert_eq!(fs::read(&path).expect("read first"), b"first");
+        write_atomic(&path, b"second", 0o600).expect("write second");
+        assert_eq!(fs::read(&path).expect("read second"), b"second");
     }
 }

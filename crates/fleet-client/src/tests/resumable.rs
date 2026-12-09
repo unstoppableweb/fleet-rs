@@ -1,6 +1,11 @@
-//! Resumable subscriptions against a fake daemon on a real Unix socket
-//! (the client reconnects by itself, so it needs a discoverable daemon).
+//! Resumable subscriptions against a fake daemon on a real local socket or
+//! Windows named pipe (the client reconnects by itself, so it needs a
+//! discoverable daemon).
 
+#[cfg(windows)]
+use std::path::PathBuf;
+#[cfg(windows)]
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use fleet_core::Timestamp;
@@ -8,6 +13,9 @@ use fleet_protocol::{
     ProtocolRange, RequestBody, ResponseBody, SnapshotReason, SubscriptionFilter,
 };
 use tempfile::TempDir;
+#[cfg(windows)]
+use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
+#[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
 
 use super::{Fake, Script, TOKEN, cursor, event, snapshot};
@@ -16,9 +24,19 @@ use crate::{
     SubscriptionItem,
 };
 
+#[cfg(unix)]
+type Stream = UnixStream;
+#[cfg(windows)]
+type Stream = NamedPipeServer;
+
 struct FakeDaemon {
     _dir: TempDir,
+    #[cfg(unix)]
     listener: UnixListener,
+    #[cfg(windows)]
+    pipe_name: PathBuf,
+    #[cfg(windows)]
+    next: tokio::sync::Mutex<Option<NamedPipeServer>>,
     paths: Paths,
 }
 
@@ -32,28 +50,82 @@ impl FakeDaemon {
             format!("{}\n", String::from_utf8_lossy(TOKEN)),
         )
         .unwrap();
-        let listener = UnixListener::bind(&paths.socket).unwrap();
+        #[cfg(unix)]
+        let (listener, socket_path) = {
+            let listener = UnixListener::bind(&paths.socket).unwrap();
+            (listener, paths.socket.clone())
+        };
+        #[cfg(windows)]
+        let (pipe_name, next, socket_path) = {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let pipe_name = PathBuf::from(format!(
+                r"\\.\pipe\fleet-client-test-{}-{n}",
+                std::process::id()
+            ));
+            let first = ServerOptions::new()
+                .first_pipe_instance(true)
+                .reject_remote_clients(true)
+                .create(&pipe_name)
+                .unwrap();
+            (
+                pipe_name.clone(),
+                tokio::sync::Mutex::new(Some(first)),
+                pipe_name,
+            )
+        };
         let discovery = Discovery {
             pid: 1,
             started_at: Timestamp(0),
             version: "fake".into(),
             protocol: ProtocolRange::CURRENT,
-            socket: paths.socket.clone(),
+            socket: socket_path,
             mcp_http: None,
         };
         std::fs::write(&paths.discovery, serde_json::to_vec(&discovery).unwrap()).unwrap();
         Self {
             _dir: dir,
+            #[cfg(unix)]
             listener,
+            #[cfg(windows)]
+            pipe_name,
+            #[cfg(windows)]
+            next,
             paths,
         }
     }
 
-    async fn accept(&self) -> Fake<UnixStream> {
-        let (stream, _) = tokio::time::timeout(Duration::from_secs(5), self.listener.accept())
-            .await
-            .expect("timed out waiting for the client to connect")
-            .unwrap();
+    async fn accept(&self) -> Fake<Stream> {
+        #[cfg(unix)]
+        let stream = {
+            let (stream, _) = tokio::time::timeout(Duration::from_secs(5), self.listener.accept())
+                .await
+                .expect("timed out waiting for the client to connect")
+                .unwrap();
+            stream
+        };
+        #[cfg(windows)]
+        let stream = {
+            let mut guard = self.next.lock().await;
+            let server = match guard.take() {
+                Some(server) => server,
+                None => ServerOptions::new()
+                    .reject_remote_clients(true)
+                    .create(&self.pipe_name)
+                    .unwrap(),
+            };
+            tokio::time::timeout(Duration::from_secs(5), server.connect())
+                .await
+                .expect("timed out waiting for the client to connect")
+                .unwrap();
+            *guard = Some(
+                ServerOptions::new()
+                    .reject_remote_clients(true)
+                    .create(&self.pipe_name)
+                    .unwrap(),
+            );
+            server
+        };
         Fake::accept(stream, &Script::default())
             .await
             .expect("handshake")
@@ -73,7 +145,7 @@ fn quick() -> ResumeOptions {
 }
 
 /// Connects a resumable subscription and answers its first subscribe.
-async fn start(daemon: &FakeDaemon, head: u64) -> (ResumableSubscription, Fake<UnixStream>) {
+async fn start(daemon: &FakeDaemon, head: u64) -> (ResumableSubscription, Fake<Stream>) {
     let connector = daemon.connector();
     let (subscription, fake) = tokio::join!(
         ResumableSubscription::connect(&connector, SubscriptionFilter::default(), None, quick()),
@@ -236,4 +308,50 @@ async fn gives_up_after_max_attempts_and_says_why() {
     assert!(subscription.next().await.is_none());
     let error = subscription.error().expect("an error is recorded");
     assert!(matches!(error, ClientError::NotRunning(_)), "{error:?}");
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn connector_rejects_remote_unc_pipe_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::new(dir.path());
+    std::fs::create_dir_all(&paths.run_dir).unwrap();
+    std::fs::write(
+        &paths.token,
+        format!("{}\n", String::from_utf8_lossy(TOKEN)),
+    )
+    .unwrap();
+    for bad in [r"\\server\pipe\test", r"\\.\pipe\", r"C:\Temp\not-a-pipe"] {
+        let discovery = Discovery {
+            pid: 1,
+            started_at: Timestamp(0),
+            version: "fake".into(),
+            protocol: ProtocolRange::CURRENT,
+            socket: PathBuf::from(bad),
+            mcp_http: None,
+        };
+        std::fs::write(&paths.discovery, serde_json::to_vec(&discovery).unwrap()).unwrap();
+        let connector = Connector::new(paths.clone(), ConnectOptions::default());
+        let err = connector.connect().await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ClientError::Io { ref source, .. }
+                    if source.kind() == std::io::ErrorKind::InvalidInput
+            ),
+            "expected InvalidInput for {bad:?}, got {err:?}"
+        );
+    }
+    assert!(
+        crate::client::validate_local_pipe_path(std::path::Path::new(
+            r"\\.\pipe\fleetd-0123456789abcdef"
+        ))
+        .is_ok()
+    );
+    assert!(
+        crate::client::validate_local_pipe_path(std::path::Path::new(
+            r"\\.\PIPE\fleetd-0123456789abcdef"
+        ))
+        .is_ok()
+    );
 }

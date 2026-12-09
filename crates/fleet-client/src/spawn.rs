@@ -43,6 +43,13 @@ use crate::paths::Paths;
 /// Environment variable naming the `fleetd` binary.
 pub const FLEETD_BIN_ENV: &str = "FLEETD_BIN";
 
+/// Platform executable filename for `fleetd`.
+const FLEETD_BIN_NAME: &str = if cfg!(windows) {
+    "fleetd.exe"
+} else {
+    "fleetd"
+};
+
 /// How long a spawned daemon that already exited is given to be replaced by
 /// a sibling that is winning the race (or to leave a useful error).
 const EXIT_GRACE: Duration = Duration::from_secs(3);
@@ -86,7 +93,7 @@ fn resolve_from(
     let siblings = dir
         .into_iter()
         .chain(in_deps.then(|| dir.and_then(Path::parent)).flatten())
-        .map(|d| d.join("fleetd"));
+        .map(|d| d.join(FLEETD_BIN_NAME));
     for candidate in siblings {
         if is_executable(&candidate) {
             return Ok(candidate);
@@ -96,7 +103,7 @@ fn resolve_from(
     match path {
         Some(path) => {
             for dir in std::env::split_paths(&path) {
-                let candidate = dir.join("fleetd");
+                let candidate = dir.join(FLEETD_BIN_NAME);
                 if is_executable(&candidate) {
                     return Ok(candidate);
                 }
@@ -152,7 +159,28 @@ impl SpawnLock {
         }
     }
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    fn try_acquire(paths: &Paths) -> Result<Option<Self>, SpawnError> {
+        let lock_err = |source| SpawnError::Lock {
+            path: paths.spawn_lock.clone(),
+            source,
+        };
+        std::fs::create_dir_all(&paths.run_dir).map_err(lock_err)?;
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&paths.spawn_lock)
+            .map_err(lock_err)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(Self { _file: file })),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(error)) => Err(lock_err(error)),
+        }
+    }
+
+    #[cfg(not(any(unix, windows)))]
     fn try_acquire(paths: &Paths) -> Result<Option<Self>, SpawnError> {
         Err(SpawnError::Lock {
             path: paths.spawn_lock.clone(),
@@ -168,6 +196,22 @@ fn stderr_path(paths: &Paths) -> PathBuf {
     paths.run_dir.join("fleetd.stderr")
 }
 
+#[cfg(windows)]
+fn truncate_stderr(paths: &Paths) -> io::Result<()> {
+    OpenOptions::new()
+        .write(true)
+        .open(stderr_path(paths))
+        .and_then(|f| f.set_len(0))
+}
+
+#[cfg(not(windows))]
+fn truncate_stderr(paths: &Paths) -> io::Result<()> {
+    OpenOptions::new()
+        .append(true)
+        .open(stderr_path(paths))
+        .and_then(|f| f.set_len(0))
+}
+
 /// Opens (and truncates) the daemon's stderr file. Append mode, so a later
 /// `set_len(0)` really empties it while the daemon keeps writing.
 #[cfg(unix)]
@@ -181,7 +225,18 @@ fn open_stderr(paths: &Paths) -> io::Result<File> {
     Ok(file)
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn open_stderr(paths: &Paths) -> io::Result<File> {
+    // On Windows `.append(true)` omits `FILE_WRITE_DATA`, causing `set_len(0)`
+    // to fail with `ERROR_ACCESS_DENIED`; truncate directly on open instead.
+    OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(stderr_path(paths))
+}
+
+#[cfg(not(any(unix, windows)))]
 fn open_stderr(_paths: &Paths) -> io::Result<File> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
@@ -211,24 +266,70 @@ fn launch(bin: &Path, paths: &Paths, args: &[OsString], detach: bool) -> Result<
         bin: bin.to_owned(),
         source,
     };
-    let stderr = open_stderr(paths).map_or_else(|_| Stdio::null(), Stdio::from);
-    let mut command = Command::new(bin);
-    command.arg("--home").arg(&paths.home).args(args);
-    if detach {
-        command.arg("--detach");
+    #[cfg(not(windows))]
+    {
+        let stderr = open_stderr(paths).map_or_else(|_| Stdio::null(), Stdio::from);
+        let mut command = Command::new(bin);
+        command.arg("--home").arg(&paths.home).args(args);
+        if detach {
+            command.arg("--detach");
+        }
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(stderr)
+            // No process group of its own here: with `--detach`, fleetd calls
+            // `setsid()` first thing (which a group leader cannot), and so leads a
+            // new session and group; Ctrl-C in the caller's terminal does not
+            // reach it, and its children share its session id (the caller check,
+            // ARCHITECTURE §4 "Callers"). Without it (a daemon an agent starts), it
+            // stays in the caller's session on purpose.
+            .spawn()
+            .map_err(launch_err)
     }
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(stderr)
-        // No process group of its own here: with `--detach`, fleetd calls
-        // `setsid()` first thing (which a group leader cannot), and so leads a
-        // new session and group; Ctrl-C in the caller's terminal does not
-        // reach it, and its children share its session id (the caller check,
-        // ARCHITECTURE §4 "Callers"). Without it (a daemon an agent starts), it
-        // stays in the caller's session on purpose.
-        .spawn()
-        .map_err(launch_err)
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
+        use windows_sys::Win32::System::Threading::{
+            CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW,
+        };
+
+        let base_flags = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP;
+        let spawn_with_flags = |flags: u32| -> io::Result<Child> {
+            let stderr = open_stderr(paths).map_or_else(|_| Stdio::null(), Stdio::from);
+            let mut command = Command::new(bin);
+            command.arg("--home").arg(&paths.home).args(args);
+            if detach {
+                command.arg("--detach");
+            }
+            command
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(stderr)
+                .creation_flags(flags)
+                .spawn()
+        };
+
+        if detach {
+            match spawn_with_flags(base_flags | CREATE_BREAKAWAY_FROM_JOB) {
+                Ok(child) => Ok(child),
+                Err(error)
+                    if error.raw_os_error().map(i32::cast_unsigned)
+                        == Some(ERROR_ACCESS_DENIED) =>
+                {
+                    tracing::debug!(
+                        %error,
+                        "CREATE_BREAKAWAY_FROM_JOB denied by caller job; retrying without breakaway"
+                    );
+                    spawn_with_flags(base_flags).map_err(launch_err)
+                }
+                Err(error) => Err(launch_err(error)),
+            }
+        } else {
+            spawn_with_flags(base_flags).map_err(launch_err)
+        }
+    }
 }
 
 /// Waits for the child on a helper thread so that a daemon exiting while
@@ -300,10 +401,7 @@ pub(crate) async fn connect_or_spawn(
     drop(lock);
     if result.is_ok() {
         // Startup chatter is not interesting once we are up.
-        let _ = OpenOptions::new()
-            .append(true)
-            .open(stderr_path(paths))
-            .and_then(|f| f.set_len(0));
+        let _ = truncate_stderr(paths);
     }
     if let Some(child) = child {
         reap(child);
@@ -396,8 +494,8 @@ mod tests {
         let path_dir = dir.path().join("pathdir");
         std::fs::create_dir_all(&bin_dir).unwrap();
         std::fs::create_dir_all(&path_dir).unwrap();
-        touch_exe(&bin_dir.join("fleetd"));
-        touch_exe(&path_dir.join("fleetd"));
+        touch_exe(&bin_dir.join(FLEETD_BIN_NAME));
+        touch_exe(&path_dir.join(FLEETD_BIN_NAME));
         let exe = bin_dir.join("fleet");
 
         let explicit = Path::new("/x/explicit");
@@ -426,7 +524,7 @@ mod tests {
             Some(path_dir.clone().into_os_string()),
         )
         .unwrap();
-        assert_eq!(got, bin_dir.join("fleetd"));
+        assert_eq!(got, bin_dir.join(FLEETD_BIN_NAME));
 
         let other_exe = dir.path().join("elsewhere").join("fleet");
         let got = resolve_from(
@@ -436,7 +534,7 @@ mod tests {
             Some(path_dir.clone().into_os_string()),
         )
         .unwrap();
-        assert_eq!(got, path_dir.join("fleetd"));
+        assert_eq!(got, path_dir.join(FLEETD_BIN_NAME));
     }
 
     #[test]
@@ -444,9 +542,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let deps = dir.path().join("deps");
         std::fs::create_dir_all(&deps).unwrap();
-        touch_exe(&dir.path().join("fleetd"));
+        touch_exe(&dir.path().join(FLEETD_BIN_NAME));
         let got = resolve_from(None, None, Some(&deps.join("test-abc")), None).unwrap();
-        assert_eq!(got, dir.path().join("fleetd"));
+        assert_eq!(got, dir.path().join(FLEETD_BIN_NAME));
     }
 
     #[test]
@@ -458,6 +556,7 @@ mod tests {
         assert!(text.contains("PATH"), "{text}");
     }
 
+    #[cfg(unix)]
     #[test]
     fn non_executable_files_are_skipped() {
         let dir = tempfile::tempdir().unwrap();
@@ -474,5 +573,21 @@ mod tests {
         assert!(SpawnLock::try_acquire(&paths).unwrap().is_none());
         drop(first);
         assert!(SpawnLock::try_acquire(&paths).unwrap().is_some());
+    }
+
+    #[test]
+    fn open_stderr_creates_and_truncates_log_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path());
+        std::fs::create_dir_all(&paths.run_dir).unwrap();
+        let log = stderr_path(&paths);
+        std::fs::write(&log, b"stale stderr line").unwrap();
+        let file = open_stderr(&paths).unwrap();
+        drop(file);
+        assert_eq!(std::fs::read(&log).unwrap(), b"");
+
+        std::fs::write(&log, b"post-startup chatter").unwrap();
+        truncate_stderr(&paths).unwrap();
+        assert_eq!(std::fs::read(&log).unwrap(), b"");
     }
 }

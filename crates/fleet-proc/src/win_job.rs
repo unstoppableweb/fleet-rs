@@ -142,7 +142,6 @@ impl JobHandle {
     }
 
     /// Consumes this wrapper and returns its underlying `OwnedHandle`.
-    #[cfg(test)]
     pub(crate) fn into_owned_handle(self) -> OwnedHandle {
         self.0
     }

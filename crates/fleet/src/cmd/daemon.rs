@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use crate::BUILD_ID;
 use anyhow::{Context as _, Result, bail};
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use fleet_client::resolve_fleetd;
 use fleet_client::{BuildMatch, Client};
 use fleet_protocol::{
@@ -72,7 +72,25 @@ async fn start(ctx: &Ctx, foreground: bool) -> Result<ExitCode> {
             let error = Command::new(&bin).arg("--home").arg(&ctx.paths.home).exec();
             bail!("failed to exec {}: {error}", bin.display());
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            let bin = resolve_fleetd(ctx.spawn.fleetd_bin.as_deref())?;
+            // Windows has no Unix `exec()`; spawn `fleetd.exe` inheriting
+            // stdio and forward its exit code. `fleetd.exe` skips the
+            // `fleet.exe` launcher wrapper when recording the shared terminal.
+            let status = tokio::process::Command::new(&bin)
+                .arg("--home")
+                .arg(&ctx.paths.home)
+                .status()
+                .await
+                .with_context(|| format!("failed to start {}", bin.display()))?;
+            let code = status
+                .code()
+                .and_then(|c| u8::try_from(c).ok())
+                .unwrap_or_else(|| u8::from(!status.success()));
+            return Ok(ExitCode::from(code));
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             bail!("--foreground is not implemented on this platform");
         }

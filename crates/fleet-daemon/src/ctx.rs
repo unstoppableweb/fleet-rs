@@ -158,10 +158,10 @@ pub(crate) struct LocalRepair {
 }
 
 #[cfg_attr(
-    all(not(unix), not(test)),
+    all(not(any(unix, windows)), not(test)),
     expect(
         dead_code,
-        reason = "local repair connections are only constructed by the Unix server transport"
+        reason = "local repair connections are only constructed by Unix and Windows server transports"
     )
 )]
 impl LocalRepair {

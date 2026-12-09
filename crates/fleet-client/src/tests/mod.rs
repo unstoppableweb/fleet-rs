@@ -8,9 +8,9 @@
 mod client;
 mod commands;
 mod import;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod paths;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod resumable;
 
 use std::time::Duration;

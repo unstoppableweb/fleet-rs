@@ -75,11 +75,11 @@ impl Connector {
     /// Connects to a running daemon. [`ClientError::NotRunning`] if there is
     /// none.
     #[cfg_attr(
-        not(unix),
+        not(any(unix, windows)),
         expect(
             clippy::unused_async,
             clippy::unused_async_trait_impl,
-            reason = "matches the Unix async signature while non-Unix transport is unimplemented"
+            reason = "matches the async signature while transport is unimplemented"
         )
     )]
     pub async fn connect(&self) -> Result<Client> {
@@ -125,7 +125,19 @@ impl Connector {
             )
             .await
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            let stream =
+                connect_named_pipe(&discovery.socket, self.inner.options.handshake_timeout).await?;
+            Client::start(
+                stream,
+                token.as_deref(),
+                &self.inner.options,
+                Some(self.clone()),
+            )
+            .await
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = token;
             Err(ClientError::io(
@@ -142,6 +154,88 @@ impl Connector {
     /// [`SpawnOptions`] and the crate docs for the spawn protocol.
     pub async fn connect_or_spawn(&self, spawn: &SpawnOptions) -> Result<Client> {
         crate::spawn::connect_or_spawn(self, spawn).await
+    }
+}
+
+/// Validates that the discovery file specifies a local Windows named-pipe path.
+#[cfg(windows)]
+pub(crate) fn validate_local_pipe_path(path: &std::path::Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt as _;
+
+    const PREFIX: &[u8] = br"\\.\pipe\";
+
+    let units: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if units.contains(&0) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "named pipe path contains embedded NUL",
+        ));
+    }
+    if units.len() <= PREFIX.len() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "expected local named pipe path under \\\\.\\pipe\\",
+        ));
+    }
+    let prefix_matches = units[..PREFIX.len()]
+        .iter()
+        .zip(PREFIX)
+        .all(|(&actual, &expected)| {
+            u8::try_from(actual).is_ok_and(|b| b.to_ascii_lowercase() == expected)
+        });
+    if !prefix_matches {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "expected local named pipe path under \\\\.\\pipe\\",
+        ));
+    }
+    Ok(())
+}
+
+/// Connects to a local Windows named pipe. It retries for a bounded time on
+/// `ERROR_PIPE_BUSY` and uses identification-level security quality of service.
+#[cfg(windows)]
+async fn connect_named_pipe(
+    path: &std::path::Path,
+    timeout: Duration,
+) -> Result<tokio::net::windows::named_pipe::NamedPipeClient> {
+    use tokio::net::windows::named_pipe::ClientOptions;
+    use windows_sys::Win32::Foundation::ERROR_PIPE_BUSY;
+    use windows_sys::Win32::Storage::FileSystem::{SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT};
+
+    if let Err(error) = validate_local_pipe_path(path) {
+        return Err(ClientError::io(
+            format!("connect {}", path.display()),
+            error,
+        ));
+    }
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut delay = Duration::from_millis(5);
+    loop {
+        let mut opts = ClientOptions::new();
+        opts.security_qos_flags(SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION);
+        match opts.open(path) {
+            Ok(client) => return Ok(client),
+            Err(error) if error.raw_os_error().map(i32::cast_unsigned) == Some(ERROR_PIPE_BUSY) => {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(ClientError::io(
+                        format!("connect {}", path.display()),
+                        error,
+                    ));
+                }
+                tokio::time::sleep_until((tokio::time::Instant::now() + delay).min(deadline)).await;
+                delay = (delay * 2).min(Duration::from_millis(25));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(ClientError::NotRunning(path.to_owned()));
+            }
+            Err(error) => {
+                return Err(ClientError::io(
+                    format!("connect {}", path.display()),
+                    error,
+                ));
+            }
+        }
     }
 }
 

@@ -1,14 +1,15 @@
 //! The daemon's on-disk presence: where the socket, token and discovery file
 //! live under a data root.
 //!
-//! This mirrors the layout `fleet-daemon` publishes (`run/fleetd.sock`,
+//! This mirrors the layout `fleet-daemon` publishes (`run/fleetd.sock` on Unix
+//! or a per-user Windows named pipe published in `run/daemon.json`,
 //! `run/token`, `run/daemon.json`); it is duplicated here so that thin
 //! clients (CLI, GUI, MCP bridge) do not link the whole daemon. The
 //! integration tests connect to a real `fleetd`, which fails if the two ever
 //! drift apart.
 
 use std::io;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
@@ -29,7 +30,9 @@ pub struct Paths {
     pub home: PathBuf,
     /// Runtime directory (mode 0700).
     pub run_dir: PathBuf,
-    /// Unix socket the daemon listens on.
+    /// Unix socket the daemon listens on; on Windows this is a fallback
+    /// display path while live connections read the per-user named-pipe path
+    /// from `daemon.json` (`Discovery::socket`).
     pub socket: PathBuf,
     /// Discovery descriptor (`daemon.json`).
     pub discovery: PathBuf,
@@ -93,7 +96,28 @@ impl Paths {
                 Err(error) => Err(ClientError::io("probe daemon lock", error.into())),
             }
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            let path = self.run_dir.join("fleetd.lock");
+            // Windows `LockFileEx` exclusive locks require write access.
+            let file = match std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)
+            {
+                Ok(file) => file,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+                Err(error) => return Err(ClientError::io("open daemon lock", error)),
+            };
+            match file.try_lock() {
+                Ok(()) => Ok(false), // released by dropping this handle
+                Err(std::fs::TryLockError::WouldBlock) => Ok(true),
+                Err(std::fs::TryLockError::Error(error)) => {
+                    Err(ClientError::io("probe daemon lock", error))
+                }
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             Err(ClientError::io(
                 "probe daemon lock",
@@ -159,7 +183,51 @@ impl Paths {
     }
 
     /// Best-effort PID of a daemon in startup, including backup/migration.
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    pub fn starting_pid(&self) -> Option<u32> {
+        use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+        };
+
+        const MAX_MARKER: u64 = 4096;
+        #[derive(Deserialize)]
+        struct Starting {
+            pid: u32,
+            state: String,
+        }
+
+        let path = self.run_dir.join("starting.json");
+        // Open the entry itself without following symlinks/junctions, then
+        // inspect attributes on the opened handle to avoid TOCTOU races.
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&path)
+            .ok()?;
+        let meta = file.metadata().ok()?;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            || !meta.is_file()
+            || meta.len() > MAX_MARKER
+        {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        file.take(MAX_MARKER + 1).read_to_end(&mut bytes).ok()?;
+        if bytes.len() > usize::try_from(MAX_MARKER).ok()? {
+            return None;
+        }
+        let status = serde_json::from_slice::<Starting>(&bytes)
+            .ok()
+            .filter(|s| s.state == "starting")?;
+        if !crate::process::is_alive(status.pid) {
+            return None;
+        }
+        self.daemon_is_locked().ok()?.then_some(status.pid)
+    }
+
+    /// Best-effort PID of a daemon in startup, including backup/migration.
+    #[cfg(not(any(unix, windows)))]
     pub fn starting_pid(&self) -> Option<u32> {
         None
     }

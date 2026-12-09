@@ -911,7 +911,7 @@ async fn path_arguments_are_made_absolute_before_they_are_sent() {
         panic!("{:?}", request.body)
     };
     assert!(path.is_absolute(), "{}", path.display());
-    assert!(path.ends_with("../wt"));
+    assert_eq!(path, &std::path::absolute("../wt").unwrap());
     fake.fail(
         request.id,
         ProtoError::new(ErrorCode::NotFound, "no such path"),
@@ -1343,6 +1343,14 @@ async fn the_account_proxy_is_read_set_tested_and_removed_and_gated_on_the_manif
     );
 }
 
+fn abs_work(name: &str) -> std::path::PathBuf {
+    if cfg!(windows) {
+        std::path::PathBuf::from(format!(r"C:\work\{name}"))
+    } else {
+        std::path::PathBuf::from(format!("/work/{name}"))
+    }
+}
+
 /// More paths than one request may carry are sent as several, in order, and
 /// the results come back as one list in the order asked.
 #[tokio::test]
@@ -1353,9 +1361,7 @@ async fn bulk_attach_is_split_into_bounded_requests() {
     let (client, mut fake) = pair().await;
     let project = fleet_core::ProjectId::new();
     let total = MAX_ATTACH_PATHS * 2 + 3;
-    let paths: Vec<std::path::PathBuf> = (0..total)
-        .map(|i| std::path::PathBuf::from(format!("/work/wt{i}")))
-        .collect();
+    let paths: Vec<std::path::PathBuf> = (0..total).map(|i| abs_work(&format!("wt{i}"))).collect();
     let call = tokio::spawn({
         let client = client.clone();
         let paths = paths.clone();
@@ -1410,18 +1416,24 @@ async fn bulk_attach_falls_back_to_one_request_per_path_on_an_older_daemon() {
     let script = Script::default().without_method("attach_worktrees");
     let (client, mut fake) = pair_with(script, ConnectOptions::default()).await;
     let project = fleet_core::ProjectId::new();
+    let already = abs_work("already");
+    let ok = abs_work("ok");
+    let bad = abs_work("bad");
     let call = tokio::spawn({
         let client = client.clone();
+        let already = already.clone();
+        let ok = ok.clone();
+        let bad = bad.clone();
         async move {
             client
                 .attach_worktrees(
                     project,
                     [
-                        "/work/already".into(),
-                        "/work/ok".into(),
-                        "/work/bad".into(),
+                        already,
+                        ok.clone(),
+                        bad,
                         // Named twice: settled once.
-                        "/work/ok".into(),
+                        ok,
                     ],
                 )
                 .await
@@ -1438,29 +1450,24 @@ async fn bulk_attach_falls_back_to_one_request_per_path_on_an_older_daemon() {
     assert_eq!(*listed, Some(project));
     fake.respond(
         request.id,
-        ResponseBody::Worktrees(Page::last(vec![attached_entry(std::path::Path::new(
-            "/work/already",
-        ))])),
+        ResponseBody::Worktrees(Page::last(vec![attached_entry(&already)])),
     )
     .await;
-    for expected in ["/work/already", "/work/ok", "/work/bad"] {
+    for expected in [&already, &ok, &bad] {
         let request = fake.request().await;
         let RequestBody::AttachWorktree { path, .. } = &request.body else {
             panic!("{:?}", request.body)
         };
-        assert_eq!(path, std::path::Path::new(expected));
-        if expected.ends_with("bad") {
+        assert_eq!(path, expected);
+        if expected == &bad {
             fake.fail(
                 request.id,
                 ProtoError::new(ErrorCode::InvalidRequest, "not a worktree"),
             )
             .await;
         } else {
-            fake.respond(
-                request.id,
-                ResponseBody::Worktree(attached_entry(std::path::Path::new(expected))),
-            )
-            .await;
+            fake.respond(request.id, ResponseBody::Worktree(attached_entry(expected)))
+                .await;
         }
     }
     let results = call.await.unwrap().unwrap();

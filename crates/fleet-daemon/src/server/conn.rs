@@ -32,7 +32,6 @@ use fleet_protocol::{
     SubscriptionFilter, SubscriptionId, Topics, downgrade_approvals, downgrade_items,
 };
 use futures::{FutureExt as _, StreamExt as _};
-use tokio::net::UnixStream;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::time::Instant;
 use tokio_util::codec::FramedRead;
@@ -44,7 +43,7 @@ use super::handshake::{self, HandshakeError};
 use super::peer::DaemonSession;
 use super::sub::{Forwarder, SubSlot, SubTable, Understands, snapshot_required};
 use super::writer::{CloseMode, Outbound, run_writer};
-use super::{ConnGuard, Shared};
+use super::{ConnGuard, Shared, Stream};
 use crate::bus::SnapshotRequired;
 use crate::ctx::RequestCtx;
 use crate::error::ServiceResult;
@@ -64,7 +63,7 @@ enum Flow {
 }
 
 /// Serves one accepted socket until it closes.
-pub(super) async fn serve(shared: Arc<Shared>, stream: UnixStream, id: u64, guard: ConnGuard) {
+pub(super) async fn serve(shared: Arc<Shared>, stream: Stream, id: u64, guard: ConnGuard) {
     let span = tracing::info_span!(
         "conn",
         id,
@@ -77,6 +76,7 @@ pub(super) async fn serve(shared: Arc<Shared>, stream: UnixStream, id: u64, guar
 }
 
 /// Who the socket peer is, from the kernel.
+#[cfg(unix)]
 enum Peer {
     /// Another user, or no credentials: rejected.
     Rejected,
@@ -85,7 +85,8 @@ enum Peer {
     Us { pid: Option<u32>, uid: u32 },
 }
 
-fn peer_of(stream: &UnixStream) -> Peer {
+#[cfg(unix)]
+fn peer_of(stream: &tokio::net::UnixStream) -> Peer {
     match stream.peer_cred() {
         Ok(cred) if cred.uid() == rustix::process::getuid().as_raw() => Peer::Us {
             pid: cred.pid().and_then(|pid| u32::try_from(pid).ok()),
@@ -99,13 +100,54 @@ fn peer_of(stream: &UnixStream) -> Peer {
     }
 }
 
-async fn serve_inner(shared: Arc<Shared>, stream: UnixStream, id: u64, _guard: ConnGuard) {
-    let Peer::Us { pid: peer_pid, uid } = peer_of(&stream) else {
-        tracing::warn!("rejecting connection from a different user");
-        return;
-    };
+async fn serve_inner(shared: Arc<Shared>, stream: Stream, id: u64, _guard: ConnGuard) {
     let me = std::process::id();
-    let peer = super::peer::classify(peer_pid, me, &shared.sessions);
+    #[cfg(unix)]
+    let (peer, uid) = {
+        let Peer::Us { pid: peer_pid, uid } = peer_of(&stream) else {
+            tracing::warn!("rejecting connection from a different user");
+            return;
+        };
+        (super::peer::classify(peer_pid, me, &shared.sessions), uid)
+    };
+    #[cfg(windows)]
+    let (peer, uid) = {
+        let peer_pid = match super::win_pipe::pipe_client_pid(&stream) {
+            Ok(pid) => pid,
+            Err(error) => {
+                tracing::warn!(%error, "named-pipe peer pid unavailable; rejecting");
+                return;
+            }
+        };
+        let agents_job = shared.kernel.deps.supervisor.outer_job().cloned();
+        let sessions = shared.sessions.clone();
+        let verified = tokio::task::spawn_blocking(move || {
+            let (in_agents_job, _peer_handle) =
+                super::win_pipe::verify_peer_and_job(peer_pid, agents_job.as_deref())?;
+            Ok::<_, std::io::Error>(super::peer::classify_windows_blocking(
+                Some(peer_pid),
+                me,
+                in_agents_job,
+                &sessions,
+            ))
+        })
+        .await;
+        match verified {
+            Ok(Ok(class)) => (class, 0u32),
+            Ok(Err(error)) => {
+                tracing::warn!(
+                    peer_pid,
+                    %error,
+                    "rejecting named-pipe connection after peer SID verification failed"
+                );
+                return;
+            }
+            Err(error) => {
+                tracing::warn!(%error, "peer verification task failed; rejecting");
+                return;
+            }
+        }
+    };
     // While processes of an earlier fleetd run may be alive, no caller
     // outside this daemon's own tree and session is the person.
     let (peer, limited_by_earlier_run) =
@@ -115,7 +157,10 @@ async fn serve_inner(shared: Arc<Shared>, stream: UnixStream, id: u64, _guard: C
         Arc::from(earlier_run_limit_hint(me, &home))
     });
     let opts = &shared.opts;
+    #[cfg(unix)]
     let (read_half, mut write_half) = stream.into_split();
+    #[cfg(windows)]
+    let (read_half, mut write_half) = tokio::io::split(stream);
     let mut reader = FramedRead::new(
         read_half,
         ServerCodec::pre_auth(fleet_protocol::Codec::MessagePack),
