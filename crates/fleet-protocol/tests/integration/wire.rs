@@ -441,6 +441,41 @@ fn session_detail_turn_user_items_are_optional_and_additive() {
 }
 
 #[test]
+fn schedule_send_cadence_is_optional_on_the_wire() {
+    let one_shot = serde_json::json!({
+        "method": "schedule_send",
+        "params": {
+            "session": session_id(),
+            "input": {"content": [{"type": "text", "text": "check the build"}]},
+            "due_at": 1_700_000_000_000_i64
+        }
+    });
+    let mut recurring = one_shot.clone();
+    recurring["params"]["every_s"] = serde_json::json!(3600);
+    for request in [one_shot, recurring] {
+        let decoded: RequestBody = serde_json::from_value(request.clone()).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), request);
+    }
+}
+
+#[test]
+fn scheduled_list_and_cancel_keep_legacy_request_shapes() {
+    for request in [
+        serde_json::json!({
+            "method": "list_scheduled_sends",
+            "params": {"session": session_id(), "states": ["pending"], "page": {"limit": 100}}
+        }),
+        serde_json::json!({
+            "method": "cancel_scheduled_send",
+            "params": {"id": "sch_00000000000000000000000914"}
+        }),
+    ] {
+        let decoded: RequestBody = serde_json::from_value(request.clone()).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), request);
+    }
+}
+
+#[test]
 fn scheduled_creator_notice_session_is_optional_and_additive() {
     use fleet_core::scheduled::ScheduledCreator;
     let creator = ScheduledCreator::Session {

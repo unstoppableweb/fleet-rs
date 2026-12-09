@@ -1872,6 +1872,7 @@ async fn idle_exit_waits_for_clients_and_sessions_then_stops_the_server() {
             fleet_core::event::TurnInput::text("tomorrow"),
             fleet_core::model::SendOptions::default(),
             Timestamp(Timestamp::now().as_millis() + 86_400_000),
+            None,
         )
         .await
         .unwrap();

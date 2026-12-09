@@ -7478,7 +7478,7 @@ async fn model_choice_lifecycle_reaffirm_parks_only_the_checked_generation() {
     let request = || RequestBody::ReaffirmModelChoice { id, revision };
     // A reaffirmation parks only the session generation it checked.
     let (reached, release) = sessions.close_pauses().observed.arm(id);
-    let reaffirm = rig.kernel.handle(&ctx, request());
+    let reaffirm = Box::pin(rig.kernel.handle(&ctx, request()));
     let replace = async {
         reached.await.unwrap();
         rig.kernel.handle(&ctx, request()).await.unwrap();

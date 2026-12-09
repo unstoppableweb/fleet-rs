@@ -470,6 +470,9 @@ pub mod feature {
     /// advertises it, and a client lists it in `Hello::features` to be sent
     /// the event (an older client cannot decode a new event variant).
     pub const SCHEDULED_SENDS: &str = "scheduled_sends";
+
+    /// Fixed intervals on `schedule_send`.
+    pub const SCHEDULED_SENDS_RECURRING: &str = "scheduled_sends.recurring";
     /// A turn that fails on a usage or rate limit gets a resume scheduled
     /// (`ScheduledBy::UsageLimit`), and `get_usage_resume` /
     /// `set_usage_resume` with the `usage_resume` catalog event turn it on
@@ -537,6 +540,7 @@ pub mod feature {
         SESSION_ENDPOINT,
         SESSION_CREDENTIALS,
         SCHEDULED_SENDS,
+        SCHEDULED_SENDS_RECURRING,
         SCHEDULED_SENDS_USAGE_RESUME,
         WORKTREE_GROUPS,
         PINS,

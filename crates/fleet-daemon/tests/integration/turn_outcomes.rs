@@ -443,6 +443,7 @@ async fn a_client_schedule_keeps_the_usage_stop_and_tree_stop_clears_it() {
                 input: TurnInput::text("continue later"),
                 options: SendOptions::default(),
                 due_at: Timestamp(Timestamp::now().as_millis() + 60_000),
+                every_s: None,
             },
         )
         .await

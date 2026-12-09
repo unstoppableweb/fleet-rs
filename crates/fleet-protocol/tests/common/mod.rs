@@ -62,6 +62,8 @@ pub(crate) fn scheduled_send() -> Box<fleet_core::scheduled::ScheduledSend> {
             steer: false,
         },
         due_at: T0,
+        every_s: None,
+        last_occurrence: None,
         created_by: ScheduledBy::Client {
             client: "fleet".into(),
         },
@@ -1002,6 +1004,7 @@ pub(crate) fn all_requests() -> Vec<RequestBody> {
                 steer: true,
             },
             due_at: T0,
+            every_s: None,
         },
         RequestBody::ListScheduledSends {
             session: Some(session_id()),

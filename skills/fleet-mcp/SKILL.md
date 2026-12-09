@@ -843,9 +843,15 @@ resume/restart first. Omitting both options preserves the existing behavior.
 
 ## Scheduled sends
 
-`fleet_schedule_send {session, text, at | in_s, attachments, if_state, steer}` stores a message
+`fleet_schedule_send {session, text, at | in_s, every_s, attachments, if_state, steer}` stores a message
 for later. `at` is RFC 3339, or `HH:MM` in the local time of fleet's machine (today, or
 tomorrow once it has passed). `in_s` is seconds from now. It may be at most 366 days ahead.
+Optional `every_s` sets a fixed interval from 60 seconds to 366 days. Set the first due time
+with `at` or `in_s`. For daily UTC, use a UTC `at` and `every_s: 86400`.
+A recurring send keeps one ID. Fleet combines missed intervals into one send.
+The next due time follows the fixed interval. Changing the due time of a pending schedule resets the cadence.
+A refusal consumes an occurrence. List and show report `every_s`,
+the next `due_at`, and `last_occurrence` when available. Cancel while the send is pending.
 When it is due the daemon sends it through `fleet_session_send`'s path: it resumes a parked
 session, and checks `if_state` and `steer` and reads attachments then. It holds text and files
 on disk only; a pasted upload is refused. It returns the record: `id` (`sch_...`), `state`,
@@ -865,8 +871,9 @@ mid-send without a known outcome is `outcome_unknown`, never sent twice. If an i
 or harness handoff closes the actor before dispatch, Fleet resolves the session again and
 tries the same scheduled turn. The park itself does not fail the send. `sending` with
 `accepted_turn_pending` means the harness accepted the send. Fleet retries recording
-the receipt a finite number of times without sending again. This status can remain after
-the retries stop or after a restart. Do not schedule a replacement for an accepted send.
+the receipt without sending again. For one-shot sends, this status can remain after the
+retry limit or a restart. For recurring sends, restart recovery records the known outcome
+and advances the schedule. Do not schedule a replacement for an accepted send.
 `failed` means delivery did not happen. A scheduled message does not answer
 the agent's open questions or plan. Attachments must be absolute paths of files (no folders).
 At most 100 pending per session, 10 000 in all and 64 MiB of text; beyond that,

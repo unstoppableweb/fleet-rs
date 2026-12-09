@@ -1146,6 +1146,7 @@ impl FleetMcp {
             A send whose session is deleted fails `not_found`, unless its outcome is already known. \
             Deletion removes the stored record but does not change a `sent` or `outcome_unknown` outcome. \
             A scheduled message does not answer open questions or plans. Use only text and files on disk. Fleet refuses pasted uploads. \
+            Set `every_s` to repeat at a fixed interval until cancelled. `at` or `in_s` sets the first due time. \
             Fleet returns `id` (sch_…), `state` (pending), `due_at` (ms since the epoch), and `revision`. \
             Use fleet_scheduled_sends to list sends. Use fleet_scheduled_update to change a send. Use fleet_scheduled_cancel to cancel a send. \
             This tool is not idempotent. After an error without an answer, check fleet_scheduled_sends before you schedule again. \
@@ -1166,7 +1167,7 @@ impl FleetMcp {
 
     #[tool(
         name = "fleet_scheduled_sends",
-        description = "List scheduled sends, soonest due first: pending and sending ones, or with all=true the sent (with their `turn`), failed, outcome_unknown and cancelled ones too. Optionally only one session's. Paged.",
+        description = "List scheduled sends, soonest due first. For recurring sends, `due_at` is the next due time, `every_s` is the interval, and `last_occurrence` is the latest outcome. Use all=true to include final records. Optionally limit the list to one session. Paged.",
         annotations(
             title = "List scheduled sends",
             read_only_hint = true,
@@ -2582,6 +2583,7 @@ impl FleetMcp {
                 steer: args.steer.unwrap_or(false),
             },
             due_at,
+            every_s: args.every_s,
         };
         match mutate(&client, RequestMeta::default(), body).await? {
             ResponseBody::ScheduledSend(send) => to_text(&*send),

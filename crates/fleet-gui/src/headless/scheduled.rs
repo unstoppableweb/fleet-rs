@@ -28,6 +28,8 @@ fn send(session: SessionId, minutes: i64, text: &str) -> ScheduledSend {
         input: TurnInput::text(text),
         options: SendOptions::default(),
         due_at: Timestamp(now + minutes * 60_000),
+        every_s: None,
+        last_occurrence: None,
         created_by: ScheduledBy::Client {
             client: "fleet".into(),
         },

@@ -244,6 +244,7 @@ async fn request_schedule(
                 input: TurnInput::text(text),
                 options: SendOptions::default(),
                 due_at,
+                every_s: None,
             },
         )
         .await
@@ -252,6 +253,151 @@ async fn request_schedule(
         ResponseBody::ScheduledSend(send) => *send,
         other => panic!("unexpected schedule response: {other:?}"),
     }
+}
+
+async fn recurring_request(
+    kernel: &Kernel,
+    ctx: &RequestCtx,
+    target: SessionId,
+    text: &str,
+    options: SendOptions,
+    every_s: u64,
+) -> Result<ResponseBody, fleet_daemon::error::ServiceError> {
+    let request = serde_json::from_value(serde_json::json!({
+        "method": "schedule_send",
+        "params": {
+            "session": target, "input": TurnInput::text(text), "options": options,
+            "due_at": T0.0 + 60_000, "every_s": every_s,
+        },
+    }))
+    .unwrap();
+    kernel.handle(ctx, request).await
+}
+
+async fn recurring(kernel: &Kernel, target: SessionId, text: &str) -> ScheduledSend {
+    match recurring_request(
+        kernel,
+        &RequestCtx::internal(),
+        target,
+        text,
+        SendOptions::default(),
+        60,
+    )
+    .await
+    .unwrap()
+    {
+        ResponseBody::ScheduledSend(send) => *send,
+        other => panic!("unexpected response: {other:?}"),
+    }
+}
+
+async fn occurrence(kernel: &Kernel, id: ScheduledSendId) -> (ScheduledSend, serde_json::Value) {
+    let send = wait_for("an occurrence outcome", || async {
+        let send = kernel.scheduled.get(id).await.unwrap();
+        (send.state.is_terminal()
+            || (send.state == ScheduledState::Pending && send.due_at.0 > T0.0 + 60_000))
+            .then_some(send)
+    })
+    .await;
+    assert_eq!(send.state, ScheduledState::Pending);
+    let saved = serde_json::to_value(&send).unwrap();
+    assert_eq!(saved["every_s"], 60);
+    (send, saved["last_occurrence"].clone())
+}
+
+#[tokio::test]
+#[cfg(feature = "test-support")]
+async fn recurring_busy_coalesces_and_keeps_cadence() {
+    let home = TempDir::new().unwrap();
+    let clock = ManualClock::new(T0);
+    let kernel = open(home.path(), Arc::clone(&clock)).await;
+    let target = session(&kernel, home.path()).await;
+    let active = kernel
+        .sessions
+        .send_turn(&RequestCtx::internal(), target, TurnInput::text("!wait"))
+        .await
+        .unwrap();
+    let send = recurring(&kernel, target, "once after busy").await;
+    for _ in 0..5 {
+        let before = kernel.scheduled.timer_iterations();
+        clock.advance(MINUTE + Duration::from_secs(2));
+        wait_for("the scheduler to check the busy target", || async {
+            (kernel.scheduled.timer_iterations() > before).then_some(())
+        })
+        .await;
+    }
+    assert_eq!(
+        kernel.scheduled.get(send.id).await.unwrap().due_at,
+        send.due_at
+    );
+    kernel.sessions.interrupt(target).await.unwrap();
+    crate::wait::turn_ended(&kernel, target, active).await;
+    clock.advance(Duration::from_secs(6));
+    let (next, last) = occurrence(&kernel, send.id).await;
+    assert_eq!(next.due_at, Timestamp(T0.0 + 360_000));
+    assert_eq!(last["state"], "sent");
+    let turn = serde_json::from_value(last["turn"].clone()).unwrap();
+    crate::wait::turn_ended(&kernel, target, turn).await;
+    assert_eq!(turns_started(&kernel, target).await, [active, turn]);
+    assert_eq!(
+        kernel.scheduled.cancel(send.id).await.unwrap().state,
+        ScheduledState::Cancelled
+    );
+    kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn recurring_restart_never_replays_a_reserved_or_accepted_turn() {
+    let home = TempDir::new().unwrap();
+    let clock = ManualClock::new(T0);
+    let kernel = open_unstarted(home.path(), Arc::clone(&clock)).await;
+    let target = session(&kernel, home.path()).await;
+    let receipt_target = session(&kernel, home.path()).await;
+    let mut rows = Vec::new();
+    for accepted in [false, true] {
+        let session = if accepted { receipt_target } else { target };
+        let mut send = recurring(&kernel, session, "do not replay").await;
+        let turn = TurnId::new();
+        send.state = ScheduledState::Sending;
+        send.turn = Some(turn);
+        send.revision += 1;
+        send.error = accepted.then(|| ScheduledError {
+            code: "accepted_turn_pending".into(),
+            message: "acceptance is known".into(),
+        });
+        rows.push((send.id, turn, accepted));
+        kernel
+            .deps
+            .store
+            .write(WriteCmd::PutScheduledSend(Box::new(send)))
+            .await
+            .unwrap();
+    }
+    let pending = recurring(&kernel, target, "not dispatched before shutdown").await;
+    kernel.shutdown().await;
+    drop(kernel);
+    clock.advance(31 * 24 * 60 * MINUTE + Duration::from_secs(9));
+    let kernel = open_unstarted(home.path(), Arc::clone(&clock)).await;
+    let next_due = Timestamp(clock.now().0 + 51_000);
+    for (id, turn, accepted) in rows {
+        let (next, last) = occurrence(&kernel, id).await;
+        assert_eq!(next.due_at, next_due);
+        assert_eq!(
+            last["state"],
+            if accepted { "sent" } else { "outcome_unknown" }
+        );
+        assert_eq!(last["turn"], serde_json::to_value(turn).unwrap());
+        if accepted {
+            assert_eq!(turns_started(&kernel, receipt_target).await, [turn]);
+        }
+    }
+    kernel.start_scheduled_sends();
+    let (next, last) = occurrence(&kernel, pending.id).await;
+    assert_eq!(next.due_at, next_due);
+    let turn = serde_json::from_value(last["turn"].clone()).unwrap();
+    crate::wait::turn_ended(&kernel, target, turn).await;
+    assert_eq!(turns_started(&kernel, target).await, [turn]);
+    kernel.shutdown().await;
 }
 
 async fn listed(kernel: &Kernel, session: SessionId) -> Vec<ScheduledSend> {
@@ -287,6 +433,7 @@ async fn schedule(
             TurnInput::text(text),
             options,
             due,
+            None,
         )
         .await
         .expect("schedule")
@@ -885,6 +1032,8 @@ fn seeded_usage_send(
             steer: false,
         },
         due_at,
+        every_s: None,
+        last_occurrence: None,
         created_by: ScheduledBy::UsageLimit {
             attempt,
             resets_at: None,
@@ -911,6 +1060,8 @@ fn seeded_client_send(row: &fleet_core::model::Session, due_at: Timestamp) -> Sc
         input: TurnInput::text("scheduled filler"),
         options: SendOptions::default(),
         due_at,
+        every_s: None,
+        last_occurrence: None,
         created_by: ScheduledBy::Client {
             client: "test".into(),
         },
@@ -1028,6 +1179,7 @@ async fn fires_on_time_as(
             TurnInput::text("later"),
             SendOptions::default(),
             Timestamp(T0.0 + 60_000),
+            None,
         )
         .await
         .expect("schedule");
@@ -1330,6 +1482,7 @@ async fn a_stale_revision_or_a_past_time_is_refused() {
             TurnInput::text("x"),
             SendOptions::default(),
             T0,
+            None,
         )
         .await
         .unwrap_err();
@@ -1362,6 +1515,7 @@ async fn a_stale_revision_or_a_past_time_is_refused() {
             staged,
             SendOptions::default(),
             Timestamp(T0.0 + 60_000),
+            None,
         )
         .await
         .unwrap_err();
@@ -5631,6 +5785,7 @@ async fn session_callers_can_schedule_only_within_their_creator_floor() {
                 input: TurnInput::text("must be refused"),
                 options: SendOptions::default(),
                 due_at,
+                every_s: None,
             },
         )
         .await
@@ -6483,26 +6638,23 @@ async fn a_failed_send_notifies_only_the_session_that_made_it() {
 // The session of a pending send is deleted: the scheduler drops that send
 // and goes on to the next one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_send_to_a_deleted_session_does_not_stop_later_sends() {
+async fn recurring_delete_does_not_stop_later_sends() {
     let (home, cwd) = (TempDir::new().unwrap(), TempDir::new().unwrap());
     let clock = ManualClock::new(T0);
     let kernel = open(home.path(), Arc::clone(&clock)).await;
     let deleted = session(&kernel, cwd.path()).await;
     let other = session(&kernel, cwd.path()).await;
-    let lost = schedule(
-        &kernel,
-        deleted,
-        "to a deleted session",
-        SendOptions::default(),
-        Timestamp(T0.0 + 60_000),
-    )
-    .await;
+    let lost = recurring(&kernel, deleted, "to a deleted session").await;
+    clock.advance(MINUTE);
+    let (_, last) = occurrence(&kernel, lost.id).await;
+    let turn = serde_json::from_value(last["turn"].clone()).unwrap();
+    crate::wait::turn_ended(&kernel, deleted, turn).await;
     let later = schedule(
         &kernel,
         other,
         "after it",
         SendOptions::default(),
-        Timestamp(T0.0 + 90_000),
+        Timestamp(T0.0 + 150_000),
     )
     .await;
     kernel.sessions.park(deleted).await.unwrap();
@@ -6789,6 +6941,8 @@ async fn creator_tree_memory_counts_against_the_scheduler_budget_after_restart()
         input: TurnInput::text("x".repeat(text_len)),
         options: SendOptions::default(),
         due_at: Timestamp(T0.0 + 60 * 60_000),
+        every_s: None,
+        last_occurrence: None,
         created_by: ScheduledBy::Client {
             client: "legacy-test".into(),
         },
@@ -6818,6 +6972,7 @@ async fn creator_tree_memory_counts_against_the_scheduler_budget_after_restart()
                 input: TurnInput::text("x"),
                 options: SendOptions::default(),
                 due_at: Timestamp(T0.0 + 2 * 60 * 60_000),
+                every_s: None,
             },
         )
         .await
@@ -6853,6 +7008,8 @@ fn event_bus_stats_include_scheduled_creator_tree_capacity() {
         input: TurnInput::text("same event payload"),
         options: SendOptions::default(),
         due_at: T0,
+        every_s: None,
+        last_occurrence: None,
         created_by: ScheduledBy::Client {
             client: "client".into(),
         },

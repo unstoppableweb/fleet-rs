@@ -2309,10 +2309,11 @@ impl Kernel {
                 input,
                 options,
                 due_at,
+                every_s,
             } => {
                 let send = self
                     .scheduled
-                    .schedule(ctx, session, input, options, due_at)
+                    .schedule(ctx, session, input, options, due_at, every_s)
                     .await?;
                 Ok(S::ScheduledSend(Box::new(send)))
             }

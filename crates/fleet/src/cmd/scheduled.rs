@@ -41,6 +41,15 @@ pub(crate) async fn schedule(ctx: &Ctx, client: &Client, args: ScheduleArgs) -> 
     let Some(due_at) = due(args.at.as_deref(), args.in_.as_deref())? else {
         bail!("give --at or --in");
     };
+    let every_s = args
+        .every
+        .as_deref()
+        .map(|value| {
+            when::after(value, fleet_core::Timestamp(0))
+                .map(|time| time.as_millis().unsigned_abs() / 1000)
+        })
+        .transpose()
+        .map_err(anyhow::Error::msg)?;
     let input = TurnInput::text(super::session::prompt_text(args.text)?).with_attachments(
         args.attach
             .into_iter()
@@ -55,7 +64,7 @@ pub(crate) async fn schedule(ctx: &Ctx, client: &Client, args: ScheduleArgs) -> 
         steer: args.steer,
     };
     let send = client
-        .schedule_send(session, input, options, due_at)
+        .schedule_send(session, input, options, due_at, every_s)
         .await
         .context("schedule the send")?;
     print_one(ctx, &send, "scheduled")?;
@@ -138,13 +147,20 @@ async fn list(
         json(&sends)?;
         return Ok(());
     }
-    let mut table = Table::new(&["ID", "SESSION", "STATE", "DUE", "BY", "TEXT"]);
+    let mut table = Table::new(&[
+        "ID", "SESSION", "STATE", "DUE", "EVERY", "LAST", "BY", "TEXT",
+    ]);
     for send in &sends {
         table.row(vec![
             send.id.to_string(),
             send.session.to_string(),
             send.state.as_str().to_owned(),
             when::local(send.due_at),
+            send.every_s
+                .map_or_else(|| "-".to_owned(), |seconds| format!("{seconds}s")),
+            send.last_occurrence
+                .as_ref()
+                .map_or_else(|| "-".to_owned(), |last| last.state.as_str().to_owned()),
             by(&send.created_by).to_owned(),
             clip(&send.text().replace('\n', " "), 48),
         ]);
@@ -179,6 +195,19 @@ fn show(send: &ScheduledSend) -> std::io::Result<()> {
     line(&format!("session:  {}", send.session))?;
     line(&format!("state:    {}", send.state.as_str()))?;
     line(&format!("due:      {}", when::local(send.due_at)))?;
+    if let Some(seconds) = send.every_s {
+        line(&format!("every:    {seconds}s"))?;
+    }
+    if let Some(last) = &send.last_occurrence {
+        line(&format!(
+            "last:     {} (due {})",
+            last.state.as_str(),
+            when::local(last.due_at)
+        ))?;
+        if let Some(error) = &last.error {
+            line(&format!("last error: {} ({})", error.message, error.code))?;
+        }
+    }
     line(&format!("by:       {}", by(&send.created_by)))?;
     if let Some(states) = &send.options.if_state {
         let names: Vec<_> = states

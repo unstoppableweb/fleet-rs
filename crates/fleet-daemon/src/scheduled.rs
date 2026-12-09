@@ -31,7 +31,7 @@ use fleet_core::model::{InterruptionCause, UsageLimitKind};
 use fleet_core::model::{SendOptions, SessionStateKind};
 use fleet_core::scheduled::{
     CreatorProcess, MAX_AHEAD_MS, ScheduledBy, ScheduledClient, ScheduledCreator, ScheduledError,
-    ScheduledSend, ScheduledState,
+    ScheduledOccurrence, ScheduledSend, ScheduledState,
 };
 use fleet_core::{EndpointId, ScheduledSendId, SessionId, Timestamp, TurnId};
 use fleet_protocol::event::EventBody;
@@ -611,7 +611,14 @@ impl ScheduledSendService {
                 let mut interrupted = Vec::new();
                 for send in scheduled::open(conn)? {
                     if send.state == ScheduledState::Sending {
-                        let native_end = if let Some(turn) = send.turn {
+                        let native_end = if send.every_s.is_some()
+                            && send
+                                .error
+                                .as_ref()
+                                .is_some_and(|error| error.code == ACCEPTED_TURN_PENDING)
+                        {
+                            true
+                        } else if let Some(turn) = send.turn {
                             fleet_store::turns::get(conn, send.session, turn)?.is_some_and(|row| {
                                 row.ended_at.is_some()
                                     && matches!(
@@ -668,9 +675,20 @@ impl ScheduledSendService {
                     "the daemon stopped while sending it; check the session before sending it again",
                 )),
             };
+            if send.every_s.is_some() {
+                send.error = None;
+            }
             Self::apply_delivery_outcome(&mut send, outcome, verdict);
             if let Some(error) = &mut send.error {
                 error.code = "interrupted".into();
+            }
+            if let Some(next) = service
+                .persist_occurrence(&send, service.clock.now())
+                .await?
+            {
+                service.open.lock().await.insert(next.clone());
+                service.announce(&next);
+                continue;
             }
             match service.persist(&mut send, now).await {
                 Ok(()) => {
@@ -1877,6 +1895,8 @@ impl ScheduledSendService {
                     steer: false,
                 },
                 due_at,
+                every_s: None,
+                last_occurrence: None,
                 created_by,
                 state: ScheduledState::Pending,
                 turn: None,
@@ -2495,6 +2515,7 @@ impl ScheduledSendService {
         Self::apply_delivery_outcome(&mut send, row, outcome);
         let mut attempt = 0_u32;
         let mut pending_receipt_saved = false;
+        let completed_at = self.clock.now();
         loop {
             attempt = attempt.saturating_add(1);
             let mut open = self.open.lock().await;
@@ -2509,12 +2530,20 @@ impl ScheduledSendService {
             } else {
                 Ok(())
             };
+            let mut next = None;
             let (saved, receipt_row) = if let Err(error) = siblings {
                 let receipt = (send.state == ScheduledState::Sent)
                     .then(|| classify_scheduled_send(DeliveryEvidence::ReceiptPending));
                 (Err(error), receipt)
             } else {
-                let result = self.persist_write(&mut send, now).await;
+                let result = match self.persist_occurrence(&send, completed_at).await {
+                    Ok(Some(pending)) => {
+                        next = Some(pending);
+                        Ok(())
+                    }
+                    Ok(None) => self.persist_write(&mut send, now).await,
+                    Err(error) => Err(error),
+                };
                 let receipt = (send.state == ScheduledState::Sent && result.is_err()).then(|| {
                     classify_scheduled_send(
                         if matches!(result, Err(fleet_store::StoreError::GuardRefused)) {
@@ -2534,7 +2563,9 @@ impl ScheduledSendService {
                     {
                         open.take_usage_turn(send.session, turn);
                     }
-                    if send.state == ScheduledState::Pending {
+                    if let Some(next) = &next {
+                        open.insert(next.clone());
+                    } else if send.state == ScheduledState::Pending {
                         tracing::info!(id = %send.id, session = %send.session, ?row, "scheduled send put back: the daemon is stopping or the session is busy");
                         open.insert(send.clone());
                         if row == DeliveryOutcome::Busy {
@@ -2563,7 +2594,7 @@ impl ScheduledSendService {
                         }
                         tracing::info!(id = %send.id, session = %send.session, state = send.state.as_str(), "scheduled send fired");
                     }
-                    self.announce(&send);
+                    self.announce(next.as_ref().unwrap_or(&send));
                     drop(open);
                     self.wake.notify_one();
                     if send.state == ScheduledState::Failed {
@@ -2595,7 +2626,10 @@ impl ScheduledSendService {
                 let now = self.clock.now();
                 return self.end_gone(&mut *self.open.lock().await, send, now).await;
             }
-            if receipt_row == Some(DeliveryOutcome::ReceiptRetired) || attempt >= FINISH_ATTEMPTS {
+            if send.every_s.is_none()
+                && (receipt_row == Some(DeliveryOutcome::ReceiptRetired)
+                    || attempt >= FINISH_ATTEMPTS)
+            {
                 break;
             }
             tokio::select! {
@@ -2624,10 +2658,18 @@ impl ScheduledSendService {
         input: TurnInput,
         options: SendOptions,
         due_at: Timestamp,
+        every_s: Option<u64>,
     ) -> ServiceResult<ScheduledSend> {
         options.validate().map_err(ServiceError::invalid)?;
         let now = self.clock.now();
         check_due(due_at, now)?;
+        if every_s
+            .is_some_and(|seconds| !(60..=MAX_AHEAD_MS.unsigned_abs() / 1000).contains(&seconds))
+        {
+            return Err(ServiceError::invalid(
+                "every_s must be from 60 seconds to 366 days",
+            ));
+        }
         check_input(&input)?;
         self.check_attachments(&input).await?;
         let authority = self.reach.authority(&ctx.caller).await;
@@ -2646,6 +2688,8 @@ impl ScheduledSendService {
             input,
             options,
             due_at,
+            every_s,
+            last_occurrence: None,
             created_by: ScheduledBy::Client {
                 client: client_name(&ctx.client.name),
             },
@@ -2796,6 +2840,8 @@ impl ScheduledSendService {
                 steer: false,
             },
             due_at,
+            every_s: None,
+            last_occurrence: None,
             created_by: ScheduledBy::UsageLimit {
                 attempt: 1,
                 resets_at: limit.and_then(|limit| limit.resets_at),
@@ -3189,6 +3235,8 @@ impl ScheduledSendService {
                 steer: false,
             },
             due_at: now,
+            every_s: None,
+            last_occurrence: None,
             created_by: ScheduledBy::UsageLimit {
                 attempt: 1,
                 resets_at: None,
@@ -3449,10 +3497,65 @@ impl ScheduledSendService {
         send: &mut ScheduledSend,
         now: Timestamp,
     ) -> fleet_store::Result<()> {
+        let accepted = send.turn.filter(|_| send.state == ScheduledState::Sent);
+        self.persist_with_receipt(send, now, accepted).await
+    }
+
+    async fn persist_occurrence(
+        &self,
+        send: &ScheduledSend,
+        completed_at: Timestamp,
+    ) -> fleet_store::Result<Option<ScheduledSend>> {
+        let Some(seconds) = send
+            .every_s
+            .filter(|_| send.state != ScheduledState::Pending)
+        else {
+            return Ok(None);
+        };
+        let interval = (seconds * 1000).cast_signed();
+        let due = send.due_at.as_millis();
+        let elapsed = completed_at.as_millis().saturating_sub(due).max(0);
+        let mut next = send.clone();
+        next.due_at = Timestamp(
+            due.saturating_add(elapsed - elapsed % interval)
+                .saturating_add(interval),
+        );
+        next.state = ScheduledState::Pending;
+        next.turn = None;
+        next.error = None;
+        let mut occurrence = Box::new(ScheduledOccurrence {
+            due_at: send.due_at,
+            state: send.state,
+            turn: send.turn,
+            error: send.error.clone(),
+        });
+        let accepted = send.turn.filter(|_| send.state == ScheduledState::Sent);
+        next.last_occurrence = Some(occurrence.clone());
+        let now = self.clock.now();
+        if let Err(error) = self.persist_with_receipt(&mut next, now, accepted).await {
+            if !matches!(error, fleet_store::StoreError::GuardRefused) || accepted.is_none() {
+                return Err(error);
+            }
+            occurrence.error = Some(ScheduledError {
+                code: "receipt_retired".into(),
+                message: "the harness accepted the send, but the turn is no longer recorded".into(),
+            });
+            next.last_occurrence = Some(occurrence);
+            self.persist_with_receipt(&mut next, now, None).await?;
+        }
+        Ok(Some(next))
+    }
+
+    async fn persist_with_receipt(
+        &self,
+        send: &mut ScheduledSend,
+        now: Timestamp,
+        accepted: Option<TurnId>,
+    ) -> fleet_store::Result<()> {
         send.revision += 1;
         send.updated_at = now;
         let scheduled = WriteCmd::PutScheduledSend(Box::new(send.clone()));
-        let command = if let (ScheduledState::Sent, Some(turn)) = (send.state, send.turn) {
+        let command = if let Some(turn) = accepted {
             WriteCmd::Batch(vec![
                 WriteCmd::RecordAcceptedTurn(send.session, turn),
                 scheduled,

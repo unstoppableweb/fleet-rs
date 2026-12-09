@@ -768,6 +768,7 @@ async fn review4_definite_refusal_survives_shutdown_between_verdict_and_receipt(
             TurnInput::text("synthetic scheduled message"),
             fleet_protocol::request::SendOptions::default(),
             Timestamp(Timestamp::now().0 + 60_000),
+            None,
         )
         .await
         .unwrap();
