@@ -78,10 +78,7 @@ async fn open_reads_gateway_policy_after_the_thread_wait() {
         id: Some("th-1".into()),
         extra: Value::Null,
     });
-    let profile = plan_open(&driver.cfg, &session)
-        .unwrap()
-        .process
-        .profile(&driver.cfg, &session);
+    let profile = plan_open(&driver.cfg, &session).unwrap().profile;
     let warm = driver.pool.acquire(&profile).await.unwrap();
     drop(warm);
     let reused = driver.pool.acquire(&profile).await.unwrap();
@@ -218,7 +215,7 @@ fn defaults_disable_ambient_mcp_and_map_the_permission_mode() {
     assert_eq!(plan.developer_instructions.as_deref(), Some("Be terse."));
     assert_eq!(plan.config.0["features.plugins"], false);
     assert_eq!(plan.config.0["features.apps"], false);
-    let profile = plan.process.profile(&cfg, &s);
+    let profile = &plan.profile;
     assert_eq!(profile.config_overrides().len(), 0);
     assert_eq!(profile.binary(), "codex");
 }
@@ -274,7 +271,7 @@ fn extra_overrides_env_and_thread_config_land_in_the_right_place() {
         ),
     ];
     let plan = plan_open(&cfg, &s).unwrap();
-    let profile = plan.process.profile(&cfg, &s);
+    let profile = &plan.profile;
     assert_eq!(
         profile.config_overrides(),
         [("analytics.enabled".to_owned(), "false".to_owned())]
@@ -305,9 +302,8 @@ fn thread_scoped_endpoint_keeps_one_process_profile_for_every_endpoint() {
         plan_open(&cfg, &b).unwrap(),
         plan_open(&cfg, &plain).unwrap(),
     );
-    let profile = pa.process.profile(&cfg, &a);
-    assert_eq!(profile, pb.process.profile(&cfg, &b));
-    assert_eq!(profile, pp.process.profile(&cfg, &plain));
+    assert_eq!(pa.profile, pb.profile);
+    assert_eq!(pa.profile, pp.profile);
 
     let c = &pa.config.0;
     assert_eq!(c["model_provider"], "fleet_endpoint");
@@ -326,7 +322,7 @@ fn thread_scoped_endpoint_keeps_one_process_profile_for_every_endpoint() {
         "Bearer tok-a"
     );
     assert!(!c.contains_key("model_providers.fleet_endpoint.env_key"));
-    assert_eq!(profile.env().len(), 0);
+    assert_eq!(pa.profile.env().len(), 0);
     assert_eq!(
         c["model_providers.fleet_endpoint.http_headers.X-Session-ID"],
         fleet_harness::endpoint::opaque_session_id(a.session).as_str()
@@ -360,8 +356,8 @@ fn process_scoped_endpoint_splits_the_pool_by_endpoint() {
     let mut b = spec();
     b.endpoint = Some(endpoint("http://127.0.0.1:1/r/b", "tok-b"));
     let (pa, pb) = (plan_open(&cfg, &a).unwrap(), plan_open(&cfg, &b).unwrap());
-    let profile = pa.process.profile(&cfg, &a);
-    assert_ne!(profile, pb.process.profile(&cfg, &b));
+    let profile = &pa.profile;
+    assert_ne!(profile, &pb.profile);
     assert!(
         profile
             .config_overrides()
@@ -432,8 +428,7 @@ fn env_inherit_is_part_of_the_process_identity() {
     use crate::process::EnvScope;
     let cfg = CodexConfig::default();
     let mut s = spec();
-    let profile_for =
-        |spec: &SessionSpec| plan_open(&cfg, spec).unwrap().process.profile(&cfg, spec);
+    let profile_for = |spec: &SessionSpec| plan_open(&cfg, spec).unwrap().profile;
     let minimal = profile_for(&s);
     assert_eq!(minimal.env_scope(), &EnvScope::Minimal);
 

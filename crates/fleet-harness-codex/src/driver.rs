@@ -95,6 +95,9 @@ pub enum ToolInjection {
 pub struct CodexConfig {
     /// The `codex` executable.
     pub binary: PathBuf,
+    /// Directory of the Fleet shell shim, when installed.
+    #[cfg(unix)]
+    pub patch_bin: Option<PathBuf>,
     /// Extra `-c key=value` overrides for every process (values are TOML
     /// literals). Part of the spawn profile.
     pub extra_config_overrides: Vec<(String, String)>,
@@ -157,6 +160,8 @@ impl Default for CodexConfig {
     fn default() -> Self {
         Self {
             binary: PathBuf::from("codex"),
+            #[cfg(unix)]
+            patch_bin: None,
             extra_config_overrides: Vec::new(),
             extra_env: Vec::new(),
             max_threads_per_process: 64,
@@ -435,7 +440,7 @@ impl HarnessDriver for CodexDriver {
         let lease = self
             .pool
             .acquire_checked(
-                &plan.process.profile(&self.cfg, &spec),
+                &plan.profile,
                 plan.kind.loads_thread(),
                 plan.build_check.as_ref(),
             )
@@ -975,7 +980,7 @@ impl OpenKind {
 
 /// Everything derived from `(config, spec)` before touching a process.
 pub(crate) struct OpenPlan {
-    process: ProcessInputs,
+    profile: SpawnProfile,
     build_check: Option<OpenCheck>,
     pub kind: OpenKind,
     pub model: Option<String>,
@@ -994,24 +999,7 @@ pub(crate) struct OpenPlan {
     pub native_extra: Value,
 }
 
-#[derive(Default)]
-struct ProcessInputs {
-    overrides: Vec<(String, String)>,
-    env: Vec<(String, Option<String>)>,
-}
-
-impl ProcessInputs {
-    fn profile(&self, cfg: &CodexConfig, spec: &SessionSpec) -> SpawnProfile {
-        cfg.app_server_profile(
-            spec.permission_mode,
-            self.overrides.clone(),
-            self.env.clone(),
-            EnvScope::from(&spec.env_inherit),
-        )
-    }
-}
-
-/// Pure planning step: process inputs, thread parameters, tool projection.
+/// Plans the process, thread parameters, and tool projection.
 pub(crate) fn plan_open(cfg: &CodexConfig, spec: &SessionSpec) -> Result<OpenPlan, HarnessError> {
     let mut overrides = Vec::new();
     let mut env = spec.env.clone();
@@ -1271,8 +1259,43 @@ pub(crate) fn plan_open(cfg: &CodexConfig, spec: &SessionSpec) -> Result<OpenPla
         }
     }
 
+    let mode = spec.permission_mode;
+    let scope = (&spec.env_inherit).into();
+    let profile = cfg.app_server_profile(mode, overrides, env, scope);
+    #[cfg(unix)]
+    let profile = {
+        use std::ffi::OsString;
+        use std::{env, fs::Metadata, os::unix::fs::MetadataExt as _, path::Path};
+        const PATCH_BINARY: &str = "shell_environment_policy.set.FLEET_CODEX_PATCH_BINARY";
+        let mut profile = profile;
+        if let Some(dir) = &cfg.patch_bin {
+            let path = profile.env().iter().find(|(name, _)| name == "PATH");
+            let inherited = || env::var_os("PATH");
+            let path = path.map_or_else(inherited, |(_, path)| path.as_ref().map(Into::into));
+            let path = path.unwrap_or_else(|| "/usr/bin:/bin".into());
+            let name = Path::new(profile.binary());
+            let bare = name.file_name() == Some(name.as_os_str());
+            let empty = std::ffi::OsStr::new("");
+            let search = if bare { path.as_os_str() } else { empty };
+            let display = name.display();
+            let missing = || HarnessError::Unavailable(format!("cannot execute Codex: {display}"));
+            let mut files = env::split_paths(search).map(|dir| dir.join(name));
+            let executable = |meta: Metadata| meta.is_file() && meta.mode() & 0o111 != 0;
+            let file = files.find(|file| file.metadata().is_ok_and(executable));
+            let binary = std::path::absolute(file.ok_or_else(missing)?).map_err(|_| missing())?;
+            let target = binary.to_str().ok_or_else(missing)?;
+            let entries = std::iter::once(dir.clone()).chain(env::split_paths(&path));
+            let Ok(Ok(path)) = env::join_paths(entries).map(OsString::into_string) else {
+                return Err(HarnessError::Unavailable("invalid Codex shell PATH".into()));
+            };
+            config.set(PATCH_BINARY, target);
+            config.set("shell_environment_policy.set.PATH", path);
+            profile.binary = binary.into_os_string();
+        }
+        profile
+    };
     Ok(OpenPlan {
-        process: ProcessInputs { overrides, env },
+        profile,
         build_check: spec.check_open.clone(),
         kind,
         model,

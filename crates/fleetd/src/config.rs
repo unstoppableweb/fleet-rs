@@ -638,6 +638,20 @@ pub(crate) fn build_drivers(
 
     if cfg.codex.enabled {
         let codex = codex_config(&cfg.codex, home, swept);
+        #[cfg(unix)]
+        let codex = {
+            use std::{fs::Permissions, os::unix::fs::PermissionsExt as _};
+            let dir = std::path::absolute(home.join("run/codex-bin"))?;
+            std::fs::create_dir_all(&dir)?;
+            let mut file = tempfile::NamedTempFile::new_in(&dir)?;
+            file.write_all(b"#!/bin/sh\nexec \"${FLEET_CODEX_PATCH_BINARY:?Codex binary is not set}\" --codex-run-as-apply-patch \"$@\"\n")?;
+            file.as_file()
+                .set_permissions(Permissions::from_mode(0o700))?;
+            file.persist(dir.join("apply_patch"))?;
+            let mut codex = codex;
+            codex.patch_bin = Some(dir);
+            codex
+        };
         let driver = CodexDriver::with_supervisor(codex, supervisor.clone()).with_discovery_env(
             &daemon.agent_env,
             &daemon.agent_build.env_inherit(),
@@ -1579,7 +1593,8 @@ esac
     #[tokio::test]
     async fn bad_acp_config_is_an_error() {
         let sup = Supervisor::new();
-        let home = Path::new("/tmp/fleet-home");
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
         let preset = parse("[acp]\nagents = [\"nope\"]").unwrap();
         assert!(
             build_drivers(
