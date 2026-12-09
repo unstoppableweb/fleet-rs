@@ -207,6 +207,7 @@ pub(crate) struct ResumeJob {
 pub(super) struct RetryWait {
     pub(super) id: Uuid,
     pub(super) cancel: CancellationToken,
+    pub(super) reopening: bool,
 }
 
 /// Work waiting for a slot of its tree, in FIFO order.
@@ -245,6 +246,10 @@ impl Job {
             Self::Person(j) => j.bytes,
             Self::Wake { .. } => 0,
         }
+    }
+
+    fn is_retry_for(&self, child: SessionId, wait: Uuid) -> bool {
+        matches!(self, Self::Resume(resume) if resume.child == child && resume.retry.as_ref().is_some_and(|retry| retry.id == wait))
     }
 }
 
@@ -322,6 +327,7 @@ pub(crate) struct Run {
     pub(super) reopen_revision: u64,
     pub(super) turn: Option<TurnStamp>,
     pub(super) retries: u8,
+    pub(super) pending_retry: Option<TurnStamp>,
     pub(super) retry_wait: Option<RetryWait>,
     pub(super) submitting: Option<TurnStamp>,
     pub(super) wait_completion: Option<(TurnStamp, super::settle::Outcome)>,
@@ -437,6 +443,7 @@ impl Run {
             reopen_revision: 0,
             turn: None,
             retries: 0,
+            pending_retry: None,
             retry_wait: None,
             submitting: None,
             wait_completion: None,
@@ -455,6 +462,13 @@ impl Run {
 
     pub(super) fn observed_turn(&self) -> Option<TurnStamp> {
         self.submitting.or(self.turn)
+    }
+
+    pub(super) fn cancel_retry(&mut self) -> Option<Uuid> {
+        self.pending_retry = None;
+        let retry = self.retry_wait.as_ref()?;
+        retry.cancel.cancel();
+        Some(retry.id)
     }
 
     pub(super) fn installed_timed_wait(&self) -> Option<(crate::sessions::OwnedEnd, u64)> {
@@ -529,6 +543,7 @@ impl Run {
                 .unwrap_or_else(|| self.stamp(turn)),
         );
         self.wait_completion = None;
+        self.pending_retry = None;
         self.retry_wait = None;
         self.background_wait = None;
     }
@@ -538,6 +553,7 @@ impl Run {
         self.delivery_teardown = None;
         self.turn = None;
         self.submitting = None;
+        self.pending_retry = None;
         if keep_wait {
             if let Some((stamp, _)) = &self.wait_completion {
                 self.turn = Some(*stamp);
@@ -1401,7 +1417,18 @@ impl State {
 
     /// Whether `extra` more queued bytes stay within `limit`.
     pub(crate) fn bytes_fit(&self, extra: usize, limit: u64) -> bool {
-        u64::try_from(self.queued_bytes.saturating_add(extra)).is_ok_and(|n| n <= limit)
+        self.bytes_fit_replacing(extra, limit, 0)
+    }
+
+    pub(super) fn bytes_fit_replacing(&self, extra: usize, limit: u64, replaced: usize) -> bool {
+        let held = self.queued_bytes.saturating_sub(replaced);
+        u64::try_from(held.saturating_add(extra)).is_ok_and(|n| n <= limit)
+    }
+
+    pub(super) fn queue_full(&self, root: SessionId, cap: usize, replacing: bool) -> bool {
+        self.trees
+            .get(&root)
+            .is_some_and(|tree| tree.queue.len().saturating_sub(usize::from(replacing)) >= cap)
     }
 
     /// The refusal for work that would exceed the daemon-wide budget.
@@ -1500,8 +1527,14 @@ impl State {
         authority: Option<QueuedAuthority>,
     ) -> Result<bool, ToolError> {
         let held = self.queued_bytes;
-        let over_budget =
-            || u64::try_from(held.saturating_add(text.len() + 2)).map_or(true, |n| n > caps.budget);
+        let over_budget = |replaced| {
+            u64::try_from(held.saturating_sub(replaced).saturating_add(text.len() + 2))
+                .map_or(true, |n| n > caps.budget)
+        };
+        let retry_wait = self
+            .runs
+            .get(&child)
+            .and_then(|run| run.retry_wait.as_ref());
         let Some(tree) = self.trees.get_mut(&root) else {
             return Ok(false);
         };
@@ -1523,7 +1556,7 @@ impl State {
             if target.len() + text.len() + 2 > caps.prompt {
                 return Err(ToolError::invalid("the queued task is too large to add to"));
             }
-            if over_budget() {
+            if over_budget(0) {
                 return Err(Self::budget_error());
             }
             target.push_str("\n\n");
@@ -1536,13 +1569,16 @@ impl State {
             }
             return Ok(true);
         }
-        if let Some(job) = tree
-            .queue
-            .iter_mut()
-            .find(|j| matches!(j, Job::Wake { .. }) && j.owner() == child)
-        {
-            if over_budget() {
+        if let Some(job) = tree.queue.iter_mut().find(|job| {
+            (matches!(job, Job::Wake { .. }) && job.owner() == child)
+                || retry_wait.is_some_and(|retry| job.is_retry_for(child, retry.id))
+        }) {
+            let replaced = job.bytes();
+            if over_budget(replaced) {
                 return Err(Self::budget_error());
+            }
+            if let Some(retry) = retry_wait {
+                retry.cancel.cancel();
             }
             *job = Job::Resume(Box::new(ResumeJob {
                 retry: None,
@@ -1552,7 +1588,7 @@ impl State {
                 text: text.to_owned(),
                 authority,
             }));
-            self.queued_bytes += text.len();
+            self.queued_bytes = held.saturating_sub(replaced) + text.len();
             if let Some(run) = self.runs.get_mut(&child) {
                 run.wake_queued = false;
             }
@@ -1741,11 +1777,22 @@ impl State {
                 .is_some_and(|tree| tree.queue.iter().any(|job| job.owner() == child))
     }
 
+    pub(super) fn queued_retry(&self, root: SessionId, child: SessionId) -> Option<(Uuid, usize)> {
+        let wait = self.runs.get(&child)?.retry_wait.as_ref()?.id;
+        self.trees
+            .get(&root)?
+            .queue
+            .iter()
+            .find(|job| job.is_retry_for(child, wait))
+            .map(|job| (wait, job.bytes()))
+    }
+
     pub(super) fn remove_retry(&mut self, root: SessionId, child: SessionId, wait: Uuid) {
         if let Some(tree) = self.trees.get_mut(&root)
-            && let Some(index) = tree.queue.iter().position(|job| {
-                matches!(job, Job::Resume(resume) if resume.child == child && resume.retry.as_ref().is_some_and(|retry| retry.id == wait))
-            })
+            && let Some(index) = tree
+                .queue
+                .iter()
+                .position(|job| job.is_retry_for(child, wait))
             && let Some(job) = tree.queue.remove(index)
         {
             self.queued_bytes = self.queued_bytes.saturating_sub(job.bytes());

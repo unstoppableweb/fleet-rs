@@ -5974,6 +5974,11 @@ impl Actor {
         let retry = self.interrupt_retry.take();
         result?;
         self.accepted_interrupt = turn.filter(|turn| self.has_turn(*turn));
+        if let Some(turn) = turn.filter(|turn| self.accepted_interrupt != Some(*turn))
+            && let Some(hooks) = self.env.hooks()
+        {
+            hooks.cancel_delegate_retry(self.id, turn);
+        }
         if let (Some(mark), Some(scheduled)) = (retry, self.env.scheduled()) {
             scheduled.supersede_usage_resume(self.id, mark).await;
             self.live.row.lock().interrupted = None;
@@ -9747,7 +9752,7 @@ impl Actor {
                 parent,
                 turn,
                 outcome,
-                retry: retry_hinted,
+                retry: retry_hinted && !interrupted,
                 source,
                 owned,
                 final_message,

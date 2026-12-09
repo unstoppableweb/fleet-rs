@@ -165,11 +165,13 @@ impl Broker {
                             return Err(slot_busy(if_busy));
                         }
                         let caps = Caps::of(&limits);
-                        if state
-                            .trees
-                            .get(&root)
-                            .is_some_and(|tree| tree.queue.len() >= caps.queue)
-                            || !state.bytes_fit(bytes, caps.budget)
+                        let retry = state.queued_retry(root, child);
+                        if state.queue_full(root, caps.queue, retry.is_some())
+                            || !state.bytes_fit_replacing(
+                                bytes,
+                                caps.budget,
+                                retry.map_or(0, |(_, bytes)| bytes),
+                            )
                         {
                             return Err(
                                 ServiceError::exhausted("the send queue is full", 100).not_sent()
@@ -193,6 +195,9 @@ impl Broker {
                         let issuer = issuer.as_ref().ok_or_else(|| {
                             ServiceError::unavailable("the delegation broker is closing").not_sent()
                         })?;
+                        if let Some((wait, _)) = retry {
+                            state.remove_retry(root, child, wait);
+                        }
                         let receipt = Arc::new(PersonSendReceipt {
                             turn: TurnId::new(),
                             fingerprint,

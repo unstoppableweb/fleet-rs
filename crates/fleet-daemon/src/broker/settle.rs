@@ -33,8 +33,8 @@ use uuid::Uuid;
 use super::persist::{SETTLEMENT_ACK_BUDGET, SettlementProof};
 use super::read::{message_text, truncate_bytes};
 use super::state::{
-    Away, BackgroundWait, ExpiryPhase, GrantedJob, Hold, Job, Life, NoticeEntry, ReportTiming,
-    ResumeAttempt, ResumeJob, RetryWait, State, TurnStamp,
+    Away, BackgroundWait, Caps, ExpiryPhase, GrantedJob, Hold, Job, Life, NoticeEntry,
+    ReportTiming, ResumeAttempt, ResumeJob, RetryWait, State, TurnStamp,
 };
 use super::{HookEvent, Inner};
 use crate::error::{ServiceError, ServiceResult};
@@ -337,11 +337,14 @@ impl Inner {
     }
 
     pub(super) fn turn_stamp(&self, ev: &TurnEnd) -> Option<TurnStamp> {
-        self.state
-            .lock()
-            .runs
-            .get(&ev.session)
-            .and_then(|run| run.observed_turn().filter(|stamp| stamp.turn == ev.turn))
+        let mut st = self.state.lock();
+        let State { runs, away, .. } = &mut *st;
+        let run = runs.get_mut(&ev.session)?;
+        let stamp = run.observed_turn().filter(|stamp| stamp.turn == ev.turn)?;
+        if ev.retry && !matches!(away.get(&run.rec.parent), Some(Away::Stopped)) {
+            run.pending_retry = Some(stamp);
+        }
+        Some(stamp)
     }
 
     pub(super) async fn on_turn_end(self: &Arc<Self>, ev: TurnEnd, stamp: Option<TurnStamp>) {
@@ -488,15 +491,13 @@ impl Inner {
                 || Self::report_work(&st, child)
                 || st.has_waiting_person_send(root, child));
         let retry_turn = self.deps.config.delegate_retries
-            && ev.retry
             && !ev.closing
             && matches!(ev.outcome, TurnOutcome::Failed { .. })
             && matches!(proof.evidence, EndEvidence::Confirmed(_))
             && !self.closing()
-            && st
-                .runs
-                .get(&child)
-                .is_some_and(|run| u32::from(run.retries) < RETRY_TRIES);
+            && st.runs.get(&child).is_some_and(|run| {
+                run.pending_retry == Some(stamp) && u32::from(run.retries) < RETRY_TRIES
+            });
         if !waiting && !retry_turn {
             self.begin_durable_settlement_with(&mut st, child, outcome, Some(proof));
             return;
@@ -508,6 +509,7 @@ impl Inner {
         let Some(run) = st.runs.get_mut(&child) else {
             return;
         };
+        run.pending_retry = None;
         run.settling = true;
         let wait = Uuid::now_v7();
         let wait = if retry_turn {
@@ -518,6 +520,7 @@ impl Inner {
         let retry_wait = retry_turn.then(|| RetryWait {
             id: wait,
             cancel: self.deps.shutdown.child_token(),
+            reopening: false,
         });
         run.retry_wait.clone_from(&retry_wait);
         if outcome.status == DelegationStatus::Completed {
@@ -641,7 +644,13 @@ impl Inner {
                 {
                     return;
                 }
-                if retry.cancel.is_cancelled() || st.retry_blocked(root, child) {
+                let limits = inner.limits();
+                let caps = Caps::of(&limits);
+                if retry.cancel.is_cancelled()
+                    || st.retry_blocked(root, child)
+                    || st.queue_full(root, caps.queue, false)
+                    || !st.bytes_fit(RETRY_TEXT.len(), caps.budget)
+                {
                     retry.cancel.cancel();
                     inner.reconcile_retry(child);
                     return;
@@ -658,7 +667,7 @@ impl Inner {
                     })),
                     false,
                 );
-                let launched = inner.pump(&mut st, root, inner.limits().tree_concurrency_cap());
+                let launched = inner.pump(&mut st, root, limits.tree_concurrency_cap());
                 inner.publish_waits(&mut st);
                 launched
             };
@@ -684,12 +693,20 @@ impl Inner {
                 || owner.reopening
                 || owner.phase != OwnerPhase::Waiting
             {
+                #[cfg(test)]
+                if owner.reopening {
+                    inner
+                        .gates
+                        .retry_reopen_checks
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
                 return;
             }
             let mut st = inner.state.lock();
             if let Some(run) = st.runs.get(&child)
                 && let Some(retry) = &run.retry_wait
                 && retry.cancel.is_cancelled()
+                && !retry.reopening
                 && owner.wait == Some(retry.id)
                 && !run.settling
                 && !st.retry_blocked(run.rec.root, child)
@@ -1101,14 +1118,11 @@ impl Inner {
             st.away.insert(ev.session, Away::Stopped);
             let retries: Vec<_> = st
                 .runs
-                .values()
+                .values_mut()
+                .filter(|run| run.rec.parent == ev.session)
                 .filter_map(|run| {
-                    let retry = run
-                        .retry_wait
-                        .as_ref()
-                        .filter(|_| run.rec.parent == ev.session)?;
-                    retry.cancel.cancel();
-                    Some((run.rec.root, run.rec.child, retry.id))
+                    let wait = run.cancel_retry()?;
+                    Some((run.rec.root, run.rec.child, wait))
                 })
                 .collect();
             for (root, child, wait) in retries {

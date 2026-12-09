@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use fleet_core::SessionId;
@@ -22,6 +22,7 @@ type WakeClaim = (WakeReservation, (Uuid, SessionId, u64));
 pub struct WriterReopen {
     store: Store,
     shutdown: CancellationToken,
+    retry_broker: Weak<Inner>,
     session: SessionId,
     begun: OwnerSnapshot,
     pending: bool,
@@ -34,6 +35,7 @@ impl WriterReopen {
 
     pub(crate) fn finished(&mut self) {
         self.pending = false;
+        retry_reopened(&self.retry_broker, self.session, self.begun.wait);
     }
 
     pub(crate) async fn abort(&mut self) {
@@ -50,6 +52,7 @@ impl Drop for WriterReopen {
         }
         let store = self.store.clone();
         let shutdown = self.shutdown.clone();
+        let retry_broker = self.retry_broker.clone();
         let (session, begun) = (self.session, self.begun);
         tokio::spawn(async move {
             let mut delay = Duration::from_millis(50);
@@ -57,7 +60,10 @@ impl Drop for WriterReopen {
                 tokio::select! {
                     () = shutdown.cancelled() => return,
                     finished = abort_reopen(&store, session, begun) => {
-                        if finished { return; }
+                        if finished {
+                            retry_reopened(&retry_broker, session, begun.wait);
+                            return;
+                        }
                     }
                 }
                 tokio::select! {
@@ -67,6 +73,23 @@ impl Drop for WriterReopen {
                 delay = (delay * 2).min(Duration::from_secs(2));
             }
         });
+    }
+}
+
+fn retry_reopened(broker: &Weak<Inner>, session: SessionId, wait: Option<Uuid>) {
+    if let Some(inner) = broker.upgrade()
+        && let Some(retry) = inner
+            .state
+            .lock()
+            .runs
+            .get_mut(&session)
+            .and_then(|run| run.retry_wait.as_mut())
+            .filter(|retry| Some(retry.id) == wait)
+    {
+        retry.reopening = false;
+        if retry.cancel.is_cancelled() {
+            inner.reconcile_retry(session);
+        }
     }
 }
 
@@ -106,12 +129,33 @@ impl Inner {
         };
         let inner = Arc::clone(self);
         tokio::spawn(async move {
-            inner
+            let retry_broker = {
+                let mut state = inner.state.lock();
+                if expected.phase == OwnerPhase::Waiting
+                    && let Some(run) = state.runs.get_mut(&session)
+                    && let Some(retry) = run
+                        .retry_wait
+                        .as_mut()
+                        .filter(|retry| Some(retry.id) == expected.wait)
+                {
+                    if run.settling || retry.reopening {
+                        return Err(stale());
+                    }
+                    retry.reopening = true;
+                    Arc::downgrade(&inner)
+                } else {
+                    Weak::new()
+                }
+            };
+            if let Err(error) = inner
                 .deps
                 .store
                 .write(reopen_command(session, expected, ReopenUpdate::Begin))
                 .await
-                .map_err(continuation_error)?;
+            {
+                retry_reopened(&retry_broker, session, begun.wait);
+                return Err(continuation_error(error));
+            }
             if let Some(run) = inner.state.lock().runs.get_mut(&session) {
                 run.reopen_revision = mirrored_revision;
                 if let Some(end) = run.owned_wait.as_mut()
@@ -123,6 +167,7 @@ impl Inner {
             Ok(WriterReopen {
                 store: inner.deps.store.clone(),
                 shutdown: inner.deps.shutdown.clone(),
+                retry_broker,
                 session,
                 begun,
                 pending: true,
@@ -146,7 +191,6 @@ impl Inner {
             fence.abort().await;
             return Err(continuation_error(error));
         }
-        fence.finished();
         let key = InputOwner {
             life: Some(begun.key.revision),
             ..begun.key
@@ -158,6 +202,7 @@ impl Inner {
         {
             end.key = key;
         }
+        fence.finished();
         Ok(Some(key))
     }
 

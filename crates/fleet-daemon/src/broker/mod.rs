@@ -257,6 +257,7 @@ pub(crate) struct Inner {
 #[cfg(test)]
 #[derive(Default)]
 pub(crate) struct Gates {
+    pub(crate) retry_reopen_checks: std::sync::atomic::AtomicUsize,
     /// A reopen, right after it marked the parent and before it loads.
     pub(crate) load: crate::test_gate::Gate,
     /// A reopen, after reading an unread page but before applying it.
@@ -713,6 +714,22 @@ impl SessionHooks for Hooks {
                 None
             };
             let _ = inner.events.send(HookEvent::Turn(event, stamp));
+        }
+    }
+
+    fn cancel_delegate_retry(&self, session: SessionId, turn: TurnId) {
+        let Some(inner) = self.0.upgrade() else {
+            return;
+        };
+        let mut st = inner.state.lock();
+        if let Some(run) = st.runs.get_mut(&session)
+            && run.observed_turn().is_some_and(|stamp| stamp.turn == turn)
+            && let Some(wait) = run.cancel_retry()
+        {
+            let root = run.rec.root;
+            st.remove_retry(root, session, wait);
+            inner.reconcile_retry(session);
+            inner.publish_waits(&mut st);
         }
     }
 
