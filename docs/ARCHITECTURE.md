@@ -1385,7 +1385,7 @@ daemon restart without a persisted counter or deleted-child records.
     | Reservation write failed | The scheduler could not confirm the initial `sending` write. Leave the record queued and retry the reservation, without handing anything to an actor. | `pending` with no turn ID while queued for retry. |
     | Delivered | The harness accepted the turn or steer, even if recording the owned `Sent` verdict failed. On restart, a durable native end for the exact reserved session and turn also proves delivery. Commit the accepted turn row and receipt together. | `sent` with the accepted turn ID. |
     | Rejected before dispatch | A guard, predicate, attachment, capacity, reopen preflight, or first owned `Submit` claim refuses before submission; the actor never reads a queued command for a non-restartable close; an adapter cannot reserve a queue slot or exits before an acknowledgement required for native submission; the reopened harness exits before its first turn; or the harness proves refusal, including two refused attempts with claimed reports. | `failed` with the refusal code and message. |
-    | Restartable before dispatch | Settling the settings requires a new harness. Park, resume with those settings, and deliver the same scheduled turn. If `if_state` forbids that path, refuse before dispatch. | `sending` while reopening, then the actual delivery outcome. |
+    | Restartable before dispatch | Park the idle harness and resume with the new settings. Keep the same scheduled turn ID and the idle predicate for this park. | `sending` while reopening, then the actual delivery outcome. |
     | Idle or handoff park wins before dispatch | A park closes the actor's mailbox or leaves a queued start unread. Re-resolve after it closes, resume, and deliver with the same scheduled turn ID. Check `if_state` against the resolved state. | `sending` while resolving or resuming, then the actual delivery outcome; the park itself is not a failure. |
     | Actor closes before enqueue | The mailbox refuses the start command before it was queued. A known idle or handoff park uses the restartable park row, even once the mailbox has closed. A shutdown cancellation uses the shutdown row. | `failed` with the closing reason only for other closes. |
     | Unknown delivery | Dispatch may have happened and no definite verdict survives, including an interrupted `sending` record without acceptance evidence. Never replay. | `outcome_unknown`; check the session before scheduling a replacement. |
@@ -1432,7 +1432,8 @@ daemon restart without a persisted counter or deleted-child records.
     itself (`TurnPlan.wait_until`, `SCHEDULED_RACE_WAIT`, 10 s: on
     `slot_changed` while `Opening`, polling a busy actor every 250 ms; for a
     scheduled send the actor answers `Busy` before it checks `if_state`), so
-    `if_state` is always checked against the state it delivers in. A send
+    the daemon checks `if_state` against the state at delivery. A restart for
+    pending settings preserves the matched idle state across its own park. A send
     that does not steer and still meets `Busy` when that wait ends, or that
     the harness refuses as busy before it takes the input
     (`RetryAfterUnsentEnd`), gets `UnsentCause::Busy` and goes back to `pending` behind a 5 s look, if a
@@ -3460,6 +3461,9 @@ that harness is gone or at its usage limit and costs no model call.
   The live actor checks `if_state` and selects start versus steer before copying
   attachments or claiming broker notices. A cold session does the same under its
   exclusive index claim, before reopening. Accepted pending turns count as running.
+  If a send parks an idle session to apply new plugins or settings, its cold
+  retry checks the original idle state while that park is still current.
+  A separate park does not preserve the idle state.
   `StateMismatch` (`state_mismatch`) carries optional `actual_state` on `ProtoError`
   and has no delivery side effects. `running`/`awaiting_approval` predicates require
   `steer: true`. A steer returns the existing `TurnStarted { turn }` shape with
@@ -3474,8 +3478,8 @@ that harness is gone or at its usage limit and costs no model call.
   unsupported steering still has `steer_mid_turn` and CLI exit 5.
   MCP steer-and-wait snapshots blocking approvals on the returned turn before
   waiting for new events, so an existing approval returns promptly.
-  Conditional sends needing a settings/plugin reopen return `Conflict` rather
-  than parking themselves and changing the state being tested.
+  For a settings or plugin restart, a conditional send parks and resumes the
+  session and keeps the `idle` match only across its own park.
 - Scheduled sends (`feature::SCHEDULED_SENDS`, `scheduled_sends`):
   `schedule_send { session, input, options?, due_at }`,
   `list_scheduled_sends { session?, states?, page }` (soonest due first, keyset

@@ -95,6 +95,8 @@ fn view_of(roots: &[PathBuf]) -> Vec<String> {
 struct OpenRec {
     roots: Vec<PathBuf>,
     fingerprint: Option<String>,
+    model: Option<String>,
+    effort: Option<String>,
     mcp: Vec<McpServerSpec>,
     resumed: bool,
     view: Vec<String>,
@@ -169,6 +171,8 @@ impl HarnessDriver for RecDriver {
         self.log.0.lock().opens.push(OpenRec {
             roots: spec.plugin_roots.clone(),
             fingerprint: spec.plugin_fingerprint.clone(),
+            model: spec.model.as_deref().map(str::to_owned),
+            effort: spec.reasoning_effort.as_deref().map(str::to_owned),
             mcp: spec.mcp_servers.clone(),
             resumed: spec.resume.is_some(),
             view: view_of(&spec.plugin_roots),
@@ -1640,6 +1644,122 @@ async fn a_harness_that_cannot_switch_in_place_is_restarted_and_resumed() {
             "fleet-codeword:codeword-gamma"
         ]
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn conditional_send_restarts_an_idle_session_with_a_pending_plugin_update() {
+    use fleet_protocol::SessionStateKind;
+    use fleet_protocol::request::SendOptions;
+
+    let rig = rig_with(Options {
+        switch: Switch::Restart,
+        ..Options::default()
+    })
+    .await;
+    let source = rig.cwd.join("plugin");
+    copy_tree(&codeword_dir("claude"), &source);
+    let catalog = &rig.kernel.deps.plugins;
+    catalog.add(path_source(&source)).await.unwrap();
+    let session = rig.create(Some(vec![CODEWORD]), &[]).await;
+    rig.turn(session.id).await;
+
+    for (index, (conditional, steer)) in
+        [(true, false), (true, true), (false, false), (false, true)]
+            .into_iter()
+            .enumerate()
+    {
+        append(&source.join("skills/codeword-alpha/SKILL.md"), "\nMore.\n");
+        let (update, change) = catalog.update(CODEWORD).await.unwrap();
+        assert!(update.changed);
+        rig.kernel
+            .sessions
+            .plugins_catalog_changed(change.affected_sessions)
+            .await;
+        assert!(rig.info(session.id).await.pending);
+        assert_eq!(rig.state(session.id).await, SessionState::Idle);
+
+        let turn = rig
+            .kernel
+            .sessions
+            .send_turn_with_options(
+                &RequestCtx::internal(),
+                session.id,
+                TurnInput::text("use the updated plugin"),
+                SendOptions {
+                    if_state: conditional.then(|| vec![SessionStateKind::Idle]),
+                    steer,
+                },
+                None,
+            )
+            .await
+            .expect("the idle send must apply the pending plugin update");
+        turn_ended(&rig.kernel, session.id, turn).await;
+        rig.wait_idle(session.id).await;
+
+        let opens = rig.log.opens();
+        assert_eq!(opens.len(), index + 2);
+        assert!(opens[index + 1].resumed);
+        assert_ne!(opens[index].fingerprint, opens[index + 1].fingerprint);
+        assert_eq!(rig.log.turns().len(), index + 2);
+        assert!(!rig.info(session.id).await.pending);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn conditional_send_restarts_an_idle_session_with_a_pending_model() {
+    pending_settings_restart(Some("fake-deep"), None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn conditional_send_restarts_an_idle_session_with_a_pending_effort() {
+    pending_settings_restart(None, Some("high")).await;
+}
+
+async fn pending_settings_restart(model: Option<&str>, effort: Option<&str>) {
+    use fleet_core::Change;
+    use fleet_protocol::SessionStateKind;
+    use fleet_protocol::request::SendOptions;
+
+    let rig = rig().await;
+    let session = rig.create(None, &[]).await;
+    rig.turn(session.id).await;
+    rig.kernel
+        .sessions
+        .update_settings(
+            session.id,
+            model.map_or(Change::Keep, |value| Change::Set(value.into())),
+            effort.map_or(Change::Keep, |value| Change::Set(value.into())),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(rig.log.opens().len(), 1);
+    assert_eq!(rig.state(session.id).await, SessionState::Idle);
+
+    let turn = rig
+        .kernel
+        .sessions
+        .send_turn_with_options(
+            &RequestCtx::internal(),
+            session.id,
+            TurnInput::text("use the updated setting"),
+            SendOptions {
+                if_state: Some(vec![SessionStateKind::Idle]),
+                steer: false,
+            },
+            None,
+        )
+        .await
+        .expect("the idle send must apply the pending setting");
+    turn_ended(&rig.kernel, session.id, turn).await;
+    rig.wait_idle(session.id).await;
+    let opens = rig.log.opens();
+    assert_eq!(opens.len(), 2);
+    assert!(opens[1].resumed);
+    assert_eq!(opens[1].model.as_deref(), model);
+    assert_eq!(opens[1].effort.as_deref(), effort);
+    assert_eq!(rig.log.turns().len(), 2);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
