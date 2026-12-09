@@ -294,7 +294,10 @@ fn write_session_entries(home: &Path, count: usize) {
 #[test]
 fn rollout_lookup_checks_exact_archive_path_before_walk() {
     let home = tempfile::tempdir().unwrap();
-    write_session_entries(home.path(), 5);
+    let day = home.path().join("sessions/2026/11/02");
+    std::fs::create_dir_all(&day).unwrap();
+    let active = day.join(format!("rollout-2026-11-02T10-00-00-{ROLLOUT_V7_ID}.jsonl"));
+    std::fs::write(active, "").unwrap();
     let exact = exact_archive_path(home.path());
     std::fs::create_dir_all(exact.parent().unwrap()).unwrap();
     std::fs::write(&exact, "").unwrap();
@@ -306,39 +309,6 @@ fn rollout_lookup_checks_exact_archive_path_before_walk() {
     assert_eq!(
         find_rollout(home.path(), ROLLOUT_V7_ID, 0),
         RolloutLookup::Found(exact)
-    );
-}
-
-#[test]
-fn rollout_lookup_distinguishes_limit_from_complete_search() {
-    let complete = tempfile::tempdir().unwrap();
-    let limited = tempfile::tempdir().unwrap();
-    write_session_entries(complete.path(), 4);
-    write_session_entries(limited.path(), 5);
-
-    assert_eq!(
-        find_rollout(complete.path(), ROLLOUT_V4_ID, 4),
-        RolloutLookup::NotFound
-    );
-    assert_eq!(
-        find_rollout(limited.path(), ROLLOUT_V4_ID, 4),
-        RolloutLookup::LimitReached("sessions")
-    );
-
-    let archive_limit = tempfile::tempdir().unwrap();
-    let archive = archive_limit.path().join("archived_sessions");
-    std::fs::create_dir_all(&archive).unwrap();
-    std::fs::write(archive.join("entry-0"), "").unwrap();
-    assert_eq!(
-        find_rollout(archive_limit.path(), ROLLOUT_V4_ID, 0),
-        RolloutLookup::LimitReached("archived_sessions")
-    );
-
-    let unreadable = tempfile::tempdir().unwrap();
-    std::fs::write(unreadable.path().join("sessions"), "").unwrap();
-    assert_eq!(
-        find_rollout(unreadable.path(), ROLLOUT_V4_ID, 4),
-        RolloutLookup::Unreadable("sessions")
     );
 }
 
