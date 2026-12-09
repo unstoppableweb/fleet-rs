@@ -281,6 +281,9 @@ async fn open_session_inner(
     } = p;
 
     env.check_harness_launch(&session.harness, origin)?;
+    if !is_new {
+        env.require_managed_stdio_exit(session.id)?;
+    }
 
     if let Some(existing) = &existing_acp {
         let id = session.id;

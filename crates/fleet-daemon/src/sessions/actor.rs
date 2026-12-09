@@ -118,7 +118,7 @@ mod held_input;
 mod owned_dispatch;
 use owned_dispatch::OwnedTurn;
 
-use super::env::{Admitted, Env};
+use super::env::{Admitted, Env, managed_stdio_exit_error};
 use super::hooks::{OwnedEnd, SessionEnd, TurnEnd, TurnEndSource};
 use super::index::{Live, MailboxClose, Phase};
 use super::pending::{PendingItems, stretched};
@@ -1889,13 +1889,22 @@ impl Actor {
                 "turn names were not written before the session ended"
             );
         }
+        if self.endpoint_change.is_some()
+            && let Some(admitted) = self.admitted.as_mut()
+        {
+            admitted.release_routes();
+        }
+        let managed_reaped = self.reap_managed_stdio().await;
+        if !managed_reaped {
+            self.env.unconfirmed_managed_stdio.lock().insert(self.id);
+        }
         let endpoint_result = if let Some(command) = self.endpoint_change.take() {
-            Some(Box::pin(self.finish_endpoint_change(*command)).await)
+            Some(Box::pin(self.finish_endpoint_change(*command, managed_reaped)).await)
         } else {
             None
         };
         let mut teardown = Some(self.env.source_uses.invalidate(self.id).await);
-        self.end(&mut teardown).await;
+        self.end(&mut teardown, managed_reaped).await;
         if let Some((reply, result)) = endpoint_result {
             let _ = reply.send(result);
         }
@@ -2198,8 +2207,11 @@ impl Actor {
 
     /// Final bookkeeping. Order matters: leave the index, then give the permit
     /// back, then answer whoever waits for the close.
-    async fn end(&mut self, teardown: &mut Option<super::source_use::SourceHold>) {
-        let managed_reaped = self.reap_managed_stdio().await;
+    async fn end(
+        &mut self,
+        teardown: &mut Option<super::source_use::SourceHold>,
+        managed_reaped: bool,
+    ) {
         self.reg.release().await;
         drop(self.admitted.take());
         if let Some((reply, usage)) = self.close_reply.take() {
@@ -2212,9 +2224,7 @@ impl Actor {
                 .as_ref()
                 .is_some_and(|closing| closing.policy == ClosePolicy::BackgroundWait);
             let result = if !managed_reaped {
-                Err(ServiceError::unavailable(
-                    "The managed stdio MCP server did not confirm exit.",
-                ))
+                Err(managed_stdio_exit_error())
             } else if expiring_wait && self.expired_wait.is_some() {
                 Err(ServiceError::unavailable(
                     "background_wait_close_unconfirmed",
@@ -2837,9 +2847,10 @@ impl Actor {
     async fn finish_endpoint_change(
         &mut self,
         command: EndpointCmd,
+        managed_reaped: bool,
     ) -> (Reply<Session>, Result<Session, CallError>) {
-        if let Some(admitted) = self.admitted.as_mut() {
-            admitted.release_routes();
+        if !managed_reaped {
+            return (command.reply, Err(managed_stdio_exit_error().into()));
         }
         let mut row = self.live.row.lock().clone();
         let result = if let Some(error) = command.failure {

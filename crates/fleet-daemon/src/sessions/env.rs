@@ -124,6 +124,7 @@ pub(super) struct Env {
     pub(super) implement_attempts: Mutex<HashMap<SessionId, Vec<ImplementAttempt>>>,
     /// The sessions a fork or a compaction holds (see `source_use`).
     pub(super) source_uses: super::source_use::SourceUses,
+    pub(super) unconfirmed_managed_stdio: Mutex<HashSet<SessionId>>,
     pub(super) restart_dispatches: Mutex<Vec<super::recovery::RestartDispatches>>,
     pub(super) repair_attempts: super::repair::Attempts,
     #[cfg(test)]
@@ -476,7 +477,18 @@ pub(super) fn attempt_notice(outcome: AttemptOutcome, attempt: u64) -> fleet_cor
     }
 }
 
+pub(super) fn managed_stdio_exit_error() -> ServiceError {
+    ServiceError::unavailable("The managed stdio MCP server did not confirm exit.")
+}
+
 impl Env {
+    pub(super) fn require_managed_stdio_exit(&self, id: SessionId) -> ServiceResult<()> {
+        if self.unconfirmed_managed_stdio.lock().contains(&id) {
+            return Err(managed_stdio_exit_error());
+        }
+        Ok(())
+    }
+
     pub(super) fn scheduled(&self) -> Option<Arc<ScheduledSendService>> {
         self.scheduled.get().and_then(Weak::upgrade)
     }
@@ -607,6 +619,7 @@ impl Env {
             resets: super::settings::ResetHints::default(),
             implement_attempts: Mutex::new(HashMap::new()),
             source_uses: super::source_use::SourceUses::default(),
+            unconfirmed_managed_stdio: Mutex::default(),
             held_input_pool: Arc::default(),
             restart_dispatches: Mutex::default(),
             repair_attempts: super::repair::Attempts::default(),

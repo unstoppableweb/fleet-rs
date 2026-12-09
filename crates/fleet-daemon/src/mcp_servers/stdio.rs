@@ -53,6 +53,15 @@ pub(crate) struct StdioAdmission {
 }
 
 impl StdioAdmission {
+    #[cfg(test)]
+    pub(crate) fn with_test_reap(cancel: CancellationToken, reap: JoinHandle<bool>) -> Self {
+        Self {
+            cancel,
+            reaps: vec![reap],
+            confirmed: true,
+        }
+    }
+
     pub(crate) async fn reap(&mut self) -> bool {
         self.cancel.cancel();
         while let Some(reap) = self.reaps.last_mut() {
