@@ -5,6 +5,7 @@ import re
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -14,7 +15,9 @@ SOURCE = "CLAUDE_FLEET_TEST_MCP_SOURCE"
 
 
 def save(file, **values):
-    Path(file).write_text(json.dumps(values))
+    pending = Path(f".{file}.tmp")
+    pending.write_text(json.dumps(values))
+    pending.replace(file)
 
 
 def send(**message):
@@ -27,6 +30,9 @@ def result(request_id, **body):
 
 def serve():
     save("child", pid=os.getpid(), ambient=SOURCE in os.environ)
+    slow_close = sys.argv[1] == "slow-close"
+    if slow_close:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
     if sys.argv[1] == "unavailable":
         sys.stderr.write(VALUE)
         return
@@ -46,7 +52,11 @@ def serve():
         elif method == "tools/call" and request_id == "closed":
             Path("closed-call").touch()
         elif method == "tools/call":
+            if request_id.startswith("stale-"):
+                Path("stale-delivered").touch()
             result(request_id, content=[{"type": "text", "text": json.dumps(os.environ.get("FLEET_TEST_MCP_VALUE") == VALUE)}])
+    if slow_close:
+        time.sleep(10)
 
 
 def ask(method, request_id=None, **params):
@@ -71,6 +81,17 @@ def reply(outer_id, inner_id=None):
 def check():
     ask("tools/call", "check", name="check", arguments={})
     return reply("check", "check")[0].get("content") == [{"type": "text", "text": "true"}]
+
+
+def background_probes():
+    for index in range(2):
+        probe = f"stale-{index}"
+        deadline = time.monotonic() + 15
+        while not Path(probe).is_file() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        if not Path(probe).is_file():
+            return
+        ask("tools/call", probe, name="check", arguments={})
 
 
 def peer():
@@ -101,13 +122,22 @@ def peer():
     send(type="control_response", response=dict(subtype="success", request_id=init["request_id"], response={}))
     for line in sys.stdin:
         frame = json.loads(line)
+        if frame["type"] == "control_response":
+            response = frame["response"]
+            request_id = response.get("request_id", "")
+            if request_id.startswith("stale-"):
+                inner = (response.get("response") or {}).get("mcp_response") or {}
+                save(f"reply-{request_id}", error=(inner.get("error") or {}).get("message") or response.get("error"))
         if frame["type"] == "control_request":
             send(type="control_response", response=dict(subtype="success", request_id=frame["request_id"], response={}))
         if frame["type"] != "user":
             continue
         send(type="system", subtype="session_state_changed", state="running")
         content = json.dumps(frame["message"]["content"])
-        if NAME in servers and '"cancel"' in content:
+        if NAME in servers and '"background"' in content:
+            send(type="system", subtype="background_tasks_changed", tasks=[dict(task_id="test", task_type="local_bash")])
+            threading.Thread(target=background_probes, daemon=True).start()
+        elif NAME in servers and '"cancel"' in content:
             ask("tools/call", "hold", name="check", arguments={})
             deadline = time.monotonic() + 10
             while not Path("held").exists() and time.monotonic() < deadline:
@@ -126,7 +156,7 @@ def peer():
     close_peer()
 
 
-if sys.argv[1:2] in (["stdio"], ["unavailable"]):
+if sys.argv[1:2] in (["stdio"], ["unavailable"], ["slow-close"]):
     serve()
 elif "--output-format" in sys.argv:
     peer()

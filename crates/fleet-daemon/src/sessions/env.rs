@@ -1014,6 +1014,7 @@ pub(super) struct Admitted {
     /// Things that live exactly as long as the harness (the gateway route);
     /// released when the actor ends, before the live permit.
     attached: Attachments,
+    pub(super) managed_stdio: Option<crate::mcp_servers::stdio::StdioAdmission>,
     /// OAuth MCP routes for the currently configured harness. Replaced only
     /// after a boundary update successfully changes the harness's MCP set.
     mcp_routes: Vec<crate::mcp_servers::McpSessionRoute>,
@@ -1031,6 +1032,7 @@ impl Admitted {
             starting: Some(starting),
             hold,
             attached: Attachments::default(),
+            managed_stdio: None,
             mcp_routes: Vec::new(),
             _live: live,
         }
@@ -1045,6 +1047,9 @@ impl Admitted {
     /// Revoke the ended harness's routes before publishing a new endpoint,
     /// while retaining its slot and admission until bookkeeping completes.
     pub(super) fn release_routes(&mut self) {
+        if let Some(stdio) = &self.managed_stdio {
+            stdio.cancel.cancel();
+        }
         self.attached.0.clear();
         self.mcp_routes.clear();
     }

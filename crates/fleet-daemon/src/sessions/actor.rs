@@ -2199,6 +2199,7 @@ impl Actor {
     /// Final bookkeeping. Order matters: leave the index, then give the permit
     /// back, then answer whoever waits for the close.
     async fn end(&mut self, teardown: &mut Option<super::source_use::SourceHold>) {
+        let managed_reaped = self.reap_managed_stdio().await;
         self.reg.release().await;
         drop(self.admitted.take());
         if let Some((reply, usage)) = self.close_reply.take() {
@@ -2210,7 +2211,11 @@ impl Actor {
                 .closing
                 .as_ref()
                 .is_some_and(|closing| closing.policy == ClosePolicy::BackgroundWait);
-            let result = if expiring_wait && self.expired_wait.is_some() {
+            let result = if !managed_reaped {
+                Err(ServiceError::unavailable(
+                    "The managed stdio MCP server did not confirm exit.",
+                ))
+            } else if expiring_wait && self.expired_wait.is_some() {
                 Err(ServiceError::unavailable(
                     "background_wait_close_unconfirmed",
                 ))
@@ -2237,6 +2242,17 @@ impl Actor {
             }
             self.publish_acp_close(result.clone());
             let _ = reply.send(result.map_err(CallError::from));
+        }
+    }
+
+    async fn reap_managed_stdio(&mut self) -> bool {
+        match self
+            .admitted
+            .as_mut()
+            .and_then(|admitted| admitted.managed_stdio.as_mut())
+        {
+            Some(stdio) => stdio.reap().await,
+            None => true,
         }
     }
 
@@ -4874,11 +4890,10 @@ impl Actor {
         if desired == self.live.plugins.applied.load(Ordering::Acquire) {
             return Ok(());
         }
-        let current_routes = self.admitted.as_ref().map_or(&[][..], Admitted::mcp_routes);
         let prepared =
-            super::plugins::prepare(&self.env, &self.live, &self.caps, current_routes).await;
-        let (generation, set, notices, route_guards, auth_changed, managed_changed) = match prepared
-        {
+            super::plugins::prepare(&self.env, &self.live, &self.caps, self.admitted.as_ref())
+                .await;
+        let (generation, set, notices, route_guards, auth_changed) = match prepared {
             super::plugins::Prepared::Current { generation } => {
                 let fingerprint = self.live.plugins.fingerprint.lock().clone();
                 super::plugins::mark_applied(&self.live, generation, fingerprint);
@@ -4897,10 +4912,19 @@ impl Actor {
                     let fingerprint = self.live.plugins.fingerprint.lock().clone();
                     super::plugins::mark_applied(&self.live, generation, fingerprint);
                     self.announce_plugins();
-                } else if self.live.row.lock().harness.kind == HarnessKind::Claude {
-                    return Err(crate::error::ServiceError::conflict(MANAGED_RESTART).into());
                 }
                 return Ok(());
+            }
+            super::plugins::Prepared::ManagedRestart { known, notices } => {
+                let reaped = self.reap_managed_stdio().await;
+                for notice in notices {
+                    self.emitter.emit(EventKind::Notice { notice });
+                }
+                return if known && reaped && self.can_restart_for_plugins() {
+                    Err(CallError::Reopen)
+                } else {
+                    Err(ServiceError::conflict(MANAGED_RESTART).into())
+                };
             }
             super::plugins::Prepared::Switch {
                 generation,
@@ -4908,15 +4932,7 @@ impl Actor {
                 notices,
                 route_guards,
                 auth_changed,
-                managed_changed,
-            } => (
-                generation,
-                set,
-                notices,
-                route_guards,
-                auth_changed,
-                managed_changed,
-            ),
+            } => (generation, set, notices, route_guards, auth_changed),
         };
         for notice in notices {
             self.emitter.emit(EventKind::Notice { notice });
@@ -4924,9 +4940,7 @@ impl Actor {
         let fingerprint = set.fingerprint.clone();
         let roots = set.roots.len();
         let handle = Arc::clone(&self.live.handle);
-        let applied = if managed_changed {
-            Err(HarnessError::Unsupported(MANAGED_RESTART))
-        } else if auth_changed {
+        let applied = if auth_changed {
             // A new OAuth sign-in can represent a different account and may
             // invalidate the upstream MCP session-id. Rebuild the harness
             // process even when it supports live plugin changes.
@@ -4956,14 +4970,8 @@ impl Actor {
             Err(HarnessError::Closed) => Err(CallError::Gone),
             Err(HarnessError::Unsupported(_)) => {
                 // Restart + resume with the new set, if that loses nothing.
-                let can_restart = self.live.resumable.load(Ordering::Relaxed)
-                    && !self.live.background.load(Ordering::Relaxed)
-                    && self.live.delegates.load(Ordering::Relaxed) == 0
-                    && self.live.handle.parkable();
-                if can_restart {
+                if self.can_restart_for_plugins() {
                     Err(CallError::Reopen)
-                } else if managed_changed {
-                    Err(crate::error::ServiceError::conflict(MANAGED_RESTART).into())
                 } else {
                     self.emitter.emit(EventKind::Notice {
                         notice: Notice {
@@ -4991,6 +4999,13 @@ impl Actor {
                 Ok(())
             }
         }
+    }
+
+    fn can_restart_for_plugins(&self) -> bool {
+        self.live.resumable.load(Ordering::Relaxed)
+            && !self.live.background.load(Ordering::Relaxed)
+            && self.live.delegates.load(Ordering::Relaxed) == 0
+            && self.live.handle.parkable()
     }
 
     /// Brings the harness up to date with the row's permission mode, model

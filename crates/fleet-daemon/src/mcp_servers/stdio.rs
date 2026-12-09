@@ -13,7 +13,7 @@ use futures::{SinkExt as _, StreamExt as _};
 use serde_json::{Value, json};
 use tokio::io::join;
 use tokio::sync::{mpsc, oneshot};
-use tokio::task::{AbortHandle, JoinSet};
+use tokio::task::{AbortHandle, JoinHandle, JoinSet};
 use tokio::time::timeout;
 use tokio_util::codec::{Framed, LinesCodec};
 use tokio_util::sync::CancellationToken;
@@ -28,6 +28,30 @@ struct Pending {
     watch: AbortHandle,
 }
 
+#[derive(Debug)]
+pub(crate) struct StdioAdmission {
+    pub(crate) cancel: CancellationToken,
+    reaps: Vec<JoinHandle<bool>>,
+    confirmed: bool,
+}
+
+impl StdioAdmission {
+    pub(crate) async fn reap(&mut self) -> bool {
+        self.cancel.cancel();
+        while let Some(reap) = self.reaps.last_mut() {
+            self.confirmed &= reap.await.unwrap_or(false);
+            self.reaps.pop();
+        }
+        self.confirmed
+    }
+}
+
+impl Drop for StdioAdmission {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
 pub(crate) fn admit_stdio(
     supervisor: &Supervisor,
     cwd: &Path,
@@ -35,11 +59,9 @@ pub(crate) fn admit_stdio(
     excluded: &[String],
     sink: &EventSink,
     notices: &mut Vec<fleet_core::event::Notice>,
-) -> Option<Arc<ManagedMcp>> {
-    if specs.is_empty() {
-        return None;
-    }
+) -> (Option<Arc<ManagedMcp>>, Option<StdioAdmission>) {
     let cancel = CancellationToken::new();
+    let mut reaps = Vec::new();
     let (notifications, reverse) = mpsc::channel(LIMIT);
     let mut servers = Vec::new();
     for spec in specs {
@@ -58,26 +80,32 @@ pub(crate) fn admit_stdio(
             .env(policy)
             .label("mcp-stdio")
             .stderr(StdioMode::Null);
-        let pipes = supervisor.spawn(launch).ok().and_then(|mut child| {
-            let pipes = join(child.take_stdout()?, child.take_stdin()?);
-            Some((
-                child,
-                Framed::new(pipes, LinesCodec::new_with_max_length(MAX_MANAGED_MCP_LINE)),
-            ))
-        });
-        let Some((child, mut pipe)) = pipes else {
+        let Ok(mut child) = supervisor.spawn(launch) else {
             notices.push(super::managed_skipped_notice(
                 MANAGED_STDIO_UNAVAILABLE.into(),
             ));
             continue;
         };
+        let (Some(stdout), Some(stdin)) = (child.take_stdout(), child.take_stdin()) else {
+            notices.push(super::managed_skipped_notice(
+                MANAGED_STDIO_UNAVAILABLE.into(),
+            ));
+            reaps.push(tokio::spawn(async move {
+                child.shutdown(ShutdownLadder::default()).await.is_ok()
+            }));
+            continue;
+        };
+        let mut pipe = Framed::new(
+            join(stdout, stdin),
+            LinesCodec::new_with_max_length(MAX_MANAGED_MCP_LINE),
+        );
         let (requests, receiver) = mpsc::channel(LIMIT);
         servers.push((spec.name.clone(), requests));
         let name = spec.name;
         let reverse = notifications.clone();
         let cancel = cancel.clone();
         let sink = sink.clone();
-        tokio::spawn(async move {
+        reaps.push(tokio::spawn(async move {
             let failed = tokio::select! {
                 biased;
                 () = cancel.cancelled() => false,
@@ -96,16 +124,23 @@ pub(crate) fn admit_stdio(
                     }
                 }
             };
-            let _ = tokio::join!(child.shutdown(ShutdownLadder::default()), announce);
-        });
+            let (reaped, ()) = tokio::join!(child.shutdown(ShutdownLadder::default()), announce);
+            reaped.is_ok()
+        }));
     }
-    (!servers.is_empty()).then(|| {
+    let handle = (!servers.is_empty()).then(|| {
         Arc::new(ManagedMcp {
             servers,
             notifications: parking_lot::Mutex::new(Some(reverse)),
-            cancel,
+            cancel: cancel.clone(),
         })
-    })
+    });
+    let admission = (!reaps.is_empty()).then_some(StdioAdmission {
+        cancel,
+        reaps,
+        confirmed: true,
+    });
+    (handle, admission)
 }
 
 async fn run_stdio<P: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(

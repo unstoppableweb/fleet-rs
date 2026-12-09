@@ -2471,7 +2471,12 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
                 .iter()
                 .find(|(name, _)| *name == req.server_name)
         {
-            self.dispatch_managed(&managed.cancel, sender, cli_id, &req.message);
+            if managed.cancel.is_cancelled() || sender.is_closed() {
+                self.write(error_line(&cli_id, MANAGED_STDIO_UNAVAILABLE))
+                    .await;
+            } else {
+                self.dispatch_managed(&managed.cancel, sender, cli_id, &req.message);
+            }
             return;
         }
         let serves = req.server_name.as_str() == FLEET_MCP_SERVER_NAME && self.ctx.tools.is_some();

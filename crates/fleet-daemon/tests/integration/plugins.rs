@@ -540,6 +540,45 @@ const ALL: [&str; 4] = [
     "fleet-codeword:codeword-gamma",
 ];
 
+#[tokio::test]
+async fn claude_plugin_build_failure_does_not_block_an_empty_managed_selection() {
+    let rig = rig_with(Options {
+        kind: HarnessKind::Claude,
+        ..Options::default()
+    })
+    .await;
+    rig.add("claude").await;
+    let mut req = rig.req("fake", Some(vec![CODEWORD]), &[]);
+    req.harness = HarnessRef::new(HarnessKind::Claude);
+    let session = rig
+        .kernel
+        .sessions
+        .create(&RequestCtx::internal(), req)
+        .await
+        .unwrap();
+    let opens = rig.log.opens();
+    let farm = opens[0].roots[0].parent().unwrap();
+    std::fs::rename(farm, rig.home.join("saved-farm")).unwrap();
+    std::fs::write(farm, "not a directory").unwrap();
+    let mut sub = rig.subscribe();
+    let info = rig
+        .patch(
+            session.id,
+            PluginPatch {
+                disable_skills: vec![SkillRef::new(CODEWORD, "codeword-alpha")],
+                ..PluginPatch::default()
+            },
+        )
+        .await;
+    assert!(info.selection.mcp_servers.is_empty() && info.pending);
+    let result = rig.send(session.id).await;
+    until(&mut sub, |body| notice_code(body) == Some("plugins_failed")).await;
+    let turn = result
+        .expect("a plugin build failure must not block a Claude turn with no managed servers");
+    turn_ended(&rig.kernel, session.id, turn).await;
+    assert!(rig.info(session.id).await.pending);
+}
+
 // ---- catalog ------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

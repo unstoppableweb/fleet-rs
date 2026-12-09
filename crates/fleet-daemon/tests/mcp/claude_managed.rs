@@ -223,7 +223,7 @@ async fn claude_launch_excludes_managed_values() {
 #[tokio::test]
 async fn claude_admissions_isolate_and_close_stdio() {
     let rig = Rig::new(false).await;
-    rig.stdio("stdio", false).await;
+    rig.stdio("slow-close", false).await;
     let (first, first_dir) = rig.open("first", &[NAME]).await;
     let (second, second_dir) = rig.open("second", &[NAME]).await;
     rig.turn(first, "check").await;
@@ -243,14 +243,76 @@ async fn claude_admissions_isolate_and_close_stdio() {
     let cancellation = observed(&first_dir, "cancel");
     assert!(cancellation["barrier"] == true && cancellation["late"] == false);
     rig.kernel.sessions.stop(first).await.unwrap();
-    wait_for("mcp-stdio", || async {
-        (!running(first_pid) && first_dir.join("peer-closed").is_file()).then_some(())
-    })
-    .await;
+    assert!(
+        !running(first_pid),
+        "session close returned before managed stdio was reaped"
+    );
+    assert!(first_dir.join("peer-closed").is_file());
     assert!(!first_dir.join("closed-call").exists() && running(second_pid));
     rig.turn(second, "after").await;
     let after = observed(&second_dir, "after");
     assert_eq!(after["result"].as_bool(), Some(true));
+}
+
+#[tokio::test]
+async fn claude_revokes_managed_stdio_before_refusing_reopen() {
+    let rig = Rig::new(false).await;
+    rig.stdio("stdio", false).await;
+    let (session, cwd) = rig.open("background", &[NAME]).await;
+    let sessions = &rig.kernel.sessions;
+    rig.turn(session, "background").await;
+    wait_for("background task", || async {
+        (!rig
+            .kernel
+            .sessions
+            .get(session)
+            .await
+            .unwrap()
+            .background
+            .is_empty())
+        .then_some(())
+    })
+    .await;
+    for (index, enable) in [false, true].into_iter().enumerate() {
+        let mut patch = PluginPatch::default();
+        if enable {
+            patch.enable_mcp.push(NAME.into());
+        } else {
+            patch.disable_mcp.push(NAME.into());
+        }
+        sessions
+            .change_plugins(
+                session,
+                fleet_daemon::plugins::SelectionChange::Patch(patch),
+            )
+            .await
+            .unwrap();
+        let error = sessions
+            .send_turn(
+                &RequestCtx::internal(),
+                session,
+                TurnInput::text("must not start"),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, fleet_protocol::error::ErrorCode::Conflict);
+        assert_eq!(
+            error.message,
+            "Restart the Claude session to apply this managed MCP selection."
+        );
+        let probe = format!("stale-{index}");
+        std::fs::write(cwd.join(&probe), "").unwrap();
+        let evidence = format!("reply-{probe}");
+        wait_for("rejected background call", || async {
+            cwd.join(&evidence).is_file().then_some(())
+        })
+        .await;
+        assert_eq!(
+            observed(&cwd, &evidence)["error"],
+            "The managed stdio MCP server is unavailable."
+        );
+        assert!(!cwd.join("stale-delivered").exists());
+    }
 }
 
 #[tokio::test]

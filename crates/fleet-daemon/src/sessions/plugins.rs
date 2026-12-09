@@ -529,7 +529,9 @@ impl Env {
 /// How the actor's attempt to bring the harness up to date went.
 pub(super) enum Prepared {
     /// The harness already runs what is stored.
-    Current { generation: u64 },
+    Current {
+        generation: u64,
+    },
     /// Switch the harness to this set.
     Switch {
         generation: u64,
@@ -537,7 +539,10 @@ pub(super) enum Prepared {
         notices: Vec<Notice>,
         route_guards: Vec<crate::mcp_servers::McpSessionRoute>,
         auth_changed: bool,
-        managed_changed: bool,
+    },
+    ManagedRestart {
+        known: bool,
+        notices: Vec<Notice>,
     },
     /// Nothing to do but report.
     Skip {
@@ -553,7 +558,7 @@ pub(super) async fn prepare(
     env: &Arc<Env>,
     live: &super::index::Live,
     caps: &Capabilities,
-    current_routes: &[crate::mcp_servers::McpSessionRoute],
+    admitted: Option<&super::env::Admitted>,
 ) -> Prepared {
     let service = &env.deps.plugins;
     let (id, target, harness) = {
@@ -563,14 +568,21 @@ pub(super) async fn prepare(
     let record = match service.session_selection(id).await {
         Ok(record) => record.unwrap_or_default(),
         Err(e) => {
+            let notices = vec![notice(
+                Severity::Warning,
+                "plugins_failed",
+                format!("could not read the plugin selection: {}", e.message),
+            )];
+            if harness == HarnessKind::Claude {
+                return Prepared::ManagedRestart {
+                    known: false,
+                    notices,
+                };
+            }
             return Prepared::Skip {
                 generation: live.plugins.desired.load(Ordering::Acquire),
                 mark_applied: false,
-                notices: vec![notice(
-                    Severity::Warning,
-                    "plugins_failed",
-                    format!("could not read the plugin selection: {}", e.message),
-                )],
+                notices,
             };
         }
     };
@@ -579,6 +591,7 @@ pub(super) async fn prepare(
     let mut roots = Vec::new();
     let mut mcp = Vec::new();
     let mut plugin_fingerprint = None;
+    let mut plugin_failed = false;
     if caps.plugins {
         match service
             .materialize(&live.plugins.lease, target, &record.selection)
@@ -593,15 +606,19 @@ pub(super) async fn prepare(
                 mcp = set.mcp_servers;
             }
             Err(e) => {
-                return Prepared::Skip {
-                    generation,
-                    mark_applied: false,
-                    notices: vec![notice(
-                        Severity::Warning,
-                        "plugins_failed",
-                        format!("plugins could not be prepared: {}", e.message),
-                    )],
-                };
+                notices.push(notice(
+                    Severity::Warning,
+                    "plugins_failed",
+                    format!("plugins could not be prepared: {}", e.message),
+                ));
+                if harness != HarnessKind::Claude {
+                    return Prepared::Skip {
+                        generation,
+                        mark_applied: false,
+                        notices,
+                    };
+                }
+                plugin_failed = true;
             }
         }
     } else if !record.selection.enabled.is_empty() {
@@ -617,7 +634,7 @@ pub(super) async fn prepare(
             &record.selection.mcp_servers,
             id,
             &env.deps.endpoints,
-            current_routes,
+            admitted.map_or(&[][..], super::env::Admitted::mcp_routes),
             harness,
             false,
         )
@@ -626,22 +643,47 @@ pub(super) async fn prepare(
     let managed = match managed {
         Some(Ok(managed)) => managed,
         Some(Err(e)) => {
-            return Prepared::Skip {
-                generation,
-                mark_applied: false,
-                notices: vec![notice(
-                    Severity::Warning,
-                    "mcp_servers_failed",
-                    format!("managed MCP servers could not be prepared: {}", e.message),
-                )],
+            notices.push(notice(
+                Severity::Warning,
+                "mcp_servers_failed",
+                format!("managed MCP servers could not be prepared: {}", e.message),
+            ));
+            return if harness == HarnessKind::Claude {
+                Prepared::ManagedRestart {
+                    known: false,
+                    notices,
+                }
+            } else {
+                Prepared::Skip {
+                    generation,
+                    mark_applied: false,
+                    notices,
+                }
             };
         }
         None => crate::mcp_servers::ManagedMcpSpecs::default(),
     };
+    let managed_revoked = admitted
+        .and_then(|admitted| admitted.managed_stdio.as_ref())
+        .is_some_and(|stdio| stdio.cancel.is_cancelled());
     let managed_changed = harness == HarnessKind::Claude
-        && managed_fingerprint(&record.selection.mcp_servers, &managed)
-            != live.plugins.managed_fingerprint;
+        && (managed_revoked
+            || managed_fingerprint(&record.selection.mcp_servers, &managed)
+                != live.plugins.managed_fingerprint);
     notices.extend(managed.notices);
+    if managed_changed {
+        return Prepared::ManagedRestart {
+            known: true,
+            notices,
+        };
+    }
+    if plugin_failed {
+        return Prepared::Skip {
+            generation,
+            mark_applied: false,
+            notices,
+        };
+    }
     let auth_changed = *live.plugins.auth_sign_in_ids.lock() != managed.auth_sign_in_ids;
     mcp.extend(managed.specs);
     let fingerprint = combined_fingerprint(
@@ -666,7 +708,7 @@ pub(super) async fn prepare(
                 && record.selection.mcp_servers.is_empty()
         }
     };
-    if same && !auth_changed && !managed_changed {
+    if same && !auth_changed {
         return if notices.is_empty() {
             Prepared::Current { generation }
         } else {
@@ -683,7 +725,6 @@ pub(super) async fn prepare(
         notices,
         route_guards: managed.route_guards,
         auth_changed,
-        managed_changed,
     }
 }
 
