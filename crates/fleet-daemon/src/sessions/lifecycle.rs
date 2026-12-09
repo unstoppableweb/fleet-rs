@@ -113,6 +113,7 @@ impl Env {
                             reply,
                             ancestor: false,
                             tree_stop: None,
+                            guard: None,
                         })
                         .await;
                     if let Err(e) = closed {
@@ -196,6 +197,7 @@ impl Env {
                     let closed = if acp {
                         self.close_session(live.id, mode, policy, false, None, None, None)
                             .await
+                            .map(drop)
                             .map_err(CallError::from)
                     } else {
                         live.call(|reply| Command::Close {
@@ -204,6 +206,7 @@ impl Env {
                             reply,
                             ancestor: false,
                             tree_stop: None,
+                            guard: None,
                         })
                         .await
                     };

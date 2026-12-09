@@ -380,6 +380,9 @@ pub mod feature {
     /// fields, and would apply a model meant for the new harness to the old
     /// one).
     pub const SESSION_HANDOFF: &str = "session.handoff";
+    /// The daemon accepts labels on create. A client that lists the feature also
+    /// reads `session_labels` transcript items.
+    pub const SESSION_LABELS: &str = "session.labels";
     /// A forced handoff stops only the tasks its `covers` names (the daemon
     /// never adds one), and none while the harness reports more work than
     /// it lists. A client checks it before it sends `force`: an older daemon
@@ -521,6 +524,7 @@ pub mod feature {
         SESSION_ACCOUNTS,
         SESSION_ACCOUNT_LABELS,
         SESSION_HANDOFF,
+        SESSION_LABELS,
         SESSION_HANDOFF_NAMED_FORCE,
         DELEGATION_WAITING_ON,
         MCP_SERVERS_CATALOG,

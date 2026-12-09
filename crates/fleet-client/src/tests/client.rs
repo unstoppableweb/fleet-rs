@@ -2147,6 +2147,58 @@ async fn session_handoff_requires_feature_before_sending_even_on_raw_requests() 
     call.await.unwrap().unwrap();
 }
 
+#[tokio::test]
+async fn session_labels_requires_daemon_support_before_sending() {
+    let mut script = Script::default();
+    script
+        .manifest
+        .features
+        .retain(|feature| feature != "session.labels");
+    let (client, mut fake) = pair_with(script, ConnectOptions::default()).await;
+    let params: fleet_protocol::request::CreateSession =
+        serde_json::from_value(serde_json::json!({
+            "harness": {"kind": "claude"}, "labels": {"task": "repo#4"},
+        }))
+        .unwrap();
+    for body in [
+        RequestBody::CreateSession(params.clone()),
+        RequestBody::CreateSessionWithTurn(params.clone()),
+    ] {
+        assert!(matches!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), client.request(body)).await,
+            Ok(Err(ClientError::Unsupported {
+                method: "session.labels"
+            }))
+        ));
+    }
+    assert!(matches!(
+        tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            client.create_session_with_turn_and_subscribe(params)
+        )
+        .await,
+        Ok(Err(ClientError::Unsupported {
+            method: "session.labels"
+        }))
+    ));
+
+    let empty = RequestBody::CreateSession(
+        serde_json::from_value(serde_json::json!({
+            "harness": {"kind": "claude"},
+        }))
+        .unwrap(),
+    );
+    let call = tokio::spawn({
+        let client = client.clone();
+        let empty = empty.clone();
+        async move { client.request(empty).await }
+    });
+    let request = fake.request().await;
+    assert_eq!(request.body, empty);
+    fake.respond(request.id, ResponseBody::Ok).await;
+    call.await.unwrap().unwrap();
+}
+
 /// A daemon without `session.handoff_named_force` could stop work nobody
 /// was shown: a forced handoff is refused before anything is sent, while an
 /// unforced one and a cancel still go.

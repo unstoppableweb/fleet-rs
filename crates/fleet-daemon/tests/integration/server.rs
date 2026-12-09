@@ -1723,6 +1723,7 @@ async fn subscription_filters_are_capped_and_order_independent() {
 
 fn create_request(cwd: &Path, agent: &str, prompt: Option<&str>) -> RequestBody {
     RequestBody::CreateSession(fleet_protocol::request::CreateSession {
+        labels: fleet_core::session_labels::SessionLabels::default(),
         speed: None,
         mcp_servers: None,
         harness: fleet_core::model::HarnessRef {
@@ -1977,6 +1978,106 @@ async fn kernel_open_makes_the_data_root_and_its_directories_private() {
 
 // -- turn outcomes ---------------------------------------------------------------
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn session_labels_are_negotiated_on_pages_snapshots_and_event_replay() {
+    use fleet_core::event::{ItemBody, Role};
+    use fleet_protocol::PageRequest;
+
+    let daemon = start().await;
+    let before = daemon.kernel.bus().head();
+    let labels = serde_json::json!({"role": "builder"});
+    let mut creator =
+        Client::connect_with(&daemon.paths, Codec::Json, vec!["session.labels".into()]).await;
+    let params = serde_json::from_value(serde_json::json!({
+        "harness": {"kind": "fake"}, "cwd": daemon.paths.home, "labels": labels,
+    }))
+    .unwrap();
+    let ResponseBody::Session(session) = creator
+        .call(RequestBody::CreateSession(params))
+        .await
+        .unwrap()
+    else {
+        panic!("expected the created session");
+    };
+    for codec in [Codec::Json, Codec::MessagePack] {
+        for supports_labels in [false, true] {
+            let features = if supports_labels {
+                vec!["session.labels".into()]
+            } else {
+                Vec::new()
+            };
+            let mut reader = Client::connect_with(&daemon.paths, codec, features).await;
+            assert!(reader.welcome.manifest.has_feature("session.labels"));
+            reader
+                .subscribe(SubscriptionFilter::default(), Some(before))
+                .await;
+            let ResponseBody::Transcript(page) = reader
+                .call(RequestBody::GetTranscript {
+                    session: session.id,
+                    page: PageRequest::default(),
+                    before: None,
+                })
+                .await
+                .unwrap()
+            else {
+                panic!("expected a transcript");
+            };
+            let item = page
+                .items
+                .iter()
+                .find(|item| item.order == Some(2))
+                .unwrap();
+            let body = serde_json::to_value(&item.body).unwrap();
+            if supports_labels {
+                assert_eq!(body["type"], "session_labels");
+                assert_eq!(body["labels"], labels);
+            } else {
+                assert!(matches!(
+                    item.body,
+                    ItemBody::Message {
+                        role: Role::System,
+                        ..
+                    }
+                ));
+            }
+            assert!(item.created_at.is_some());
+
+            let ResponseBody::SessionOpened(snapshot) = reader
+                .call(RequestBody::OpenSession {
+                    session: session.id,
+                    tail: 10,
+                    include_deltas: false,
+                    include_commands: false,
+                })
+                .await
+                .unwrap()
+            else {
+                panic!("expected a session snapshot");
+            };
+            assert_eq!(
+                serde_json::to_value(&snapshot.session).unwrap()["labels"],
+                labels
+            );
+            assert_eq!(
+                snapshot.items.iter().find(|entry| entry.id == item.id),
+                Some(item)
+            );
+            loop {
+                let message = reader.expect_event().await;
+                if let EventBody::Session { event, .. } = message.body
+                    && let EventKind::ItemUpserted { item: sent } = event.kind
+                    && sent.order == Some(2)
+                {
+                    assert_eq!(sent.id, item.id);
+                    assert_eq!(sent.body, item.body);
+                    break;
+                }
+            }
+        }
+    }
+    daemon.finish().await;
+}
+
 /// A stored focused response reaches a client that listed
 /// `item.focused_response` as it is, and an older one as an assistant
 /// message with its label and text, the same id and order.
@@ -1993,6 +2094,7 @@ async fn focused_responses_are_negotiated_per_client() {
         .create(
             &fleet_daemon::ctx::RequestCtx::internal(),
             fleet_protocol::request::CreateSession {
+                labels: fleet_core::session_labels::SessionLabels::default(),
                 speed: None,
                 mcp_servers: None,
                 harness: HarnessRef::new(HarnessKind::Fake),
@@ -2092,6 +2194,7 @@ async fn harness_transitions_are_negotiated_per_client() {
         .create(
             &fleet_daemon::ctx::RequestCtx::internal(),
             fleet_protocol::request::CreateSession {
+                labels: fleet_core::session_labels::SessionLabels::default(),
                 speed: None,
                 mcp_servers: None,
                 harness: HarnessRef::new(HarnessKind::Fake),
@@ -2224,6 +2327,7 @@ async fn turn_end_rows_are_downgraded_for_a_client_without_the_feature() {
         .create(
             &fleet_daemon::ctx::RequestCtx::internal(),
             CreateSession {
+                labels: fleet_core::session_labels::SessionLabels::default(),
                 speed: None,
                 mcp_servers: None,
                 harness: HarnessRef::new(HarnessKind::Fake),

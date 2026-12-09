@@ -221,6 +221,7 @@ fn reuse_request(project: ProjectId, worktree: Option<WorktreeId>, branch: &str)
 
 fn session_in(cwd: &Path) -> CreateSession {
     CreateSession {
+        labels: fleet_core::session_labels::SessionLabels::default(),
         mcp_servers: None,
         harness: HarnessRef::new(HarnessKind::Fake),
         worktree: None,

@@ -597,6 +597,7 @@ pub(crate) fn item_bytes(item: &Item) -> usize {
             128 + t.impacted.iter().map(|b| b.id.len() + 32).sum::<usize>()
         }
         ItemBody::SessionCreated { .. } => 32,
+        ItemBody::SessionLabels { labels, .. } => 64 + labels.value_bytes(),
         ItemBody::SessionState {
             state, previous, ..
         } => {
@@ -627,7 +628,8 @@ fn approx_bytes(body: &EventBody) -> usize {
             EventBody::ScheduledSendUpserted(send) => scheduled_bytes(send),
             EventBody::WorktreeGroupUpserted(group) => 128 + group.label.as_str().len(),
             EventBody::WorktreeGroupRemoved { .. } => 32,
-            EventBody::SessionUpserted(_) | EventBody::WorktreeUpserted(_) => 512,
+            EventBody::SessionUpserted(row) => 512 + row.labels.value_bytes(),
+            EventBody::WorktreeUpserted(_) => 512,
             EventBody::ProjectUpserted(_) | EventBody::WorktreeStatus { .. } => 256,
             _ => 0,
         }

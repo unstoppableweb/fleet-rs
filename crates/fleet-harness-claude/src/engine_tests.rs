@@ -251,6 +251,7 @@ fn tag(e: &HarnessEvent) -> String {
                 | ItemBody::Notice(_)
                 | ItemBody::FocusedResponse { .. }
                 | ItemBody::SessionCreated { .. }
+                | ItemBody::SessionLabels { .. }
                 | ItemBody::SessionState { .. }
                 | ItemBody::AccountTransition(_)
                 | ItemBody::HarnessTransition(_) => unreachable!("daemon-written item"),

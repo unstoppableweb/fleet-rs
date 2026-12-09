@@ -403,6 +403,7 @@ pub(super) const fn default_open(item: &Item, children: u32) -> bool {
         | ItemBody::TurnEnd(_)
         | ItemBody::Notice(_)
         | ItemBody::SessionCreated { .. }
+        | ItemBody::SessionLabels { .. }
         | ItemBody::SessionState { .. }
         | ItemBody::AccountTransition(_)
         | ItemBody::HarnessTransition(_) => false,
@@ -698,6 +699,7 @@ pub fn render_row(ix: usize, env: &mut RowEnv<'_>) -> AnyElement {
             )
         }
         ItemBody::Notice(notice) => (notice_row(notice, &row_selection), Spacing::Message),
+        ItemBody::SessionLabels { .. } => return div().h(px(0.)).into_any_element(),
     };
     shell(body, depth, gap, env)
 }

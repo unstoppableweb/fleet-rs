@@ -252,6 +252,8 @@ Read-only (safe to call freely):
   Only a person can release it by stopping that session.
 - `fleet_session_transcript` - paged history, newest last; a turn that failed or was
   interrupted is a `turn_end` item where it stopped (`status` the outcome, `text` the reason).
+  A label change is a `session_labels` item. Session rows include the current
+  `labels` map. The map is `{}` when the session has no labels.
   A focused response (an agent's reply sent for Focus Mode) reads as an assistant message
   whose text starts with a bold `Focused Response` line.
 - `fleet_session_wait` - wait for a running turn to end or need an approval. On an idle
@@ -838,8 +840,7 @@ Claude may consume guidance at its next tool boundary or in its next turn. A sen
 If it already has a blocking approval, `wait` returns `awaiting_approval`
 with the existing requests promptly; steering does not grant them.
 An older daemon refuses either new option with `Unsupported`; restart fleetd.
-A guarded send that needs a plugin/model restart returns `Conflict`; explicitly
-resume/restart first. Omitting both options preserves the existing behavior.
+When a pending plugin, model, or effort change requires a restart, Fleet parks and resumes the idle session before sending. A send that matched `idle` keeps that match across the park it starts.
 
 ## Scheduled sends
 

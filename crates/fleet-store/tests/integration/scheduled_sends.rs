@@ -112,11 +112,11 @@ async fn migration_keeps_recurring_receipts_open_and_unpruned() {
                 .filter(|path| path.extension().is_some_and(|ext| ext == "sql"))
                 .collect();
         migrations.sort_unstable();
-        for migration in &migrations[..32] {
+        for migration in &migrations[..33] {
             conn.execute_batch(&std::fs::read_to_string(migration).unwrap())
                 .unwrap();
         }
-        conn.pragma_update(None, "user_version", 32).unwrap();
+        conn.pragma_update(None, "user_version", 33).unwrap();
         let session_id = session.id.as_bytes();
         let session_data = serde_json::to_string(&session).unwrap();
         conn.execute(
@@ -147,7 +147,7 @@ async fn migration_keeps_recurring_receipts_open_and_unpruned() {
     let conn = Store::open_read_only(&path).unwrap().unwrap();
     let version_query = "SELECT user_version FROM pragma_user_version";
     let version: u32 = conn.query_row(version_query, [], |row| row.get(0)).unwrap();
-    assert!(version >= 33, "migration 33 did not run (schema {version})");
+    assert!(version >= 34, "migration 34 did not run (schema {version})");
     let before_prune = ids(&store, ScheduledFilter::default()).await;
     assert!(before_prune.contains(&accepted.id));
     let startup = store.read(scheduled::open).await.unwrap();

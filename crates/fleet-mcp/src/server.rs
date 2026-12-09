@@ -1866,6 +1866,7 @@ impl FleetMcp {
         };
         let meta = meta(args.idempotency_key)?;
         let params = CreateSession {
+            labels: fleet_core::session_labels::SessionLabels::default(),
             harness: HarnessRef {
                 kind: args
                     .harness

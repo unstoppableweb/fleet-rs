@@ -550,6 +550,9 @@ pub(crate) fn item(item: &Item) -> String {
         ),
         ItemBody::HarnessTransition(t) => format!("{} · {}", t.describe(), t.at.as_millis()),
         ItemBody::SessionCreated { at } => format!("session created · {}", at.as_millis()),
+        ItemBody::SessionLabels { at, .. } => {
+            format!("session labels changed · {}", at.as_millis())
+        }
         ItemBody::SessionState { at, state, .. } => {
             format!("session is now {} · {}", state.label(), at.as_millis())
         }

@@ -186,6 +186,7 @@ async fn session_with_mode(
     permission_mode: PermissionMode,
 ) -> SessionId {
     let req = CreateSession {
+        labels: fleet_core::session_labels::SessionLabels::default(),
         mcp_servers: None,
         harness: HarnessRef::new(HarnessKind::Fake),
         worktree: None,
@@ -2407,6 +2408,7 @@ async fn retry_exhaustion_is_retained_for_the_child_and_parked_parent() {
             &RequestCtx::internal(),
             parent,
             CreateSession {
+                labels: fleet_core::session_labels::SessionLabels::default(),
                 harness: HarnessRef::new(HarnessKind::Fake),
                 cwd: Some(cwd.path().to_owned()),
                 mcp_servers: None,
@@ -6736,6 +6738,7 @@ async fn a_harness_busy_refusal_puts_the_send_back_to_pending() {
     let clock = ManualClock::new(T0);
     let kernel = open(home.path(), Arc::clone(&clock)).await;
     let mut req = CreateSession {
+        labels: fleet_core::session_labels::SessionLabels::default(),
         mcp_servers: None,
         harness: HarnessRef::new(HarnessKind::Fake),
         worktree: None,
@@ -6786,6 +6789,7 @@ async fn a_cold_start_refused_as_busy_puts_the_send_back_to_pending() {
     let clock = ManualClock::new(T0);
     let kernel = open(home.path(), Arc::clone(&clock)).await;
     let mut req = CreateSession {
+        labels: fleet_core::session_labels::SessionLabels::default(),
         mcp_servers: None,
         harness: HarnessRef::new(HarnessKind::Fake),
         worktree: None,

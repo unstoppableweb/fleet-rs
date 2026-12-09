@@ -145,6 +145,7 @@ async fn the_learned_claude_models_survive_a_daemon_restart() {
 
     // A session starts: the answer to `initialize` names the account's models.
     let request = CreateSession {
+        labels: fleet_core::session_labels::SessionLabels::default(),
         speed: None,
         mcp_servers: None,
         harness: HarnessRef::new(HarnessKind::Claude),

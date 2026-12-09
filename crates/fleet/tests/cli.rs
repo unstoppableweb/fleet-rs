@@ -2733,7 +2733,9 @@ async fn session_resume_reports_pending_model_confirmation() {
                 );
                 let stdout = String::from_utf8(output.stdout).unwrap();
                 if json {
-                    assert_eq!(serde_json::from_str::<Value>(&stdout).unwrap(), outcome);
+                    let mut expected = outcome.clone();
+                    expected["session"]["labels"] = serde_json::json!({});
+                    assert_eq!(serde_json::from_str::<Value>(&stdout).unwrap(), expected);
                 } else {
                     let root = stdout
                         .lines()

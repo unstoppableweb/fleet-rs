@@ -1416,6 +1416,7 @@ fn key_file(dir: &Path, text: &str) -> SecretRef {
 
 fn create_req(cwd: &Path) -> CreateSession {
     CreateSession {
+        labels: fleet_core::session_labels::SessionLabels::default(),
         speed: None,
         mcp_servers: None,
         harness: HarnessRef::new(HarnessKind::Fake),

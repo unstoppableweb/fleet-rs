@@ -1114,6 +1114,25 @@ fn sqlite_revision(revision: u64) -> Result<i64> {
 }
 
 impl WriteCmd {
+    /// Writes a new session and its initial transcript items together.
+    #[must_use]
+    pub fn create_session(row: Session) -> Self {
+        let items = Self::session_creation_items(&row);
+        Self::Batch(vec![Self::UpsertSession(row), items])
+    }
+
+    fn session_creation_items(row: &Session) -> Self {
+        let session = row.id;
+        let created = Self::UpsertItem {
+            session,
+            item: Item::session_created(session, row.created_at),
+        };
+        match Item::session_labels_on_create(row) {
+            Some(item) => Self::Batch(vec![created, Self::UpsertItem { session, item }]),
+            None => created,
+        }
+    }
+
     /// Encodes the command for the writer. Nested batches are flattened.
     pub(crate) fn prepare(self, now: Timestamp) -> Result<Op> {
         Ok(match self {
@@ -1287,11 +1306,7 @@ impl WriteCmd {
             Self::CommitAcpOpen { attempt, key, row } => {
                 acp_lifecycle::validate_publication(&row, &key)?;
                 acp_lifecycle::require_route(&key, row.endpoint)?;
-                let created = Self::UpsertItem {
-                    session: row.id,
-                    item: Item::session_created(row.id, row.created_at),
-                }
-                .prepare(now)?;
+                let created = Self::session_creation_items(&row).prepare(now)?;
                 Op::CommitAcpOpen {
                     attempt,
                     key,

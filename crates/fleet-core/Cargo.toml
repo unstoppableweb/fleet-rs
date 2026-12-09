@@ -13,7 +13,7 @@ test-support = []
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
-uuid.workspace = true
+uuid = { workspace = true, features = ["v5"] }
 data-encoding.workspace = true
 rand.workspace = true
 thiserror.workspace = true

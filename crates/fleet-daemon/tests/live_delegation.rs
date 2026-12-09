@@ -128,6 +128,7 @@ async fn a_claude_parent_delegates_to_a_codex_child_and_hears_back() {
         .create(
             &RequestCtx::internal(),
             CreateSession {
+                labels: fleet_core::session_labels::SessionLabels::default(),
                 speed: None,
                 mcp_servers: None,
                 harness: HarnessRef::new(HarnessKind::Claude),
