@@ -1,5 +1,5 @@
-//! Opt-in live evidence that real Claude Code and Codex sessions use fleet's
-//! managed OAuth MCP route without starting their own OAuth flow. The local
+//! Opt-in live evidence that Claude Code does not use a managed OAuth MCP route
+//! and Codex uses Fleet's route without starting its own OAuth flow. The local
 //! stub rejects MCP requests with `WWW-Authenticate`; the route must replace
 //! that response with fleet's JSON auth error and must not forward discovery
 //! paths.
@@ -25,6 +25,7 @@ use crate::test_tempdir as tempfile;
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -269,6 +270,7 @@ struct CapturedRoute {
 struct RouteCaptureDriver {
     inner: Arc<dyn HarnessDriver>,
     route: Arc<Mutex<Option<CapturedRoute>>>,
+    selected: Arc<AtomicBool>,
 }
 
 #[async_trait]
@@ -322,10 +324,12 @@ impl HarnessDriver for RouteCaptureDriver {
         spec: SessionSpec,
         sink: EventSink,
     ) -> Result<Arc<dyn HarnessSession>, HarnessError> {
-        if let Some(server) = spec
+        let server = spec
             .mcp_servers
             .iter()
-            .find(|server| server.name.as_str() == MCP_NAME)
+            .find(|server| server.name.as_str() == MCP_NAME);
+        self.selected.fetch_or(server.is_some(), Ordering::Relaxed);
+        if let Some(server) = server
             && let fleet_harness::McpTransport::Http { url, headers } = &server.transport
             && let Some(token) = headers
                 .iter()
@@ -638,13 +642,16 @@ async fn exercise_harness(
     supervisor: Supervisor,
     model: Option<String>,
 ) {
+    let expect_absence = harness.kind == HarnessKind::Claude;
     let stub = OAuthStub::start().await;
     let home = tempfile::tempdir().unwrap();
     let work = tempfile::tempdir().unwrap();
     let route = Arc::new(Mutex::new(None));
+    let selected = Arc::new(AtomicBool::new(false));
     let driver = RouteCaptureDriver {
         inner: inner_driver,
         route: Arc::clone(&route),
+        selected: Arc::clone(&selected),
     };
     let kernel = fleet_daemon::test_support::open(
         Paths::new(home.path().join("fleet")),
@@ -672,6 +679,7 @@ async fn exercise_harness(
     sign_in(&kernel, name.clone()).await;
     // Ignore the discovery and token requests that belong to this sign-in.
     let after_sign_in = stub.request_count();
+    let routes_before = kernel.deps.endpoints.route_counters().registered;
 
     let mut subscription = kernel
         .bus()
@@ -723,9 +731,9 @@ async fn exercise_harness(
         url: route.url.clone(),
         token: route.token.clone(),
     });
-    let route_result = match captured_route.as_ref() {
-        Some(route) => probe_route(route).await,
-        None => Err("harness did not receive the managed MCP route"),
+    let route_result = match (expect_absence, captured_route.as_ref()) {
+        (false, Some(route)) => probe_route(route).await,
+        _ => Err("harness did not receive the managed MCP route"),
     };
     let turn_result = wait_for_turn(&kernel, session.id).await;
     let after_turn = stub.requests();
@@ -739,6 +747,7 @@ async fn exercise_harness(
     let session_notices = notices.lock().clone();
     notice_task.abort();
     let _ = notice_task.await;
+    let registered = kernel.deps.endpoints.route_counters().registered != routes_before;
     kernel.shutdown().await;
     drop(kernel);
 
@@ -753,6 +762,16 @@ async fn exercise_harness(
 
     assert!(stop_result.is_ok(), "{}", stop_result.unwrap_err());
     assert!(turn_result.is_ok(), "{}", turn_result.unwrap_err());
+    if expect_absence {
+        let traffic = harness_traffic(&seen, after_sign_in).any(|request| {
+            matches!(request.path.as_str(), "/mcp" | "/token") || oauth_path(&request.path)
+        });
+        assert!(
+            !(selected.load(Ordering::Relaxed) || registered || traffic),
+            "Claude must not receive or use a managed OAuth MCP route"
+        );
+        return;
+    }
     let evidence = route_result.unwrap_or_else(|error| panic!("{label}: {error}"));
     assert_eq!(
         evidence.endpoint_status,

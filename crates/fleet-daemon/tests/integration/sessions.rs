@@ -8178,7 +8178,7 @@ async fn assert_choice_write_rechecks_authority(send: bool, change: ChoiceAuthor
     assert_eq!(refusal.code, ErrorCode::Unauthorized);
     assert!(
         !spawned_before_guard,
-        "managed stdio started before the reopen authorization check"
+        "Managed stdio can start only after reopen authorization passes."
     );
     assert_eq!(
         probe.opened.lock().unwrap().len(),

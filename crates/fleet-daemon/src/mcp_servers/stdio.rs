@@ -18,14 +18,31 @@ use tokio::time::timeout;
 use tokio_util::codec::{Framed, LinesCodec};
 use tokio_util::sync::CancellationToken;
 
+#[cfg(test)]
+#[path = "stdio_tests.rs"]
+mod tests;
+
 const LIMIT: usize = 16;
 const DEADLINE: Duration = Duration::from_secs(60);
 
 struct Pending {
     id: Value,
     reply: oneshot::Sender<Value>,
-    cancel: CancellationToken,
     watch: AbortHandle,
+}
+
+fn unavailable(id: &Value) -> Value {
+    json!({"jsonrpc":"2.0","id":id,"error":{"code":-32603,"message":MANAGED_STDIO_UNAVAILABLE}})
+}
+
+fn cancel_call(pending: &mut HashMap<u64, Pending>, wire: u64) -> Option<String> {
+    let active = pending.remove(&wire)?;
+    active.watch.abort();
+    let _ = active.reply.send(unavailable(&active.id));
+    Some(
+        json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":wire}})
+            .to_string(),
+    )
 }
 
 #[derive(Debug)]
@@ -99,7 +116,7 @@ pub(crate) fn admit_stdio(
             join(stdout, stdin),
             LinesCodec::new_with_max_length(MAX_MANAGED_MCP_LINE),
         );
-        let (requests, receiver) = mpsc::channel(LIMIT);
+        let (requests, receiver) = mpsc::channel(LIMIT + 1);
         servers.push((spec.name.clone(), requests));
         let name = spec.name;
         let reverse = notifications.clone();
@@ -148,25 +165,27 @@ async fn run_stdio<P: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     mut requests: mpsc::Receiver<ManagedMcpRequest>,
     mut notify: impl FnMut(Value),
 ) {
-    let mut pending: HashMap<String, Pending> = HashMap::new();
-    let mut watches = JoinSet::<(String, bool)>::new();
+    let mut pending = HashMap::new();
+    let mut watches = JoinSet::new();
+    let mut sequence = 0u64;
+    let notification_ack = json!({"jsonrpc":"2.0","result":{}});
     loop {
-        let (outgoing, ack) = tokio::select! {
-            Some(Ok((task, (key, cancelled)))) = watches.join_next_with_id(), if !watches.is_empty() => {
-                let Some(active) = pending.get(&key) else { continue };
-                if active.watch.id() != task { continue }
-                if !cancelled { return }
-                (json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":active.id}}), None)
+        let (line, ack) = tokio::select! {
+            joined = watches.join_next(), if !watches.is_empty() => {
+                let Some(Ok(wire)) = joined else { continue };
+                let Some(line) = cancel_call(&mut pending, wire) else { continue };
+                (line, None)
             }
             incoming = pipe.next() => {
                 let Some(Ok(line)) = incoming else { return };
-                let Ok(message): Result<Value, _> = serde_json::from_str(&line) else { return };
+                let Ok(mut message): Result<Value, _> = serde_json::from_str(&line) else { return };
                 if message["jsonrpc"] != "2.0" { return }
                 let method = message.get("method").and_then(Value::as_str);
                 let outgoing = match (method, message.get("id")) {
                     (None, Some(id)) => {
-                        if let Some(active) = pending.remove(&id.to_string()) {
+                        if let Some(active) = id.as_u64().and_then(|wire| pending.remove(&wire)) {
                             active.watch.abort();
+                            message["id"] = active.id;
                             let _ = active.reply.send(message);
                         }
                         continue;
@@ -176,44 +195,58 @@ async fn run_stdio<P: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                     (Some(_), Some(id)) => json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Method not found"}}),
                     (None, None) => return,
                 };
-                (outgoing, None)
+                (outgoing.to_string(), None)
             }
             request = requests.recv() => {
-                let Some(ManagedMcpRequest { message: outgoing, reply, cancel }) = request else { return };
-                if cancel.is_cancelled() || outgoing["jsonrpc"] != "2.0" || !outgoing["method"].is_string() { continue }
-                if outgoing["method"] == "notifications/cancelled" {
-                    if let Some(active) = pending.get(&outgoing["params"]["requestId"].to_string()) {
-                        active.cancel.cancel();
-                    }
-                    let _ = reply.send(Value::Null);
+                let Some(ManagedMcpRequest { mut message, reply, cancel }) = request else { return };
+                if cancel.is_cancelled() { continue }
+                let id = message.get("id").cloned();
+                if message["jsonrpc"] != "2.0" || !message["method"].is_string()
+                    || id.as_ref().is_some_and(|id| !(id.is_string() || id.is_i64() || id.is_u64()))
+                {
+                    let _ = reply.send(unavailable(&Value::Null));
                     continue;
                 }
-                let ack = if let Some(id) = outgoing.get("id") {
-                    if !(id.is_string() || id.is_i64() || id.is_u64()) { continue }
-                    let key = id.to_string();
-                    if pending.contains_key(&key) { continue }
-                    if pending.len() == LIMIT || watches.len() >= 2 * LIMIT { return }
-                    let token = cancel.clone();
-                    let watched = key.clone();
-                    let watch = watches.spawn(async move {
-                        (watched, timeout(DEADLINE, token.cancelled()).await.is_ok())
-                    });
-                    pending.insert(key, Pending { id: id.clone(), reply, cancel, watch });
-                    None
+                if id.is_none() && message["method"] == "notifications/cancelled" {
+                    let wire = pending.iter().find_map(|(&wire, active)|
+                        (message["params"].get("requestId") == Some(&active.id)).then_some(wire));
+                    let Some(line) = wire.and_then(|wire| cancel_call(&mut pending, wire)) else {
+                        let _ = reply.send(notification_ack.clone());
+                        continue;
+                    };
+                    (line, Some(reply))
                 } else {
-                    Some(reply)
-                };
-                (outgoing, ack)
+                    let wire = sequence;
+                    if id.is_some() { message["id"] = json!(wire); }
+                    let line = message.to_string();
+                    if line.len() > MAX_MANAGED_MCP_LINE || id.as_ref().is_some_and(|id|
+                        pending.len() == LIMIT || watches.len() >= 2 * LIMIT || pending.values().any(|active| active.id == *id))
+                    {
+                        let _ = reply.send(unavailable(id.as_ref().unwrap_or(&Value::Null)));
+                        continue;
+                    }
+                    let ack = if let Some(id) = id {
+                        sequence += 1;
+                        let watch = watches.spawn(async move {
+                            let _ = timeout(DEADLINE, cancel.cancelled()).await;
+                            wire
+                        });
+                        pending.insert(wire, Pending { id, reply, watch });
+                        None
+                    } else {
+                        Some(reply)
+                    };
+                    (line, ack)
+                }
             }
         };
-        let line = outgoing.to_string();
         if line.len() > MAX_MANAGED_MCP_LINE
             || !matches!(timeout(DEADLINE, pipe.send(line)).await, Ok(Ok(())))
         {
             return;
         }
         if let Some(reply) = ack {
-            let _ = reply.send(Value::Null);
+            let _ = reply.send(notification_ack.clone());
         }
     }
 }

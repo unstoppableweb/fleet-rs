@@ -40,19 +40,19 @@ def serve():
         req = json.loads(line)
         method, request_id = req["method"], req.get("id")
         params = req.get("params", {})
+        probe = params.get("arguments", {}).get("probe", "")
         if method == "initialize":
             result(request_id, protocolVersion=params["protocolVersion"], capabilities={"tools": {}}, serverInfo={"name": NAME, "version": "1"})
         elif method == "tools/list":
             result(request_id, tools=[{"name": "check", "inputSchema": {"type": "object"}}])
         elif method == "notifications/cancelled":
             Path("cancelled").touch()
-            result(params["requestId"], content=[])
-        elif method == "tools/call" and request_id == "hold":
+        elif method == "tools/call" and probe == "hold":
             Path("held").touch()
-        elif method == "tools/call" and request_id == "closed":
+        elif method == "tools/call" and probe == "closed":
             Path("closed-call").touch()
         elif method == "tools/call":
-            if request_id.startswith("stale-"):
+            if probe == "stale":
                 Path("stale-delivered").touch()
             result(request_id, content=[{"type": "text", "text": json.dumps(os.environ.get("FLEET_TEST_MCP_VALUE") == VALUE)}])
     if slow_close:
@@ -73,7 +73,10 @@ def reply(outer_id, inner_id=None):
         response = json.loads(line).get("response", {})
         late |= response.get("request_id") == "hold"
         if response.get("request_id") == outer_id:
-            body = (response.get("response") or {}).get("mcp_response") or {}
+            body = (response.get("response") or {}).get("mcp_response")
+            if inner_id is None:
+                return body == {"jsonrpc": "2.0", "result": {}}, late
+            body = body or {}
             return (body.get("result", {}) if body.get("id") == inner_id else {}), late
     return {}, late
 
@@ -91,7 +94,7 @@ def background_probes():
             time.sleep(0.01)
         if not Path(probe).is_file():
             return
-        ask("tools/call", probe, name="check", arguments={})
+        ask("tools/call", probe, name="check", arguments={"probe": "stale"})
 
 
 def peer():
@@ -105,19 +108,20 @@ def peer():
     ambient = subprocess.run(["bash", "-c", 'test "${' + SOURCE + '+present}" = present'], check=False).returncode == 0
     def close_peer(*_):
         if NAME in servers:
-            ask("tools/call", "closed", name="check", arguments={})
+            ask("tools/call", "closed", name="check", arguments={"probe": "closed"})
             Path("peer-closed").touch()
         raise SystemExit
     signal.signal(signal.SIGTERM, close_peer)
     positive = False
+    initialized_ack = False
     if NAME in servers:
         ask("initialize", "initialize", protocolVersion="2025-11-25", capabilities={}, clientInfo={"name": NAME, "version": "1"})
         if reply("initialize", "initialize")[0].get("serverInfo", {}).get("name") == NAME:
             ask("notifications/initialized")
-            reply("notifications/initialized")
+            initialized_ack, _ = reply("notifications/initialized")
             ask("tools/list", "list")
             positive = any(tool["name"] == "check" for tool in reply("list", "list")[0].get("tools", [])) and check()
-    save("launch", registered=NAME in servers, sdk=len(servers), result=positive, ambient=ambient,
+    save("launch", registered=NAME in servers, sdk=len(servers), result=positive, ambient=ambient, initialized_ack=initialized_ack,
          native=bool(config.get("mcpServers")), assignments=assigned, argv=any(VALUE in arg for arg in sys.argv), registration=VALUE in json.dumps(registration))
     send(type="control_response", response=dict(subtype="success", request_id=init["request_id"], response={}))
     for line in sys.stdin:
@@ -138,7 +142,7 @@ def peer():
             send(type="system", subtype="background_tasks_changed", tasks=[dict(task_id="test", task_type="local_bash")])
             threading.Thread(target=background_probes, daemon=True).start()
         elif NAME in servers and '"cancel"' in content:
-            ask("tools/call", "hold", name="check", arguments={})
+            ask("tools/call", "hold", name="check", arguments={"probe": "hold"})
             deadline = time.monotonic() + 10
             while not Path("held").exists() and time.monotonic() < deadline:
                 time.sleep(0.01)

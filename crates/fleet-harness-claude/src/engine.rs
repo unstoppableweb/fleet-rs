@@ -2471,11 +2471,9 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
                 .iter()
                 .find(|(name, _)| *name == req.server_name)
         {
-            if managed.cancel.is_cancelled() || sender.is_closed() {
+            if !self.dispatch_managed(&managed.cancel, sender, &cli_id, &req.message) {
                 self.write(error_line(&cli_id, MANAGED_STDIO_UNAVAILABLE))
                     .await;
-            } else {
-                self.dispatch_managed(&managed.cancel, sender, cli_id, &req.message);
             }
             return;
         }
@@ -2524,44 +2522,50 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
         &self,
         admission: &CancellationToken,
         sender: &mpsc::Sender<ManagedMcpRequest>,
-        id: String,
+        id: &str,
         raw: &serde_json::value::RawValue,
-    ) {
+    ) -> bool {
         if admission.is_cancelled() || raw.get().len() > MAX_MANAGED_MCP_LINE {
-            return;
+            return false;
+        }
+        let Ok(message) = serde_json::from_str::<Value>(raw.get()) else {
+            return false;
+        };
+        let cancellation =
+            message.get("id").is_none() && message["method"] == "notifications/cancelled";
+        if !cancellation && sender.capacity() <= 1 {
+            return false;
         }
         let cancel = admission.child_token();
         {
             let mut inflight = self.shared.inflight.lock();
-            if inflight.contains_key(&id) || inflight.len() >= MAX_CONCURRENT_TOOL_CALLS {
-                return;
+            if inflight.contains_key(id)
+                || inflight.len() >= MAX_CONCURRENT_TOOL_CALLS + usize::from(cancellation)
+            {
+                return false;
             }
-            inflight.insert(id.clone(), cancel.clone());
+            inflight.insert(id.to_owned(), cancel.clone());
         }
         let guard = ManagedMcpLine {
-            id,
+            id: id.to_owned(),
             shared: Arc::clone(&self.shared),
         };
-        let out = self.out_tx.clone();
-        let message = serde_json::from_str::<Value>(raw.get()).unwrap_or_default();
         let inner_id = message.get("id").cloned();
         let (reply, receive) = oneshot::channel();
-        let submitted = sender
-            .try_send(ManagedMcpRequest {
-                message,
-                reply,
-                cancel: cancel.clone(),
-            })
-            .is_ok();
+        let request = ManagedMcpRequest {
+            message,
+            reply,
+            cancel: cancel.clone(),
+        };
+        if sender.try_send(request).is_err() {
+            return false;
+        }
+        let out = self.out_tx.clone();
         self.tracker.spawn(async move {
-            let result = if submitted {
-                tokio::select! {
-                    biased;
-                    () = cancel.cancelled() => return,
-                    result = receive => result.ok(),
-                }
-            } else {
-                None
+            let result = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return,
+                result = receive => result.ok(),
             };
             let result = result.unwrap_or_else(|| {
                 mcp::error_response(inner_id, -32603, MANAGED_STDIO_UNAVAILABLE)
@@ -2569,6 +2573,7 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
             let line = success_line(&guard.id, Some(json!({ "mcp_response": result })));
             let _ = out.send(Out::Managed(line, cancel, Some(guard))).await;
         });
+        true
     }
 
     // ----- shutdown --------------------------------------------------------

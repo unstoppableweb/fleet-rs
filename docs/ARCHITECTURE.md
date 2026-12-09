@@ -10324,9 +10324,11 @@ the project defaults and per-session selection. `fleet project plugins` and
 `fleet session new --mcp-server` supplies an independent session override, and
 without it the project default applies. Fleet configures Claude's managed servers separately from plugin MCP servers.
 Fleet starts each admitted managed stdio server with a minimal safe environment and that server's configured assignments.
+A managed stdio request fails at the 60-second deadline without stopping a responsive server.
 The Claude help probe and sessions that do not select a server keep their existing environment inheritance.
 A process running as the same user may be able to read a server process's environment.
-Orderly close confirms that the managed server exited. After a hard daemon crash, a server that ignores stdin EOF may survive; the orphan registry reports survivors and does not signal saved PIDs.
+A successful orderly close confirms that the managed server exited. Fleet returns an error if it cannot confirm exit.
+After a hard daemon crash, a server that ignores stdin EOF may survive; the orphan registry reports survivors and does not signal saved PIDs.
 For Codex and ACP, the actor appends managed specs to plugin MCP specs at open and at the next-turn boundary. Stdio values
 reach the child environment, while HTTP `none`, bearer and other static headers
 are sent directly to the configured URL. An unset or unreadable slot, or a

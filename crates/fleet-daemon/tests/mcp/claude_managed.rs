@@ -197,8 +197,10 @@ async fn claude_lists_and_calls_admitted_stdio() {
     rig.stdio("stdio", true).await;
     let (session, cwd) = rig.open("first", &[NAME]).await;
     rig.turn(session, "check").await;
-    assert_eq!(observed(&cwd, "launch")["registered"].as_bool(), Some(true));
-    assert_eq!(observed(&cwd, "launch")["result"].as_bool(), Some(true));
+    let launch = observed(&cwd, "launch");
+    for field in ["registered", "result", "initialized_ack"] {
+        assert_eq!(launch[field].as_bool(), Some(true), "{field}");
+    }
     assert_eq!(observed(&cwd, "child")["ambient"].as_bool(), Some(false));
 }
 
@@ -245,7 +247,7 @@ async fn claude_admissions_isolate_and_close_stdio() {
     rig.kernel.sessions.stop(first).await.unwrap();
     assert!(
         !running(first_pid),
-        "session close returned before managed stdio was reaped"
+        "A successful session close confirms managed stdio exit."
     );
     assert!(first_dir.join("peer-closed").is_file());
     assert!(!first_dir.join("closed-call").exists() && running(second_pid));
