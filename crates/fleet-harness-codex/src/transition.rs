@@ -37,6 +37,7 @@ use std::path::{Path, PathBuf};
 
 use compact_str::CompactString;
 use serde_json::{Value, json};
+use uuid::Uuid;
 
 /// Key under `NativeRef.extra` that records the plugin fingerprint a thread
 /// was started with.
@@ -60,8 +61,8 @@ const STREAMING_SLACK: u64 = 4;
 const MAX_LINE_BYTES: usize = 32 * 1024 * 1024;
 /// Rollouts bigger than this are refused without reading.
 const MAX_ROLLOUT_FILE_BYTES: u64 = 1024 * 1024 * 1024;
-/// Most directory entries examined while looking for a rollout.
-const MAX_SCANNED_ENTRIES: usize = 50_000;
+/// Maximum number of directory entries to check in each history root.
+pub(crate) const MAX_SCANNED_ENTRIES: usize = 50_000;
 /// Start of a rollout file name, and the length of the timestamp after it.
 const ROLLOUT_PREFIX: &str = "rollout-";
 const ROLLOUT_STAMP_LEN: usize = "2026-11-02T10-00-00".len();
@@ -298,9 +299,9 @@ fn seed_from_reader_limited<R: BufRead>(mut reader: R, max_bytes: u64) -> Result
 }
 
 /// Reads the rollout at `path` (see [`seed_from_reader`]).
-pub(crate) fn read_seed(path: &Path) -> Result<Seed, SeedError> {
-    let file = std::fs::File::open(path)?;
-    let size = file.metadata()?.len();
+pub(crate) fn read_seed(home: &Path, path: &Path) -> Result<Seed, SeedError> {
+    let relative = path.strip_prefix(home).map_err(io::Error::other)?;
+    let (file, size) = open_rollout(&home.canonicalize()?.join(relative))?;
     if size > MAX_ROLLOUT_FILE_BYTES {
         return Err(SeedError::TooLarge {
             size,
@@ -310,33 +311,110 @@ pub(crate) fn read_seed(path: &Path) -> Result<Seed, SeedError> {
     seed_from_reader(BufReader::with_capacity(256 * 1024, file))
 }
 
-/// Finds the rollout of `thread_id` under `codex_home` (`sessions/Y/M/D/` and
-/// `archived_sessions/`), newest directories first. Bounded: at most
-/// [`MAX_SCANNED_ENTRIES`] entries are looked at.
-pub(crate) fn find_rollout(codex_home: &Path, thread_id: &str) -> Option<PathBuf> {
-    if thread_id.is_empty() || thread_id.contains(['/', '\\']) {
+#[cfg(unix)]
+fn open_rollout(path: &Path) -> io::Result<(std::fs::File, u64)> {
+    use rustix::fs::{Mode, OFlags, openat};
+    let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+    let dir = fleet_core::attachment::paths::open_directory(parent)?;
+    let flags = OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOCTTY;
+    let file = std::fs::File::from(openat(&dir, name, flags | OFlags::RDONLY, Mode::empty())?);
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok((file, metadata.len()))
+}
+
+#[cfg(not(unix))]
+fn open_rollout(_path: &Path) -> io::Result<(std::fs::File, u64)> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum RolloutLookup {
+    Found(PathBuf),
+    NotFound,
+    LimitReached(&'static str),
+    Unreadable(&'static str),
+    InvalidId,
+}
+
+fn exact_rollout(
+    home: &Path,
+    id: Uuid,
+    suffix: &str,
+    mut metadata: impl FnMut(&Path) -> io::Result<std::fs::Metadata>,
+) -> Option<PathBuf> {
+    if id.get_version_num() != 7 || id.get_variant() != uuid::Variant::RFC4122 {
         return None;
     }
+    let (seconds, _) = id.get_timestamp()?.to_unix();
+    let timestamp = jiff::Timestamp::from_second(seconds.try_into().ok()?).ok()?;
+    let local = timestamp.to_zoned(jiff::tz::TimeZone::system());
+    let stamp = local.strftime("%Y-%m-%dT%H-%M-%S");
+    let name = format!("{ROLLOUT_PREFIX}{stamp}{suffix}");
+    let day = Path::new("sessions").join(local.strftime("%Y/%m/%d").to_string());
+    [day.as_path(), Path::new("archived_sessions")]
+        .into_iter()
+        .find_map(|dir| {
+            let mut path = home.to_path_buf();
+            for part in dir {
+                path.push(part);
+                if !metadata(&path).is_ok_and(|meta| meta.is_dir()) {
+                    return None;
+                }
+            }
+            path.push(&name);
+            metadata(&path).ok()?.is_file().then_some(path)
+        })
+}
+
+/// Check exact paths before the bounded search.
+pub(crate) fn find_rollout(codex_home: &Path, thread_id: &str, budget: usize) -> RolloutLookup {
+    let id = match thread_id.parse::<Uuid>() {
+        Ok(id) if id.hyphenated().to_string() == thread_id => id,
+        _ => return RolloutLookup::InvalidId,
+    };
     // `rollout-<YYYY-MM-DDTHH-MM-SS>-<thread id>.jsonl`: matching the whole
     // shape keeps an id that is the tail of another id from matching.
-    let suffix = format!("-{thread_id}.jsonl");
+    let suffix = format!("-{id}.jsonl");
+    let metadata = |path: &Path| std::fs::symlink_metadata(path);
+    if let Some(path) = exact_rollout(codex_home, id, &suffix, metadata) {
+        return RolloutLookup::Found(path);
+    }
     let expected_len = ROLLOUT_PREFIX.len() + ROLLOUT_STAMP_LEN + suffix.len();
-    let mut scanned = 0usize;
-    for root in ["sessions", "archived_sessions"] {
+    let mut limited = None;
+    let mut unreadable = None;
+    'roots: for root in ["sessions", "archived_sessions"] {
         let mut stack = vec![(codex_home.join(root), 0u8)];
+        let mut remaining = budget;
         while let Some((dir, depth)) = stack.pop() {
-            let Ok(entries) = std::fs::read_dir(&dir) else {
+            if std::fs::symlink_metadata(&dir).is_ok_and(|meta| meta.is_symlink()) {
+                continue;
+            }
+            let Ok(entries) = std::fs::read_dir(&dir).inspect_err(|err| {
+                if depth != 0 || err.kind() != io::ErrorKind::NotFound {
+                    unreadable.get_or_insert(root);
+                }
+            }) else {
                 continue;
             };
             let mut subdirs = Vec::new();
-            for entry in entries.flatten() {
-                scanned += 1;
-                if scanned > MAX_SCANNED_ENTRIES {
-                    return None;
+            for entry in entries {
+                if remaining == 0 {
+                    limited.get_or_insert(root);
+                    continue 'roots;
                 }
+                remaining -= 1;
+                let Ok(entry) = entry else {
+                    unreadable.get_or_insert(root);
+                    continue;
+                };
                 let name = entry.file_name();
                 let Some(name) = name.to_str() else { continue };
                 let Ok(kind) = entry.file_type() else {
+                    unreadable.get_or_insert(root);
                     continue;
                 };
                 if kind.is_file() {
@@ -344,7 +422,7 @@ pub(crate) fn find_rollout(codex_home: &Path, thread_id: &str) -> Option<PathBuf
                         && name.starts_with(ROLLOUT_PREFIX)
                         && name.ends_with(&suffix)
                     {
-                        return Some(entry.path());
+                        return RolloutLookup::Found(entry.path());
                     }
                 } else if kind.is_dir() && depth < 4 {
                     subdirs.push(entry.path());
@@ -355,7 +433,10 @@ pub(crate) fn find_rollout(codex_home: &Path, thread_id: &str) -> Option<PathBuf
             stack.extend(subdirs.into_iter().map(|d| (d, depth + 1)));
         }
     }
-    None
+    limited
+        .map(RolloutLookup::LimitReached)
+        .or_else(|| unreadable.map(RolloutLookup::Unreadable))
+        .unwrap_or(RolloutLookup::NotFound)
 }
 
 /// Splits `items` into `thread/inject_items` batches bounded by count and

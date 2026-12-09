@@ -2374,14 +2374,17 @@ dependencies = [
  "fleet-proc",
  "fleet-test-tempdir",
  "futures",
+ "jiff",
  "parking_lot 0.13.0",
  "pretty_assertions",
+ "rustix",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
  "tracing",
+ "uuid",
 ]
 
 [[package]]

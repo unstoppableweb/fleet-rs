@@ -516,10 +516,8 @@ async fn retrying_an_unknown_restart_continuation_keeps_its_turn_and_does_not_di
     kernel.shutdown().await;
 }
 
-// A guarded send (a scheduled send an agent made) to an interrupted session
-// that is refused because its creator was narrowed, whether after admission
-// (no harness opened) or by the actor right before the turn (harness opened),
-// leaves the interruption record: the session stays in recovery.
+// If the daemon refuses an agent's scheduled send on authority grounds before
+// opening the harness, it keeps the session's interruption record.
 #[tokio::test]
 async fn a_guarded_send_refused_after_admission_keeps_the_interruption() {
     for refuse_at in [1, 2] {
@@ -551,7 +549,6 @@ async fn refused_guarded_send_keeps_the_interruption(refuse_at: usize) {
         .interrupted
         .unwrap();
 
-    // Passes before the harness would open, refuses after admission.
     let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let refused = kernel
         .sessions
@@ -575,13 +572,7 @@ async fn refused_guarded_send_keeps_the_interruption(refuse_at: usize) {
         [row.id],
         "the interruption record survives (refused at check {refuse_at})"
     );
-    if refuse_at == 1 {
-        // Refused after admission: no harness was opened.
-        assert!(!kernel.sessions.is_live(row.id));
-    } else {
-        // Refused inside the opened actor: it retains the record in memory.
-        assert!(kernel.sessions.is_live(row.id));
-    }
+    assert!(!kernel.sessions.is_live(row.id));
     let in_memory = kernel.sessions.get(row.id).await.unwrap();
     assert_eq!(in_memory.interrupted.as_deref(), Some(&*interruption));
     let stored = kernel

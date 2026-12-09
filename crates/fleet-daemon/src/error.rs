@@ -11,6 +11,8 @@ pub(crate) enum UnsentCause {
     Superseded,
     AutomaticResumeDisabled,
     AntigravityLaunchDisabled,
+    WakeOpenRefused,
+    OpeningInProgress,
     StartupEffortRefused,
     WaitExpiryCheck,
     /// A running turn refused a scheduled send that does not steer.
