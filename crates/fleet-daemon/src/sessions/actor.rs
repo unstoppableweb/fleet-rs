@@ -4868,6 +4868,8 @@ impl Actor {
     /// caller to park and resume the session; every other problem is reported
     /// as a notice and the turn goes ahead with what the harness has.
     async fn settle_plugins(&mut self) -> Result<(), CallError> {
+        const MANAGED_RESTART: &str =
+            "Restart the Claude session to apply this managed MCP selection.";
         let desired = self.live.plugins.desired.load(Ordering::Acquire);
         if desired == self.live.plugins.applied.load(Ordering::Acquire) {
             return Ok(());
@@ -4875,7 +4877,8 @@ impl Actor {
         let current_routes = self.admitted.as_ref().map_or(&[][..], Admitted::mcp_routes);
         let prepared =
             super::plugins::prepare(&self.env, &self.live, &self.caps, current_routes).await;
-        let (generation, set, notices, route_guards, auth_changed) = match prepared {
+        let (generation, set, notices, route_guards, auth_changed, managed_changed) = match prepared
+        {
             super::plugins::Prepared::Current { generation } => {
                 let fingerprint = self.live.plugins.fingerprint.lock().clone();
                 super::plugins::mark_applied(&self.live, generation, fingerprint);
@@ -4894,6 +4897,8 @@ impl Actor {
                     let fingerprint = self.live.plugins.fingerprint.lock().clone();
                     super::plugins::mark_applied(&self.live, generation, fingerprint);
                     self.announce_plugins();
+                } else if self.live.row.lock().harness.kind == HarnessKind::Claude {
+                    return Err(crate::error::ServiceError::conflict(MANAGED_RESTART).into());
                 }
                 return Ok(());
             }
@@ -4903,7 +4908,15 @@ impl Actor {
                 notices,
                 route_guards,
                 auth_changed,
-            } => (generation, set, notices, route_guards, auth_changed),
+                managed_changed,
+            } => (
+                generation,
+                set,
+                notices,
+                route_guards,
+                auth_changed,
+                managed_changed,
+            ),
         };
         for notice in notices {
             self.emitter.emit(EventKind::Notice { notice });
@@ -4911,7 +4924,9 @@ impl Actor {
         let fingerprint = set.fingerprint.clone();
         let roots = set.roots.len();
         let handle = Arc::clone(&self.live.handle);
-        let applied = if auth_changed {
+        let applied = if managed_changed {
+            Err(HarnessError::Unsupported(MANAGED_RESTART))
+        } else if auth_changed {
             // A new OAuth sign-in can represent a different account and may
             // invalidate the upstream MCP session-id. Rebuild the harness
             // process even when it supports live plugin changes.
@@ -4947,6 +4962,8 @@ impl Actor {
                     && self.live.handle.parkable();
                 if can_restart {
                     Err(CallError::Reopen)
+                } else if managed_changed {
+                    Err(crate::error::ServiceError::conflict(MANAGED_RESTART).into())
                 } else {
                     self.emitter.emit(EventKind::Notice {
                         notice: Notice {

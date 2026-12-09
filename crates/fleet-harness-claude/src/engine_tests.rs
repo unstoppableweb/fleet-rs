@@ -363,6 +363,7 @@ fn rig(opts: RigOptions) -> Rig {
             shared: Arc::clone(&shared),
             sink,
             tools: opts.tools,
+            managed: None,
             proc: if opts.unreaped {
                 Arc::new(UnreapedProcess)
             } else {

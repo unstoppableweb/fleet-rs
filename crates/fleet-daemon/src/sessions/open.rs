@@ -642,6 +642,17 @@ async fn open_session_inner(
     // Never fails the open: problems become notices and a pending selection.
     let plugins = env.plugins_for_open(&session, &caps).await;
     notices.extend(plugins.notices);
+    let managed_mcp = crate::mcp_servers::stdio::admit_stdio(
+        &env.deps.supervisor,
+        &session.cwd,
+        plugins.managed_stdio,
+        plugins.managed_env_names.as_deref().unwrap_or_default(),
+        &sink,
+        &mut notices,
+    );
+    if let Some(managed) = &managed_mcp {
+        admitted.attach(managed.cancel.clone().drop_guard());
+    }
     admitted.replace_mcp_routes(plugins.route_guards);
     admitted.attach(Arc::clone(&plugins.state.lease));
     let plugin_state = plugins.state;
@@ -708,6 +719,8 @@ async fn open_session_inner(
         },
         speed: session.speed,
         mcp_servers: plugins.mcp_servers,
+        managed_mcp,
+        managed_mcp_env_names: plugins.managed_env_names,
         // Read at every launch, so a change reaches the next process started
         // (new, resumed, restarted) and never one already running.
         setting_sources: (session.harness.kind == HarnessKind::Claude)

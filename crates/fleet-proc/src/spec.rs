@@ -196,6 +196,7 @@ pub struct SpawnSpec {
     pub(crate) env: EnvPolicy,
     pub(crate) stdin: StdioMode,
     pub(crate) stdout: StdioMode,
+    pub(crate) stderr: StdioMode,
     pub(crate) label: Option<String>,
     pub(crate) priority: Priority,
     pub(crate) stderr_tail_bytes: Option<usize>,
@@ -212,6 +213,7 @@ impl SpawnSpec {
             env: EnvPolicy::default(),
             stdin: StdioMode::Piped,
             stdout: StdioMode::Piped,
+            stderr: StdioMode::Piped,
             label: None,
             priority: Priority::Normal,
             stderr_tail_bytes: None,
@@ -282,6 +284,13 @@ impl SpawnSpec {
     #[must_use]
     pub fn stdout(mut self, mode: StdioMode) -> Self {
         self.stdout = mode;
+        self
+    }
+
+    /// Wire stderr (default [`StdioMode::Piped`]).
+    #[must_use]
+    pub fn stderr(mut self, mode: StdioMode) -> Self {
+        self.stderr = mode;
         self
     }
 

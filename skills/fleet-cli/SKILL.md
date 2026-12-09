@@ -1792,12 +1792,11 @@ Both operations use the server's current revision, and neither echoes the
 value. Use `fleet project plugins <p> --enable-mcp NAME` to make a server a
 default for new sessions, or `fleet session plugins <ses> --enable-mcp NAME`
 for one session; `--disable-mcp NAME` switches it off. `fleet session new
---mcp-server NAME` repeats to override the project defaults. Managed stdio
-environment values and static HTTP headers are injected into the harness at
-open and at the next-turn boundary. Signed-in OAuth servers are routed through
-fleet's loopback auth proxy, which holds and refreshes their tokens; signed-out
-servers are skipped with a session notice. `mcp-server rm` reports project
-defaults and session usage before it removes the server.
+--mcp-server NAME` repeats to override the project defaults. Fleet starts managed stdio servers for Claude. Claude uses them through the SDK channel.
+Claude sessions do not use managed HTTP MCP servers. Fleet keeps those servers selected.
+For Codex and ACP, Fleet applies managed configuration at open and at a turn boundary.
+For supported harnesses, Fleet routes signed-in OAuth servers through its auth proxy. Fleet skips signed-out servers with a session notice.
+`mcp-server rm` reports project defaults and session usage before it removes the server.
 
 ## Canopy account
 
