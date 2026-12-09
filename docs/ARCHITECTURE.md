@@ -19,10 +19,10 @@ Code, ACP, Claude stream-json, Codex app-server, account-proxy routing).
 ## 1. Process topology
 
 ```
- ┌─────────────┐  ┌────────────┐  ┌──────────────┐  ┌────────────────────┐
- │ fleet-gui   │  │ fleet CLI  │  │ fleet mcp    │  │ external MCP client│
- │ (GPUI)      │  │            │  │ (stdio MCP)  │  │ (HTTP MCP)         │
- └──────┬──────┘  └─────┬──────┘  └──────┬───────┘  └─────────┬──────────┘
+ ┌─────────────┐ ┌────────────┐ ┌─────────────────┐ ┌────────────────────┐
+ │ fleet-gui   │ │ fleet CLI  │ │ fleet serve mcp │ │ external MCP client│
+ │ (GPUI)      │ │            │ │ (stdio MCP)     │ │ (HTTP MCP)         │
+ └──────┬──────┘ └──────┬─────┘ └────────┬────────┘ └─────────┬──────────┘
         │  fleet-protocol frames over UDS / named pipe          │ HTTP (loopback, bearer)
         └───────────────┬───────────────────┘                   │
                  ┌──────▼──────────────────────────────────────▼────────┐
@@ -96,7 +96,7 @@ Code, ACP, Claude stream-json, Codex app-server, account-proxy routing).
 | `fleet-daemon` | lib | The kernel: services wiring, request dispatch, event bus, session manager, delegation broker, admission control. |
 | `fleet-client` | lib | Rust client for the daemon: discovery, auth, requests, resumable subscriptions. Used by GUI, CLI, stdio MCP. |
 | `fleetd` | bin | Daemon entrypoint (thin over `fleet-daemon`), plus the Remote Control host supervisor and the `HostEnv` adapter that joins `fleet-remote` to `fleet-daemon`'s remote state. |
-| `fleet` | bin | CLI (`fleet status`, `fleet project …`, `fleet wt …`, `fleet session …`, `fleet mcp-server …`, `fleet mcp`, `fleet bench`). |
+| `fleet` | bin | CLI (`fleet status`, `fleet project …`, `fleet wt …`, `fleet session …`, `fleet mcp-server …`, `fleet serve mcp`, `fleet bench`). |
 | `fleet-gui` | bin | GPUI desktop app (only crate that depends on GPUI). |
 
 Dependency rule: `fleet-core` ← everything. `fleet-oauth` depends only on
@@ -10482,7 +10482,7 @@ each `from plugin <plugin>`. They have no managed-catalog revision or secret
 slots and cannot be edited, signed into or toggled through `fleet mcp-server`;
 `plugin-` is reserved so the two catalogs cannot collide.
 
-The CLI group is `fleet mcp-server`, distinct from `fleet mcp` (which serves
+The CLI group is `fleet mcp-server`, distinct from `fleet serve mcp` (which serves
 fleet's own MCP tools). It ships `list`, `show`, `add`, `edit`, `rm`,
 `secret set|rm`, `login`, `logout` and `status`, all with `--json`; `rm`
 reports project defaults and session usage before removing the server. `login`
@@ -11248,7 +11248,7 @@ controller code over the stub relay.
   one session, and prints each as a line naming the list and the command that
   reads it again (`#42 catalog changed: plugins (read it again: fleet plugin
   list)`); `--json` prints the envelope as is.
-- **stdio MCP** (`fleet mcp`): rmcp server bridging to the daemon via
+- **stdio MCP** (`fleet serve mcp`): rmcp server bridging to the daemon via
   `fleet-client`; exposes the fleet management tool surface (projects,
   worktrees, sessions, prompts, approvals, delegation, and the two import
   tools `fleet_import_scan` / `fleet_import_apply`) to any MCP host. It does
@@ -11266,7 +11266,7 @@ controller code over the stub relay.
   additively in `daemon.json` and `daemon_status`. If the endpoint cannot start
   (port taken, token unwritable) the daemon logs an error, reports it as
   `daemon_status.mcp_http.error` (shown by `fleet status`) and keeps running; a
-  non-loopback `addr` is still a fatal config error. `fleet mcp --http` runs
+  non-loopback `addr` is still a fatal config error. `fleet serve mcp --http` runs
   the same server standalone, with a per-process token file
   (`run/mcp-cli-<pid>.token`, or `--token-file`) that is removed when it exits
   (Ctrl-C/SIGTERM). MCP tools that wait (`fleet_session_wait`, `send`/`approve`
@@ -11726,7 +11726,7 @@ harnesses, retaining separate processes for global allocators, subscribers,
 caches and process drills. fleetd retains its binary harness because it covers
 private configuration/build-guard internals. The agent test loop selects
 `--lib --bins --tests`; CI still runs doctests. CLI stdio contracts exercise
-`fleet mcp` via Cargo's binary path, without a separately built example fixture.
+`fleet serve mcp` via Cargo's binary path, without a separately built example fixture.
 
 ## 13. Platforms
 

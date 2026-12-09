@@ -475,7 +475,7 @@ fn the_code_scanner_flags_unknown_commands() {
     let tree = vec![
         cmd(
             &[],
-            vec![sub("session", &[]), sub("tabs", &[]), sub("mcp", &[])],
+            vec![sub("session", &[]), sub("tabs", &[]), sub("serve", &[])],
             false,
         ),
         cmd(
@@ -487,7 +487,8 @@ fn the_code_scanner_flags_unknown_commands() {
         cmd(&["session", "new"], vec![], false),
         cmd(&["tabs"], vec![sub("move", &[])], true),
         cmd(&["tabs", "move"], vec![], false),
-        cmd(&["mcp"], vec![], false),
+        cmd(&["serve"], vec![sub("mcp", &[])], false),
+        cmd(&["serve", "mcp"], vec![], false),
     ];
     let check = |line: &str| {
         let words: Vec<&str> = line.split_whitespace().collect();
@@ -500,8 +501,9 @@ fn the_code_scanner_flags_unknown_commands() {
         None,
         "positional after a group that takes them"
     );
-    assert_eq!(check("mcp --http"), None);
-    assert_eq!(check("--home DIR mcp"), None);
+    assert_eq!(check("serve mcp --http"), None);
+    assert_eq!(check("--home DIR serve mcp"), None);
+    assert_eq!(check("mcp --http"), Some("fleet mcp".to_owned()));
     assert_eq!(
         check("session stop <ses>"),
         Some("fleet session stop".to_owned())

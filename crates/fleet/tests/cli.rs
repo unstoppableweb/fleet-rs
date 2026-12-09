@@ -3076,7 +3076,7 @@ async fn session_send_priority_conflict_is_discoverable_without_a_notice() {
     assert_eq!(result["turn"], turn.to_string());
 
     run_with_contract_daemon(
-        &["mcp"],
+        &["serve", "mcp"],
         fleet_protocol::Manifest::current(),
         [(send.clone(), refused), (send, accepted)],
         async |mut command| {
@@ -3252,7 +3252,7 @@ async fn session_show_dispatch_recovery_status_is_a_client_contract() {
         assert!(child.wait().await.unwrap().success());
     };
     run_with_contract_daemon(
-        &["mcp"],
+        &["serve", "mcp"],
         fleet_protocol::Manifest::current(),
         replies(),
         run_mcp,
@@ -4541,7 +4541,7 @@ fn mcp_stdio_serves_the_fleet_tools_and_keeps_stdout_clean() {
     use std::io::Write as _;
     let fleet = Fleet::new();
     let mut child = fleet
-        .cmd(&["mcp"])
+        .cmd(&["serve", "mcp"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
@@ -4608,7 +4608,7 @@ fn mcp_http_prints_the_url_and_a_private_token_file() {
 
     let fleet = Fleet::new();
     let mut child = fleet
-        .cmd(&["--json", "mcp", "--http"])
+        .cmd(&["--json", "serve", "mcp", "--http"])
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .spawn()
@@ -4677,18 +4677,31 @@ fn mcp_http_prints_the_url_and_a_private_token_file() {
 }
 
 #[test]
-fn mcp_help_documents_how_to_register_it() {
-    let fleet = Fleet::new();
-    let help = fleet.ok(&["mcp", "--help"]);
+fn serve_mcp_help_documents_registration_and_replaces_old_command() {
+    let output = Command::new(env!("CARGO_BIN_EXE_fleet"))
+        .args(["serve", "mcp", "--help"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let help = String::from_utf8(output.stdout).unwrap();
     for needle in [
-        "claude mcp add fleet -- fleet mcp",
+        "claude mcp add fleet -- fleet serve mcp",
         "claude_desktop_config.json",
+        r#""args": ["serve", "mcp"]"#,
         "[mcp_servers.fleet]",
+        r#"args = ["serve", "mcp"]"#,
         "--http",
         "mcp.token",
     ] {
         assert!(help.contains(needle), "help lacks {needle:?}:\n{help}");
     }
+    let old = Command::new(env!("CARGO_BIN_EXE_fleet"))
+        .args(["mcp", "--help"])
+        .output()
+        .unwrap();
+    assert_eq!(old.status.code(), Some(2), "{old:?}");
+    let stderr = String::from_utf8(old.stderr).unwrap();
+    assert!(stderr.contains("unrecognized subcommand 'mcp'"), "{stderr}");
 }
 
 #[test]
@@ -7332,7 +7345,7 @@ fn a_panicking_cli_test_reaps_its_daemon_even_without_discovery() {
     // A long-lived CLI can itself spawn a daemon after a failed assertion.
     // Reap the spawner before the home guard scans for daemons.
     let mut spawner = fleet
-        .cmd(&["--json", "mcp", "--http"])
+        .cmd(&["--json", "serve", "mcp", "--http"])
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
