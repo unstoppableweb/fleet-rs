@@ -1215,7 +1215,7 @@ fn failed_turns_carry_message_and_retryability() {
 #[test]
 fn failed_completion_preserves_retryability_in_either_order() {
     let completion = json!({"method": "turn/completed", "params": {"threadId": "th-1", "turn": {
-        "id": "native-turn", "status": "failed", "durationMs": 42,
+        "id": "native-turn", "status": "failed",
         "error": {"message": "disconnected", "codexErrorInfo": {"responseStreamDisconnected": {"httpStatusCode": 502}}}
     }}});
     for early in [false, true] {

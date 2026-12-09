@@ -472,19 +472,12 @@ pub struct TurnInfo {
     /// Failure detail.
     #[serde(default)]
     pub error: Option<TurnError>,
-    #[serde(default, deserialize_with = "turn_duration_ms")]
-    pub(crate) duration_ms: Option<i64>,
     #[serde(
         default,
         rename = "items",
         deserialize_with = "unrepresented_turn_items"
     )]
     pub(crate) has_items: bool,
-}
-
-fn turn_duration_ms<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<i64>, D::Error> {
-    let raw = Box::<serde_json::value::RawValue>::deserialize(input)?;
-    Ok(raw.get().parse().ok())
 }
 
 fn unrepresented_turn_items<'de, D: serde::Deserializer<'de>>(input: D) -> Result<bool, D::Error> {
@@ -873,18 +866,26 @@ mod tests {
 
     #[test]
     fn responses_ignore_unknown_fields() {
+        use crate::protocol::notifications::{Notification, decode};
+
         let r: ThreadOpenResponse = serde_json::from_value(json!({
             "thread": {"id": "t1", "modelProvider": "openai", "brandNew": 1, "turns": []},
             "model": "m", "sandbox": {"type": "readOnly"}
         }))
         .unwrap();
         assert_eq!(r.thread.id, "t1");
-        let t: TurnStartResponse = serde_json::from_value(json!({
-            "turn": {"id": "u", "status": "weird", "items": [], "durationMs": "unavailable"}
-        }))
-        .unwrap();
+        let t: TurnStartResponse =
+            serde_json::from_value(json!({"turn": {"id": "u", "status": "weird", "items": []}}))
+                .unwrap();
         assert_eq!(t.turn.status, TurnStatus::Other);
-        assert_eq!(t.turn.duration_ms, None);
+
+        let params = format!(
+            r#"{{"turn":{{"id":"u","status":"failed","durationMs":"{}"}}}}"#,
+            "x".repeat(256 * 1024)
+        );
+        let raw = serde_json::from_str(&params).unwrap();
+        assert!(matches!(decode("turn/completed", Some(raw)).unwrap(),
+            Notification::TurnCompleted(turn) if turn.id == "u" && turn.status == TurnStatus::Failed));
     }
 
     #[test]

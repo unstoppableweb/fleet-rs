@@ -425,6 +425,17 @@ fn turn_completion(mut info: TurnInfo, buffered: bool) -> TurnCompletion {
     (info, name, status, stream_closed, retryable)
 }
 
+fn warn_failed_completion((info, code, status, stream_closed, _): &TurnCompletion) {
+    if info.status == TurnStatus::Failed {
+        tracing::warn!(
+            codex_error_info = code,
+            http_status = status,
+            stream_closed_before_response_completed = stream_closed,
+            "Codex turn failed."
+        );
+    }
+}
+
 pub(crate) struct Engine {
     shared: Arc<Shared>,
     norm: Normalizer,
@@ -1188,16 +1199,16 @@ impl Engine {
                 if echoed || self.reply_ids.contains_key(&fleet) {
                     self.replay_history_items(fleet, codex, out);
                 }
-                if self
+                if let Some(completion) = self
                     .take_unassigned(codex)
                     .and_then(UnassignedTurn::completion)
-                    .is_some()
                 {
                     self.ended_prompts.remove(&fleet);
                     let mut st = self.shared.lock();
                     st.unresolved_prompt_count = self.ended_prompts.len();
                     st.complete_turn_history &= !self.ended_native.insert(codex.to_owned());
                     drop(st);
+                    warn_failed_completion(&completion);
                     if self.take_history_identity(fleet, codex) {
                         self.confirm_history_closure(fleet);
                     } else {
@@ -1269,11 +1280,11 @@ impl Engine {
         completion: Option<TurnInfo>,
         out: &mut Vec<EventKind>,
     ) {
-        if let Some(turn) = self.unassigned_turn(native, out)
-            && turn.completion.is_none()
-        {
-            turn.started |= completion.is_none();
-            turn.completion = completion.map(|info| turn_completion(info, true));
+        if let Some(turn) = self.unassigned_turn(native, out) {
+            turn.started |= completion.is_none() && turn.completion.is_none();
+            if turn.completion.is_none() {
+                turn.completion = completion.map(|info| turn_completion(info, true));
+            }
         }
     }
 
@@ -1510,6 +1521,7 @@ impl Engine {
             } else {
                 self.remember_provisional_end(fleet, &info.id);
             }
+            warn_failed_completion(&turn_completion(info, false));
             return;
         }
         if self
@@ -1519,6 +1531,8 @@ impl Engine {
         {
             self.ended_system = None;
             st.complete_turn_history &= !self.ended_native.insert(info.id.clone());
+            drop(st);
+            warn_failed_completion(&turn_completion(info, false));
             return;
         }
         if self.ended_native.contains(&info.id) {
@@ -1549,7 +1563,7 @@ impl Engine {
     }
 
     fn finish_native_turn(&mut self, completion: &TurnCompletion, out: &mut Vec<EventKind>) {
-        let (ref info, code, status, stream_closed, retryable) = *completion;
+        let (ref info, _, _, _, retryable) = *completion;
         // Offered before `TurnEnded`, so the daemon knows of the plan by the
         // time anyone hears the turn ended (a waiting client reads it then);
         // the daemon publishes it after the turn's end, for older clients.
@@ -1561,13 +1575,7 @@ impl Engine {
             TurnStatus::Completed => TurnOutcome::Completed,
             TurnStatus::Interrupted => TurnOutcome::Interrupted,
             TurnStatus::Failed => {
-                tracing::warn!(
-                    codex_error_info = code,
-                    http_status = status,
-                    turn_duration_ms = info.duration_ms,
-                    stream_closed_before_response_completed = stream_closed,
-                    "Codex turn failed."
-                );
+                warn_failed_completion(completion);
                 let message = match &info.error {
                     Some(error) => error.display(),
                     None => "turn failed".to_owned(),
