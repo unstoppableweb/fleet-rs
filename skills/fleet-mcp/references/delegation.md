@@ -210,13 +210,20 @@ you, final: only a user can reopen it (`fleet session resume`). A
 queued delegate (waiting for a slot or a live session) is cancelled. Its result so far
 stays readable.
 
-`fleet_send_message`: `to`* (aliases `session`, `target`), `message`*. For peers; to hand
-work to a subordinate use `fleet_delegate`. Returns a receipt, never the reply.
-`delivery`: `started_turn`, `steered`, `queued` (behind its current turn) or
-`held_until_next_turn` (the recipient is parked and is not woken). The turn your message
-starts on a top-level session carries your message (with any other agents' messages queued
-for it), but none of the delegate reports held for that session: they wait for its person's
-next turn.
+`fleet_send_message`: `to`* (aliases `session`, `target`), `message`*, `wake` (default
+`true`). For peers; to hand work to a subordinate use `fleet_delegate`. Returns a receipt,
+never the reply. `delivery`: `started_turn`, `steered`, `queued` (behind its current turn)
+or `held_until_next_turn`. A peer message wakes an eligible parked top-level session by default.
+With `wake: false`, or when the recipient is a parked delegate, the tool holds the message
+for the recipient’s next turn. If a wake is in progress and the recipient still shows as
+parked, the tool holds the message and gives the reason in `note`. If the recipient shows as
+starting, the tool can return `queued` without a `note`. For a definite unsent refusal unrelated to
+policy, the tool can hold the message for an eligible parked recipient. The `note` gives the
+error code. The tool returns an error and holds nothing if the recipient is stopped, failed,
+or removed, if authority or launch policy blocks the request, or if the outcome is unknown.
+The turn your message starts on a top-level session carries your message (with any other
+agents' messages queued for it), but none of the delegate reports held for that session:
+they wait for its person's next turn.
 
 `fleet_sessions` (session version): `scope` (`project` default, `tree`, `children`),
 `title_contains`, `interrupted` (optional; `true` lists only sessions interrupted by a daemon

@@ -3350,7 +3350,7 @@ async fn a_refused_held_mail_never_reaches_the_transcript() {
         .call(
             fleet_harness::ToolCallCtx::default(),
             "fleet_send_message",
-            serde_json::json!({"to": peer.id, "message": "secret held mail"}),
+            serde_json::json!({"to": peer.id, "message": "secret held mail", "wake": false}),
         )
         .await;
     assert!(!out.is_error, "{}", out.text);

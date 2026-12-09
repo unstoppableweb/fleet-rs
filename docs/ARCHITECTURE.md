@@ -1623,14 +1623,11 @@ daemon restart without a persisted counter or deleted-child records.
     delivery inspection. That turn is built at the last moment
     (`prepare_turn`, once the session is known to take it), so the held
     reports lead *the person's* turn in their own block headed
-    `[delegate update]`, and no turn of their own starts ahead of it. A
-    resumed (idle) session does not get them as a turn of its own either: like
-    a parked top-level tab it is not acted on behind the user's back. Held
-    reports do not pin the tab (they survive parking and lead the person's
-    turn either way), so many reopened tabs with unread reports do not hold
-    their harnesses. The same holds for a parked tab that `resume_session`
-    starts without a turn: what it had queued is held for the person, not
-    delivered alone. A person's turn or a restart continuation takes a
+    `[delegate update]`, and no turn of their own starts ahead of it.
+    Resuming a tab by itself leaves held delegate reports for the person’s
+    next turn. Held reports do not pin the tab (they survive parking and lead
+    the person's turn either way), so many reopened tabs with unread reports
+    do not hold their harnesses. A person's turn or a restart continuation takes a
     top-level session's held reports: a peer's `fleet_send_message` to it
     runs with the message alone and leaves them for the person (a delegate has no person, so its
     parent's follow-up takes its own held reports).
@@ -5525,10 +5522,13 @@ live, first), then the least recently active; never one with a turn in
 flight or background work, or one that cannot resume (if only such tabs are
 left, the queue waits for a session to end or a person). An async question
 left unanswered does not count as blocked: its turn ends by itself. Its
-reports wait for its person's next turn, which resumes it: a report or an
-agent's message never resumes a person's tab, even when it was parked between
-being read as live and the turn being sent (`resume_and_start` refuses; the
-report or message is held for that turn). The starting slots (`max_starting`)
+reports wait for its person's next turn, which resumes it: a report never
+resumes a person's tab, even when it was parked between being read as live and
+the turn being sent (`resume_and_start` refuses; the report is held for that
+turn). An authorized explicit socket send or default peer wake can reopen a
+parked top-level session. Passive mail and held delegate reports wait for a
+turn on that tab. A peer message to a stopped session returns an error. The
+starting slots (`max_starting`)
 are a pool of the same kind with the same two lanes (and no eviction), so a
 person's start does not wait behind delegates admitted together; a start that
 waits out its deadline there is refused saying so, not with the live-session
@@ -8672,7 +8672,7 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
 | `fleet_delegates` | list my delegates + status |
 | `fleet_delegate_message` | follow-up / steer a delegate |
 | `fleet_delegate_stop` | stop a delegate; `scope: session` (default) or `tree` to also stop its descendants |
-| `fleet_send_message` | send a message to a peer session in my project (acceptance receipt); refused for a recipient with more autonomy than the sender, never wakes a parked session, rate limited per sender |
+| `fleet_send_message` | send a message to a peer session in my project (acceptance receipt); refused for a recipient with more autonomy than the sender, wakes a parked top-level session unless `wake: false` (then held for its next turn; a parked delegate is held too), rate limited per sender |
 | `fleet_sessions` | discover sessions in my project (scoped) |
 | `fleet_session_usage` | read durable token totals and paged turns for my session, project or delegation tree |
 | `fleet_get_base_branch` | read the caller's worktree tracked choice and resolved diff base |
@@ -8884,13 +8884,28 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   do widens it: `fleet_send_message` is refused when the recipient's
   `permission_mode` ranks above the sender's (a message makes the recipient
   act on its own authority, so a narrowed child could otherwise steer its
-  `full_access` parent), a message to a parked session is held for its next
-  turn instead of resuming it, each sender may send a burst of
-  `send_message_burst` (10) messages and then one per `send_message_interval`
-  (3 s; see "Limits"), and a named worktree for a delegate must be the parent's
-  own or one fleet created (never a checkout the user attached from their own
-  repository) and caps the delegate at `ask` when it differs from the
-  parent's (`new` is a fresh checkout nobody else uses, so it does not).
+  `full_access` parent). Fleet checks a new delegate child's sender authority
+  at admission and dispatch. For a peer wake or a guarded reopen of an existing
+  session, Fleet rechecks sender authority before opening the driver. Fleet also
+  checks sender authority at dispatch on those paths. A peer message wakes an
+  eligible parked top-level session by default. With `wake: false`, or when the
+  recipient is a parked delegate, the tool holds the message for the
+  recipient’s next turn. If a wake is in progress and the recipient still
+  shows as parked, the tool holds the message and gives the reason in `note`.
+  If the recipient shows as starting, the tool can return `queued` without a
+  `note`. For a definite unsent refusal unrelated to policy, the tool can
+  hold the message for an eligible parked recipient.
+  The `note` gives the error code. The tool returns an error and holds
+  nothing if the recipient is stopped, failed, or removed, if authority or
+  launch policy blocks the request, or if the outcome is unknown. Each
+  sender may send a burst of `send_message_burst` (10) messages and then one per
+  `send_message_interval` (3 s; see "Limits"). There is no per-recipient wake
+  rate: each wake by `fleet_send_message` is a cold start, bounded by the
+  per-sender rate limit and by live-session admission. A named worktree for a
+  delegate must be the parent's own or one fleet created (never a checkout the
+  user attached from their own repository) and caps the delegate at `ask` when
+  it differs from the parent's (`new` is a fresh checkout nobody else uses, so
+  it does not).
 - **Deep nesting** (Canopy parity and beyond): any delegate may itself
   delegate, on any harness, to a configurable depth (default 10, hard
   ceiling 32; Canopy: 1–10). Guardrails that keep deep trees bounded:
@@ -8956,9 +8971,8 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     Stopping the delegate can end it sooner; interrupt still applies to a running
     follow-up turn. Only Claude currently reports background tasks (§7); Codex
     and ACP keep their existing turn-end behavior.
-    A top-level session in this state (and one with a notice still to be
-    delivered as a turn of its own) is never evicted or idle-parked, since a
-    user's tab is not resumed behind the user's back; an explicit
+    The broker keeps a live top-level tab available while it has active
+    delegates or a completion notice still needs its own turn. An explicit
     `ParkSession` still works. Reports held for the person's next turn do not
     pin it (see "Missed delegate reports"). A **delegate** waiting only on
     delegates is not pinned at all: it is an idle session like any other, evicted
