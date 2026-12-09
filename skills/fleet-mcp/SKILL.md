@@ -838,8 +838,7 @@ Claude may consume guidance at its next tool boundary or in its next turn. A sen
 If it already has a blocking approval, `wait` returns `awaiting_approval`
 with the existing requests promptly; steering does not grant them.
 An older daemon refuses either new option with `Unsupported`; restart fleetd.
-A guarded send that needs a plugin/model restart returns `Conflict`; explicitly
-resume/restart first. Omitting both options preserves the existing behavior.
+When a pending plugin, model, or effort change requires a restart, Fleet parks and resumes the idle session before sending. A send that matched `idle` keeps that match across the park it starts.
 
 ## Scheduled sends
 

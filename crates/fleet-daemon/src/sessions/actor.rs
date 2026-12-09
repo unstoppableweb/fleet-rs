@@ -3374,7 +3374,10 @@ impl Actor {
                     if scheduled && !matches!(failed.error, CallError::Busy(_) | CallError::Reopen)
                     {
                         failed.delivery_error(self.id).into()
-                    } else if continuation && failed.outcome != StartOutcome::Ambiguous {
+                    } else if continuation
+                        && failed.outcome != StartOutcome::Ambiguous
+                        && !matches!(failed.error, CallError::Reopen)
+                    {
                         failed.error.into_service(self.id).not_sent().into()
                     } else {
                         CallError::from(failed)

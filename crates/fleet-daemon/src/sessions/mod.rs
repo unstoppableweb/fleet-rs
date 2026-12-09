@@ -1019,6 +1019,7 @@ impl SessionManager {
                     wait_until: Some(tokio::time::Instant::now() + SCHEDULED_RACE_WAIT),
                     scheduled: true,
                     explicit: false,
+                    restarted_idle: false,
                     interactive_person: false,
                     hand_off: false,
                     handoff_deferred: false,
