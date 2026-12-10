@@ -8,9 +8,14 @@ use fleet_core::{
     event::{EventKind, TurnInput},
     mcp_servers::{McpAuth, McpServerConfig, McpServerSource, McpServerTransport, SecretSlot},
     model::{HarnessKind, HarnessRef, SessionState},
-    plugins::PluginPatch,
+    plugins::{PluginPatch, PluginSource, SkillRef},
 };
-use fleet_daemon::{DaemonConfig, DriverRegistry, Kernel, Paths, bus::Delivery, ctx::RequestCtx};
+use fleet_daemon::{
+    DaemonConfig, DriverRegistry, Kernel, Paths,
+    bus::{Delivery, Subscription},
+    ctx::RequestCtx,
+    plugins::SelectionChange,
+};
 use fleet_harness_claude::{ClaudeConfig, ClaudeDriver};
 use fleet_proc::Supervisor;
 use fleet_protocol::{
@@ -29,6 +34,9 @@ const DEST: &str = "FLEET_TEST_MCP_VALUE";
 const STDIO_NOTICE: &str = "The managed stdio MCP server is unavailable.";
 const HTTP_NOTICE: &str = "Claude sessions do not use managed HTTP MCP servers.";
 const PENDING_CODE: &str = "managed_mcp_selection_pending";
+const PLUGIN: &str = "fleet-codeword";
+const RESTART: &str =
+    "Restart this Claude session to apply the configuration change before sending again.";
 
 struct Rig {
     kernel: Arc<Kernel>,
@@ -119,6 +127,15 @@ impl Rig {
     }
 
     async fn open(&self, dir: &str, names: &[&str]) -> (SessionId, PathBuf) {
+        self.open_with_plugins(dir, names, &[]).await
+    }
+
+    async fn open_with_plugins(
+        &self,
+        dir: &str,
+        names: &[&str],
+        plugins: &[&str],
+    ) -> (SessionId, PathBuf) {
         let cwd = self.root.path().join(dir);
         std::fs::create_dir(&cwd).unwrap();
         let session = self
@@ -131,7 +148,7 @@ impl Rig {
                     harness: HarnessRef::new(HarnessKind::Claude),
                     cwd: Some(cwd.clone()),
                     mcp_servers: Some(names.iter().map(|name| (*name).into()).collect()),
-                    plugins: Some(vec![]),
+                    plugins: Some(plugins.iter().map(|name| (*name).into()).collect()),
                     disabled_skills: vec![],
                     no_endpoint: true,
                     speed: None,
@@ -278,10 +295,23 @@ async fn start_background(rig: &Rig, session: SessionId) {
     .await;
 }
 
-#[tokio::test]
-async fn claude_accepts_send_with_unchanged_managed_selection_and_background_work() {
+fn pending_notices(sub: &mut Subscription, session: SessionId) -> usize {
     use futures::FutureExt as _;
 
+    let mut count = 0;
+    while let Some(Some(Delivery::Event(entry))) = sub.next().now_or_never() {
+        if let EventBody::Session { event, .. } = &*entry.body
+            && event.session == session
+            && matches!(&event.kind, EventKind::Notice { notice } if notice.code == PENDING_CODE)
+        {
+            count += 1;
+        }
+    }
+    count
+}
+
+#[tokio::test]
+async fn claude_accepts_send_with_unchanged_managed_selection_and_background_work() {
     let rig = Rig::new(false).await;
     rig.stdio("stdio", false).await;
     let (session, _) = rig.open("background", &[NAME]).await;
@@ -314,17 +344,135 @@ async fn claude_accepts_send_with_unchanged_managed_selection_and_background_wor
             assert_ne!(sessions.get(session).await.unwrap().background.len(), 0);
             assert!(sessions.plugins(session).await.unwrap().pending);
         }
-        let mut notices = 0;
-        while let Some(Some(Delivery::Event(entry))) = sub.next().now_or_never() {
-            if let EventBody::Session { event, .. } = &*entry.body
-                && event.session == session
-                && matches!(&event.kind, EventKind::Notice { notice } if notice.code == PENDING_CODE)
-            {
-                notices += 1;
-            }
-        }
-        assert_eq!(notices, 1);
+        assert_eq!(pending_notices(&mut sub, session), 1);
     }
+}
+
+async fn background_with_plugin(rig: &Rig) -> (SessionId, PathBuf) {
+    rig.kernel
+        .deps
+        .plugins
+        .add(PluginSource::Path {
+            path: PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../fleet-plugins/tests/fixtures/codeword/claude"),
+            root: None,
+        })
+        .await
+        .unwrap();
+    rig.stdio("stdio", false).await;
+    let (session, cwd) = rig
+        .open_with_plugins("background", &[NAME], &[PLUGIN])
+        .await;
+    start_background(rig, session).await;
+    assert_eq!(observed(&cwd, "launch")["native"], true);
+    (session, cwd)
+}
+
+async fn assert_restart_required(rig: &Rig, session: SessionId) {
+    let error = rig
+        .kernel
+        .sessions
+        .send_turn(&RequestCtx::internal(), session, TurnInput::text("after"))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, fleet_protocol::error::ErrorCode::Conflict);
+    assert_eq!(error.message, RESTART);
+}
+
+#[tokio::test]
+async fn claude_refuses_send_with_removed_plugin_mcp_when_restart_is_blocked() {
+    let rig = Rig::new(false).await;
+    let (session, _) = background_with_plugin(&rig).await;
+    rig.kernel
+        .sessions
+        .change_plugins(
+            session,
+            SelectionChange::Patch(PluginPatch {
+                disable: vec![PLUGIN.into()],
+                disable_mcp: vec![NAME.into()],
+                ..PluginPatch::default()
+            }),
+        )
+        .await
+        .unwrap();
+    assert_restart_required(&rig, session).await;
+}
+
+#[tokio::test]
+async fn claude_reloads_skills_while_managed_selection_is_pending() {
+    let rig = Rig::new(false).await;
+    let (session, cwd) = background_with_plugin(&rig).await;
+    let sessions = &rig.kernel.sessions;
+    for patch in [
+        PluginPatch {
+            disable_mcp: vec![NAME.into()],
+            ..PluginPatch::default()
+        },
+        PluginPatch {
+            disable_skills: vec![SkillRef::new(PLUGIN, "codeword-alpha")],
+            ..PluginPatch::default()
+        },
+    ] {
+        sessions
+            .change_plugins(session, SelectionChange::Patch(patch))
+            .await
+            .unwrap();
+        rig.turn(session, "after").await;
+    }
+    assert!(cwd.join("skill-disabled").is_file());
+    assert!(sessions.plugins(session).await.unwrap().pending);
+}
+
+#[tokio::test]
+async fn claude_reports_prepared_managed_generation_once() {
+    let rig = Rig::new(false).await;
+    rig.stdio("stdio", false).await;
+    let (session, _) = rig.open("background", &[NAME]).await;
+    start_background(&rig, session).await;
+    let sessions = &rig.kernel.sessions;
+    sessions
+        .change_plugins(
+            session,
+            SelectionChange::Patch(PluginPatch {
+                disable_mcp: vec![NAME.into()],
+                ..PluginPatch::default()
+            }),
+        )
+        .await
+        .unwrap();
+    let plugins = &rig.kernel.deps.plugins;
+    let mut record = plugins.session_selection(session).await.unwrap().unwrap();
+    record.generation += 1;
+    plugins
+        .put_session_selection(session, record)
+        .await
+        .unwrap();
+    let mut sub = rig
+        .kernel
+        .bus()
+        .subscribe(SubscriptionFilter::default(), None)
+        .unwrap();
+    rig.turn(session, "after").await;
+    sessions.plugins_catalog_changed(vec![session]).await;
+    rig.turn(session, "after").await;
+    assert_eq!(pending_notices(&mut sub, session), 1);
+}
+
+#[tokio::test]
+async fn claude_rejects_new_env_source_not_excluded_at_launch() {
+    let rig = Rig::new(false).await;
+    rig.stdio("stdio", false).await;
+    let (session, _) = rig.open("background", &[NAME]).await;
+    start_background(&rig, session).await;
+    let catalog = &rig.kernel.deps.mcp_servers;
+    let entry = catalog.get(&NAME.parse().unwrap()).await.unwrap();
+    let mut config = entry.config;
+    let McpServerTransport::Stdio { env, .. } = &mut config.transport else {
+        unreachable!();
+    };
+    env[0].1 = SecretSlot::Ref(SecretRef(format!("env:{SOURCE}").into()));
+    catalog.put(config, Some(entry.revision)).await.unwrap();
+    assert_restart_required(&rig, session).await;
 }
 
 #[tokio::test]

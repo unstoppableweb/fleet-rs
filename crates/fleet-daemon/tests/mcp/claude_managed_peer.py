@@ -103,6 +103,7 @@ def peer():
     servers = registration.get("sdkMcpServers", [])
     native = next((arg.split("=", 1)[1] for arg in sys.argv[1:] if arg.startswith("--mcp-config=")), "{}")
     config = json.loads(native)
+    plugin_roots = [Path(sys.argv[index + 1]) for index, arg in enumerate(sys.argv) if arg == "--plugin-dir"]
     references = re.findall(r"\$\{([^}]+)\}", json.dumps(config)) + ["FLEET_MCP_0_E0"]
     assigned = any(os.environ.get(key) == VALUE for key in references)
     ambient = subprocess.run(["bash", "-c", 'test "${' + SOURCE + '+present}" = present'], check=False).returncode == 0
@@ -133,6 +134,10 @@ def peer():
                 inner = (response.get("response") or {}).get("mcp_response") or {}
                 save(f"reply-{request_id}", error=(inner.get("error") or {}).get("message") or response.get("error"))
         if frame["type"] == "control_request":
+            if frame["request"]["subtype"] == "reload_plugins" and plugin_roots and not any(
+                (root / "skills/codeword-alpha/SKILL.md").is_file() for root in plugin_roots
+            ):
+                Path("skill-disabled").touch()
             send(type="control_response", response=dict(subtype="success", request_id=frame["request_id"], response={}))
         if frame["type"] != "user":
             continue

@@ -4938,6 +4938,8 @@ impl Actor {
     /// caller to park and resume the session. Claude refuses the turn when
     /// Fleet cannot determine which managed servers to exclude.
     async fn settle_plugins(&mut self) -> Result<(), CallError> {
+        const MCP_RESTART: &str =
+            "Restart this Claude session to apply the configuration change before sending again.";
         let desired = self.live.plugins.desired.load(Ordering::Acquire);
         if desired == self.live.plugins.applied.load(Ordering::Acquire) {
             return Ok(());
@@ -4945,7 +4947,8 @@ impl Actor {
         let prepared =
             super::plugins::prepare(&self.env, &self.live, &self.caps, self.admitted.as_ref())
                 .await;
-        let (generation, set, notices, route_guards, auth_changed) = match prepared {
+        let (generation, set, notices, route_guards, auth_changed, managed_pending) = match prepared
+        {
             super::plugins::Prepared::Current { generation } => {
                 let fingerprint = self.live.plugins.fingerprint.lock().clone();
                 super::plugins::mark_applied(&self.live, generation, fingerprint);
@@ -4968,31 +4971,20 @@ impl Actor {
                 return Ok(());
             }
             super::plugins::Prepared::ManagedRestart { known, notices } => {
-                self.reap_managed_stdio().await;
+                let reaped = self.reap_managed_stdio().await;
                 for notice in notices {
                     self.emitter.emit(EventKind::Notice { notice });
                 }
-                if !known {
-                    return Err(ServiceError::conflict(
-                        "Fleet could not determine the managed MCP selection for this Claude session.",
-                    )
-                    .into());
-                }
-                if self.managed_selection_notified != Some(desired) {
-                    self.managed_selection_notified = Some(desired);
-                    self.emitter.emit(EventKind::Notice {
-                        notice: Notice {
-                            severity: Severity::Info,
-                            code: "managed_mcp_selection_pending".into(),
-                            message: "This Claude session can continue with access to revoked managed MCP servers removed. \
-                                      Your new managed MCP selection takes effect when this session restarts."
-                                .into(),
-                            limit: None,
-                            compaction: None,
-                        },
-                    });
-                }
-                return Ok(());
+                return if known && reaped && self.can_restart_for_plugins() {
+                    Err(CallError::Reopen)
+                } else {
+                    let message = if known {
+                        MCP_RESTART
+                    } else {
+                        "Fleet could not determine the managed MCP selection for this Claude session."
+                    };
+                    Err(ServiceError::conflict(message).into())
+                };
             }
             super::plugins::Prepared::Switch {
                 generation,
@@ -5000,8 +4992,17 @@ impl Actor {
                 notices,
                 route_guards,
                 auth_changed,
-            } => (generation, set, notices, route_guards, auth_changed),
+                managed_pending,
+            } => (
+                generation,
+                set,
+                notices,
+                route_guards,
+                auth_changed,
+                managed_pending,
+            ),
         };
+        let reaped = !managed_pending || self.reap_managed_stdio().await;
         for notice in notices {
             self.emitter.emit(EventKind::Notice { notice });
         }
@@ -5019,27 +5020,36 @@ impl Actor {
             self.drive(async move { handle.apply_plugins(set).await }, CALL_TIMEOUT)
                 .await
         };
-        match applied {
+        let result = match applied {
             Ok(()) => {
-                if let Some(admitted) = &mut self.admitted {
-                    admitted.replace_mcp_routes(route_guards);
-                }
-                super::plugins::mark_applied(&self.live, generation, Some(fingerprint));
                 self.live
                     .plugins
                     .loads_plugins
                     .store(roots > 0, Ordering::Release);
-                self.emitter.emit(EventKind::Notice {
-                    notice: super::plugins::applied_notice(roots),
-                });
-                self.announce_plugins();
+                if managed_pending {
+                    *self.live.plugins.fingerprint.lock() = Some(fingerprint);
+                } else {
+                    if let Some(admitted) = &mut self.admitted {
+                        admitted.replace_mcp_routes(route_guards);
+                    }
+                    super::plugins::mark_applied(&self.live, generation, Some(fingerprint));
+                    self.emitter.emit(EventKind::Notice {
+                        notice: super::plugins::applied_notice(roots),
+                    });
+                    self.announce_plugins();
+                }
                 Ok(())
             }
             Err(HarnessError::Closed) => Err(CallError::Gone),
             Err(HarnessError::Unsupported(_)) => {
                 // Restart + resume with the new set, if that loses nothing.
-                if self.can_restart_for_plugins() {
+                let claude = self.live.row.lock().harness.kind == HarnessKind::Claude;
+                let reaped =
+                    reaped && (managed_pending || !claude || self.reap_managed_stdio().await);
+                if reaped && self.can_restart_for_plugins() {
                     Err(CallError::Reopen)
+                } else if claude {
+                    Err(ServiceError::conflict(MCP_RESTART).into())
                 } else {
                     self.emitter.emit(EventKind::Notice {
                         notice: Notice {
@@ -5066,7 +5076,20 @@ impl Actor {
                 });
                 Ok(())
             }
+        };
+        result?;
+        if managed_pending && self.managed_selection_notified != Some(generation) {
+            self.managed_selection_notified = Some(generation);
+            self.emitter.emit(EventKind::Notice {
+                notice: super::plugins::notice(
+                    Severity::Info,
+                    "managed_mcp_selection_pending",
+                    "This Claude session can continue with access to revoked managed MCP servers removed. \
+                     Your new managed MCP selection takes effect when this session restarts.",
+                ),
+            });
         }
+        Ok(())
     }
 
     fn can_restart_for_plugins(&self) -> bool {

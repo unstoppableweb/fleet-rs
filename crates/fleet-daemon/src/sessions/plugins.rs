@@ -59,6 +59,7 @@ pub(super) struct PluginState {
     /// Fingerprint of the set the harness runs (plugins and managed MCP).
     pub(super) fingerprint: Mutex<Option<String>>,
     managed_fingerprint: Option<String>,
+    managed_env_names: Vec<String>,
     /// Active managed OAuth identities admitted by the harness. No allocation
     /// is kept when the selection has no signed-in OAuth servers.
     pub(super) auth_sign_in_ids: Mutex<Option<Vec<(compact_str::CompactString, McpSignInId)>>>,
@@ -80,6 +81,7 @@ impl PluginState {
             applied: AtomicU64::new(0),
             fingerprint: Mutex::new(None),
             managed_fingerprint: None,
+            managed_env_names: Vec::new(),
             auth_sign_in_ids: Mutex::new(None),
             loads_plugins: AtomicBool::new(false),
             command_selection: None,
@@ -213,7 +215,7 @@ fn auth_state_fingerprint(state: &McpAuthState) -> u8 {
     }
 }
 
-fn notice(severity: Severity, code: &str, message: impl Into<String>) -> Notice {
+pub(super) fn notice(severity: Severity, code: &str, message: impl Into<String>) -> Notice {
     Notice {
         severity,
         code: code.into(),
@@ -271,6 +273,7 @@ impl Env {
                 applied: AtomicU64::new(generation),
                 fingerprint: Mutex::new(None),
                 managed_fingerprint: None,
+                managed_env_names: Vec::new(),
                 auth_sign_in_ids: Mutex::new(None),
                 loads_plugins: AtomicBool::new(false),
                 command_selection: None,
@@ -361,6 +364,7 @@ impl Env {
             out.state.managed_fingerprint =
                 managed_fingerprint(&record.selection.mcp_servers, &managed);
             if out.managed_env_names.is_some() {
+                out.state.managed_env_names.clone_from(&managed.env_names);
                 out.managed_env_names = Some(managed.env_names);
             }
         }
@@ -539,6 +543,7 @@ pub(super) enum Prepared {
         notices: Vec<Notice>,
         route_guards: Vec<crate::mcp_servers::McpSessionRoute>,
         auth_changed: bool,
+        managed_pending: bool,
     },
     ManagedRestart {
         known: bool,
@@ -671,7 +676,13 @@ pub(super) async fn prepare(
             || managed_fingerprint(&record.selection.mcp_servers, &managed)
                 != live.plugins.managed_fingerprint);
     notices.extend(managed.notices);
-    if managed_changed {
+    let excluded = &live.plugins.managed_env_names;
+    if (managed_changed && plugin_failed)
+        || managed
+            .env_names
+            .iter()
+            .any(|name| !excluded.contains(name))
+    {
         return Prepared::ManagedRestart {
             known: true,
             notices,
@@ -684,11 +695,16 @@ pub(super) async fn prepare(
             notices,
         };
     }
-    let auth_changed = *live.plugins.auth_sign_in_ids.lock() != managed.auth_sign_in_ids;
+    let auth_changed =
+        !managed_changed && *live.plugins.auth_sign_in_ids.lock() != managed.auth_sign_in_ids;
     mcp.extend(managed.specs);
     let fingerprint = combined_fingerprint(
         plugin_fingerprint,
-        &record.selection.mcp_servers,
+        if managed_changed {
+            &[]
+        } else {
+            &record.selection.mcp_servers
+        },
         &managed.revisions,
         &managed.auth_states,
         managed.auth_sign_in_ids.as_deref(),
@@ -708,7 +724,7 @@ pub(super) async fn prepare(
                 && record.selection.mcp_servers.is_empty()
         }
     };
-    if same && !auth_changed {
+    if same && !auth_changed && !managed_changed {
         return if notices.is_empty() {
             Prepared::Current { generation }
         } else {
@@ -725,6 +741,7 @@ pub(super) async fn prepare(
         notices,
         route_guards: managed.route_guards,
         auth_changed,
+        managed_pending: managed_changed,
     }
 }
 
