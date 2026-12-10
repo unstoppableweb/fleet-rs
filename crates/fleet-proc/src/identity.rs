@@ -877,6 +877,11 @@ impl ProcessSnapshot {
             .flatten()
     }
 
+    /// Iterates over all process IDs present in this snapshot.
+    pub(crate) fn pids(&self) -> impl Iterator<Item = u32> + '_ {
+        self.entries.keys().copied()
+    }
+
     /// Returns the verified parent PID of `pid` from this snapshot, requiring
     /// the live child's creation time to match the captured snapshot and
     /// enforcing `creation_time(parent) <= creation_time(child)` to prevent
