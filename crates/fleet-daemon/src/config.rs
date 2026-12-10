@@ -559,6 +559,7 @@ impl FerricInstall {
 }
 
 impl ExecutableIdentity {
+    #[cfg(unix)]
     fn read(home: &Path, name: &str) -> std::io::Result<Self> {
         use std::os::unix::fs::MetadataExt as _;
 
@@ -578,6 +579,14 @@ impl ExecutableIdentity {
             modified: (metadata.mtime(), metadata.mtime_nsec()),
             changed: (metadata.ctime(), metadata.ctime_nsec()),
         })
+    }
+
+    #[cfg(not(unix))]
+    fn read(_home: &Path, _name: &str) -> std::io::Result<Self> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "ferric build guard is not implemented on this platform",
+        ))
     }
 }
 

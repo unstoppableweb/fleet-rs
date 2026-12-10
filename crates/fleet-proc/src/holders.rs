@@ -126,6 +126,10 @@ pub async fn sweep(path: &Path) -> crate::Result<()> {
 
 /// The holder sweep requires process enumeration and start-time identities.
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[expect(
+    clippy::unused_async,
+    reason = "matches the Unix async signature while non-Unix holder sweeps are unimplemented"
+)]
 pub async fn sweep(_path: &std::path::Path) -> crate::Result<()> {
     Err(crate::ProcError::Unsupported("worktree holder sweep"))
 }

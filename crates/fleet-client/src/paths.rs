@@ -7,7 +7,9 @@
 //! integration tests connect to a real `fleetd`, which fails if the two ever
 //! drift apart.
 
-use std::io::{self, Read as _};
+use std::io;
+#[cfg(unix)]
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use compact_str::CompactString;
@@ -76,17 +78,30 @@ impl Paths {
     /// Whether a live process holds fleetd's advisory instance lock. Unlike
     /// discovery, this also detects a daemon that has not bound its socket yet.
     pub fn daemon_is_locked(&self) -> Result<bool> {
-        use rustix::fs::{FlockOperation, flock};
-        let path = self.run_dir.join("fleetd.lock");
-        let file = match std::fs::File::open(&path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-            Err(error) => return Err(ClientError::io("open daemon lock", error)),
-        };
-        match flock(&file, FlockOperation::NonBlockingLockExclusive) {
-            Ok(()) => Ok(false), // released by dropping this descriptor
-            Err(rustix::io::Errno::WOULDBLOCK) => Ok(true),
-            Err(error) => Err(ClientError::io("probe daemon lock", error.into())),
+        #[cfg(unix)]
+        {
+            use rustix::fs::{FlockOperation, flock};
+            let path = self.run_dir.join("fleetd.lock");
+            let file = match std::fs::File::open(&path) {
+                Ok(file) => file,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+                Err(error) => return Err(ClientError::io("open daemon lock", error)),
+            };
+            match flock(&file, FlockOperation::NonBlockingLockExclusive) {
+                Ok(()) => Ok(false), // released by dropping this descriptor
+                Err(rustix::io::Errno::WOULDBLOCK) => Ok(true),
+                Err(error) => Err(ClientError::io("probe daemon lock", error.into())),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Err(ClientError::io(
+                "probe daemon lock",
+                io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "daemon lock probing is not implemented on this platform",
+                ),
+            ))
         }
     }
 
@@ -94,6 +109,7 @@ impl Paths {
     /// Unreadable, invalid or stale advisory metadata is absent, never a
     /// readiness error. The live PID and held lock are hints only; readiness
     /// still requires an authenticated socket connection.
+    #[cfg(unix)]
     pub fn starting_pid(&self) -> Option<u32> {
         const MAX_MARKER: u64 = 4096;
         #[derive(Deserialize)]
@@ -109,7 +125,6 @@ impl Paths {
         // inspection and open; fstat rejects every special file before reading.
         let mut options = std::fs::OpenOptions::new();
         options.read(true);
-        #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt as _;
             options.custom_flags(
@@ -141,6 +156,12 @@ impl Paths {
             return None;
         }
         self.daemon_is_locked().ok()?.then_some(status.pid)
+    }
+
+    /// Best-effort PID of a daemon in startup, including backup/migration.
+    #[cfg(not(unix))]
+    pub fn starting_pid(&self) -> Option<u32> {
+        None
     }
 
     /// Reads the discovery descriptor; `None` when the file does not exist.

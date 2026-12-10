@@ -67,9 +67,11 @@ mod sub;
 #[cfg(unix)]
 mod writer;
 
+#[cfg(unix)]
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+#[cfg(unix)]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -78,6 +80,7 @@ use fleet_core::Timestamp;
 use fleet_protocol::ProtocolRange;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
+#[cfg(unix)]
 use tokio_util::task::TaskTracker;
 
 use crate::kernel::Kernel;
@@ -166,6 +169,7 @@ pub enum ServerError {
     Unsupported,
 }
 
+#[cfg(unix)]
 impl ServerError {
     pub(crate) fn io(context: &'static str, path: &Path, source: std::io::Error) -> Self {
         Self::Io {
@@ -205,6 +209,22 @@ pub fn new_token() -> String {
     files::new_token()
 }
 
+/// A fresh 256-bit secret as 64 lowercase hex characters (auth tokens).
+#[cfg(not(unix))]
+#[must_use]
+pub fn new_token() -> String {
+    use rand::RngExt as _;
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut bytes = [0u8; 32];
+    rand::rng().fill(&mut bytes);
+    let mut out = String::with_capacity(64);
+    for b in bytes {
+        out.push(char::from(HEX[usize::from(b >> 4)]));
+        out.push(char::from(HEX[usize::from(b & 0xf)]));
+    }
+    out
+}
+
 /// Writes `bytes` to `path` atomically with mode 0600 (a secret such as
 /// `run/mcp.token`).
 ///
@@ -216,7 +236,18 @@ pub fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
     files::write_atomic(path, bytes, 0o600)
 }
 
+/// Writes `bytes` to `path` atomically as a private file.
+///
+/// # Errors
+///
+/// Always returns [`ServerError::Unsupported`] on non-Unix platforms.
+#[cfg(not(unix))]
+pub fn write_private_file(_path: &Path, _bytes: &[u8]) -> Result<()> {
+    Err(ServerError::Unsupported)
+}
+
 /// Daemon-wide connection gauges and counters.
+#[cfg(unix)]
 #[derive(Debug, Default)]
 pub(crate) struct Metrics {
     /// Open connections (including ones still handshaking).
@@ -230,6 +261,7 @@ pub(crate) struct Metrics {
 }
 
 /// State shared by every connection task.
+#[cfg(unix)]
 pub(crate) struct Shared {
     pub(crate) kernel: Arc<Kernel>,
     pub(crate) opts: ServerOptions,
@@ -248,7 +280,6 @@ pub(crate) struct Shared {
     pub(crate) next_conn: AtomicU64,
     /// The Unix session the daemon is in, for the caller check (fixed for
     /// the process's life).
-    #[cfg(unix)]
     pub(crate) sessions: peer::Sessions,
 }
 
@@ -282,6 +313,7 @@ pub fn held_input_test_socket(
     Ok(client)
 }
 
+#[cfg(unix)]
 impl fmt::Debug for Shared {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Shared")
@@ -292,9 +324,11 @@ impl fmt::Debug for Shared {
 }
 
 /// Keeps the connection gauge accurate for the lifetime of a connection.
+#[cfg(unix)]
 #[derive(Debug)]
 pub(crate) struct ConnGuard(Arc<Metrics>);
 
+#[cfg(unix)]
 impl ConnGuard {
     fn new(metrics: &Arc<Metrics>) -> Self {
         metrics.connections.fetch_add(1, Ordering::Relaxed);
@@ -303,6 +337,7 @@ impl ConnGuard {
     }
 }
 
+#[cfg(unix)]
 impl Drop for ConnGuard {
     fn drop(&mut self) {
         self.0.connections.fetch_sub(1, Ordering::Relaxed);
@@ -328,6 +363,11 @@ pub struct InstanceLock {
 #[cfg(not(unix))]
 impl InstanceLock {
     /// Not implemented on this platform.
+    #[expect(
+        clippy::unused_async,
+        clippy::unused_async_trait_impl,
+        reason = "matches the Unix async signature while non-Unix locking is unimplemented"
+    )]
     pub async fn acquire(_paths: &crate::config::Paths) -> Result<Self> {
         Err(ServerError::Unsupported)
     }
@@ -411,6 +451,11 @@ struct UnixServer {
 #[cfg(not(unix))]
 impl Server {
     /// Not implemented on this platform.
+    #[expect(
+        clippy::unused_async,
+        clippy::unused_async_trait_impl,
+        reason = "matches the Unix async signature while non-Unix transport is unimplemented"
+    )]
     pub async fn bind(_kernel: Arc<Kernel>, _opts: ServerOptions) -> Result<Self> {
         Err(ServerError::Unsupported)
     }
@@ -425,7 +470,31 @@ impl Server {
     }
 
     /// Not implemented on this platform.
+    #[must_use]
+    pub fn stop_token(&self) -> CancellationToken {
+        CancellationToken::new()
+    }
+
+    /// Not implemented on this platform.
+    #[expect(
+        clippy::unused_async,
+        clippy::unused_async_trait_impl,
+        reason = "matches the Unix async signature while non-Unix transport is unimplemented"
+    )]
     pub async fn run(self) -> Result<()> {
+        Err(ServerError::Unsupported)
+    }
+
+    /// Not implemented on this platform.
+    #[expect(
+        clippy::unused_async,
+        clippy::unused_async_trait_impl,
+        reason = "matches the Unix async signature while non-Unix transport is unimplemented"
+    )]
+    pub async fn run_with_pre_shutdown(
+        self,
+        _pre_shutdown: impl std::future::Future<Output = ()> + Send,
+    ) -> Result<()> {
         Err(ServerError::Unsupported)
     }
 }

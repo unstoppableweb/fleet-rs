@@ -4,7 +4,9 @@ use std::collections::HashSet;
 use std::io::{self, BufRead as _, IsTerminal as _, Write as _};
 use std::process::ExitCode;
 
-use anyhow::{Context as _, Result, bail};
+#[cfg(unix)]
+use anyhow::Context as _;
+use anyhow::{Result, bail};
 use fleet_client::{Client, ClientError};
 use fleet_core::remote::{RemoteControl, RemoteDevice, RemoteKind, RemoteState};
 use fleet_protocol::{ErrorCode, SubscriptionFilter, Topics};
@@ -162,6 +164,7 @@ async fn pair(ctx: &Ctx, client: &Client) -> Result<()> {
         bail!("stdin must be a terminal. Use --json to read answers from a pipe.");
     }
     // Install the handler before opening the window or printing its link.
+    #[cfg(unix)]
     let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
         .context("listen for Ctrl-C")?;
     let link = client.open_remote_pairing().await?;
@@ -176,7 +179,16 @@ async fn pair(ctx: &Ctx, client: &Client) -> Result<()> {
             io::stdout().flush()?;
             pair_codes(ctx, client).await
         } => result,
-        _ = interrupt.recv() => Ok(()),
+        () = async {
+            #[cfg(unix)]
+            {
+                interrupt.recv().await;
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        } => Ok(()),
     };
     // The select can drop the code loop. Close its window outside that future.
     let closed = client.close_remote_pairing().await;

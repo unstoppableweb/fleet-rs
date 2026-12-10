@@ -11770,8 +11770,10 @@ private configuration/build-guard internals. The agent test loop selects
 ## 13. Platforms
 
 macOS Apple Silicon first. Linux: daemon + CLI must build and pass tests
-(CI). Windows: transport (named pipe), process groups (Job Objects) and paths
-behind traits; not built initially.
+(CI). Windows: headless libraries and binaries compile for ARM64 and x64.
+Windows runtime support is outside this change, including named-pipe
+transport, process supervision, file vaults, and Windows-specific path
+handling.
 
 **Secure storage needs an OS keychain** (owner decision, 2026-11-10).
 - The vault's key-encryption key lives in the macOS login Keychain or the

@@ -246,9 +246,15 @@ impl CanopyService {
                 .await?;
             id
         };
+        #[cfg(unix)]
         let hostname = rustix::system::uname()
             .nodename()
             .to_string_lossy()
+            .trim()
+            .to_owned();
+        #[cfg(not(unix))]
+        let hostname = std::env::var("COMPUTERNAME")
+            .unwrap_or_default()
             .trim()
             .to_owned();
         let hostname = if hostname.is_empty() {

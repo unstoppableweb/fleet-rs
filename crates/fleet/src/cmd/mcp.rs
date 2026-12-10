@@ -1,8 +1,11 @@
 //! `fleet mcp`: the fleet tools as an MCP server.
 
 use std::fmt::Write as _;
+#[cfg(unix)]
 use std::fs::OpenOptions;
+#[cfg(unix)]
 use std::io::Write as _;
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::path::Path;
 use std::process::ExitCode;
@@ -71,16 +74,23 @@ async fn http(ctx: &Ctx, args: &McpArgs, spawn: SpawnOptions) -> Result<ExitCode
     let shutdown = server.shutdown_token();
     tokio::spawn(async move {
         // Ctrl-C or SIGTERM: stop serving so the token file is removed.
-        let mut term =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            Some(()) = async {
-                match term.as_mut() {
-                    Some(term) => term.recv().await,
-                    None => std::future::pending().await,
-                }
-            } => {}
+        #[cfg(unix)]
+        {
+            let mut term =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                Some(()) = async {
+                    match term.as_mut() {
+                        Some(term) => term.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {}
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
         }
         shutdown.cancel();
     });
@@ -118,6 +128,7 @@ fn new_token() -> String {
 }
 
 /// Writes the token to `path` with mode 0600 (replacing any earlier file).
+#[cfg(unix)]
 fn write_token(path: &Path, token: &str) -> Result<()> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::DirBuilder::new()
@@ -140,6 +151,11 @@ fn write_token(path: &Path, token: &str) -> Result<()> {
         .with_context(|| format!("create {}", path.display()))?;
     file.write_all(token.as_bytes())
         .with_context(|| format!("write {}", path.display()))
+}
+
+#[cfg(not(unix))]
+fn write_token(_path: &Path, _token: &str) -> Result<()> {
+    anyhow::bail!("private token files are not implemented on this platform")
 }
 
 #[cfg(test)]

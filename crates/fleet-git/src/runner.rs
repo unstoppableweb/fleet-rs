@@ -673,6 +673,13 @@ impl GroupGuard {
         }
     }
 
+    #[cfg_attr(
+        not(unix),
+        expect(
+            clippy::unused_self,
+            reason = "matches the Unix signature; process-group guards are Unix-only"
+        )
+    )]
     fn disarm(&mut self) {
         #[cfg(unix)]
         {
