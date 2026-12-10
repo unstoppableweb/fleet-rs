@@ -6,9 +6,44 @@ use std::path::{Path, PathBuf};
 
 /// Environment variables that are generally safe to pass to an untrusted-ish
 /// child when starting from a clean environment.
+#[cfg(not(windows))]
 pub const SAFE_ENV_ALLOWLIST: &[&str] = &[
     "PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TMPDIR", "SHELL",
     "TZ",
+];
+
+/// Environment variables that are generally safe to pass to an untrusted-ish
+/// child when starting from a clean environment.
+#[cfg(windows)]
+pub const SAFE_ENV_ALLOWLIST: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TERM",
+    "TMPDIR",
+    "SHELL",
+    "TZ",
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "TEMP",
+    "TMP",
+    "PATHEXT",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "COMMONPROGRAMFILES",
+    "SYSTEMDRIVE",
+    "NUMBER_OF_PROCESSORS",
+    "PROCESSOR_ARCHITECTURE",
+    "HOMEDRIVE",
+    "HOMEPATH",
 ];
 
 /// Where the child's environment starts from.

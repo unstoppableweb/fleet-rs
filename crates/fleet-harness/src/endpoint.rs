@@ -295,6 +295,7 @@ pub const CODEX_KEY_ENV: &str = "FLEET_ENDPOINT_API_KEY";
 
 /// Fleet-owned and process-critical names that gateway credentials and the
 /// Codex removal policy must leave alone.
+#[cfg(not(windows))]
 pub const RESERVED_CODEX_ENV_NAMES: &[&str] = &[
     SESSION_HOME_ENV,
     SESSION_CREDENTIAL_ENV,
@@ -307,6 +308,48 @@ pub const RESERVED_CODEX_ENV_NAMES: &[&str] = &[
     "TMPDIR",
     "LANG",
 ];
+
+/// Fleet-owned and process-critical names that gateway credentials and the
+/// Codex removal policy must leave alone.
+#[cfg(windows)]
+pub const RESERVED_CODEX_ENV_NAMES: &[&str] = &[
+    SESSION_HOME_ENV,
+    SESSION_CREDENTIAL_ENV,
+    CODEX_KEY_ENV,
+    "PATH",
+    "HOME",
+    "CODEX_HOME",
+    "USER",
+    "SHELL",
+    "TMPDIR",
+    "LANG",
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "TEMP",
+    "TMP",
+    "PATHEXT",
+    "SYSTEMDRIVE",
+];
+
+/// Whether `name` is in [`RESERVED_CODEX_ENV_NAMES`] (ASCII case-insensitive
+/// on Windows, exact match elsewhere).
+#[must_use]
+pub fn is_reserved_codex_env_name(name: &str) -> bool {
+    #[cfg(windows)]
+    {
+        RESERVED_CODEX_ENV_NAMES
+            .iter()
+            .any(|reserved| reserved.eq_ignore_ascii_case(name))
+    }
+    #[cfg(not(windows))]
+    {
+        RESERVED_CODEX_ENV_NAMES.contains(&name)
+    }
+}
 
 /// Codex configuration for an endpoint. `Debug` redacts env values.
 #[derive(Clone, PartialEq, Eq)]
@@ -497,5 +540,19 @@ mod tests {
         let e = ep(ResolvedAuth::Bearer(Secret::new("tok")));
         assert!(!format!("{e:?}").contains("tok\""));
         assert!(format!("{e:?}").contains("<redacted>"));
+    }
+
+    #[test]
+    fn reserved_codex_env_names_protect_critical_vars() {
+        assert!(is_reserved_codex_env_name("PATH"));
+        assert!(is_reserved_codex_env_name(CODEX_KEY_ENV));
+        assert!(!is_reserved_codex_env_name("OPENAI_API_KEY"));
+        #[cfg(windows)]
+        {
+            assert!(is_reserved_codex_env_name("Path"));
+            assert!(is_reserved_codex_env_name("SystemRoot"));
+            assert!(is_reserved_codex_env_name("comspec"));
+            assert!(is_reserved_codex_env_name("LocalAppData"));
+        }
     }
 }

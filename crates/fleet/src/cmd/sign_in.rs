@@ -2,6 +2,7 @@
 
 use std::future::Future;
 use std::io::{self, BufRead as _};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::process::{Command, Stdio};
 use std::thread;
 
@@ -132,29 +133,181 @@ fn read_callback_line() -> io::Result<Option<String>> {
     }
 }
 
-pub(crate) fn open_authorization_url(url: &str) {
-    #[cfg(target_os = "macos")]
-    let opener = Some("/usr/bin/open");
-    #[cfg(target_os = "linux")]
-    let opener = Some("xdg-open");
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    let opener: Option<&str> = None;
-
-    let Some(opener) = opener else {
-        let _ = url;
-        crate::out::note("no browser opener is configured for this platform; use the URL above");
-        return;
+/// Checks the format of an HTTP or HTTPS URL before opening it in the browser.
+pub(crate) fn validate_browser_url(url: &str) -> bool {
+    const MAX_URL_BYTES: usize = 8192;
+    if url.is_empty() || url.len() > MAX_URL_BYTES {
+        return false;
+    }
+    let rest = if url.len() >= 8 && url[..8].eq_ignore_ascii_case("https://") {
+        &url[8..]
+    } else if url.len() >= 7 && url[..7].eq_ignore_ascii_case("http://") {
+        &url[7..]
+    } else {
+        return false;
     };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.starts_with(':') || authority.contains('@') {
+        return false;
+    }
+    url.bytes().all(|b| {
+        b.is_ascii_graphic()
+            && !matches!(
+                b,
+                b'"' | b'<' | b'>' | b'\\' | b'`' | b'{' | b'}' | b'|' | b'^'
+            )
+    })
+}
 
-    if let Err(error) = Command::new(opener)
-        .arg(url)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
+/// Opens a validated HTTP or HTTPS URL through `ShellExecuteW`.
+#[cfg(windows)]
+#[expect(
+    unsafe_code,
+    reason = "isolated shell32!ShellExecuteW FFI to open validated http/https URLs without cmd.exe"
+)]
+pub(crate) fn shell_execute_open(url: &str) -> bool {
+    use std::ffi::{OsStr, c_void};
+    use std::os::windows::ffi::OsStrExt as _;
+    use std::ptr;
+
+    const SW_SHOWNORMAL: i32 = 1;
+
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn ShellExecuteW(
+            hwnd: *mut c_void,
+            operation: *const u16,
+            file: *const u16,
+            parameters: *const u16,
+            directory: *const u16,
+            show_cmd: i32,
+        ) -> isize;
+    }
+
+    if !validate_browser_url(url) {
+        return false;
+    }
+    let open: Vec<u16> = OsStr::new("open")
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let target: Vec<u16> = OsStr::new(url)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: `open` and `target` are NUL-terminated UTF-16 strings that stay
+    // valid for the duration of `ShellExecuteW`; `url` was strictly validated
+    // as `http://` or `https://` with no control characters or whitespace.
+    let result = unsafe {
+        ShellExecuteW(
+            ptr::null_mut(),
+            open.as_ptr(),
+            target.as_ptr(),
+            ptr::null(),
+            ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    // MSDN: ShellExecuteW returns a value greater than 32 on success.
+    result > 32
+}
+
+pub(crate) async fn open_authorization_url(url: &str) {
+    if !validate_browser_url(url) {
+        crate::out::note("refused to open an invalid authorization URL in the browser");
+        return;
+    }
+
+    #[cfg(windows)]
     {
-        crate::out::note(&format!(
-            "could not open a browser ({error}); use the authorization URL printed above"
+        let owned = url.to_owned();
+        let opened = tokio::task::spawn_blocking(move || shell_execute_open(&owned))
+            .await
+            .unwrap_or(false);
+        if !opened {
+            crate::out::note("could not open a browser; use the authorization URL printed above");
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        #[cfg(target_os = "macos")]
+        let opener = "/usr/bin/open";
+        #[cfg(target_os = "linux")]
+        let opener = "xdg-open";
+
+        let owned = url.to_owned();
+        let spawned = tokio::task::spawn_blocking(move || {
+            Command::new(opener)
+                .arg(&owned)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+        })
+        .await;
+        match spawned {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => {
+                crate::out::note(&format!(
+                    "could not open a browser ({error}); use the authorization URL printed above"
+                ));
+            }
+            Err(_) => {
+                crate::out::note(
+                    "could not open a browser; use the authorization URL printed above",
+                );
+            }
+        }
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    {
+        let _ = url;
+        std::future::ready(()).await;
+        crate::out::note("no browser opener is configured for this platform; use the URL above");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_browser_url;
+
+    #[test]
+    fn browser_url_validation_accepts_only_clean_http_and_https() {
+        assert!(validate_browser_url(
+            "https://example.com/auth?code=1&state=2"
         ));
+        assert!(validate_browser_url("http://127.0.0.1:8080/callback#ok"));
+        assert!(validate_browser_url("HTTPS://EXAMPLE.COM/desktop-auth?s=1"));
+
+        for bad in [
+            "",
+            "http://",
+            "https://",
+            "https:///path",
+            "https://?query",
+            "https://:8080/path",
+            "https://user@example.com/auth",
+            "https://account.example@service.example/auth",
+            "file:///C:/Windows/System32/calc.exe",
+            "javascript:alert(1)",
+            "cmd:/c calc",
+            "ms-msdt:/id PCWDiagnostic",
+            "https://example.com/a b",
+            "https://example.com/a\tb",
+            "https://example.com/a\rb",
+            "https://example.com/a\nb",
+            "https://example.com/a\0b",
+            "https://example.com/\"quoted\"",
+            r"https://example.com/a\b",
+            "https://example.com/`cmd`",
+            "https://example.com/{a}",
+            "https://example.com/a|b",
+            "https://example.com/a^b",
+            "https://example.com/caf\u{00e9}",
+        ] {
+            assert!(!validate_browser_url(bad), "must reject {bad:?}");
+        }
     }
 }

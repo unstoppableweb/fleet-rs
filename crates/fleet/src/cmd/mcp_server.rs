@@ -208,7 +208,7 @@ async fn login(ctx: &Ctx, client: &Client, raw_name: &str, no_browser: bool) -> 
     }
 
     if !no_browser {
-        super::sign_in::open_authorization_url(&started.authorize_url);
+        super::sign_in::open_authorization_url(&started.authorize_url).await;
     }
 
     let result = super::sign_in::wait_or_finish_sign_in(

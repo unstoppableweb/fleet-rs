@@ -216,7 +216,7 @@ impl SpawnProfile {
                     names
                         .iter()
                         .filter(|name| {
-                            !RESERVED_CODEX_ENV_NAMES.contains(&name.as_str())
+                            !fleet_harness::endpoint::is_reserved_codex_env_name(name.as_str())
                                 && !self.session_assignments.contains(*name)
                         })
                         .map(|name| (name.clone(), None)),

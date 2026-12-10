@@ -289,7 +289,7 @@ fn resolve(
 
 fn file_url(path: &Path, text: &str) -> String {
     debug_assert!(
-        path.is_absolute(),
+        path.is_absolute() || text.starts_with('/'),
         "store paths are absolute when the store base is"
     );
     let clean = text.strip_prefix(r"\\?\UNC\").map_or_else(

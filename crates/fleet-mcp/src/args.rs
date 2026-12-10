@@ -196,15 +196,19 @@ mod tests {
 
     #[test]
     fn project_source_needs_exactly_one_origin() {
+        #[cfg(windows)]
+        let abs = r"C:\repo";
+        #[cfg(not(windows))]
+        let abs = "/repo";
         assert!(matches!(
-            project_source(Some("/repo"), None).unwrap(),
+            project_source(Some(abs), None).unwrap(),
             ProjectSource::Local { .. }
         ));
         assert!(matches!(
             project_source(None, Some("https://example.com/r.git")).unwrap(),
             ProjectSource::Remote { .. }
         ));
-        assert!(project_source(Some("/a"), Some("https://x")).is_err());
+        assert!(project_source(Some(abs), Some("https://x")).is_err());
         assert!(project_source(None, None).is_err());
         assert!(project_source(Some("  "), None).is_err());
         let err = project_source(Some("relative/dir"), None).unwrap_err();

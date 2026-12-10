@@ -47,6 +47,10 @@ pub struct ClaudeConfig {
     /// How long an interrupted turn may take to produce its `result` before
     /// the adapter ends it itself.
     pub interrupt_timeout: Duration,
+    /// Optional private runtime directory (typically `$FLEET_HOME/run`) used
+    /// on Windows to spill large `--mcp-config` JSON payloads into a private
+    /// session-scoped file when the command line would approach the Win32 limit.
+    pub runtime_dir: Option<PathBuf>,
 }
 
 impl Default for ClaudeConfig {
@@ -66,6 +70,7 @@ impl Default for ClaudeConfig {
                 .grace_kill(Duration::from_secs(5)),
             control_timeout: Duration::from_secs(30),
             interrupt_timeout: Duration::from_secs(15),
+            runtime_dir: None,
         }
     }
 }

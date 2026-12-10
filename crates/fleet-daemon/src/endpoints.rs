@@ -95,7 +95,7 @@ use fleet_gateway::{
     RouteHandle, RouteSpec,
 };
 use fleet_harness::endpoint::{
-    GatewayEnvNames, RESERVED_CODEX_ENV_NAMES, ResolvedAuth, ResolvedEndpoint, Secret,
+    GatewayEnvNames, ResolvedAuth, ResolvedEndpoint, Secret, is_reserved_codex_env_name,
     opaque_session_id,
 };
 use fleet_protocol::routing::{
@@ -431,7 +431,7 @@ pub async fn startup_env_names(
 
 fn validate_gateway_env_name(name: Option<&str>) -> ServiceResult<()> {
     if let Some(name) = name
-        && RESERVED_CODEX_ENV_NAMES.contains(&name)
+        && is_reserved_codex_env_name(name)
     {
         return Err(ServiceError::invalid(format!(
             "{name} is reserved for Codex processes"
