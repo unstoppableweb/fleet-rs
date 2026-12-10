@@ -24,8 +24,12 @@ use fleet_protocol::{SnapshotReason, SubscriptionFilter, Topics};
 use parking_lot::Mutex;
 use serde_json::json;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::net::UnixStream;
 use tokio_util::sync::CancellationToken;
+
+#[cfg(unix)]
+type BenchStream = tokio::net::UnixStream;
+#[cfg(windows)]
+type BenchStream = tokio::net::windows::named_pipe::NamedPipeClient;
 
 use super::BenchEnv;
 use super::daemon::{BENCH_SHUTDOWN_TIMEOUT, BenchDaemon, DaemonOpts, connect_options};
@@ -39,7 +43,7 @@ use crate::out::note;
 /// A socket whose reads can be switched off: while paused it never reads
 /// from the kernel, so the daemon sees a peer that stopped consuming.
 struct Pausable {
-    inner: UnixStream,
+    inner: BenchStream,
     paused: Arc<AtomicBool>,
     waker: Arc<Mutex<Option<Waker>>>,
 }
@@ -314,6 +318,28 @@ impl Stalled {
     }
 }
 
+#[cfg(unix)]
+async fn connect_stream(socket: &str) -> io::Result<BenchStream> {
+    tokio::net::UnixStream::connect(socket).await
+}
+
+#[cfg(windows)]
+async fn connect_stream(socket: &str) -> io::Result<BenchStream> {
+    const ERROR_PIPE_BUSY: i32 = 231;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match tokio::net::windows::named_pipe::ClientOptions::new().open(socket) {
+            Ok(client) => return Ok(client),
+            Err(err)
+                if err.raw_os_error() == Some(ERROR_PIPE_BUSY) && Instant::now() < deadline =>
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 async fn stalled_subscriber(daemon: &BenchDaemon) -> Result<Stalled> {
     let discovery = std::fs::read(&daemon.paths.discovery)?;
     let discovery: serde_json::Value = serde_json::from_slice(&discovery)?;
@@ -321,7 +347,7 @@ async fn stalled_subscriber(daemon: &BenchDaemon) -> Result<Stalled> {
         .as_str()
         .context("socket in discovery")?;
     let token = std::fs::read(&daemon.paths.token)?;
-    let stream = UnixStream::connect(socket).await?;
+    let stream = connect_stream(socket).await?;
     let paused = Arc::new(AtomicBool::new(false));
     let waker = Arc::new(Mutex::new(None));
     let io = Pausable {
