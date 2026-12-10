@@ -591,6 +591,66 @@ async fn blocked_writer_admission_reports_launch_cancellation() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn saturated_prompt_admission_reports_launch_cancellation() {
+    let (session, mut events, mut peer) = prompt_fixture().await;
+    let (entered, release) = hold_prompt(&session, true);
+    let cancel = LaunchCancellation::new(CancellationToken::new());
+    let mut start = Box::pin(session.start_launch_turn(
+        TurnId::new(),
+        TurnInput::text("unused"),
+        None,
+        None,
+        &cancel,
+    ));
+    assert!(futures::poll!(&mut start).is_pending());
+    tokio::time::timeout(STALL, entered).await.unwrap().unwrap();
+    session
+        .shared
+        .conn
+        .permission_claims
+        .fill_outbound_for_test();
+    cancel.cancel();
+    release.send(()).unwrap();
+    assert_eq!(peer.drain(&session).await, [] as [Value; 0]);
+    let result = start.await;
+    assert!(
+        matches!(&result, Err(HarnessError::NotDispatched(cause)) if matches!(**cause, HarnessError::LaunchCancelled)),
+        "{result:?}"
+    );
+    assert!(events.try_recv().is_none());
+}
+
+thread_local! {
+    static EXPIRE_PROMPT_AT_ENQUEUE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(super) fn expire_prompt_at_enqueue() {
+    if EXPIRE_PROMPT_AT_ENQUEUE.with(|expire| expire.replace(false)) {
+        let deadline = Instant::now() + CONFIRM_BUDGET;
+        let _ = futures::FutureExt::now_or_never(tokio::time::advance(CONFIRM_BUDGET));
+        assert!(Instant::now() >= deadline);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn checked_start_refuses_a_deadline_that_expires_during_commit() {
+    let (session, mut events, mut peer) = prompt_fixture().await;
+    let (entered, release) = hold_prompt(&session, false);
+    let mut start = Box::pin(session.start_turn(TurnId::new(), TurnInput::text("unused")));
+    assert!(futures::poll!(&mut start).is_pending());
+    tokio::time::timeout(STALL, entered).await.unwrap().unwrap();
+    EXPIRE_PROMPT_AT_ENQUEUE.with(|expire| expire.set(true));
+    release.send(()).unwrap();
+    assert_eq!(peer.drain(&session).await, [] as [Value; 0]);
+    let result = start.await;
+    assert!(
+        matches!(&result, Err(HarnessError::NotDispatched(cause)) if matches!(**cause, HarnessError::Timeout(_))),
+        "{result:?}"
+    );
+    assert!(events.try_recv().is_none());
+}
+
+#[tokio::test(start_paused = true)]
 async fn abandoned_checked_start_never_reaches_the_fifo() {
     let (session, mut events, mut peer) = prompt_fixture().await;
     let (entered, release) = hold_prompt(&session, false);

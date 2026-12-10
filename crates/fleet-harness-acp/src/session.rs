@@ -1066,7 +1066,10 @@ impl Drop for PromptWait<'_> {
 impl CheckedPrompt {
     pub(crate) fn refuse(&self, error: HarnessError) {
         if let Some(shared) = (self.shared)() {
-            shared.finish_prompt(shared.turns.lock(), Some(self.key), |_, _| Err(error));
+            shared.finish_prompt(shared.turns.lock(), Some(self.key), |_, pending| {
+                let cancelled = pending.cancel.filter(LaunchCancellation::is_cancelled);
+                Err(cancelled.map_or(error, |_| HarnessError::LaunchCancelled))
+            });
         }
     }
 
@@ -1107,6 +1110,11 @@ impl CheckedPrompt {
                 pending.refused.with_generation(|generation| {
                     claims.commit_prompt(id, session, key.route, || {
                         AuthorityEpoch::check(pending.epoch.as_ref())?;
+                        #[cfg(test)]
+                        teardown_tests::expire_prompt_at_enqueue();
+                        if Instant::now() >= pending.deadline {
+                            return Err(HarnessError::Timeout("harness did not answer in time"));
+                        }
                         enqueue()?;
                         turns.activate(key.turn, false);
                         *generation = Some(key.turn);
