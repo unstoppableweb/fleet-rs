@@ -62,6 +62,8 @@ pub(crate) fn scheduled_send() -> Box<fleet_core::scheduled::ScheduledSend> {
             steer: false,
         },
         due_at: T0,
+        every_s: None,
+        last_occurrence: None,
         created_by: ScheduledBy::Client {
             client: "fleet".into(),
         },
@@ -376,6 +378,7 @@ pub(crate) fn session() -> Session {
         model_hold: None,
         model_choice: None,
         handoff: None,
+        labels: fleet_core::session_labels::SessionLabels::default(),
         native_sign_in: None,
         id: session_id(),
         parent: None,
@@ -552,6 +555,7 @@ pub(crate) fn delta_batch() -> DeltaBatch {
 /// One of every `RequestBody` variant.
 pub(crate) fn all_requests() -> Vec<RequestBody> {
     let create = CreateSession {
+        labels: fleet_core::session_labels::SessionLabels::default(),
         mcp_servers: None,
         harness: HarnessRef::new(HarnessKind::Codex),
         worktree: Some(worktree_id()),
@@ -1002,6 +1006,7 @@ pub(crate) fn all_requests() -> Vec<RequestBody> {
                 steer: true,
             },
             due_at: T0,
+            every_s: None,
         },
         RequestBody::ListScheduledSends {
             session: Some(session_id()),

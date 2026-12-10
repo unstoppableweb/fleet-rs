@@ -57,6 +57,7 @@ fn upsert(app: &mut HeadlessApp, id: SessionId, last_turn: Option<LastTurn>) -> 
         model_hold: None,
         model_choice: None,
         handoff: None,
+        labels: fleet_core::session_labels::SessionLabels::default(),
         native_sign_in: None,
         interrupted: None,
         checkout: None,

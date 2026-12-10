@@ -502,6 +502,7 @@ async fn delegations_are_listed_and_announced_over_the_wire() {
         .unwrap();
     let parent = client
         .create_session(CreateSession {
+            labels: fleet_core::session_labels::SessionLabels::default(),
             harness: HarnessRef::new(HarnessKind::Fake),
             worktree: None,
             cwd: Some(cwd.path().to_owned()),

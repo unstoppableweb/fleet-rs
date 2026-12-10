@@ -281,6 +281,9 @@ async fn open_session_inner(
     } = p;
 
     env.check_harness_launch(&session.harness, origin)?;
+    if !is_new {
+        env.require_managed_stdio_exit(session.id)?;
+    }
 
     if let Some(existing) = &existing_acp {
         let id = session.id;
@@ -668,7 +671,7 @@ async fn open_session_inner(
         process_bindings.bind(pid);
     });
     let check_open = agent_build.open_check();
-    let spec = SessionSpec {
+    let mut spec = SessionSpec {
         session: session.id,
         parent: session.parent,
         cwd: session.cwd.clone(),
@@ -705,6 +708,8 @@ async fn open_session_inner(
         },
         speed: session.speed,
         mcp_servers: plugins.mcp_servers,
+        managed_mcp: None,
+        managed_mcp_env_names: plugins.managed_env_names,
         // Read at every launch, so a change reaches the next process started
         // (new, resumed, restarted) and never one already running.
         setting_sources: (session.harness.kind == HarnessKind::Claude)
@@ -812,11 +817,16 @@ async fn open_session_inner(
     {
         stream.fence_turn_enqueues();
     }
-    if claimed_model_choice && let Err(mut error) = env.check_reopen_guard(open_guard).await {
-        restore_pending_model_choice(&env, &mut session, &mut emitter, &mut error, false).await;
+    let starts_managed_stdio = !plugins.managed_stdio.is_empty();
+    if (claimed_model_choice || starts_managed_stdio)
+        && let Err(mut error) = env.check_reopen_guard(open_guard).await
+    {
+        if claimed_model_choice {
+            restore_pending_model_choice(&env, &mut session, &mut emitter, &mut error, false).await;
+        }
         return fail(
             &env,
-            session,
+            handoff.map_or(session, |_| starting.clone()),
             emitter,
             on_failure,
             Some(SessionState::Starting),
@@ -845,6 +855,21 @@ async fn open_session_inner(
             error,
         )
         .await;
+    }
+    let managed_open_check = if starts_managed_stdio {
+        spec.ensure_can_open()
+    } else {
+        Ok(())
+    };
+    if starts_managed_stdio && managed_open_check.is_ok() {
+        (spec.managed_mcp, admitted.managed_stdio) = crate::mcp_servers::stdio::admit_stdio(
+            &env.deps.supervisor,
+            &session.cwd,
+            plugins.managed_stdio,
+            spec.managed_mcp_env_names.as_deref().unwrap_or_default(),
+            &sink,
+            &mut notices,
+        );
     }
     let reopen_marker = (!is_new
         && handoff.is_none()
@@ -879,6 +904,7 @@ async fn open_session_inner(
         false
     };
     let open_driver = async move {
+        managed_open_check?;
         spec.ensure_can_open()?;
         driver.open(spec, sink).await
     };
@@ -1658,6 +1684,9 @@ async fn publish_starting(
         emitter.emit(EventKind::ItemUpserted {
             item: fleet_core::event::Item::session_created(session.id, session.created_at),
         });
+        if let Some(item) = fleet_core::event::Item::session_labels_on_create(session) {
+            emitter.emit(EventKind::ItemUpserted { item });
+        }
     }
     emitter
         .state(
@@ -1743,6 +1772,7 @@ mod origin_tests {
                 .create(
                     &RequestCtx::internal(),
                     CreateSession {
+                        labels: fleet_core::session_labels::SessionLabels::default(),
                         harness: HarnessRef::new(HarnessKind::Fake),
                         cwd: Some(home.path().to_path_buf()),
                         worktree: None,

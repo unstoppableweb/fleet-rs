@@ -1206,6 +1206,7 @@ mod tests {
             model_hold: None,
             model_choice: None,
             handoff: None,
+            labels: fleet_core::session_labels::SessionLabels::default(),
             native_sign_in: None,
             id,
             parent: None,

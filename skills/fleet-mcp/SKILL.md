@@ -252,6 +252,8 @@ Read-only (safe to call freely):
   Only a person can release it by stopping that session.
 - `fleet_session_transcript` - paged history, newest last; a turn that failed or was
   interrupted is a `turn_end` item where it stopped (`status` the outcome, `text` the reason).
+  A label change is a `session_labels` item. Session rows include the current
+  `labels` map. The map is `{}` when the session has no labels.
   A focused response (an agent's reply sent for Focus Mode) reads as an assistant message
   whose text starts with a bold `Focused Response` line.
 - `fleet_session_wait` - wait for a running turn to end or need an approval. On an idle
@@ -842,9 +844,16 @@ When a pending plugin, model, or effort change requires a restart, Fleet parks a
 
 ## Scheduled sends
 
-`fleet_schedule_send {session, text, at | in_s, attachments, if_state, steer}` stores a message
+`fleet_schedule_send {session, text, at | in_s, every_s, attachments, if_state, steer}` stores a message
 for later. `at` is RFC 3339, or `HH:MM` in the local time of fleet's machine (today, or
 tomorrow once it has passed). `in_s` is seconds from now. It may be at most 366 days ahead.
+Optional `every_s` sets a fixed interval from 60 seconds to 366 days. Set the first due time
+with `at` or `in_s`. For daily UTC, use a UTC `at` and `every_s: 86400`.
+A recurring send keeps one ID. Fleet combines missed intervals into one send.
+The next due time follows the fixed interval. Changing the due time of a pending schedule resets the cadence.
+A refusal consumes an occurrence. List and show report `every_s`,
+the next `due_at`, and `last_occurrence` when available. Cancel while the send is pending.
+List pages reflect live data. Keep only the highest revision for each schedule ID across pages.
 When it is due the daemon sends it through `fleet_session_send`'s path: it resumes a parked
 session, and checks `if_state` and `steer` and reads attachments then. It holds text and files
 on disk only; a pasted upload is refused. It returns the record: `id` (`sch_...`), `state`,
@@ -864,12 +873,18 @@ mid-send without a known outcome is `outcome_unknown`, never sent twice. If an i
 or harness handoff closes the actor before dispatch, Fleet resolves the session again and
 tries the same scheduled turn. The park itself does not fail the send. `sending` with
 `accepted_turn_pending` means the harness accepted the send. Fleet retries recording
-the receipt a finite number of times without sending again. This status can remain after
-the retries stop or after a restart. Do not schedule a replacement for an accepted send.
+the receipt without sending again. For one-shot sends, this status can remain after the
+retry limit or a restart. For recurring sends, restart recovery records the known outcome
+and advances the schedule. Do not schedule a replacement for an accepted send.
 `failed` means delivery did not happen. A scheduled message does not answer
 the agent's open questions or plan. Attachments must be absolute paths of files (no folders).
-At most 100 pending per session, 10 000 in all and 64 MiB of text; beyond that,
+Fleet allows at most 100 open sends per session and 10 000 in all. Fleet refuses a send
+that would exceed either limit or the 64 MiB open-queue budget with
 `ResourceExhausted`.
+The budget includes text, attachment paths, and creator trees. A one-shot send
+frees capacity when it finishes. Cancelling a schedule also frees capacity.
+A recurring schedule keeps its slot and its 1,056-byte diagnostic reserve as
+part of the budget across occurrences until you cancel it or remove its target.
 `fleet_scheduled_update` (with `expected_revision` to refuse a stale edit) and
 `fleet_scheduled_cancel` work only on a `pending` send; otherwise they return `Conflict`.
 These tools take no `idempotency_key`: after an error with no answer, check

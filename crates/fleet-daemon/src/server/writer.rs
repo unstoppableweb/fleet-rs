@@ -64,6 +64,7 @@ pub(super) struct AccountOutput {
     /// The client lists `item.focused_response`; otherwise a focused response
     /// goes out as an assistant message that starts with its label.
     pub(super) focused: bool,
+    pub(super) session_labels: bool,
 }
 
 /// Remote-control ingress must pass `false`, regardless of claimed client kind.
@@ -77,6 +78,19 @@ pub(crate) fn account_labels_allowed(hello: &fleet_protocol::Hello, local_unix: 
 
 impl AccountOutput {
     fn item(&self, item: &mut fleet_core::event::Item) {
+        use fleet_core::event::{ContentBlock, ItemBody, Role};
+
+        if !self.session_labels
+            && let ItemBody::SessionLabels { at, .. } = item.body
+        {
+            item.body = ItemBody::Message {
+                role: Role::System,
+                content: vec![ContentBlock::Text {
+                    text: format!("Session labels changed · {}", at.as_millis()),
+                }],
+            };
+            return;
+        }
         if !self.handoff
             && let Some(older) = item.downgraded_handoff()
         {
@@ -110,7 +124,9 @@ impl AccountOutput {
                     if matches!(event.kind, fleet_core::EventKind::ItemUpserted { ref item }
                         if matches!(item.body, fleet_core::event::ItemBody::AccountTransition(_)
                             | fleet_core::event::ItemBody::HarnessTransition(_)
-                            | fleet_core::event::ItemBody::FocusedResponse { .. })))
+                            | fleet_core::event::ItemBody::FocusedResponse { .. })
+                            || (!self.session_labels
+                                && matches!(item.body, fleet_core::event::ItemBody::SessionLabels { .. }))))
                     && let EventBody::Session { event, .. } = Arc::make_mut(body)
                     && let fleet_core::EventKind::ItemUpserted { item } = &mut event.kind
                 {
@@ -385,6 +401,7 @@ mod tests {
                 labels: None,
                 handoff,
                 focused: true,
+                session_labels: true,
             };
             let page = output.project(Outbound::response(Response::ok(
                 1,
@@ -532,6 +549,7 @@ mod tests {
             labels: Some(Arc::clone(&kernel.deps.endpoints)),
             handoff: true,
             focused: true,
+            session_labels: true,
         };
         let mut labeled = item.clone();
         gui.item(&mut labeled);
@@ -588,6 +606,7 @@ mod tests {
                 labels: None,
                 handoff: true,
                 focused: true,
+                session_labels: true,
             };
             let response = public.project(Outbound::response(Response::ok(
                 1,
@@ -625,6 +644,7 @@ mod tests {
                 labels: None,
                 handoff: true,
                 focused: true,
+                session_labels: true,
             };
             let mut shared = (*original).clone();
             if let EventBody::Session { event, .. } = &mut shared

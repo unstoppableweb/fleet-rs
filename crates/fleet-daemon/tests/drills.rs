@@ -88,6 +88,7 @@ async fn rig(max_live: u32) -> TestResult<Rig> {
 
 fn create_req(cwd: &Path, agent: &str, worktree: Option<WorktreeId>) -> CreateSession {
     CreateSession {
+        labels: fleet_core::session_labels::SessionLabels::default(),
         speed: None,
         mcp_servers: None,
         harness: HarnessRef {

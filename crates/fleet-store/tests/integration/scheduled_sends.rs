@@ -18,6 +18,8 @@ fn send(session: SessionId, due: i64, state: ScheduledState, updated: i64) -> Sc
         input: TurnInput::text("later"),
         options: SendOptions::default(),
         due_at: Timestamp(due),
+        every_s: None,
+        last_occurrence: None,
         created_by: ScheduledBy::Client {
             client: "fleet".into(),
         },
@@ -91,6 +93,92 @@ fn migration_0014_applies_to_a_v13_database() {
         .unwrap();
     assert_eq!(version, fleet_store::SCHEMA_VERSION);
     assert_eq!(tables, 1);
+}
+
+#[tokio::test]
+async fn migration_keeps_recurring_receipts_open_and_unpruned() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = db_path(&dir);
+    let session = session();
+    let pending = send(session.id, 10, ScheduledState::Pending, 1);
+    let accepted = send(session.id, 20, ScheduledState::Sending, 1);
+    let recurring = send(session.id, 30, ScheduledState::Sending, 1);
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let mut migrations: Vec<_> =
+            std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/src/migrations"))
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| path.extension().is_some_and(|ext| ext == "sql"))
+                .collect();
+        migrations.sort_unstable();
+        for migration in &migrations[..33] {
+            conn.execute_batch(&std::fs::read_to_string(migration).unwrap())
+                .unwrap();
+        }
+        conn.pragma_update(None, "user_version", 33).unwrap();
+        let session_id = session.id.as_bytes();
+        let session_data = serde_json::to_string(&session).unwrap();
+        conn.execute(
+            "INSERT INTO sessions (id, root_id, harness, state, data, created_at, last_active_at) \
+             VALUES (?1, ?1, 'fake', 'idle', ?2, 0, 0)",
+            (session_id, session_data),
+        )
+        .unwrap();
+        for record in [&pending, &accepted, &recurring] {
+            let mut data = serde_json::to_value(record).unwrap();
+            if record.state == ScheduledState::Sending {
+                data["turn"] = serde_json::json!(fleet_core::TurnId::new());
+                data["error"] =
+                    serde_json::json!({"code": "accepted_turn_pending", "message": "accepted"});
+            }
+            if record.id == recurring.id {
+                data["every_s"] = 60.into();
+            }
+            conn.execute(
+                "INSERT INTO scheduled_sends (id, session_id, state, due_at, updated_at, data) \
+                 VALUES (?1, ?2, json_extract(?3, '$.state'), json_extract(?3, '$.due_at'), 1, ?3)",
+                (record.id.as_bytes(), session_id, data.to_string()),
+            )
+            .unwrap();
+        }
+    }
+    let store = open(&dir);
+    let conn = Store::open_read_only(&path).unwrap().unwrap();
+    let version_query = "SELECT user_version FROM pragma_user_version";
+    let version: u32 = conn.query_row(version_query, [], |row| row.get(0)).unwrap();
+    assert!(version >= 34, "migration 34 did not run (schema {version})");
+    let prune = include_str!("../../src/queries/prune_scheduled_sends.sql");
+    let mut explain = conn
+        .prepare(&format!("EXPLAIN QUERY PLAN {prune}"))
+        .unwrap();
+    let plan = explain
+        .query_map([2], |row| row.get::<_, String>(3))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert!(
+        plan.iter()
+            .any(|step| step.contains("scheduled_sends_final")),
+        "pruning did not use the final index: {plan:?}"
+    );
+    let before_prune = ids(&store, ScheduledFilter::default()).await;
+    assert!(before_prune.contains(&accepted.id));
+    let startup = store.read(scheduled::open).await.unwrap();
+    let startup_ids = startup.iter().map(|record| record.id).collect::<Vec<_>>();
+    store
+        .write(WriteCmd::PruneScheduledSends {
+            before: Timestamp(2),
+        })
+        .await
+        .unwrap();
+    let retained_ids = ids(&store, ScheduledFilter::default()).await;
+    let expected = vec![pending.id, recurring.id];
+    assert_eq!(
+        (startup_ids, retained_ids),
+        (expected.clone(), expected),
+        "startup and post-prune ids must both retain the recurring receipt",
+    );
 }
 
 #[tokio::test]

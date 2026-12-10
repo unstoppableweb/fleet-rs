@@ -876,6 +876,7 @@ async fn startup_releases_orphan_recheck_notices() {
         .create(
             &RequestCtx::internal(),
             CreateSession {
+                labels: fleet_core::session_labels::SessionLabels::default(),
                 harness: HarnessRef {
                     kind: HarnessKind::Fake,
                     agent: Some(agent.into()),

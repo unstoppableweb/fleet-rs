@@ -2173,6 +2173,7 @@ impl Rig {
         permission_mode: Option<fleet_core::model::PermissionMode>,
     ) -> SessionId {
         let req = CreateSession {
+            labels: fleet_core::session_labels::SessionLabels::default(),
             speed: None,
             mcp_servers: None,
             harness: HarnessRef {
@@ -12587,6 +12588,7 @@ async fn a_start_that_finds_every_starting_slot_taken_is_told_so() {
     let mut ctx = RequestCtx::internal();
     ctx.meta.deadline_ms = Some(600);
     let req = CreateSession {
+        labels: fleet_core::session_labels::SessionLabels::default(),
         speed: None,
         mcp_servers: None,
         harness: HarnessRef {

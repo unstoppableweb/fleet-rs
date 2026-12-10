@@ -380,6 +380,9 @@ pub mod feature {
     /// fields, and would apply a model meant for the new harness to the old
     /// one).
     pub const SESSION_HANDOFF: &str = "session.handoff";
+    /// The daemon accepts labels on create. A client that lists the feature also
+    /// reads `session_labels` transcript items.
+    pub const SESSION_LABELS: &str = "session.labels";
     /// A forced handoff stops only the tasks its `covers` names (the daemon
     /// never adds one), and none while the harness reports more work than
     /// it lists. A client checks it before it sends `force`: an older daemon
@@ -470,6 +473,9 @@ pub mod feature {
     /// advertises it, and a client lists it in `Hello::features` to be sent
     /// the event (an older client cannot decode a new event variant).
     pub const SCHEDULED_SENDS: &str = "scheduled_sends";
+
+    /// Fixed intervals on `schedule_send`.
+    pub const SCHEDULED_SENDS_RECURRING: &str = "scheduled_sends.recurring";
     /// A turn that fails on a usage or rate limit gets a resume scheduled
     /// (`ScheduledBy::UsageLimit`), and `get_usage_resume` /
     /// `set_usage_resume` with the `usage_resume` catalog event turn it on
@@ -518,6 +524,7 @@ pub mod feature {
         SESSION_ACCOUNTS,
         SESSION_ACCOUNT_LABELS,
         SESSION_HANDOFF,
+        SESSION_LABELS,
         SESSION_HANDOFF_NAMED_FORCE,
         DELEGATION_WAITING_ON,
         MCP_SERVERS_CATALOG,
@@ -537,6 +544,7 @@ pub mod feature {
         SESSION_ENDPOINT,
         SESSION_CREDENTIALS,
         SCHEDULED_SENDS,
+        SCHEDULED_SENDS_RECURRING,
         SCHEDULED_SENDS_USAGE_RESUME,
         WORKTREE_GROUPS,
         PINS,

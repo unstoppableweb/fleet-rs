@@ -486,6 +486,9 @@ impl Env {
             }
             match self.index.get(id) {
                 Some(Slot::Live(live)) => {
+                    if live.phase() == Phase::Closing {
+                        self.require_managed_stdio_exit(id)?;
+                    }
                     let reopened = Reopened::live(&live, false);
                     if reopened.session.parent.is_some() {
                         super::check_wait_expiry(self.store(), id).await?;
@@ -575,6 +578,7 @@ impl Env {
         let mut session = tokio::time::timeout_at(gate_deadline, self.load(id))
             .await
             .map_err(|_| gate_error())??;
+        self.require_managed_stdio_exit(id)?;
         let applying = matches!(reach, Reach::Open(_))
             && session
                 .handoff

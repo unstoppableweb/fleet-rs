@@ -1978,6 +1978,7 @@ async fn open_kernel(
 
 fn create_req(cwd: &Path) -> CreateSession {
     CreateSession {
+        labels: fleet_core::session_labels::SessionLabels::default(),
         speed: None,
         mcp_servers: None,
         harness: FAKE,
@@ -3524,6 +3525,7 @@ async fn a_rebuilt_reopen_gives_its_context_to_a_scheduled_first_turn() {
             TurnInput::text("scheduled hello"),
             fleet_core::model::SendOptions::default(),
             fleet_core::Timestamp(fleet_core::Timestamp::now().as_millis() + 300),
+            None,
         )
         .await
         .unwrap();

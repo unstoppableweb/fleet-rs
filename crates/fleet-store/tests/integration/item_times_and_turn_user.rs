@@ -66,6 +66,97 @@ fn create_v28(path: &std::path::Path) -> Connection {
 }
 
 #[tokio::test]
+async fn session_labels_upgrade_and_replay_in_order() {
+    use serde_json::{json, to_value};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = db_path(&dir);
+    let old = session();
+    {
+        let conn = create_v28(&path);
+        for migration in [
+            include_str!("../../src/migrations/0029_dispatch_repair.sql"),
+            include_str!("../../src/migrations/0030_acp_new_reservations.sql"),
+            include_str!("../../src/migrations/0031_item_times_and_turn_user.sql"),
+            include_str!("../../src/migrations/0032_pins.sql"),
+        ] {
+            conn.execute_batch(migration).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 32).unwrap();
+        let mut data = to_value(&old).unwrap();
+        data.as_object_mut().unwrap().remove("labels");
+        conn.execute(
+            "INSERT INTO sessions (id, root_id, harness, state, data, created_at, last_active_at, hidden) \
+             VALUES (?1, ?1, 'fake', 'idle', ?2, ?3, ?3, 0)",
+            params![old.id.as_bytes(), data.to_string(), old.created_at.as_millis()],
+        ).unwrap();
+    }
+
+    let store = Store::open(&path, StoreConfig::default()).unwrap();
+    let old_id = old.id;
+    store
+        .read_blocking(move |conn| {
+            let version =
+                conn.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))?;
+            assert!(version > 32);
+            let data: String = conn.query_row(
+                "SELECT data FROM sessions WHERE id = ?1",
+                [old_id.as_bytes()],
+                |row| row.get(0),
+            )?;
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&data).unwrap()["labels"],
+                json!({})
+            );
+            let row = fleet_store::sessions::get(conn, old_id)?.unwrap();
+            assert_eq!(to_value(row).unwrap()["labels"], json!({}));
+            Ok(())
+        })
+        .unwrap();
+
+    let labels = json!({"task": "repo#4", "group": "build"});
+    let mut new = session();
+    new.id = SessionId::new();
+    new.root = new.id;
+    let id = new.id;
+    let at = new.created_at;
+    let mut row = to_value(new).unwrap();
+    row["labels"] = labels.clone();
+    let row = serde_json::from_value(row).unwrap();
+    let created = fleet_core::event::Item::session_created(id, at);
+    store.write(WriteCmd::create_session(row)).await.unwrap();
+    drop(store);
+
+    let store = Store::open(&path, StoreConfig::default()).unwrap();
+    store
+        .read_blocking(move |conn| {
+            let row = fleet_store::sessions::get(conn, id)?.unwrap();
+            assert_eq!(row.labels.get("task"), Some("repo#4"));
+            assert_eq!(to_value(row).unwrap()["labels"], labels);
+            let first = items::page(conn, id, &fleet_store::Page::first(1))?;
+            assert_eq!(first.rows[0].item.id, created.id);
+            let second = items::page(
+                conn,
+                id,
+                &fleet_store::Page {
+                    limit: 1,
+                    after: first.next,
+                },
+            )?;
+            let item = &second.rows[0].item;
+            assert!(second.next.is_none());
+            assert_eq!(item.order, Some(2));
+            assert!(item.created_at.is_some());
+            assert_eq!(
+                to_value(&item.body).unwrap(),
+                json!({"type": "session_labels", "at": at, "labels": labels})
+            );
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[tokio::test]
 async fn an_older_store_upgrades_and_only_new_items_get_a_creation_time() {
     let dir = tempfile::tempdir().unwrap();
     let path = db_path(&dir);

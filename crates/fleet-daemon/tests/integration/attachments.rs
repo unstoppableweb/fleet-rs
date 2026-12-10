@@ -78,6 +78,7 @@ async fn rig_with_drivers(drivers: DriverRegistry) -> Rig {
 
 fn create_req(cwd: &Path, agent: Option<&str>) -> CreateSession {
     CreateSession {
+        labels: fleet_core::session_labels::SessionLabels::default(),
         speed: None,
         mcp_servers: None,
         harness: HarnessRef {

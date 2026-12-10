@@ -430,6 +430,32 @@ impl Client {
 
     fn check_request(&self, body: &RequestBody) -> Result<()> {
         let method = body.method();
+        if matches!(body,
+            RequestBody::CreateSession(params)
+            | RequestBody::CreateSessionWithTurn(params)
+            | RequestBody::CreateSessionWithTurnAndSubscribe(params) if !params.labels.is_empty())
+            && !self
+                .manifest()
+                .has_feature(fleet_protocol::handshake::feature::SESSION_LABELS)
+        {
+            return Err(ClientError::Unsupported {
+                method: fleet_protocol::handshake::feature::SESSION_LABELS,
+            });
+        }
+        if matches!(
+            body,
+            RequestBody::ScheduleSend {
+                every_s: Some(_),
+                ..
+            }
+        ) && !self
+            .manifest()
+            .has_feature(feature::SCHEDULED_SENDS_RECURRING)
+        {
+            return Err(ClientError::Unsupported {
+                method: feature::SCHEDULED_SENDS_RECURRING,
+            });
+        }
         if matches!(
             body,
             RequestBody::UpdateProject {
