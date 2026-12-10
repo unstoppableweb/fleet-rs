@@ -398,13 +398,14 @@ impl GitRunner {
     /// critical section. The lock is taken *before* a global permit, so a
     /// call queued behind a busy repo never occupies budget.
     pub async fn lock_repo(&self, repo: &Path) -> RepoGuard {
+        let key = repo_lock_key(repo);
         let lock = {
             let mut locks = self.inner.repo_locks.lock();
-            if let Some(l) = locks.get(repo) {
+            if let Some(l) = locks.get(&key) {
                 Arc::clone(l)
             } else {
                 let l = Arc::new(tokio::sync::Mutex::new(()));
-                locks.insert(repo.to_owned(), Arc::clone(&l));
+                locks.insert(key, Arc::clone(&l));
                 l
             }
         };
@@ -476,8 +477,15 @@ impl GitRunner {
             cmd.arg("-c").arg("core.fsmonitor=false");
         }
         if cfg.disable_hooks {
+            // Git for Windows recognizes lowercase `nul` (uppercase `NUL` fails
+            // with EINVAL in config/hook path checks); Unix uses `/dev/null`.
+            #[cfg(windows)]
+            cmd.arg("-c").arg("core.hooksPath=nul");
+            #[cfg(not(windows))]
             cmd.arg("-c").arg("core.hooksPath=/dev/null");
         }
+        #[cfg(windows)]
+        cmd.arg("-c").arg("core.longpaths=true");
         if let Some(dir) = &call.git_dir {
             let mut arg = OsString::from("--git-dir=");
             arg.push(dir);
@@ -499,8 +507,12 @@ impl GitRunner {
             cmd.env("GIT_OPTIONAL_LOCKS", "0");
         }
         if cfg.isolate_config {
+            #[cfg(windows)]
+            let null_cfg = "nul";
+            #[cfg(not(windows))]
+            let null_cfg = "/dev/null";
             cmd.env("GIT_CONFIG_NOSYSTEM", "1")
-                .env("GIT_CONFIG_GLOBAL", "/dev/null");
+                .env("GIT_CONFIG_GLOBAL", null_cfg);
         }
         for (k, v) in &call.env {
             cmd.env(k, v);
@@ -518,6 +530,12 @@ impl GitRunner {
         .kill_on_drop(true);
         #[cfg(unix)]
         cmd.process_group(0);
+        #[cfg(windows)]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+            cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+        }
         cmd
     }
 
@@ -566,11 +584,9 @@ impl GitRunner {
         let now = c.in_flight.fetch_add(1, Ordering::Relaxed) + 1;
         c.peak.fetch_max(now, Ordering::Relaxed);
         let _in_flight = InFlight(c);
-        let pid = child.id();
-        // Declared after `child`, so it drops first: a caller that gives up
-        // (a cancelled clone, a dropped request) takes the whole process
-        // group down, not just git.
-        let mut group = GroupGuard::new(pid);
+        // Declare the guard after the child so cancellation drops the process
+        // group or attached Job Object first.
+        let mut group = GroupGuard::new(&child);
 
         let stdout_limit = call
             .stdout_limit
@@ -579,7 +595,7 @@ impl GitRunner {
         let driven = tokio::select! {
             biased;
             () = &mut cancelled => {
-                let _ = kill_tree(&mut child, pid).await;
+                let _ = group.kill_tree(&mut child).await;
                 group.disarm();
                 return Err(cancellation_error());
             }
@@ -587,19 +603,18 @@ impl GitRunner {
             timeout,
             drive(
                 &mut child,
-                pid,
+                &group,
                 stdout_limit,
                 call.stdout_overflow,
                 call.stdin.as_deref(),
             ),
         ) => driven,
         };
-        // Past this point the outcome is handled explicitly below.
-        group.disarm();
         let driven = match driven {
             Ok(r) => r,
             Err(_elapsed) => {
-                let _ = kill_tree(&mut child, pid).await;
+                let _ = group.kill_tree(&mut child).await;
+                group.disarm();
                 c.timed_out.fetch_add(1, Ordering::Relaxed);
                 let argv = Self::argv(call);
                 tracing::warn!(?timeout, "git call timed out; killed");
@@ -610,13 +625,15 @@ impl GitRunner {
         let driven = match driven {
             Ok(d) => d,
             Err(source) => {
-                let _ = kill_tree(&mut child, pid).await;
+                let _ = group.kill_tree(&mut child).await;
+                group.disarm();
                 return Err(GitError::Pipe {
                     argv: Self::argv(call),
                     source,
                 });
             }
         };
+        group.disarm();
         if driven.stdout_overflow && call.stdout_overflow == StdoutOverflow::Error {
             return Err(GitError::OutputTooLarge {
                 argv: Self::argv(call),
@@ -644,7 +661,24 @@ impl GitRunner {
     }
 }
 
-/// Kills git's process group when dropped while still armed.
+fn repo_lock_key(repo: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        PathBuf::from(
+            fleet_core::file_uri::strip_verbatim(&repo.to_string_lossy())
+                .replace('/', r"\")
+                .trim_end_matches('\\')
+                .to_ascii_lowercase(),
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        repo.to_owned()
+    }
+}
+
+/// Terminates the process group or attached Job Object when this guard drops
+/// while armed.
 ///
 /// `kill_on_drop` reaches only git's own pid, so the helpers it started
 /// (`git-remote-https`, `index-pack`, ssh, hooks) would outlive a cancelled
@@ -654,36 +688,80 @@ impl GitRunner {
 struct GroupGuard {
     #[cfg(unix)]
     pgid: Option<rustix::process::Pid>,
+    #[cfg(windows)]
+    job: Option<crate::win_job::WinJob>,
+    #[cfg(windows)]
+    armed: bool,
 }
 
 impl GroupGuard {
-    fn new(pid: Option<u32>) -> Self {
+    fn new(child: &Child) -> Self {
         #[cfg(unix)]
         {
             Self {
-                pgid: pid
+                pgid: child
+                    .id()
                     .and_then(|p| i32::try_from(p).ok())
                     .and_then(rustix::process::Pid::from_raw),
             }
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
         {
-            let _ = pid;
+            let job = child.raw_handle().and_then(|handle| {
+                match crate::win_job::WinJob::attach(handle) {
+                    Ok(job) => Some(job),
+                    Err(error) => {
+                        tracing::debug!(%error, "could not attach git child to Job Object");
+                        None
+                    }
+                }
+            });
+            Self { job, armed: true }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = child;
             Self {}
         }
     }
 
+    fn terminate_group(&self) {
+        #[cfg(unix)]
+        if let Some(pgid) = self.pgid {
+            // The child leads its own group (`process_group(0)`), so this takes
+            // out ssh / remote helpers / hooks it started too. Failure means the
+            // group is already gone.
+            let _ = rustix::process::kill_process_group(pgid, rustix::process::Signal::KILL);
+        }
+        #[cfg(windows)]
+        if let Some(job) = &self.job {
+            job.terminate();
+        }
+    }
+
+    /// Terminates the process group or attached Job Object, then terminates and
+    /// reaps the Git child.
+    async fn kill_tree(&self, child: &mut Child) -> std::io::Result<std::process::ExitStatus> {
+        self.terminate_group();
+        let _ = child.start_kill();
+        child.wait().await
+    }
+
     #[cfg_attr(
-        not(unix),
+        not(any(unix, windows)),
         expect(
             clippy::unused_self,
-            reason = "matches the Unix signature; process-group guards are Unix-only"
+            reason = "matches the Unix/Windows signature; process-group guards are platform-specific"
         )
     )]
     fn disarm(&mut self) {
         #[cfg(unix)]
         {
             self.pgid = None;
+        }
+        #[cfg(windows)]
+        {
+            self.armed = false;
         }
     }
 }
@@ -693,6 +771,12 @@ impl Drop for GroupGuard {
         #[cfg(unix)]
         if let Some(pgid) = self.pgid {
             let _ = rustix::process::kill_process_group(pgid, rustix::process::Signal::KILL);
+        }
+        #[cfg(windows)]
+        if self.armed
+            && let Some(job) = &self.job
+        {
+            job.terminate();
         }
     }
 }
@@ -745,7 +829,7 @@ async fn read_capped<R: AsyncRead + Unpin>(
 /// Collects stdout, stderr and the exit status concurrently.
 async fn drive(
     child: &mut Child,
-    pid: Option<u32>,
+    group: &GroupGuard,
     max_stdout: usize,
     stdout_overflow: StdoutOverflow,
     input: Option<&[u8]>,
@@ -768,13 +852,13 @@ async fn drive(
                 status = child.wait() => {
                     let status = status?;
                     match kill_rx.await {
-                        Ok(()) => kill_tree(child, pid).await.map(|_| status),
+                        Ok(()) => group.kill_tree(child).await.map(|_| status),
                         Err(_) => Ok(status),
                     }
                 },
                 kill = &mut kill_rx => {
                     if kill.is_ok() {
-                        kill_tree(child, pid).await
+                        group.kill_tree(child).await
                     } else {
                         child.wait().await
                     }
@@ -803,29 +887,4 @@ async fn drive(
         stdout_capped,
         stderr,
     })
-}
-
-/// Kills git and everything in its process group, then reaps it.
-async fn kill_tree(
-    child: &mut Child,
-    pid: Option<u32>,
-) -> std::io::Result<std::process::ExitStatus> {
-    kill_process_group(pid);
-    let _ = child.start_kill();
-    child.wait().await
-}
-
-fn kill_process_group(pid: Option<u32>) {
-    #[cfg(unix)]
-    if let Some(pgid) = pid
-        .and_then(|p| i32::try_from(p).ok())
-        .and_then(rustix::process::Pid::from_raw)
-    {
-        // The child leads its own group (`process_group(0)`), so this takes
-        // out ssh / remote helpers / hooks it started too. Failure means the
-        // group is already gone.
-        let _ = rustix::process::kill_process_group(pgid, rustix::process::Signal::KILL);
-    }
-    #[cfg(not(unix))]
-    let _ = pid;
 }

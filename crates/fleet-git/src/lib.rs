@@ -21,7 +21,34 @@ pub mod source;
 pub mod status;
 mod untracked;
 pub mod watch;
+#[cfg(windows)]
+mod win_job;
 pub mod worktree;
+
+pub(crate) fn canonicalize(path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+    #[cfg(windows)]
+    {
+        fleet_core::win_fs::canonicalize(path)
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::canonicalize(path)
+    }
+}
+
+pub(crate) async fn canonicalize_async(
+    path: &std::path::Path,
+) -> std::io::Result<std::path::PathBuf> {
+    let canon = tokio::fs::canonicalize(path).await?;
+    #[cfg(windows)]
+    {
+        Ok(fleet_core::win_fs::strip_verbatim_prefix(&canon))
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(canon)
+    }
+}
 
 pub use diffstat::{
     CommittedCache, DiffBase, DiffCache, DiffInputs, DiffStats, LineDelta, UncommittedCache,

@@ -186,6 +186,17 @@ pub fn strip_verbatim_prefix(path: &Path) -> PathBuf {
     PathBuf::from(crate::file_uri::strip_verbatim(s))
 }
 
+/// Canonicalizes `path` and strips any Windows verbatim prefix (`\\?\` or
+/// `\\?\UNC\`) so the returned path works with `git.exe` and matches
+/// non-verbatim paths consistently.
+///
+/// # Errors
+/// Propagates errors from [`std::fs::canonicalize`].
+pub fn canonicalize(path: &Path) -> io::Result<PathBuf> {
+    let canon = std::fs::canonicalize(path)?;
+    Ok(strip_verbatim_prefix(&canon))
+}
+
 /// Normalizes a Windows path for case-insensitive containment checks by
 /// stripping verbatim prefixes, folding `/` to `\`, and lowercasing ASCII.
 #[must_use]
@@ -218,18 +229,21 @@ pub fn path_eq_ci(a: &Path, b: &Path) -> bool {
 }
 
 /// Strips `root` from `path` on Windows ignoring ASCII case, separator
-/// differences, and `\\?\` verbatim prefixes, returning the relative suffix.
+/// differences, and `\\?\` verbatim prefixes, returning the relative suffix
+/// with its original casing preserved.
 #[must_use]
 pub fn strip_prefix_ci(path: &Path, root: &Path) -> Option<PathBuf> {
-    let p = normalize_ci(path);
+    let clean_p = crate::file_uri::strip_verbatim(&path.to_string_lossy()).replace('/', r"\");
+    let p_lower = clean_p.to_ascii_lowercase();
     let r = normalize_ci(root);
     let r = r.trim_end_matches('\\');
-    if r.is_empty() || !p.starts_with(r) {
+    if r.is_empty() || !p_lower.starts_with(r) {
         return None;
     }
-    match p.as_bytes().get(r.len()) {
+    // `to_ascii_lowercase` is 1:1 byte-aligned with `clean_p`.
+    match p_lower.as_bytes().get(r.len()) {
         None => Some(PathBuf::new()),
-        Some(b'\\') => Some(PathBuf::from(&p[r.len() + 1..])),
+        Some(b'\\') => Some(PathBuf::from(&clean_p[r.len() + 1..])),
         Some(_) => None,
     }
 }

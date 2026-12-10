@@ -126,7 +126,10 @@ fn stale((checkout, attachment): (PathBuf, Attachment)) -> Option<Stale> {
     match attach::resolve_link(&checkout) {
         CheckoutLink::Missing => Some(Stale::Gone),
         CheckoutLink::GitDir(dir)
-            if dir == attach::admin_dir(&attachment.common, &attachment.admin) =>
+            if super::same_path(
+                &dir,
+                &attach::admin_dir(&attachment.common, &attachment.admin),
+            ) =>
         {
             None
         }
@@ -347,8 +350,11 @@ impl Inner {
         probe: &Probe,
         old: Option<&Attachment>,
     ) -> Result<Attachment, Refusal> {
-        let canonical = tokio::fs::canonicalize(path).await.ok();
-        if canonical.as_deref() != Some(path) {
+        let canonical = super::canonicalize_async(path).await.ok();
+        if !canonical
+            .as_deref()
+            .is_some_and(|c| super::same_path(c, path))
+        {
             return Err(Refusal::NotCanonical(path.to_owned()));
         }
         for inside in [path, probe.common_dir.as_path()] {
@@ -356,7 +362,7 @@ impl Inner {
                 return Err(Refusal::InsideFleetDirs(inside.to_owned()));
             }
         }
-        let same_repository = old.is_some_and(|o| o.common == probe.common_dir);
+        let same_repository = old.is_some_and(|o| super::same_path(&o.common, &probe.common_dir));
         if !same_repository
             && self
                 .check_belongs(&vetter.project, vetter.local_common.as_deref(), path, probe)
@@ -726,7 +732,7 @@ mod tests {
     #[test]
     fn a_record_is_valid_only_while_the_checkouts_git_leads_to_it() {
         let tmp = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let root = crate::worktrees::canonicalize_sync(tmp.path()).unwrap();
         let common = root.join("repo/.git");
         std::fs::create_dir_all(common.join("worktrees/feat")).unwrap();
         let checkout = root.join("feat");

@@ -400,7 +400,7 @@ impl Inner {
             .await
             .map_err(|e| ServiceError::internal(format!("create {}: {e}", parent.display())))?;
         // Git stores real paths; keep ours identical so lookups by path agree.
-        let parent = tokio::fs::canonicalize(&parent)
+        let parent = super::canonicalize_async(&parent)
             .await
             .map_err(|e| ServiceError::internal(format!("resolve {}: {e}", parent.display())))?;
         let explicit = slug.is_some();
@@ -888,10 +888,11 @@ impl Inner {
     /// row: `<worktrees>/<project slug>/<slug>`.
     pub(super) async fn owns_dir(&self, project: &Project, row: &Worktree) -> bool {
         let root = &self.deps.paths.worktrees;
-        let root = tokio::fs::canonicalize(root)
+        let root = super::canonicalize_async(root)
             .await
-            .unwrap_or_else(|_| root.clone());
-        row.path == root.join(project.slug.as_str()).join(row.slug.as_str())
+            .unwrap_or_else(|_| super::strip_verbatim_fallback(root));
+        let expected = root.join(project.slug.as_str()).join(row.slug.as_str());
+        super::same_path(&row.path, &expected)
     }
 
     /// Persists and announces `Failed{reason}`.
