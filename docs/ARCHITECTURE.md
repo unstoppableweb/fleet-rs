@@ -2517,7 +2517,7 @@ harness name.
 Fleet sends the Claude append in `initialize.appendSystemPrompt` over stdin.
 Fleet does not add this text to the argument list or environment.
 Fleet omits the replacement prompt and does not set the snapshot policy.
-When Fleet sends an append, it discards stderr and masks startup diagnostic text.
+When Fleet sends an append, it discards stderr and masks diagnostics through the initialize acknowledgment and first native init, or until the child exits.
 
 ### Timestamped session history (`session.lifecycle`)
 

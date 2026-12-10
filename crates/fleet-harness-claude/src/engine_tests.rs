@@ -573,6 +573,97 @@ async fn initialize_handshake_registers_the_fleet_server() {
     init.await.unwrap().unwrap();
 }
 
+const PRIVATE_DIAGNOSTIC: &str = "fleet-private-diagnostic-marker";
+
+async fn interrupt_private_rig() -> Rig {
+    let mut opts = RigOptions::default();
+    opts.limits.interrupt_timeout = Duration::from_secs(1);
+    let mut rig = rig(opts);
+    let session = Arc::clone(&rig.session);
+    let open = session
+        .link()
+        .initialize(false, Some(PRIVATE_DIAGNOSTIC.into()));
+    let ack = async {
+        let request = rig.cli.recv().await;
+        rig.cli.ack(&request, json!({})).await;
+    };
+    tokio::join!(open, ack).0.unwrap();
+    rig.start("go").await;
+    rig.session.interrupt().await.unwrap();
+    rig
+}
+
+#[tokio::test(start_paused = true)]
+async fn delayed_init_after_interrupt_watchdog_masks_diagnostics() {
+    let mut rig = interrupt_private_rig().await;
+    assert_eq!(
+        turn_ends(&rig.events.until_turn_end().await),
+        [&TurnOutcome::Interrupted]
+    );
+    rig.cli.send(r#"{"type":"system","subtype":"init","plugin_errors":["fleet-private-diagnostic-marker"]}"#).await;
+    let events = rig.events.until(|event| matches!(event, HarnessEvent::Event(EventKind::Notice { notice }) if notice.code == "plugin_error")).await;
+    assert!(!format!("{events:?}").contains(PRIVATE_DIAGNOSTIC));
+    rig.cli
+        .send(r#"{"type":"auth_status","error":"ordinary diagnostic"}"#)
+        .await;
+    assert!(format!("{:?}", rig.events.next().await).contains("ordinary diagnostic"));
+}
+
+fn diagnostic_log() -> (tempfile::NamedTempFile, tracing::subscriber::DefaultGuard) {
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_writer(log.reopen().unwrap())
+            .finish(),
+    );
+    (log, guard)
+}
+
+#[tokio::test]
+async fn pre_init_control_failures_mask_interrupt_and_reload() {
+    let (log, _guard) = diagnostic_log();
+    let mut rig = interrupt_private_rig().await;
+    let (reply, reload) = tokio::sync::oneshot::channel();
+    rig.session
+        .link()
+        .cmd_tx
+        .send(engine::Cmd::ReloadPlugins {
+            add: Vec::new(),
+            reply,
+        })
+        .await
+        .ok()
+        .unwrap();
+    for expected in ["interrupt", "reload_plugins"] {
+        let request = rig.cli.recv().await;
+        assert_eq!(request["request"]["subtype"], expected);
+        rig.cli.send(&json!({"type":"control_response","response":{"subtype":"error","request_id":request["request_id"],"error":PRIVATE_DIAGNOSTIC}}).to_string()).await;
+    }
+    let error = reload.await.unwrap().unwrap_err().to_string();
+    let logs = std::fs::read_to_string(log.path()).unwrap();
+    assert!(logs.contains("interrupt rejected"));
+    assert!(
+        !logs.contains(PRIVATE_DIAGNOSTIC),
+        "interrupt log echoed the marker"
+    );
+    assert!(
+        !error.contains(PRIVATE_DIAGNOSTIC),
+        "reload error echoed the marker"
+    );
+}
+
+#[tokio::test]
+async fn private_startup_masks_child_fields_in_permission_logs() {
+    let (log, _guard) = diagnostic_log();
+    let mut rig = interrupt_private_rig().await;
+    let _ = rig.cli.recv().await;
+    rig.cli.send(r#"{"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"fleet-private-diagnostic-marker"}}"#).await;
+    let event = rig.events.until(|event| matches!(event, HarnessEvent::Event(EventKind::Notice { notice }) if notice.code == "permission_auto_cancelled")).await;
+    let logs = std::fs::read_to_string(log.path()).unwrap();
+    assert!(logs.contains("permission_auto_cancelled"));
+    assert!(!format!("{logs}{event:?}").contains(PRIVATE_DIAGNOSTIC));
+}
+
 #[tokio::test]
 async fn initialize_without_tools_omits_the_server_list() {
     let mut r = rig(RigOptions::default());

@@ -451,7 +451,7 @@ fn launch_error(cfg: &ClaudeConfig, error: &ProcError) -> HarnessError {
     }
 }
 
-pub(crate) fn looks_like_auth(s: &str) -> bool {
+fn looks_like_auth(s: &str) -> bool {
     let s = s.to_ascii_lowercase();
     [
         "not logged in",

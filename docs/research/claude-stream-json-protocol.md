@@ -181,6 +181,7 @@ that Fleet sends `appendSystemPrompt` over stdin on open. Fleet omits
 `systemPrompt` and `systemPromptSnapshot`. A successful handshake does not
 show that Claude used the append. The owner must approve a live check of
 new, resumed, forked, and handoff sessions, including after compaction.
+With an append, Fleet uses structured auth signals and discards stderr. A failure reported only on stderr cannot produce a typed auth error.
 
 Initialize **response** keys (success `response`) [LIVE run1 line 1]:
 `account{email,organization,subscriptionType,apiProvider}, agents[{name,description}], analytics_disabled, available_output_styles, capabilities, claude_code_version, commands[{name,description,argumentHint,builtin}], current_permission_mode, fast_mode_state, fast_mode_disabled_reason, feedback_mode, models[{value,resolvedModel,displayName,description,supportsEffort,supportedEffortLevels,supportsAdaptiveThinking,supportsFastMode,supportsAutoMode,supportsThinkingOff}], output_style, pid, session_state, user_output_styles_dir, remote_control_*`; the envelope also carries `pending_permission_requests` / `pending_user_dialog_requests` (null on a fresh session). **Contains account email/org: never log it raw.** With `sdkMcpServers`, the CLI performs the MCP `initialize` handshake *before* answering `initialize`; the SDK must keep reading and answering `mcp_message` while it waits [LIVE run10: mcp_message at 346 ms, init response at 350 ms].

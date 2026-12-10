@@ -445,6 +445,7 @@ where
         limits,
         pending: HashMap::new(),
         private_startup: false,
+        startup_auth_failed: false,
         next_ctl: 0,
         usage: crate::usage::Tracker::new(fresh, &shared.native.lock().extra),
         cost_baseline: fresh.then_some(0.0),
@@ -596,6 +597,7 @@ struct Actor<R> {
     limits: Limits,
     pending: HashMap<String, PendingCtl>,
     private_startup: bool,
+    startup_auth_failed: bool,
     next_ctl: u64,
     /// Last cumulative `total_cost_usd`; `None` while unknown (resumed).
     cost_baseline: Option<f64>,
@@ -727,11 +729,19 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
 
     // ----- emitting and writing ------------------------------------------
 
+    fn diagnostic<'a>(&self, text: &'a str) -> &'a str {
+        if self.private_startup {
+            "Claude startup diagnostic omitted."
+        } else {
+            text
+        }
+    }
+
     async fn emit(&mut self, mut kind: EventKind) {
         if self.private_startup
             && let EventKind::Notice { notice } = &mut kind
         {
-            notice.message = "Claude startup diagnostic omitted.".into();
+            notice.message = self.diagnostic(&notice.message).into();
         }
         if self.sink.emit(kind).await.is_err() {
             self.fatal.get_or_insert(EndReason::SinkClosed);
@@ -865,10 +875,10 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
         // CLI may still be blocked on it, so it is answered (a denial that
         // also stops the CLI) and resolved before the turn is announced over.
         self.cancel_approvals(true).await;
-        if std::mem::take(&mut self.private_startup)
+        if self.private_startup
             && let TurnOutcome::Failed { message, .. } = &mut outcome
         {
-            *message = "Claude startup diagnostic omitted.".into();
+            *message = self.diagnostic(message).into();
         }
         self.shared.denied.lock().clear();
         let fork_point = self.fork_point.take().filter(|(ended, _)| *ended == turn);
@@ -937,7 +947,8 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
             if let Some(p) = self.pending.remove(&id) {
                 match p.kind {
                     PendingKind::Init(reply) => {
-                        let _ = reply.send(Err(HarnessError::Timeout("initialize")));
+                        let _ = reply
+                            .send(Err(self.startup_error(HarnessError::Timeout("initialize"))));
                     }
                     PendingKind::Mode(_) => {
                         self.emit(notice(
@@ -1050,6 +1061,7 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
                 reply,
             } => {
                 self.private_startup = append_system_prompt.is_some();
+                self.startup_auth_failed = false;
                 let managed = self.managed.clone();
                 let mut servers = Vec::new();
                 if sdk_servers {
@@ -1645,11 +1657,11 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
                 TurnOutcome::Failed { message, .. } => message,
                 other => format!("claude ended before initialize: {other:?}"),
             };
-            let _ = reply.send(Err(self.initialize_error(message, |message| {
-                HarnessError::Launch {
-                    program: "claude".into(),
-                    message,
-                }
+            self.startup_auth_failed |= self.private_startup
+                && parsed.api_error_status.as_ref().and_then(Value::as_u64) == Some(401);
+            let _ = reply.send(Err(self.startup_error(HarnessError::Launch {
+                program: "claude".into(),
+                message: self.diagnostic(&message).into(),
             })));
             return;
         }
@@ -1919,9 +1931,7 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
     /// of (for example `ExitPlanMode`) is announced.
     async fn on_cli_mode(&mut self, arg: &str) {
         let Some(mode) = permission_mode_from_arg(arg) else {
-            if !self.private_startup {
-                tracing::debug!(session = %self.shared.session, mode = arg, "claude is in a permission mode fleet has no equivalent for");
-            }
+            tracing::debug!(session = %self.shared.session, mode = self.diagnostic(arg), "claude is in a permission mode fleet has no equivalent for");
             return;
         };
         self.apply_mode(mode).await;
@@ -2112,6 +2122,12 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
 
     async fn on_auth_status(&mut self, text: &str) {
         let v: Value = serde_json::from_str(text).unwrap_or_default();
+        if self.private_startup
+            && let Some(authenticating) = v["isAuthenticating"].as_bool()
+        {
+            self.startup_auth_failed =
+                !authenticating && v["error"].as_str().is_some_and(|error| !error.is_empty());
+        }
         if let Some(err) = v.get("error").and_then(Value::as_str) {
             self.emit(notice(Severity::Error, "auth_status", err)).await;
         }
@@ -2119,17 +2135,11 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
 
     // ----- control_response / control_cancel_request ----------------------
 
-    fn initialize_error(
-        &self,
-        message: String,
-        fallback: impl FnOnce(String) -> HarnessError,
-    ) -> HarnessError {
-        match self.private_startup {
-            false => fallback(message),
-            true if crate::driver::looks_like_auth(&message) => {
-                HarnessError::Auth("Claude authentication failed.".into())
-            }
-            true => fallback("Claude failed to initialize.".into()),
+    fn startup_error(&self, fallback: HarnessError) -> HarnessError {
+        if self.startup_auth_failed {
+            HarnessError::Auth("Claude authentication failed.".into())
+        } else {
+            fallback
         }
     }
 
@@ -2147,14 +2157,15 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
         let result = if body.subtype.as_ref() == "success" {
             Ok(())
         } else {
-            Err(body.error.unwrap_or_else(|| "request failed".to_owned()))
+            Err(self
+                .diagnostic(body.error.as_deref().unwrap_or("request failed"))
+                .to_owned())
         };
         let mut payload = body.response;
         match pending.kind {
             PendingKind::ManagedMcpAck => {}
             PendingKind::Init(reply) => {
                 if result.is_ok() {
-                    self.private_startup &= !self.init_seen;
                     self.record_prompt_version(
                         payload
                             .as_ref()
@@ -2169,11 +2180,13 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
                     // details) is dropped unread.
                     let commands = payload.as_mut().and_then(|p| p.get_mut("commands"));
                     self.report_commands(commands.map(Value::take)).await;
+                    self.private_startup &= !self.init_seen;
                 }
-                let _ = reply.send(
-                    result
-                        .map_err(|message| self.initialize_error(message, HarnessError::Protocol)),
-                );
+                let _ =
+                    reply
+                        .send(result.map_err(|message| {
+                            self.startup_error(HarnessError::Protocol(message))
+                        }));
             }
             PendingKind::Effort(effort) => match result {
                 Ok(()) => {
@@ -2403,7 +2416,7 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
             };
             self.write(success_line(&cli_id, serde_json::to_value(&result).ok()))
                 .await;
-            tracing::info!(session = %self.shared.session, request = %cli_id, tool = %req.tool_name,
+            tracing::info!(session = %self.shared.session, request = %self.diagnostic(&cli_id), tool = %self.diagnostic(&req.tool_name),
                 "permission_auto_cancelled: turn interrupted");
             self.emit(notice(
                 Severity::Info,
@@ -2425,7 +2438,7 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
                 updated_input: req.input,
                 updated_permissions: None,
             };
-            tracing::info!(session = %self.shared.session, request = %cli_id, tool = %req.tool_name, tool_use_id = ?req.tool_use_id,
+            tracing::info!(session = %self.shared.session, request = %self.diagnostic(&cli_id), tool = %self.diagnostic(&req.tool_name), tool_use_id = ?req.tool_use_id.as_deref().map(|id| self.diagnostic(id)),
                 "permission_auto_approved: full access");
             self.write(success_line(&cli_id, serde_json::to_value(&result).ok()))
                 .await;
@@ -2671,6 +2684,9 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
         self.shared.inflight.lock().clear();
 
         let Reaped { detail, exited } = self.proc.reaped().await;
+        let detail = self.diagnostic(&detail);
+        let exit_message = exit_message(&reason, detail);
+        let unconfirmed = (!exited).then(|| format!("claude did not confirm its exit ({detail}); its process may still write to the conversation"));
         self.shared
             .history_process_exited
             .store(exited, Ordering::Release);
@@ -2679,20 +2695,20 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
                 TurnOutcome::Interrupted
             } else {
                 TurnOutcome::Failed {
-                    message: exit_message(&reason, &detail),
+                    message: exit_message.clone(),
                     retryable: !matches!(reason, EndReason::Protocol(_)),
                 }
             };
             let by = if exited { EndBy::Reaped } else { EndBy::Fleet };
             self.end_turn(by, outcome, None).await;
         }
-        for (_, pending) in self.pending.drain() {
+        for (_, pending) in std::mem::take(&mut self.pending) {
             match pending.kind {
                 PendingKind::Init(reply) => {
-                    let _ = reply.send(Err(HarnessError::Launch {
+                    let _ = reply.send(Err(self.startup_error(HarnessError::Launch {
                         program: "claude".into(),
-                        message: exit_message(&reason, &detail),
-                    }));
+                        message: exit_message.clone(),
+                    })));
                 }
                 PendingKind::Reload(reply) => {
                     let _ = reply.send(Err(HarnessError::Closed));
@@ -2717,14 +2733,10 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
         let exit = if exited {
             self.shared.compaction_step(CompactionStep::Closed);
             HarnessEvent::Exited {
-                error: (!requested).then(|| exit_message(&reason, &detail)),
+                error: (!requested).then_some(exit_message),
             }
         } else {
-            HarnessEvent::UnconfirmedExit {
-                error: Some(format!(
-                    "claude did not confirm its exit ({detail}); its process may still write to the conversation"
-                )),
-            }
+            HarnessEvent::UnconfirmedExit { error: unconfirmed }
         };
         if self.shared.claim_exit() {
             let _ = self.sink.send(exit).await;
