@@ -110,9 +110,9 @@ impl AsRef<Path> for TempDir {
 #[cfg(windows)]
 impl Drop for TempDir {
     fn drop(&mut self) {
-        if let Err(error) = remove_windows_dir(&self.path) {
+        if let Err(err) = remove_windows_dir(&self.path) {
             eprintln!(
-                "cannot remove test directory {}: {error}",
+                "cannot remove test directory {}: {err}",
                 self.path.display()
             );
         }
@@ -122,9 +122,6 @@ impl Drop for TempDir {
 #[cfg(windows)]
 fn clear_readonly_tree(path: &Path) {
     use std::os::windows::fs::MetadataExt as _;
-
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return;
     };
@@ -132,35 +129,30 @@ fn clear_readonly_tree(path: &Path) {
     if perms.readonly() {
         #[expect(
             clippy::permissions_set_readonly_false,
-            reason = "Windows-only cleanup of temporary read-only test trees; clearing FILE_ATTRIBUTE_READONLY does not modify NTFS DACLs"
+            reason = "Windows test-tree cleanup clears FILE_ATTRIBUTE_READONLY without modifying NTFS DACLs"
         )]
         perms.set_readonly(false);
         let _ = std::fs::set_permissions(path, perms);
     }
-    if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 || !meta.is_dir() {
-        return;
-    }
-    let Ok(entries) = std::fs::read_dir(path) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        clear_readonly_tree(&entry.path());
+    if (meta.file_attributes() & 0x0400) == 0
+        && meta.is_dir()
+        && let Ok(entries) = std::fs::read_dir(path)
+    {
+        for entry in entries.flatten() {
+            clear_readonly_tree(&entry.path());
+        }
     }
 }
 
 #[cfg(windows)]
 fn remove_windows_dir(path: &Path) -> io::Result<()> {
-    clear_readonly_tree(path);
     for attempt in 0..10 {
+        clear_readonly_tree(path);
         match std::fs::remove_dir_all(path) {
             Ok(()) => return Ok(()),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(err) if attempt < 9 => {
-                let _ = err;
-                clear_readonly_tree(path);
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-            Err(err) => return Err(err),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(_) if attempt < 9 => std::thread::sleep(std::time::Duration::from_millis(20)),
+            Err(e) => return Err(e),
         }
     }
     Ok(())

@@ -949,6 +949,7 @@ stay while the session's worktree does.
 
 The first prompt and later sends use the same file checks. Protected stores cannot be
 attachments or local file references. Linux attachments must be on a supported data filesystem.
+On Windows, attachments and local references use host-native drive or UNC paths (and matching `file://` URIs), open without following reparse points, and also exclude Windows credential and DPAPI stores.
 File attachments and local references must not name a multiply linked regular file. An external attachment cannot come from another registered checkout.
 This includes configured credential files and stores. A protected-source refusal does not identify the file or say whether it exists.
 

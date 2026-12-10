@@ -12,13 +12,6 @@
 //! `cargo build -p fleetd` puts it).
 
 #![cfg(any(unix, windows))]
-#![cfg_attr(
-    windows,
-    expect(
-        unsafe_code,
-        reason = "Windows test helper checks daemon process exit via OpenProcess/WaitForSingleObject"
-    )
-)]
 #![expect(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -142,26 +135,7 @@ fn alive(pid: u32) -> bool {
 
 #[cfg(windows)]
 fn alive(pid: u32) -> bool {
-    use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
-    use windows_sys::Win32::Foundation::{ERROR_INVALID_PARAMETER, GetLastError, WAIT_OBJECT_0};
-    use windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE;
-    use windows_sys::Win32::System::Threading::{
-        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, WaitForSingleObject,
-    };
-
-    if pid == 0 {
-        return false;
-    }
-    // SAFETY: `OpenProcess` takes integer arguments and returns null or an owned handle.
-    let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, 0, pid) };
-    if raw.is_null() {
-        // SAFETY: Reads thread-local Win32 error set by `OpenProcess`.
-        return unsafe { GetLastError() } != ERROR_INVALID_PARAMETER;
-    }
-    // SAFETY: `OpenProcess` succeeded and returned a non-null owned handle.
-    let handle = unsafe { OwnedHandle::from_raw_handle(raw.cast()) };
-    // SAFETY: `handle` is a valid process handle with `SYNCHRONIZE`.
-    unsafe { WaitForSingleObject(handle.as_raw_handle().cast(), 0) != WAIT_OBJECT_0 }
+    fleet_core::win_fs::process_is_alive(pid)
 }
 
 fn git(dir: &Path, args: &[&str]) {

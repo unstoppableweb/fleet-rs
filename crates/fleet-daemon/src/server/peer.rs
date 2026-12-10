@@ -91,21 +91,15 @@ pub(crate) fn daemon_session(me: u32) -> DaemonSession {
     if detach && !in_agent_session && console.iter().all(|&pid| pid == me) {
         return DaemonSession::Leads(me);
     }
-    // `Kernel::open_after_sweep` may have spawned short-lived helpers (such as
-    // `gh` or `git`) that inherit `fleetd`'s own hidden `CREATE_NO_WINDOW`
-    // console. Only non-descendant PIDs attached to the console indicate a
-    // shared external terminal; re-sample up to 3 times if a child entered or
-    // exited mid-snapshot, failing closed if any non-descendant remains.
+    // Ignore descendant helpers spawned by `fleetd` that inherit its hidden console.
     let mut external_console = Vec::new();
     let mut snapshot = None;
     for _ in 0..3 {
-        let console_now = super::win_pipe::console_process_ids();
         let Some(snap) = fleet_proc::ProcessSnapshot::capture() else {
             return DaemonSession::Unknown;
         };
-        let mut external = Vec::new();
-        let mut unseen = false;
-        for pid in console_now {
+        let (mut external, mut unseen) = (Vec::new(), false);
+        for pid in super::win_pipe::console_process_ids() {
             if pid == me {
                 continue;
             }
@@ -113,16 +107,10 @@ pub(crate) fn daemon_session(me: u32) -> DaemonSession {
             if chain.contains(&me) {
                 continue;
             }
-            if chain.is_empty() {
-                // Process may have exited before `snap` was captured or had an
-                // unreadable parent; re-sample within the 3-attempt bound and
-                // fail closed if it persists.
-                unseen = true;
-            }
+            unseen |= chain.is_empty();
             external.push(pid);
         }
-        external_console = external;
-        snapshot = Some(snap);
+        (external_console, snapshot) = (external, Some(snap));
         if external_console.is_empty() || !unseen {
             break;
         }

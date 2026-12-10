@@ -1115,7 +1115,7 @@ fn to_user_input(input: &TurnInput) -> Result<Vec<UserInput>, HarnessError> {
         if let Some((path, meta)) = block.as_attachment() {
             match meta.kind {
                 AttachmentKind::Image => images.push(UserInput::LocalImage {
-                    path: path.to_owned(),
+                    path: path.into_owned(),
                 }),
                 AttachmentKind::File | AttachmentKind::Other => by_path.push(path),
             }
@@ -1126,8 +1126,12 @@ fn to_user_input(input: &TurnInput) -> Result<Vec<UserInput>, HarnessError> {
             ContentBlock::Resource { uri, .. } => {
                 match fleet_core::attachment::paths::literal_reference(uri) {
                     Some(path) => UserInput::Mention {
-                        name: path.rsplit('/').next().unwrap_or(path).to_owned(),
-                        path: path.to_owned(),
+                        name: path
+                            .rsplit(['/', '\\'])
+                            .next()
+                            .unwrap_or(path.as_ref())
+                            .to_owned(),
+                        path: path.into_owned(),
                     },
                     None => UserInput::text(uri.clone()),
                 }

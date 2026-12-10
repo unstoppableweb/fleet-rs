@@ -284,7 +284,7 @@ impl Attachments {
                             offset += span.len();
                             let name = if start == body_start
                                 && let Some(name) =
-                                    fleet_core::file_uri::strip_literal_uri(word)
+                                    fleet_core::attachment::paths::literal_reference(word)
                                         .filter(|name| !name.is_empty())
                             {
                                 name
@@ -295,11 +295,11 @@ impl Attachments {
                                             byte.is_ascii_alphanumeric() || b"._-".contains(&byte)
                                         }))
                             }) {
-                                name
+                                std::borrow::Cow::Borrowed(name)
                             } else {
                                 continue;
                             };
-                            if let Some(path) = bind(name.into())? {
+                            if let Some(path) = bind(PathBuf::from(name.as_ref()))? {
                                 let path = path.to_str().ok_or_else(refused_reference)?;
                                 if compact && (path.chars().any(char::is_control) || path.trim_end() != path) {
                                     return Err(ServiceError::invalid("native compaction cannot represent the checked file location exactly; use a different file location"));
@@ -855,7 +855,7 @@ fn reference_path(
     let target = if matches!(kind, Claude | Codex)
         && let Some(literal) = fleet_core::attachment::paths::literal_reference(uri)
     {
-        PathBuf::from(literal)
+        PathBuf::from(literal.as_ref())
     } else {
         let location = uri.trim_start();
         let relative = location

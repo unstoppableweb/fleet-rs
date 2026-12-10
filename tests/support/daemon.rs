@@ -3,7 +3,9 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus};
+#[cfg(unix)]
+use std::process::Command;
+use std::process::{Child, ExitStatus};
 use std::time::Duration;
 #[cfg(unix)]
 use std::time::Instant;
@@ -110,11 +112,19 @@ impl Drop for ChildGuard {
 /// Daemons started indirectly by CLI/MCP/client calls have their own process
 /// group and their Child is owned by the client's reaper. Keep their home alive
 /// until they are gone, including a startup that never wrote discovery.
-pub(crate) struct HomeGuard(pub(crate) PathBuf);
+pub(crate) struct HomeGuard {
+    home: PathBuf,
+    #[cfg(windows)]
+    created_at: u64,
+}
 
 impl HomeGuard {
     pub(crate) fn new(home: &Path) -> Self {
-        Self(home.to_owned())
+        Self {
+            home: home.to_owned(),
+            #[cfg(windows)]
+            created_at: fleet_core::win_fs::current_filetime(),
+        }
     }
 }
 
@@ -150,7 +160,7 @@ pub(crate) fn pids_for_home(home: &Path) -> Vec<rustix::process::Pid> {
 impl Drop for HomeGuard {
     fn drop(&mut self) {
         use rustix::process::{Signal, WaitOptions, kill_process, test_kill_process, waitpid};
-        let pids = pids_for_home(&self.0);
+        let pids = pids_for_home(&self.home);
         // A normal teardown lets fleetd reap its agents; a stuck daemon
         // still gets SIGKILL. No CLI subprocess can wedge this Drop.
         for &pid in &pids {
@@ -170,14 +180,14 @@ impl Drop for HomeGuard {
                 if !killed && Instant::now() >= kill_at {
                     // The original process can have exited and its PID been
                     // reused during the grace period. Never kill its successor.
-                    if !pids_for_home(&self.0).contains(&pid) {
+                    if !pids_for_home(&self.home).contains(&pid) {
                         break;
                     }
                     let _ = kill_process(pid, Signal::KILL);
                     killed = true;
                 }
                 if Instant::now() >= deadline {
-                    eprintln!("test daemon {pid} for {} did not exit", self.0.display());
+                    eprintln!("test daemon {pid} for {} did not exit", self.home.display());
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(5));
@@ -189,39 +199,29 @@ impl Drop for HomeGuard {
 #[cfg(windows)]
 impl Drop for HomeGuard {
     fn drop(&mut self) {
-        use std::os::windows::process::CommandExt as _;
-        use std::process::Stdio;
-
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-        let run_dir = self.0.join("run");
-        let mut pids = Vec::new();
+        let run_dir = self.home.join("run");
+        let mut seen = Vec::new();
         for name in ["daemon.json", "starting.json"] {
             if let Ok(text) = std::fs::read_to_string(run_dir.join(name))
-                && let Some(pos) = text.find("\"pid\"")
-                && let Some(colon) = text[pos..].find(':')
-            {
-                let digits: String = text[pos + colon + 1..]
+                && let Some(tail) = text.split("\"pid\"").nth(1)
+                && let Some((_, rest)) = tail.split_once(':')
+                && let Ok(pid) = rest
                     .trim_start()
                     .chars()
                     .take_while(char::is_ascii_digit)
-                    .collect();
-                if let Ok(pid) = digits.parse::<u32>()
-                    && pid > 0
-                    && !pids.contains(&pid)
-                {
-                    pids.push(pid);
-                }
+                    .collect::<String>()
+                    .parse::<u32>()
+                && pid > 0
+                && !seen.contains(&pid)
+            {
+                seen.push(pid);
+                let _ = fleet_core::win_fs::terminate_matching_process_and_wait(
+                    pid,
+                    "fleetd.exe",
+                    self.created_at,
+                    Duration::from_secs(5),
+                );
             }
-        }
-        for pid in pids {
-            let _ = Command::new("taskkill")
-                .args(["/PID", &pid.to_string(), "/F", "/T"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .creation_flags(CREATE_NO_WINDOW)
-                .status();
         }
     }
 }

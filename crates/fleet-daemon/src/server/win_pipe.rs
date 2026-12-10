@@ -24,8 +24,8 @@ use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows_sys::Win32::Security::{
-    EqualSid, GetTokenInformation, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, TOKEN_QUERY,
-    TOKEN_USER, TokenUser,
+    EqualSid, GetTokenInformation, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, TOKEN_OWNER,
+    TOKEN_QUERY, TOKEN_USER, TokenOwner, TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
@@ -152,6 +152,63 @@ pub(crate) fn current_user_sid() -> io::Result<UserSid> {
     // SAFETY: `OpenProcessToken` succeeded and returned a fresh owned handle.
     let token = unsafe { OwnedHandle::from_raw_handle(raw_token.cast()) };
     UserSid::from_token(token.as_handle())
+}
+
+/// Owned buffer storing a Win32 `TOKEN_OWNER` structure and its trailing SID.
+pub(crate) struct OwnerSid(Vec<usize>);
+
+impl OwnerSid {
+    pub(crate) fn psid(&self) -> PSID {
+        // SAFETY: `self.0` holds an initialized `TOKEN_OWNER` with a non-null `Owner`.
+        unsafe { (*self.0.as_ptr().cast::<TOKEN_OWNER>()).Owner }
+    }
+}
+
+/// Returns the `TokenOwner` SID of the current process (filesystem checks only;
+/// named-pipe peer authentication remains `TokenUser`-only).
+pub(crate) fn current_owner_sid() -> io::Result<OwnerSid> {
+    let mut raw: HANDLE = ptr::null_mut();
+    // SAFETY: `GetCurrentProcess` returns the pseudo-handle for this process.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut raw) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `OpenProcessToken` succeeded and returned an owned handle.
+    let tok = unsafe { OwnedHandle::from_raw_handle(raw.cast()) };
+    let (h, mut need) = (tok.as_raw_handle().cast(), 0u32);
+    // SAFETY: Querying required byte length with a null buffer.
+    if unsafe { GetTokenInformation(h, TokenOwner, ptr::null_mut(), 0, &raw mut need) } == 0 {
+        // SAFETY: Reads thread-local Win32 error set by `GetTokenInformation`.
+        let err = unsafe { GetLastError() };
+        if err != ERROR_INSUFFICIENT_BUFFER {
+            return Err(io::Error::from_raw_os_error(
+                i32::try_from(err).unwrap_or(0),
+            ));
+        }
+    }
+    let min = size_of::<TOKEN_OWNER>();
+    let n = usize::try_from(need).map_err(|_| io::Error::other("token owner overflow"))?;
+    if n < min {
+        return Err(io::Error::other("token owner buffer too small"));
+    }
+    let mut buf = vec![0usize; n.div_ceil(size_of::<usize>())];
+    let len =
+        u32::try_from(buf.len() * size_of::<usize>()).map_err(|_| io::Error::other("overflow"))?;
+    let mut got = 0u32;
+    // SAFETY: `buf` is aligned for `TOKEN_OWNER` and writable for `len` bytes.
+    if unsafe { GetTokenInformation(h, TokenOwner, buf.as_mut_ptr().cast(), len, &raw mut got) }
+        == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    if usize::try_from(got).unwrap_or(0) < min {
+        return Err(io::Error::other("short TOKEN_OWNER response"));
+    }
+    // SAFETY: `got >= size_of::<TOKEN_OWNER>()` and `buf` is aligned for `TOKEN_OWNER`.
+    let owner = unsafe { (*buf.as_ptr().cast::<TOKEN_OWNER>()).Owner };
+    if owner.is_null() {
+        return Err(io::Error::other("null TOKEN_OWNER SID"));
+    }
+    Ok(OwnerSid(buf))
 }
 
 fn process_user_sid(process: BorrowedHandle<'_>) -> io::Result<UserSid> {

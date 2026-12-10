@@ -113,11 +113,7 @@ impl SecretSource {
             };
         }
         if let Some(path) = text.strip_prefix("file:") {
-            let ok = !path.is_empty()
-                && (path.starts_with('/')
-                    || path.starts_with("~/")
-                    || fleet_core::file_uri::is_windows_drive_path(path))
-                && !path.contains('\0');
+            let ok = fleet_core::file_uri::is_host_secret_file_path(path);
             return if ok {
                 Ok(Self::File(path.to_owned()))
             } else {
@@ -382,7 +378,11 @@ impl SecretStore {
 }
 
 fn expand(path: &str) -> PathBuf {
-    match path.strip_prefix("~/") {
+    #[cfg(windows)]
+    let rest = path.strip_prefix("~/").or_else(|| path.strip_prefix(r"~\"));
+    #[cfg(not(windows))]
+    let rest = path.strip_prefix("~/");
+    match rest {
         Some(rest) => directories::BaseDirs::new()
             .map_or_else(|| PathBuf::from("."), |d| d.home_dir().to_path_buf())
             .join(rest),
@@ -396,6 +396,11 @@ async fn read_file(
     vault_dir: &std::path::Path,
 ) -> Result<Secret, SecretError> {
     let path = expand(path);
+    if !path.is_absolute() {
+        return Err(SecretError::Invalid(
+            "`file:` needs an absolute path on this host".to_owned(),
+        ));
+    }
     let what = source.describe();
     let vault_dir = vault_dir.to_owned();
     // Blocking `open`/`read`; the caller's timeout abandons a hung mount.
@@ -490,17 +495,15 @@ fn read_secret_file(
     use std::io::Read as _;
 
     let unavailable = |why: String| SecretError::Unavailable(format!("{what}: {why}"));
-    let mut file = fleet_core::win_fs::open_file_no_follow(path).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::IsADirectory {
+    let mut file = fleet_core::win_fs::open_file_no_follow(path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::IsADirectory => {
             SecretError::Unavailable(format!("{what} is not a file"))
-        } else if e.kind() == std::io::ErrorKind::PermissionDenied {
-            unavailable(
-                "is a reparse point or symbolic link; point the reference at the file itself"
-                    .to_owned(),
-            )
-        } else {
-            unavailable(io_kind(&e))
         }
+        std::io::ErrorKind::PermissionDenied => unavailable(
+            "is a reparse point or symbolic link; point the reference at the file itself"
+                .to_owned(),
+        ),
+        _ => unavailable(io_kind(&e)),
     })?;
     crate::win_fs::verify_private_handle(&file, false, false).map_err(|e| {
         SecretError::Unavailable(format!(
@@ -688,6 +691,11 @@ mod tests {
             "env:A-B",
             "file:relative/path",
             "file:",
+            "file:C:relative",
+            #[cfg(unix)]
+            r"file:C:\Windows\secret",
+            #[cfg(windows)]
+            "file:/etc/secret",
             "keychain:onlyservice",
             "keychain:/acct",
             "vault:x/y",
@@ -1066,73 +1074,46 @@ mod tests {
     }
 
     #[cfg(windows)]
-    mod win_files {
+    #[tokio::test]
+    async fn windows_secret_files_enforce_acl_size_and_vault_exclusion() {
+        use crate::secrets::vault::{FileVault, Vault as _};
         use std::io::Write as _;
 
-        use super::*;
-        use crate::secrets::vault::{FileVault, Vault as _};
-
-        fn private(dir: &std::path::Path, name: &str, content: &[u8]) -> PathBuf {
-            let path = dir.join(name);
-            let mut file = crate::win_fs::create_private_file_new(&path).unwrap();
-            file.write_all(content).unwrap();
-            path
-        }
-
-        async fn resolve_with_vault(
-            path: &std::path::Path,
-            vault_dir: &std::path::Path,
-        ) -> Result<Secret, SecretError> {
-            SecretStore::with_ttl(Duration::ZERO)
-                .with_vault_dir(vault_dir.to_owned())
-                .resolve(&r(&format!("file:{}", path.display())))
+        let dir = tempfile::tempdir().unwrap();
+        let vdir = dir.path().join("secrets");
+        FileVault::open(&vdir)
+            .unwrap()
+            .put("api-key", &Secret::new("vault-secret"))
+            .unwrap();
+        let mk = |name: &str, data: &[u8]| {
+            let p = dir.path().join(name);
+            crate::win_fs::create_private_file_new(&p)
+                .unwrap()
+                .write_all(data)
+                .unwrap();
+            p
+        };
+        let get = |p: &std::path::Path| {
+            let s = SecretStore::with_ttl(Duration::ZERO).with_vault_dir(vdir.clone());
+            let rf = r(&format!("file:{}", p.display()));
+            async move { s.resolve(&rf).await }
+        };
+        let ok_file = mk("tok.txt", b"my-token\nsecond\n");
+        assert_eq!(get(&ok_file).await.unwrap().expose(), "my-token");
+        crate::win_fs::grant_everyone_read_for_test(&ok_file, false).unwrap();
+        assert!(get(&ok_file).await.is_err() && get(dir.path()).await.is_err());
+        let big = mk("big.txt", &vec![b'x'; MAX_SECRET_BYTES + 1]);
+        assert!(
+            get(&big)
                 .await
-        }
-
-        #[tokio::test]
-        async fn windows_secret_files_enforce_acl_size_and_vault_exclusion() {
-            let dir = tempfile::tempdir().unwrap();
-            let vault_dir = dir.path().join("secrets");
-            let vault = FileVault::open(&vault_dir).unwrap();
-            vault.put("api-key", &Secret::new("vault-secret")).unwrap();
-
-            // Valid private file succeeds.
-            let ok_file = private(dir.path(), "tok.txt", b"my-token\nsecond\n");
-            assert_eq!(
-                resolve_with_vault(&ok_file, &vault_dir)
-                    .await
-                    .unwrap()
-                    .expose(),
-                "my-token"
-            );
-
-            // Loosened DACL (`Everyone:R`) fails closed.
-            crate::win_fs::grant_everyone_read_for_test(&ok_file, false).unwrap();
-            assert!(resolve_with_vault(&ok_file, &vault_dir).await.is_err());
-
-            // Directory and oversized files fail closed.
-            assert!(resolve_with_vault(dir.path(), &vault_dir).await.is_err());
-            let big = private(dir.path(), "big.txt", &vec![b'x'; MAX_SECRET_BYTES + 1]);
-            assert!(
-                resolve_with_vault(&big, &vault_dir)
-                    .await
-                    .unwrap_err()
-                    .to_string()
-                    .contains("too large")
-            );
-
-            // Direct path AND hard link to a vault entry are both refused.
-            let entry = vault_dir.join(FileVault::filename("api-key"));
-            assert!(matches!(
-                resolve_with_vault(&entry, &vault_dir).await,
-                Err(SecretError::Invalid(_))
-            ));
-            let alias = dir.path().join("alias.txt");
-            std::fs::hard_link(&entry, &alias).unwrap();
-            assert!(matches!(
-                resolve_with_vault(&alias, &vault_dir).await,
-                Err(SecretError::Invalid(_))
-            ));
-        }
+                .unwrap_err()
+                .to_string()
+                .contains("too large")
+        );
+        let entry = vdir.join(FileVault::filename("api-key"));
+        let alias = dir.path().join("alias.txt");
+        std::fs::hard_link(&entry, &alias).unwrap();
+        assert!(matches!(get(&entry).await, Err(SecretError::Invalid(_))));
+        assert!(matches!(get(&alias).await, Err(SecretError::Invalid(_))));
     }
 }

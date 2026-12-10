@@ -1832,13 +1832,10 @@ async fn refuse_within_dirs(canon: &Path, dirs: [&PathBuf; 2]) -> ServiceResult<
     for dir in dirs {
         let dir = canonicalize_path(dir).await.unwrap_or_else(|_| {
             #[cfg(windows)]
-            {
-                fleet_core::win_fs::strip_verbatim_prefix(dir)
-            }
+            let d = fleet_core::win_fs::strip_verbatim_prefix(dir);
             #[cfg(not(windows))]
-            {
-                dir.clone()
-            }
+            let d = dir.clone();
+            d
         });
         #[cfg(windows)]
         let inside = fleet_core::win_fs::path_starts_with_ci(canon, &dir);
@@ -1857,13 +1854,8 @@ async fn refuse_within_dirs(canon: &Path, dirs: [&PathBuf; 2]) -> ServiceResult<
 async fn canonicalize_path(path: &Path) -> std::io::Result<PathBuf> {
     let canon = tokio::fs::canonicalize(path).await?;
     #[cfg(windows)]
-    {
-        Ok(fleet_core::win_fs::strip_verbatim_prefix(&canon))
-    }
-    #[cfg(not(windows))]
-    {
-        Ok(canon)
-    }
+    let canon = fleet_core::win_fs::strip_verbatim_prefix(&canon);
+    Ok(canon)
 }
 
 async fn prepare(source: ProjectSource) -> ServiceResult<Prepared> {
@@ -2308,28 +2300,19 @@ mod tests {
     #[tokio::test]
     async fn refuse_fleet_dirs_is_case_insensitive_and_handles_missing_home() {
         let tmp = crate::test_tempdir::tempdir().unwrap();
-        let home = tmp.path().join("FleetHome");
-        let missing_run = home.join("RunDir");
+        let (home, run) = (
+            tmp.path().join("FleetHome"),
+            tmp.path().join("FleetHome\\RunDir"),
+        );
         std::fs::create_dir_all(&home).unwrap();
-        let upper_inside = PathBuf::from(home.to_string_lossy().to_ascii_uppercase())
-            .join("MIRRORS")
-            .join("repo");
+        let upper =
+            PathBuf::from(home.to_string_lossy().to_ascii_uppercase()).join("MIRRORS\\repo");
+        assert!(refuse_within_dirs(&upper, [&home, &run]).await.is_err());
+        let missing = tmp.path().join("MissingFleetHome");
+        let lower = PathBuf::from(missing.to_string_lossy().to_ascii_lowercase()).join("sub");
+        assert!(refuse_within_dirs(&lower, [&missing, &run]).await.is_err());
         assert!(
-            refuse_within_dirs(&upper_inside, [&home, &missing_run])
-                .await
-                .is_err()
-        );
-        let nonexistent_home = tmp.path().join("MissingFleetHome");
-        let inside_missing =
-            PathBuf::from(nonexistent_home.to_string_lossy().to_ascii_lowercase()).join("sub");
-        assert!(
-            refuse_within_dirs(&inside_missing, [&nonexistent_home, &missing_run])
-                .await
-                .is_err()
-        );
-        let outside = tmp.path().join("FleetHomeOther").join("repo");
-        assert!(
-            refuse_within_dirs(&outside, [&home, &missing_run])
+            refuse_within_dirs(&tmp.path().join("FleetHomeOther\\repo"), [&home, &run])
                 .await
                 .is_ok()
         );

@@ -600,7 +600,7 @@ impl ContentBlock {
     /// The local path and metadata of an attached file, if this block is one
     /// (a `Resource` with `attachment` and a `file://` URI).
     #[must_use]
-    pub fn as_attachment(&self) -> Option<(&str, &Attachment)> {
+    pub fn as_attachment(&self) -> Option<(std::borrow::Cow<'_, str>, &Attachment)> {
         match self {
             Self::Resource {
                 uri,

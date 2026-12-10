@@ -53,43 +53,73 @@ fn is_redactable_home(path: &str) -> bool {
     if path.starts_with('/') {
         return path.len() > 1;
     }
-    let clean = crate::file_uri::strip_verbatim(path);
-    crate::file_uri::is_windows_drive_path(&clean) && clean.len() > 3
+    let c = crate::file_uri::strip_verbatim(path);
+    (crate::file_uri::is_windows_drive_path(&c) && c.len() > 3)
+        || crate::file_uri::is_windows_unc_path(&c)
+}
+
+fn win_variants(
+    homes: impl IntoIterator<Item = impl AsRef<str>>,
+    native: &'static str,
+    uri: &'static str,
+) -> Vec<(String, &'static str)> {
+    let mut out: Vec<(String, &'static str)> = Vec::new();
+    let mut add = |n: String, w: &'static str| {
+        if !n.is_empty() && !out.iter().any(|(x, _)| x.eq_ignore_ascii_case(&n)) {
+            out.push((n, w));
+        }
+    };
+    for home in homes {
+        let t = home.as_ref().trim_end_matches(['/', '\\']);
+        let c = crate::file_uri::strip_verbatim(t);
+        let c = c.trim_end_matches(['/', '\\']);
+        if let Some(u) = c.strip_prefix(r"\\") {
+            let s = u.replace('\\', "/");
+            add(format!(r"\\?\UNC\{u}"), native);
+            add(format!("file://{s}"), uri);
+            add(c.to_owned(), native);
+            add(format!("//{s}"), native);
+        } else {
+            add(t.to_owned(), native);
+            add(c.to_owned(), native);
+            add(c.replace('\\', "/"), native);
+        }
+    }
+    out.sort_by_key(|(h, _)| std::cmp::Reverse(h.len()));
+    out
 }
 
 /// [`hide`] with explicit homes.
 #[must_use]
 pub fn hide_with(text: &str, fleet_homes: &[String], user_home: Option<&str>) -> String {
-    let mut homes: Vec<&str> = fleet_homes
+    let (mut unix_homes, mut raw_win) = (Vec::new(), Vec::new());
+    for h in fleet_homes
         .iter()
         .map(|h| h.trim_end_matches(['/', '\\']))
         .filter(|h| is_redactable_home(h))
-        .collect();
-    // The longest first: a resolved home can contain the given one.
-    homes.sort_by_key(|h| std::cmp::Reverse(h.len()));
-    let mut out = text.to_owned();
-    for home in homes {
-        if home.starts_with('/') {
-            out = out.replace(home, "$FLEET_HOME");
+    {
+        if h.starts_with('/') {
+            unix_homes.push(h);
         } else {
-            out = replace_ascii_ci(&out, home, "$FLEET_HOME");
-            let slashed = home.replace('\\', "/");
-            if slashed != home {
-                out = replace_ascii_ci(&out, &slashed, "$FLEET_HOME");
-            }
+            raw_win.push(h);
         }
     }
-    if let Some(user) = user_home
+    unix_homes.sort_by_key(|h| std::cmp::Reverse(h.len()));
+    let mut out = unix_homes
+        .into_iter()
+        .fold(text.to_owned(), |a, h| a.replace(h, "$FLEET_HOME"));
+    for (n, w) in win_variants(raw_win, "$FLEET_HOME", "file://$FLEET_HOME") {
+        out = replace_ascii_ci(&out, &n, w);
+    }
+    if let Some(u) = user_home
         .map(|u| u.trim_end_matches(['/', '\\']))
         .filter(|u| is_redactable_home(u))
     {
-        if user.starts_with('/') {
-            out = replace_bounded(&out, user, "~", false);
+        if u.starts_with('/') {
+            out = replace_bounded(&out, u, "~", false);
         } else {
-            out = replace_bounded(&out, user, "~", true);
-            let slashed = user.replace('\\', "/");
-            if slashed != user {
-                out = replace_bounded(&out, &slashed, "~", true);
+            for (n, w) in win_variants([u], "~", "file://~") {
+                out = replace_bounded(&out, &n, w, true);
             }
         }
     }
@@ -191,25 +221,39 @@ mod tests {
             r"C:\Users\Alice\.fleet".to_owned(),
             r"\\?\C:\Users\Alice\.fleet".to_owned(),
         ];
+        let u = Some(r"C:\Users\Alice");
         assert_eq!(
             hide_with(
-                r"reading \\?\C:\Users\Alice\.fleet\run and c:\users\alice\.fleet\db in C:\Users\Alice\repo",
+                r"\\?\C:\Users\Alice\.fleet\r c:\users\alice\.fleet\d C:\Users\Alice\p",
                 &fleet,
-                Some(r"C:\Users\Alice"),
+                u
             ),
-            r"reading $FLEET_HOME\run and $FLEET_HOME\db in ~\repo"
+            r"$FLEET_HOME\r $FLEET_HOME\d ~\p"
+        );
+        assert_eq!(
+            hide_with(r"C:\Users\Alice2\p C:\Users\Alice", &[], u),
+            r"C:\Users\Alice2\p ~"
+        );
+        assert_eq!(
+            hide_with("file:///C:/Users/Alice/repo", &[], u),
+            "file:///~/repo"
+        );
+        let unc = vec![r"\\s\sh\.fleet".to_owned()];
+        assert_eq!(
+            hide_with(
+                r"\\?\UNC\s\sh\.fleet\r \\S\sh\.fleet\d file://s/sh/.fleet/l",
+                &unc,
+                None
+            ),
+            r"$FLEET_HOME\r $FLEET_HOME\d file://$FLEET_HOME/l"
         );
         assert_eq!(
             hide_with(
-                r"C:\Users\Alice2\repo and C:\Users\Alice",
+                r"\\?\UNC\s\sh\Al\r \\s\sh\Al\a file://s/sh/Al/b file://s/sh/Al2/c",
                 &[],
-                Some(r"C:\Users\Alice"),
+                Some(r"\\?\UNC\s\sh\Al")
             ),
-            r"C:\Users\Alice2\repo and ~"
-        );
-        assert_eq!(
-            hide_with("file:///C:/Users/Alice/repo", &[], Some(r"C:\Users\Alice"),),
-            "file:///~/repo"
+            r"~\r ~\a file://~/b file://s/sh/Al2/c"
         );
     }
 }
