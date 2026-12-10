@@ -5750,6 +5750,41 @@ async fn held_acp_timeout_with_unconfirmed_enqueue_stays_unknown() {
 }
 
 #[tokio::test]
+async fn held_acp_unknown_delivery_is_in_the_transcript() {
+    let (rig, probe, session, predecessor) = hold_rig().await;
+    let mut events = rig.subscribe();
+    let held = hold_turn(&rig, session, TurnInput::text("go")).await;
+    probe.ambiguous_start.store(true, Ordering::Relaxed);
+    hold_end(&probe, session, predecessor, TurnOutcome::Completed).await;
+    collect_until(&mut events, |label| label == "notice:delivery_unknown").await;
+
+    let page = rig
+        .kernel
+        .sessions
+        .transcript(session, PageRequest::default())
+        .await
+        .unwrap();
+    let notices: Vec<_> = page
+        .items
+        .iter()
+        .filter_map(|item| match &item.body {
+            ItemBody::Notice(notice)
+                if matches!(
+                    notice.code.as_str(),
+                    "delivery_unknown" | "held_turn_not_sent"
+                ) =>
+            {
+                Some((item.turn, notice.code.as_str()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(notices, [(Some(held), "delivery_unknown")]);
+    assert_eq!(probe.starts.load(Ordering::Relaxed), 2);
+    assert_eq!(*probe.last_start.lock().unwrap(), Some(held));
+}
+
+#[tokio::test]
 async fn held_acp_timeout_before_staging_allows_a_new_send() {
     let (rig, probe, session, predecessor) = hold_rig().await;
     let mut events = rig.subscribe();

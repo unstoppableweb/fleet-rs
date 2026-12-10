@@ -591,6 +591,31 @@ async fn blocked_writer_admission_reports_launch_cancellation() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn checked_start_reports_cancellation_at_writer_commit_for_closed_session() {
+    let (session, _, mut peer) = prompt_fixture().await;
+    let (entered, release) = hold_prompt(&session, false);
+    let cancel = LaunchCancellation::new(CancellationToken::new());
+    let mut start = Box::pin(session.start_launch_turn(
+        TurnId::new(),
+        TurnInput::text("unused"),
+        None,
+        None,
+        &cancel,
+    ));
+    assert!(futures::poll!(&mut start).is_pending());
+    tokio::time::timeout(STALL, entered).await.unwrap().unwrap();
+    cancel.cancel();
+    session.shared.closing.store(true, Ordering::Release);
+    release.send(()).unwrap();
+    assert_eq!(peer.drain(&session).await, [] as [serde_json::Value; 0]);
+    let result = start.await;
+    assert!(
+        matches!(&result, Err(HarnessError::NotDispatched(cause)) if matches!(**cause, HarnessError::LaunchCancelled)),
+        "{result:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn saturated_prompt_admission_reports_launch_cancellation() {
     let (session, mut events, mut peer) = prompt_fixture().await;
     let (entered, release) = hold_prompt(&session, true);

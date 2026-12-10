@@ -1083,12 +1083,12 @@ impl CheckedPrompt {
             return false;
         };
         shared.finish_prompt(shared.turns.lock(), Some(self.key), |turns, pending| {
-            shared.check_open()?;
             let _dispatch = pending
                 .cancel
                 .as_ref()
                 .map(LaunchCancellation::enter_dispatch)
                 .transpose()?;
+            shared.check_open()?;
             if Instant::now() >= pending.deadline {
                 return Err(HarnessError::Timeout("harness did not answer in time"));
             }

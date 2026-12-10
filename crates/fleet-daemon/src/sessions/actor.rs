@@ -4695,6 +4695,8 @@ impl Actor {
                 broker_delivery::DispatchVerdict::Unknown
             };
             if held_unknown {
+                self.held_input_notice(turn, "delivery_unknown", "The previous turn's delivery is unknown. It will not be sent again automatically.").await;
+                self.flush_items().await;
                 self.held_start.take();
             }
             self.record_owned_dispatch(turn, verdict).await?;

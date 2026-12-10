@@ -163,25 +163,26 @@ impl Actor {
             return;
         }
         let rest = queue.into_iter().flat_map(|queue| queue.entries);
+        let message = if canceled {
+            "Fleet canceled the message before the next turn started."
+        } else {
+            "The next turn did not start. Fleet did not send the message."
+        };
         for turn in first.into_iter().chain(rest.map(|entry| entry.turn)) {
-            self.held_input_notice(turn, canceled).await;
+            self.held_input_notice(turn, "held_turn_not_sent", message)
+                .await;
         }
         self.flush_items().await;
     }
 
-    async fn held_input_notice(&mut self, turn: TurnId, canceled: bool) {
+    pub(super) async fn held_input_notice(&mut self, turn: TurnId, code: &str, message: &str) {
         self.on_item(Item {
             id: ItemId::from_uuid(turn.as_uuid()),
             turn: Some(turn),
             body: ItemBody::Notice(Notice {
                 severity: Severity::Warning,
-                code: "held_turn_not_sent".into(),
-                message: if canceled {
-                    "Fleet canceled the message before the next turn started."
-                } else {
-                    "The next turn did not start. Fleet did not send the message."
-                }
-                .into(),
+                code: code.into(),
+                message: message.into(),
                 limit: None,
                 compaction: None,
             }),
