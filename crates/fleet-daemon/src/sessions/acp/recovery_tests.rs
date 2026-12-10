@@ -246,6 +246,7 @@ async fn checked_fork(
     (child, attempt, pin)
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn cold_close_and_checked_fork_use_guarded_launch_settings() {
     let driver = Arc::new(ForkCleanupDriver {
@@ -290,6 +291,7 @@ async fn cold_close_and_checked_fork_use_guarded_launch_settings() {
     kernel.shutdown().await;
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn recovery_checks_the_endpoint_before_a_new_launch() {
     use fleet_core::endpoint::{

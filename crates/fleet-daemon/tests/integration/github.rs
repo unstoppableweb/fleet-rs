@@ -897,10 +897,10 @@ async fn non_github_local_project_stays_idle() -> TestResult {
     Ok(())
 }
 
-#[cfg(unix)]
 mod wire_compatibility {
     use std::time::Duration;
 
+    use crate::common::{IpcStream, connect_ipc};
     use fleet_core::pull_request::PullRequest;
     use fleet_core::{ProjectId, Timestamp, WorktreeId};
     use fleet_daemon::server::{Server, ServerOptions};
@@ -911,7 +911,6 @@ mod wire_compatibility {
         ServerMessage, SubscriptionFilter, SubscriptionId, Welcome, auth_proof,
     };
     use futures::{SinkExt as _, StreamExt as _};
-    use tokio::net::UnixStream;
     use tokio_util::codec::Framed;
 
     use super::{GithubStub, TestResult, daemon_config, tempfile};
@@ -923,14 +922,14 @@ mod wire_compatibility {
     const WIRE_WAIT: Duration = Duration::from_secs(10);
 
     struct WireClient {
-        io: Framed<UnixStream, ClientCodec>,
+        io: Framed<IpcStream, ClientCodec>,
         next_id: u64,
         _welcome: Welcome,
     }
 
     impl WireClient {
         async fn connect(paths: &Paths, features: Vec<compact_str::CompactString>) -> Self {
-            let stream = UnixStream::connect(&paths.socket)
+            let stream = connect_ipc(&paths.socket)
                 .await
                 .expect("connect to daemon server");
             let codec = Codec::MessagePack;
@@ -1012,7 +1011,7 @@ mod wire_compatibility {
         }
     }
 
-    async fn recv(io: &mut Framed<UnixStream, ClientCodec>) -> Option<ServerMessage> {
+    async fn recv(io: &mut Framed<IpcStream, ClientCodec>) -> Option<ServerMessage> {
         match tokio::time::timeout(WIRE_WAIT, io.next())
             .await
             .expect("timed out waiting for daemon message")

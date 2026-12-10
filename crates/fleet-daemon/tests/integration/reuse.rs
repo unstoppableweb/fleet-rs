@@ -4,18 +4,31 @@
 
 use crate::test_tempdir as tempfile;
 
+#[cfg(unix)]
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output};
+#[cfg(unix)]
+use std::process::Child;
+use std::process::{Command, Output};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(unix)]
+use std::time::Instant;
+#[cfg(unix)]
 use tokio::sync::Barrier;
 
 use fleet_core::model::{
-    CreatedVia, CreationKind, HarnessKind, HarnessRef, Project, ProjectSource, ProjectState,
-    SessionState, Worktree, WorktreeCreation, WorktreeOrigin, WorktreeReuse, WorktreeState,
+    CreatedVia, CreationKind, Project, ProjectSource, Worktree, WorktreeCreation,
 };
-use fleet_core::{OperationId, ProjectId, Slug, Timestamp, WorktreeId};
+#[cfg(unix)]
+use fleet_core::model::{
+    HarnessKind, HarnessRef, ProjectState, SessionState, WorktreeOrigin, WorktreeReuse,
+    WorktreeState,
+};
+#[cfg(unix)]
+use fleet_core::{OperationId, Slug, Timestamp};
+use fleet_core::{ProjectId, WorktreeId};
+#[cfg(unix)]
 use fleet_daemon::bus::{Delivery, Journaled, Subscription};
 use fleet_daemon::ctx::RequestCtx;
 use fleet_daemon::test_support::FakeWatchSource;
@@ -24,14 +37,19 @@ use fleet_daemon::{DaemonConfig, DriverRegistry, Kernel, Paths};
 use fleet_harness::fake::{FakeConfig, FakeDriver};
 use fleet_proc::Supervisor;
 use fleet_protocol::error::ErrorCode;
+#[cfg(unix)]
 use fleet_protocol::event::{EventBody, SubscriptionFilter};
+#[cfg(unix)]
 use fleet_protocol::request::{CreateSession, RequestBody};
+#[cfg(unix)]
 use fleet_protocol::response::ResponseBody;
+#[cfg(unix)]
 use fleet_store::{Operation, OperationState, Store, StoreConfig, WriteCmd};
 use tempfile::TempDir;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
+#[cfg(unix)]
 const WAIT: Duration = Duration::from_secs(60);
 
 struct Env {
@@ -44,6 +62,8 @@ impl Env {
     async fn new(target_tracked: bool, merge_conflict: bool) -> TestResult<Self> {
         let tmp = tempfile::tempdir()?;
         let root = tmp.path().canonicalize()?;
+        #[cfg(windows)]
+        let root = fleet_core::win_fs::strip_verbatim_prefix(&root);
         let source = root.join("source");
         make_source(&source, target_tracked, merge_conflict)?;
         let paths = Paths::new(root.join("fleet"));
@@ -94,6 +114,7 @@ impl Env {
             .worktree)
     }
 
+    #[cfg(unix)]
     fn subscribe(&self, project: ProjectId) -> TestResult<Subscription> {
         Ok(self.kernel.bus().subscribe(
             SubscriptionFilter {
@@ -219,6 +240,7 @@ fn reuse_request(project: ProjectId, worktree: Option<WorktreeId>, branch: &str)
     }
 }
 
+#[cfg(unix)]
 fn session_in(cwd: &Path) -> CreateSession {
     CreateSession {
         labels: fleet_core::session_labels::SessionLabels::default(),
@@ -254,6 +276,7 @@ fn git_admin(checkout: &Path) -> TestResult<PathBuf> {
     .canonicalize()?)
 }
 
+#[cfg(unix)]
 async fn expect_event(
     sub: &mut Subscription,
     what: &str,
@@ -272,8 +295,10 @@ async fn expect_event(
     }
 }
 
+#[cfg(unix)]
 struct ChildGuard(Child);
 
+#[cfg(unix)]
 impl Drop for ChildGuard {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -281,6 +306,7 @@ impl Drop for ChildGuard {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn reuse_serializes_auto_claims_and_session_leases() -> TestResult {
     let env = Env::new(false, false).await?;
@@ -652,10 +678,9 @@ async fn reuse_serializes_auto_claims_and_session_leases() -> TestResult {
     Ok(())
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn reuse_resets_checkout_preserves_warm_roots_and_orders_lifecycle_events() -> TestResult {
-    use std::os::unix::fs::MetadataExt as _;
-
     let env = Env::new(false, true).await?;
     let project = env.project().await?;
     let mirror_url = project.mirror_path.to_string_lossy();
@@ -697,8 +722,7 @@ async fn reuse_resets_checkout_preserves_warm_roots_and_orders_lifecycle_events(
     std::fs::write(old.path.join("cache[1]/cache.bin"), "literal keep\n")?;
     std::fs::create_dir_all(old.path.join("target/debug"))?;
     std::fs::write(old.path.join("target/debug/x"), b"warm build cache")?;
-    let target = std::fs::metadata(old.path.join("target/debug/x"))?;
-    let target_inode = target.ino();
+    let target_inode = crate::common::file_id(&old.path.join("target/debug/x"))?;
     let target_bytes = std::fs::read(old.path.join("target/debug/x"))?;
     env.kernel.worktrees.recycle(old.id, true, true).await?;
     let mut events = env.subscribe(project.id)?;
@@ -788,7 +812,7 @@ async fn reuse_resets_checkout_preserves_warm_roots_and_orders_lifecycle_events(
         target_bytes
     );
     assert_eq!(
-        std::fs::metadata(old.path.join("target/debug/x"))?.ino(),
+        crate::common::file_id(&old.path.join("target/debug/x"))?,
         target_inode,
         "the warm build cache stays at the same inode"
     );
@@ -836,8 +860,6 @@ async fn reuse_resets_checkout_preserves_warm_roots_and_orders_lifecycle_events(
 #[tokio::test]
 async fn reuse_refuses_tracked_keep_paths_and_replaced_gitfiles_without_touching_checkout()
 -> TestResult {
-    use std::os::unix::fs::MetadataExt as _;
-
     let env = Env::new(true, false).await?;
     let project = env.project().await?;
     git(
@@ -856,7 +878,7 @@ async fn reuse_refuses_tracked_keep_paths_and_replaced_gitfiles_without_touching
     let cached = old.path.join("target/base.txt");
     std::fs::write(&cached, b"warm cache, not tracked in the checkout")?;
     let cached_bytes = std::fs::read(&cached)?;
-    let cached_inode = std::fs::metadata(&cached)?.ino();
+    let cached_inode = crate::common::file_id(&cached)?;
     assert_eq!(git(&old.path, &["ls-files", "--", "target"])?, "");
     let mut req = reuse_request(project.id, Some(old.id), "tracked-target-refusal");
     req.base_ref = Some("tracks-target".into());
@@ -870,7 +892,7 @@ async fn reuse_refuses_tracked_keep_paths_and_replaced_gitfiles_without_touching
         cached_bytes,
         "base keep-overlap refusal must precede overwriting the cache"
     );
-    assert_eq!(std::fs::metadata(&cached)?.ino(), cached_inode);
+    assert_eq!(crate::common::file_id(&cached)?, cached_inode);
     let error = result.expect_err("a base commit cannot track a preserved path");
     assert_eq!(error.code, ErrorCode::InvalidRequest);
     assert!(error.message.contains("target/base.txt"), "{error}");
@@ -978,10 +1000,9 @@ async fn reuse_refuses_tracked_keep_paths_and_replaced_gitfiles_without_touching
     Ok(())
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn restart_recovers_a_creating_reuse_from_its_durable_intent() -> TestResult {
-    use std::os::unix::fs::MetadataExt as _;
-
     let tmp = tempfile::tempdir()?;
     let root = tmp.path().canonicalize()?;
     let source = root.join("source");
@@ -1074,7 +1095,7 @@ async fn restart_recovers_a_creating_reuse_from_its_durable_intent() -> TestResu
     let target_bytes = b"warm recovery cache".to_vec();
     std::fs::create_dir_all(target.parent().ok_or("cache file has no parent")?)?;
     std::fs::write(&target, &target_bytes)?;
-    let target_inode = std::fs::metadata(&target)?.ino();
+    let target_inode = crate::common::file_id(&target)?;
     std::fs::write(admin_path.join("MERGE_HEAD"), format!("{base_oid}\n"))?;
 
     let op_id = OperationId::new();
@@ -1166,7 +1187,7 @@ async fn restart_recovers_a_creating_reuse_from_its_durable_intent() -> TestResu
     );
     assert!(!recovered.path.join("debris.tmp").exists());
     assert_eq!(std::fs::read(&target)?, target_bytes);
-    assert_eq!(std::fs::metadata(&target)?.ino(), target_inode);
+    assert_eq!(crate::common::file_id(&target)?, target_inode);
     assert!(!admin_path.join("MERGE_HEAD").exists());
     let recovered_op = kernel
         .deps

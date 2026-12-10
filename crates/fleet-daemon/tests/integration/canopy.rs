@@ -795,7 +795,25 @@ fn scan_files(root: &Path, token: &str) {
         if entry.file_type().unwrap().is_dir() {
             scan_files(&entry.path(), token);
         } else {
-            assert_lacks(&std::fs::read(entry.path()).unwrap(), token);
+            let path = entry.path();
+            let bytes = match std::fs::read(&path) {
+                Ok(bytes) => bytes,
+                #[cfg(windows)]
+                Err(err)
+                    if err.raw_os_error() == Some(33)
+                        && (path
+                            .extension()
+                            .is_some_and(|e| e.eq_ignore_ascii_case("lock"))
+                            || path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .is_some_and(|n| n.ends_with("-shm") || n.ends_with("-lock"))) =>
+                {
+                    continue;
+                }
+                Err(err) => panic!("failed to read {}: {err}", path.display()),
+            };
+            assert_lacks(&bytes, token);
         }
     }
 }

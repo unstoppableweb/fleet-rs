@@ -15,12 +15,14 @@ use crate::test_tempdir as tempfile;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io::Write as _;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::common::{IpcStream, connect_ipc};
 use bytes::{BufMut, BytesMut};
 use fleet_core::event::{Delta, EventKind};
 use fleet_core::{ItemId, ProjectId, SessionEvent, SessionId, Timestamp};
@@ -38,7 +40,6 @@ use fleet_protocol::{
 use futures::{SinkExt as _, StreamExt as _};
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
-use tokio::net::UnixStream;
 use tokio::process::Command;
 use tokio::task::JoinHandle;
 use tokio_util::codec::Framed;
@@ -161,7 +162,7 @@ async fn endpoint_api_extensions_are_opt_in_on_the_socket() {
 }
 
 pub(super) struct Client {
-    io: Framed<UnixStream, ClientCodec>,
+    io: Framed<IpcStream, ClientCodec>,
     next_id: u64,
     /// Pushed messages seen while waiting for a response.
     pending: VecDeque<ServerMessage>,
@@ -208,7 +209,7 @@ fn read_token_file(path: &Path) -> Vec<u8> {
         .to_vec()
 }
 
-async fn recv_raw(io: &mut Framed<UnixStream, ClientCodec>) -> Option<ServerMessage> {
+async fn recv_raw(io: &mut Framed<IpcStream, ClientCodec>) -> Option<ServerMessage> {
     let next = tokio::time::timeout(WAIT, io.next())
         .await
         .expect("timed out waiting for the server");
@@ -251,7 +252,7 @@ impl Client {
         features: Vec<compact_str::CompactString>,
         kind: ClientKind,
     ) -> Self {
-        let stream = UnixStream::connect(socket).await.expect("connect");
+        let stream = connect_ipc(socket).await.expect("connect");
         let mut io = Framed::new(stream, ClientCodec::new(codec));
         io.send(hello_as(codec, features, kind))
             .await
@@ -394,10 +395,22 @@ fn delta_event(session: SessionId, item: ItemId, text: &str) -> EventBody {
 #[tokio::test]
 async fn bind_publishes_token_and_discovery_with_private_modes() {
     let d = start().await;
-    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode(&d.paths.run_dir), 0o700);
-    assert_eq!(mode(&d.paths.token), 0o600);
-    assert_eq!(mode(&d.paths.discovery), 0o600);
+    #[cfg(unix)]
+    {
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&d.paths.run_dir), 0o700);
+        assert_eq!(mode(&d.paths.token), 0o600);
+        assert_eq!(mode(&d.paths.discovery), 0o600);
+    }
+    #[cfg(windows)]
+    {
+        let run = fleet_core::win_fs::open_dir_no_follow(&d.paths.run_dir).unwrap();
+        fleet_core::win_fs::verify_private_handle(&run, true).unwrap();
+        let tok = fleet_core::win_fs::open_file_no_follow(&d.paths.token).unwrap();
+        fleet_core::win_fs::verify_private_handle(&tok, false).unwrap();
+        let disc_f = fleet_core::win_fs::open_file_no_follow(&d.paths.discovery).unwrap();
+        fleet_core::win_fs::verify_private_handle(&disc_f, false).unwrap();
+    }
 
     let token = std::fs::read_to_string(&d.paths.token).unwrap();
     assert_eq!(token.trim().len(), 64);
@@ -412,6 +425,7 @@ async fn bind_publishes_token_and_discovery_with_private_modes() {
     d.finish().await;
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn stale_socket_file_is_replaced() {
     let (_home, paths, kernel) = open_kernel(DaemonConfig::default()).await;
@@ -450,6 +464,7 @@ async fn second_server_on_same_paths_is_refused() {
     d.finish().await;
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn live_foreign_socket_without_lock_is_refused() {
     let (_home, paths, kernel) = open_kernel(DaemonConfig::default()).await;
@@ -487,7 +502,7 @@ async fn handshake_succeeds_with_either_codec() {
 #[tokio::test]
 async fn wrong_proof_is_rejected_with_goodbye() {
     let d = start().await;
-    let stream = UnixStream::connect(&d.paths.socket).await.unwrap();
+    let stream = connect_ipc(&d.paths.socket).await.unwrap();
     let mut io = Framed::new(stream, ClientCodec::new(Codec::MessagePack));
     io.send(hello(Codec::MessagePack)).await.unwrap();
     let Some(ServerMessage::Challenge(challenge)) = recv_raw(&mut io).await else {
@@ -517,7 +532,7 @@ async fn session_only_handshake(
     paths: &Paths,
     credential: &fleet_core::session_credential::SessionCredential,
 ) -> Option<ServerMessage> {
-    let stream = UnixStream::connect(&paths.socket).await.unwrap();
+    let stream = connect_ipc(&paths.socket).await.unwrap();
     let mut io = Framed::new(stream, ClientCodec::new(Codec::MessagePack));
     io.send(hello(Codec::MessagePack)).await.unwrap();
     let Some(ServerMessage::Challenge(challenge)) = recv_raw(&mut io).await else {
@@ -585,7 +600,7 @@ async fn an_old_client_without_a_session_proof_still_connects() {
 #[tokio::test]
 async fn version_mismatch_is_rejected() {
     let d = start().await;
-    let stream = UnixStream::connect(&d.paths.socket).await.unwrap();
+    let stream = connect_ipc(&d.paths.socket).await.unwrap();
     let mut io = Framed::new(stream, ClientCodec::new(Codec::Json));
     io.send(ClientMessage::Hello(Hello {
         protocol: ProtocolRange { min: 900, max: 901 },
@@ -607,7 +622,7 @@ async fn version_mismatch_is_rejected() {
 #[tokio::test]
 async fn request_before_auth_is_a_protocol_violation() {
     let d = start().await;
-    let stream = UnixStream::connect(&d.paths.socket).await.unwrap();
+    let stream = connect_ipc(&d.paths.socket).await.unwrap();
     let mut io = Framed::new(stream, ClientCodec::new(Codec::MessagePack));
     io.send(ClientMessage::Request(Request::new(1, RequestBody::Ping)))
         .await
@@ -624,7 +639,7 @@ async fn request_before_auth_is_a_protocol_violation() {
 #[tokio::test]
 async fn oversized_pre_auth_frame_closes_the_connection() {
     let d = start().await;
-    let mut stream = UnixStream::connect(&d.paths.socket).await.unwrap();
+    let mut stream = connect_ipc(&d.paths.socket).await.unwrap();
     // Declares 1 MiB: far over the 64 KiB pre-auth cap, rejected on the header.
     let mut header = BytesMut::new();
     header.put_u32(1 << 20);
@@ -645,7 +660,7 @@ async fn silent_peer_hits_the_handshake_timeout() {
         ..ServerOptions::default()
     })
     .await;
-    let mut stream = UnixStream::connect(&d.paths.socket).await.unwrap();
+    let mut stream = connect_ipc(&d.paths.socket).await.unwrap();
     let mut sink = Vec::new();
     tokio::time::timeout(WAIT, stream.read_to_end(&mut sink))
         .await
@@ -1614,7 +1629,7 @@ async fn shutdown_request_replies_then_says_goodbye_and_cleans_up() {
     assert!(!d.paths.socket.exists(), "socket removed");
     assert!(!d.paths.discovery.exists(), "discovery removed");
     assert!(d.kernel.is_shutting_down());
-    assert!(UnixStream::connect(&d.paths.socket).await.is_err());
+    assert!(connect_ipc(&d.paths.socket).await.is_err());
 }
 
 #[tokio::test]
@@ -1943,16 +1958,26 @@ async fn status_reports_projects_and_session_counters() {
 
 #[tokio::test]
 async fn kernel_open_makes_the_data_root_and_its_directories_private() {
+    #[cfg(unix)]
     use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
     let parent = tempfile::tempdir().unwrap();
     let home = parent.path().join("fleet-home");
-    // A previous (older) daemon left a world-readable directory behind.
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o755)
-        .create(home.join("repos"))
-        .unwrap();
-    std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // A previous (older) daemon left a non-private directory behind.
+    #[cfg(unix)]
+    {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o755)
+            .create(home.join("repos"))
+            .unwrap();
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        std::fs::create_dir_all(home.join("repos")).unwrap();
+        crate::common::make_non_private(&home).unwrap();
+        crate::common::make_non_private(&home.join("repos")).unwrap();
+    }
 
     let paths = Paths::new(&home);
     let kernel = fleet_daemon::test_support::open(
@@ -1964,12 +1989,22 @@ async fn kernel_open_makes_the_data_root_and_its_directories_private() {
     .await
     .expect("kernel opens");
     for dir in paths.private_dirs() {
-        let mode = std::fs::metadata(dir)
-            .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(mode, 0o700, "{} is {mode:o}", dir.display());
+        #[cfg(unix)]
+        {
+            let mode = std::fs::metadata(dir)
+                .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o700, "{} is {mode:o}", dir.display());
+        }
+        #[cfg(windows)]
+        {
+            let handle = fleet_core::win_fs::open_dir_no_follow(dir)
+                .unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+            fleet_core::win_fs::verify_private_handle(&handle, true)
+                .unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+        }
     }
     // The database lives inside the private root.
     assert!(paths.db.exists());
@@ -2480,10 +2515,7 @@ async fn turn_end_rows_are_downgraded_for_a_client_without_the_feature() {
 
 #[tokio::test]
 async fn startup_marker_publication_failure_does_not_abort_or_release_instance_lock() {
-    let home = tempfile::Builder::new()
-        .prefix("fl.")
-        .tempdir_in("/tmp")
-        .unwrap();
+    let home = crate::common::scratch_dir().unwrap();
     let paths = Paths::new(home.path());
     std::fs::create_dir_all(paths.run_dir.join("starting.json")).unwrap();
     let lock = fleet_daemon::server::InstanceLock::acquire(&paths)
@@ -2502,15 +2534,17 @@ async fn startup_marker_publication_failure_does_not_abort_or_release_instance_l
 
 #[tokio::test(start_paused = true)]
 async fn transient_client_probe_does_not_reject_the_real_starter() {
-    use rustix::fs::{FlockOperation, flock};
-    let home = tempfile::Builder::new()
-        .prefix("fl.")
-        .tempdir_in("/tmp")
-        .unwrap();
+    let home = crate::common::scratch_dir().unwrap();
     let paths = Paths::new(home.path());
     std::fs::create_dir_all(&paths.run_dir).unwrap();
     let probe = std::fs::File::create(paths.run_dir.join("fleetd.lock")).unwrap();
-    flock(&probe, FlockOperation::LockExclusive).unwrap();
+    #[cfg(unix)]
+    {
+        use rustix::fs::{FlockOperation, flock};
+        flock(&probe, FlockOperation::LockExclusive).unwrap();
+    }
+    #[cfg(windows)]
+    probe.try_lock().unwrap();
     let (entered, attempting) = tokio::sync::oneshot::channel();
     let task = tokio::spawn(async move {
         entered.send(()).unwrap();

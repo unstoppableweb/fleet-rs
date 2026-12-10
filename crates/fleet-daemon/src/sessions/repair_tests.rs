@@ -197,10 +197,13 @@ impl Rig {
     }
 
     async fn with_config(config: DaemonConfig) -> Self {
+        #[cfg(unix)]
         let home = tempfile::Builder::new()
             .prefix("fl.")
             .tempdir_in("/tmp")
             .unwrap();
+        #[cfg(not(unix))]
+        let home = tempfile::Builder::new().prefix("fl.").tempdir().unwrap();
         let driver = Arc::new(Driver {
             fake: FakeDriver::new(FakeConfig::default()).recording(),
             exit_on_open: AtomicBool::new(false),

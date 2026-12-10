@@ -16,6 +16,7 @@ use crate::test_tempdir as tempfile;
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write as _;
 use std::net::SocketAddr;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::sync::Arc;
@@ -885,10 +886,12 @@ impl Connector for RecordCodexEnvPolicy {
 #[tokio::test]
 async fn codex_session_and_model_list_apply_gateway_environment_policy() {
     let home = TempDir::new().unwrap();
-    let binary = home.path().join("fake-codex");
-    std::fs::write(
-        &binary,
-        r#"#!/bin/sh
+    #[cfg(unix)]
+    let binary = {
+        let binary = home.path().join("fake-codex");
+        std::fs::write(
+            &binary,
+            r#"#!/bin/sh
 read -r request
 printf '%s\n' '{"id":1,"result":{"userAgent":"fake/1","codexHome":"/h"}}'
 read -r notification
@@ -896,9 +899,31 @@ read -r request
 printf '%s\n' '{"id":2,"result":{"data":[{"id":"fake-model","model":"fake-model","displayName":"Fake model","description":"","hidden":false,"isDefault":true,"defaultReasoningEffort":"medium","supportedReasoningEfforts":[]}],"nextCursor":null}}'
 while read -r request; do :; done
 "#,
-    )
-    .unwrap();
-    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        )
+        .unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        binary
+    };
+    #[cfg(windows)]
+    let binary = crate::common::compile_win_exe(
+        home.path(),
+        "fake-codex",
+        r#"
+use std::io::{self, BufRead, Write};
+fn main() {
+    let stdin = io::stdin();
+    let mut lines = stdin.lock().lines();
+    let _ = lines.next();
+    println!("{{\"id\":1,\"result\":{{\"userAgent\":\"fake/1\",\"codexHome\":\"/h\"}}}}");
+    let _ = io::stdout().flush();
+    let _ = lines.next();
+    let _ = lines.next();
+    println!("{{\"id\":2,\"result\":{{\"data\":[{{\"id\":\"fake-model\",\"model\":\"fake-model\",\"displayName\":\"Fake model\",\"description\":\"\",\"hidden\":false,\"isDefault\":true,\"defaultReasoningEffort\":\"medium\",\"supportedReasoningEfforts\":[]}}],\"nextCursor\":null}}}}");
+    let _ = io::stdout().flush();
+    for _ in lines {}
+}
+"#,
+    );
     let connector = Arc::new(RecordCodexEnvPolicy::default());
     let driver = Arc::new(CodexDriver::with_connector(
         CodexConfig {
@@ -1409,8 +1434,7 @@ async fn rig_with_config(routing: RoutingConfig, recorder: Recorder, config: Dae
 /// A client key in a 0600 file under the rig's home.
 fn key_file(dir: &Path, text: &str) -> SecretRef {
     let path = dir.join("cpa.key");
-    std::fs::write(&path, format!("{text}\n")).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    crate::common::write_private_file(&path, format!("{text}\n")).unwrap();
     SecretRef(format!("file:{}", path.display()).into())
 }
 
@@ -1903,7 +1927,7 @@ async fn unreadable_secrets_fail_the_create_naming_the_source_only() {
     // Group-readable key file: refused.
     let path = rig.home.path().join("loose.key");
     std::fs::write(&path, "loose-secret-value\n").unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    crate::common::make_non_private(&path).unwrap();
     let mut p = profile("loose", "https://h.example.com", EndpointVia::Direct);
     p.auth = EndpointAuth::Bearer {
         secret: SecretRef(format!("file:{}", path.display()).into()),
@@ -1913,7 +1937,14 @@ async fn unreadable_secrets_fail_the_create_naming_the_source_only() {
         .unwrap();
     let err = rig.create(|r| r.endpoint = Some(p.id)).await.unwrap_err();
     assert_eq!(err.code, ErrorCode::InvalidRequest);
+    #[cfg(unix)]
     assert!(err.message.contains("chmod 600"), "{}", err.message);
+    #[cfg(windows)]
+    assert!(
+        err.message.contains("private") || err.message.contains("owner"),
+        "{}",
+        err.message
+    );
     assert!(!err.message.contains("loose-secret-value"));
 
     // Unset variable.
@@ -5242,21 +5273,44 @@ async fn routed_bearer_collision_claude_acp() {
 async fn routed_bearer_collision(kind: HarnessKind) {
     let home = TempDir::new().unwrap();
     if std::env::var(BEARER_SOURCE).as_deref() != Ok("synthetic-upstream") {
-        let status = tokio::process::Command::new(std::env::current_exe().unwrap())
-            .arg("--exact")
+        let mut cmd = tokio::process::Command::new(std::env::current_exe().unwrap());
+        cmd.arg("--exact")
             .arg(std::thread::current().name().unwrap())
             .env_clear()
-            .env("PATH", "/usr/bin:/bin")
             .env("HOME", home.path())
-            .env(BEARER_SOURCE, "synthetic-upstream")
-            .status()
-            .await
-            .unwrap();
+            .env(BEARER_SOURCE, "synthetic-upstream");
+        #[cfg(unix)]
+        cmd.env("PATH", "/usr/bin:/bin");
+        #[cfg(windows)]
+        for key in [
+            "PATH",
+            "SYSTEMROOT",
+            "SYSTEMDRIVE",
+            "WINDIR",
+            "TEMP",
+            "TMP",
+            "LOCALAPPDATA",
+            "USERPROFILE",
+            "PATHEXT",
+            "PROGRAMFILES",
+            "PROGRAMFILES(X86)",
+            "COMMONPROGRAMFILES",
+            "COMMONPROGRAMFILES(X86)",
+            "VSCMD_ARG_TGT_ARCH",
+            "VSINSTALLDIR",
+        ] {
+            if let Some(val) = std::env::var_os(key) {
+                cmd.env(key, val);
+            }
+        }
+        let status = cmd.status().await.unwrap();
         assert!(status.success());
         return;
     }
-    let binary = home.path().join("synthetic-recorder");
-    std::fs::write(&binary, r#"#!/bin/sh
+    #[cfg(unix)]
+    let binary = {
+        let binary = home.path().join("synthetic-recorder");
+        std::fs::write(&binary, r#"#!/bin/sh
 if [ "${ANTHROPIC_FLEET_TEST_SYNTHETIC_BEARER:-}" = synthetic-upstream ]; then
     printf 'inherited%s' "${FLEET_TEST_SYNTHETIC_EXPECTED:+-on-route}"
 elif [ -z "${ANTHROPIC_FLEET_TEST_SYNTHETIC_BEARER+x}" ] && [ -n "${FLEET_TEST_SYNTHETIC_EXPECTED:-}" ] && [ "${ANTHROPIC_AUTH_TOKEN:-}" = "$FLEET_TEST_SYNTHETIC_EXPECTED" ]; then
@@ -5265,7 +5319,33 @@ else
     printf missing
 fi > "$0.seen"
 "#).unwrap();
-    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        binary
+    };
+    #[cfg(windows)]
+    let binary = crate::common::compile_win_exe(
+        home.path(),
+        "synthetic-recorder",
+        r#"
+use std::env;
+use std::fs;
+fn main() {
+    let exe = env::current_exe().unwrap();
+    let out_path = exe.with_file_name("synthetic-recorder.seen");
+    let bearer = env::var("ANTHROPIC_FLEET_TEST_SYNTHETIC_BEARER").ok();
+    let expected = env::var("FLEET_TEST_SYNTHETIC_EXPECTED").ok().filter(|v| !v.is_empty());
+    let token = env::var("ANTHROPIC_AUTH_TOKEN").ok();
+    let text = if bearer.as_deref() == Some("synthetic-upstream") {
+        if expected.is_some() { "inherited-on-route" } else { "inherited" }
+    } else if bearer.is_none() && expected.is_some() && token == expected {
+        "match"
+    } else {
+        "missing"
+    };
+    let _ = fs::write(out_path, text);
+}
+"#,
+    );
     let probe: Arc<dyn HarnessDriver> = match kind {
         HarnessKind::Claude => Arc::new(fleet_harness_claude::ClaudeDriver::new(
             fleet_harness_claude::ClaudeConfig {

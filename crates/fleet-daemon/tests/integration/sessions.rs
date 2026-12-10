@@ -332,7 +332,10 @@ async fn create_with_prompt_emits_ordered_events_and_persists_transcript() {
         session.permission_mode,
         fleet_core::model::PermissionMode::Ask
     );
-    assert_eq!(session.cwd, rig.cwd.path().canonicalize().unwrap());
+    assert_eq!(
+        session.cwd,
+        crate::common::canonical(rig.cwd.path()).unwrap()
+    );
 
     let mut seen_end = false;
     let events = collect_until(&mut sub, |l| {
@@ -8100,10 +8103,8 @@ async fn assert_choice_write_rechecks_authority(send: bool, change: ChoiceAuthor
         use fleet_core::mcp_servers::{
             McpAuth, McpServerConfig, McpServerSource, McpServerTransport, SecretSlot,
         };
-        use std::os::unix::fs::PermissionsExt as _;
         let value = rig.cwd.path().join("value");
-        std::fs::write(&value, "synthetic").unwrap();
-        std::fs::set_permissions(&value, std::fs::Permissions::from_mode(0o600)).unwrap();
+        crate::common::write_private_file(&value, "synthetic").unwrap();
         let source = fleet_core::endpoint::SecretRef(format!("file:{}", value.display()).into());
         let config = McpServerConfig {
             name: "synthetic".parse().unwrap(),
@@ -11517,6 +11518,7 @@ async fn fork_late_child_id_is_durable_after_the_attempt_returns() {
     assert!(rig.kernel.sessions.get(child).await.is_err());
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn codex_fork_cleanup_applies_configured_agent_env_removal() {
     use std::collections::BTreeMap;
@@ -11810,6 +11812,7 @@ async fn fork_restart_uses_the_prepared_route_after_a_cold_source_edit() {
     assert_eq!(recovered_route.as_deref(), Some("prepared-route"));
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn acp_restart_fork_cleanup_does_not_inherit_gateway_source() {
     use std::collections::BTreeMap;
@@ -14553,7 +14556,7 @@ mod leases {
             .sessions
             .create(
                 &RequestCtx::internal(),
-                create_req(Path::new("/tmp"), Some(BUSY), Some("go")),
+                create_req(&std::env::temp_dir(), Some(BUSY), Some("go")),
             )
             .await
             .unwrap();
@@ -14610,7 +14613,7 @@ mod leases {
             .sessions
             .create(
                 &RequestCtx::internal(),
-                create_req(Path::new("/tmp"), Some(BUSY), Some("go")),
+                create_req(&std::env::temp_dir(), Some(BUSY), Some("go")),
             )
             .await
             .unwrap();

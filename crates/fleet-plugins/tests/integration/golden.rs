@@ -31,11 +31,33 @@ fn fixtures() -> PathBuf {
 }
 
 fn load(tree: &str, name: &str) -> FileMap {
-    read_dir(
+    let raw = read_dir(
         &fixtures().join(tree).join(name),
         &ReadDirOptions::default(),
     )
-    .unwrap()
+    .unwrap();
+    #[cfg(not(windows))]
+    {
+        raw
+    }
+    #[cfg(windows)]
+    {
+        // Normalize CRLF checkouts of checked-in text fixtures on Windows so
+        // byte-for-byte comparisons match the LF output produced by projection.
+        let mut normalized = FileMap::new();
+        for (path, bytes) in raw {
+            if let Ok(text) = std::str::from_utf8(&bytes)
+                && text.contains('\r')
+            {
+                normalized
+                    .insert_text(path.as_str(), text.replace("\r\n", "\n"))
+                    .unwrap();
+            } else {
+                normalized.insert(path, bytes);
+            }
+        }
+        normalized
+    }
 }
 
 /// What an agent-plugins repository merges from its root `package.json`.

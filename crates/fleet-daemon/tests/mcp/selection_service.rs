@@ -74,18 +74,29 @@ fn http_config(name: &str, headers: Vec<(String, SecretSlot)>, auth: McpAuth) ->
     }
 }
 
-#[cfg(unix)]
+fn write_private_file(path: &std::path::Path, text: &str) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::write(path, text).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        use std::io::Write as _;
+        let mut file = fleet_core::win_fs::create_private_file_new(path).unwrap();
+        file.write_all(text.as_bytes()).unwrap();
+        file.sync_all().unwrap();
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn specs_resolve_reference_slots_and_stored_bearer() {
-    use std::os::unix::fs::PermissionsExt as _;
-
     let rig = Rig::new();
     let env_path = rig.dir.path().join("stdio-secret");
     let header_path = rig.dir.path().join("header-secret");
-    std::fs::write(&env_path, "stdio-value\n").unwrap();
-    std::fs::write(&header_path, "header-value\n").unwrap();
-    std::fs::set_permissions(&env_path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    std::fs::set_permissions(&header_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    write_private_file(&env_path, "stdio-value\n");
+    write_private_file(&header_path, "header-value\n");
 
     rig.service
         .put(
@@ -223,11 +234,8 @@ async fn unreadable_secret_and_missing_entry_produce_redacted_notices() {
     assert!(resolved.notices[2].message.contains("removed"));
 }
 
-#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stored_values_need_the_keychain_and_references_do_not() {
-    use std::os::unix::fs::PermissionsExt as _;
-
     use fleet_daemon::secrets::sealed::{MemoryKeyStore, SealedVault};
     use fleet_daemon::secrets::vault::Vault as _;
 
@@ -272,8 +280,7 @@ async fn stored_values_need_the_keychain_and_references_do_not() {
         .await
         .unwrap();
     let ref_path = dir.path().join("ref-secret");
-    std::fs::write(&ref_path, "ref-value\n").unwrap();
-    std::fs::set_permissions(&ref_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    write_private_file(&ref_path, "ref-value\n");
     service
         .put(
             http_config(

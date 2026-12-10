@@ -62,9 +62,12 @@ struct Env {
 
 impl Env {
     async fn new() -> TestResult<(Self, Seed)> {
+        #[cfg(unix)]
         let home = tempfile::Builder::new()
             .prefix("fleet-order-")
             .tempdir_in("/tmp")?;
+        #[cfg(not(unix))]
+        let home = tempfile::Builder::new().prefix("fleet-order-").tempdir()?;
         let paths = Paths::new(home.path());
         paths.create_private_dirs()?;
         let seed = seed_rows(home.path());

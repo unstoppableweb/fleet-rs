@@ -561,7 +561,7 @@ async fn rig_with(config: DaemonConfig) -> Rig {
 
 async fn rig_with_drivers(config: DaemonConfig, drivers: DriverRegistry) -> Rig {
     let tmp = TempDir::new().unwrap();
-    let base = tmp.path().canonicalize().unwrap();
+    let base = crate::common::canonical(tmp.path()).unwrap();
     let source = base.join("src");
     init_repo(&source);
     let home = base.join("fleet");

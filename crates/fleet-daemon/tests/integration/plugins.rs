@@ -300,7 +300,7 @@ fn registry(log: &Log, o: &Options) -> DriverRegistry {
 
 async fn rig_with(o: Options) -> Rig {
     let tmp = TempDir::new().unwrap();
-    let root = tmp.path().canonicalize().unwrap();
+    let root = crate::common::canonical(tmp.path()).unwrap();
     let cwd = root.join("work");
     std::fs::create_dir_all(&cwd).unwrap();
     let home = root.join("fleet");
@@ -1930,7 +1930,7 @@ async fn plugin_mcp_servers_are_run_through_the_spec_with_the_root_substituted_a
  {
     let rig = rig().await;
     let entry = rig.add("claude").await;
-    let stored_root = rig.home.join("plugins/roots").join(&entry.root);
+    let stored_root = rig.home.join("plugins").join("roots").join(&entry.root);
     let session = rig.create(Some(vec![CODEWORD]), &[]).await;
     let open = rig.log.opens().pop().unwrap();
     assert_eq!(open.mcp.len(), 1);
@@ -1965,7 +1965,8 @@ async fn plugin_mcp_servers_are_run_through_the_spec_with_the_root_substituted_a
             let path = item.path();
             let meta = std::fs::symlink_metadata(&path).unwrap();
             if path == stored
-                || path.starts_with(rig.home.join("plugins/live")) && meta.is_symlink()
+                || path.starts_with(rig.home.join("plugins/live"))
+                    && crate::common::is_reparse_or_symlink(&meta)
             {
                 continue;
             }
@@ -2369,7 +2370,7 @@ fn init_repo(dir: &Path) {
 }
 
 fn file_url(dir: &Path) -> String {
-    format!("file://{}", dir.display())
+    fleet_core::file_uri::path_to_literal_uri(&dir.to_string_lossy())
 }
 
 fn repo_source(dir: &Path, subdir: Option<&str>) -> PluginSource {
@@ -2604,7 +2605,7 @@ async fn updating_rereads_the_recorded_source_and_marks_sessions_only_when_it_ch
     let source_parent = root.join("actual");
     let alias = root.join("alias");
     copy_tree(&codeword_dir("claude"), &source_parent.join("plug"));
-    std::os::unix::fs::symlink(&source_parent, &alias).unwrap();
+    crate::common::create_dir_alias(&alias, &source_parent).unwrap();
     let dir = alias.join("plug");
     let (entry, _) = plugins.add(path_source(&dir)).await.unwrap();
     let session = rig.create(Some(vec![CODEWORD]), &[]).await;
@@ -2975,7 +2976,7 @@ async fn local_marketplace_catalog_update_rejects_a_redirected_source() {
     copy_tree(&codeword_dir("claude"), &outside.join("codeword"));
     append(&outside.join("codeword").join(skill), "\nFrom outside.\n");
     std::fs::rename(market.join("plugins"), root.join("saved-plugins")).unwrap();
-    std::os::unix::fs::symlink(&outside, market.join("plugins")).unwrap();
+    crate::common::create_dir_alias(&market.join("plugins"), &outside).unwrap();
     let roots = plugins.store().list().unwrap();
 
     for (marketplace_root, message) in [(Some(market), "symlink"), (None, "re-add this plugin")] {
@@ -3039,7 +3040,7 @@ async fn assert_marketplace_refresh_keeps_recorded_root(standalone: bool) {
         "\nUpdated fixture.\n",
     );
     std::fs::rename(&parent, root.join("saved")).unwrap();
-    std::os::unix::fs::symlink(&replacement, &parent).unwrap();
+    crate::common::create_dir_alias(&parent, &replacement).unwrap();
 
     let error = plugins.update(CODEWORD).await.unwrap_err();
     assert_eq!(error.code, ErrorCode::InvalidRequest);
@@ -3076,7 +3077,7 @@ async fn assert_legacy_catalog_update_suggests_readd(link: &str, target: &str) {
 
     let link = root.join(link);
     std::fs::create_dir_all(link.parent().unwrap()).unwrap();
-    std::os::unix::fs::symlink(root.join(target), link).unwrap();
+    crate::common::create_dir_alias(&link, &root.join(target)).unwrap();
 
     let error = plugins.update(CODEWORD).await.unwrap_err();
     assert_eq!(error.code, ErrorCode::InvalidRequest);

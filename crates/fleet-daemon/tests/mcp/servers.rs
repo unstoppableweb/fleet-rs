@@ -7,6 +7,7 @@
 use crate::test_tempdir as tempfile;
 
 use std::collections::BTreeMap;
+#[cfg(unix)]
 use std::os::unix::fs::symlink;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -290,9 +291,31 @@ async fn file_refs_into_vault_are_refused_for_mcp_and_endpoint_consumers() {
     let path = rig.dir.join(FileVault::filename("mcp/demo/header/x-key"));
     let root = rig.home.path();
     let alias = root.join("alias");
+    #[cfg(unix)]
     symlink(&rig.dir, &alias).unwrap();
-    let link = root.join("entry-link");
-    symlink(&path, &link).unwrap();
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        use std::process::{Command, Stdio};
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let status = Command::new("cmd.exe")
+            .args(["/C", "mklink", "/J"])
+            .arg(&alias)
+            .arg(&rig.dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mklink /J failed");
+    }
+    #[cfg(unix)]
+    let link = {
+        let link = root.join("entry-link");
+        symlink(&path, &link).unwrap();
+        link
+    };
     std::fs::create_dir(root.join("other")).unwrap();
     // A hard link outside the vault is the same file: matched by inode.
     let hard = root.join("hard-link");
@@ -301,6 +324,7 @@ async fn file_refs_into_vault_are_refused_for_mcp_and_endpoint_consumers() {
         hard,
         path.clone(),
         alias.join(path.file_name().unwrap()),
+        #[cfg(unix)]
         link,
         root.join("other/../secrets")
             .join(path.file_name().unwrap()),

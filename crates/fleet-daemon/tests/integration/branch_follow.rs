@@ -102,7 +102,7 @@ struct Env {
 impl Env {
     async fn new() -> TestResult<Self> {
         let tmp = tempfile::tempdir()?;
-        let root = tmp.path().canonicalize()?;
+        let root = crate::common::canonical(tmp.path())?;
         let repo = root.join("work").join("repo");
         std::fs::create_dir_all(&repo)?;
         git(&repo, &["init", "-q", "-b", "main"])?;

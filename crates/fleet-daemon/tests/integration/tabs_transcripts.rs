@@ -1034,7 +1034,7 @@ async fn reorder_and_update_validate_their_input() {
         .sessions
         .create(
             &RequestCtx::internal(),
-            request("fake:chunks=2", None, Some(Path::new("/tmp"))),
+            request("fake:chunks=2", None, Some(&std::env::temp_dir())),
         )
         .await
         .unwrap();

@@ -51,7 +51,13 @@ const CANOPY: ImportSourceKind = ImportSourceKind::Canopy;
 // ---- git and file helpers ------------------------------------------------------
 
 fn git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
+    let mut cmd = Command::new("git");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let out = cmd
         .args([
             "-c",
             "user.name=t",
@@ -130,6 +136,19 @@ fn assert_no_secret(root: &Path, skip_vanished: bool) {
     for file in &files {
         let bytes = match std::fs::read(file) {
             Err(error) if skip_vanished && error.kind() == std::io::ErrorKind::NotFound => continue,
+            #[cfg(windows)]
+            Err(error)
+                if error.raw_os_error() == Some(33)
+                    && (file
+                        .extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("lock"))
+                        || file
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n.ends_with("-shm") || n.ends_with("-lock"))) =>
+            {
+                continue;
+            }
             result => result.unwrap(),
         };
         assert!(
@@ -203,13 +222,18 @@ impl Env {
     /// [`Self::new`] with a daemon configured as `daemon_config`.
     async fn with_config(daemon_config: DaemonConfig) -> Self {
         let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().canonicalize().unwrap();
+        let root = common::canonical(tmp.path()).unwrap();
         let home = root.join("home");
         let remotes = root.join("remotes");
-        let url = |name: &str| format!("file://{}", remotes.join(name).display());
+        let url = |name: &str| {
+            fleet_core::file_uri::path_to_literal_uri(&remotes.join(name).to_string_lossy())
+        };
 
         let replacements = vec![
-            ("@HOME@".to_owned(), home.display().to_string()),
+            (
+                "@HOME@".to_owned(),
+                home.to_string_lossy().replace('\\', "\\\\"),
+            ),
             (
                 "https://builder:not-a-real-token@example.test/org/svc-b.git".to_owned(),
                 url("svc-b-gone.git"),
@@ -520,13 +544,19 @@ async fn a_fresh_plan_marks_what_is_new_and_what_cannot_be_imported() {
     assert!(alpha.notes.iter().any(|n| n.text.contains("without them")));
     assert_eq!(
         alpha.fact("Imported as"),
-        Some(format!("Mirror of {}", env.home.join("code/alpha").display()).as_str())
+        Some(
+            format!(
+                "Mirror of {}",
+                env.home.join("code").join("alpha").display()
+            )
+            .as_str()
+        )
     );
 
     // A clone Canopy keeps privately becomes a remote project, built from
     // that clone (nothing is downloaded).
     let beta = item(&plan, "project:beta");
-    let remote = env.root.join("remotes/beta-service");
+    let remote = env.root.join("remotes").join("beta-service");
     assert_eq!(
         beta.fact("Imported as"),
         Some(
@@ -755,7 +785,12 @@ async fn importing_the_selection_is_partial_idempotent_and_leaks_no_secret() {
     assert_eq!(
         beta.source,
         ProjectSource::Remote {
-            url: env.root.join("remotes/beta-service").display().to_string()
+            url: env
+                .root
+                .join("remotes")
+                .join("beta-service")
+                .display()
+                .to_string()
         }
     );
     // Seeded from Canopy's clone, which is not kept: it is Canopy's.
@@ -969,7 +1004,6 @@ async fn worktrees_inside_canopys_data_directory_are_never_attached() {
 /// name Canopy's user gave it. Canopy's files are only read, a worktree inside
 /// Canopy's directory is still left alone, and a name the user later sets in
 /// fleet is never replaced by a repeat import.
-#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn an_imported_worktree_outside_canopys_directory_keeps_its_name() {
     let env = Env::new().await;
@@ -1010,7 +1044,7 @@ async fn an_imported_worktree_outside_canopys_directory_keeps_its_name() {
             outside.to_str().unwrap(),
         ],
     );
-    std::os::unix::fs::symlink(&outside, &link).unwrap();
+    common::create_dir_alias(&link, &outside).unwrap();
     let rows = env.canopy().join("workspaces/alpha/worktrees.json");
     let canopy_before = std::fs::read(&rows).unwrap();
 
@@ -1036,7 +1070,7 @@ async fn an_imported_worktree_outside_canopys_directory_keeps_its_name() {
         .unwrap();
     assert_eq!(listed.items.len(), 1, "owl is Canopy's own, not attached");
     let hare = &listed.items[0].worktree;
-    assert_eq!(hare.path, outside.canonicalize().unwrap());
+    assert_eq!(hare.path, common::canonical(&outside).unwrap());
     assert_eq!(
         hare.label.as_ref().map(fleet_core::WorktreeLabel::as_str),
         Some("Redesign onboarding")
@@ -1068,7 +1102,7 @@ async fn an_imported_worktree_outside_canopys_directory_keeps_its_name() {
             fox_outside.to_str().unwrap(),
         ],
     );
-    std::os::unix::fs::symlink(&fox_outside, &fox_link).unwrap();
+    common::create_dir_alias(&fox_link, &fox_outside).unwrap();
     let mut fixture: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&rows).unwrap()).unwrap();
     let fox = fixture["worktrees"]
@@ -1127,7 +1161,7 @@ async fn an_imported_worktree_outside_canopys_directory_keeps_its_name() {
     let fox_id = listed
         .items
         .iter()
-        .find(|item| item.worktree.path == fox_outside.canonicalize().unwrap())
+        .find(|item| item.worktree.path == common::canonical(&fox_outside).unwrap())
         .expect("fox attached through existing-project import")
         .worktree
         .id;
@@ -1255,7 +1289,7 @@ async fn a_remote_imported_project_does_not_take_canopys_worktrees_either() {
 async fn a_managed_clone_is_added_as_a_remote_project_seeded_from_the_clone() {
     let env = Env::new().await;
     let clone = env.home.join(".canopy/repos/beta-service");
-    let remote = env.root.join("remotes/beta-service");
+    let remote = env.root.join("remotes").join("beta-service");
     let before = git(&clone, &["for-each-ref"]);
     // The remote stops answering: only Canopy's clone can make the mirror, so
     // nothing is downloaded.
