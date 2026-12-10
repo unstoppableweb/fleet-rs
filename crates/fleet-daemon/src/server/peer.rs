@@ -579,6 +579,7 @@ mod tests {
     /// exits, so it is reparented to init), calls `setsid()`, and starts a
     /// sleeping child. `leader_stays` keeps the new session's leader alive.
     /// Returns `(leader, child)`.
+    #[expect(clippy::expect_used, reason = "test helper")]
     fn detached_session(leader_stays: bool) -> (u32, u32) {
         let tail = if leader_stays {
             "time.sleep(30)"
