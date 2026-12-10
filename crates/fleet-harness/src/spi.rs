@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use compact_str::CompactString;
-use fleet_core::capabilities::ModelInfo;
+use fleet_core::capabilities::{ModelInfo, SelectOptionInfo};
 use fleet_core::commands::CommandSyntax;
 use fleet_core::event::{Decision, ItemBody, Notice, TurnInput};
 use fleet_core::model::{HarnessKind, HarnessRef, NativeRef, PermissionMode, Session};
@@ -642,6 +642,15 @@ pub trait HarnessDriver: Send + Sync + 'static {
         _endpoint: Option<EndpointId>,
     ) -> Vec<ModelInfo> {
         self.models(agent).await
+    }
+
+    /// Advertised selects for this exact route. An unknown route has no offers.
+    fn select_options_for_route(
+        &self,
+        _agent: Option<&str>,
+        _endpoint: Option<EndpointId>,
+    ) -> Vec<SelectOptionInfo> {
+        Vec::new()
     }
 
     /// Learned endpoint catalogs for `agent`. `None` means all routes use

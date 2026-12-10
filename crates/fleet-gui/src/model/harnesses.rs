@@ -477,6 +477,7 @@ mod tests {
                 kind: HarnessKind::Acp,
                 agents: vec![
                     HarnessAgentInfo {
+                        select_options: Vec::new(),
                         unavailable_reason: None,
                         antigravity_preset: None,
                         id: "gemini".into(),
@@ -487,6 +488,7 @@ mod tests {
                         routed_catalogs: None,
                     },
                     HarnessAgentInfo {
+                        select_options: Vec::new(),
                         unavailable_reason: None,
                         antigravity_preset: None,
                         id: "other".into(),

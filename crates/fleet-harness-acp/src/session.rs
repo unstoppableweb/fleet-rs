@@ -4128,6 +4128,7 @@ pub(crate) fn catalog_of(
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Advertised {
     pub(crate) models: Vec<fleet_core::capabilities::ModelInfo>,
+    pub(crate) selects: Vec<fleet_core::capabilities::SelectOptionInfo>,
     /// The agent has a reasoning-effort selector.
     pub(crate) effort: bool,
     /// The marks name the agent's defaults, which only a new session shows:
@@ -4152,10 +4153,54 @@ impl Advertised {
         }
         Self {
             models,
+            selects: advertised_selects(options, defaults_known),
             effort: offers_effort(options),
             defaults_known,
         }
     }
+}
+
+fn advertised_selects(
+    options: &[SessionConfigOption],
+    defaults_known: bool,
+) -> Vec<fleet_core::capabilities::SelectOptionInfo> {
+    use fleet_core::capabilities::{SelectOptionInfo, SelectValueInfo};
+
+    options
+        .iter()
+        .filter_map(|option| {
+            let id = option.id.to_string();
+            if matches!(
+                option.category.as_ref(),
+                Some(
+                    SessionConfigOptionCategory::Model
+                        | SessionConfigOptionCategory::ThoughtLevel
+                        | SessionConfigOptionCategory::Mode
+                )
+            ) || matches!(
+                id.as_str(),
+                "model" | "effort" | "thought_level" | "mode" | "permission_mode"
+            ) {
+                return None;
+            }
+            let SessionConfigKind::Select(select) = &option.kind else {
+                return None;
+            };
+            let values: Vec<_> = select_choices(select)
+                .into_iter()
+                .map(|(id, name)| SelectValueInfo { id, name })
+                .collect();
+            let current = select.current_value.to_string();
+            let default_value = (defaults_known && values.iter().any(|value| value.id == current))
+                .then_some(current);
+            (!values.is_empty()).then_some(SelectOptionInfo {
+                id,
+                name: option.name.clone(),
+                values,
+                default_value,
+            })
+        })
+        .collect()
 }
 
 /// Whether an agent's config options include a reasoning-effort selector.

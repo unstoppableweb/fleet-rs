@@ -1114,6 +1114,8 @@ impl Kernel {
                             let mut routes = Vec::with_capacity(ids.len());
                             for endpoint in ids {
                                 routes.push(RoutedCatalog {
+                                    select_options: driver
+                                        .select_options_for_route(Some(&agent.id), Some(endpoint)),
                                     endpoint,
                                     models: driver
                                         .models_for_route(Some(&agent.id), Some(endpoint))
@@ -1133,6 +1135,7 @@ impl Kernel {
                         let mut capabilities = driver.capabilities(Some(&agent.id));
                         capabilities.reasoning_effort |= agent.antigravity_preset.is_some();
                         HarnessAgentInfo {
+                            select_options: driver.select_options_for_route(Some(&agent.id), None),
                             capabilities,
                             models: driver.models(Some(&agent.id)).await,
                             effort_levels: effort_levels(driver.effort_levels(Some(&agent.id))),

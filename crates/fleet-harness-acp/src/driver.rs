@@ -8,7 +8,7 @@ use agent_client_protocol::v1::schema::{CloseSessionRequest, SessionId as AcpSes
 use async_trait::async_trait;
 use compact_str::CompactString;
 use fleet_core::acp_lifecycle::{BINDING_CONFLICT, Namespace, NativeKey, NativeStore};
-use fleet_core::capabilities::{ModelInfo, UsageReporting};
+use fleet_core::capabilities::{ModelInfo, SelectOptionInfo, UsageReporting};
 use fleet_core::endpoint::EndpointApi;
 use fleet_core::model::HarnessKind;
 use fleet_core::{Capabilities, EndpointId, OperationId, Timestamp};
@@ -206,6 +206,7 @@ impl Changed {
 struct Offers {
     models: Vec<ModelInfo>,
     effort: bool,
+    selects: Vec<SelectOptionInfo>,
 }
 
 fn offer_key(
@@ -225,22 +226,39 @@ impl AcpDriver {
     ) -> bool {
         let Advertised {
             models,
+            selects,
             effort,
             defaults_known,
         } = advertised;
-        if models.is_empty() && !effort {
+        let key = offer_key(agent, endpoint);
+        let mut offers = self.offers.lock();
+        let selects_match_route = key.1 == endpoint;
+        if models.is_empty()
+            && !effort
+            && (!selects_match_route || selects.is_empty())
+            && !offers.contains_key(&key)
+        {
             return false;
         }
-        let mut offers = self.offers.lock();
-        let current = offers.entry(offer_key(agent, endpoint)).or_default();
+        let current = offers.entry(key).or_default();
+        let selects = if selects_match_route {
+            selects
+        } else {
+            current.selects.clone()
+        };
         if !models.is_empty() && (defaults_known || current.models.is_empty()) {
-            let next = Offers { models, effort };
+            let next = Offers {
+                models,
+                effort,
+                selects,
+            };
             let changed = *current != next;
             *current = next;
             changed
         } else {
-            let changed = effort && !current.effort;
+            let changed = (effort && !current.effort) || current.selects != selects;
             current.effort |= effort;
+            current.selects = selects;
             changed
         }
     }
@@ -704,6 +722,21 @@ impl HarnessDriver for AcpDriver {
             .lock()
             .get(&offer_key(config, endpoint))
             .map(|offers| offers.models.clone())
+            .unwrap_or_default()
+    }
+
+    fn select_options_for_route(
+        &self,
+        agent: Option<&str>,
+        endpoint: Option<EndpointId>,
+    ) -> Vec<SelectOptionInfo> {
+        let Ok(config) = self.resolve(agent) else {
+            return Vec::new();
+        };
+        self.offers
+            .lock()
+            .get(&(config.id.clone(), endpoint))
+            .map(|offers| offers.selects.clone())
             .unwrap_or_default()
     }
 

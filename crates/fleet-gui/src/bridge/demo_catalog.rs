@@ -164,6 +164,7 @@ pub fn demo_harnesses() -> HarnessCatalog {
         kind: HarnessKind::Acp,
         agents: vec![
             HarnessAgentInfo {
+                select_options: Vec::new(),
                 unavailable_reason: None,
                 antigravity_preset: None,
                 id: "gemini".into(),
@@ -177,6 +178,7 @@ pub fn demo_harnesses() -> HarnessCatalog {
                 routed_catalogs: None,
             },
             HarnessAgentInfo {
+                select_options: Vec::new(),
                 unavailable_reason: None,
                 antigravity_preset: Some(fleet_core::endpoint::AntigravityPreset::AutoRegistered),
                 id: "antigravity".into(),

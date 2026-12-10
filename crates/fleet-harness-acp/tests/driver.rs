@@ -4011,6 +4011,45 @@ fn endpoint(base: &str) -> ResolvedEndpoint {
     }
 }
 
+#[tokio::test]
+async fn select_catalog_does_not_fall_back_to_native() {
+    let agent = mock("mock")
+        .env("MOCK_MODELS", "1")
+        .env("MOCK_EFFORTS", "1")
+        .env("MOCK_SELECT_VALUE", "native-only")
+        .endpoint_mapping(EndpointEnvMapping::Gemini);
+    let (driver, _supervisor) = driver(vec![agent]);
+    let route = fleet_core::EndpointId::new();
+    let selects = |endpoint| driver.select_options_for_route(Some("mock"), endpoint);
+    assert_eq!(selects(Some(route)).as_slice(), &[]);
+
+    let (_native, _stream) = open_spec(&driver, spec("mock")).await.unwrap();
+    assert_eq!(selects(None)[0].values[0].id, "native-only");
+    assert_eq!(
+        selects(Some(route)).as_slice(),
+        &[],
+        "a cold route has no offers"
+    );
+
+    let mut request = spec("mock");
+    request.endpoint_id = Some(route);
+    request.endpoint = Some(ResolvedEndpoint {
+        api: EndpointApi::Gemini,
+        ..endpoint("http://127.0.0.1:9/synthetic")
+    });
+    request
+        .env
+        .push(("MOCK_SELECT_VALUE".into(), Some("route-only".into())));
+    let (_routed, _stream) = open_spec(&driver, request).await.unwrap();
+    let catalog = selects(Some(route));
+    assert_eq!(catalog.len(), 1);
+    assert_eq!(catalog[0].id, "compaction_model");
+    assert_eq!(catalog[0].values[0].id, "route-only");
+    assert_eq!(catalog[0].default_value, None);
+    assert_eq!(selects(None)[0].values[0].id, "native-only");
+    driver.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn endpoint_routing_is_part_of_the_process_key() {
     let mapping = EndpointEnvMapping::Vars {

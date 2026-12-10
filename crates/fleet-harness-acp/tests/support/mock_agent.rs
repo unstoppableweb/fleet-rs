@@ -248,6 +248,14 @@ fn model_option(current: &str) -> SessionConfigOption {
 
 fn config_options(model: &str, effort: &str, mode: &str) -> Vec<SessionConfigOption> {
     let mut options = vec![model_option(model)];
+    if let Ok(value) = std::env::var("MOCK_SELECT_VALUE") {
+        options.push(SessionConfigOption::select(
+            "compaction_model",
+            "Compaction model",
+            "unavailable",
+            vec![SessionConfigSelectOption::new(value, "Compact")],
+        ));
+    }
     if flag("MOCK_CONFIG_MODES") {
         let ids = std::env::var("MOCK_MODE_IDS")
             .unwrap_or_else(|_| "default,acceptEdits,plan,bypassPermissions".to_owned());

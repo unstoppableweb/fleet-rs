@@ -2195,6 +2195,27 @@ fn canopy_signal_counters_are_namespaced_optional_and_old_statuses_decode() {
 }
 
 #[test]
+fn select_catalog_keeps_the_second_select_on_the_advertising_route() {
+    use fleet_protocol::response::RoutedCatalogs;
+    use serde_json::json;
+
+    let endpoint = fleet_core::EndpointId::new();
+    let catalog = json!({
+        "default_endpoint": endpoint,
+        "routes": [{
+            "endpoint": endpoint,
+            "reasoning_effort": false,
+            "select_options": [{
+                "id": "compaction_model", "name": "Compaction model",
+                "values": [{"id": "route-model", "name": "Route model"}]
+            }]
+        }]
+    });
+    let decoded: RoutedCatalogs = serde_json::from_value(catalog.clone()).unwrap();
+    assert_eq!(serde_json::to_value(decoded).unwrap(), catalog);
+}
+
+#[test]
 fn golden_json_responses() {
     let lines: Vec<String> = all_server_messages()
         .iter()

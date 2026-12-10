@@ -1519,6 +1519,7 @@ pub(crate) fn all_responses() -> Vec<ResponseBody> {
             kind: HarnessKind::Acp,
             agents: vec![
                 HarnessAgentInfo {
+                    select_options: Vec::new(),
                     id: "claude-acp".into(),
                     display_name: "Claude (ACP)".into(),
                     unavailable_reason: Some("adapter binary not found".into()),
@@ -1529,6 +1530,7 @@ pub(crate) fn all_responses() -> Vec<ResponseBody> {
                     routed_catalogs: None,
                 },
                 HarnessAgentInfo {
+                    select_options: Vec::new(),
                     unavailable_reason: None,
                     antigravity_preset: None,
                     id: "antigravity".into(),
@@ -1539,6 +1541,7 @@ pub(crate) fn all_responses() -> Vec<ResponseBody> {
                     routed_catalogs: Some(fleet_protocol::response::RoutedCatalogs {
                         default_endpoint: Some(gemini_endpoint_id()),
                         routes: vec![fleet_protocol::response::RoutedCatalog {
+                            select_options: Vec::new(),
                             endpoint: gemini_endpoint_id(),
                             models: vec![fleet_core::capabilities::ModelInfo::new(
                                 "synthetic-gemini",
