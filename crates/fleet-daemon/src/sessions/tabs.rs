@@ -597,6 +597,11 @@ impl Env {
                 .write(WriteCmd::UpsertSession(row.clone()))
                 .await?;
             drop(lowering);
+            if patch.hidden == Some(true)
+                && let Some(hooks) = self.hooks()
+            {
+                hooks.session_hidden(id);
+            }
             publish_upsert(self.bus(), &row);
             // A mode change dropped an approved plan's record: that attempt
             // ends without an open.

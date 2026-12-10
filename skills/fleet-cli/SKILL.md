@@ -1132,8 +1132,9 @@ fleet session deny <ses> <req>                       # keep planning, send nothi
   across a daemon restart while the old process still exists. If the session
   was the last one on that app-server, the park waits for it to stop; if fleet
   cannot confirm the stop, the park fails and the session becomes `failed`.
-- `stop` ends the agent (`--tree` also stops every descendant). Without `--tree`, children
-  keep running. A stopped session is resumed by the next `send` (if it can resume).
+- `stop` ends the agent (`--tree` also stops every descendant). Stopping only the
+  parent ends pending retries for its delegates. Other delegate work continues.
+  A stopped session is resumed by the next `send` (if it can resume).
   A Codex thread unload that is not confirmed is handled as for `park`: the
   session stops, its siblings keep running, and a resume or fork waits for the
   old process (retryable `unavailable` after 60 s). If the session's running
@@ -1497,9 +1498,9 @@ Every live session gets eleven tools injected by the daemon (`fleet_delegate`,
 `fleet_set_base_branch`, `fleet_session_usage`, `fleet_send_focused_response`; see the `fleet-mcp`
 skill). The CLI is how a human or supervising agent *observes* that:
 
-If the daemon restarts with an unadmitted follow-up, the sender's transcript shows
-`followup_requires_new_request` with the follow-up ID and target. Fleet does not send
-the held prompt after restart. A new request is needed to continue it.
+Automatic delegate retries are off by default. To enable them, set `[daemon].delegate_retries` to `true`. Fleet tracks the known limits of automatic delegate retries as follow-up work.
+
+If a delegate enters a retry wait with an accepted follow-up still pending, Fleet records a `followup_requires_new_request` notice in the sender's transcript. The notice is available on the next transcript read or refresh. A daemon restart before admission produces a notice with the same code. The notice gives the follow-up ID and target. Match the tool reply's `followup_id` to the notice item's `id`. Send a new request if the work is still needed.
 
 ```bash
 fleet session delegates <ses>          # direct delegates: status, phase, generation, reported
@@ -2018,7 +2019,9 @@ Always stop the daemon you started.
 - A stopped session that can resume is resumed by a `send`; one that cannot is refused with
   the reason. A running session refuses a `send` unless the send qualifies for a hold. `close` hides,
   `stop` ends the agent.
-- `stop` without `--tree` leaves delegates running; `session tree` shows them.
+- Stopping only the parent ends pending retries for its delegates. Other
+  delegate work continues. Reopening the parent does not restore a cancelled
+  retry. `session tree` shows the delegates.
 - `--home` is a global flag (anywhere on the line). A child process that inherits
   `FLEET_HOME` from your shell talks to the same daemon.
 - Never write into `~/.fleet`, `~/.claude`, `~/.codex` or an attached checkout by hand;

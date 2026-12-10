@@ -3369,7 +3369,12 @@ impl Actor {
             Err(if continuation || scheduled {
                 ServiceError::from(error).not_sent().into()
             } else {
-                CallError::from(error)
+                match CallError::from(error) {
+                    CallError::Rejected(error) if additions.dispatch_fence.is_some() => {
+                        error.not_sent().into()
+                    }
+                    other => other,
+                }
             })
         } else {
             // Check the resolved caller input before broker notices and mail
@@ -3683,7 +3688,12 @@ impl Actor {
         self.live
             .handle
             .preflight_turn(&first.preflight_input)
-            .map_err(CallError::from)?;
+            .map_err(|error| match CallError::from(error) {
+                CallError::Rejected(error) if first.dispatch_fence.is_some() => {
+                    CallError::Rejected(error.not_sent())
+                }
+                other => other,
+            })?;
         #[cfg(test)]
         if self.env.reopen_first_turn.take(self.id) {
             return Err(StartFailed {
@@ -3850,7 +3860,13 @@ impl Actor {
             let _ =
                 tokio::time::timeout(Duration::from_secs(5), self.reconcile_prior_history()).await;
         }
-        let checkpoint = self.begin_model_check().await?;
+        let checkpoint = self
+            .begin_model_check()
+            .await
+            .map_err(|error| match error {
+                CallError::Rejected(error) => CallError::Rejected(error.not_sent()),
+                other => other,
+            })?;
         let model_check_hold = dispatch_hold
             .as_ref()
             .map(super::source_use::SourceHold::retain);
@@ -4488,7 +4504,15 @@ impl Actor {
             if let Some(owner) = owner.filter(|_| !self.owns_committed_turn(turn)) {
                 if committed_input.is_none() {
                     if let Err(failed) = self
-                        .commit_owned_turn(owner, &input, conditions, &dispatch)
+                        .commit_owned_turn(
+                            owner,
+                            &input,
+                            conditions,
+                            &dispatch,
+                            dispatch_fence
+                                .as_ref()
+                                .and_then(|fence| fence.retry_cancel.clone()),
+                        )
                         .await
                     {
                         if failed.outcome == StartOutcome::NotSent && handoff.is_some() {
@@ -4572,7 +4596,12 @@ impl Actor {
             if let Some(owner) = owner.filter(|owner| owner.key.reservation.is_some())
                 && let Some(hooks) = self.env.hooks()
             {
-                hooks.owned_turn_submitting(self.id, turn, owner.key);
+                hooks.owned_turn_submitting(
+                    self.id,
+                    turn,
+                    owner.key,
+                    provenance == Provenance::Human,
+                );
             }
             match self.claim_owned_submission(turn).await {
                 Ok(()) => {}
@@ -6021,6 +6050,11 @@ impl Actor {
         let retry = self.interrupt_retry.take();
         result?;
         self.accepted_interrupt = turn.filter(|turn| self.has_turn(*turn));
+        if let Some(turn) = turn.filter(|turn| self.accepted_interrupt != Some(*turn))
+            && let Some(hooks) = self.env.hooks()
+        {
+            hooks.cancel_delegate_retry(self.id, turn);
+        }
         if let (Some(mark), Some(scheduled)) = (retry, self.env.scheduled()) {
             scheduled.supersede_usage_resume(self.id, mark).await;
             self.live.row.lock().interrupted = None;
@@ -9580,6 +9614,7 @@ impl Actor {
                     parent,
                     turn,
                     outcome,
+                    retry: false,
                     source,
                     owned: Some(owned),
                     final_message: None,
@@ -9823,6 +9858,7 @@ impl Actor {
                 parent,
                 turn,
                 outcome,
+                retry: retry_hinted && !interrupted,
                 source,
                 owned,
                 final_message,

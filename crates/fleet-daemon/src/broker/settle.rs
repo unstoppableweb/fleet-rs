@@ -33,11 +33,12 @@ use uuid::Uuid;
 use super::persist::{SETTLEMENT_ACK_BUDGET, SettlementProof};
 use super::read::{message_text, truncate_bytes};
 use super::state::{
-    Away, BackgroundWait, ExpiryPhase, GrantedJob, Hold, Life, NoticeEntry, ReportTiming,
-    ResumeAttempt, State, TurnStamp,
+    Away, BackgroundWait, Caps, ExpiryPhase, GrantedJob, Hold, Job, Life, NoticeEntry,
+    ReportTiming, ResumeAttempt, ResumeJob, RetryWait, State, TurnStamp,
 };
 use super::{HookEvent, Inner};
 use crate::error::{ServiceError, ServiceResult};
+use crate::scheduled::{RETRY_TRIES, short_retry_delay};
 use crate::sessions::{OpenGrant, OwnedEnd, Reopen, ReopenId, SessionEnd, TurnEnd, TurnEndSource};
 
 /// Longest failure reason kept in a record, in characters.
@@ -54,6 +55,7 @@ const STARTUP_WAKE_BUDGET: Duration = Duration::from_secs(30);
 const REOPEN_SETTLEMENT_BUDGET: Duration = Duration::from_secs(60);
 /// A harness must start its background-task follow-up within this wait.
 pub(super) const BACKGROUND_WAIT_LIMIT: Duration = Duration::from_hours(1);
+const RETRY_TEXT: &str = "The provider refused your last turn. Continue where you left off.";
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum CutoverSeed {
@@ -197,6 +199,7 @@ impl Inner {
 }
 
 /// How a generation ends.
+#[derive(Clone)]
 pub(super) struct Outcome {
     pub(super) status: DelegationStatus,
     pub(super) reason: Option<CompactString>,
@@ -334,11 +337,14 @@ impl Inner {
     }
 
     pub(super) fn turn_stamp(&self, ev: &TurnEnd) -> Option<TurnStamp> {
-        self.state
-            .lock()
-            .runs
-            .get(&ev.session)
-            .and_then(|run| run.observed_turn().filter(|stamp| stamp.turn == ev.turn))
+        let mut st = self.state.lock();
+        let State { runs, away, .. } = &mut *st;
+        let run = runs.get_mut(&ev.session)?;
+        let stamp = run.observed_turn().filter(|stamp| stamp.turn == ev.turn)?;
+        if ev.retry && !matches!(away.get(&run.rec.parent), Some(Away::Stopped)) {
+            run.pending_retry = Some(stamp);
+        }
+        Some(stamp)
     }
 
     pub(super) async fn on_turn_end(self: &Arc<Self>, ev: TurnEnd, stamp: Option<TurnStamp>) {
@@ -468,6 +474,7 @@ impl Inner {
             return;
         };
         let root = run.rec.root;
+        let parent = run.rec.parent;
         if let Some(notices) = st.notices.get_mut(&child) {
             notices.unsteer(Some(ev.turn));
         }
@@ -483,7 +490,15 @@ impl Inner {
                 || st.kids_of(child) > 0
                 || Self::report_work(&st, child)
                 || st.has_waiting_person_send(root, child));
-        if !waiting {
+        let retry_turn = self.deps.config.delegate_retries
+            && !ev.closing
+            && matches!(ev.outcome, TurnOutcome::Failed { .. })
+            && matches!(proof.evidence, EndEvidence::Confirmed(_))
+            && !self.closing()
+            && st.runs.get(&child).is_some_and(|run| {
+                run.pending_retry == Some(stamp) && u32::from(run.retries) < RETRY_TRIES
+            });
+        if !waiting && !retry_turn {
             self.begin_durable_settlement_with(&mut st, child, outcome, Some(proof));
             return;
         }
@@ -494,8 +509,23 @@ impl Inner {
         let Some(run) = st.runs.get_mut(&child) else {
             return;
         };
+        run.pending_retry = None;
         run.settling = true;
         let wait = Uuid::now_v7();
+        let wait = if retry_turn {
+            uuid::Builder::from_custom_bytes(*wait.as_bytes()).into_uuid()
+        } else {
+            wait
+        };
+        let retry_wait = retry_turn.then(|| RetryWait {
+            id: wait,
+            cancel: self.deps.shutdown.child_token(),
+            reopening: false,
+        });
+        run.retry_wait.clone_from(&retry_wait);
+        if outcome.status == DelegationStatus::Completed {
+            run.retries = 0;
+        }
         let background = ev.background;
         let inner = Arc::clone(self);
         tokio::spawn(async move {
@@ -539,7 +569,7 @@ impl Inner {
                 }
                 retry = (retry * 2).min(Duration::from_secs(2));
             }
-            let launched = {
+            let (launched, deadline) = {
                 let mut st = inner.state.lock();
                 let Some(run) = st.runs.get_mut(&child).filter(|run| {
                     run.matches_owner(proof.key) && run.observed_turn() == Some(stamp)
@@ -558,23 +588,146 @@ impl Inner {
                     turn: proof.turn,
                     evidence: EndEvidence::Waiting(wait),
                 });
-                if background {
+                let deadline = retry_turn.then(|| {
+                    run.retries += 1;
+                    tokio::time::Instant::now()
+                        + Duration::from_millis(
+                            short_retry_delay(u32::from(run.retries), child).cast_unsigned(),
+                        )
+                });
+                if background && !retry_turn {
                     inner.wait_for_background(child, run);
                 }
                 run.rec.phase = DelegationPhase::Idle;
                 run.rec.updated_at = Timestamp::now();
                 inner.persist.upsert(run.rec.clone());
                 st.release_slot(child);
+                if retry_turn && let Some((_, _, authority)) = st.take_followup(child) {
+                    inner.report_unsent_followups(authority.as_ref());
+                }
+                if retry_turn && let Some(ended) = st.ends.get(&child) {
+                    let outcome =
+                        Outcome::new(ended.status, Some(ended.reason.clone())).silent(ended.silent);
+                    inner.begin_durable_settlement(&mut st, child, outcome);
+                    return;
+                }
                 if let Some((from, text, authority)) = st.take_followup(child) {
                     st.enqueue_resume(root, child, from, text, false, authority);
                 }
                 inner.reconcile_parent_wait_locked(&mut st, child);
                 let launched = inner.pump(&mut st, root, inner.limits().tree_concurrency_cap());
                 inner.publish_waits(&mut st);
-                launched
+                (launched, deadline)
             };
             inner.launch(launched);
             inner.after_idle(child);
+            let Some((deadline, retry)) = deadline.zip(retry_wait) else {
+                return;
+            };
+            tokio::select! {
+                () = retry.cancel.cancelled() => {
+                    inner.reconcile_retry(child);
+                    return;
+                }
+                () = tokio::time::sleep_until(deadline) => {}
+            }
+            let parent_visible = inner
+                .sessions
+                .get(parent)
+                .await
+                .is_ok_and(|row| !row.hidden);
+            let launched = {
+                let mut st = inner.state.lock();
+                if inner.closing()
+                    || !st.runs.get(&child).is_some_and(|run| {
+                        !run.settling
+                            && run.pending_end.is_none()
+                            && run.rec.generation == stamp.generation
+                            && run.turn == Some(stamp)
+                            && run.observed_turn() == Some(stamp)
+                            && run.owned_wait.is_some_and(|end| {
+                                end.turn == proof.turn && end.evidence == EndEvidence::Waiting(wait)
+                            })
+                    })
+                {
+                    return;
+                }
+                let limits = inner.limits();
+                let caps = Caps::of(&limits);
+                if retry.cancel.is_cancelled()
+                    || !parent_visible
+                    || st.away.get(&parent) == Some(&Away::Stopped)
+                    || st.retry_blocked(root, child)
+                    || st.queue_full(root, caps.queue, false)
+                    || !st.bytes_fit(RETRY_TEXT.len(), caps.budget)
+                {
+                    retry.cancel.cancel();
+                    inner.reconcile_retry(child);
+                    return;
+                }
+                st.push_job(
+                    root,
+                    Job::Resume(Box::new(ResumeJob {
+                        retry: Some(retry),
+                        child,
+                        from: parent,
+                        text: RETRY_TEXT.into(),
+                        restart: None,
+                        authority: None,
+                    })),
+                    false,
+                );
+                let launched = inner.pump(&mut st, root, limits.tree_concurrency_cap());
+                inner.publish_waits(&mut st);
+                launched
+            };
+            inner.launch(launched);
+        });
+    }
+
+    pub(super) fn reconcile_retry(self: &Arc<Self>, child: SessionId) {
+        if self.closing() {
+            return;
+        }
+        let inner = Arc::clone(self);
+        tokio::spawn(async move {
+            let Ok(Some(owner)) = inner
+                .deps
+                .store
+                .read(move |conn| owner_snapshot(conn, child))
+                .await
+            else {
+                return;
+            };
+            if owner.provider_fence.is_some()
+                || owner.reopening
+                || owner.phase != OwnerPhase::Waiting
+            {
+                #[cfg(test)]
+                if owner.reopening {
+                    inner
+                        .gates
+                        .retry_reopen_checks
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                return;
+            }
+            let mut st = inner.state.lock();
+            if let Some(run) = st.runs.get(&child)
+                && let Some(retry) = &run.retry_wait
+                && retry.cancel.is_cancelled()
+                && !retry.reopening
+                && owner.wait == Some(retry.id)
+                && !run.settling
+                && !st.retry_blocked(run.rec.root, child)
+                && let Some(proof) = run
+                    .owned_wait
+                    .filter(|proof| proof.key == owner.key && Some(proof.turn) == owner.turn)
+                && let Some((_, outcome)) = &run.wait_completion
+            {
+                let outcome = outcome.clone();
+                inner.begin_durable_settlement_with(&mut st, child, outcome, Some(proof));
+            }
         });
     }
 
@@ -610,8 +763,10 @@ impl Inner {
             || run.queued_followup.is_some()
             || run.rec.waiting_on.is_some()
             || run.wake_queued
-            || run.wait_completion.as_ref().is_none_or(|(stamp, _)| {
-                run.observed_turn() != Some(*stamp) || stamp.generation != run.rec.generation
+            || run.wait_completion.as_ref().is_none_or(|(stamp, outcome)| {
+                outcome.status != DelegationStatus::Completed
+                    || run.observed_turn() != Some(*stamp)
+                    || stamp.generation != run.rec.generation
             })
         {
             return;
@@ -929,8 +1084,25 @@ impl Inner {
         }
     }
 
+    pub(super) fn cancel_child_retries(self: &Arc<Self>, st: &mut State, parent: SessionId) {
+        let retries: Vec<_> = st
+            .runs
+            .values_mut()
+            .filter(|run| run.rec.parent == parent)
+            .filter_map(|run| {
+                let wait = run.cancel_retry()?;
+                Some((run.rec.root, run.rec.child, wait))
+            })
+            .collect();
+        for (root, child, wait) in retries {
+            st.remove_retry(root, child, wait);
+            self.reconcile_retry(child);
+        }
+        self.publish_waits(st);
+    }
+
     /// Apply session-end changes that must precede a reopen.
-    pub(super) fn left(&self, ev: &SessionEnd, shutting_down: bool) -> EndScope {
+    pub(super) fn left(self: &Arc<Self>, ev: &SessionEnd, shutting_down: bool) -> EndScope {
         if let Some(life) = ev.writer_life.filter(|_| ev.state == SessionState::Parked) {
             self.release_idle_grant(ev.session, life);
         }
@@ -971,6 +1143,7 @@ impl Inner {
         st.drop_batch(ev.session);
         if st.kids_of(ev.session) > 0 {
             st.away.insert(ev.session, Away::Stopped);
+            self.cancel_child_retries(&mut st, ev.session);
         }
         if had {
             self.interest_changed(&st, ev.session);
@@ -1453,8 +1626,7 @@ impl Inner {
         match st.away.get(&generation.parent) {
             Some(Away::Stopped) => st.runs.get(&generation.child).and_then(|run| {
                 (GenerationId::from(&run.rec) == generation
-                    && run.queued_followup.is_some()
-                    && status.is_none_or(|status| Self::can_follow(run, status)))
+                    && Self::continues(run, status.unwrap_or(DelegationStatus::Completed)))
                 .then_some(Hold::ForPerson)
             }),
             Some(Away::Reopening(_)) => Some(Hold::UntilOpen),
@@ -1608,7 +1780,7 @@ impl Inner {
         let mut record = run.rec.clone();
         let now = self.deps.clock.now();
         let parent = record.parent;
-        let continues = run.queued_followup.is_some() && Self::can_follow(run, outcome.status);
+        let continues = Self::continues(run, outcome.status);
         // A silent settlement (the parent stopped it) still wakes a parent
         // waiting for its delegates when it was the last: nothing else would
         // ever end that parent's run. Not a tree stop's: that parent is going
@@ -1642,6 +1814,10 @@ impl Inner {
             || (status == DelegationStatus::Stopped && run.resume_after_stop)
     }
 
+    fn continues(run: &super::state::Run, status: DelegationStatus) -> bool {
+        run.queued_followup.is_some() && Self::can_follow(run, status)
+    }
+
     /// Counts active children after applying the exact settlements in this batch.
     /// A store load can see a committed report before the live run leaves the count.
     pub(super) fn kids_after_reports(
@@ -1653,7 +1829,7 @@ impl Inner {
             let ends = st.runs.get(&entry.child).is_some_and(|run| {
                 run.rec.parent == parent
                     && run.rec.generation == entry.generation
-                    && !(run.queued_followup.is_some() && Self::can_follow(run, entry.status))
+                    && !Self::continues(run, entry.status)
             });
             kids.saturating_sub(u32::from(ends))
         })
@@ -1721,7 +1897,7 @@ impl Inner {
             );
             self.interest_changed(st, parent);
         }
-        if let Some((from, text, authority)) = followup {
+        if continues {
             if let Some(run) = st.runs.get_mut(&child) {
                 run.rec = record.clone();
                 run.rec.generation += 1;
@@ -1739,9 +1915,12 @@ impl Inner {
                 run.background_wait = None;
                 run.wake_queued = false;
                 run.live_ticket = None;
+                run.retries = 0;
             }
             st.bind_notice_generation(child, generation + 1);
-            st.enqueue_resume(root, child, from, text, true, authority);
+            if let Some((from, text, authority)) = followup {
+                st.enqueue_resume(root, child, from, text, true, authority);
+            }
         } else {
             st.runs.remove(&child);
             st.settlement_epoch += 1;

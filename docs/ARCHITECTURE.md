@@ -4148,6 +4148,10 @@ One SQLite database `$FLEET_HOME/fleet.db`, WAL mode, `synchronous=NORMAL`.
   owners stop, preserving or removing the old database’s WAL/SHM before replacing
   the main file. SQLite cannot reliably identify an unrelated leftover WAL as a
   restore error. A hardlinked snapshot must first be copied to a single-link file.
+- An older daemon refuses to open a store with a newer schema. The store does
+  not support an in-place downgrade. To return to an older daemon, restore a
+  compatible backup. Restoring it may discard all writes after the backup.
+  Do not change the store's schema version to bypass the check.
 - Backup ownership uses a trusted private namespace, `<db>.fleet-backup-state/`,
   verified as owned by the current user with mode 0700. On macOS, extended ACLs
   are also refused when validating private directories/files: their grants can
@@ -9011,6 +9015,22 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     root and the (at most `max_tree_concurrency`) turns it is running, not one
     session per waiting parent. A delegate holding its own background tasks
     still cannot be parked or evicted (§7); the background timeout bounds that hold.
+  - *Retry wait.* The daemon can retry a delegate turn after a short wait if a
+    retryable failure includes a provider retry hint. It allows up to five
+    retries. A new turn from the person in the delegate session ends the wait.
+    The wait holds no tree slot.
+
+    Automatic delegate retries are off by default. To enable them, set `[daemon].delegate_retries` to `true`. Fleet tracks the known limits of automatic delegate retries as follow-up work.
+
+    When the option is off, the daemon reports the failure without a retry.
+    Stopping only the parent ends its delegates' pending retry waits. Other
+    delegate work continues. Reopening the parent does not restore a cancelled
+    retry. If the daemon cannot tell whether a competing turn started, it keeps
+    that turn's owner and slot.
+    While a delegate waits to retry a failed turn, Fleet refuses new parent
+    follow-ups before queueing them. The parent can send a follow-up again after
+    the wait ends. If an accepted follow-up is still pending when the wait
+    begins, Fleet records the existing failure notice in the parent's transcript.
   - *Slots.* A slot is held from admission until the delegate's turn ends.
     Spawns, follow-ups to idle delegates, and the notice turns of delegate
     parents all take one, in the tree's single FIFO queue; the freed slot goes
@@ -9185,7 +9205,7 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     descendants of a tree stop `ancestor_stopped`; a client's plain stop
     `stopped`; an interrupted turn `interrupted`; work left running by a
     previous daemon, or a delegate cut off by the shutdown, `daemon_restarted`
-    (status `stopped`, never `completed` or `failed`); a child that could not
+    (status `stopped` for interrupted turns); a child that could not
     start `launch_failed: …`. The stopper's own parent is not sent a notice,
     unless it is a delegate waiting for its delegates (its turn over) and this
     was its last one: nothing else would ever wake it to end its run, so it
@@ -9198,16 +9218,17 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     a delegate that settles while the notice is sent is still counted. A zero
     count describes active work, not reports outside the batch.
   - *Daemon restarts.* A shutdown parks the delegate (resumable) and leaves its
-    delegation `running`; the next start settles it `stopped` /
-    `daemon_restarted` with `notified: false` (a crash lands in the same
-    place). The parent's next turn is prefixed with a notice that says so
+    delegation `running`. Recovery reports an interrupted turn as `stopped`
+    with reason `daemon_restarted` and `notified: false`. A crash uses the same
+    recovery. The parent's next turn is prefixed with a notice that says so
     ("The daemon restarted; N delegates were interrupted before they
     finished", or "N delegates reported (K interrupted because the daemon
     restarted)" when mixed) and that the delegate's session is kept: a
     `fleet_delegate_message` starts its next generation on the same
     conversation. A delegate that had to be stopped at shutdown (it could not
     resume) settles with the same reason. Before it closes the store, shutdown
-    drains queued session hooks and commits their settlements.
+    drains queued session hooks and commits their settlements. When recovery
+    settles a retry wait, it reports `failed` with reason `daemon_restarted`.
   - *Slot reservation identity.* A reservation ID names one grant of an
     existing tree slot. It does not name a child, generation, or turn.
 

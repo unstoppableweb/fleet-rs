@@ -80,6 +80,7 @@ pub(in crate::broker_delivery) fn pending_for(
 pub(in crate::broker_delivery) fn recover(
     conn: &Connection,
     id: Uuid,
+    restarted: bool,
 ) -> Result<Option<(SessionId, Item)>> {
     let entry = conn
         .prepare_cached(
@@ -106,9 +107,13 @@ pub(in crate::broker_delivery) fn recover(
     let notice = Notice {
         severity: Severity::Warning,
         code: "followup_requires_new_request".into(),
-        message: format!(
-            "Follow-up {id} to {target} was not admitted before restart. Send a new request to continue."
-        ),
+        message: if restarted {
+            format!(
+                "Follow-up {id} to {target} was not admitted before restart. Send a new request to continue."
+            )
+        } else {
+            format!("Follow-up {id} to {target} was not sent. Send a new request to continue.")
+        },
         limit: None,
         compaction: None,
     };

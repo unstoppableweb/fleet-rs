@@ -288,6 +288,7 @@ pub enum Write {
     },
     DiscardHeldFollowup(Uuid),
     RecoverHeldFollowup(Uuid),
+    FailHeldFollowup(Uuid),
     DeleteOwnedSession {
         operation: Uuid,
         session: SessionId,
@@ -816,6 +817,7 @@ impl Prepared {
                     | Write::HoldFollowup { .. }
                     | Write::DiscardHeldFollowup(_)
                     | Write::RecoverHeldFollowup(_)
+                    | Write::FailHeldFollowup(_)
                     | Write::DeleteOwnedSession { .. }
             ),
         }
@@ -1068,9 +1070,10 @@ impl Prepared {
                 require_active(conn)?;
                 ownership::followup::discard(conn, *id)?;
             }
-            Write::RecoverHeldFollowup(id) => {
+            Write::RecoverHeldFollowup(id) | Write::FailHeldFollowup(id) => {
                 require_active(conn)?;
-                if let Some((session, item)) = ownership::followup::recover(conn, *id)? {
+                let restarted = matches!(command, Write::RecoverHeldFollowup(_));
+                if let Some((session, item)) = ownership::followup::recover(conn, *id, restarted)? {
                     return (WriteCmd::UpsertItem { session, item })
                         .prepare(Timestamp::now())?
                         .apply(conn, seqs, close_deadline, delivery);
