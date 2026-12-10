@@ -261,7 +261,7 @@ pub(super) enum ClosePolicy {
     /// also one with background work (a forced handoff stops it), one that
     /// cannot be resumed (the handoff leaves it) or one that cannot be parked
     /// in place. The existing close path; nothing new signals a process.
-    Handoff,
+    Handoff(bool),
     /// Person or caller request to stop the session.
     Stop,
     /// Close whatever the state (`stop`): a running turn is ended as
@@ -549,6 +549,7 @@ pub(super) enum Command {
 
 /// [`Command::HandoffPark`].
 pub(super) struct HandoffParkCmd {
+    pub(super) automatic: bool,
     /// The pending record the send approved; another one refuses (retry).
     pub(super) pending: ItemId,
     /// The turn carries attached files.
@@ -1816,9 +1817,11 @@ impl Actor {
                 Box::pin(self.stop_faulted(reason)).await;
                 continue;
             }
-            if self.state == SessionState::Idle && !self.is_busy() && self.idle_handoff.is_some() {
+            if self.idle_handoff.is_some() && self.idle_handoff_can_park() {
                 Box::pin(self.apply_idle_handoff()).await;
-                continue;
+                if self.idle_handoff.is_none() {
+                    continue;
+                }
             }
             if self.closing.is_none()
                 && let Some(completed) = self.held_input_end()
@@ -1830,6 +1833,10 @@ impl Actor {
             if self.compact_due() {
                 Box::pin(self.start_queued_compact()).await;
                 continue;
+            }
+            #[cfg(test)]
+            if self.state == SessionState::Idle && self.idle_handoff.is_some() {
+                self.env.idle_handoff_waiting.pause(self.id).await;
             }
             let exit_deadline = self.closing.as_ref().and_then(|c| c.deadline);
             let flush_deadline = self.pending.deadline();
@@ -2227,7 +2234,7 @@ impl Actor {
             let handoff_park = self
                 .closing
                 .as_ref()
-                .is_some_and(|c| c.policy == ClosePolicy::Handoff);
+                .is_some_and(|c| matches!(c.policy, ClosePolicy::Handoff(_)));
             let expiring_wait = self
                 .closing
                 .as_ref()
@@ -2678,6 +2685,7 @@ impl Actor {
             }
             Command::HandoffPark(c) => {
                 let HandoffParkCmd {
+                    automatic,
                     pending,
                     attachments,
                     guard,
@@ -2714,11 +2722,13 @@ impl Actor {
                     )));
                     return;
                 }
-                if self.env.handoff_checkpoint_pending(self.id).await {
+                if automatic && !self.idle_handoff_can_park()
+                    || self.env.handoff_checkpoint_pending(self.id).await
+                {
                     let _ = reply.send(Err(CallError::Reopen));
                     return;
                 }
-                match self.handoff_reopen(attachments, None) {
+                match self.handoff_reopen(attachments, automatic.then_some(OpenOrigin::Person)) {
                     Ok(Some(_)) => {
                         // Invariant 4: the mark and the stopped list are
                         // stored before the old harness is closed; a failed
@@ -2745,7 +2755,7 @@ impl Actor {
                         }
                         self.close(
                             CloseMode::Park,
-                            ClosePolicy::Handoff,
+                            ClosePolicy::Handoff(automatic),
                             reply,
                             None,
                             guard.as_ref(),
@@ -2765,43 +2775,60 @@ impl Actor {
         }
     }
 
+    fn idle_handoff_can_park(&self) -> bool {
+        self.state == SessionState::Idle
+            && !self.is_busy()
+            && self.owned_turn.is_none()
+            && self.provider_turn.is_none()
+            && self.closing.is_none()
+            && !self.env.is_closing()
+            && self.rx.is_empty()
+            && self.held_input.is_none()
+            && self.compact_hold.is_none()
+            && !self.compact_due()
+            && !self.live.background.load(Ordering::Acquire)
+            && !self.live.row.lock().hidden
+    }
+
     async fn apply_idle_handoff(&mut self) {
         let Some(mut intent) = self.idle_handoff.take() else {
             return;
         };
-        if self.closing.is_some()
-            || self.env.is_closing()
-            || !self.rx.is_empty()
-            || self.held_input.is_some()
-            || self.compact_due()
-            || self.live.row.lock().hidden
-            || !matches!(self.handoff_reopen(false, Some(OpenOrigin::Person)), Ok(Some(id)) if id == intent.pending)
-        {
-            return;
-        }
         self.env
             .idle_handoff_opens
             .lock()
             .insert(self.id, Arc::clone(&intent.cancel));
-        intent.guard = Some(super::open::guard_until_cancelled(
+        let guard = super::open::guard_until_cancelled(
             (*intent.cancel).clone(),
-            intent.guard.take(),
+            intent.guard.clone(),
             || ServiceError::conflict("the idle handoff was cancelled"),
-        ));
-        let (reply, parked) = oneshot::channel();
+        );
+        let (reply, mut parked) = oneshot::channel();
         Box::pin(
             self.on_command(Command::HandoffPark(Box::new(HandoffParkCmd {
+                automatic: true,
                 pending: intent.pending,
                 attachments: false,
-                guard: intent.guard.clone(),
+                guard: Some(guard.clone()),
                 reply,
             }))),
         )
         .await;
+        let result = parked.try_recv();
+        if matches!(result, Ok(Err(CallError::Reopen))) {
+            self.env.idle_handoff_opens.lock().remove(&self.id);
+            self.idle_handoff = Some(intent);
+            return;
+        }
+        intent.guard = Some(guard);
         let env = Arc::clone(&self.env);
         let id = self.id;
         let generation = self.live.generation.clone();
         tokio::spawn(async move {
+            let parked = match result {
+                Ok(parked) => parked,
+                Err(_) => parked.await.unwrap_or(Err(CallError::Gone)),
+            };
             env.open_idle_handoff(id, &generation, intent, parked).await;
         });
     }
@@ -6958,7 +6985,7 @@ impl Actor {
             let _ = reply.send(Err(HarnessError::Timeout("shutdown close").into()));
             return;
         }
-        if matches!(policy, ClosePolicy::Handoff) {
+        if let ClosePolicy::Handoff(automatic) = policy {
             self.close_started = Some(started);
             // As at the turn's park: every report already sent counts, and
             // the sender's reach is checked again after what the drain
@@ -6999,14 +7026,20 @@ impl Actor {
                     .not_sent());
                 }
             }
-            let checked = checked.and_then(|()| self.begin_handoff_park());
+            let checked = checked.map_err(CallError::from).and_then(|()| {
+                if automatic && !self.idle_handoff_can_park() {
+                    Err(CallError::Reopen)
+                } else {
+                    self.begin_handoff_park().map_err(CallError::from)
+                }
+            });
             if let Err(refusal) = checked {
                 // A report that came in after the turn's park decision (while
                 // its mark was written): nothing parks, so the mark of an
                 // attempt that stopped nothing goes too.
                 self.clear_park_mark().await;
                 self.close_started = None;
-                let _ = reply.send(Err(refusal.into()));
+                let _ = reply.send(Err(refusal));
                 return;
             }
         }
@@ -7082,17 +7115,18 @@ impl Actor {
         } else {
             None
         };
-        let reach = if let Some(guard) = guard.filter(|_| policy != ClosePolicy::Handoff) {
-            match self.env.deps.credentials.settled_check(|| guard()).await {
-                Ok(reach) => Some(reach),
-                Err(error) => {
-                    let _ = reply.send(Err(error.into()));
-                    return;
+        let reach =
+            if let Some(guard) = guard.filter(|_| !matches!(policy, ClosePolicy::Handoff(_))) {
+                match self.env.deps.credentials.settled_check(|| guard()).await {
+                    Ok(reach) => Some(reach),
+                    Err(error) => {
+                        let _ = reply.send(Err(error.into()));
+                        return;
+                    }
                 }
-            }
-        } else {
-            None
-        };
+            } else {
+                None
+            };
         let history = self.env.source_uses.invalidate(self.id).await;
         if reach.is_some_and(|at| !self.env.deps.credentials.authority_settled(at)) {
             let _ = reply.send(Err(crate::credentials::authority_unsettled().into()));
@@ -7109,7 +7143,7 @@ impl Actor {
             (_, ClosePolicy::Shutdown { .. }) => MailboxClose::Shutdown,
             (
                 CloseMode::Park,
-                ClosePolicy::IdleOnly | ClosePolicy::IdleTimeout | ClosePolicy::Handoff,
+                ClosePolicy::IdleOnly | ClosePolicy::IdleTimeout | ClosePolicy::Handoff(_),
             ) => MailboxClose::ParkBeforeDispatch,
             _ => MailboxClose::Other,
         });
@@ -10790,7 +10824,7 @@ impl Actor {
         let handoff = self
             .closing
             .as_ref()
-            .is_some_and(|c| c.policy == ClosePolicy::Handoff);
+            .is_some_and(|c| matches!(c.policy, ClosePolicy::Handoff(_)));
         let list = gone
             .iter()
             .take(3)
@@ -10901,7 +10935,8 @@ impl Actor {
         let teardown_only = teardown_unconfirmed
             && self.failed.is_none()
             && self.closing.as_ref().is_some_and(|closing| {
-                closing.mode == CloseMode::Park && closing.policy != ClosePolicy::Handoff
+                closing.mode == CloseMode::Park
+                    && !matches!(closing.policy, ClosePolicy::Handoff(_))
             });
         // Codex's shared process can retain a thread after an adapter error;
         // neither that nor a failed close is safe for a cold endpoint edit.
@@ -10916,7 +10951,7 @@ impl Actor {
             let handoff_park = self
                 .closing
                 .as_ref()
-                .is_some_and(|c| c.policy == ClosePolicy::Handoff);
+                .is_some_and(|c| matches!(c.policy, ClosePolicy::Handoff(_)));
             self.failed = Some(if handoff_park {
                 tracing::warn!(session = %self.id, "the old harness did not park cleanly for a handoff");
                 "the old harness did not park for the harness handoff".to_owned()

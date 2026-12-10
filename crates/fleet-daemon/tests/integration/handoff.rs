@@ -2574,6 +2574,119 @@ async fn idle_handoff_open_failure_leaves_a_pending_parked_row() {
 }
 
 #[tokio::test]
+async fn idle_handoff_survives_scheduled_recovery() {
+    let rig = rig_with(false).await;
+    let (id, turn) = idle_handoff_source(&rig).await;
+    let mut events = idle_handoff_events(&rig);
+    let queued = idle_handoff_queue(&rig, id, true, false).await;
+    let pending = queued.handoff.unwrap().pending.unwrap().id;
+    rig.claude_fails.store(true, Ordering::Release);
+    idle_handoff_finish(&rig, id, turn).await;
+    idle_handoff_notice(&mut events, id, "handoff_idle_open_failed").await;
+    rig.claude_fails.store(false, Ordering::Release);
+    let recovery = TurnId::new();
+    rig.kernel
+        .sessions
+        .send_turn_scheduled(
+            &RequestCtx::internal(),
+            id,
+            TurnInput::text("scheduled recovery"),
+            &fleet_core::model::SendOptions::default(),
+            fleet_core::event::Provenance::Human,
+            recovery,
+            None,
+        )
+        .await
+        .unwrap();
+    let row = idle_handoff_row(&mut events, id, "the scheduled turn settles", |row| {
+        row.harness.kind == HarnessKind::Fake
+            && row.state == SessionState::Idle
+            && row
+                .last_turn
+                .as_ref()
+                .is_some_and(|last| last.turn == recovery)
+    })
+    .await;
+    assert_eq!(
+        row.handoff
+            .and_then(|state| state.pending)
+            .map(|pending| pending.id),
+        Some(pending)
+    );
+    rig.turn(id, "apply the same handoff").await.unwrap();
+    assert_eq!(rig.get(id).await.harness, CLAUDE);
+    let items = rig.items(id).await;
+    let found = transitions(&items);
+    let [(_, recovered), (_, applied)] = found.as_slice() else {
+        panic!("separate recovery and apply transitions: {found:?}");
+    };
+    assert!(recovered.rebuilt);
+    assert_eq!(applied.outcome, TransitionOutcome::Applied);
+}
+
+#[tokio::test]
+async fn idle_handoff_waits_for_a_transcript_read_and_reports_revoked_reach() {
+    for revoke in [false, true] {
+        let rig = rig().await;
+        let sessions = &rig.kernel.sessions;
+        let (id, turn) = idle_handoff_source(&rig).await;
+        let mut events = idle_handoff_events(&rig);
+        let denied = Arc::new(AtomicBool::new(false));
+        sessions
+            .queue_handoff_as(
+                (true, true),
+                id,
+                HandoffChange::Queue {
+                    harness: CLAUDE,
+                    force: false,
+                    covers: None,
+                },
+                Change::Keep,
+                Change::Keep,
+                Some(switch_guard(&denied)),
+            )
+            .await
+            .unwrap();
+        let (idle, release) = sessions.turn_idle_pause().arm(id);
+        let finished = sessions.idle_handoff_finished().arm(id);
+        idle_handoff_finish(&rig, id, turn).await;
+        tokio::time::timeout(WAIT, idle).await.unwrap().unwrap();
+        let mut read = Box::pin(sessions.open_snapshot(id, 0, false));
+        assert!(futures::poll!(read.as_mut()).is_pending());
+        denied.store(revoke, Ordering::SeqCst);
+        release.send(()).unwrap();
+        read.await.unwrap();
+        if revoke {
+            const CODE: &str = "handoff_idle_park_refused";
+            idle_handoff_notice(&mut events, id, CODE).await;
+            tokio::time::timeout(WAIT, finished).await.unwrap().unwrap();
+            denied.store(false, Ordering::SeqCst);
+            sessions.open_snapshot(id, 0, false).await.unwrap();
+            while let std::task::Poll::Ready(Some(delivery)) =
+                futures::poll!(std::pin::pin!(events.next()))
+            {
+                if let Delivery::Event(envelope) = delivery
+                    && let EventBody::Session { event, .. } = &*envelope.body
+                    && event.session == id
+                    && let EventKind::Notice { notice } = &event.kind
+                {
+                    assert_ne!(notice.code, CODE, "the refusal notice must appear once");
+                }
+            }
+            let row = rig.get(id).await;
+            assert_eq!(
+                (row.harness.kind, row.state),
+                (HarnessKind::Fake, SessionState::Idle)
+            );
+            assert!(row.handoff.unwrap().pending.is_some());
+            assert_eq!(rig.opens_of(HarnessKind::Claude).len(), 0);
+        } else {
+            idle_handoff_target(&rig, &mut events, id).await;
+        }
+    }
+}
+
+#[tokio::test]
 async fn idle_handoff_only_applies_requests_the_person_did_not_force() {
     let rig = rig().await;
     let mut events = idle_handoff_events(&rig);

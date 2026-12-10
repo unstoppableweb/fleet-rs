@@ -608,6 +608,7 @@ impl Env {
                                 match live
                                     .call(|reply| {
                                         Command::HandoffPark(Box::new(HandoffParkCmd {
+                                            automatic: false,
                                             pending,
                                             attachments: !input.attachments.is_empty(),
                                             guard: plan.guard.clone(),
@@ -1278,11 +1279,12 @@ impl Env {
         id: SessionId,
         generation: &'a super::index::Generation,
         intent: Box<super::handoff::IdleHandoff>,
-        parked: tokio::sync::oneshot::Receiver<Result<(), CallError>>,
+        parked: Result<(), CallError>,
     ) -> futures::future::BoxFuture<'a, ()> {
         Box::pin(async move {
             let cancel = Arc::clone(&intent.cancel);
-            let failed = matches!(parked.await, Ok(Ok(())))
+            let refused = parked.is_err();
+            let failed = !refused
                 && !self.is_closing()
                 && !cancel.is_cancelled()
                 && self
@@ -1297,11 +1299,22 @@ impl Env {
                     opens.remove(&id);
                 }
             }
-            if failed && !cancel.is_cancelled() {
+            if (refused || failed) && !cancel.is_cancelled() {
+                let (code, message) = if refused {
+                    (
+                        "handoff_idle_park_refused",
+                        "Fleet could not park the session. The handoff stays pending.",
+                    )
+                } else {
+                    (
+                        "handoff_idle_open_failed",
+                        "Fleet could not open the target harness.",
+                    )
+                };
                 let notice = Notice {
                     severity: Severity::Warning,
-                    code: "handoff_idle_open_failed".into(),
-                    message: "Fleet could not open the target harness.".into(),
+                    code: code.into(),
+                    message: message.into(),
                     limit: None,
                     compaction: None,
                 };

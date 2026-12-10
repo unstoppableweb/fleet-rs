@@ -1554,6 +1554,109 @@ async fn cutover_local_end_does_not_release_the_delegate_before_confirmed_stop()
     .unwrap();
 }
 
+#[tokio::test]
+async fn idle_handoff_waits_for_exact_provider_ends() {
+    use fleet_core::event::{EventKind, Provenance, TurnOutcome};
+    use fleet_store::broker_delivery::{GenerationId, GenerationState, generation};
+
+    let mut premature = Vec::new();
+    for overlap in [false, true] {
+        tokio::time::timeout(WAIT, async {
+            let rig = Rig::new().await;
+            let parent = rig.root().await;
+            enable_cutover(&rig).await;
+            let child = rig.long_delegate(parent).await;
+            let sessions = &rig.kernel.sessions;
+            let SessionState::Running { turn } = rig.state(child).await else {
+                panic!("the delegate must have an active turn");
+            };
+            let queued = sessions
+                .queue_handoff(
+                    true,
+                    child,
+                    fleet_protocol::HandoffChange::Queue {
+                        harness: HarnessRef::new(HarnessKind::Codex),
+                        force: false,
+                        covers: None,
+                    },
+                    fleet_core::Change::Keep,
+                    fleet_core::Change::Keep,
+                )
+                .await
+                .unwrap();
+            assert_eq!(queued.state, SessionState::Running { turn });
+            let sink = rig.probe.sink(child);
+            let outstanding = if overlap { TurnId::new() } else { turn };
+            if overlap {
+                sink.emit(EventKind::TurnStarted {
+                    turn: outstanding,
+                    provenance: Provenance::System,
+                })
+                .await
+                .unwrap();
+            }
+            let (waiting, allow_wait) = sessions.idle_handoff_waiting().arm(child);
+            let (closing, allow_close) = sessions.handoff_park_decide_pause().arm(child);
+            if overlap {
+                sink.emit(EventKind::TurnEnded {
+                    turn,
+                    outcome: TurnOutcome::Completed,
+                    usage: None,
+                })
+                .await
+                .unwrap();
+            } else {
+                sink.send(HarnessEvent::LocalTurnEnd {
+                    turn,
+                    outcome: TurnOutcome::Interrupted,
+                    usage: None,
+                })
+                .await
+                .unwrap();
+            }
+            tokio::select! {
+                result = closing => {
+                    result.unwrap();
+                    premature.push(if overlap { "overlapping provider turn" } else { "local end" });
+                    allow_close.send(()).unwrap();
+                    return;
+                }
+                result = waiting => result.unwrap(),
+            }
+            if !overlap {
+                let key = GenerationId {
+                    parent,
+                    child,
+                    generation: 1,
+                };
+                let row = rig
+                    .inner()
+                    .deps
+                    .store
+                    .read(move |conn| generation(conn, key))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(row.state, GenerationState::Active);
+            }
+            assert_eq!(rig.state(child).await, SessionState::Idle);
+            assert_eq!(
+                sessions.get(child).await.unwrap().harness.kind,
+                HarnessKind::Fake
+            );
+            allow_wait.send(()).unwrap();
+            rig.kernel.shutdown().await;
+        })
+        .await
+        .unwrap_or_else(|error| panic!("provider end case with overlap {overlap}: {error}"));
+    }
+    assert_eq!(
+        premature,
+        Vec::<&str>::new(),
+        "the handoff parked before the provider end"
+    );
+}
+
 async fn local_turn_end_pair_batch(full: bool) {
     tokio::time::timeout(WAIT, async {
         let rig = Rig::new().await;

@@ -180,6 +180,8 @@ pub(super) struct Env {
     #[cfg(test)]
     pub(crate) turn_settlement_gate: crate::test_gate::Gate,
     #[cfg(test)]
+    pub(crate) idle_handoff_waiting: crate::test_gate::Gate,
+    #[cfg(test)]
     pub(crate) background_expiry_committed: crate::test_gate::Gate,
     #[cfg(test)]
     pub(crate) before_expiry_projection: crate::test_gate::Gate,
@@ -647,6 +649,8 @@ impl Env {
             local_end_batch_gate: crate::test_gate::Gate::default(),
             #[cfg(test)]
             turn_settlement_gate: crate::test_gate::Gate::default(),
+            #[cfg(test)]
+            idle_handoff_waiting: crate::test_gate::Gate::default(),
             #[cfg(test)]
             background_expiry_committed: crate::test_gate::Gate::default(),
             #[cfg(test)]

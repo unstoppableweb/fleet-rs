@@ -875,10 +875,15 @@ impl Env {
             .as_ref()
             .map(|h| h.stopped.clone())
             .unwrap_or_default();
-        let item = (!stored).then(|| fleet_core::event::Item {
+        let recovery = if pending.is_some() {
+            ItemId::new()
+        } else {
+            applying
+        };
+        let item = (!stored || recovery != applying).then(|| fleet_core::event::Item {
             created_at: None,
             source: None,
-            id: applying,
+            id: recovery,
             turn: None,
             parent: None,
             native_id: None,
@@ -908,14 +913,10 @@ impl Env {
         let mut target = row.clone();
         target.native = fleet_core::model::NativeRef::default();
         let mut state = row.handoff.as_deref().cloned().unwrap_or_default();
-        if state.pending.as_ref().is_some_and(|p| p.id == applying) {
-            state.pending = None;
-            state.rev += 1;
-        }
         state.applying = None;
         state.stopped.clear();
         state.due_sent = None;
-        state.due = Some(applying);
+        state.due = Some(recovery);
         state.earlier.retain(|e| e.harness != row.harness);
         target.handoff = Some(Box::new(state));
         // Not a handoff of its own: the record is only what the open needs.

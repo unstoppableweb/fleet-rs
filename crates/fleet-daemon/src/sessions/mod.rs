@@ -2106,6 +2106,11 @@ impl SessionManager {
     }
 
     #[cfg(test)]
+    pub(crate) fn idle_handoff_waiting(&self) -> &crate::test_gate::Gate {
+        &self.env.idle_handoff_waiting
+    }
+
+    #[cfg(test)]
     pub(crate) fn background_expiry_commit_gate(&self) -> &crate::test_gate::Gate {
         &self.env.background_expiry_committed
     }
