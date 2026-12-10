@@ -215,7 +215,7 @@ pub(crate) enum ReaperArg {
     Tokio,
 }
 
-#[cfg(any(unix, test))]
+#[cfg(unix)]
 impl ReaperArg {
     pub(crate) const fn as_str(self) -> &'static str {
         match self {

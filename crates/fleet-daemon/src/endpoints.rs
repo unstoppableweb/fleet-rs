@@ -3279,6 +3279,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     mod provider_environment {
         use super::*;
         use std::os::unix::fs::PermissionsExt as _;
@@ -3520,6 +3521,7 @@ printf '%s:%s:%s\n' "$(kind "${{{client}-absent}}")" "$(kind "${{{management}-ab
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn startup_policy_ignores_unreadable_and_invalid_stored_rows() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -3962,6 +3964,7 @@ printf '%s:%s:%s\n' "$(kind "${{{client}-absent}}")" "$(kind "${{{management}-ab
         assert!(validate_profile(&p).is_err());
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn the_route_credential_follows_rotation_and_survives_a_failed_read() {
         use std::os::unix::fs::PermissionsExt as _;

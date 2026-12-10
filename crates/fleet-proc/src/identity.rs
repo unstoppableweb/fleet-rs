@@ -131,7 +131,7 @@ pub(crate) fn parse_proc_stat_pgrp(stat: &str) -> Option<u32> {
 /// Process group id of `pid`, zombies included (`getpgid` answers `ESRCH`
 /// for a zombie on macOS). One query for one process: no process-table scan.
 /// `None` if it cannot be read.
-#[cfg(any(unix, test))]
+#[cfg(unix)]
 pub(crate) fn process_group(pid: u32) -> Option<u32> {
     imp::process_group(pid)
 }
@@ -607,7 +607,7 @@ mod imp {
         None
     }
 
-    #[cfg(any(unix, test))]
+    #[cfg(unix)]
     pub(super) fn process_group(_pid: u32) -> Option<u32> {
         None
     }

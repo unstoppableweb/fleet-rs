@@ -31,9 +31,9 @@ use fleet_harness::{
     AuthorityEpoch, CloseMode, EnvInherit, HarnessDriver, HarnessError, HarnessSession, ResumeMode,
     SessionSpec, SettingNow, StartupEffortCheck, TurnModelEvent,
 };
-use fleet_harness_acp::{
-    AcpAgentConfig, AcpDriver, AcpDriverConfig, EndpointEnvMapping, PluginFolders,
-};
+#[cfg(unix)]
+use fleet_harness_acp::PluginFolders;
+use fleet_harness_acp::{AcpAgentConfig, AcpDriver, AcpDriverConfig, EndpointEnvMapping};
 use fleet_proc::{ShutdownLadder, Supervisor};
 
 #[path = "support/questions.rs"]
@@ -5038,6 +5038,7 @@ async fn plugin_roots_become_claude_code_meta_or_a_warning() {
 /// selection folder under the configured base (inside `$FLEET_HOME`), passed
 /// as `additionalDirectories` on `session/new`, `session/load` and
 /// `session/resume`. Without the advertised capability the open is refused.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn plugin_roots_become_an_additional_directory() {
     let tmp = tempfile::tempdir().unwrap();
@@ -5127,6 +5128,7 @@ async fn plugin_roots_become_an_additional_directory() {
 /// Gate items 2 and 3: sessions of an agent that reads plugins from a
 /// workspace folder share a process only with sessions that send the same
 /// folder.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn plugin_selections_get_their_own_process() {
     let tmp = tempfile::tempdir().unwrap();
@@ -5198,6 +5200,7 @@ async fn plugin_selections_get_their_own_process() {
 }
 
 /// Makes a sealed tree writable again (test cleanup).
+#[cfg(unix)]
 fn unseal_tree(dir: &std::path::Path) {
     use std::os::unix::fs::PermissionsExt;
     let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755));

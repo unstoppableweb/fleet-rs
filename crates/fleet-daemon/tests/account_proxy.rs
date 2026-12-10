@@ -8,6 +8,7 @@
 //! references from its own process environment, and setting one here would
 //! need `unsafe`.
 
+#![cfg(unix)]
 #![expect(
     clippy::unwrap_used,
     clippy::expect_used,

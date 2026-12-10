@@ -1682,7 +1682,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_key_one_reader_saw_rejected_is_never_sent_by_the_other() {
-        use std::os::unix::fs::PermissionsExt as _;
         use std::sync::atomic::Ordering;
 
         // Quota first, labels first, then both readers at the same moment;
@@ -1695,7 +1694,11 @@ mod tests {
             let home = tempfile::TempDir::new().unwrap();
             let key = home.path().join("management.key");
             std::fs::write(&key, "shared-management-key\n").unwrap();
-            std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+            }
             let kernel = crate::Kernel::open_with(
                 crate::Paths::new(home.path()),
                 crate::DaemonConfig::default(),
@@ -2153,10 +2156,13 @@ mod tests {
 
     /// A 0600 key file `name` under `dir` holding `value`.
     fn key_ref(dir: &std::path::Path, name: &str, value: &str) -> SecretRef {
-        use std::os::unix::fs::PermissionsExt as _;
         let path = dir.join(name);
         std::fs::write(&path, format!("{value}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
         SecretRef(format!("file:{}", path.display()).into())
     }
 
@@ -2437,7 +2443,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn two_references_to_one_value_send_no_management_key() {
-        use std::os::unix::fs::PermissionsExt as _;
         use std::sync::atomic::Ordering;
 
         let (url, requests) = rejecting_proxy().await;
@@ -2445,7 +2450,11 @@ mod tests {
         let file = |name: &str| {
             let path = home.path().join(name);
             std::fs::write(&path, "one-value-for-both-proxy-keys\n").unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            }
             SecretRef(format!("file:{}", path.display()).into())
         };
         let (client, management) = (file("client.key"), file("management.key"));

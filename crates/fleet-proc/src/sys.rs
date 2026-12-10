@@ -265,10 +265,6 @@ mod imp {
     pub(crate) fn claim_sigchld() -> std::io::Result<()> {
         Ok(())
     }
-    #[cfg(test)]
-    pub(crate) fn group_exists(_pgid: u32) -> bool {
-        false
-    }
     pub(crate) fn is_own_group(_pgid: u32) -> bool {
         false
     }
@@ -282,7 +278,7 @@ mod imp {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(unix, test))]
 pub(crate) use imp::group_exists;
 pub(crate) use imp::{
     child_state, claim_sigchld, is_own_group, kill_group, kill_pid, leads_own_group, set_group_nice,

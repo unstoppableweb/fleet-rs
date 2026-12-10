@@ -17,12 +17,15 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[cfg(unix)]
 use fleet_core::WorktreeLabel;
 use fleet_core::import::{ImportItemKind, ImportNote, NoteLevel};
 use fleet_core::mcp_servers::{McpAuth, SecretSlot};
+#[cfg(unix)]
+use fleet_import::WorktreeIntent;
 use fleet_import::{
     CanopySource, DetectEnv, GitOrigin, ImportSource, Intent, McpSpec, ScanError, SourceItem,
-    SourceScan, WorktreeIntent,
+    SourceScan,
 };
 use tempfile::TempDir;
 

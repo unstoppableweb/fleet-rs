@@ -160,12 +160,15 @@ fn write_token(_path: &Path, _token: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use fleet_test_tempdir as tempfile;
 
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt as _;
 
     use super::*;
 
+    #[cfg(unix)]
     #[test]
     fn token_file_is_private_and_replaced() {
         let dir = tempfile::tempdir().unwrap();

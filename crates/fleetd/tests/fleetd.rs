@@ -1,6 +1,7 @@
 //! Runs the real `fleetd` binary against a temporary data root and talks to
 //! it over its socket with `fleet-protocol`.
 
+#![cfg(unix)]
 #![expect(
     clippy::unwrap_used,
     clippy::expect_used,

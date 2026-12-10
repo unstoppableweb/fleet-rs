@@ -2,6 +2,7 @@
 //! refresh and the gateway auth route, as one integration binary (each test
 //! binary links the whole daemon, so one per area keeps CI's disk use down).
 //! The `live_oauth` tests are `#[ignore]`d and opt-in (`FLEET_LIVE_TESTS=1`).
+#![cfg(unix)]
 
 #[path = "../common/wait.rs"]
 mod wait;

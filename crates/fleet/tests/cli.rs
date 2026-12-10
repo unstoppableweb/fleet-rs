@@ -5,6 +5,7 @@
 //! `CARGO_TARGET_DIR`). It is found via, in order: `$FLEETD_BIN`;
 //! `$CARGO_TARGET_DIR/debug/fleetd`; next to the `fleet` binary under test.
 
+#![cfg(unix)]
 #![expect(
     clippy::unwrap_used,
     clippy::expect_used,
