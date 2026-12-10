@@ -14,6 +14,7 @@
 //! MCP values become unfilled slots inside the reader.
 
 use std::collections::{BTreeMap, HashMap};
+use std::ffi::OsString;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -30,6 +31,12 @@ use fleet_core::mcp_servers::{McpAuth, SecretSlot};
 pub struct DetectEnv {
     /// The user's home directory.
     pub home: Option<PathBuf>,
+    /// The user's roaming application data directory (`APPDATA`).
+    #[cfg(windows)]
+    pub app_data: Option<PathBuf>,
+    /// The user's local application data directory (`LOCALAPPDATA`).
+    #[cfg(windows)]
+    pub local_app_data: Option<PathBuf>,
     /// A data-directory override the tool itself honours
     /// (`CANOPY_DATA_DIR`).
     pub data_dir_override: Option<PathBuf>,
@@ -41,13 +48,21 @@ impl DetectEnv {
     /// The environment of this process, plus `extra_roots`.
     #[must_use]
     pub fn from_process(extra_roots: Vec<PathBuf>) -> Self {
-        let var = |name: &str| {
-            std::env::var_os(name)
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-        };
+        Self::from_lookup(extra_roots, |name| std::env::var_os(name))
+    }
+
+    fn from_lookup(extra_roots: Vec<PathBuf>, lookup: impl Fn(&str) -> Option<OsString>) -> Self {
+        let var = |name: &str| lookup(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+        #[cfg(windows)]
+        let home = var("USERPROFILE").or_else(|| var("HOME"));
+        #[cfg(not(windows))]
+        let home = var("HOME").or_else(|| var("USERPROFILE"));
         Self {
-            home: var("HOME").or_else(|| var("USERPROFILE")),
+            home,
+            #[cfg(windows)]
+            app_data: var("APPDATA").filter(|p| p.is_absolute()),
+            #[cfg(windows)]
+            local_app_data: var("LOCALAPPDATA").filter(|p| p.is_absolute()),
             data_dir_override: var("CANOPY_DATA_DIR").filter(|p| p.is_absolute()),
             extra_roots: extra_roots
                 .into_iter()
@@ -473,5 +488,42 @@ mod tests {
 
         assert_eq!(labels.get(Path::new("c:/dev/repo/worktree")), Some(&label));
         assert_eq!(labels.get(Path::new(r"C:\DEV\REPO\WORKTREE")), Some(&label));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_detect_env_reads_appdata_and_ignores_relative_or_empty_values() {
+        let env = DetectEnv::from_lookup(
+            vec![PathBuf::from("relative"), PathBuf::from(r"D:\Extra")],
+            |name| match name {
+                "USERPROFILE" => Some(OsString::from(r"C:\Users\alice")),
+                "HOME" => Some(OsString::from(r"C:\msys\alice")),
+                "APPDATA" => Some(OsString::from(r"C:\Users\alice\AppData\Roaming")),
+                "LOCALAPPDATA" => Some(OsString::from(r"C:\Users\alice\AppData\Local")),
+                "CANOPY_DATA_DIR" => Some(OsString::from("relative/override")),
+                _ => None,
+            },
+        );
+        assert_eq!(env.home.as_deref(), Some(Path::new(r"C:\Users\alice")));
+        assert_eq!(
+            env.app_data.as_deref(),
+            Some(Path::new(r"C:\Users\alice\AppData\Roaming"))
+        );
+        assert_eq!(
+            env.local_app_data.as_deref(),
+            Some(Path::new(r"C:\Users\alice\AppData\Local"))
+        );
+        assert_eq!(env.data_dir_override, None);
+        assert_eq!(env.extra_roots, vec![PathBuf::from(r"D:\Extra")]);
+
+        let missing = DetectEnv::from_lookup(Vec::new(), |name| match name {
+            "HOME" => Some(OsString::from(r"C:\FallbackHome")),
+            "APPDATA" => Some(OsString::from("")),
+            "LOCALAPPDATA" => Some(OsString::from(r"relative\local")),
+            _ => None,
+        });
+        assert_eq!(missing.home.as_deref(), Some(Path::new(r"C:\FallbackHome")));
+        assert_eq!(missing.app_data, None);
+        assert_eq!(missing.local_app_data, None);
     }
 }

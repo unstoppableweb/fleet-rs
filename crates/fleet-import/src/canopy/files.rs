@@ -198,6 +198,20 @@ pub(super) fn is_dir(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|m| m.is_dir())
 }
 
+/// Whether `meta` describes a symbolic link or Windows reparse point.
+pub(super) fn is_link_meta(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & fleet_core::win_fs::FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
 /// Whether `name` is safe as one path segment taken from a data file.
 pub(super) fn is_safe_segment(name: &str) -> bool {
     !name.is_empty()
