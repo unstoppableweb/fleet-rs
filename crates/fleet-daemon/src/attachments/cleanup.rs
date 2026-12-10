@@ -131,7 +131,7 @@ impl Folder {
                 continue;
             }
             let Ok(file) = dir.entry(&name) else { continue };
-            if super::directory::file_ino(&file.metadata()?) != Some(ino) || !eligible(&file)? {
+            if super::directory::file_ino(&file) != Some(ino) || !eligible(&file)? {
                 continue;
             }
             bound()?;

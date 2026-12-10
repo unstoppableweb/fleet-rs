@@ -8,7 +8,7 @@ use std::sync::Arc;
 /// The literal path used by adapters that convert a file part to a mention.
 #[must_use]
 pub fn literal_reference(part: &str) -> Option<&str> {
-    part.strip_prefix("file://")
+    crate::file_uri::strip_literal_uri(part)
 }
 
 /// Whether Claude must receive the text without native mention expansion.
@@ -124,6 +124,8 @@ fn check_in_home(
     let real = location.existing()?;
     #[cfg(unix)]
     check_link_count(&fs::metadata(&real)?)?;
+    #[cfg(windows)]
+    check_windows_link_count(&real)?;
     Ok(real)
 }
 
@@ -200,6 +202,8 @@ impl<'a> SourceLocation<'a> {
         }
         #[cfg(unix)]
         check_link_count(&fs::metadata(&self.real)?)?;
+        #[cfg(windows)]
+        check_windows_link_count(&self.real)?;
         reference_mount(&self.real)?;
         Ok(Some(self.real))
     }
@@ -214,6 +218,7 @@ fn source_policy(
 ) -> io::Result<()> {
     let real = &location.real;
     let fleet_home = fleet_home.canonicalize().map_err(|_| protected())?;
+    #[cfg(not(windows))]
     let own = checkout.is_some_and(|root| {
         root.strip_prefix(fleet_home.join("worktrees"))
             .is_ok_and(|suffix| suffix.components().count() == 2)
@@ -223,11 +228,30 @@ fn source_policy(
         real.parent()
             .is_some_and(|parent| parent == dir || parent == dir.join("staged"))
     });
+    #[cfg(windows)]
+    let own = checkout.is_some_and(|root| {
+        crate::win_fs::strip_prefix_ci(root, &fleet_home.join("worktrees"))
+            .is_some_and(|suffix| suffix.components().count() == 2)
+            && crate::win_fs::path_starts_with_ci(real, root)
+    }) || session.is_some_and(|id| {
+        let dir = fleet_home.join("attachments").join(id.to_string());
+        real.parent().is_some_and(|parent| {
+            crate::win_fs::path_eq_ci(parent, &dir)
+                || crate::win_fs::path_eq_ci(parent, &dir.join("staged"))
+        })
+    });
     let default_home = home.join(".fleet");
     let inside_default = own
-        && default_home
-            .canonicalize()
-            .is_ok_and(|default| fleet_home.starts_with(default));
+        && default_home.canonicalize().is_ok_and(|default| {
+            #[cfg(not(windows))]
+            {
+                fleet_home.starts_with(default)
+            }
+            #[cfg(windows)]
+            {
+                crate::win_fs::path_starts_with_ci(&fleet_home, &default)
+            }
+        });
     let overrides = [
         "CODEX_HOME",
         "CLAUDE_CONFIG_DIR",
@@ -278,6 +302,29 @@ fn source_policy(
         PathBuf::from("/Library/Keychains"),
         PathBuf::from("/System/Library/Keychains"),
     ]);
+    #[cfg(windows)]
+    let roots = {
+        let appdata = std::iter::once(home.join("AppData").join("Roaming"))
+            .chain(configured("APPDATA"))
+            .flat_map(|dir| {
+                [
+                    dir.join("Microsoft").join("Credentials"),
+                    dir.join("Microsoft").join("Protect"),
+                    dir.join("GitHub CLI"),
+                    dir.join("gcloud"),
+                ]
+            });
+        let localappdata = std::iter::once(home.join("AppData").join("Local"))
+            .chain(configured("LOCALAPPDATA"))
+            .flat_map(|dir| {
+                [
+                    dir.join("Microsoft").join("Credentials"),
+                    dir.join("Microsoft").join("Vault"),
+                    dir.join("agy"),
+                ]
+            });
+        roots.chain(appdata).chain(localappdata)
+    };
     check_against(
         location.original,
         real,
@@ -367,13 +414,54 @@ fn missing_location(path: &Path, self_link: bool) -> io::Result<(PathBuf, PathBu
             let name = base.join(suffix);
             return Ok((base, name));
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            let _ = self_link;
+            match crate::win_fs::open_dir_no_follow(&base) {
+                Ok(_dir) => match fs::symlink_metadata(base.join(first)) {
+                    Err(error) if absent(&error) => {}
+                    _ => return Err(protected()),
+                },
+                Err(error) if error.kind() == io::ErrorKind::NotADirectory => {
+                    let _file =
+                        crate::win_fs::open_file_no_follow(&base).map_err(|_| protected())?;
+                }
+                Err(_) => return Err(protected()),
+            }
+            return Ok((base.clone(), base.join(suffix)));
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = (base, first, self_link);
             return Err(protected());
         }
     }
     Err(protected())
+}
+
+#[cfg(windows)]
+fn windows_path_identity(path: &Path) -> Option<(u64, u64)> {
+    let file = crate::win_fs::open_dir_no_follow(path)
+        .or_else(|_| crate::win_fs::open_file_no_follow(path))
+        .ok()?;
+    crate::win_fs::file_identity(&file).ok().map(|id| id.id())
+}
+
+#[cfg(windows)]
+fn check_windows_link_count(path: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.is_dir() {
+        return Ok(());
+    }
+    let file = crate::win_fs::open_file_no_follow(path)?;
+    let id = crate::win_fs::file_identity(&file)?;
+    if id.links != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "a file source must have one link",
+        ));
+    }
+    Ok(())
 }
 
 fn check_against(
@@ -388,6 +476,12 @@ fn check_against(
         .ancestors()
         .map(|ancestor| fs::metadata(ancestor).map(|meta| identity(&meta)))
         .collect::<io::Result<_>>()?;
+    #[cfg(windows)]
+    let ancestors: Vec<_> = existing
+        .unwrap_or(real)
+        .ancestors()
+        .filter_map(windows_path_identity)
+        .collect();
     for root in roots {
         if !root.is_absolute() {
             return Err(io::Error::new(
@@ -395,20 +489,37 @@ fn check_against(
                 "protected store location is not absolute",
             ));
         }
-        if path.starts_with(&root) || real.starts_with(&root) {
+        #[cfg(not(windows))]
+        let direct_match = path.starts_with(&root) || real.starts_with(&root);
+        #[cfg(windows)]
+        let direct_match = crate::win_fs::path_starts_with_ci(path, &root)
+            || crate::win_fs::path_starts_with_ci(real, &root);
+        if direct_match {
             return Err(protected());
         }
         let protected_root = match fs::canonicalize(&root) {
             Ok(protected) => protected,
             Err(error) if absent(&error) => {
-                if existing.is_some() && real.starts_with(missing_location(&root, false)?.1) {
-                    return Err(protected());
+                if existing.is_some() {
+                    let (_, missing) = missing_location(&root, false)?;
+                    #[cfg(not(windows))]
+                    let m = real.starts_with(&missing);
+                    #[cfg(windows)]
+                    let m = crate::win_fs::path_starts_with_ci(real, &missing);
+                    if m {
+                        return Err(protected());
+                    }
                 }
                 continue;
             }
             Err(error) => return Err(error),
         };
+        #[cfg(not(windows))]
         let inside = real.starts_with(&protected_root);
+        #[cfg(windows)]
+        let inside = crate::win_fs::path_starts_with_ci(real, &protected_root)
+            || windows_path_identity(&protected_root)
+                .is_some_and(|root_id| ancestors.contains(&root_id));
         #[cfg(unix)]
         let inside = inside || ancestors.contains(&identity(&fs::metadata(protected_root)?));
         if inside {
@@ -485,6 +596,23 @@ pub fn open_directory(path: &Path) -> io::Result<fs::File> {
         path,
         rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::RDONLY,
     )
+}
+
+/// Opens an absolute directory without following a reparse point on the final
+/// component.
+///
+/// # Errors
+/// Refuses a missing directory, reparse point, or non-canonical component.
+#[cfg(windows)]
+pub fn open_directory(path: &Path) -> io::Result<fs::File> {
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|part| matches!(part, std::path::Component::ParentDir))
+    {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    crate::win_fs::open_dir_no_follow(path)
 }
 
 /// An open sent file, held from daemon preparation through adapter delivery.
@@ -579,7 +707,23 @@ impl PreparedAttachment {
             }
             u64::try_from(pinned.st_size).map_err(|_| invalid_copy())
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            let _parent = open_directory(self.path.parent().ok_or_else(invalid_copy)?)?;
+            let entry =
+                crate::win_fs::open_file_no_follow(&self.path).map_err(|_| invalid_copy())?;
+            let entry_id = crate::win_fs::file_identity(&entry).map_err(|_| invalid_copy())?;
+            let pinned = crate::win_fs::file_identity(&self.file).map_err(|_| invalid_copy())?;
+            if pinned.is_dir()
+                || pinned.is_reparse_point()
+                || pinned.links != 1
+                || entry_id.id() != pinned.id()
+            {
+                return Err(invalid_copy());
+            }
+            Ok(pinned.size)
+        }
+        #[cfg(not(any(unix, windows)))]
         Err(io::ErrorKind::Unsupported.into())
     }
 
@@ -603,7 +747,21 @@ impl PreparedAttachment {
             }
             Ok((size, bytes))
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            let size = self.verified_size()?;
+            let mut bytes = vec![0; usize::try_from(size).unwrap_or(usize::MAX).min(limit)];
+            #[cfg(feature = "test-support")]
+            if let Some(hook) = self.before_read {
+                hook(&self.path)?;
+            }
+            crate::win_fs::read_exact_at(&self.file, &mut bytes, 0)?;
+            if crate::win_fs::file_identity(&self.file)?.size != size {
+                return Err(invalid_copy());
+            }
+            Ok((size, bytes))
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = limit;
             Err(io::ErrorKind::Unsupported.into())
@@ -661,7 +819,22 @@ pub fn open_regular(path: &Path) -> io::Result<fs::File> {
         check_filesystem(&file)?;
         Ok(file)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        if expected.is_dir() {
+            return Err(io::ErrorKind::IsADirectory.into());
+        }
+        let file = crate::win_fs::open_file_no_follow(path)?;
+        let opened = crate::win_fs::file_identity(&file)?;
+        if opened.links != 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "a file source must have one link",
+            ));
+        }
+        Ok(file)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -1050,10 +1223,24 @@ mod tests {
             "aws-config",
             "web-token",
         ];
+        #[cfg(windows)]
+        let win_files = [
+            "appdata/Microsoft/Credentials/cred",
+            "appdata/Microsoft/Protect/key",
+            "appdata/GitHub CLI/hosts.yml",
+            "appdata/gcloud/creds",
+            "localappdata/Microsoft/Credentials/cred",
+            "localappdata/Microsoft/Vault/vault",
+            "localappdata/agy/cfg",
+        ];
         if let Some(root) = std::env::var_os(CASE) {
             let root = PathBuf::from(root);
             let fleet = root.join("fleet");
-            for name in files {
+            #[cfg(not(windows))]
+            let all_files = files.into_iter();
+            #[cfg(windows)]
+            let all_files = files.into_iter().chain(win_files);
+            for name in all_files {
                 let file = root.join(name);
                 assert!(
                     checked_path(&file, &fleet)
@@ -1072,18 +1259,40 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let root = dir.path().canonicalize()?;
         fs::create_dir(root.join("fleet"))?;
-        for name in files.into_iter().chain(["xdg/ordinary"]) {
+        #[cfg(not(windows))]
+        let setup_files = files.into_iter().chain(["xdg/ordinary"]);
+        #[cfg(windows)]
+        let setup_files = files.into_iter().chain(win_files).chain(["xdg/ordinary"]);
+        for name in setup_files {
             let file = root.join(name);
             fs::create_dir_all(file.parent().unwrap())?;
             fs::write(file, b"fixture")?;
         }
-        let status = std::process::Command::new(std::env::current_exe()?)
-            .args(["--exact", "attachment::paths::tests::credential_stores_are_not_attachment_or_reference_sources"])
-            .env(CASE, &root).env("HOME", &root)
-            .env("XDG_CONFIG_HOME", root.join("xdg")).env("DOCKER_CONFIG", root.join("docker"))
-            .env("KUBECONFIG", std::env::join_paths([root.join("kube-one"),root.join("kube-two")]).unwrap())
-            .env("AWS_SHARED_CREDENTIALS_FILE", root.join("aws-credentials")).env("AWS_CONFIG_FILE", root.join("aws-config")).env("AWS_WEB_IDENTITY_TOKEN_FILE", root.join("web-token"))
-            .status()?;
+        let mut cmd = std::process::Command::new(std::env::current_exe()?);
+        cmd.args([
+            "--exact",
+            "attachment::paths::tests::credential_stores_are_not_attachment_or_reference_sources",
+        ])
+        .env(CASE, &root)
+        .env("HOME", &root)
+        .env("USERPROFILE", &root)
+        .env("APPDATA", root.join("appdata"))
+        .env("LOCALAPPDATA", root.join("localappdata"))
+        .env("XDG_CONFIG_HOME", root.join("xdg"))
+        .env("DOCKER_CONFIG", root.join("docker"))
+        .env(
+            "KUBECONFIG",
+            std::env::join_paths([root.join("kube-one"), root.join("kube-two")]).unwrap(),
+        )
+        .env("AWS_SHARED_CREDENTIALS_FILE", root.join("aws-credentials"))
+        .env("AWS_CONFIG_FILE", root.join("aws-config"))
+        .env("AWS_WEB_IDENTITY_TOKEN_FILE", root.join("web-token"));
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt as _;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let status = cmd.status()?;
         assert!(status.success());
         Ok(())
     }

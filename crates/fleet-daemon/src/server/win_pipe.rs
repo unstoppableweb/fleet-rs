@@ -39,7 +39,7 @@ use windows_sys::Win32::System::Threading::{
 };
 
 /// Owned buffer storing a Win32 `TOKEN_USER` structure and its trailing SID.
-pub(super) struct UserSid {
+pub(crate) struct UserSid {
     buf: Vec<usize>,
 }
 
@@ -95,7 +95,7 @@ impl UserSid {
         Ok(Self { buf })
     }
 
-    fn psid(&self) -> PSID {
+    pub(crate) fn psid(&self) -> PSID {
         // SAFETY: `self.buf` is aligned to `align_of::<usize>()` and holds an
         // initialized `TOKEN_USER` whose `User.Sid` points inside `self.buf`.
         let user = unsafe { &*self.buf.as_ptr().cast::<TOKEN_USER>() };
@@ -107,7 +107,7 @@ impl UserSid {
         unsafe { EqualSid(self.psid(), other.psid()) != 0 }
     }
 
-    pub(super) fn to_sid_string(&self) -> io::Result<String> {
+    pub(crate) fn to_sid_string(&self) -> io::Result<String> {
         let mut wide_ptr: *mut u16 = ptr::null_mut();
         // SAFETY: `self.psid()` is a valid SID; Windows allocates `wide_ptr`
         // via `LocalAlloc` which we free with `LocalMem`.
@@ -128,7 +128,7 @@ impl UserSid {
 }
 
 /// RAII wrapper for memory allocated by Win32 `LocalAlloc` (freed with `LocalFree`).
-struct LocalMem(HLOCAL);
+pub(crate) struct LocalMem(pub(crate) HLOCAL);
 
 impl Drop for LocalMem {
     fn drop(&mut self) {
@@ -141,7 +141,7 @@ impl Drop for LocalMem {
 }
 
 /// Returns the `TokenUser` SID of the current process.
-pub(super) fn current_user_sid() -> io::Result<UserSid> {
+pub(crate) fn current_user_sid() -> io::Result<UserSid> {
     let mut raw_token: HANDLE = ptr::null_mut();
     // SAFETY: `GetCurrentProcess` returns the pseudo-handle for this process;
     // `raw_token` is a valid local receiving an owned token handle.
@@ -233,7 +233,7 @@ fn canonicalize_best_effort(path: &Path) -> PathBuf {
 
 /// Owned self-relative Win32 security descriptor granting access strictly to
 /// the current user SID (`D:P(A;;GA;;;<USER_SID>)`).
-pub(super) struct OwnerOnlySd {
+pub(crate) struct OwnerOnlySd {
     raw: PSECURITY_DESCRIPTOR,
 }
 
@@ -256,12 +256,8 @@ impl OwnerOnlySd {
         Self::for_sid_string(&sid)
     }
 
-    pub(super) fn for_sid_string(sid: &str) -> io::Result<Self> {
-        // Protected DACL (`P`) blocking inherited ACEs, granting full pipe
-        // access exclusively to the current user's SID (needed for creating
-        // additional server instances and client read/write under that SID).
-        let sddl = format!("D:P(A;;GA;;;{sid})");
-        let wide = encode_wide_nul_os(OsStr::new(&sddl))?;
+    pub(crate) fn from_sddl(sddl: &str) -> io::Result<Self> {
+        let wide = encode_wide_nul_os(OsStr::new(sddl))?;
         let mut raw: PSECURITY_DESCRIPTOR = ptr::null_mut();
         // SAFETY: `wide` is a NUL-terminated UTF-16 SDDL string; on success
         // Windows allocates a self-relative security descriptor freed by
@@ -280,7 +276,18 @@ impl OwnerOnlySd {
         Ok(Self { raw })
     }
 
-    fn security_attributes(&self) -> SECURITY_ATTRIBUTES {
+    pub(super) fn for_sid_string(sid: &str) -> io::Result<Self> {
+        // Protected DACL (`P`) blocking inherited ACEs, granting full pipe
+        // access exclusively to the current user's SID (needed for creating
+        // additional server instances and client read/write under that SID).
+        Self::from_sddl(&format!("D:P(A;;GA;;;{sid})"))
+    }
+
+    pub(crate) fn raw(&self) -> PSECURITY_DESCRIPTOR {
+        self.raw
+    }
+
+    pub(crate) fn security_attributes(&self) -> SECURITY_ATTRIBUTES {
         SECURITY_ATTRIBUTES {
             nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).unwrap_or(0),
             lpSecurityDescriptor: self.raw,
@@ -507,7 +514,7 @@ pub(super) fn probe_pipe_is_live(path: &Path) -> bool {
 
 /// Atomically replaces `dst` with `src` using `MoveFileExW` with bounded retry
 /// on transient Windows sharing violations.
-pub(super) fn atomic_replace_file(src: &Path, dst: &Path) -> io::Result<()> {
+pub(crate) fn atomic_replace_file(src: &Path, dst: &Path) -> io::Result<()> {
     let src_wide = encode_wide_nul_os(src.as_os_str())?;
     let dst_wide = encode_wide_nul_os(dst.as_os_str())?;
     let flags = MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH;
@@ -528,7 +535,7 @@ pub(super) fn atomic_replace_file(src: &Path, dst: &Path) -> io::Result<()> {
     Err(io::Error::other("atomic replace retries exhausted"))
 }
 
-fn encode_wide_nul_os(s: &OsStr) -> io::Result<Vec<u16>> {
+pub(crate) fn encode_wide_nul_os(s: &OsStr) -> io::Result<Vec<u16>> {
     let mut out = Vec::with_capacity(s.len() + 1);
     for unit in s.encode_wide() {
         if unit == 0 {

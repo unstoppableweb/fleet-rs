@@ -292,9 +292,28 @@ fn file_url(path: &Path, text: &str) -> String {
         path.is_absolute(),
         "store paths are absolute when the store base is"
     );
+    let clean = text.strip_prefix(r"\\?\UNC\").map_or_else(
+        || text.strip_prefix(r"\\?\").unwrap_or(text).to_owned(),
+        |r| format!(r"\\{r}"),
+    );
+    let bytes = clean.as_bytes();
+    let is_win_drive = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/');
     let mut url = String::from("file://");
-    for b in text.bytes() {
+    let (rest, convert_backslash) = if is_win_drive {
+        url.push('/');
+        url.push_str(&clean[..2]);
+        (&bytes[2..], true)
+    } else if let Some(unc) = clean.strip_prefix(r"\\") {
+        (unc.as_bytes(), true)
+    } else {
+        (bytes, false)
+    };
+    for &b in rest {
         match b {
+            b'\\' if convert_backslash => url.push('/'),
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
                 url.push(char::from(b));
             }

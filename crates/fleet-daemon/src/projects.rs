@@ -759,7 +759,7 @@ impl Inner {
             ));
         }
         require_absolute(&path, "seed path")?;
-        let Ok(canon) = tokio::fs::canonicalize(&path).await else {
+        let Ok(canon) = canonicalize_path(&path).await else {
             return Ok(Seeding::Missing(format!(
                 "The local clone at {} does not exist; cloning from the network instead.",
                 path.display()
@@ -773,19 +773,7 @@ impl Inner {
     /// `AttachWorktree`): its mirrors and trash would be offered for
     /// attaching and `git worktree list` run inside them.
     async fn refuse_fleet_dirs(&self, canon: &Path) -> ServiceResult<()> {
-        let dirs = [&self.deps.paths.home, &self.deps.paths.run_dir];
-        for dir in dirs {
-            let dir = tokio::fs::canonicalize(dir)
-                .await
-                .unwrap_or_else(|_| dir.clone());
-            if canon.starts_with(&dir) {
-                return Err(ServiceError::invalid(format!(
-                    "{} is inside fleet's own data directory; only your own repository can be used",
-                    canon.display()
-                )));
-            }
-        }
-        Ok(())
+        refuse_within_dirs(canon, [&self.deps.paths.home, &self.deps.paths.run_dir]).await
     }
 
     /// Builds the mirror from `seed`, or says why not (the caller clones from
@@ -1387,18 +1375,17 @@ impl Inner {
     /// This operation accepts URLs only. A file URL still names a local
     /// repository, so vet its canonical path just like a seed (including links).
     async fn validate_source_url(&self, url: &str) -> ServiceResult<()> {
-        if let Some((scheme, rest)) = url.split_once("://")
+        if let Some((scheme, _)) = url.split_once("://")
             && scheme.eq_ignore_ascii_case("file")
         {
-            let path = rest;
             // Local file URLs only; percent encoding is intentionally refused
             // rather than letting git decode a different, unvetted path.
-            if !path.starts_with('/') || path.contains('%') {
+            let Some(path) = fleet_core::file_uri::parse_unencoded_local_file_url(url) else {
                 return Err(ServiceError::invalid(
                     "use an absolute file:// URL without percent encoding",
                 ));
-            }
-            let canon = tokio::fs::canonicalize(path)
+            };
+            let canon = canonicalize_path(&path)
                 .await
                 .map_err(|e| ServiceError::invalid(format!("source path: {e}")))?;
             self.refuse_fleet_dirs(&canon).await?;
@@ -1411,7 +1398,7 @@ impl Inner {
     /// `origin` matching a `Remote` source's URL.
     async fn validate_local_repo(&self, project: &Project, path: &Path) -> ServiceResult<PathBuf> {
         require_absolute(path, "local repository path")?;
-        let canon = tokio::fs::canonicalize(path)
+        let canon = canonicalize_path(path)
             .await
             .map_err(|e| ServiceError::invalid(format!("{}: {e}", path.display())))?;
         self.refuse_fleet_dirs(&canon).await?;
@@ -1841,11 +1828,49 @@ struct Prepared {
     adopt_seed: bool,
 }
 
+async fn refuse_within_dirs(canon: &Path, dirs: [&PathBuf; 2]) -> ServiceResult<()> {
+    for dir in dirs {
+        let dir = canonicalize_path(dir).await.unwrap_or_else(|_| {
+            #[cfg(windows)]
+            {
+                fleet_core::win_fs::strip_verbatim_prefix(dir)
+            }
+            #[cfg(not(windows))]
+            {
+                dir.clone()
+            }
+        });
+        #[cfg(windows)]
+        let inside = fleet_core::win_fs::path_starts_with_ci(canon, &dir);
+        #[cfg(not(windows))]
+        let inside = canon.starts_with(&dir);
+        if inside {
+            return Err(ServiceError::invalid(format!(
+                "{} is inside fleet's own data directory; only your own repository can be used",
+                canon.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+async fn canonicalize_path(path: &Path) -> std::io::Result<PathBuf> {
+    let canon = tokio::fs::canonicalize(path).await?;
+    #[cfg(windows)]
+    {
+        Ok(fleet_core::win_fs::strip_verbatim_prefix(&canon))
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(canon)
+    }
+}
+
 async fn prepare(source: ProjectSource) -> ServiceResult<Prepared> {
     match source {
         ProjectSource::Local { path } => {
             require_absolute(&path, "source path")?;
-            let canon = tokio::fs::canonicalize(&path).await.map_err(|e| {
+            let canon = canonicalize_path(&path).await.map_err(|e| {
                 ServiceError::invalid(format!("source path {}: {e}", path.display()))
             })?;
             let is_dir = tokio::fs::metadata(&canon).await.is_ok_and(|m| m.is_dir());
@@ -2277,5 +2302,36 @@ mod tests {
         assert_eq!(f.finish(a, true, Duration::from_secs(60)), 0);
         f.forget(a);
         assert_eq!(f.finish(a, true, Duration::from_secs(60)), 0);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn refuse_fleet_dirs_is_case_insensitive_and_handles_missing_home() {
+        let tmp = crate::test_tempdir::tempdir().unwrap();
+        let home = tmp.path().join("FleetHome");
+        let missing_run = home.join("RunDir");
+        std::fs::create_dir_all(&home).unwrap();
+        let upper_inside = PathBuf::from(home.to_string_lossy().to_ascii_uppercase())
+            .join("MIRRORS")
+            .join("repo");
+        assert!(
+            refuse_within_dirs(&upper_inside, [&home, &missing_run])
+                .await
+                .is_err()
+        );
+        let nonexistent_home = tmp.path().join("MissingFleetHome");
+        let inside_missing =
+            PathBuf::from(nonexistent_home.to_string_lossy().to_ascii_lowercase()).join("sub");
+        assert!(
+            refuse_within_dirs(&inside_missing, [&nonexistent_home, &missing_run])
+                .await
+                .is_err()
+        );
+        let outside = tmp.path().join("FleetHomeOther").join("repo");
+        assert!(
+            refuse_within_dirs(&outside, [&home, &missing_run])
+                .await
+                .is_ok()
+        );
     }
 }

@@ -13,6 +13,7 @@ pub mod change;
 pub mod commands;
 pub mod endpoint;
 pub mod event;
+pub mod file_uri;
 pub mod group;
 pub mod handoff;
 pub mod ids;
@@ -40,6 +41,8 @@ pub mod speed;
 pub mod time;
 pub mod usage;
 pub mod watch;
+#[cfg(windows)]
+pub mod win_fs;
 
 pub use canopy::{CanopyAccountChange, CanopyChangeKind, CanopyIdentity};
 pub use capabilities::{AccountPlan, Capabilities};

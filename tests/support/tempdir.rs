@@ -32,7 +32,13 @@ pub struct TempDir {
     identity: (u64, u64),
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+#[derive(Debug)]
+pub struct TempDir {
+    path: std::path::PathBuf,
+}
+
+#[cfg(not(any(unix, windows)))]
 #[derive(Debug)]
 pub struct TempDir(::tempfile::TempDir);
 
@@ -55,7 +61,12 @@ impl TempDir {
                 identity,
             })
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            let temp = temp?;
+            Ok(Self { path: temp.keep() })
+        }
+        #[cfg(not(any(unix, windows)))]
         temp.map(Self)
     }
 
@@ -64,11 +75,11 @@ impl TempDir {
     }
 
     pub fn path(&self) -> &Path {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             &self.path
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         self.0.path()
     }
 
@@ -94,6 +105,65 @@ impl AsRef<Path> for TempDir {
     fn as_ref(&self) -> &Path {
         self.path()
     }
+}
+
+#[cfg(windows)]
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        if let Err(error) = remove_windows_dir(&self.path) {
+            eprintln!(
+                "cannot remove test directory {}: {error}",
+                self.path.display()
+            );
+        }
+    }
+}
+
+#[cfg(windows)]
+fn clear_readonly_tree(path: &Path) {
+    use std::os::windows::fs::MetadataExt as _;
+
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    let mut perms = meta.permissions();
+    if perms.readonly() {
+        #[expect(
+            clippy::permissions_set_readonly_false,
+            reason = "Windows-only cleanup of temporary read-only test trees; clearing FILE_ATTRIBUTE_READONLY does not modify NTFS DACLs"
+        )]
+        perms.set_readonly(false);
+        let _ = std::fs::set_permissions(path, perms);
+    }
+    if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 || !meta.is_dir() {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        clear_readonly_tree(&entry.path());
+    }
+}
+
+#[cfg(windows)]
+fn remove_windows_dir(path: &Path) -> io::Result<()> {
+    clear_readonly_tree(path);
+    for attempt in 0..10 {
+        match std::fs::remove_dir_all(path) {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(err) if attempt < 9 => {
+                let _ = err;
+                clear_readonly_tree(path);
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
 }
 
 #[cfg(unix)]

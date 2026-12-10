@@ -592,7 +592,7 @@ impl ContentBlock {
     #[must_use]
     pub fn attached(path: &str, attachment: Attachment) -> Self {
         Self::Resource {
-            uri: format!("file://{path}"),
+            uri: crate::file_uri::path_to_literal_uri(path),
             attachment: Some(Box::new(attachment)),
         }
     }
@@ -605,7 +605,7 @@ impl ContentBlock {
             Self::Resource {
                 uri,
                 attachment: Some(meta),
-            } => uri.strip_prefix("file://").map(|path| (path, &**meta)),
+            } => crate::file_uri::strip_literal_uri(uri).map(|path| (path, &**meta)),
             _ => None,
         }
     }

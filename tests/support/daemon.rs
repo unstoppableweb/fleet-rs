@@ -4,7 +4,9 @@
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(unix)]
+use std::time::Instant;
 
 /// A child that is killed and synchronously reaped even if the runtime unwinds.
 pub(crate) struct ChildGuard(pub(crate) Child);
@@ -79,23 +81,26 @@ impl Drop for ChildGuard {
         }
         // A failed drill can still have agents alive. Let fleetd reap them
         // before escalating, rather than orphaning them with an immediate kill.
-        if let Some(pid) = i32::try_from(self.0.id())
-            .ok()
-            .and_then(rustix::process::Pid::from_raw)
+        #[cfg(unix)]
         {
-            let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
-        }
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            match self.0.try_wait() {
-                Ok(Some(_)) => return,
-                Err(_) => break,
-                Ok(None) => {}
+            if let Some(pid) = i32::try_from(self.0.id())
+                .ok()
+                .and_then(rustix::process::Pid::from_raw)
+            {
+                let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
             }
-            if Instant::now() >= deadline {
-                break;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                match self.0.try_wait() {
+                    Ok(Some(_)) => return,
+                    Err(_) => break,
+                    Ok(None) => {}
+                }
+                if Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
             }
-            std::thread::sleep(Duration::from_millis(5));
         }
         let _ = self.0.kill();
         let _ = self.0.wait();
@@ -114,6 +119,7 @@ impl HomeGuard {
 }
 
 /// Only fleetd processes whose --home argument is this test's unique directory.
+#[cfg(unix)]
 pub(crate) fn pids_for_home(home: &Path) -> Vec<rustix::process::Pid> {
     let Ok(out) = Command::new("ps")
         .args(["-axww", "-o", "pid=,args="])
@@ -140,6 +146,7 @@ pub(crate) fn pids_for_home(home: &Path) -> Vec<rustix::process::Pid> {
         .collect()
 }
 
+#[cfg(unix)]
 impl Drop for HomeGuard {
     fn drop(&mut self) {
         use rustix::process::{Signal, WaitOptions, kill_process, test_kill_process, waitpid};
@@ -175,6 +182,46 @@ impl Drop for HomeGuard {
                 }
                 std::thread::sleep(Duration::from_millis(5));
             }
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for HomeGuard {
+    fn drop(&mut self) {
+        use std::os::windows::process::CommandExt as _;
+        use std::process::Stdio;
+
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let run_dir = self.0.join("run");
+        let mut pids = Vec::new();
+        for name in ["daemon.json", "starting.json"] {
+            if let Ok(text) = std::fs::read_to_string(run_dir.join(name))
+                && let Some(pos) = text.find("\"pid\"")
+                && let Some(colon) = text[pos..].find(':')
+            {
+                let digits: String = text[pos + colon + 1..]
+                    .trim_start()
+                    .chars()
+                    .take_while(char::is_ascii_digit)
+                    .collect();
+                if let Ok(pid) = digits.parse::<u32>()
+                    && pid > 0
+                    && !pids.contains(&pid)
+                {
+                    pids.push(pid);
+                }
+            }
+        }
+        for pid in pids {
+            let _ = Command::new("taskkill")
+                .args(["/PID", &pid.to_string(), "/F", "/T"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
         }
     }
 }

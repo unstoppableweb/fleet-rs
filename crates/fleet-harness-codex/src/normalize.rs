@@ -1114,7 +1114,9 @@ impl Normalizer {
                     attached.push(self.attached.block(path, AttachmentKind::Image));
                 }
                 UserContent::LocalImage { path } | UserContent::Mention { path } => {
-                    blocks.push(ContentBlock::resource(format!("file://{path}")));
+                    blocks.push(ContentBlock::resource(
+                        fleet_core::file_uri::path_to_literal_uri(path),
+                    ));
                 }
                 UserContent::Other => {}
             }

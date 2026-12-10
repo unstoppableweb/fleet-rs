@@ -636,7 +636,9 @@ fn validate_slot(slot: &SecretSlot) -> Result<(), McpConfigError> {
         && if let Some(key) = s.strip_prefix("env:") {
             env_key(key)
         } else if let Some(path) = s.strip_prefix("file:") {
-            path.starts_with('/') || path.starts_with("~/")
+            path.starts_with('/')
+                || path.starts_with("~/")
+                || crate::file_uri::is_windows_drive_path(path)
         } else if let Some(rest) = s.strip_prefix("keychain:") {
             rest.split_once('/')
                 .is_some_and(|(a, b)| !a.is_empty() && !b.is_empty() && !rest.contains('\n'))
