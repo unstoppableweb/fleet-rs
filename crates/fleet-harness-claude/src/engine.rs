@@ -154,10 +154,9 @@ impl Drop for ManagedMcpLine {
 }
 
 /// Commands from the session handle to the actor.
-#[derive(Debug)]
 pub(crate) enum Cmd {
     Initialize {
-        sdk_servers: bool,
+        append: Option<String>,
         reply: oneshot::Sender<Result<(), HarnessError>>,
     },
     StartTurn {
@@ -324,10 +323,10 @@ impl Drop for ExitGuard {
 
 impl Link {
     /// Sends `initialize` and waits for the CLI's answer.
-    pub(crate) async fn initialize(&self, sdk_servers: bool) -> Result<(), HarnessError> {
+    pub(crate) async fn initialize(&self, append: Option<String>) -> Result<(), HarnessError> {
         let (reply, rx) = oneshot::channel();
         self.cmd_tx
-            .send(Cmd::Initialize { sdk_servers, reply })
+            .send(Cmd::Initialize { append, reply })
             .await
             .map_err(|_| HarnessError::Closed)?;
         rx.await.map_err(|_| HarnessError::Closed)?
@@ -1024,10 +1023,10 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
             return;
         }
         match cmd {
-            Cmd::Initialize { sdk_servers, reply } => {
+            Cmd::Initialize { append, reply } => {
                 let managed = self.managed.clone();
                 let mut servers = Vec::new();
-                if sdk_servers {
+                if self.ctx.tools.is_some() {
                     servers.push(FLEET_MCP_SERVER_NAME);
                 }
                 if let Some(managed) = &managed {
@@ -1037,6 +1036,7 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
                 let request = OutRequest::Initialize {
                     hooks: None,
                     sdk_mcp_servers: (!servers.is_empty()).then_some(&servers),
+                    append_system_prompt: append.as_deref(),
                 };
                 let timeout = self.limits.startup_timeout;
                 self.send_ctl(request, PendingKind::Init(reply), timeout)

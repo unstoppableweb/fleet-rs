@@ -206,11 +206,14 @@ impl HarnessDriver for ClaudeDriver {
                 None => policy.remove(key),
             };
         }
-        let process = SpawnSpec::new(&cfg.binary)
+        let mut process = SpawnSpec::new(&cfg.binary)
             .args(&launch.args)
             .cwd(&spec.cwd)
             .env(policy)
             .label(format!("claude:{}", spec.session));
+        if spec.system_prompt_append.is_some() {
+            process = process.stderr(fleet_proc::StdioMode::Null);
+        }
         spec.ensure_can_open()?;
         let mut child = self
             .gateway_env
@@ -288,7 +291,7 @@ impl HarnessDriver for ClaudeDriver {
         // and registers the in-band fleet tool server when there is one.
         let init = tokio::time::timeout(
             cfg.startup_timeout + Duration::from_secs(5),
-            link.initialize(sdk_tools.is_some()),
+            link.initialize(spec.system_prompt_append),
         )
         .await
         .unwrap_or(Err(HarnessError::Timeout("initialize")));
