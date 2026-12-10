@@ -1416,6 +1416,7 @@ fn key_file(dir: &Path, text: &str) -> SecretRef {
 
 fn create_req(cwd: &Path) -> CreateSession {
     CreateSession {
+        labels: fleet_core::session_labels::SessionLabels::default(),
         speed: None,
         mcp_servers: None,
         harness: HarnessRef::new(HarnessKind::Fake),
@@ -4377,6 +4378,7 @@ async fn agy_review_shutdown_during_cold_route_wait_keeps_scheduled_send_pending
             TurnInput::text("Keep this send pending"),
             options.clone(),
             fleet_core::Timestamp(fleet_core::Timestamp::now().as_millis() + 1_000),
+            None,
         )
         .await
         .unwrap();

@@ -18,6 +18,7 @@ use fleet_core::model::HarnessRef;
 use fleet_core::model::{HarnessKind, PermissionMode, ProjectSource};
 use fleet_core::order::Place;
 use fleet_core::plugins::{PluginPatch, PluginSelection, PluginSource, SkillRef};
+use fleet_core::session_labels::SessionLabels;
 use fleet_core::setting_sources::SettingSources;
 use fleet_core::{
     Change, EndpointId, OperationId, ProjectId, RequestId, SessionId, Slug, TurnId,
@@ -304,6 +305,9 @@ pub struct CreateSession {
     /// Display title; `None` = derived from the first prompt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<CompactString>,
+    /// Initial session labels. Nonempty maps require `session.labels`.
+    #[serde(default, skip_serializing_if = "SessionLabels::is_empty")]
+    pub labels: SessionLabels,
     /// Prompt to start the first turn with.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_prompt: Option<TurnInput>,
@@ -1653,6 +1657,9 @@ pub enum RequestBody {
         options: SendOptions,
         /// When to send it.
         due_at: fleet_core::Timestamp,
+        /// Repeat at this fixed interval in seconds.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        every_s: Option<u64>,
     },
     /// Scheduled sends, soonest due first. Answered with `ScheduledSends`.
     /// Manifest-gated.

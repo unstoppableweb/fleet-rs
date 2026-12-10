@@ -47,6 +47,7 @@ pub(super) fn effective_chunks(prompt_bytes: usize, chunks: u32) -> u32 {
 /// A `create_session` request for the fake harness in `cwd`.
 pub(super) fn create_req(agent: &str, cwd: &Path) -> CreateSession {
     CreateSession {
+        labels: fleet_core::session_labels::SessionLabels::default(),
         harness: HarnessRef {
             kind: HarnessKind::Fake,
             agent: Some(CompactString::from(agent)),

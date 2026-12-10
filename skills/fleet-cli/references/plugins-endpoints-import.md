@@ -46,6 +46,8 @@ fleet plugin rm ud-rust                                # also removes it from ev
   before re-adding it.
 - Run `fleet plugin usage NAME` before `plugin rm` to see who is affected; live sessions
   keep their loaded copy until their next turn.
+- By default, Fleet keeps an unpinned root until its modification time is at least 24 hours old.
+  A path in a prompt does not pin the root.
 - A native Antigravity plugin has `plugin.json` or `.antigravity-plugin/plugin.json`.
   A native-only plugin supplies only its selected skills to Antigravity sessions.
   Other harnesses skip it. Fleet does not run MCP servers or hooks declared in a

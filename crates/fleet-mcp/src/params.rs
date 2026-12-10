@@ -521,6 +521,8 @@ pub(crate) struct ScheduleSendArgs {
     pub at: Option<String>,
     /// When to send it: this many seconds from now. Give `at` or `in_s`.
     pub in_s: Option<u64>,
+    /// Repeat at this fixed interval in seconds, from 60 seconds to 366 days.
+    pub every_s: Option<u64>,
     /// Absolute paths of files on disk to attach (at most 10), read when the
     /// message is sent. Pasted uploads cannot be scheduled.
     pub attachments: Option<Vec<String>>,

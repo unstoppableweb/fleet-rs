@@ -125,6 +125,12 @@ pub(crate) const STEPS: &[Step] = &[
     Step {
         sql: include_str!("migrations/0032_pins.sql"),
     },
+    Step {
+        sql: include_str!("migrations/0033_session_labels.sql"),
+    },
+    Step {
+        sql: include_str!("migrations/0034_recurring_schedules.sql"),
+    },
 ];
 
 /// Highest schema version this build understands.

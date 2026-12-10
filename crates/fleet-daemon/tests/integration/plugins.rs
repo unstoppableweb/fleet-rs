@@ -339,6 +339,7 @@ async fn rig() -> Rig {
 impl Rig {
     fn req(&self, agent: &str, plugins: Option<Vec<&str>>, off: &[&str]) -> CreateSession {
         CreateSession {
+            labels: fleet_core::session_labels::SessionLabels::default(),
             speed: None,
             harness: HarnessRef {
                 kind: HarnessKind::Fake,
@@ -543,6 +544,45 @@ const ALL: [&str; 4] = [
     "fleet-codeword:codeword-cmd",
     "fleet-codeword:codeword-gamma",
 ];
+
+#[tokio::test]
+async fn claude_plugin_build_failure_does_not_block_an_empty_managed_selection() {
+    let rig = rig_with(Options {
+        kind: HarnessKind::Claude,
+        ..Options::default()
+    })
+    .await;
+    rig.add("claude").await;
+    let mut req = rig.req("fake", Some(vec![CODEWORD]), &[]);
+    req.harness = HarnessRef::new(HarnessKind::Claude);
+    let session = rig
+        .kernel
+        .sessions
+        .create(&RequestCtx::internal(), req)
+        .await
+        .unwrap();
+    let opens = rig.log.opens();
+    let farm = opens[0].roots[0].parent().unwrap();
+    std::fs::rename(farm, rig.home.join("saved-farm")).unwrap();
+    std::fs::write(farm, "not a directory").unwrap();
+    let mut sub = rig.subscribe();
+    let info = rig
+        .patch(
+            session.id,
+            PluginPatch {
+                disable_skills: vec![SkillRef::new(CODEWORD, "codeword-alpha")],
+                ..PluginPatch::default()
+            },
+        )
+        .await;
+    assert!(info.selection.mcp_servers.is_empty() && info.pending);
+    let result = rig.send(session.id).await;
+    until(&mut sub, |body| notice_code(body) == Some("plugins_failed")).await;
+    let turn = result
+        .expect("a plugin build failure must not block a Claude turn with no managed servers");
+    turn_ended(&rig.kernel, session.id, turn).await;
+    assert!(rig.info(session.id).await.pending);
+}
 
 // ---- catalog ------------------------------------------------------------------
 
@@ -1339,6 +1379,7 @@ async fn sessions_start_from_the_project_default_unless_overridden() {
     );
 
     let create = |plugins: Option<Vec<&str>>, off: Vec<SkillRef>| CreateSession {
+        labels: fleet_core::session_labels::SessionLabels::default(),
         speed: None,
         harness: HarnessRef {
             kind: HarnessKind::Fake,
@@ -1957,6 +1998,46 @@ async fn plugin_mcp_servers_are_run_through_the_spec_with_the_root_substituted_a
 }
 
 // ---- pins and gc ----------------------------------------------------------------
+
+#[tokio::test]
+async fn default_gc_keeps_recent_and_pinned_roots() {
+    use fleet_plugins::{FileMap, FileMapExt as _};
+    use std::time::SystemTime;
+
+    let rig = rig().await;
+    let plugins = &rig.kernel.deps.plugins;
+    let store = plugins.store();
+    let now = SystemTime::now();
+    let cases = [
+        ("recent", 2, false),
+        ("expired", 25, false),
+        ("pinned", 25, true),
+    ];
+    let [recent, expired, pinned] = cases.map(|(name, hours, pinned)| {
+        let mut files = FileMap::new();
+        files
+            .insert_text(
+                ".claude-plugin/plugin.json",
+                format!("{{\"name\":\"{name}\"}}"),
+            )
+            .unwrap();
+        let root = if pinned {
+            store.ingest_map_pinned(&files, "test-owner").unwrap()
+        } else {
+            store.ingest_map(&files).unwrap()
+        };
+        std::fs::File::open(store.root_path(&root))
+            .unwrap()
+            .set_modified(now - Duration::from_hours(hours))
+            .unwrap();
+        root
+    });
+
+    plugins.gc().await.unwrap();
+    assert!(store.contains(&recent), "the 2-hour-old root must stay");
+    assert!(!store.contains(&expired), "GC must collect the old root");
+    assert!(store.contains(&pinned), "the pinned root must stay");
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_session_pins_its_effective_roots_releases_them_on_change_and_stop_and_gc_collects() {

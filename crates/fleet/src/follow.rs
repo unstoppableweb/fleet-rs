@@ -443,6 +443,7 @@ impl View {
                 | ItemBody::TurnEnd(_)
                 | ItemBody::Notice(_)
                 | ItemBody::SessionCreated { .. }
+                | ItemBody::SessionLabels { .. }
                 | ItemBody::SessionState { .. } => {}
             },
             EventKind::ApprovalRequested { request } => {

@@ -779,6 +779,7 @@ async fn refresh_picks_up_untracked_files() -> TestResult {
 
 fn session_in(worktree: WorktreeId) -> CreateSession {
     CreateSession {
+        labels: fleet_core::session_labels::SessionLabels::default(),
         speed: None,
         mcp_servers: None,
         harness: HarnessRef::new(HarnessKind::Fake),

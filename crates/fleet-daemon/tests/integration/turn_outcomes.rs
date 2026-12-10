@@ -105,6 +105,7 @@ impl Rig {
 
     fn create_request(&self, agent: Option<&str>) -> CreateSession {
         CreateSession {
+            labels: fleet_core::session_labels::SessionLabels::default(),
             speed: None,
             mcp_servers: None,
             harness: HarnessRef {
@@ -443,6 +444,7 @@ async fn a_client_schedule_keeps_the_usage_stop_and_tree_stop_clears_it() {
                 input: TurnInput::text("continue later"),
                 options: SendOptions::default(),
                 due_at: Timestamp(Timestamp::now().as_millis() + 60_000),
+                every_s: None,
             },
         )
         .await
@@ -883,6 +885,7 @@ fn dead_in(cwd: &Path, turn: TurnId, last_turn: Option<LastTurn>) -> Session {
         model_hold: None,
         model_choice: None,
         handoff: None,
+        labels: fleet_core::session_labels::SessionLabels::default(),
         native_sign_in: None,
         interrupted: None,
         checkout: None,

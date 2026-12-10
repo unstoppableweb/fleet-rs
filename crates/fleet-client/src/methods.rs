@@ -978,15 +978,16 @@ impl Client {
     /// Schedules `input` to be sent to `session` at `due_at` (checked by the
     /// daemon: in the future, at most 366 days ahead). A daemon without the
     /// `scheduled_sends` feature answers [`ClientError::Unsupported`]
-    /// without anything being sent.
+    /// without anything being sent. `every_s` requires recurring-send support.
     pub async fn schedule_send(
         &self,
         session: SessionId,
         input: fleet_core::event::TurnInput,
         options: fleet_protocol::request::SendOptions,
         due_at: fleet_core::Timestamp,
+        every_s: Option<u64>,
     ) -> Result<fleet_core::scheduled::ScheduledSend> {
-        expect!(self, RequestBody::ScheduleSend { session, input, options, due_at }, ResponseBody::ScheduledSend(send) => *send)
+        expect!(self, RequestBody::ScheduleSend { session, input, options, due_at, every_s }, ResponseBody::ScheduledSend(send) => *send)
     }
 
     /// Scheduled sends, soonest due first: one session's or every one, in

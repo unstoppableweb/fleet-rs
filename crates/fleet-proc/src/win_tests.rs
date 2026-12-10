@@ -197,6 +197,23 @@ async fn stdio_pipes_stderr_capture_and_exit_codes() {
     );
     assert_eq!(sup.live_count(), 0);
 
+    // `StdioMode::Null` on stderr discards stderr output cleanly.
+    let mut null_err_child = sup
+        .spawn(helper_spec("echo-and-stderr").stderr(StdioMode::Null))
+        .expect("spawn null stderr");
+    let mut null_err_stdin = null_err_child.take_stdin().expect("stdin");
+    let mut null_err_reader = BufReader::new(null_err_child.take_stdout().expect("stdout"));
+    null_err_stdin.write_all(b"quiet\n").await.expect("write");
+    null_err_stdin.flush().await.expect("flush");
+    assert_eq!(
+        read_tagged_line(&mut null_err_reader, "ECHO:").await,
+        "quiet"
+    );
+    drop(null_err_stdin);
+    let status = null_err_child.wait().await.expect("wait null stderr");
+    assert_eq!(ExitKind::from_status(status), ExitKind::Success);
+    assert_eq!(null_err_child.stderr_tail(), "");
+
     let fail_child = sup
         .spawn(
             helper_spec("exit-42")

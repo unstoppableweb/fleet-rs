@@ -1114,6 +1114,25 @@ fn sqlite_revision(revision: u64) -> Result<i64> {
 }
 
 impl WriteCmd {
+    /// Writes a new session and its initial transcript items together.
+    #[must_use]
+    pub fn create_session(row: Session) -> Self {
+        let items = Self::session_creation_items(&row);
+        Self::Batch(vec![Self::UpsertSession(row), items])
+    }
+
+    fn session_creation_items(row: &Session) -> Self {
+        let session = row.id;
+        let created = Self::UpsertItem {
+            session,
+            item: Item::session_created(session, row.created_at),
+        };
+        match Item::session_labels_on_create(row) {
+            Some(item) => Self::Batch(vec![created, Self::UpsertItem { session, item }]),
+            None => created,
+        }
+    }
+
     /// Encodes the command for the writer. Nested batches are flattened.
     pub(crate) fn prepare(self, now: Timestamp) -> Result<Op> {
         Ok(match self {
@@ -1287,11 +1306,7 @@ impl WriteCmd {
             Self::CommitAcpOpen { attempt, key, row } => {
                 acp_lifecycle::validate_publication(&row, &key)?;
                 acp_lifecycle::require_route(&key, row.endpoint)?;
-                let created = Self::UpsertItem {
-                    session: row.id,
-                    item: Item::session_created(row.id, row.created_at),
-                }
-                .prepare(now)?;
+                let created = Self::session_creation_items(&row).prepare(now)?;
                 Op::CommitAcpOpen {
                     attempt,
                     key,
@@ -2934,17 +2949,7 @@ impl Op {
             // interruption: startup reconciliation reads sends created since
             // the stop to avoid reviving a retry whose cancellation failed.
             Self::PruneScheduledSends(before) => conn
-                .prepare_cached(
-                    "DELETE FROM scheduled_sends \
-                     WHERE (state IN ('sent', 'failed', 'outcome_unknown', 'cancelled') \
-                       OR (state = 'sending' AND json_extract(data, '$.error.code') = 'accepted_turn_pending')) \
-                       AND updated_at < ?1 \
-                       AND NOT EXISTS ( \
-                         SELECT 1 FROM sessions \
-                         WHERE sessions.id = scheduled_sends.session_id \
-                           AND sessions.interrupted_at IS NOT NULL \
-                       )",
-                )?
+                .prepare_cached(include_str!("queries/prune_scheduled_sends.sql"))?
                 .execute(params![before])?,
             Self::PutPluginSelection { scope, id, data, updated_at } => conn
                 .prepare_cached(

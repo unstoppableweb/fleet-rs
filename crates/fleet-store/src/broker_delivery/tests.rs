@@ -1774,7 +1774,9 @@ async fn upgrade_separates_potential_execution_from_idle_owners() {
                 [running_child.as_uuid()],
                 |row| row.get(0),
             )?;
-            assert_eq!(serde_json::from_str::<serde_json::Value>(&original)?, identity_fixture);
+            let mut expected = identity_fixture;
+            expected["labels"] = serde_json::json!({});
+            assert_eq!(serde_json::from_str::<serde_json::Value>(&original)?, expected);
             Ok(())
         })
         .unwrap();

@@ -42,6 +42,80 @@ fn json<T: Serialize>(value: &T) -> String {
     serde_json::to_string(value).unwrap()
 }
 
+#[test]
+fn session_labels_round_trip_and_default() {
+    #[derive(Deserialize)]
+    struct OldSession {
+        id: SessionId,
+        title: String,
+    }
+
+    let saved = session();
+    let mut old = serde_json::to_value(&saved).unwrap();
+    old.as_object_mut().unwrap().remove("labels");
+    let unlabeled: fleet_core::model::Session = serde_json::from_value(old).unwrap();
+    assert_eq!(
+        serde_json::to_value(unlabeled).unwrap()["labels"],
+        serde_json::json!({})
+    );
+
+    let labels = serde_json::json!({"task": "org/repo#12", "role": "builder", "phase": "a:b", "group": "A_1.2-rc"});
+    let mut raw = serde_json::to_value(&saved).unwrap();
+    raw["labels"] = labels.clone();
+    let labeled: fleet_core::model::Session = serde_json::from_value(raw).unwrap();
+    assert_eq!(serde_json::to_value(&labeled).unwrap()["labels"], labels);
+    for codec in CODECS {
+        let frame = Frame::encode_message(codec, &labeled).unwrap();
+        let legacy: OldSession = frame.decode_message().unwrap();
+        assert_eq!(legacy.id, saved.id);
+        assert_eq!(legacy.title, saved.title.as_str());
+    }
+    let request: request::CreateSession = serde_json::from_value(serde_json::json!({
+        "harness": {"kind": "claude"}, "labels": labels,
+    }))
+    .unwrap();
+    assert_eq!(serde_json::to_value(&request).unwrap()["labels"], labels);
+    round_trip(&RequestBody::CreateSession(request));
+}
+
+#[test]
+fn session_labels_reject_invalid_maps() {
+    use serde_json::json;
+
+    let big = "a".repeat(129);
+    let cases = [
+        (json!({"name": "valid"}), "key"),
+        (json!({"task": ""}), "value"),
+        (json!({"task": "a b"}), "value"),
+        (json!({"task": "é"}), "value"),
+        (json!({"task": big}), "value"),
+        (
+            json!({"task": "a", "role": "b", "phase": "c", "group": "d", "extra": "e"}),
+            "four",
+        ),
+        (
+            json!({"task": "a".repeat(128), "role": "b".repeat(128), "phase": "c".repeat(128), "group": big}),
+            "512",
+        ),
+    ];
+    for (labels, reason) in cases {
+        let raw = json!({"harness": {"kind": "claude"}, "labels": labels});
+        let error = serde_json::from_value::<request::CreateSession>(raw).unwrap_err();
+        assert!(error.to_string().contains(reason), "{error}");
+    }
+    let duplicate = r#"{"harness":{"kind":"claude"},"labels":{"task":"one","task":"two"}}"#;
+    let error = serde_json::from_str::<request::CreateSession>(duplicate).unwrap_err();
+    assert!(error.to_string().contains("duplicate"), "{error}");
+
+    let maximum = "a".repeat(128);
+    let request: request::CreateSession = serde_json::from_value(json!({
+        "harness": {"kind": "claude"},
+        "labels": {"task": maximum, "role": maximum, "phase": maximum, "group": maximum},
+    }))
+    .unwrap();
+    round_trip(&RequestBody::CreateSession(request));
+}
+
 mod legacy_plugin_layout {
     use super::{CODECS, Frame, marketplace_preview, plugin_entry, round_trip};
     use compact_str::CompactString;
@@ -438,6 +512,24 @@ fn session_detail_turn_user_items_are_optional_and_additive() {
     let without = serde_json::to_value(detail).unwrap();
     assert!(without.get("last_turn_user_item").is_none());
     assert!(without.get("running_turn_user_item").is_none());
+}
+
+#[test]
+fn schedule_send_cadence_is_optional_on_the_wire() {
+    let one_shot = serde_json::json!({
+        "method": "schedule_send",
+        "params": {
+            "session": session_id(),
+            "input": {"content": [{"type": "text", "text": "check the build"}]},
+            "due_at": 1_700_000_000_000_i64
+        }
+    });
+    let mut recurring = one_shot.clone();
+    recurring["params"]["every_s"] = serde_json::json!(3600);
+    for request in [one_shot, recurring] {
+        let decoded: RequestBody = serde_json::from_value(request.clone()).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), request);
+    }
 }
 
 #[test]

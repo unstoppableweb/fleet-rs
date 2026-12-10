@@ -169,6 +169,21 @@ pub struct ScheduledError {
     pub message: String,
 }
 
+/// The outcome of the latest completed occurrence of a recurring send.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduledOccurrence {
+    /// The due time of this occurrence.
+    pub due_at: Timestamp,
+    /// Its terminal state.
+    pub state: ScheduledState,
+    /// The reserved or accepted turn, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<TurnId>,
+    /// A refusal, an unknown result, or a receipt error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<ScheduledError>,
+}
+
 /// A message to send to a session at `due_at`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScheduledSend {
@@ -187,6 +202,12 @@ pub struct ScheduledSend {
     pub options: SendOptions,
     /// When to send it.
     pub due_at: Timestamp,
+    /// Seconds between due times. Absent for a one-shot send.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub every_s: Option<u64>,
+    /// The last completed occurrence, if this send recurs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_occurrence: Option<Box<ScheduledOccurrence>>,
     /// Who created it.
     pub created_by: ScheduledBy,
     /// The caller that created it, as fleetd established it (never what a

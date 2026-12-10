@@ -275,9 +275,33 @@ pub(crate) fn plan(cfg: &ClaudeConfig, spec: &SessionSpec) -> Result<Launch, Har
     }
     args.extend(cfg.extra_args.iter().cloned());
 
+    let mut env = env_edits(cfg, spec, mcp_env);
+    let excluded = spec.managed_mcp_env_names.as_deref().ok_or_else(|| {
+        HarnessError::Unavailable("The managed stdio MCP server is unavailable.".into())
+    })?;
+    if env
+        .iter()
+        .any(|(name, value)| value.is_some() && excluded.contains(name))
+        || excluded.iter().any(|name| {
+            matches!(
+                name.as_str(),
+                "ANTHROPIC_API_KEY"
+                    | "ANTHROPIC_AUTH_TOKEN"
+                    | "CLAUDE_CODE_OAUTH_TOKEN"
+                    | "CLAUDE_CONFIG_DIR"
+                    | "PATH"
+                    | "HOME"
+            )
+        })
+    {
+        return Err(HarnessError::Unavailable(
+            "Choose a different environment reference for this managed MCP server.".into(),
+        ));
+    }
+    env.extend(excluded.iter().cloned().map(|name| (name, None)));
     Ok(Launch {
         args,
-        env: env_edits(cfg, spec, mcp_env),
+        env,
         session_id,
         fresh,
         allow_full_access,

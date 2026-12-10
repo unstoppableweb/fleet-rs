@@ -1990,6 +1990,32 @@ async fn managed_mcp_oauth_methods_round_trip_and_require_feature() {
 }
 
 #[tokio::test]
+async fn an_old_daemon_does_not_receive_a_recurring_schedule() {
+    let mut script = Script::default();
+    script
+        .manifest
+        .features
+        .retain(|feature| feature != "scheduled_sends.recurring");
+    let (old, mut fake) = pair_with(script, ConnectOptions::default()).await;
+    let request = serde_json::from_value(serde_json::json!({
+        "method": "schedule_send",
+        "params": {
+            "session": SessionId::new(),
+            "input": fleet_core::event::TurnInput::text("check the build"),
+            "due_at": 1_700_000_000_000_i64,
+            "every_s": 60,
+        },
+    }))
+    .unwrap();
+    tokio::select! {
+        _ = fake.request() => panic!("the old daemon received a recurring schedule"),
+        result = old.request(request) => {
+            assert!(matches!(result, Err(ClientError::Unsupported { .. })), "{result:?}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn worktree_groups_are_refused_locally_by_a_daemon_without_the_feature() {
     let mut script = Script::default();
     script
@@ -2123,6 +2149,58 @@ async fn session_handoff_requires_feature_before_sending_even_on_raw_requests() 
         "a refused handoff must send nothing, not even its model"
     );
     fake.respond(request.id, ResponseBody::Pong).await;
+    call.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn session_labels_requires_daemon_support_before_sending() {
+    let mut script = Script::default();
+    script
+        .manifest
+        .features
+        .retain(|feature| feature != "session.labels");
+    let (client, mut fake) = pair_with(script, ConnectOptions::default()).await;
+    let params: fleet_protocol::request::CreateSession =
+        serde_json::from_value(serde_json::json!({
+            "harness": {"kind": "claude"}, "labels": {"task": "repo#4"},
+        }))
+        .unwrap();
+    for body in [
+        RequestBody::CreateSession(params.clone()),
+        RequestBody::CreateSessionWithTurn(params.clone()),
+    ] {
+        assert!(matches!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), client.request(body)).await,
+            Ok(Err(ClientError::Unsupported {
+                method: "session.labels"
+            }))
+        ));
+    }
+    assert!(matches!(
+        tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            client.create_session_with_turn_and_subscribe(params)
+        )
+        .await,
+        Ok(Err(ClientError::Unsupported {
+            method: "session.labels"
+        }))
+    ));
+
+    let empty = RequestBody::CreateSession(
+        serde_json::from_value(serde_json::json!({
+            "harness": {"kind": "claude"},
+        }))
+        .unwrap(),
+    );
+    let call = tokio::spawn({
+        let client = client.clone();
+        let empty = empty.clone();
+        async move { client.request(empty).await }
+    });
+    let request = fake.request().await;
+    assert_eq!(request.body, empty);
+    fake.respond(request.id, ResponseBody::Ok).await;
     call.await.unwrap().unwrap();
 }
 

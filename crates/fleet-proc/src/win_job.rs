@@ -329,7 +329,7 @@ pub(crate) struct WindowsRawChild {
     job: Arc<JobHandle>,
     stdin: Option<std::process::ChildStdin>,
     stdout: Option<std::process::ChildStdout>,
-    stderr: std::process::ChildStderr,
+    stderr: Option<std::process::ChildStderr>,
 }
 
 /// Spawns `spec` suspended via [`std::process::Command`], assigns it to any
@@ -374,16 +374,25 @@ pub(crate) fn start(
         StdioMode::Piped => Stdio::piped(),
         StdioMode::Null => Stdio::null(),
     });
-    cmd.stderr(Stdio::piped());
+    cmd.stderr(match spec.stderr {
+        StdioMode::Piped => Stdio::piped(),
+        StdioMode::Null => Stdio::null(),
+    });
     cmd.creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
 
     let mut child = cmd.spawn()?;
     let pid = child.id();
     let parent_stdin = child.stdin.take();
     let parent_stdout = child.stdout.take();
-    let Some(parent_stderr) = child.stderr.take() else {
-        let _ = child.kill();
-        return Err(io::Error::other("spawned child missing piped stderr"));
+    let parent_stderr = match spec.stderr {
+        StdioMode::Piped => {
+            let Some(stderr) = child.stderr.take() else {
+                let _ = child.kill();
+                return Err(io::Error::other("spawned child missing piped stderr"));
+            };
+            Some(stderr)
+        }
+        StdioMode::Null => None,
     };
 
     // Transfer `hProcess` immediately into a pre-resume guard that terminates
@@ -490,7 +499,7 @@ pub(crate) fn register(raw: WindowsRawChild) -> io::Result<Spawned> {
         (|| -> io::Result<(Option<ChildStdin>, Option<ChildStdout>, Option<ChildStderr>)> {
             let stdin = stdin.map(ChildStdin::from_std).transpose()?;
             let stdout = stdout.map(ChildStdout::from_std).transpose()?;
-            let stderr = Some(ChildStderr::from_std(stderr)?);
+            let stderr = stderr.map(ChildStderr::from_std).transpose()?;
             Ok((stdin, stdout, stderr))
         })();
 
