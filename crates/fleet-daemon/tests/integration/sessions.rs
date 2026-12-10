@@ -3886,6 +3886,7 @@ struct Probe {
     dispatch_entry: std::sync::Mutex<Option<Arc<Gate>>>,
     hang_start_turn: std::sync::atomic::AtomicBool,
     ambiguous_start: std::sync::atomic::AtomicBool,
+    proven_start_timeout: std::sync::atomic::AtomicBool,
     definite_start_refusal: std::sync::atomic::AtomicBool,
     startup_effort_refusal: bool,
     unconfirmed_native_end: std::sync::atomic::AtomicBool,
@@ -4462,6 +4463,11 @@ impl HarnessSession for ProbeSession {
         }
         if self.probe.ambiguous_start.load(Ordering::Relaxed) {
             return Err(HarnessError::Timeout("synthetic start reply"));
+        }
+        if self.probe.proven_start_timeout.load(Ordering::Relaxed) {
+            return Err(HarnessError::not_dispatched(HarnessError::Timeout(
+                "synthetic start reply",
+            )));
         }
         if let Some(input_tokens) = self.fork_input {
             self.probe
@@ -5694,12 +5700,12 @@ async fn local_end_refuses_waiting_input_once() {
 }
 
 #[tokio::test]
-async fn held_start_timeout_refuses_dependent_input() {
+async fn held_acp_timeout_with_unconfirmed_enqueue_stays_unknown() {
     let (rig, probe, session, predecessor) = hold_rig().await;
     let mut events = rig.subscribe();
     let first = hold_turn(&rig, session, TurnInput::text("first")).await;
     let second = hold_turn(&rig, session, TurnInput::text("second")).await;
-    probe.ambiguous_start.store(true, Ordering::Relaxed);
+    probe.proven_start_timeout.store(true, Ordering::Relaxed);
     hold_end(&probe, session, predecessor, TurnOutcome::Completed).await;
     for turn in [first, second] {
         assert_eq!(
@@ -5707,6 +5713,32 @@ async fn held_start_timeout_refuses_dependent_input() {
             "The next turn did not start. Fleet did not send the message."
         );
     }
+    assert_eq!(probe.starts.load(Ordering::Relaxed), 2);
+    assert_eq!(*probe.last_start.lock().unwrap(), Some(first));
+
+    let (rig, probe, session, predecessor) = hold_rig().await;
+    let mut events = rig.subscribe();
+    let first = hold_turn(&rig, session, TurnInput::text("first")).await;
+    let second = hold_turn(&rig, session, TurnInput::text("second")).await;
+    probe.ambiguous_start.store(true, Ordering::Relaxed);
+    hold_end(&probe, session, predecessor, TurnOutcome::Completed).await;
+    let not_sent = tokio::time::timeout(WAIT, async {
+        loop {
+            if let EventBody::Session { event, .. } = next_body(&mut events).await {
+                match event.kind {
+                    EventKind::Notice { notice } if notice.code == "delivery_unknown" => break false,
+                    EventKind::ItemUpserted { item } if item.turn == Some(first)
+                        && matches!(&item.body, ItemBody::Notice(notice) if notice.code == "held_turn_not_sent") => break true,
+                    _ => {}
+                }
+            }
+        }
+    }).await.unwrap();
+    assert!(!not_sent);
+    assert_eq!(
+        hold_notice(&mut events, second).await.message,
+        "The next turn did not start. Fleet did not send the message."
+    );
     assert_eq!(probe.starts.load(Ordering::Relaxed), 2);
     assert_eq!(*probe.last_start.lock().unwrap(), Some(first));
 }

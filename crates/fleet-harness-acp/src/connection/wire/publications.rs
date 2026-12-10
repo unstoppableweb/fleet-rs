@@ -12,17 +12,22 @@ use crate::guard::PromptKey;
 use crate::lifecycle::DispatchProof;
 use crate::pool::NativeClaim;
 use crate::router::CloseReservation;
+use crate::session::CheckedPrompt;
 
 const CANCEL_TICKET: &str = "fleet.cancelPublication";
 
 #[derive(Default)]
 pub(crate) struct Publications {
-    prompts: Mutex<HashMap<RawJsonRpcId, watch::Sender<bool>>>,
+    prompts: Mutex<HashMap<RawJsonRpcId, PromptPublication>>,
     cancels: Mutex<HashMap<u64, watch::Sender<bool>>>,
     controls: Mutex<ControlLedger>,
     next_cancel: AtomicU64,
     #[cfg(test)]
     pub(crate) cancel_gate: Mutex<Option<PublicationGate>>,
+    #[cfg(test)]
+    pub(crate) prompt_admission_gate: Mutex<Option<PublicationGate>>,
+    #[cfg(test)]
+    pub(crate) prompt_enqueue_gate: Mutex<Option<PublicationGate>>,
     #[cfg(test)]
     pub(crate) close_started: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     #[cfg(test)]
@@ -100,9 +105,12 @@ impl Drop for HandoffTicket<'_> {
 pub(crate) struct PromptTicket {
     owner: Arc<Publications>,
     id: RawJsonRpcId,
+    checked: bool,
     pub(crate) key: PromptKey,
     pub(crate) published: watch::Receiver<bool>,
 }
+
+struct PromptPublication(watch::Sender<bool>, Option<CheckedPrompt>);
 
 pub(crate) struct CancelTicket {
     owner: Arc<Publications>,
@@ -150,21 +158,42 @@ impl Publications {
         }
     }
 
-    pub(crate) fn track(self: &Arc<Self>, id: &RawJsonRpcId, key: PromptKey) -> PromptTicket {
-        let (acknowledge, published) = watch::channel(false);
-        self.prompts.lock().insert(id.clone(), acknowledge);
-        PromptTicket {
+    pub(crate) fn track(
+        self: &Arc<Self>,
+        id: &RawJsonRpcId,
+        key: PromptKey,
+        check: Option<CheckedPrompt>,
+    ) -> Option<PromptTicket> {
+        let mut prompts = self.prompts.lock();
+        let checked = check.is_some();
+        if checked && prompts.len() >= super::MAX_OUTBOUND_REQUESTS {
+            return None;
+        }
+        let (sender, published) = watch::channel(false);
+        prompts.insert(id.clone(), PromptPublication(sender, check));
+        Some(PromptTicket {
             owner: Arc::clone(self),
             id: id.clone(),
+            checked,
             key,
             published,
-        }
+        })
     }
 
     pub(crate) fn prompt_published(&self, id: &RawJsonRpcId) {
-        if let Some(acknowledge) = self.prompts.lock().remove(id) {
-            acknowledge.send_replace(true);
+        if let Some(PromptPublication(sender, _)) = self.prompts.lock().remove(id) {
+            sender.send_replace(true);
         }
+    }
+
+    pub(crate) fn take_checked(
+        &self,
+        id: &RawJsonRpcId,
+    ) -> Option<(watch::Sender<bool>, CheckedPrompt)> {
+        let mut prompts = self.prompts.lock();
+        prompts.get(id)?.1.as_ref()?;
+        let PromptPublication(sender, check) = prompts.remove(id)?;
+        Some((sender, check?))
     }
 
     pub(crate) fn track_cancel(
@@ -459,7 +488,9 @@ impl Publications {
 
 impl Drop for PromptTicket {
     fn drop(&mut self) {
-        self.owner.prompts.lock().remove(&self.id);
+        if !self.checked {
+            self.owner.prompts.lock().remove(&self.id);
+        }
     }
 }
 

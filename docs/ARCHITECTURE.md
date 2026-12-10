@@ -8795,10 +8795,7 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   deadline the handle closes the answer, so the task can no longer accept
   the steer, and reports a steer accepted just before as sent. A request
   whose wait is dropped is removed from the connection's pending table.
-  ACP: the handle checks, then
-  queues the turn to its actor and sends the prompt itself, so no event
-  flush comes between them (and the handle still never waits for the event
-  consumer). The fake checks before it marks itself busy. A refusal,
+  The fake checks before it marks itself busy. A refusal,
   `HarnessError::AuthorityChanged`, means that nothing was sent: the actor
   undoes the dispatch state and runs the last checks again and dispatches
   again, within the same recheck budget, so an unrelated lowering only
@@ -8809,12 +8806,12 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   reruns, so at most 4 guard runs per steer.
   **The commit point is the adapter's outbound byte queue.** An input is
   committed when the adapter puts its bytes on the queue to its agent's
-  writer: Claude's writer queue, or the Codex connection writer. For ACP
-  the commit point is the hand-off to the SDK's `send_request` (fleet does
-  not patch the SDK): the check comes right before that call, with no await
-  between them, and the SDK's outgoing and transport actors then queue the
-  request with no epoch. Writers never drop queued bytes. The residual:
-  bytes queued (or handed to the ACP SDK) before a lowering are still
+  writer: Claude's writer queue, or the Codex connection writer.
+  ACP checks authority and cancellation before adding a new turn prompt to the writer queue.
+  A successful enqueue confirms that the writer queue accepted the prompt.
+  A timeout alone leaves queue acceptance unknown.
+  Writers never drop queued bytes. The residual:
+  bytes queued before a lowering are still
   written when the writer is back-pressured (the agent does not read), so
   a floor lowered after the commit does not recall them. The epoch closes
   the window up to the commit only. A queued mail that is finally refused

@@ -400,6 +400,313 @@ async fn peer_message(agent: &mut Channel, method: &str) -> Value {
     message["id"].clone()
 }
 
+struct PromptPeer {
+    input: tokio::io::Lines<tokio::io::BufReader<tokio::io::DuplexStream>>,
+    output: tokio::io::DuplexStream,
+}
+
+impl PromptPeer {
+    async fn recv(&mut self) -> Value {
+        let line = tokio::time::timeout(STALL, self.input.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+
+    async fn send(&mut self, frame: Value) {
+        use tokio::io::AsyncWriteExt as _;
+        self.output
+            .write_all(format!("{frame}\n").as_bytes())
+            .await
+            .unwrap();
+    }
+
+    async fn drain(&mut self, session: &AcpSession) -> Vec<Value> {
+        session
+            .shared
+            .cx
+            .send_notification(CancelNotification::new(acp::SessionId::new(
+                "synthetic-agent",
+            )))
+            .unwrap();
+        let mut prompts = Vec::new();
+        loop {
+            let frame = self.recv().await;
+            if frame["method"] == "session/cancel"
+                && frame["params"]["sessionId"] == "synthetic-agent"
+            {
+                return prompts;
+            }
+            if frame["method"] == "session/prompt" {
+                prompts.push(frame["id"].clone());
+            }
+        }
+    }
+}
+
+async fn connect_prompt_peer(conn: Arc<Connection>) -> (Arc<Connection>, PromptPeer) {
+    use tokio::io::{AsyncBufReadExt as _, BufReader};
+
+    let (to_agent, peer_in) = tokio::io::duplex(4096);
+    let (from_agent, peer_out) = tokio::io::duplex(4096);
+    let (conn, serve) =
+        crate::connection::tests::serve_in_memory_on(conn, STALL, to_agent, from_agent);
+    tokio::spawn(serve);
+    let mut peer = PromptPeer {
+        input: BufReader::new(peer_in).lines(),
+        output: peer_out,
+    };
+    let init = peer.recv().await;
+    assert_eq!(init["method"], "initialize");
+    peer.send(json!({"jsonrpc":"2.0","id":init["id"],"result":{"protocolVersion":1}}))
+        .await;
+    (conn, peer)
+}
+
+async fn prompt_fixture() -> (Arc<AcpSession>, EventStream, PromptPeer) {
+    let (conn, peer) = connect_prompt_peer(Connection::in_memory(STALL)).await;
+    let up = conn.wait_ready().await.unwrap();
+    let (session, events) = attach(up.cx.clone(), Arc::clone(&conn), false);
+    session.shared.ready.store(true, Ordering::Release);
+    (session, events, peer)
+}
+
+fn hold_prompt(
+    session: &AcpSession,
+    admission: bool,
+) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+    let bridge = session.shared.conn.publications.as_ref().unwrap();
+    let (entered, wait) = oneshot::channel();
+    let (release, held) = oneshot::channel();
+    let gate = if admission {
+        &bridge.prompt_admission_gate
+    } else {
+        &bridge.prompt_enqueue_gate
+    };
+    *gate.lock() = Some((entered, held));
+    (wait, release)
+}
+
+async fn prompt_events(events: &mut EventStream, turn: TurnId, echo: ItemId) {
+    let mut started = false;
+    let mut settled = false;
+    loop {
+        match tokio::time::timeout(STALL, events.recv())
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            HarnessEvent::Event(EventKind::TurnStarted { turn: actual, .. }) => {
+                assert_eq!(actual, turn);
+                assert!(!started);
+                started = true;
+            }
+            HarnessEvent::InputSettled { echo: actual, .. } => {
+                assert_eq!(actual, echo);
+                assert!(!settled);
+                settled = true;
+            }
+            HarnessEvent::Event(EventKind::TurnEnded { turn: actual, .. }) => {
+                assert_eq!(actual, turn);
+                assert!(started && settled);
+                return;
+            }
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn checked_start_requires_current_authority() {
+    let (session, mut events, mut peer) = prompt_fixture().await;
+    let counter = Arc::new(AtomicU64::new(0));
+    let stale = AuthorityEpoch::now(Arc::clone(&counter));
+    counter.fetch_add(1, Ordering::SeqCst);
+    assert!(matches!(
+        session
+            .start_turn_checked(TurnId::new(), TurnInput::text("unused"), Some(stale))
+            .await,
+        Err(HarnessError::AuthorityChanged)
+    ));
+
+    let (entered, release) = hold_prompt(&session, false);
+    let mut start = Box::pin(session.start_turn_checked(
+        TurnId::new(),
+        TurnInput::text("unused"),
+        Some(AuthorityEpoch::now(Arc::clone(&counter))),
+    ));
+    let submitted = futures::poll!(&mut start);
+    tokio::time::timeout(STALL, entered).await.unwrap().unwrap();
+    counter.fetch_add(1, Ordering::SeqCst);
+    release.send(()).unwrap();
+    let ids = peer.drain(&session).await;
+    assert_eq!(ids.len(), 0);
+    assert!(submitted.is_pending());
+    assert!(matches!(start.await, Err(HarnessError::AuthorityChanged)));
+    assert!(events.try_recv().is_none());
+
+    let turn = TurnId::new();
+    let echo = ItemId::new();
+    let mut input = TurnInput::text("unused");
+    input.meta.set_echo(echo);
+    session
+        .start_turn_checked(turn, input, Some(AuthorityEpoch::now(counter)))
+        .await
+        .unwrap();
+    let ids = peer.drain(&session).await;
+    assert_eq!(ids.len(), 1);
+    peer.send(json!({"jsonrpc":"2.0","id":ids[0],"result":{"stopReason":"end_turn"}}))
+        .await;
+    prompt_events(&mut events, turn, echo).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn abandoned_checked_start_never_reaches_the_fifo() {
+    let (session, mut events, mut peer) = prompt_fixture().await;
+    let (entered, release) = hold_prompt(&session, false);
+    let mut start = Box::pin(session.start_turn(TurnId::new(), TurnInput::text("unused")));
+    let _ = futures::poll!(&mut start);
+    tokio::time::timeout(STALL, entered).await.unwrap().unwrap();
+    drop(start);
+    release.send(()).unwrap();
+    let ids = peer.drain(&session).await;
+    assert_eq!(ids.len(), 0);
+    let ledger = &session.shared.conn.prompts;
+    assert!(!ledger.pending(&session.shared.acp_id.0));
+    assert!(events.try_recv().is_none());
+
+    let turn = TurnId::new();
+    let echo = ItemId::new();
+    let mut input = TurnInput::text("unused");
+    input.meta.set_echo(echo);
+    session.start_turn(turn, input).await.unwrap();
+    let ids = peer.drain(&session).await;
+    assert_eq!(ids.len(), 1);
+    assert!(ledger.pending(&session.shared.acp_id.0));
+    peer.send(json!({"jsonrpc":"2.0","id":ids[0],"result":{"stopReason":"end_turn"}}))
+        .await;
+    prompt_events(&mut events, turn, echo).await;
+    assert!(!ledger.pending(&session.shared.acp_id.0));
+}
+
+#[tokio::test(start_paused = true)]
+async fn local_prompt_refusal_does_not_settle_input_or_end_the_turn() {
+    let (session, mut events, mut peer) = prompt_fixture().await;
+    let (entered, release) = hold_prompt(&session, true);
+    let mut input = TurnInput::text("unused");
+    input.meta.set_echo(ItemId::new());
+    let mut start = Box::pin(session.start_turn(TurnId::new(), input));
+    let submitted = futures::poll!(&mut start);
+    tokio::time::timeout(STALL, entered).await.unwrap().unwrap();
+    session
+        .shared
+        .conn
+        .permission_claims
+        .fill_outbound_for_test();
+    release.send(()).unwrap();
+    assert_eq!(peer.drain(&session).await.len(), 0);
+    let result = match submitted {
+        Poll::Ready(result) => result,
+        Poll::Pending => start.await,
+    };
+    assert!(matches!(result, Err(HarnessError::NotDispatched(_))));
+    assert!(
+        !session
+            .shared
+            .conn
+            .prompts
+            .pending(&session.shared.acp_id.0)
+    );
+    assert!(events.try_recv().is_none());
+
+    let (session, mut events, mut peer) = prompt_fixture().await;
+    let turn = TurnId::new();
+    let echo = ItemId::new();
+    let mut input = TurnInput::text("unused");
+    input.meta.set_echo(echo);
+    session.start_turn(turn, input).await.unwrap();
+    let ids = peer.drain(&session).await;
+    assert_eq!(ids.len(), 1);
+    peer.send(json!({"jsonrpc":"2.0","id":ids[0],"error":{"code":-32603,"message":"unused"}}))
+        .await;
+    prompt_events(&mut events, turn, echo).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn writer_refusal_clears_only_its_turn_model_registration() {
+    let mut agent = AcpAgentConfig::new("synthetic-agent", "unused");
+    agent.require_model = true;
+    let (conn, mut peer) =
+        connect_prompt_peer(Connection::in_memory_with_config(STALL, agent)).await;
+    let up = conn.wait_ready().await.unwrap();
+    let (session, _events) = attach(up.cx.clone(), conn, false);
+    session.shared.ready.store(true, Ordering::Release);
+    let choices = vec![
+        SessionConfigOption::select(
+            "model",
+            "model",
+            "unused",
+            vec![acp::SessionConfigSelectOption::new("unused", "unused")],
+        )
+        .category(SessionConfigOptionCategory::Model),
+    ];
+    {
+        let mut options = session.shared.options.lock();
+        options.want_model = Some("unused".into());
+        options.replied.clone_from(&choices);
+    }
+    let other_turn = TurnId::new();
+    let registrations = Mutex::new(HashSet::from([other_turn]));
+    let counter = Arc::new(AtomicU64::new(0));
+    for refuse in [true, false] {
+        let turn = TurnId::new();
+        let hook = |event: TurnModelEvent<'_>| {
+            match event {
+                TurnModelEvent::Confirmed(model) => {
+                    assert_eq!(model, Some("unused"));
+                    registrations.lock().insert(turn);
+                }
+                TurnModelEvent::DispatchFailed => {
+                    registrations.lock().remove(&turn);
+                }
+            }
+            None
+        };
+        let (entered, release) = hold_prompt(&session, false);
+        let start = session.start_turn_with_model(
+            turn,
+            TurnInput::text("unused"),
+            Some(AuthorityEpoch::now(Arc::clone(&counter))),
+            Some(&hook),
+        );
+        let confirm = async {
+            let setting = peer.recv().await;
+            assert_eq!(setting["method"], "session/set_config_option");
+            peer.send(
+                json!({"jsonrpc":"2.0","id":setting["id"],"result":{"configOptions":choices}}),
+            )
+            .await;
+            tokio::time::timeout(STALL, entered).await.unwrap().unwrap();
+            assert!(registrations.lock().contains(&turn));
+            if refuse {
+                counter.fetch_add(1, Ordering::SeqCst);
+            }
+            release.send(()).unwrap();
+        };
+        let (result, ()) = tokio::join!(start, confirm);
+        let mut expected = HashSet::from([other_turn]);
+        if refuse {
+            assert!(matches!(result, Err(HarnessError::AuthorityChanged)));
+        } else {
+            result.unwrap();
+            expected.insert(turn);
+        }
+        assert_eq!(*registrations.lock(), expected);
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn rejected_compaction_releases_the_idle_route_before_waking_the_caller() {
     use std::task::{Context, Wake, Waker};
@@ -473,51 +780,42 @@ async fn rejected_compaction_releases_the_idle_route_before_waking_the_caller() 
 async fn idle_init_bookkeeping_does_not_displace_a_shared_open() {
     use std::task::{Context, Waker};
 
-    let (client, peer) = Channel::duplex();
-    Client
-        .v1()
-        .connect_with(client, async move |cx| {
-            let conn = Connection::in_memory_pooled(STALL);
-            let pool = crate::pool::Pool::with_test_connection(Arc::clone(&conn));
-            let (session, _events) = attach(cx, Arc::clone(&conn), false);
-            assert!(!conn.router.eligible(true));
-            assert!(matches!(
-                conn.router.begin_new(Instant::now() + STALL, None).await,
-                Err(HarnessError::Busy)
-            ));
-            session.shared.ready.store(true, Ordering::Release);
-            {
-                let mut turns = session.shared.turns.lock();
-                turns.opening = false;
-                assert!(turns.active.is_none());
+    let (conn, _peer) = connect_prompt_peer(Connection::in_memory_pooled(STALL)).await;
+    let up = conn.wait_ready().await.unwrap();
+    let pool = crate::pool::Pool::with_test_connection(Arc::clone(&conn));
+    let (session, _events) = attach(up.cx.clone(), Arc::clone(&conn), false);
+    assert!(!conn.router.eligible(true));
+    assert!(matches!(
+        conn.router.begin_new(Instant::now() + STALL, None).await,
+        Err(HarnessError::Busy)
+    ));
+    session.shared.ready.store(true, Ordering::Release);
+    {
+        let mut turns = session.shared.turns.lock();
+        turns.opening = false;
+        assert!(turns.active.is_none());
 
-                let mut placement =
-                    std::pin::pin!(test_slot(&pool, &conn, PermissionMode::Ask, None));
-                let mut context = Context::from_waker(Waker::noop());
-                let Poll::Ready(Ok(slot)) = placement.as_mut().poll(&mut context) else {
-                    panic!("idle initialization displaced the shared open");
-                };
-                assert!(Arc::ptr_eq(slot.connection(), &conn));
-                let mut admission =
-                    std::pin::pin!(conn.router.begin_new(Instant::now() + STALL, None));
-                assert!(matches!(
-                    admission.as_mut().poll(&mut context),
-                    Poll::Ready(Ok(_))
-                ));
-            }
-            session
-                .start_turn(TurnId::new(), TurnInput::text("ping"))
-                .await
-                .unwrap();
-            assert!(!conn.router.eligible(true));
-            assert!(matches!(
-                conn.router.begin_new(Instant::now() + STALL, None).await,
-                Err(HarnessError::Busy)
-            ));
-            Ok(peer)
-        })
+        let mut placement = std::pin::pin!(test_slot(&pool, &conn, PermissionMode::Ask, None));
+        let mut context = Context::from_waker(Waker::noop());
+        let Poll::Ready(Ok(slot)) = placement.as_mut().poll(&mut context) else {
+            panic!("idle initialization displaced the shared open");
+        };
+        assert!(Arc::ptr_eq(slot.connection(), &conn));
+        let mut admission = std::pin::pin!(conn.router.begin_new(Instant::now() + STALL, None));
+        assert!(matches!(
+            admission.as_mut().poll(&mut context),
+            Poll::Ready(Ok(_))
+        ));
+    }
+    session
+        .start_turn(TurnId::new(), TurnInput::text("ping"))
         .await
         .unwrap();
+    assert!(!conn.router.eligible(true));
+    assert!(matches!(
+        conn.router.begin_new(Instant::now() + STALL, None).await,
+        Err(HarnessError::Busy)
+    ));
 }
 
 #[tokio::test(start_paused = true)]

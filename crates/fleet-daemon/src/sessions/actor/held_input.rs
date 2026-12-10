@@ -133,7 +133,7 @@ impl Actor {
         self.held_input = (!queue.entries.is_empty()).then_some(queue);
         self.held_start = Some((entry.charge, entry.applied));
         let usage = self.env.usage_mark(self.id);
-        let _ = self
+        let result = self
             .send_turn(
                 turn,
                 entry.input,
@@ -150,8 +150,10 @@ impl Actor {
             .await;
         if self.held_start.take().is_some() {
             self.finish_held_input(false, Some(turn)).await;
-        } else {
+        } else if result.is_ok() || self.accepted_start == Some((turn, true)) {
             self.env.supersede_usage_resume(self.id, usage).await;
+        } else {
+            self.finish_held_input(false, None).await;
         }
     }
 

@@ -4667,6 +4667,7 @@ impl Actor {
             };
             let pending = matches!(&self.pending_turn, Some((t, _)) if *t == turn);
             let held = self.held_start.is_some();
+            let held_acp = held && self.live.row.lock().harness.kind == HarnessKind::Acp;
             let outcome = match error {
                 HarnessError::Busy
                 | HarnessError::Unsupported(_)
@@ -4676,9 +4677,10 @@ impl Actor {
                 | HarnessError::Unavailable(_)
                 | HarnessError::LaunchCancelled
                 | HarnessError::AuthorityChanged => StartOutcome::Refused,
-                _ if held => StartOutcome::Refused,
+                _ if held && !held_acp => StartOutcome::Refused,
                 _ => StartOutcome::Ambiguous,
             };
+            let held_unknown = held_acp && outcome == StartOutcome::Ambiguous;
             let uncharged_unknown = !held
                 && pending
                 && owner.map_or(!delegated, |owner| owner.key.reservation.is_none())
@@ -4692,8 +4694,11 @@ impl Actor {
             } else {
                 broker_delivery::DispatchVerdict::Unknown
             };
+            if held_unknown {
+                self.held_start.take();
+            }
             self.record_owned_dispatch(turn, verdict).await?;
-            if uncharged_unknown {
+            if uncharged_unknown || held_unknown {
                 self.emitter.emit(EventKind::Notice {
                     notice: Notice {
                         severity: Severity::Warning,
@@ -4703,7 +4708,9 @@ impl Actor {
                         compaction: None,
                     },
                 });
-                self.restore_failed_start();
+                if uncharged_unknown {
+                    self.restore_failed_start();
+                }
                 return Err(StartFailed {
                     error: error.into(),
                     outcome,
@@ -4816,7 +4823,7 @@ impl Actor {
             }
             return Err(StartFailed {
                 error: if matches!(error, HarnessError::AuthorityChanged) {
-                    CallError::Rejected(authority_unsettled())
+                    CallError::Rejected(authority_unsettled().not_sent())
                 } else {
                     error.into()
                 },
