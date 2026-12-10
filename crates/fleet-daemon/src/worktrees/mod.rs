@@ -749,6 +749,14 @@ impl WorktreeService {
         receiver: Option<WorktreeId>,
         canonical_cwd: &std::path::Path,
     ) -> ServiceResult<Option<std::path::PathBuf>> {
+        #[cfg(windows)]
+        let path_buf = fleet_core::win_fs::strip_verbatim_prefix(path);
+        #[cfg(windows)]
+        let path = path_buf.as_path();
+        #[cfg(windows)]
+        let cwd_buf = fleet_core::win_fs::strip_verbatim_prefix(canonical_cwd);
+        #[cfg(windows)]
+        let canonical_cwd = cwd_buf.as_path();
         let index = self.inner.state.read();
         let receiver = receiver.or_else(|| {
             canonical_cwd
@@ -780,6 +788,13 @@ impl WorktreeService {
         cwd: &std::path::Path,
     ) -> ServiceResult<Option<WorktreeLease>> {
         let root = &self.inner.owned_root;
+        #[cfg(windows)]
+        let Some(relative_buf) = fleet_core::win_fs::strip_prefix_ci(cwd, root) else {
+            return Ok(None);
+        };
+        #[cfg(windows)]
+        let relative = relative_buf.as_path();
+        #[cfg(not(windows))]
         let Ok(relative) = cwd.strip_prefix(root) else {
             return Ok(None);
         };

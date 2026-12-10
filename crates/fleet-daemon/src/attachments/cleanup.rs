@@ -68,11 +68,15 @@ impl Folder {
 
     pub(super) fn stop(&self) -> io::Result<()> {
         self.verify()?;
-        self.clear_staged(|| self.verify())
+        self.clear_staged_dir(self.staged.as_ref(), || self.verify())
     }
 
-    fn clear_staged(&self, bound: impl Fn() -> io::Result<()>) -> io::Result<()> {
-        let Some(staged) = &self.staged else {
+    fn clear_staged_dir(
+        &self,
+        staged: Option<&Directory>,
+        bound: impl Fn() -> io::Result<()>,
+    ) -> io::Result<()> {
+        let Some(staged) = staged else {
             return Ok(());
         };
         self.dir.verify_child(STAGED.as_ref(), staged)?;
@@ -89,23 +93,59 @@ impl Folder {
         )
     }
 
-    pub(super) fn discard(&self) -> io::Result<()> {
+    pub(super) fn discard(self) -> io::Result<()> {
         self.verify()?;
-        self.root.dir.claim_in(
-            self.name.as_ref(),
-            &self.dir.fd,
-            self.root.dir.clone(),
+        #[cfg(windows)]
+        let Folder {
+            root,
+            name,
+            dir,
+            staged,
+        } = self;
+        #[cfg(windows)]
+        let had_staged = staged.is_some();
+        #[cfg(windows)]
+        drop(staged);
+        #[cfg(windows)]
+        let this = Folder {
+            root,
+            name,
+            dir,
+            staged: None,
+        };
+        #[cfg(not(windows))]
+        let this = self;
+        this.root.dir.claim_in(
+            this.name.as_ref(),
+            &this.dir.fd,
+            this.root.dir.clone(),
             |claim| {
-                let bound = || self.root.verify();
+                let bound = || this.root.verify();
                 bound()?;
-                self.clear_staged(bound).or_else(keep_nonempty)?;
-                if let Some(operations) = optional_directory(&self.dir, ".operations")? {
-                    self.dir.verify_child(".operations".as_ref(), &operations)?;
-                    self.dir
+                #[cfg(windows)]
+                {
+                    let staged = if had_staged {
+                        optional_directory(&this.dir, STAGED)?
+                    } else {
+                        None
+                    };
+                    let cleared = this
+                        .clear_staged_dir(staged.as_ref(), bound)
+                        .or_else(keep_nonempty);
+                    // Drop any child directory handle before `claim.dispose` moves `this.dir`.
+                    drop(staged);
+                    cleared?;
+                }
+                #[cfg(not(windows))]
+                this.clear_staged_dir(this.staged.as_ref(), bound)
+                    .or_else(keep_nonempty)?;
+                if let Some(operations) = optional_directory(&this.dir, ".operations")? {
+                    this.dir.verify_child(".operations".as_ref(), &operations)?;
+                    this.dir
                         .claim_in(
                             ".operations".as_ref(),
                             &operations.fd,
-                            self.root.dir.clone(),
+                            this.root.dir.clone(),
                             |empty| {
                                 bound()?;
                                 empty.dispose(&operations.fd)
@@ -113,9 +153,9 @@ impl Folder {
                         )
                         .or_else(keep_nonempty)?;
                 }
-                self.files(&self.dir, |_| Ok(true), bound)?;
+                this.files(&this.dir, |_| Ok(true), bound)?;
                 bound()?;
-                claim.dispose(&self.dir.fd)
+                claim.dispose(&this.dir.fd)
             },
         )
     }
@@ -178,5 +218,29 @@ fn optional_directory(dir: &Directory, name: &str) -> io::Result<Option<Director
         Ok(child) => Ok(Some(child)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_discard_closes_staged_handle_before_disposing_folder() {
+        let home = tempfile::tempdir().unwrap();
+        Directory::prepare_root(home.path()).unwrap();
+
+        let id = SessionId::new();
+        let folder_path = home.path().join("attachments").join(id.to_string());
+        let staged_path = folder_path.join(STAGED);
+        std::fs::create_dir_all(&staged_path).unwrap();
+        std::fs::write(staged_path.join("note.txt"), b"hello").unwrap();
+
+        let root = Arc::new(Root::open(home.path()).unwrap());
+        let folder = root.folder(id).unwrap();
+        assert!(folder.staged.is_some());
+
+        folder.discard().expect("discard closes staged handle");
+        assert!(!folder_path.exists());
     }
 }

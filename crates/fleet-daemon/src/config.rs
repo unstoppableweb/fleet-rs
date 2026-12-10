@@ -52,6 +52,8 @@ impl Paths {
     #[must_use]
     pub fn new(home: impl Into<PathBuf>) -> Self {
         let home = home.into();
+        #[cfg(windows)]
+        let home = fleet_core::win_fs::strip_verbatim_prefix(&home);
         let run_dir = home.join("run");
         #[cfg(windows)]
         let socket = crate::server::win_pipe::pipe_path_for_home(&home);
@@ -847,5 +849,13 @@ mod tests {
         assert_eq!(agent.send_message_interval, Duration::from_millis(100));
         assert_eq!(agent.notice_cap, Duration::from_mins(10));
         assert_eq!(agent.max_prompt_bytes, 1024 * 1024);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_paths_new_strips_verbatim_prefix() {
+        let paths = Paths::new(r"\\?\C:\Users\fleet\home");
+        assert_eq!(paths.home, PathBuf::from(r"C:\Users\fleet\home"));
+        assert_eq!(paths.db, PathBuf::from(r"C:\Users\fleet\home\fleet.db"));
     }
 }

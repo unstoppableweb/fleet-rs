@@ -258,15 +258,8 @@ impl Attachments {
         let home = self.home.clone();
         tokio::task::spawn_blocking(move || {
             let bind = |target: PathBuf| -> ServiceResult<Option<PathBuf>> {
-                let target = if target.is_absolute() {
-                    target
-                } else {
-                    let (_, scope) = receiver
-                        .as_ref()
-                        .filter(|(_, scope)| scope.cwd.is_absolute())
-                        .ok_or_else(refused_reference)?;
-                    scope.cwd.join(target)
-                };
+                let cwd = receiver.as_ref().map(|(_, scope)| scope.cwd.as_path());
+                let target = resolve_bind_target(target, cwd)?;
                 check_target(&target, &home, |real| match &receiver {
                     Some((index, scope)) => index.reference_checkout(real, scope.owner, &scope.cwd),
                     None => Ok(None),
@@ -288,18 +281,17 @@ impl Attachments {
                                         .filter(|name| !name.is_empty())
                             {
                                 name
-                            } else if let Some(name) = word.strip_prefix('@').filter(|name| {
-                                (name.starts_with(['/', '.']) && !name.contains(':'))
-                                    || (!name.is_empty()
-                                        && name.bytes().all(|byte| {
-                                            byte.is_ascii_alphanumeric() || b"._-".contains(&byte)
-                                        }))
-                            }) {
+                            } else if let Some(name) = word
+                                .strip_prefix('@')
+                                .filter(|name| is_text_file_mention(name))
+                            {
                                 name
                             } else {
                                 continue;
                             };
                             if let Some(path) = bind(name.into())? {
+                                #[cfg(windows)]
+                                let path = fleet_core::win_fs::strip_verbatim_prefix(&path);
                                 let path = path.to_str().ok_or_else(refused_reference)?;
                                 if compact && (path.chars().any(char::is_control) || path.trim_end() != path) {
                                     return Err(ServiceError::invalid("native compaction cannot represent the checked file location exactly; use a different file location"));
@@ -818,6 +810,48 @@ fn local_reference(block: &ContentBlock, claude_text: bool) -> Option<&str> {
     local.then_some(uri)
 }
 
+fn resolve_bind_target(target: PathBuf, cwd: Option<&Path>) -> ServiceResult<PathBuf> {
+    #[cfg(windows)]
+    if !target.is_absolute()
+        && matches!(
+            target.components().next(),
+            Some(std::path::Component::Prefix(_))
+        )
+    {
+        return Err(refused_reference());
+    }
+    if target.is_absolute() {
+        Ok(target)
+    } else {
+        let cwd = cwd
+            .filter(|cwd| cwd.is_absolute())
+            .ok_or_else(refused_reference)?;
+        Ok(cwd.join(target))
+    }
+}
+
+fn is_text_file_mention(name: &str) -> bool {
+    if (name.starts_with(['/', '.']) && !name.contains(':'))
+        || (!name.is_empty()
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte)))
+    {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        let bytes = name.as_bytes();
+        // Match absolute drive paths (`C:\...`, `C:/...`), drive-relative paths
+        // (`C:secret.txt`, `C:..\secret`), and backslash-prefixed paths (`\...`, `\\...`).
+        let is_drive = bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+        if is_drive || name.starts_with('\\') {
+            return true;
+        }
+    }
+    false
+}
+
 pub(crate) fn is_local_reference(block: &ContentBlock) -> bool {
     local_reference(block, true).is_some()
         || matches!(block, ContentBlock::Text { text } if text.contains('@') || text.contains("file://"))
@@ -1161,5 +1195,21 @@ mod tests {
         assert!(display_name("").is_err());
         assert!(display_name("a\nb").is_err());
         assert!(display_name(&"x".repeat(300)).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_drive_relative_mentions_are_detected_and_refused() {
+        assert!(is_text_file_mention("C:secret.txt"));
+        assert!(is_text_file_mention(r"C:..\secret"));
+        assert!(is_text_file_mention(r"C:\secret"));
+        assert!(is_text_file_mention(r"\\server\share\secret"));
+
+        let cwd = Path::new(r"C:\work\project");
+        for raw in ["C:secret.txt", r"C:..\secret"] {
+            let err = resolve_bind_target(PathBuf::from(raw), Some(cwd))
+                .expect_err("drive-relative path must be refused");
+            assert_eq!(err.code, fleet_protocol::error::ErrorCode::InvalidRequest);
+        }
     }
 }

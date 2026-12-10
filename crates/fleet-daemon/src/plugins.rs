@@ -1767,10 +1767,12 @@ async fn discard_dir(dir: PathBuf) {
 }
 
 fn join_subdir(base: Option<&str>, rel: &Path) -> String {
-    let rel = rel.to_string_lossy();
+    let rel = rel.to_string_lossy().into_owned();
+    #[cfg(windows)]
+    let rel = rel.replace('\\', "/");
     match base {
         Some(base) if !base.is_empty() => format!("{}/{rel}", base.trim_end_matches('/')),
-        _ => rel.into_owned(),
+        _ => rel,
     }
 }
 
@@ -1873,14 +1875,12 @@ impl MarketplaceSources {
 }
 
 fn skipped_candidate(dir: &Path, candidate: &Path, reason: String) -> SkippedPlugin {
-    SkippedPlugin {
-        path: candidate
-            .strip_prefix(dir)
-            .unwrap_or(candidate)
-            .to_string_lossy()
-            .into_owned(),
-        reason,
-    }
+    let rel = candidate.strip_prefix(dir).unwrap_or(candidate);
+    #[cfg(windows)]
+    let path = rel.to_string_lossy().replace('\\', "/");
+    #[cfg(not(windows))]
+    let path = rel.to_string_lossy().into_owned();
+    SkippedPlugin { path, reason }
 }
 
 /// A plugin directory read and parsed, not yet stored.
@@ -2617,5 +2617,22 @@ mod tests {
             Some(r#"{"plugins":[]}"#)
         );
         assert!(read_marketplace_json(opened_fifo.into()).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_marketplace_paths_use_forward_slashes() {
+        assert_eq!(
+            join_subdir(Some("plugins/"), Path::new(r"group\alpha")),
+            "plugins/group/alpha"
+        );
+        assert_eq!(join_subdir(None, Path::new(r"group\alpha")), "group/alpha");
+
+        let skipped = skipped_candidate(
+            Path::new(r"C:\market"),
+            Path::new(r"C:\market\plugins\broken"),
+            "bad manifest".to_owned(),
+        );
+        assert_eq!(skipped.path, "plugins/broken");
     }
 }

@@ -925,6 +925,8 @@ impl Env {
             }
         };
         let canonical = tokio::fs::canonicalize(cwd).await.map_err(check_error)?;
+        #[cfg(windows)]
+        let canonical = fleet_core::win_fs::strip_verbatim_prefix(&canonical);
         let metadata = tokio::fs::metadata(&canonical).await.map_err(check_error)?;
         if !metadata.is_dir() {
             if handoff {

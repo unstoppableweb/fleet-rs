@@ -63,6 +63,8 @@ pub(super) struct Probe {
 /// Reads a checkout without changing it: its canonical path and `origin`.
 pub(super) async fn probe(deps: &Deps, repo: &Path) -> Probe {
     let canonical = tokio::fs::canonicalize(repo).await.ok();
+    #[cfg(windows)]
+    let canonical = canonical.map(|p| fleet_core::win_fs::strip_verbatim_prefix(&p));
     let target = canonical.as_deref().unwrap_or(repo);
     // The config file answers almost always, at the cost of a few small reads;
     // `git config` (35-60 ms a process, per project) only for what it cannot

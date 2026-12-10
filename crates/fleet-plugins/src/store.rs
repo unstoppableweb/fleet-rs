@@ -256,7 +256,30 @@ impl PluginStore {
             });
         if stale {
             // Best effort: failing to refresh only makes gc more eager for this root.
+            #[cfg(not(windows))]
             let _ = File::open(root).and_then(|f| f.set_modified(SystemTime::now()));
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+                const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+                const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+                const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+                const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+                let _ = fs::OpenOptions::new()
+                    .access_mode(FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES)
+                    .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                    .open(root)
+                    .and_then(|f| {
+                        let meta = f.metadata()?;
+                        if meta.is_dir()
+                            && (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) == 0
+                        {
+                            f.set_modified(SystemTime::now())?;
+                        }
+                        Ok(())
+                    });
+            }
         }
     }
 
@@ -684,5 +707,53 @@ mod tests {
 
         assert_eq!(mode(&root), 0o555);
         discard_tree(&root);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod win_tests {
+    use fleet_test_tempdir as tempfile;
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    use super::*;
+
+    #[test]
+    fn windows_refresh_updates_real_directory_mtime() {
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("plugin-root");
+        fs::create_dir(&root).unwrap();
+
+        let old = SystemTime::now() - Duration::from_secs(120);
+        fs::OpenOptions::new()
+            .access_mode(FILE_WRITE_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(&root)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        assert!(
+            fs::metadata(&root)
+                .unwrap()
+                .modified()
+                .unwrap()
+                .elapsed()
+                .unwrap_or_default()
+                > TOUCH_GRANULARITY
+        );
+
+        PluginStore::refresh(&root);
+
+        assert!(
+            fs::metadata(&root)
+                .unwrap()
+                .modified()
+                .unwrap()
+                .elapsed()
+                .unwrap_or_default()
+                < TOUCH_GRANULARITY
+        );
     }
 }
