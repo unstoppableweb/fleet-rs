@@ -62,6 +62,7 @@ pub(crate) fn logs() -> &'static Logs {
 }
 
 mod auth;
+mod claude_managed;
 mod live_oauth;
 mod migrations;
 mod oauth_injection;

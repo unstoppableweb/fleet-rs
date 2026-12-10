@@ -13,6 +13,7 @@ use fleet_core::mcp_servers::{
     McpAuth, McpAuthState, McpSecretSlotId, McpServerConfig, McpServerEntry, McpServerName,
     McpServerTransport, SecretSlot,
 };
+use fleet_core::model::HarnessKind;
 use fleet_core::{McpSignInId, SessionId};
 use fleet_gateway::RouteHandle;
 use fleet_harness::endpoint::Secret;
@@ -29,6 +30,7 @@ use crate::secrets::{SecretError, SecretStore, vault::Vault};
 use crate::sessions::SessionManager;
 
 pub mod auth;
+pub(crate) mod stdio;
 
 type Locks = Arc<Mutex<HashMap<McpServerName, Weak<tokio::sync::Mutex<()>>>>>;
 
@@ -68,6 +70,8 @@ impl std::fmt::Debug for McpServerService {
 /// Managed MCP specs and revision inputs for a session fingerprint.
 #[derive(Debug, Default)]
 pub struct ManagedMcpSpecs {
+    pub(crate) env_names: Vec<String>,
+    pub(crate) stdio: Vec<McpServerSpec>,
     /// Resolved server specs safe to hand to a harness.
     pub specs: Vec<McpServerSpec>,
     /// Catalog revisions for selected, present servers.
@@ -285,7 +289,7 @@ impl McpServerService {
     /// revision inputs. An empty selection returns before reading either the
     /// catalog or the vault.
     pub async fn specs_for(&self, names: &[CompactString]) -> ServiceResult<ManagedMcpSpecs> {
-        self.specs_for_inner(names, None).await
+        self.specs_for_inner(names, None, false, false).await
     }
 
     /// Resolves selected entries for one session, registering OAuth routes on
@@ -296,20 +300,31 @@ impl McpServerService {
         session: SessionId,
         endpoints: &EndpointService,
         current_routes: &[McpSessionRoute],
+        harness: HarnessKind,
+        opening: bool,
     ) -> ServiceResult<ManagedMcpSpecs> {
-        self.specs_for_inner(names, Some((session, endpoints, current_routes)))
-            .await
+        self.specs_for_inner(
+            names,
+            Some((session, endpoints, current_routes)),
+            harness == HarnessKind::Claude,
+            opening,
+        )
+        .await
     }
 
     async fn specs_for_inner(
         &self,
         names: &[CompactString],
         route: Option<(SessionId, &EndpointService, &[McpSessionRoute])>,
+        claude: bool,
+        opening: bool,
     ) -> ServiceResult<ManagedMcpSpecs> {
         if names.is_empty() {
             return Ok(ManagedMcpSpecs::default());
         }
         let mut result = ManagedMcpSpecs {
+            env_names: Vec::new(),
+            stdio: Vec::new(),
             specs: Vec::with_capacity(names.len()),
             revisions: Vec::with_capacity(names.len()),
             auth_states: Vec::with_capacity(names.len()),
@@ -343,6 +358,41 @@ impl McpServerService {
                     .auth_sign_in_ids
                     .get_or_insert_with(Vec::new)
                     .push((name.clone(), sign_in_id));
+            }
+            if claude {
+                result
+                    .env_names
+                    .extend(
+                        entry
+                            .config
+                            .slots()
+                            .into_iter()
+                            .filter_map(|(_, slot)| match slot {
+                                SecretSlot::Ref(reference) => {
+                                    reference.0.strip_prefix("env:").map(str::to_owned)
+                                }
+                                _ => None,
+                            }),
+                    );
+                let message = match entry.config.transport {
+                    McpServerTransport::Http { .. } => {
+                        "Claude sessions do not use managed HTTP MCP servers."
+                    }
+                    McpServerTransport::Stdio { .. } => {
+                        if !opening {
+                            continue;
+                        }
+                        if name.as_str() != fleet_harness::tools::FLEET_MCP_SERVER_NAME
+                            && let Ok(spec) = self.spec_for(&entry, None, &mut Vec::new()).await
+                        {
+                            result.stdio.push(spec);
+                            continue;
+                        }
+                        fleet_harness::managed_mcp::MANAGED_STDIO_UNAVAILABLE
+                    }
+                };
+                result.notices.push(managed_skipped_notice(message.into()));
+                continue;
             }
             // Keep the selected config and its derived vault reads on the
             // same side of a stored-secret target change.
@@ -1012,10 +1062,14 @@ fn validate_config_for_write(config: &McpServerConfig) -> ServiceResult<()> {
     Ok(())
 }
 fn skipped_notice(name: &str, reason: &str) -> Notice {
+    managed_skipped_notice(format!("MCP server `{name}` was skipped because {reason}"))
+}
+
+fn managed_skipped_notice(message: String) -> Notice {
     Notice {
         severity: Severity::Warning,
         code: "mcp_server_skipped".into(),
-        message: format!("MCP server `{name}` was skipped because {reason}"),
+        message,
         limit: None,
         compaction: None,
     }
