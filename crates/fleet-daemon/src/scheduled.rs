@@ -405,7 +405,7 @@ impl Open {
     fn room_for(&self, session: SessionId, new: bool, added: usize) -> ServiceResult<()> {
         let full = |what: &str| {
             Err(ServiceError::exhausted(
-                format!("{what}; cancel some or wait for them to be sent"),
+                format!("{what}. Cancel a pending schedule or wait for a one-shot send to finish."),
                 60_000,
             ))
         };

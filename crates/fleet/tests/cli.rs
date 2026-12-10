@@ -8151,7 +8151,7 @@ fn scheduled_sends_round_trip_through_the_cli() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn scheduled_list_keeps_the_highest_revision_across_pages() {
+async fn scheduled_list_keeps_the_highest_revision_and_show_escapes_last_error() {
     use fleet_core::event::TurnInput;
     use fleet_core::{ScheduledSendId, SessionId};
     use fleet_protocol::{PageRequest, RequestBody};
@@ -8199,6 +8199,37 @@ async fn scheduled_list_keeps_the_highest_revision_across_pages() {
     assert_eq!(rows[1]["id"], json!(recurring));
     assert_eq!(rows[1]["revision"], 2);
     assert_eq!(rows[1]["due_at"], 30);
+
+    let message = "diagnostic\x1b[31m";
+    let mut failed = row(recurring, 30, 2);
+    failed["last_occurrence"] = json!({
+        "due_at": 10, "state": "failed", "error": {"code": "unavailable", "message": message},
+    });
+    let response = json!({"ok": {"type": "scheduled_send", "data": failed}});
+    let id = recurring.to_string();
+    for json_output in [false, true] {
+        let mut args = vec!["scheduled", "show", &id];
+        if json_output {
+            args.insert(0, "--json");
+        }
+        let output = Box::pin(run_scripted_cli(
+            &args,
+            [(
+                RequestBody::GetScheduledSend { id: recurring },
+                response.clone(),
+            )],
+        ))
+        .await;
+        assert!(output.status.success(), "{:?}", output.stderr);
+        if json_output {
+            let data: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(data["last_occurrence"]["error"]["message"], message);
+        } else {
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            assert!(!stdout.contains('\x1b'), "{stdout:?}");
+            assert!(stdout.contains("last error: diagnostic?[31m (unavailable)"));
+        }
+    }
 }
 
 #[test]

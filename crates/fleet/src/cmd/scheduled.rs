@@ -218,7 +218,8 @@ fn show(send: &ScheduledSend) -> std::io::Result<()> {
             when::local(last.due_at)
         ))?;
         if let Some(error) = &last.error {
-            line(&format!("last error: {} ({})", error.message, error.code))?;
+            let message = crate::render::terminal_safe(&error.message);
+            line(&format!("last error: {message} ({})", error.code))?;
         }
     }
     line(&format!("by:       {}", by(&send.created_by)))?;

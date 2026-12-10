@@ -881,8 +881,10 @@ the agent's open questions or plan. Attachments must be absolute paths of files 
 Fleet allows at most 100 open sends per session and 10 000 in all. Fleet refuses a send
 that would exceed either limit or the 64 MiB open-queue budget with
 `ResourceExhausted`.
-The budget includes text, attachment paths, and creator trees. Fleet reserves
-1,056 bytes per open recurring record for diagnostics as part of the budget.
+The budget includes text, attachment paths, and creator trees. A one-shot send
+frees capacity when it finishes. Cancelling a schedule also frees capacity.
+A recurring schedule keeps its slot and its 1,056-byte diagnostic reserve as
+part of the budget across occurrences until you cancel it or remove its target.
 `fleet_scheduled_update` (with `expected_revision` to refuse a stale edit) and
 `fleet_scheduled_cancel` work only on a `pending` send; otherwise they return `Conflict`.
 These tools take no `idempotency_key`: after an error with no answer, check

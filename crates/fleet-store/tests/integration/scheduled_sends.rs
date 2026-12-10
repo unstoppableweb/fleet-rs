@@ -148,6 +148,20 @@ async fn migration_keeps_recurring_receipts_open_and_unpruned() {
     let version_query = "SELECT user_version FROM pragma_user_version";
     let version: u32 = conn.query_row(version_query, [], |row| row.get(0)).unwrap();
     assert!(version >= 34, "migration 34 did not run (schema {version})");
+    let prune = include_str!("../../src/queries/prune_scheduled_sends.sql");
+    let mut explain = conn
+        .prepare(&format!("EXPLAIN QUERY PLAN {prune}"))
+        .unwrap();
+    let plan = explain
+        .query_map([2], |row| row.get::<_, String>(3))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert!(
+        plan.iter()
+            .any(|step| step.contains("scheduled_sends_final")),
+        "pruning did not use the final index: {plan:?}"
+    );
     let before_prune = ids(&store, ScheduledFilter::default()).await;
     assert!(before_prune.contains(&accepted.id));
     let startup = store.read(scheduled::open).await.unwrap();

@@ -1467,7 +1467,10 @@ daemon restart without a persisted counter or deleted-child records.
     with no turn.
     Fleet holds at most 100 open records per session and 10 000 in all.
     The 64 MiB open-queue budget includes text, attachment paths, and creator trees.
-    Fleet reserves 1,056 bytes per open recurring record for diagnostics as part of the budget.
+    A one-shot send frees capacity when it finishes. Cancelling a schedule also
+    frees capacity. A recurring schedule keeps its slot and its 1,056-byte
+    diagnostic reserve as part of the budget across occurrences until you cancel
+    it or remove its target.
     Shutdown waits (at most 10 s, `ScheduledSendService::drain`) for the
     sends being delivered or finalized to record their outcome before it flushes the
     store. A durable shutdown-before-dispatch verdict returns to `pending`;
