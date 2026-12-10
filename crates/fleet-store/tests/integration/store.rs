@@ -2747,9 +2747,15 @@ async fn a_long_held_reader_neither_fails_nor_stalls_the_writer() {
         reader_run.failures
     );
     assert_eq!(stats.failed_ops, 0);
+    // On Windows the default 15.6 ms timer tick limits `sleep(500us)` in
+    // `write_kv_for` to ~224 iterations over 3.5 s, whereas a writer stalled
+    // across both 1.5 s reader holds would complete at most ~32 writes in the
+    // 0.5 s unheld gaps; the control ratio and slowest-write assertions below
+    // continue to enforce the full non-stalling contract.
+    let min_writes: u32 = if cfg!(windows) { 80 } else { 200 };
     assert!(
-        reader_run.written > 200,
-        "the writer made progress: {} writes",
+        reader_run.written > min_writes,
+        "the writer made progress: {} writes (min > {min_writes})",
         reader_run.written
     );
     let control_equivalent = f64::from(control_run.written) * reader_run.elapsed.as_secs_f64()
