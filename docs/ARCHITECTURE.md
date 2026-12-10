@@ -1407,6 +1407,18 @@ daemon restart without a persisted counter or deleted-child records.
     | Antigravity unavailable at startup | A saved automatic usage-limit retry still matches its stop, but the harness is unavailable. Keep the session parked with the reason. Leave the retry out of the dispatch queue until the next start checks availability again. | `pending`, with no delivery attempt or turn ID. |
     | Antigravity launch refused | A scheduled send or retry needs to open Antigravity, but `delegates = false` requires a verified person to open the harness. | `failed` with `unauthorized` and the setting name; do not retry. |
 
+    A recurring client send keeps one `sch_` row and uses the same delivery checks
+    for each occurrence. `--every` and `every_s` set a fixed interval of 60 seconds
+    to 366 days. Clients require `scheduled_sends.recurring` before sending this
+    option. An absent interval keeps the one-shot behavior in the table.
+    Busy and known shutdown before dispatch keep the same occurrence pending.
+    A final outcome advances `due_at` to the first cadence instant after completion
+    or recovery. Missed intervals combine into one occurrence. The row keeps only
+    the latest occurrence outcome. A pending cancel stops future occurrences.
+    An accepted turn and the next pending revision commit in one transaction.
+    Recovery includes recurring `accepted_turn_pending` rows, which pruning keeps.
+    For an accepted send, Fleet retries the receipt write only. Fleet records the acceptance even if the turn is no longer recorded. Fleet skips replay when the outcome is unknown.
+
     The accepted-turn insert never overwrites an observed turn or recreates a
     retired turn, and supplies no native start or end proof. Acceptance-only rows
     are visible to receipt readers but do not count as history for cold resume
@@ -1453,9 +1465,12 @@ daemon restart without a persisted counter or deleted-child records.
     Only cancellation caused by daemon shutdown before dispatch (the next
     start sends it once) and that `Busy` put the record back to `pending`
     with no turn.
-    At most 100 open records per session, 10 000 in
-    all and 64 MiB of their text are held (`ResourceExhausted` beyond); the
-    whole records stay in memory, so that bound is the memory bound.
+    Fleet holds at most 100 open records per session and 10 000 in all.
+    The 64 MiB open-queue budget includes text, attachment paths, and creator trees.
+    A one-shot send frees capacity when it finishes. Cancelling a schedule also
+    frees capacity. A recurring schedule keeps its slot and its 1,056-byte
+    diagnostic reserve as part of the budget across occurrences until you cancel
+    it or remove its target.
     Shutdown waits (at most 10 s, `ScheduledSendService::drain`) for the
     sends being delivered or finalized to record their outcome before it flushes the
     store. A durable shutdown-before-dispatch verdict returns to `pending`;

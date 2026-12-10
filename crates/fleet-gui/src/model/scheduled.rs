@@ -45,7 +45,7 @@ impl ScheduledModel {
         self.by_session.clear();
         self.supported = sends.is_some();
         for send in sends.into_iter().flatten() {
-            self.insert(send);
+            self.merge_open(send);
         }
         self.answer();
         let seen: Vec<_> = self
@@ -88,6 +88,12 @@ impl ScheduledModel {
     }
 
     fn apply_one(&mut self, send: ScheduledSend) -> bool {
+        let changed = self.merge_open(send);
+        self.version += u64::from(changed);
+        changed
+    }
+
+    fn merge_open(&mut self, send: ScheduledSend) -> bool {
         if let Some(old) = self.by_id.get(&send.id)
             && old.revision > send.revision
         {
@@ -97,7 +103,6 @@ impl ScheduledModel {
         if !send.state.is_terminal() {
             self.insert(send);
         }
-        self.version += 1;
         true
     }
 

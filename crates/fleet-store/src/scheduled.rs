@@ -20,14 +20,15 @@ pub struct ScheduledFilter {
     pub states: Vec<ScheduledState>,
 }
 
-/// Pending and unresolved sending records, soonest due first. Known
-/// acceptance with a pending receipt is retained as history, not loaded.
+/// Pending and recoverable sending records, soonest due first. One-shot
+/// sends with known acceptance and a pending receipt stay in history.
 pub fn open(conn: &Connection) -> Result<Vec<ScheduledSend>> {
     query_rows(
         conn,
         "SELECT data FROM scheduled_sends INDEXED BY scheduled_sends_open \
          WHERE state IN ('pending', 'sending') \
-           AND (state <> 'sending' OR json_extract(data, '$.error.code') IS NOT 'accepted_turn_pending') \
+           AND (state <> 'sending' OR json_extract(data, '$.error.code') IS NOT 'accepted_turn_pending' \
+                OR json_extract(data, '$.every_s') IS NOT NULL) \
          ORDER BY due_at, id",
         Vec::new(),
         |row| json_col(row, 0),

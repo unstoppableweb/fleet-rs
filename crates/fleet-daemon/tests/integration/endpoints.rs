@@ -4378,6 +4378,7 @@ async fn agy_review_shutdown_during_cold_route_wait_keeps_scheduled_send_pending
             TurnInput::text("Keep this send pending"),
             options.clone(),
             fleet_core::Timestamp(fleet_core::Timestamp::now().as_millis() + 1_000),
+            None,
         )
         .await
         .unwrap();

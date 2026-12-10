@@ -533,7 +533,7 @@ exit code. Branch on `code` and `details.feature`, never on the message text.
 
 ## Scheduled sends
 
-`fleet session schedule <ses> (--at <time> | --in <duration>) [--attach PATH]
+`fleet session schedule <ses> (--at <time> | --in <duration>) [--every <duration>] [--attach PATH]
 [--if-state ...] [--steer] <text|->` stores a message for later. The daemon sends it at the
 due time through the same path as `fleet session send`: a parked session is resumed,
 `--if-state` and `--steer` are checked then, and attached files are read then.
@@ -541,11 +541,18 @@ due time through the same path as `fleet session send`: a parked session is resu
   RFC 3339 time. A local time the clock skips (spring forward) is refused; a repeated one
   (fall back) takes the earlier instant.
 - `--in` takes a number and `s`, `m`, `h` or `d` (`90s`, `15m`, `2h`, `1d`).
+- `--every` uses the same units. Set an interval from 60 seconds to 366 days.
+  `--at` or `--in` sets the first due time. For daily UTC, use a UTC `--at` and `--every 24h`.
 - At most 366 days ahead, at most 64 text blocks and 1 MiB of text. Attachments must be
   absolute paths of files on disk that exist; a folder or a pasted upload is refused
   (fleet removes uploads after a day).
-- At most 100 pending sends per session, 10 000 in all and 64 MiB of their text:
-  scheduling more is refused (`ResourceExhausted`) until some are sent or cancelled.
+- Fleet allows at most 100 open sends per session and 10 000 in all. The 64 MiB
+  open-queue budget includes text, attachment paths, and creator trees.
+  Fleet refuses a send that exceeds a limit with `ResourceExhausted`.
+  A one-shot send frees capacity when it finishes. Cancelling a schedule also
+  frees capacity. A recurring schedule keeps its slot and its 1,056-byte
+  diagnostic reserve as part of the budget across occurrences until you cancel
+  it or remove its target.
 
 Each send has an id (`sch_...`) and a state: `pending` (waiting), `sending` (being sent
 now), then `sent` (with its `turn`), `failed` (with `error.code`, for example
@@ -568,6 +575,13 @@ recording the receipt a finite number of times without sending again. This statu
 remain after the retries stop or after a restart. Do not schedule a replacement for an
 accepted send. `failed` means delivery did not happen. A scheduled message is not your live reply: it does not answer the
 agent's open questions or plan.
+
+One recurring send keeps the same ID. Fleet combines missed intervals into one send.
+The next due time follows the fixed interval. Changing the due time of a pending schedule resets the cadence.
+A refusal consumes an occurrence.
+List and show report the interval, next due time, and latest outcome. The receipt retry
+limit described above applies only to one-shot sends. Fleet does not replay an accepted
+or uncertain occurrence. Cancel while the send is pending to stop future occurrences.
 
 An agent can update only the sends it scheduled itself (from the same agent process), and
 cancel those its session tree scheduled; the person can change any. A send

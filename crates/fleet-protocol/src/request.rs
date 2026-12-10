@@ -1657,6 +1657,9 @@ pub enum RequestBody {
         options: SendOptions,
         /// When to send it.
         due_at: fleet_core::Timestamp,
+        /// Repeat at this fixed interval in seconds.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        every_s: Option<u64>,
     },
     /// Scheduled sends, soonest due first. Answered with `ScheduledSends`.
     /// Manifest-gated.
