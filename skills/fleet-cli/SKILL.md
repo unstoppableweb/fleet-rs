@@ -876,8 +876,9 @@ fleet session new --harness claude --worktree app/fix-x \
   ready. A parked session started by `--cwd` refuses to resume once a later task reused or
   recreated its checkout: start a new session there instead.
   `--speed normal|fast|ultrafast` selects Codex inference speed (default normal).
-  In a Unix Codex session, use `apply_patch "$patch"`. If your login profile resets PATH,
-  use `codex --codex-run-as-apply-patch "$patch"` with the session's Codex binary.
+  In a Unix Codex session, use `apply_patch "$patch"`.
+  If `apply_patch` is unavailable, run `"/absolute/path/to/selected/codex" --codex-run-as-apply-patch "$patch"`.
+  Replace the example path with the absolute path of the Codex binary Fleet selected for the session.
   `--model`, `--effort` default to the harness's own; `fleet harnesses` lists valid values.
   With `--harness acp --agent antigravity`, standalone creation accepts `--effort`
   for the built-in preset before Fleet learns the route's model levels.

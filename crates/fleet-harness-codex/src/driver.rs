@@ -95,7 +95,7 @@ pub enum ToolInjection {
 pub struct CodexConfig {
     /// The `codex` executable.
     pub binary: PathBuf,
-    /// Directory of the Fleet shell shim, when installed.
+    /// Directory for Fleet shell shims, if enabled.
     #[cfg(unix)]
     pub patch_bin: Option<PathBuf>,
     /// Extra `-c key=value` overrides for every process (values are TOML
@@ -1264,18 +1264,18 @@ pub(crate) fn plan_open(cfg: &CodexConfig, spec: &SessionSpec) -> Result<OpenPla
     let profile = cfg.app_server_profile(mode, overrides, env, scope);
     #[cfg(unix)]
     let profile = {
-        use std::ffi::OsString;
+        use std::ffi::{OsStr, OsString};
         use std::{env, fs::Metadata, os::unix::fs::MetadataExt as _, path::Path};
-        const PATCH_BINARY: &str = "shell_environment_policy.set.FLEET_CODEX_PATCH_BINARY";
         let mut profile = profile;
         if let Some(dir) = &cfg.patch_bin {
+            const PATH_KEY: &str = "shell_environment_policy.set.PATH";
             let path = profile.env().iter().find(|(name, _)| name == "PATH");
             let inherited = || env::var_os("PATH");
             let path = path.map_or_else(inherited, |(_, path)| path.as_ref().map(Into::into));
             let path = path.unwrap_or_else(|| "/usr/bin:/bin".into());
             let name = Path::new(profile.binary());
             let bare = name.file_name() == Some(name.as_os_str());
-            let empty = std::ffi::OsStr::new("");
+            let empty = OsStr::new("");
             let search = if bare { path.as_os_str() } else { empty };
             let display = name.display();
             let missing = || HarnessError::Unavailable(format!("cannot execute Codex: {display}"));
@@ -1284,12 +1284,24 @@ pub(crate) fn plan_open(cfg: &CodexConfig, spec: &SessionSpec) -> Result<OpenPla
             let file = files.find(|file| file.metadata().is_ok_and(executable));
             let binary = std::path::absolute(file.ok_or_else(missing)?).map_err(|_| missing())?;
             let target = binary.to_str().ok_or_else(missing)?;
-            let entries = std::iter::once(dir.clone()).chain(env::split_paths(&path));
-            let Ok(Ok(path)) = env::join_paths(entries).map(OsString::into_string) else {
+            let shim = publish_patch_shim(dir, target)?;
+            let shell_path = config
+                .0
+                .get(PATH_KEY)
+                .or_else(|| config.0.get("shell_environment_policy.set")?.get("PATH"))
+                .or_else(|| {
+                    config
+                        .0
+                        .get("shell_environment_policy")?
+                        .pointer("/set/PATH")
+                })
+                .and_then(Value::as_str)
+                .map_or(path.as_os_str(), OsStr::new);
+            let entries = std::iter::once(shim).chain(env::split_paths(shell_path));
+            let Ok(Ok(shell_path)) = env::join_paths(entries).map(OsString::into_string) else {
                 return Err(HarnessError::Unavailable("invalid Codex shell PATH".into()));
             };
-            config.set(PATCH_BINARY, target);
-            config.set("shell_environment_policy.set.PATH", path);
+            config.set(PATH_KEY, shell_path);
             profile.binary = binary.into_os_string();
         }
         profile
@@ -1311,6 +1323,23 @@ pub(crate) fn plan_open(cfg: &CodexConfig, spec: &SessionSpec) -> Result<OpenPla
         plugin_roots,
         native_extra,
     })
+}
+
+#[cfg(unix)]
+fn publish_patch_shim(root: &std::path::Path, target: &str) -> Result<PathBuf, HarnessError> {
+    use sha2::{Digest as _, Sha256};
+    use std::{fs, io::Write as _, os::unix::fs::PermissionsExt as _};
+    let quoted = target.replace('\'', "'\\''");
+    let script = format!("#!/bin/sh\nexec '{quoted}' --codex-run-as-apply-patch \"$@\"\n");
+    let dir = root.join(data_encoding::HEXLOWER.encode(&Sha256::digest(script.as_bytes())));
+    fs::create_dir_all(&dir)?;
+    let mut file = shim_tempfile::NamedTempFile::new_in(&dir)?;
+    file.write_all(script.as_bytes())?;
+    file.as_file()
+        .set_permissions(fs::Permissions::from_mode(0o700))?;
+    file.persist(dir.join("apply_patch"))
+        .map_err(|err| err.error)?;
+    Ok(dir)
 }
 
 fn discovery_profile(
