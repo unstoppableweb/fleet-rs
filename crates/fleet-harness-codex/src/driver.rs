@@ -1346,7 +1346,13 @@ fn publish_patch_shim(root: &std::path::Path, target: &str) -> Result<PathBuf, H
     let script = format!("#!/bin/sh\nexec '{quoted}' --codex-run-as-apply-patch \"$@\"\n");
     let dir = root.join(data_encoding::HEXLOWER.encode(&Sha256::digest(script.as_bytes())));
     let destination = dir.join("apply_patch");
-    DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
+    for path in [root, &dir] {
+        DirBuilder::new().recursive(true).mode(0o700).create(path)?;
+        if !fs::symlink_metadata(path)?.is_dir() {
+            let message = format!("Not a real Codex shim directory: {}", path.display());
+            return Err(HarnessError::Unavailable(message));
+        }
+    }
     fs::set_permissions(root, fs::Permissions::from_mode(0o700))?;
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
     if fs::symlink_metadata(&destination)

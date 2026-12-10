@@ -141,6 +141,22 @@ mod patch_shim {
         publish_patch_shim(&root, target).unwrap();
         assert_eq!(shim.metadata().unwrap().mode() & 0o777, 0o700);
     }
+
+    #[test]
+    fn patch_shim_refuses_symlinked_target_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("codex-bin");
+        let target = "/bin/sh";
+        let dir = publish_patch_shim(&root, target).unwrap();
+        let outside = temp.path().join("outside");
+        fs::rename(&dir, &outside).unwrap();
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink(&outside, &dir).unwrap();
+
+        let result = publish_patch_shim(&root, target);
+        assert_eq!(outside.metadata().unwrap().mode() & 0o7777, 0o755);
+        assert!(result.is_err(), "the shim accepted a symlinked directory");
+    }
 }
 
 fn endpoint(base_url: &str, secret: &str) -> ResolvedEndpoint {
