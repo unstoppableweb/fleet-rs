@@ -1638,6 +1638,22 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
         };
         let interrupted = self.shared.turn.lock().interrupting;
         let outcome = normalize::outcome_of(&parsed, interrupted);
+        if matches!(outcome, TurnOutcome::Failed { .. }) {
+            let code = match parsed.api_error_status.as_ref().and_then(Value::as_u64) {
+                Some(400) => "claude_http_400",
+                Some(401) => "claude_http_401",
+                Some(403) => "claude_http_403",
+                Some(429) => "claude_http_429",
+                Some(500..=599) => "claude_http_5xx",
+                _ => match parsed.terminal_reason.as_deref() {
+                    Some("api_error") => "claude_api_error",
+                    Some("model_error") => "claude_model_error",
+                    _ => "claude_result_failed",
+                },
+            };
+            self.emit(notice(Severity::Debug, code, "Claude turn failed."))
+                .await;
+        }
         // A turn a usage or rate limit stopped says so the way a rejected
         // `rate_limit_event` does, once, before it ends.
         if matches!(outcome, TurnOutcome::Failed { .. })

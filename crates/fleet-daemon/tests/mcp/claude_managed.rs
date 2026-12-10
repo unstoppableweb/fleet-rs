@@ -462,13 +462,26 @@ async fn claude_managed_http_stays_unavailable() {
 }
 
 #[cfg(feature = "live")]
+fn native_signed_in(stdout: &[u8]) -> bool {
+    serde_json::from_slice::<Value>(stdout).is_ok_and(|status| status["authMethod"] == "claude.ai")
+}
+
+#[cfg(feature = "live")]
+#[test]
+fn native_sign_in_requires_claude_account() {
+    assert!(native_signed_in(br#"{"authMethod":"claude.ai"}"#));
+    assert!(!native_signed_in(br#"{"authMethod":"api_key"}"#));
+    assert!(!native_signed_in(b"not JSON"));
+}
+
+#[cfg(feature = "live")]
 #[tokio::test]
 #[ignore = "Runs Claude only when FLEET_LIVE_TESTS=1."]
 async fn claude_runs_managed_stdio_with_scoped_environment() {
-    use fleet_core::event::{ApprovalSubject, Decision, DecisionEffect, ItemBody};
+    use fleet_core::event::{ApprovalSubject, Decision, DecisionEffect, ItemBody, TurnOutcome};
     const BASH: &str = r#"printf 'present=%d\n' "0${CLAUDE_FLEET_TEST_MCP_SOURCE+1}""#;
 
-    if std::env::var("FLEET_LIVE_TESTS").as_deref() != Ok("1") {
+    if std::env::var_os("CI").is_some() || std::env::var("FLEET_LIVE_TESTS").as_deref() != Ok("1") {
         return;
     }
     if !with_source(
@@ -477,6 +490,21 @@ async fn claude_runs_managed_stdio_with_scoped_environment() {
     ) {
         return;
     }
+    let native_sign_in = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        tokio::process::Command::new("claude")
+            .args(["auth", "status"])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .is_some_and(|output| output.status.success() && native_signed_in(&output.stdout));
+    eprintln!("native_sign_in={native_sign_in}");
+    assert!(native_sign_in);
     let rig = Rig::new(true).await;
     rig.stdio("stdio", true).await;
     let mut sub = rig
@@ -495,6 +523,7 @@ async fn claude_runs_managed_stdio_with_scoped_environment() {
         .await
         .unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(240), async {
+        let mut failure_code = "unclassified".into();
         loop {
             let Delivery::Event(entry) = sub.next().await.unwrap() else { continue };
             let EventBody::Session { event, .. } = &*entry.body else { continue };
@@ -510,7 +539,19 @@ async fn claude_runs_managed_stdio_with_scoped_environment() {
                         option: option.id.clone(), effect, message: None,
                     }).await.unwrap();
                 }
-                EventKind::TurnEnded { turn: ended, .. } if *ended == turn => break,
+                EventKind::Notice { notice } if matches!(notice.code.as_str(),
+                    "claude_http_400" | "claude_http_401" | "claude_http_403" | "claude_http_429"
+                    | "claude_http_5xx" | "claude_api_error" | "claude_model_error" | "claude_result_failed"
+                ) => failure_code = notice.code.clone(),
+                EventKind::TurnEnded { turn: ended, outcome, .. } if *ended == turn => {
+                    if matches!(outcome, TurnOutcome::Failed { .. }) {
+                        let label = format!("claude:{session}");
+                        let alive = rig.supervisor.children().iter().any(|child| child.label == label);
+                        let alive = if alive { "yes" } else { "no" };
+                        panic!("kind=Failed code={failure_code} child_alive={alive} exit_status=not_available");
+                    }
+                    break;
+                }
                 _ => {}
             }
         }

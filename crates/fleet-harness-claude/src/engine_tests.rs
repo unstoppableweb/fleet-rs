@@ -1971,6 +1971,13 @@ async fn limit_and_error_results_map_to_outcomes() {
         r.cli.send(result).await;
         let evs = r.events.until_turn_end().await;
         assert_eq!(turn_ends(&evs), [&expect]);
+        assert_eq!(
+            evs.iter().any(
+                |event| matches!(event, HarnessEvent::Event(EventKind::Notice { notice })
+                if notice.code == "claude_http_5xx" && notice.message == "Claude turn failed.")
+            ),
+            matches!(expect, TurnOutcome::Failed { .. }),
+        );
     }
 }
 
