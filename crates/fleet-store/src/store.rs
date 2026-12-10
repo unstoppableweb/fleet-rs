@@ -116,6 +116,13 @@ fn reject_database_alias(path: &Path) -> io::Result<bool> {
     if metadata.file_type().is_symlink() {
         return Err(refuse("the database leaf is a symbolic link"));
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        if (metadata.file_attributes() & fleet_core::win_fs::FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(refuse("the database leaf is a reparse point"));
+        }
+    }
     if !metadata.is_file() {
         return Err(refuse("the database leaf is not a regular file"));
     }
@@ -124,6 +131,20 @@ fn reject_database_alias(path: &Path) -> io::Result<bool> {
         use std::os::unix::fs::MetadataExt as _;
         if metadata.nlink() != 1 {
             return Err(refuse("the database must have exactly one hard link"));
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Some(id) = fleet_core::win_fs::path_identity_no_follow(path)? {
+            if id.is_reparse_point() {
+                return Err(refuse("the database leaf is a reparse point"));
+            }
+            if id.is_dir() {
+                return Err(refuse("the database leaf is not a regular file"));
+            }
+            if id.links != 1 {
+                return Err(refuse("the database must have exactly one hard link"));
+            }
         }
     }
     Ok(true)
@@ -629,7 +650,9 @@ fn presize_wal(conn: &mut Connection, db: &Path, bytes: u64) {
                 | rustix::fs::OFlags::NONBLOCK,
             rustix::fs::Mode::empty(),
         )?);
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        let file = fleet_core::win_fs::open_file_rw_no_follow(&wal, false, true)?;
+        #[cfg(not(any(unix, windows)))]
         let file = std::fs::OpenOptions::new().write(true).open(&wal)?;
         let metadata = file.metadata()?;
         if !metadata.is_file() {
@@ -639,6 +662,13 @@ fn presize_wal(conn: &mut Connection, db: &Path, bytes: u64) {
         {
             use std::os::unix::fs::MetadataExt as _;
             if metadata.nlink() != 1 {
+                return Err(io::Error::other("WAL must have exactly one hard link"));
+            }
+        }
+        #[cfg(windows)]
+        {
+            let id = fleet_core::win_fs::file_identity(&file)?;
+            if id.links != 1 {
                 return Err(io::Error::other("WAL must have exactly one hard link"));
             }
         }
@@ -767,7 +797,49 @@ impl DatabaseLock {
             }
             Ok(Self { file })
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            let before = fleet_core::win_fs::path_identity_no_follow(name)?;
+            if let Some(before_id) = before
+                && (before_id.is_reparse_point() || before_id.is_dir() || before_id.links != 1)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "lock must be a regular file owned by the current user with exactly one link",
+                ));
+            }
+            let file = fleet_core::win_fs::open_or_create_private_file_rw(name, false)?;
+            let opened = fleet_core::win_fs::file_identity(&file)?;
+            if opened.is_reparse_point()
+                || opened.is_dir()
+                || opened.links != 1
+                || before.is_some_and(|before_id| !before_id.same_file(opened))
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "lock path or ownership changed before opening",
+                ));
+            }
+            purpose.lock(&file)?;
+            fleet_core::win_fs::verify_private_handle(&file, false)?;
+            let locked = fleet_core::win_fs::file_identity(&file)?;
+            let named = fleet_core::win_fs::path_identity_no_follow(name)?;
+            if locked.links != 1
+                || named.is_none_or(|named_id| {
+                    named_id.is_reparse_point()
+                        || named_id.is_dir()
+                        || named_id.links != 1
+                        || !locked.same_file(named_id)
+                })
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "lock path or ownership changed during acquisition",
+                ));
+            }
+            Ok(Self { file })
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let file = std::fs::OpenOptions::new()
                 .create(true)
