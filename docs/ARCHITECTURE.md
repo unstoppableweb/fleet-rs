@@ -4155,9 +4155,9 @@ One SQLite database `$FLEET_HOME/fleet.db`, WAL mode, `synchronous=NORMAL`.
   owners stop, preserving or removing the old database’s WAL/SHM before replacing
   the main file. SQLite cannot reliably identify an unrelated leftover WAL as a
   restore error. A hardlinked snapshot must first be copied to a single-link file.
-- An older daemon refuses to open a store with a newer schema. The store does
-  not support an in-place downgrade. To return to an older daemon, restore a
-  compatible backup. Restoring it may discard all writes after the backup.
+- Fleet backs up an existing, non-empty store before migrating it to a newer schema. To return to an older daemon, restore a compatible backup.
+  An older daemon refuses to open a store with a newer schema. The store does
+  not support an in-place downgrade. Restoring a backup may discard all writes after the backup.
   Do not change the store's schema version to bypass the check.
 - Backup ownership uses a trusted private namespace, `<db>.fleet-backup-state/`,
   verified as owned by the current user with mode 0700. On macOS, extended ACLs
@@ -10382,7 +10382,8 @@ the project defaults and per-session selection. `fleet project plugins` and
 `fleet session new --mcp-server` supplies an independent session override, and
 without it the project default applies. Fleet configures Claude's managed servers separately from plugin MCP servers.
 At a Claude turn boundary, a change to the managed fingerprint revokes the entire managed admission until Fleet restarts the session.
-If Fleet cannot read the stored selection at a Claude turn boundary, it refuses the turn and returns a restart notice.
+Claude sessions can still accept sends after a managed MCP selection change, with revoked managed servers unavailable. Fleet applies the new selection at the next session restart.
+If Fleet cannot determine the managed MCP selection at a Claude turn boundary, it refuses the turn and reports that error.
 Fleet starts each admitted managed stdio server with a minimal safe environment and that server's configured assignments.
 Fleet checks a 60-second deadline for managed stdio calls. Managed servers in a session share capacity for calls and cancellations. A stalled pipe write can delay completion in that session, including cancellation on another server, until the write times out and Fleet closes the connection. Other sessions are unaffected.
 The Claude help probe and sessions that do not select a server keep their existing environment inheritance.

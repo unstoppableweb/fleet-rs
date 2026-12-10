@@ -1489,6 +1489,7 @@ pub(super) struct Actor {
     /// published for, so a change that cannot be applied is said once, not
     /// before every turn (see `settings_restart`).
     settings_deferred: Option<super::settings::Applied>,
+    managed_selection_notified: Option<u64>,
     model_check_pending: bool,
     open_model_reconciled: bool,
     model_choice_retry: Option<Box<ModelChoiceRetry>>,
@@ -1742,6 +1743,7 @@ impl Actor {
             shutdown_interruption: None,
             interruption_binding: Change::Keep,
             settings_deferred: None,
+            managed_selection_notified: None,
             model_check_pending: false,
             open_model_reconciled: false,
             model_choice_retry: None,
@@ -4933,11 +4935,9 @@ impl Actor {
 
     /// Brings the harness up to date with the stored plugin selection, right
     /// before a turn starts (see `sessions::plugins`). `Err(Reopen)` asks the
-    /// caller to park and resume the session; every other problem is reported
-    /// as a notice and the turn goes ahead with what the harness has.
+    /// caller to park and resume the session. Claude refuses the turn when
+    /// Fleet cannot determine which managed servers to exclude.
     async fn settle_plugins(&mut self) -> Result<(), CallError> {
-        const MANAGED_RESTART: &str =
-            "Restart the Claude session to apply this managed MCP selection.";
         let desired = self.live.plugins.desired.load(Ordering::Acquire);
         if desired == self.live.plugins.applied.load(Ordering::Acquire) {
             return Ok(());
@@ -4968,15 +4968,31 @@ impl Actor {
                 return Ok(());
             }
             super::plugins::Prepared::ManagedRestart { known, notices } => {
-                let reaped = self.reap_managed_stdio().await;
+                self.reap_managed_stdio().await;
                 for notice in notices {
                     self.emitter.emit(EventKind::Notice { notice });
                 }
-                return if known && reaped && self.can_restart_for_plugins() {
-                    Err(CallError::Reopen)
-                } else {
-                    Err(ServiceError::conflict(MANAGED_RESTART).into())
-                };
+                if !known {
+                    return Err(ServiceError::conflict(
+                        "Fleet could not determine the managed MCP selection for this Claude session.",
+                    )
+                    .into());
+                }
+                if self.managed_selection_notified != Some(desired) {
+                    self.managed_selection_notified = Some(desired);
+                    self.emitter.emit(EventKind::Notice {
+                        notice: Notice {
+                            severity: Severity::Info,
+                            code: "managed_mcp_selection_pending".into(),
+                            message: "This Claude session can continue with access to revoked managed MCP servers removed. \
+                                      Your new managed MCP selection takes effect when this session restarts."
+                                .into(),
+                            limit: None,
+                            compaction: None,
+                        },
+                    });
+                }
+                return Ok(());
             }
             super::plugins::Prepared::Switch {
                 generation,

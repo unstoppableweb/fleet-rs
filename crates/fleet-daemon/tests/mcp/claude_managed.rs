@@ -3,7 +3,7 @@
 use std::{os::unix::fs::PermissionsExt as _, path::PathBuf, process::Command, sync::Arc};
 
 use fleet_core::{
-    SessionId,
+    SessionId, TurnId,
     endpoint::SecretRef,
     event::{EventKind, TurnInput},
     mcp_servers::{McpAuth, McpServerConfig, McpServerSource, McpServerTransport, SecretSlot},
@@ -28,6 +28,7 @@ const SOURCE: &str = "CLAUDE_FLEET_TEST_MCP_SOURCE";
 const DEST: &str = "FLEET_TEST_MCP_VALUE";
 const STDIO_NOTICE: &str = "The managed stdio MCP server is unavailable.";
 const HTTP_NOTICE: &str = "Claude sessions do not use managed HTTP MCP servers.";
+const PENDING_CODE: &str = "managed_mcp_selection_pending";
 
 struct Rig {
     kernel: Arc<Kernel>,
@@ -155,6 +156,10 @@ impl Rig {
             .send_turn(&RequestCtx::internal(), session, TurnInput::text(prompt))
             .await
             .unwrap();
+        self.finish_turn(session, turn).await;
+    }
+
+    async fn finish_turn(&self, session: SessionId, turn: TurnId) {
         turn_ended(&self.kernel, session, turn).await;
         wait_for("idle", || async {
             let row = self.kernel.sessions.get(session).await.unwrap();
@@ -257,12 +262,7 @@ async fn claude_admissions_isolate_and_close_stdio() {
     assert_eq!(after["result"].as_bool(), Some(true));
 }
 
-#[tokio::test]
-async fn claude_revokes_managed_stdio_before_refusing_reopen() {
-    let rig = Rig::new(false).await;
-    rig.stdio("stdio", false).await;
-    let (session, cwd) = rig.open("background", &[NAME]).await;
-    let sessions = &rig.kernel.sessions;
+async fn start_background(rig: &Rig, session: SessionId) {
     rig.turn(session, "background").await;
     wait_for("background task", || async {
         (!rig
@@ -276,6 +276,64 @@ async fn claude_revokes_managed_stdio_before_refusing_reopen() {
         .then_some(())
     })
     .await;
+}
+
+#[tokio::test]
+async fn claude_accepts_send_with_unchanged_managed_selection_and_background_work() {
+    use futures::FutureExt as _;
+
+    let rig = Rig::new(false).await;
+    rig.stdio("stdio", false).await;
+    let (session, _) = rig.open("background", &[NAME]).await;
+    start_background(&rig, session).await;
+    let sessions = &rig.kernel.sessions;
+    let catalog = &rig.kernel.deps.mcp_servers;
+    let initial = sessions.plugins(session).await.unwrap();
+    let mut sub = rig
+        .kernel
+        .bus()
+        .subscribe(SubscriptionFilter::default(), None)
+        .unwrap();
+    for _ in 0..2 {
+        let entry = catalog.get(&NAME.parse().unwrap()).await.unwrap();
+        catalog
+            .put(entry.config, Some(entry.revision))
+            .await
+            .unwrap();
+        let current = sessions.plugins(session).await.unwrap();
+        assert_eq!(current.selection, initial.selection);
+        assert!(current.pending);
+        for _ in 0..2 {
+            let turn = sessions
+                .send_turn(&RequestCtx::internal(), session, TurnInput::text("after"))
+                .await
+                .unwrap_or_else(|error| {
+                    panic!("send was refused: {:?}: {}", error.code, error.message)
+                });
+            rig.finish_turn(session, turn).await;
+            assert_ne!(sessions.get(session).await.unwrap().background.len(), 0);
+            assert!(sessions.plugins(session).await.unwrap().pending);
+        }
+        let mut notices = 0;
+        while let Some(Some(Delivery::Event(entry))) = sub.next().now_or_never() {
+            if let EventBody::Session { event, .. } = &*entry.body
+                && event.session == session
+                && matches!(&event.kind, EventKind::Notice { notice } if notice.code == PENDING_CODE)
+            {
+                notices += 1;
+            }
+        }
+        assert_eq!(notices, 1);
+    }
+}
+
+#[tokio::test]
+async fn claude_revokes_managed_stdio_and_accepts_sends() {
+    let rig = Rig::new(false).await;
+    rig.stdio("stdio", false).await;
+    let (session, cwd) = rig.open("background", &[NAME]).await;
+    let sessions = &rig.kernel.sessions;
+    start_background(&rig, session).await;
     for (index, enable) in [false, true].into_iter().enumerate() {
         let mut patch = PluginPatch::default();
         if enable {
@@ -290,19 +348,7 @@ async fn claude_revokes_managed_stdio_before_refusing_reopen() {
             )
             .await
             .unwrap();
-        let error = sessions
-            .send_turn(
-                &RequestCtx::internal(),
-                session,
-                TurnInput::text("must not start"),
-            )
-            .await
-            .unwrap_err();
-        assert_eq!(error.code, fleet_protocol::error::ErrorCode::Conflict);
-        assert_eq!(
-            error.message,
-            "Restart the Claude session to apply this managed MCP selection."
-        );
+        rig.turn(session, "after").await;
         let probe = format!("stale-{index}");
         std::fs::write(cwd.join(&probe), "").unwrap();
         let evidence = format!("reply-{probe}");
