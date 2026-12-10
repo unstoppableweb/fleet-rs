@@ -154,6 +154,20 @@ async fn open_spec(
     Ok((session, stream))
 }
 
+async fn reopen_spec(
+    driver: &AcpDriver,
+    spec: SessionSpec,
+) -> Result<(Session, EventStream), HarnessError> {
+    match open_spec(driver, spec.clone()).await {
+        Err(HarnessError::Unavailable(reason))
+            if reason == "ACP process reap is pending; retry after confirmed process exit" =>
+        {
+            open_spec(driver, spec).await
+        }
+        result => result,
+    }
+}
+
 async fn recv(stream: &mut EventStream) -> HarnessEvent {
     tokio::time::timeout(WAIT, stream.recv())
         .await
@@ -3262,7 +3276,7 @@ async fn a_guarded_session_reset_to_no_model_refuses_after_its_restart() {
     // The reset leaves the row with no model; the restart is a resume.
     let mut reset = spec("default");
     reset.resume = Some(native);
-    let (restarted, _stream) = open_spec(&driver, reset).await.expect("restart");
+    let (restarted, _stream) = reopen_spec(&driver, reset).await.expect("restart");
     let refused = restarted
         .start_turn(TurnId::new(), TurnInput::text("model"))
         .await;
@@ -3318,7 +3332,7 @@ async fn a_guarded_session_that_names_no_model_keeps_the_agents_model_across_a_r
     let mut resumed_spec = spec("default");
     resumed_spec.resume = Some(native);
     resumed_spec.model = Some("fast".into());
-    let (resumed, mut stream) = open_spec(&driver, resumed_spec).await.expect("resume");
+    let (resumed, mut stream) = reopen_spec(&driver, resumed_spec).await.expect("resume");
     let events = run_turn(&resumed, &mut stream, "model").await;
     assert_eq!(assistant_texts(&events).pop().unwrap(), "fast");
     assert_eq!(
@@ -3535,7 +3549,7 @@ async fn assert_chosen_restore_keeps_older_setting_fence(outer_deadline: bool) {
 async fn a_late_reply_cannot_replace_the_reopened_surface() {
     let (driver, _sup) = driver(vec![late_agent().env("MOCK_LOAD_MODEL", "fast")]);
     let spec = parked_with_a_late_reply(&driver).await;
-    let (reopened, mut stream) = open_spec(&driver, spec).await.expect("reopen");
+    let (reopened, mut stream) = reopen_spec(&driver, spec).await.expect("reopen");
     // Restore waits for the earlier `smart` reply, then resets to `fast`.
     assert_eq!(model_fault(&mut stream).await, (true, Some("fast".into())));
     reopened
@@ -3602,7 +3616,7 @@ async fn a_choice_made_while_parked_is_confirmed_at_the_reopen() {
     let mut hold = ModelHold::new("gone", Some("fast".into()), None);
     hold.chosen = true;
     spec.model_hold = Some(hold);
-    let (reopened, mut stream) = open_spec(&driver, spec).await.expect("reopen");
+    let (reopened, mut stream) = reopen_spec(&driver, spec).await.expect("reopen");
     // The open confirms the choice. The hold ends after the daemon commits.
     assert_eq!(
         model_fault(&mut stream).await,
