@@ -1967,7 +1967,8 @@ Remote Control needs a valid Canopy sign-in and access to the OS keychain for it
   its daemon, it does not signal the processes that daemon left behind: it prints how
   many of the groups in the daemon's child registry still run (`not signalled`).
   The fake harness's `proc=1` child is `cat`, which exits when its daemon's stdin
-  pipe closes.
+  pipe closes. `fleet bench` runs on Unix only and returns an unsupported-platform
+  error on other platforms.
 
 ## Practising safely (no tokens, no network)
 
