@@ -199,7 +199,7 @@ impl HarnessDriver for ClaudeDriver {
         let fork_discard = matches!(spec.resume_mode, fleet_harness::ResumeMode::Fork { .. })
             .then(|| (sink.clone(), launch.session_id.clone()));
 
-        let mut policy = launch::env_policy(&spec.env_inherit);
+        let mut policy = launch::env_policy(&spec.env_inherit).with_harness_path();
         for (key, value) in &launch.env {
             policy = match value {
                 Some(value) => policy.set(key, value),

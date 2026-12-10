@@ -74,7 +74,7 @@ pub(crate) fn spawn_spec(
 ) -> SpawnSpec {
     let mut spec = SpawnSpec::new(&agent.command)
         .args(&agent.args)
-        .env(inherited.policy())
+        .env(inherited.policy().with_harness_path())
         .label(format!("acp:{}", agent.id));
     for (key, value) in &agent.env {
         spec = spec.set_env(key, value);

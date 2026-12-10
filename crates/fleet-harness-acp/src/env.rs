@@ -231,6 +231,7 @@ mod tests {
             spawn.env_policy(),
             &EnvPolicy::clean()
                 .set("PATH", "synthetic")
+                .with_harness_path()
                 .set("PATH", "session-path")
         );
     }

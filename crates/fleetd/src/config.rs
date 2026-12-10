@@ -210,7 +210,7 @@ use fleet_harness_acp::{
 };
 use fleet_harness_claude::{ClaudeConfig, ClaudeDriver, SettingSource, SettingSources};
 use fleet_harness_codex::{CodexConfig, CodexDriver};
-use fleet_proc::Supervisor;
+use fleet_proc::{HARNESS_FALLBACK_DIRS, Supervisor};
 #[cfg(unix)]
 use rustix::fs::{self, Access, Mode, OFlags};
 use serde::{Deserialize, Deserializer};
@@ -924,14 +924,12 @@ fn resolves_with(binary: &Path, accepts: impl Fn(&Path) -> bool) -> bool {
         .is_some_and(|path| std::env::split_paths(&path).any(|dir| accepts(&dir.join(binary))))
 }
 
-/// Searched in order for a default harness name not on `PATH`; `~` is `$HOME`.
-const BIN_DIRS: &str = "/opt/homebrew/bin:/usr/local/bin:~/.local/bin:~/.cargo/bin";
-
-/// The [`BIN_DIRS`] searched, as written and as paths (`~/` needs an absolute `$HOME`).
+/// Fallback directories for bare names, as written and as absolute paths.
 fn bin_dirs() -> Vec<(&'static str, PathBuf)> {
     let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
-    let dirs = BIN_DIRS
-        .split(':')
+    let dirs = HARNESS_FALLBACK_DIRS
+        .into_iter()
+        .chain(["~/.local/bin", "~/.cargo/bin"])
         .map(|dir| (dir, home.join(dir.trim_start_matches("~/"))));
     dirs.filter(|(_, dir)| dir.is_absolute()).collect()
 }
