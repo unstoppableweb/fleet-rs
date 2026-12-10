@@ -818,6 +818,9 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let owner = fleet_core::SessionId::new();
+        #[cfg(windows)]
+        let home = fleet_core::win_fs::canonicalize(dir.path()).unwrap();
+        #[cfg(not(windows))]
         let home = dir.path().canonicalize().unwrap();
         let folder = home.join("attachments").join(owner.to_string());
         std::fs::create_dir_all(&folder).unwrap();
@@ -871,6 +874,10 @@ mod tests {
         assert_eq!(dropped, 0);
         let attached = read_attached(owner, &input).await.unwrap();
         let v: Value = serde_json::from_slice(&user_line_with(&parts, &attached, None)).unwrap();
+        let expected_pdf_uri = fleet_core::file_uri::path_to_literal_uri(pdf);
+        let expected_pdf = fleet_core::file_uri::strip_literal_uri(&expected_pdf_uri).unwrap();
+        let expected_png_uri = fleet_core::file_uri::path_to_literal_uri(png);
+        let expected_png = fleet_core::file_uri::strip_literal_uri(&expected_png_uri).unwrap();
         assert_eq!(
             v,
             json!({
@@ -884,7 +891,7 @@ mod tests {
                     }},
                     {"type": "text", "text": format!(
                         "<system_instruction>Review these attachments before responding to the user message:\n\
-                         {pdf}\n</system_instruction>\n\nwhat is wrong here?"
+                         {expected_pdf}\n</system_instruction>\n\nwhat is wrong here?"
                     )}
                 ]},
                 "parent_tool_use_id": null
@@ -899,7 +906,10 @@ mod tests {
         assert!(parts.is_empty() && !attached.is_empty());
         std::fs::write(png, b"synthetic unsupported format").unwrap();
         let fallback = read_attached(owner, &input).await.unwrap();
-        assert!(fallback.images.is_empty() && fallback.preamble.as_deref().unwrap().contains(png));
+        assert!(
+            fallback.images.is_empty()
+                && fallback.preamble.as_deref().unwrap().contains(expected_png)
+        );
         std::fs::rename(png, folder.join("original")).unwrap();
         std::fs::write(png, bytes).unwrap();
         assert!(read_attached(owner, &input).await.is_err());
@@ -908,7 +918,7 @@ mod tests {
             v["message"]["content"],
             json!(format!(
                 "<system_instruction>Review these attachments before responding to the user message:\n\
-                 {pdf}\n</system_instruction>"
+                 {expected_pdf}\n</system_instruction>"
             ))
         );
     }

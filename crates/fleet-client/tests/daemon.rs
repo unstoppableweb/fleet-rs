@@ -36,15 +36,11 @@ use std::process::Command;
 use std::time::Duration;
 
 use fleet_client::{
-    AddProject, Client, ConnectOptions, Paths, ResumeOptions, SpawnOptions, SubscriptionItem,
+    AddProject, Client, ClientError, ConnectOptions, CreateWorktree, Paths, ResumableSubscription,
+    ResumeOptions, SpawnOptions, SubscriptionItem,
 };
-#[cfg(unix)]
-use fleet_client::{ClientError, CreateWorktree, ResumableSubscription};
-#[cfg(unix)]
 use fleet_core::model::WorktreeState;
-use fleet_protocol::{Codec, EventBody, SnapshotReason, SubscriptionFilter};
-#[cfg(unix)]
-use fleet_protocol::{PageRequest, Topics};
+use fleet_protocol::{Codec, EventBody, PageRequest, SnapshotReason, SubscriptionFilter, Topics};
 use tempfile::TempDir;
 
 const WAIT: Duration = Duration::from_secs(30);
@@ -109,8 +105,7 @@ impl Env {
             .map(|d| d.pid)
     }
 
-    /// SIGKILLs the daemon (simulating a crash) and waits until it is gone.
-    #[cfg(unix)]
+    /// Terminates the daemon (simulating a crash) and waits until it is gone.
     async fn crash(&self) {
         let pid = self.pid().expect("a daemon to crash");
         kill(pid);
@@ -130,6 +125,11 @@ fn kill(pid: u32) {
     {
         let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
     }
+}
+
+#[cfg(windows)]
+fn kill(pid: u32) {
+    let _ = fleet_core::win_fs::terminate_and_wait(pid, WAIT);
 }
 
 #[cfg(unix)]
@@ -197,7 +197,6 @@ async fn within<T>(what: &str, fut: impl Future<Output = T>) -> T {
         .unwrap_or_else(|_| panic!("timed out: {what}"))
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn runtime_build_identity_survives_a_reconnect_and_detects_a_stale_daemon() {
     use fleet_client::BuildMatch;
@@ -392,7 +391,6 @@ async fn shutdown_stops_the_daemon_and_frees_the_data_root() {
     assert_ne!(again.daemon().pid, pid);
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn a_crashed_daemons_stale_files_do_not_block_a_new_one() {
     let env = Env::new();
@@ -408,7 +406,6 @@ async fn a_crashed_daemons_stale_files_do_not_block_a_new_one() {
     client.ping().await.unwrap();
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn a_missing_fleetd_binary_is_a_clear_error() {
     let env = Env::new();
@@ -444,20 +441,33 @@ fn warm_up(path: &std::path::Path) {
     panic!("{} stayed busy (ETXTBSY) for 5 s", path.display());
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn a_daemon_that_dies_on_startup_is_reported_with_its_stderr() {
-    use std::os::unix::fs::PermissionsExt as _;
-
     let env = Env::new();
-    let script = env.paths.home.parent().unwrap().join("bad-fleetd");
-    std::fs::write(
-        &script,
-        "#!/bin/sh\n[ \"$1\" = __warm_up__ ] && exit 0\necho 'fleetd: invalid config.toml: unknown key' >&2\nexit 7\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-    warm_up(&script);
+    #[cfg(unix)]
+    let script = {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let script = env.paths.home.parent().unwrap().join("bad-fleetd");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\n[ \"$1\" = __warm_up__ ] && exit 0\necho 'fleetd: invalid config.toml: unknown key' >&2\nexit 7\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        warm_up(&script);
+        script
+    };
+    #[cfg(windows)]
+    let script = {
+        let script = env.paths.home.parent().unwrap().join("bad-fleetd.cmd");
+        std::fs::write(
+            &script,
+            "@echo fleetd: invalid config.toml: unknown key 1>&2\r\n@exit /b 7\r\n",
+        )
+        .unwrap();
+        script
+    };
     let spawn = SpawnOptions::with_bin(&script).timeout(WAIT);
 
     let started = std::time::Instant::now();
@@ -475,7 +485,6 @@ async fn a_daemon_that_dies_on_startup_is_reported_with_its_stderr() {
     assert!(started.elapsed() < Duration::from_secs(20));
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn projects_worktrees_and_events_flow_through_a_subscription() {
     let env = Env::new();
@@ -542,7 +551,6 @@ async fn projects_worktrees_and_events_flow_through_a_subscription() {
     client.remove_project(project.id).await.unwrap();
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn delegations_are_listed_and_announced_over_the_wire() {
     use fleet_core::event::TurnInput;
@@ -616,7 +624,6 @@ async fn delegations_are_listed_and_announced_over_the_wire() {
     assert_eq!(client.all_delegations(settled.child).await.unwrap(), vec![]);
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn daemon_errors_are_typed() {
     let env = Env::new();
@@ -679,7 +686,6 @@ async fn a_resumable_subscription_reconnects_after_a_daemon_restart() {
     );
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn a_resumable_subscription_resumes_without_loss_after_a_dropped_connection() {
     let env = Env::new();
@@ -714,7 +720,6 @@ async fn a_resumable_subscription_resumes_without_loss_after_a_dropped_connectio
     assert_eq!(subscription.reconnects(), 1);
 }
 
-#[cfg(unix)]
 #[tokio::test]
 #[allow(
     clippy::assert_is_empty,
@@ -771,7 +776,6 @@ async fn session_detail_and_harnesses_are_served() {
     assert!(!blocked.pending_approvals[0].options.is_empty());
 }
 
-#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pending_approval_is_listed_by_every_open_and_answerable_after_a_reconnect() {
     use fleet_core::event::{Decision, DecisionEffect, EventKind, TurnInput};
@@ -892,7 +896,6 @@ async fn a_pending_approval_is_listed_by_every_open_and_answerable_after_a_recon
 }
 
 /// A question as the fake harness's `!ask` directive takes it.
-#[cfg(unix)]
 fn planet_question() -> serde_json::Value {
     serde_json::json!([{
         "id": "planet",
@@ -906,7 +909,6 @@ fn planet_question() -> serde_json::Value {
 }
 
 /// The decision of the next `ApprovalResolved` on `sub`.
-#[cfg(unix)]
 async fn resolved(sub: &mut fleet_client::Subscription) -> fleet_core::event::Decision {
     within("the request is resolved on the stream", async {
         loop {
@@ -921,7 +923,6 @@ async fn resolved(sub: &mut fleet_client::Subscription) -> fleet_core::event::De
     .await
 }
 
-#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn questions_reach_new_clients_whole_and_old_clients_in_the_older_shape() {
     use fleet_core::event::{ApprovalSubject, Decision, DecisionEffect, TurnInput};
@@ -1047,19 +1048,25 @@ async fn questions_reach_new_clients_whole_and_old_clients_in_the_older_shape() 
     assert!(reply.contains("[answers -> planet: Mercury]"), "{reply}");
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn a_panicking_client_test_reaps_its_daemon_even_without_discovery() {
     use futures::FutureExt as _;
-    for stopped in [false, true] {
+    #[cfg(unix)]
+    let modes = [false, true];
+    #[cfg(not(unix))]
+    let modes = [false];
+    for stopped in modes {
         let env = Env::new();
         let home = env.paths.home.clone();
         let client = env.client().await;
         let pid = client.daemon().pid;
+        #[cfg(unix)]
         if stopped {
             let native = rustix::process::Pid::from_raw(i32::try_from(pid).unwrap()).unwrap();
             rustix::process::kill_process(native, rustix::process::Signal::STOP).unwrap();
         }
+        #[cfg(not(unix))]
+        let _ = stopped;
         // A startup/crash can leave no discovery file; cleanup still owns the home.
         std::fs::remove_file(&env.paths.discovery).unwrap();
         let result = std::panic::AssertUnwindSafe(async move {
@@ -1071,11 +1078,13 @@ async fn a_panicking_client_test_reaps_its_daemon_even_without_discovery() {
         .await;
         assert!(result.is_err());
         assert!(!alive(pid), "test daemon survived panic");
-        assert_eq!(daemon_guard::pids_for_home(&home), Vec::new());
+        assert!(
+            daemon_guard::pids_for_home(&home).is_empty(),
+            "no daemon pids left for home"
+        );
     }
 }
 
-#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn proposed_plans_reach_new_clients_whole_and_older_ones_as_a_question() {
     use fleet_core::event::{ApprovalSubject, Decision, DecisionEffect, TurnInput};

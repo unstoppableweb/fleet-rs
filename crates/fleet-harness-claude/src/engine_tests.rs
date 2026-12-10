@@ -753,6 +753,9 @@ async fn attachments_reach_the_cli_and_the_transcript_keeps_their_metadata() {
     let dir = tempfile::tempdir().unwrap();
     let mut r = rig(RigOptions::default());
     let owner = r.shared.session;
+    #[cfg(windows)]
+    let home = fleet_core::win_fs::canonicalize(dir.path()).unwrap();
+    #[cfg(not(windows))]
     let home = dir.path().canonicalize().unwrap();
     let folder = home.join("attachments").join(owner.to_string());
     std::fs::create_dir_all(&folder).unwrap();
@@ -808,6 +811,8 @@ async fn attachments_reach_the_cli_and_the_transcript_keeps_their_metadata() {
     }
     r.session.start_turn(TurnId::new(), input).await.unwrap();
     let line = r.cli.recv().await;
+    let expected_log_uri = fleet_core::file_uri::path_to_literal_uri(log);
+    let expected_log = fleet_core::file_uri::strip_literal_uri(&expected_log_uri).unwrap();
     assert_eq!(
         line["message"]["content"],
         json!([
@@ -816,7 +821,7 @@ async fn attachments_reach_the_cli_and_the_transcript_keeps_their_metadata() {
             }},
             {"type": "text", "text": format!(
                 "<system_instruction>Review these attachments before responding to the user message:\n\
-                 {log}\n</system_instruction>\n\nwhy does this fail?"
+                 {expected_log}\n</system_instruction>\n\nwhy does this fail?"
             )}
         ])
     );
@@ -946,6 +951,11 @@ async fn an_attachment_with_an_at_token_is_never_silently_omitted() {
     for version in [None, Some("2.1.247"), Some("2.1.248")] {
         let mut rig = rig(RigOptions::default());
         let owner = rig.shared.session;
+        #[cfg(windows)]
+        let home = fleet_core::win_fs::canonicalize(dir.path())
+            .unwrap()
+            .join("copy@home");
+        #[cfg(not(windows))]
         let home = dir.path().canonicalize().unwrap().join("copy@home");
         let path = home
             .join("attachments")
@@ -988,7 +998,9 @@ async fn an_attachment_with_an_at_token_is_never_silently_omitted() {
             let wire = rig.cli.recv().await;
             assert_eq!(wire["client_composed"], true);
             let text = wire["message"]["content"].as_str().unwrap();
-            assert!(text.contains(path) && text.ends_with("check the note"));
+            let expected_uri = fleet_core::file_uri::path_to_literal_uri(path);
+            let expected_path = fleet_core::file_uri::strip_literal_uri(&expected_uri).unwrap();
+            assert!(text.contains(expected_path) && text.ends_with("check the note"));
         } else {
             assert!(result.unwrap_err().to_string().contains("this Claude CLI does not support safe file mentions; update Claude Code to 2.1.248 or later, or remove the @mention"));
             let (_, wire) = rig.start("still available").await;

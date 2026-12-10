@@ -1,7 +1,9 @@
 //! Canopy cloud account commands.
 
 use std::io::{self, BufRead as _, IsTerminal as _, Write as _};
-use std::process::{ExitCode, Stdio};
+use std::process::ExitCode;
+#[cfg(not(windows))]
+use std::process::Stdio;
 
 use anyhow::{Context as _, Result};
 use fleet_client::Client;
@@ -10,6 +12,7 @@ use fleet_core::canopy::{
     CanopyAccount, CanopyAccountState, CanopyKeyCleanup, CanopyRole, CanopySignInResult,
     CanopySignOutReason, CanopySignedIn, PRODUCTION_ORIGIN,
 };
+#[cfg(not(windows))]
 use tokio::process::Command as ProcessCommand;
 
 use crate::cli::{CanopyCommand, CanopyIngestCommand, CanopyTelemetryCommand};
@@ -50,20 +53,33 @@ async fn open_web(ctx: &Ctx, client: &Client, path: String) -> Result<ExitCode> 
         }
     };
 
-    // The opener briefly receives the single-use URL in argv. Keep every
-    // child stream closed and never include the URL or process error in CLI
-    // output.
-    let opened = if let Some(opener) = browser_opener() {
-        matches!(
-            ProcessCommand::new(opener)
-                .arg(&link.url)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .await,
-            Ok(status) if status.success()
-        )
+    // Keep every child stream closed and never include the URL or process
+    // error in CLI output.
+    let opened = if super::sign_in::validate_browser_url(&link.url) {
+        #[cfg(windows)]
+        {
+            let url = link.url.clone();
+            tokio::task::spawn_blocking(move || super::sign_in::shell_execute_open(&url))
+                .await
+                .unwrap_or(false)
+        }
+        #[cfg(not(windows))]
+        {
+            if let Some(opener) = browser_opener() {
+                matches!(
+                    ProcessCommand::new(opener)
+                        .arg(&link.url)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status()
+                        .await,
+                    Ok(status) if status.success()
+                )
+            } else {
+                false
+            }
+        }
     } else {
         false
     };
@@ -81,6 +97,7 @@ async fn open_web(ctx: &Ctx, client: &Client, path: String) -> Result<ExitCode> 
     }
 }
 
+#[cfg(not(windows))]
 fn browser_opener() -> Option<&'static str> {
     if cfg!(target_os = "macos") {
         Some("open")
@@ -328,7 +345,7 @@ async fn login(ctx: &Ctx, client: &Client, no_browser: bool, replace: bool) -> R
     }
 
     if !no_browser {
-        super::sign_in::open_authorization_url(&started.authorize_url);
+        super::sign_in::open_authorization_url(&started.authorize_url).await;
     }
 
     let result = super::sign_in::wait_or_finish_sign_in(

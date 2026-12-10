@@ -75,6 +75,12 @@ pub(crate) async fn documented_aliases(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        // Prevent console window creation when probing `claude.exe --help`.
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
     let mut child = {
         let names = removals.map(|set| set.read());
         if let Some(names) = &names {

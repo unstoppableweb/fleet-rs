@@ -631,6 +631,7 @@ pub(crate) fn build_drivers(
             claude.binary = default_binary("claude");
         }
         claude.extra_args = cfg.claude.extra_args.iter().map(OsString::from).collect();
+        claude.runtime_dir = Some(home.join("run"));
         // The driver's own default; the daemon names the sources in force on
         // every launch (`SessionSpec::setting_sources`), which wins.
         claude.setting_sources = cfg.claude.setting_sources().unwrap_or_default();
@@ -903,7 +904,18 @@ fn gemini_settings(dir: &rustix::fd::OwnedFd) -> anyhow::Result<()> {
 /// Whether `binary` names an executable file (paths) or is found on `PATH`
 /// (bare names).
 pub(crate) fn resolves(binary: &Path) -> bool {
-    resolves_with(binary, is_executable)
+    #[cfg(windows)]
+    {
+        resolves_windows(
+            binary,
+            std::env::var_os("PATH").as_deref(),
+            std::env::var_os("PATHEXT").as_deref(),
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        resolves_with(binary, is_executable)
+    }
 }
 
 #[cfg(unix)]
@@ -911,11 +923,12 @@ fn is_executable(path: &Path) -> bool {
     path.is_file() && fs::access(path, Access::EXEC_OK).is_ok()
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn is_executable(path: &Path) -> bool {
     path.is_file()
 }
 
+#[cfg(not(windows))]
 fn resolves_with(binary: &Path, accepts: impl Fn(&Path) -> bool) -> bool {
     if binary.components().count() > 1 || binary.is_absolute() {
         return accepts(binary);
@@ -924,10 +937,84 @@ fn resolves_with(binary: &Path, accepts: impl Fn(&Path) -> bool) -> bool {
         .is_some_and(|path| std::env::split_paths(&path).any(|dir| accepts(&dir.join(binary))))
 }
 
+#[cfg(windows)]
+fn is_native_exe_ext(ext: &std::ffi::OsStr) -> bool {
+    ext.eq_ignore_ascii_case("exe") || ext.eq_ignore_ascii_case("com")
+}
+
+#[cfg(windows)]
+fn native_pathext_exts(pathext: Option<&std::ffi::OsStr>) -> Vec<String> {
+    let raw = pathext
+        .and_then(|value| value.to_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(".COM;.EXE");
+    let mut native = Vec::new();
+    for entry in raw.split(';') {
+        let trimmed = entry.trim();
+        if trimmed.eq_ignore_ascii_case(".exe") || trimmed.eq_ignore_ascii_case(".com") {
+            let lower = trimmed.to_ascii_lowercase();
+            if !native.iter().any(|existing: &String| existing == &lower) {
+                native.push(lower);
+            }
+        }
+    }
+    // Always prioritize `.exe` before `.com` among native binaries.
+    if let Some(pos) = native.iter().position(|e| e == ".exe")
+        && pos > 0
+    {
+        let exe = native.remove(pos);
+        native.insert(0, exe);
+    }
+    if native.is_empty() {
+        native.push(".exe".to_owned());
+        native.push(".com".to_owned());
+    }
+    native
+}
+
+#[cfg(windows)]
+fn with_ext(base: &Path, ext: &str) -> PathBuf {
+    let mut os = base.as_os_str().to_os_string();
+    os.push(ext);
+    PathBuf::from(os)
+}
+
+#[cfg(windows)]
+fn resolve_native_candidate(base: &Path, native_exts: &[String]) -> Option<PathBuf> {
+    if base.extension().is_some_and(is_native_exe_ext) {
+        return base.is_file().then(|| base.to_path_buf());
+    }
+    // Probe native extensions even when `base` has a non-native dot segment
+    // (such as `claude-2.1` -> `claude-2.1.exe`) while strictly refusing
+    // `.cmd`/`.bat` shims directly.
+    native_exts
+        .iter()
+        .map(|ext| with_ext(base, ext))
+        .find(|candidate| candidate.is_file())
+}
+
+#[cfg(windows)]
+fn resolves_windows(
+    binary: &Path,
+    path: Option<&std::ffi::OsStr>,
+    pathext: Option<&std::ffi::OsStr>,
+) -> bool {
+    let native = native_pathext_exts(pathext);
+    if binary.components().count() > 1 || binary.is_absolute() {
+        return resolve_native_candidate(binary, &native).is_some();
+    }
+    path.is_some_and(|p| {
+        std::env::split_paths(p)
+            .any(|dir| resolve_native_candidate(&dir.join(binary), &native).is_some())
+    })
+}
+
 /// Searched in order for a default harness name not on `PATH`; `~` is `$HOME`.
+#[cfg(not(windows))]
 const BIN_DIRS: &str = "/opt/homebrew/bin:/usr/local/bin:~/.local/bin:~/.cargo/bin";
 
 /// The [`BIN_DIRS`] searched, as written and as paths (`~/` needs an absolute `$HOME`).
+#[cfg(not(windows))]
 fn bin_dirs() -> Vec<(&'static str, PathBuf)> {
     let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
     let dirs = BIN_DIRS
@@ -936,12 +1023,50 @@ fn bin_dirs() -> Vec<(&'static str, PathBuf)> {
     dirs.filter(|(_, dir)| dir.is_absolute()).collect()
 }
 
+/// The fallback install directories searched on Windows when a default harness
+/// binary is not found on `PATH`.
+#[cfg(windows)]
+fn bin_dirs() -> Vec<(&'static str, PathBuf)> {
+    let mut dirs = Vec::new();
+    if let Some(local) = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+    {
+        dirs.push((r"%LOCALAPPDATA%\Programs", local.join("Programs")));
+        dirs.push((
+            r"%LOCALAPPDATA%\Microsoft\WinGet\Links",
+            local.join("Microsoft").join("WinGet").join("Links"),
+        ));
+    }
+    if let Some(profile) = std::env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+    {
+        dirs.push((
+            r"%USERPROFILE%\.local\bin",
+            profile.join(".local").join("bin"),
+        ));
+        dirs.push((
+            r"%USERPROFILE%\.cargo\bin",
+            profile.join(".cargo").join("bin"),
+        ));
+    }
+    if let Some(roaming) = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+    {
+        dirs.push((r"%APPDATA%\npm", roaming.join("npm")));
+    }
+    dirs
+}
+
 fn default_binary(name: &str) -> PathBuf {
     let dirs: Vec<PathBuf> = bin_dirs().into_iter().map(|(_, dir)| dir).collect();
     locate_bare(name.into(), std::env::var_os("PATH").as_deref(), &dirs)
 }
 
 /// A bare `binary` not on `path` becomes the first executable of that name in `dirs`, else is kept.
+#[cfg(not(windows))]
 fn locate_bare(binary: PathBuf, path: Option<&std::ffi::OsStr>, dirs: &[PathBuf]) -> PathBuf {
     let on_path =
         |p: &std::ffi::OsStr| std::env::split_paths(p).any(|d| is_executable(&d.join(&binary)));
@@ -952,6 +1077,40 @@ fn locate_bare(binary: PathBuf, path: Option<&std::ffi::OsStr>, dirs: &[PathBuf]
         .map(|dir| dir.join(&binary))
         .find(|p| is_executable(p))
         .unwrap_or(binary)
+}
+
+/// Searches `path` and `dirs` for a native Windows executable with an `.exe` or
+/// `.com` extension.
+#[cfg(windows)]
+fn locate_bare(binary: PathBuf, path: Option<&std::ffi::OsStr>, dirs: &[PathBuf]) -> PathBuf {
+    locate_bare_windows(binary, path, dirs, std::env::var_os("PATHEXT").as_deref())
+}
+
+#[cfg(windows)]
+fn locate_bare_windows(
+    binary: PathBuf,
+    path: Option<&std::ffi::OsStr>,
+    dirs: &[PathBuf],
+    pathext: Option<&std::ffi::OsStr>,
+) -> PathBuf {
+    if binary.components().count() > 1 || binary.is_absolute() {
+        return binary;
+    }
+    let native = native_pathext_exts(pathext);
+    let path_dirs: Vec<PathBuf> = path
+        .map(|p| {
+            std::env::split_paths(p)
+                .filter(|d| !d.as_os_str().is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    for dir in path_dirs.iter().chain(dirs.iter()) {
+        if let Some(found) = resolve_native_candidate(&dir.join(&binary), &native) {
+            return found;
+        }
+    }
+    binary
 }
 
 fn warn_if_unresolvable(what: &str, binary: &Path, searched: bool) {
@@ -1628,7 +1787,71 @@ esac
     fn bare_names_resolve_on_path_and_paths_must_exist() {
         assert!(!resolves(Path::new("definitely-not-a-real-binary-xyz")));
         assert!(!resolves(Path::new("/definitely/not/here")));
+        #[cfg(windows)]
+        assert!(resolves(&std::env::current_exe().unwrap()));
+        #[cfg(not(windows))]
         assert!(resolves(Path::new("/bin/sh")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_locate_bare_prefers_native_exe_and_rejects_batch_shims() {
+        let dir = tempfile::tempdir().unwrap();
+        let shim_dir = dir.path().join("npm");
+        let native_dir = dir.path().join("winget");
+        std::fs::create_dir_all(&shim_dir).unwrap();
+        std::fs::create_dir_all(&native_dir).unwrap();
+
+        let shim = shim_dir.join("claude.cmd");
+        let bat = shim_dir.join("claude.bat");
+        let native = native_dir.join("claude.exe");
+        let versioned = native_dir.join("claude-2.1.exe");
+        std::fs::write(&shim, b"@echo off\r\n").unwrap();
+        std::fs::write(&bat, b"@echo off\r\n").unwrap();
+        std::fs::write(&native, b"MZ").unwrap();
+        std::fs::write(&versioned, b"MZ").unwrap();
+
+        let pathext = Some(std::ffi::OsStr::new(".COM;.EXE;.BAT;.CMD"));
+
+        // Native .exe in fallback dir wins over .cmd/.bat shims on PATH.
+        let found = locate_bare_windows(
+            PathBuf::from("claude"),
+            Some(shim_dir.as_os_str()),
+            std::slice::from_ref(&native_dir),
+            pathext,
+        );
+        assert_eq!(found, native);
+
+        // Versioned stem with a dot resolves `claude-2.1.exe`.
+        let found_versioned = locate_bare_windows(
+            PathBuf::from("claude-2.1"),
+            Some(native_dir.as_os_str()),
+            &[],
+            pathext,
+        );
+        assert_eq!(found_versioned, versioned);
+        assert!(resolves_windows(
+            Path::new("claude-2.1"),
+            Some(native_dir.as_os_str()),
+            pathext,
+        ));
+        assert!(resolves_windows(&native, None, pathext));
+
+        // Batch shims alone are strictly refused (both bare and explicit path).
+        let shim_only = locate_bare_windows(
+            PathBuf::from("claude"),
+            Some(shim_dir.as_os_str()),
+            &[],
+            pathext,
+        );
+        assert_eq!(shim_only, PathBuf::from("claude"));
+        assert!(!resolves_windows(
+            Path::new("claude"),
+            Some(shim_dir.as_os_str()),
+            pathext,
+        ));
+        assert!(!resolves_windows(&shim, None, pathext));
+        assert!(!resolves_windows(&bat, None, pathext));
     }
 
     #[cfg(unix)]

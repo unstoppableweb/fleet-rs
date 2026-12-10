@@ -149,12 +149,13 @@ mod tests {
     use super::*;
 
     fn backend(connections: usize, per: usize) -> Backend {
-        Backend::new(
-            McpOptions::stdio(Paths::new("/nonexistent")).pool(PoolOptions {
-                connections,
-                waits_per_connection: per,
-            }),
-        )
+        let mut opts = McpOptions::stdio(Paths::new("/nonexistent")).pool(PoolOptions {
+            connections,
+            waits_per_connection: per,
+        });
+        // Connect-only so the test never spawns a real daemon into a writable root.
+        opts.spawn = None;
+        Backend::new(opts)
     }
 
     #[tokio::test]

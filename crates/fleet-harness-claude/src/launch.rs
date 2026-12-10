@@ -4,7 +4,11 @@
 //! §11.2. Values that can start with `-` (ids, prompts, models) use the
 //! `--flag=value` form so they can never be parsed as another flag.
 
+#[cfg(any(windows, test))]
+use std::ffi::OsStr;
 use std::ffi::OsString;
+#[cfg(any(windows, test))]
+use std::path::Path;
 
 use fleet_core::model::PermissionMode;
 use fleet_core::session_credential::SESSION_CREDENTIAL_ENV;
@@ -23,6 +27,15 @@ use crate::config::ClaudeConfig;
 /// Longest `--append-system-prompt` value passed on the command line
 /// (Linux caps a single argument at 128 KiB).
 const MAX_ARG_BYTES: usize = 100 * 1024;
+
+/// Windows `CreateProcessW` caps the full UTF-16 command line at 32,767 code
+/// units. Spill `--mcp-config` to a private session file once the planned
+/// command line exceeds 24 KiB UTF-16 code units, and fail closed past 28 KiB
+/// UTF-16 code units.
+#[cfg(windows)]
+pub(crate) const WINDOWS_MCP_FILE_THRESHOLD_UTF16: usize = 24 * 1024;
+#[cfg(any(windows, test))]
+pub(crate) const WINDOWS_CMDLINE_MAX_UTF16: usize = 28 * 1024;
 
 /// Asks for readable thinking (see [`plan`]).
 const THINKING_DISPLAY_ARG: &str = "--thinking-display=summarized";
@@ -112,19 +125,25 @@ pub(crate) struct Launch {
     pub(crate) fresh: bool,
     /// Whether the process may be switched to bypass-permissions mode later.
     pub(crate) allow_full_access: bool,
+    /// On Windows, large `--mcp-config` JSON payloads spill out of the command
+    /// line into a private session-scoped file created before spawn.
+    #[cfg(windows)]
+    pub(crate) mcp_config_file: Option<String>,
 }
 
 impl std::fmt::Debug for Launch {
     /// Shows environment variable *names* only: values can be credentials.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let env_keys: Vec<&str> = self.env.iter().map(|(k, _)| k.as_str()).collect();
-        f.debug_struct("Launch")
-            .field("args", &self.args)
+        let mut s = f.debug_struct("Launch");
+        s.field("args", &self.args)
             .field("env_keys", &env_keys)
             .field("session_id", &self.session_id)
             .field("fresh", &self.fresh)
-            .field("allow_full_access", &self.allow_full_access)
-            .finish()
+            .field("allow_full_access", &self.allow_full_access);
+        #[cfg(windows)]
+        s.field("mcp_config_file", &self.mcp_config_file.is_some());
+        s.finish()
     }
 }
 
@@ -259,21 +278,54 @@ pub(crate) fn plan(cfg: &ClaudeConfig, spec: &SessionSpec) -> Result<Launch, Har
     }
 
     let (mcp_json, mcp_env) = mcp_config(&spec.mcp_servers);
-    if let Some(json) = mcp_json {
-        if json.len() > MAX_ARG_BYTES {
-            return Err(HarnessError::Protocol(format!(
-                "MCP server config is {} bytes; the command-line limit is {MAX_ARG_BYTES}",
-                json.len()
-            )));
+    if let Some(json) = &mcp_json
+        && json.len() > MAX_ARG_BYTES
+    {
+        return Err(HarnessError::Protocol(format!(
+            "MCP server config is {} bytes; the command-line limit is {MAX_ARG_BYTES}",
+            json.len()
+        )));
+    }
+
+    let mut tail_args: Vec<OsString> =
+        Vec::with_capacity(spec.plugin_roots.len() * 2 + cfg.extra_args.len());
+    for root in &spec.plugin_roots {
+        tail_args.push(OsString::from("--plugin-dir"));
+        tail_args.push(root.clone().into_os_string());
+    }
+    tail_args.extend(cfg.extra_args.iter().cloned());
+
+    #[cfg(windows)]
+    let mcp_config_file = if let Some(json) = mcp_json {
+        let inline_flag = OsString::from(format!("--mcp-config={json}"));
+        let inline_len = windows_cmdline_utf16_len(&cfg.binary, &args)
+            .saturating_add(1)
+            .saturating_add(quoted_utf16_len(&inline_flag))
+            .saturating_add(
+                tail_args
+                    .iter()
+                    .map(|a| 1usize.saturating_add(quoted_utf16_len(a)))
+                    .sum::<usize>(),
+            );
+        if inline_len > WINDOWS_MCP_FILE_THRESHOLD_UTF16 {
+            Some(json)
+        } else {
+            args.push(inline_flag);
+            None
         }
+    } else {
+        None
+    };
+
+    #[cfg(not(windows))]
+    if let Some(json) = mcp_json {
         args.push(OsString::from(format!("--mcp-config={json}")));
     }
 
-    for root in &spec.plugin_roots {
-        args.push(OsString::from("--plugin-dir"));
-        args.push(root.clone().into_os_string());
-    }
-    args.extend(cfg.extra_args.iter().cloned());
+    args.extend(tail_args);
+
+    #[cfg(windows)]
+    check_windows_cmdline_limit(&cfg.binary, &args)?;
 
     let mut env = env_edits(cfg, spec, mcp_env);
     let excluded = spec.managed_mcp_env_names.as_deref().ok_or_else(|| {
@@ -305,7 +357,73 @@ pub(crate) fn plan(cfg: &ClaudeConfig, spec: &SessionSpec) -> Result<Launch, Har
         session_id,
         fresh,
         allow_full_access,
+        #[cfg(windows)]
+        mcp_config_file,
     })
+}
+
+/// Computes the UTF-16 code-unit length of a single Win32 `CommandLineToArgvW`
+/// quoted argument.
+#[cfg(any(windows, test))]
+fn quoted_utf16_len(arg: &OsStr) -> usize {
+    #[cfg(windows)]
+    let units: Vec<u16> = {
+        use std::os::windows::ffi::OsStrExt as _;
+        arg.encode_wide().collect()
+    };
+    #[cfg(not(windows))]
+    let units: Vec<u16> = arg.to_string_lossy().encode_utf16().collect();
+
+    let needs_quotes = units.is_empty()
+        || units
+            .iter()
+            .any(|&u| u == u16::from(b' ') || u == u16::from(b'\t') || u == u16::from(b'"'));
+    if !needs_quotes {
+        return units.len();
+    }
+    let mut len = 2usize; // opening and closing '"'
+    let mut backslashes = 0usize;
+    for &u in &units {
+        if u == u16::from(b'\\') {
+            backslashes += 1;
+        } else if u == u16::from(b'"') {
+            len = len.saturating_add(backslashes * 2 + 2);
+            backslashes = 0;
+        } else {
+            len = len.saturating_add(backslashes + 1);
+            backslashes = 0;
+        }
+    }
+    len.saturating_add(backslashes * 2)
+}
+
+/// Estimates the full Windows `CreateProcessW` UTF-16 command line length
+/// (including spaces between arguments and the trailing NUL).
+#[cfg(any(windows, test))]
+pub(crate) fn windows_cmdline_utf16_len(program: &Path, args: &[OsString]) -> usize {
+    let mut total = quoted_utf16_len(program.as_os_str());
+    for arg in args {
+        total = total
+            .saturating_add(1)
+            .saturating_add(quoted_utf16_len(arg));
+    }
+    total.saturating_add(1)
+}
+
+/// Enforces the conservative Windows UTF-16 command-line ceiling
+/// (`WINDOWS_CMDLINE_MAX_UTF16`) well below Win32's 32,767 code-unit cap.
+#[cfg(any(windows, test))]
+pub(crate) fn check_windows_cmdline_limit(
+    program: &Path,
+    args: &[OsString],
+) -> Result<(), HarnessError> {
+    let len = windows_cmdline_utf16_len(program, args);
+    if len > WINDOWS_CMDLINE_MAX_UTF16 {
+        return Err(HarnessError::Protocol(format!(
+            "claude command line is {len} UTF-16 code units; the Windows limit is {WINDOWS_CMDLINE_MAX_UTF16}"
+        )));
+    }
+    Ok(())
 }
 
 /// The `--mcp-config` JSON for the extra MCP servers, and the environment
@@ -837,5 +955,55 @@ mod tests {
                 .any(|(k, v)| k == "PWD" && v.as_deref() == Some("/work"))
         );
         assert!(env.iter().any(|(k, v)| k == "DROP" && v.is_none()));
+    }
+
+    #[test]
+    fn windows_cmdline_limit_rejects_oversized_argv() {
+        let small = vec![OsString::from("--version")];
+        assert!(check_windows_cmdline_limit(Path::new("claude.exe"), &small).is_ok());
+
+        let huge = vec![OsString::from("a".repeat(WINDOWS_CMDLINE_MAX_UTF16))];
+        assert!(matches!(
+            check_windows_cmdline_limit(Path::new("claude.exe"), &huge),
+            Err(HarnessError::Protocol(_))
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_large_mcp_config_spills_to_file_and_oversized_prompt_fails_closed() {
+        let mut s = spec();
+        // Build enough MCP servers to push inline `--mcp-config=` past the 24 KiB UTF-16 threshold.
+        for i in 0..220 {
+            s.mcp_servers.push(McpServerSpec {
+                name: format!("server_{i:03}").into(),
+                transport: McpTransport::Stdio {
+                    command: "node".into(),
+                    args: vec![
+                        "--experimental-flag".into(),
+                        format!("mcp-server-script-{i:03}.mjs"),
+                    ],
+                    env: vec![("API_TOKEN".into(), format!("secret-{i}"))],
+                },
+            });
+        }
+        let planned = plan(&ClaudeConfig::default(), &s).unwrap();
+        assert!(
+            planned.mcp_config_file.is_some(),
+            "large MCP config should spill out of Windows argv into a private file"
+        );
+        assert!(
+            !argv(&planned)
+                .iter()
+                .any(|a| a.starts_with("--mcp-config=")),
+            "spilled MCP config must not remain inline in argv"
+        );
+
+        let mut huge_prompt = spec();
+        huge_prompt.system_prompt_append = Some("x".repeat(WINDOWS_CMDLINE_MAX_UTF16));
+        assert!(matches!(
+            plan(&ClaudeConfig::default(), &huge_prompt),
+            Err(HarnessError::Protocol(_))
+        ));
     }
 }

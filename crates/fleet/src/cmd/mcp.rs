@@ -3,7 +3,7 @@
 use std::fmt::Write as _;
 #[cfg(unix)]
 use std::fs::OpenOptions;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::io::Write as _;
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
@@ -153,14 +153,31 @@ fn write_token(path: &Path, token: &str) -> Result<()> {
         .with_context(|| format!("write {}", path.display()))
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn write_token(path: &Path, token: &str) -> Result<()> {
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        fleet_core::win_fs::create_private_dir(dir)
+            .with_context(|| format!("create {}", dir.display()))?;
+    }
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("replace {}", path.display())),
+    }
+    let mut file = fleet_core::win_fs::create_private_file_new(path)
+        .with_context(|| format!("create {}", path.display()))?;
+    file.write_all(token.as_bytes())
+        .with_context(|| format!("write {}", path.display()))
+}
+
+#[cfg(not(any(unix, windows)))]
 fn write_token(_path: &Path, _token: &str) -> Result<()> {
     anyhow::bail!("private token files are not implemented on this platform")
 }
 
 #[cfg(test)]
 mod tests {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     use fleet_test_tempdir as tempfile;
 
     #[cfg(unix)]
@@ -168,20 +185,24 @@ mod tests {
 
     use super::*;
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn token_file_is_private_and_replaced() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("run").join("t.token");
         write_token(&path, "first-token-0123456789").unwrap();
+        #[cfg(unix)]
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
         write_token(&path, "second-token-0123456789").unwrap();
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
             "second-token-0123456789"
         );
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
+        #[cfg(unix)]
+        {
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
     }
 
     #[test]

@@ -556,18 +556,11 @@ impl HarnessDriver for FakeDriver {
                         },
                     );
                     spec.ensure_can_open()?;
-                    Some(
-                        supervisor
-                            .spawn(
-                                SpawnSpec::new("cat")
-                                    .env(policy)
-                                    .label(format!("fake-{}", spec.session)),
-                            )
-                            .map_err(|e| HarnessError::Launch {
-                                program: "cat".into(),
-                                message: e.to_string(),
-                            })?,
-                    )
+                    let (program, spawn) = fake_proc_spec(policy, format!("fake-{}", spec.session));
+                    Some(supervisor.spawn(spawn).map_err(|e| HarnessError::Launch {
+                        program,
+                        message: e.to_string(),
+                    })?)
                 }
                 _ => None,
             };
@@ -975,6 +968,27 @@ impl HarnessSession for FakeSession {
             .await
             .map_err(|_| HarnessError::Closed)?;
         rx.await.map_err(|_| HarnessError::Closed)
+    }
+}
+
+/// Builds a portable stdin-blocking child spec for `proc=1` fake sessions.
+fn fake_proc_spec(policy: EnvPolicy, label: String) -> (String, SpawnSpec) {
+    #[cfg(windows)]
+    {
+        let program = std::env::var_os("SystemRoot").map_or_else(
+            || std::path::PathBuf::from(r"C:\Windows\System32\sort.exe"),
+            |root| std::path::PathBuf::from(root).join(r"System32\sort.exe"),
+        );
+        let name = program.to_string_lossy().into_owned();
+        let spec = SpawnSpec::new(&program).env(policy).label(label);
+        (name, spec)
+    }
+    #[cfg(not(windows))]
+    {
+        (
+            "cat".to_owned(),
+            SpawnSpec::new("cat").env(policy).label(label),
+        )
     }
 }
 
@@ -2015,7 +2029,6 @@ mod tests {
     use super::*;
     use crate::sink::{EventStream, channel};
     use fleet_core::SessionId;
-    #[cfg(unix)]
     use fleet_proc::Supervisor;
 
     async fn open(agent: &str) -> (Arc<dyn HarnessSession>, EventStream) {
@@ -2472,17 +2485,15 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     async fn open_proc(agent: &str, sup: &Supervisor) -> (Arc<dyn HarnessSession>, EventStream) {
         let (sink, stream) = channel(256);
-        let mut spec = SessionSpec::new(SessionId::new(), HarnessKind::Fake, "/tmp".into());
+        let mut spec = SessionSpec::new(SessionId::new(), HarnessKind::Fake, std::env::temp_dir());
         spec.harness.agent = Some(agent.into());
         let driver = FakeDriver::default().with_supervisor(sup.clone());
         let session = driver.open(spec, sink).await.unwrap();
         (session, stream)
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn proc_sessions_hold_a_supervised_child_until_closed() {
         let sup = Supervisor::new();
@@ -2508,11 +2519,14 @@ mod tests {
         assert_eq!(sup.live_count(), 0, "the child is gone after close");
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn history_exit_proof_requires_a_successful_wait() {
         let supervisor = Supervisor::new();
-        let child = supervisor.spawn(SpawnSpec::new("true")).unwrap();
+        #[cfg(windows)]
+        let spec = SpawnSpec::new("cmd.exe").args(["/c", "exit", "0"]);
+        #[cfg(not(windows))]
+        let spec = SpawnSpec::new("true");
+        let child = supervisor.spawn(spec).unwrap();
         let confirmed = AtomicBool::new(false);
         let outcome =
             tokio::time::timeout(Duration::from_secs(5), child_exit(Some(&child), &confirmed))
@@ -2522,17 +2536,26 @@ mod tests {
         assert!(confirmed.load(Ordering::Acquire));
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn a_dying_child_ends_the_session_with_an_error() {
         let sup = Supervisor::new();
         let (_session, mut stream) = open_proc("fake:proc=1", &sup).await;
         let pid = sup.children()[0].pid;
-        let killed = std::process::Command::new("kill")
-            .args(["-9", &pid.to_string()])
-            .status()
-            .unwrap();
-        assert!(killed.success());
+        #[cfg(windows)]
+        {
+            assert!(
+                fleet_core::win_fs::terminate_and_wait(pid, Duration::from_secs(5)),
+                "child process {pid} should terminate"
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            let killed = std::process::Command::new("kill")
+                .args(["-9", &pid.to_string()])
+                .status()
+                .unwrap();
+            assert!(killed.success());
+        }
         let error = loop {
             match tokio::time::timeout(Duration::from_secs(10), stream.recv())
                 .await

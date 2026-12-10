@@ -646,15 +646,21 @@ impl PreparedAttachment {
         path: &Path,
         file: impl Into<Arc<fs::File>>,
     ) -> io::Result<Self> {
-        if !path.is_absolute()
-            || path.parent()
-                != Some(
-                    home.canonicalize()?
-                        .join("attachments")
-                        .join(session.to_string())
-                        .as_path(),
-                )
-        {
+        let expected_parent = home
+            .canonicalize()?
+            .join("attachments")
+            .join(session.to_string());
+        let parent_matches = path.parent().is_some_and(|parent| {
+            #[cfg(windows)]
+            {
+                crate::win_fs::path_eq_ci(parent, &expected_parent)
+            }
+            #[cfg(not(windows))]
+            {
+                parent == expected_parent.as_path()
+            }
+        });
+        if !path.is_absolute() || !parent_matches {
             return Err(invalid_copy());
         }
         let file = file.into();
@@ -680,7 +686,17 @@ impl PreparedAttachment {
     /// Whether this delivery names exactly this copy and its owning session.
     #[must_use]
     pub fn matches(&self, session: crate::SessionId, path: &Path) -> bool {
-        self.session == session && self.path == path
+        if self.session != session {
+            return false;
+        }
+        #[cfg(windows)]
+        {
+            crate::win_fs::path_eq_ci(&self.path, path)
+        }
+        #[cfg(not(windows))]
+        {
+            self.path == path
+        }
     }
 
     /// Checks the name against the pinned descriptor without opening the file again.
