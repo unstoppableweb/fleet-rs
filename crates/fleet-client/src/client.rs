@@ -420,6 +420,20 @@ impl Client {
         }
         if matches!(
             body,
+            RequestBody::ScheduleSend {
+                every_s: Some(_),
+                ..
+            }
+        ) && !self
+            .manifest()
+            .has_feature(feature::SCHEDULED_SENDS_RECURRING)
+        {
+            return Err(ClientError::Unsupported {
+                method: feature::SCHEDULED_SENDS_RECURRING,
+            });
+        }
+        if matches!(
+            body,
             RequestBody::UpdateProject {
                 allow_unrelated_history: true,
                 ..

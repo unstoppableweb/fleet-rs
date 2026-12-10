@@ -32,7 +32,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use data_encoding::HEXLOWER;
 use fleet_core::event::{Notice, Severity};
 use fleet_core::mcp_servers::McpAuthState;
-use fleet_core::model::Session;
+use fleet_core::model::{HarnessKind, Session};
 use fleet_core::plugins::{PluginSelection, SelectionRecord, SessionPluginsInfo};
 use fleet_core::{Capabilities, McpSignInId, SessionId};
 use fleet_harness::PluginSet;
@@ -58,6 +58,7 @@ pub(super) struct PluginState {
     pub(super) applied: AtomicU64,
     /// Fingerprint of the set the harness runs (plugins and managed MCP).
     pub(super) fingerprint: Mutex<Option<String>>,
+    managed_fingerprint: Option<String>,
     /// Active managed OAuth identities admitted by the harness. No allocation
     /// is kept when the selection has no signed-in OAuth servers.
     pub(super) auth_sign_in_ids: Mutex<Option<Vec<(compact_str::CompactString, McpSignInId)>>>,
@@ -78,6 +79,7 @@ impl PluginState {
             desired: AtomicU64::new(0),
             applied: AtomicU64::new(0),
             fingerprint: Mutex::new(None),
+            managed_fingerprint: None,
             auth_sign_in_ids: Mutex::new(None),
             loads_plugins: AtomicBool::new(false),
             command_selection: None,
@@ -105,6 +107,8 @@ pub(super) struct OpenPlugins {
     pub(super) roots: Vec<std::path::PathBuf>,
     pub(super) mcp_servers: Vec<fleet_harness::McpServerSpec>,
     pub(super) route_guards: Vec<crate::mcp_servers::McpSessionRoute>,
+    pub(super) managed_env_names: Option<Vec<String>>,
+    pub(super) managed_stdio: Vec<fleet_harness::McpServerSpec>,
     pub(super) fingerprint: Option<String>,
     pub(super) state: PluginState,
     pub(super) notices: Vec<Notice>,
@@ -186,6 +190,19 @@ fn combined_fingerprint(
     Some(HEXLOWER.encode(&hasher.finalize()))
 }
 
+fn managed_fingerprint(
+    names: &[compact_str::CompactString],
+    managed: &crate::mcp_servers::ManagedMcpSpecs,
+) -> Option<String> {
+    combined_fingerprint(
+        None,
+        names,
+        &managed.revisions,
+        &managed.auth_states,
+        managed.auth_sign_in_ids.as_deref(),
+    )
+}
+
 /// Fingerprint only whether a usable sign-in exists. Token rotation, scopes,
 /// expiry updates, and transient refresh failures keep the same harness spec.
 fn auth_state_fingerprint(state: &McpAuthState) -> u8 {
@@ -230,7 +247,10 @@ impl Env {
         caps: &Capabilities,
     ) -> OpenPlugins {
         let service = &self.deps.plugins;
-        let record = match service.session_selection(session.id).await {
+        let claude = session.harness.kind == HarnessKind::Claude;
+        let selection = service.session_selection(session.id).await;
+        let managed_env_names = (!claude || selection.is_ok()).then(Vec::new);
+        let record = match selection {
             Ok(record) => record.unwrap_or_default(),
             Err(e) => {
                 tracing::warn!(session = %session.id, error = %e.message, "reading the plugin selection failed");
@@ -243,11 +263,14 @@ impl Env {
             roots: Vec::new(),
             mcp_servers: Vec::new(),
             route_guards: Vec::new(),
+            managed_env_names,
+            managed_stdio: Vec::new(),
             fingerprint: None,
             state: PluginState {
                 desired: AtomicU64::new(generation),
                 applied: AtomicU64::new(generation),
                 fingerprint: Mutex::new(None),
+                managed_fingerprint: None,
                 auth_sign_in_ids: Mutex::new(None),
                 loads_plugins: AtomicBool::new(false),
                 command_selection: None,
@@ -305,6 +328,8 @@ impl Env {
                 session.id,
                 &self.deps.endpoints,
                 &[],
+                session.harness.kind,
+                true,
             )
         })
         .await;
@@ -318,11 +343,13 @@ impl Env {
                     format!("managed MCP servers could not be prepared: {}", e.message),
                 ));
                 failed = true;
+                if claude {
+                    out.managed_env_names = None;
+                }
                 crate::mcp_servers::ManagedMcpSpecs::default()
             }
             None => crate::mcp_servers::ManagedMcpSpecs::default(),
         };
-        out.notices.extend(managed.notices);
         let mcp_fingerprint = combined_fingerprint(
             plugin_fingerprint,
             &record.selection.mcp_servers,
@@ -330,6 +357,13 @@ impl Env {
             &managed.auth_states,
             managed.auth_sign_in_ids.as_deref(),
         );
+        if claude {
+            out.state.managed_fingerprint =
+                managed_fingerprint(&record.selection.mcp_servers, &managed);
+            if out.managed_env_names.is_some() {
+                out.managed_env_names = Some(managed.env_names);
+            }
+        }
         out.fingerprint.clone_from(&mcp_fingerprint);
         *out.state.fingerprint.lock() = mcp_fingerprint;
         out.state
@@ -338,6 +372,8 @@ impl Env {
             .clone_from(&managed.auth_sign_in_ids);
         // Adapters drop transports the agent cannot take, with a notice, using
         // the capabilities they negotiated (an ACP agent's are known only then).
+        out.notices.extend(managed.notices);
+        out.managed_stdio = managed.stdio;
         plugin_mcp.extend(managed.specs);
         out.mcp_servers = plugin_mcp;
         out.route_guards = managed.route_guards;
@@ -493,7 +529,9 @@ impl Env {
 /// How the actor's attempt to bring the harness up to date went.
 pub(super) enum Prepared {
     /// The harness already runs what is stored.
-    Current { generation: u64 },
+    Current {
+        generation: u64,
+    },
     /// Switch the harness to this set.
     Switch {
         generation: u64,
@@ -501,6 +539,10 @@ pub(super) enum Prepared {
         notices: Vec<Notice>,
         route_guards: Vec<crate::mcp_servers::McpSessionRoute>,
         auth_changed: bool,
+    },
+    ManagedRestart {
+        known: bool,
+        notices: Vec<Notice>,
     },
     /// Nothing to do but report.
     Skip {
@@ -516,24 +558,31 @@ pub(super) async fn prepare(
     env: &Arc<Env>,
     live: &super::index::Live,
     caps: &Capabilities,
-    current_routes: &[crate::mcp_servers::McpSessionRoute],
+    admitted: Option<&super::env::Admitted>,
 ) -> Prepared {
     let service = &env.deps.plugins;
-    let (id, target) = {
+    let (id, target, harness) = {
         let row = live.row.lock();
-        (row.id, Target::for_harness(&row.harness))
+        (row.id, Target::for_harness(&row.harness), row.harness.kind)
     };
     let record = match service.session_selection(id).await {
         Ok(record) => record.unwrap_or_default(),
         Err(e) => {
+            let notices = vec![notice(
+                Severity::Warning,
+                "plugins_failed",
+                format!("could not read the plugin selection: {}", e.message),
+            )];
+            if harness == HarnessKind::Claude {
+                return Prepared::ManagedRestart {
+                    known: false,
+                    notices,
+                };
+            }
             return Prepared::Skip {
                 generation: live.plugins.desired.load(Ordering::Acquire),
                 mark_applied: false,
-                notices: vec![notice(
-                    Severity::Warning,
-                    "plugins_failed",
-                    format!("could not read the plugin selection: {}", e.message),
-                )],
+                notices,
             };
         }
     };
@@ -542,6 +591,7 @@ pub(super) async fn prepare(
     let mut roots = Vec::new();
     let mut mcp = Vec::new();
     let mut plugin_fingerprint = None;
+    let mut plugin_failed = false;
     if caps.plugins {
         match service
             .materialize(&live.plugins.lease, target, &record.selection)
@@ -556,15 +606,19 @@ pub(super) async fn prepare(
                 mcp = set.mcp_servers;
             }
             Err(e) => {
-                return Prepared::Skip {
-                    generation,
-                    mark_applied: false,
-                    notices: vec![notice(
-                        Severity::Warning,
-                        "plugins_failed",
-                        format!("plugins could not be prepared: {}", e.message),
-                    )],
-                };
+                notices.push(notice(
+                    Severity::Warning,
+                    "plugins_failed",
+                    format!("plugins could not be prepared: {}", e.message),
+                ));
+                if harness != HarnessKind::Claude {
+                    return Prepared::Skip {
+                        generation,
+                        mark_applied: false,
+                        notices,
+                    };
+                }
+                plugin_failed = true;
             }
         }
     } else if !record.selection.enabled.is_empty() {
@@ -580,26 +634,56 @@ pub(super) async fn prepare(
             &record.selection.mcp_servers,
             id,
             &env.deps.endpoints,
-            current_routes,
+            admitted.map_or(&[][..], super::env::Admitted::mcp_routes),
+            harness,
+            false,
         )
     })
     .await;
     let managed = match managed {
         Some(Ok(managed)) => managed,
         Some(Err(e)) => {
-            return Prepared::Skip {
-                generation,
-                mark_applied: false,
-                notices: vec![notice(
-                    Severity::Warning,
-                    "mcp_servers_failed",
-                    format!("managed MCP servers could not be prepared: {}", e.message),
-                )],
+            notices.push(notice(
+                Severity::Warning,
+                "mcp_servers_failed",
+                format!("managed MCP servers could not be prepared: {}", e.message),
+            ));
+            return if harness == HarnessKind::Claude {
+                Prepared::ManagedRestart {
+                    known: false,
+                    notices,
+                }
+            } else {
+                Prepared::Skip {
+                    generation,
+                    mark_applied: false,
+                    notices,
+                }
             };
         }
         None => crate::mcp_servers::ManagedMcpSpecs::default(),
     };
+    let managed_revoked = admitted
+        .and_then(|admitted| admitted.managed_stdio.as_ref())
+        .is_some_and(|stdio| stdio.cancel.is_cancelled());
+    let managed_changed = harness == HarnessKind::Claude
+        && (managed_revoked
+            || managed_fingerprint(&record.selection.mcp_servers, &managed)
+                != live.plugins.managed_fingerprint);
     notices.extend(managed.notices);
+    if managed_changed {
+        return Prepared::ManagedRestart {
+            known: true,
+            notices,
+        };
+    }
+    if plugin_failed {
+        return Prepared::Skip {
+            generation,
+            mark_applied: false,
+            notices,
+        };
+    }
     let auth_changed = *live.plugins.auth_sign_in_ids.lock() != managed.auth_sign_in_ids;
     mcp.extend(managed.specs);
     let fingerprint = combined_fingerprint(

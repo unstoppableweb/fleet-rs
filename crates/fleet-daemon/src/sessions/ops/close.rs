@@ -157,6 +157,7 @@ impl Env {
         tree_stop: Option<&super::tree::TreeStop>,
     ) -> ServiceResult<()> {
         let mut session = self.load(id).await?;
+        self.require_managed_stdio_exit(id)?;
         if self.model_choice_phase(&session, false)
             != Some(fleet_core::model::ModelChoicePhase::Orphaned)
             && let Some(blocked) = super::choice::blocked(self, &session, false)

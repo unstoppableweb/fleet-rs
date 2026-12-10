@@ -118,7 +118,7 @@ mod held_input;
 mod owned_dispatch;
 use owned_dispatch::OwnedTurn;
 
-use super::env::{Admitted, Env};
+use super::env::{Admitted, Env, managed_stdio_exit_error};
 use super::hooks::{OwnedEnd, SessionEnd, TurnEnd, TurnEndSource};
 use super::index::{Live, MailboxClose, Phase};
 use super::pending::{PendingItems, stretched};
@@ -1890,13 +1890,22 @@ impl Actor {
                 "turn names were not written before the session ended"
             );
         }
+        if self.endpoint_change.is_some()
+            && let Some(admitted) = self.admitted.as_mut()
+        {
+            admitted.release_routes();
+        }
+        let managed_reaped = self.reap_managed_stdio().await;
+        if !managed_reaped {
+            self.env.unconfirmed_managed_stdio.lock().insert(self.id);
+        }
         let endpoint_result = if let Some(command) = self.endpoint_change.take() {
-            Some(Box::pin(self.finish_endpoint_change(*command)).await)
+            Some(Box::pin(self.finish_endpoint_change(*command, managed_reaped)).await)
         } else {
             None
         };
         let mut teardown = Some(self.env.source_uses.invalidate(self.id).await);
-        self.end(&mut teardown).await;
+        self.end(&mut teardown, managed_reaped).await;
         if let Some((reply, result)) = endpoint_result {
             let _ = reply.send(result);
         }
@@ -2199,7 +2208,11 @@ impl Actor {
 
     /// Final bookkeeping. Order matters: leave the index, then give the permit
     /// back, then answer whoever waits for the close.
-    async fn end(&mut self, teardown: &mut Option<super::source_use::SourceHold>) {
+    async fn end(
+        &mut self,
+        teardown: &mut Option<super::source_use::SourceHold>,
+        managed_reaped: bool,
+    ) {
         self.reg.release().await;
         drop(self.admitted.take());
         if let Some((reply, usage)) = self.close_reply.take() {
@@ -2211,7 +2224,9 @@ impl Actor {
                 .closing
                 .as_ref()
                 .is_some_and(|closing| closing.policy == ClosePolicy::BackgroundWait);
-            let result = if expiring_wait && self.expired_wait.is_some() {
+            let result = if !managed_reaped {
+                Err(managed_stdio_exit_error())
+            } else if expiring_wait && self.expired_wait.is_some() {
                 Err(ServiceError::unavailable(
                     "background_wait_close_unconfirmed",
                 ))
@@ -2238,6 +2253,17 @@ impl Actor {
             }
             self.publish_acp_close(result.clone());
             let _ = reply.send(result.map_err(CallError::from));
+        }
+    }
+
+    async fn reap_managed_stdio(&mut self) -> bool {
+        match self
+            .admitted
+            .as_mut()
+            .and_then(|admitted| admitted.managed_stdio.as_mut())
+        {
+            Some(stdio) => stdio.reap().await,
+            None => true,
         }
     }
 
@@ -2823,9 +2849,10 @@ impl Actor {
     async fn finish_endpoint_change(
         &mut self,
         command: EndpointCmd,
+        managed_reaped: bool,
     ) -> (Reply<Session>, Result<Session, CallError>) {
-        if let Some(admitted) = self.admitted.as_mut() {
-            admitted.release_routes();
+        if !managed_reaped {
+            return (command.reply, Err(managed_stdio_exit_error().into()));
         }
         let mut row = self.live.row.lock().clone();
         let result = if let Some(error) = command.failure {
@@ -4896,13 +4923,15 @@ impl Actor {
     /// caller to park and resume the session; every other problem is reported
     /// as a notice and the turn goes ahead with what the harness has.
     async fn settle_plugins(&mut self) -> Result<(), CallError> {
+        const MANAGED_RESTART: &str =
+            "Restart the Claude session to apply this managed MCP selection.";
         let desired = self.live.plugins.desired.load(Ordering::Acquire);
         if desired == self.live.plugins.applied.load(Ordering::Acquire) {
             return Ok(());
         }
-        let current_routes = self.admitted.as_ref().map_or(&[][..], Admitted::mcp_routes);
         let prepared =
-            super::plugins::prepare(&self.env, &self.live, &self.caps, current_routes).await;
+            super::plugins::prepare(&self.env, &self.live, &self.caps, self.admitted.as_ref())
+                .await;
         let (generation, set, notices, route_guards, auth_changed) = match prepared {
             super::plugins::Prepared::Current { generation } => {
                 let fingerprint = self.live.plugins.fingerprint.lock().clone();
@@ -4924,6 +4953,17 @@ impl Actor {
                     self.announce_plugins();
                 }
                 return Ok(());
+            }
+            super::plugins::Prepared::ManagedRestart { known, notices } => {
+                let reaped = self.reap_managed_stdio().await;
+                for notice in notices {
+                    self.emitter.emit(EventKind::Notice { notice });
+                }
+                return if known && reaped && self.can_restart_for_plugins() {
+                    Err(CallError::Reopen)
+                } else {
+                    Err(ServiceError::conflict(MANAGED_RESTART).into())
+                };
             }
             super::plugins::Prepared::Switch {
                 generation,
@@ -4969,11 +5009,7 @@ impl Actor {
             Err(HarnessError::Closed) => Err(CallError::Gone),
             Err(HarnessError::Unsupported(_)) => {
                 // Restart + resume with the new set, if that loses nothing.
-                let can_restart = self.live.resumable.load(Ordering::Relaxed)
-                    && !self.live.background.load(Ordering::Relaxed)
-                    && self.live.delegates.load(Ordering::Relaxed) == 0
-                    && self.live.handle.parkable();
-                if can_restart {
+                if self.can_restart_for_plugins() {
                     Err(CallError::Reopen)
                 } else {
                     self.emitter.emit(EventKind::Notice {
@@ -5002,6 +5038,13 @@ impl Actor {
                 Ok(())
             }
         }
+    }
+
+    fn can_restart_for_plugins(&self) -> bool {
+        self.live.resumable.load(Ordering::Relaxed)
+            && !self.live.background.load(Ordering::Relaxed)
+            && self.live.delegates.load(Ordering::Relaxed) == 0
+            && self.live.handle.parkable()
     }
 
     /// Brings the harness up to date with the row's permission mode, model

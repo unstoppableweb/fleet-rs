@@ -82,7 +82,7 @@ struct StubState {
     fail_next_exchange: AtomicBool,
 }
 
-struct OAuthStub {
+pub(super) struct OAuthStub {
     addr: SocketAddr,
     shared: Arc<StubState>,
     task: JoinHandle<()>,
@@ -523,6 +523,15 @@ fn private_client_secret_file(temp: &TempDir) -> PathBuf {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
     path
+}
+
+pub(super) async fn signed_in_claude_http(kernel: &Kernel, temp: &TempDir) -> OAuthStub {
+    let stub = OAuthStub::start().await;
+    let name = "docs".parse::<McpServerName>().unwrap();
+    let config = oauth_server(name.clone(), stub.url("/mcp"), &private_header_file(temp));
+    kernel.deps.mcp_servers.put(config, None).await.unwrap();
+    sign_in(kernel, name).await;
+    stub
 }
 
 async fn signed_in_docs(rig: &Rig, stub: &OAuthStub) -> McpServerName {

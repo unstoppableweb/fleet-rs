@@ -1081,6 +1081,8 @@ mod wire_compatibility {
             input: fleet_core::event::TurnInput::text("later"),
             options: fleet_core::model::SendOptions::default(),
             due_at: Timestamp(2_000_000),
+            every_s: None,
+            last_occurrence: None,
             created_by: fleet_core::scheduled::ScheduledBy::Client {
                 client: "fleet".into(),
             },

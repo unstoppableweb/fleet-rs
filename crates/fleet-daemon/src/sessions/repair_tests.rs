@@ -21,6 +21,118 @@ use tokio::sync::oneshot;
 
 const WAIT: Duration = Duration::from_secs(10);
 
+#[tokio::test]
+async fn managed_reap_failure_blocks_auth_switch_and_close_retry() {
+    use crate::ctx::OpenOrigin;
+    use crate::mcp_servers::stdio::StdioAdmission;
+    use crate::sessions::admission::Wait;
+    use crate::sessions::open::{OnFailure, OpenParams, open_session};
+    use fleet_harness::ResumeMode;
+    use fleet_protocol::request::StopScope;
+    use tokio_util::sync::CancellationToken;
+
+    let rig = Rig::new().await;
+    let env = &rig.kernel.sessions.env;
+    let source = env.load(rig.live_session().await).await.unwrap();
+    let expect_unconfirmed = |result: ServiceResult<()>| {
+        let error = result.expect_err("Unconfirmed managed exit must fail the request.");
+        assert_eq!(error.code, ErrorCode::Unavailable);
+        assert_eq!(
+            error.message,
+            "The managed stdio MCP server did not confirm exit."
+        );
+    };
+    for switch in [true, false] {
+        let id = SessionId::new();
+        let caller = CancellationToken::new();
+        let wait = Wait::Until(Instant::now() + WAIT);
+        let mut admitted = env
+            .admit(&wait, env.hold(None).unwrap(), &caller)
+            .await
+            .unwrap();
+        let cancel = CancellationToken::new();
+        let revoked = cancel.clone();
+        let (release, reap) = oneshot::channel();
+        let (entered, reaping) = oneshot::channel();
+        let worker = tokio::spawn(async move {
+            revoked.cancelled().await;
+            entered.send(()).unwrap();
+            reap.await.unwrap()
+        });
+        admitted.managed_stdio = Some(StdioAdmission::with_test_reap(cancel, worker));
+        let opened = open_session(
+            OpenParams {
+                env: Arc::clone(env),
+                driver: rig.driver.clone(),
+                origin: OpenOrigin::Person,
+                session: Session {
+                    id,
+                    root: id,
+                    native: NativeRef::default(),
+                    ..source.clone()
+                },
+                is_new: true,
+                existing_acp: None,
+                acp_launch: None,
+                acp_deadline: None,
+                reopen_history: None,
+                resume: None,
+                resume_mode: ResumeMode::Continue,
+                fork_history: None,
+                endpoint: None,
+                route_choice: crate::sessions::DelegateRouteChoice::default(),
+                explicit: crate::sessions::settings::Explicit::default(),
+                caps: rig.driver.capabilities(None),
+                notices: Vec::new(),
+                first_turn: None,
+                on_failure: OnFailure::Fail,
+                admitted,
+                wait,
+                caller,
+                claim: env.claim(id).unwrap(),
+                handoff: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        let old_endpoint = switch.then(fleet_core::EndpointId::new);
+        let mut row = env.load(id).await.unwrap();
+        row.endpoint = old_endpoint;
+        row.native_sign_in = Some(!switch);
+        let write = WriteCmd::UpsertSession(row.clone());
+        env.commit_endpoint_choice(&row, Some(&opened.live), write)
+            .await
+            .unwrap();
+        let close = move |env: Arc<Env>| async move {
+            if switch {
+                env.update_endpoint(id, None, OpenOrigin::Person)
+                    .await
+                    .map(|_| ())
+            } else {
+                env.stop(id).await
+            }
+        };
+        let request = tokio::spawn(close(Arc::clone(env)));
+        timeout(WAIT, reaping).await.unwrap().unwrap();
+        assert!(!request.is_finished());
+        assert_eq!(env.load(id).await.unwrap().endpoint, old_endpoint);
+        release.send(false).unwrap();
+        expect_unconfirmed(timeout(WAIT, request).await.unwrap().unwrap());
+        assert_eq!(env.load(id).await.unwrap().endpoint, old_endpoint);
+        expect_unconfirmed(close(Arc::clone(env)).await);
+        if !switch {
+            let resumed = rig
+                .kernel
+                .sessions
+                .resume(&RequestCtx::internal(), id, StopScope::Session)
+                .await;
+            expect_unconfirmed(resumed.map(|_| ()));
+        }
+    }
+    rig.kernel.shutdown().await;
+}
+
 struct Driver {
     fake: FakeDriver,
     exit_on_open: AtomicBool,
@@ -771,6 +883,7 @@ async fn review4_definite_refusal_survives_shutdown_between_verdict_and_receipt(
             TurnInput::text("synthetic scheduled message"),
             fleet_protocol::request::SendOptions::default(),
             Timestamp(Timestamp::now().0 + 60_000),
+            None,
         )
         .await
         .unwrap();

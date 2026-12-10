@@ -1672,6 +1672,9 @@ pub(crate) struct ScheduleArgs {
     /// How long from now: a number and s, m, h or d (`90s`, `15m`, `2h`, `1d`).
     #[arg(long = "in", value_name = "DURATION")]
     pub(crate) in_: Option<String>,
+    /// Repeat at a fixed interval, from 60 seconds to 366 days (for example, 24h).
+    #[arg(long, value_name = "DURATION")]
+    pub(crate) every: Option<String>,
     /// Attach a file from disk (repeatable, up to 10); it is read when the
     /// message is sent. Pasted uploads cannot be scheduled.
     #[arg(long = "attach", value_name = "PATH")]

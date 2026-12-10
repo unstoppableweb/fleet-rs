@@ -1985,6 +1985,32 @@ async fn managed_mcp_oauth_methods_round_trip_and_require_feature() {
 }
 
 #[tokio::test]
+async fn an_old_daemon_does_not_receive_a_recurring_schedule() {
+    let mut script = Script::default();
+    script
+        .manifest
+        .features
+        .retain(|feature| feature != "scheduled_sends.recurring");
+    let (old, mut fake) = pair_with(script, ConnectOptions::default()).await;
+    let request = serde_json::from_value(serde_json::json!({
+        "method": "schedule_send",
+        "params": {
+            "session": SessionId::new(),
+            "input": fleet_core::event::TurnInput::text("check the build"),
+            "due_at": 1_700_000_000_000_i64,
+            "every_s": 60,
+        },
+    }))
+    .unwrap();
+    tokio::select! {
+        _ = fake.request() => panic!("the old daemon received a recurring schedule"),
+        result = old.request(request) => {
+            assert!(matches!(result, Err(ClientError::Unsupported { .. })), "{result:?}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn worktree_groups_are_refused_locally_by_a_daemon_without_the_feature() {
     let mut script = Script::default();
     script
