@@ -12,12 +12,54 @@ use crate::error::PathError;
 /// Longest accepted relative path, in bytes.
 pub const MAX_PATH_BYTES: usize = 1024;
 
+/// Whether a single path component uses a Windows reserved DOS device name
+/// (`CON`, `PRN`, `AUX`, `NUL`, `CONIN$`, `CONOUT$`, `COM1`–`COM9`,
+/// `LPT0`–`LPT9`, including superscript digits `¹²³`), matching the stem
+/// before any `.` after stripping trailing `.` and spaces.
+pub(crate) fn is_windows_reserved_name(name: &str) -> bool {
+    let trimmed = name.trim_end_matches(['.', ' ']);
+    let stem = trimmed.split_once('.').map_or(trimmed, |(s, _)| s);
+    let stem = stem.trim_end_matches(' ');
+    if stem.eq_ignore_ascii_case("con")
+        || stem.eq_ignore_ascii_case("prn")
+        || stem.eq_ignore_ascii_case("aux")
+        || stem.eq_ignore_ascii_case("nul")
+        || stem.eq_ignore_ascii_case("conin$")
+        || stem.eq_ignore_ascii_case("conout$")
+    {
+        return true;
+    }
+    let bytes = stem.as_bytes();
+    if bytes.len() >= 4 {
+        let prefix = &bytes[..3];
+        if prefix.eq_ignore_ascii_case(b"com") {
+            return matches!(
+                &stem[3..],
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            );
+        }
+        if prefix.eq_ignore_ascii_case(b"lpt") {
+            return matches!(
+                &stem[3..],
+                "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            );
+        }
+    }
+    false
+}
+
+const fn is_forbidden_component_char(c: char) -> bool {
+    matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*')
+}
+
 /// A relative, `/`-separated, normalized path inside a plugin.
 ///
 /// Invariants (checked once in [`RelPath::new`]): non-empty, not absolute, no
-/// `.`/`..`/empty components, no NUL or backslash, at most [`MAX_PATH_BYTES`].
-/// Ordering is plain byte order of the string, which is what the canonical
-/// hash and `BTreeMap` iteration rely on.
+/// `.`/`..`/empty components, no NUL, backslash, or Windows-forbidden
+/// printable characters (`< > : " | ? *`), no trailing `.` on components, no
+/// Windows reserved device names, and at most [`MAX_PATH_BYTES`]. Ordering is
+/// plain byte order of the string, which is what the canonical hash and
+/// `BTreeMap` iteration rely on.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RelPath(String);
 
@@ -47,6 +89,16 @@ impl RelPath {
                 ".." => return Err(PathError::ParentComponent(path.to_owned())),
                 "" | "." => return Err(PathError::EmptyComponent(path.to_owned())),
                 _ => {}
+            }
+            // Trailing spaces on non-reserved names and non-NUL control chars
+            // stay out of this gate because in-memory allowlist/escaping tests
+            // construct those paths directly; reserved stems still strip
+            // trailing spaces before matching.
+            if component.chars().any(is_forbidden_component_char)
+                || component.ends_with('.')
+                || is_windows_reserved_name(component)
+            {
+                return Err(PathError::ForbiddenCharacter(path.to_owned()));
             }
         }
         Ok(())
@@ -243,6 +295,32 @@ mod tests {
             RelPath::new("a".repeat(2000)),
             Err(PathError::TooLong(..))
         ));
+        for bad in [
+            "a<b",
+            "a>b",
+            "dir/a:b",
+            "a\"b",
+            "a|b",
+            "a?b",
+            "a*b",
+            "foo.",
+            "dir./file.md",
+            "CON",
+            "CON ",
+            "con.txt",
+            "prn .txt",
+            "skills/aux.tar.gz",
+            "skills/NUL/SKILL.md",
+            "COM1",
+            "lpt9.md",
+            "CONIN$",
+            "com²",
+        ] {
+            assert!(
+                matches!(RelPath::new(bad), Err(PathError::ForbiddenCharacter(_))),
+                "{bad:?}"
+            );
+        }
     }
 
     #[test]

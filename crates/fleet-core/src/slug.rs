@@ -27,6 +27,43 @@ const WORDS: &[&str] = &[
 
 const SUFFIX_ALPHABET: &[u8] = b"0123456789abcdefghjkmnpqrstvwxyz";
 
+/// Whether `name` uses a Windows reserved DOS device name (`CON`, `PRN`,
+/// `AUX`, `NUL`, `CONIN$`, `CONOUT$`, `COM1`–`COM9`, `LPT0`–`LPT9`, including
+/// superscript digits `¹²³`), matching the stem before any `.` after stripping
+/// trailing `.` and spaces.
+#[must_use]
+pub fn is_windows_reserved_name(name: &str) -> bool {
+    let trimmed = name.trim_end_matches(['.', ' ']);
+    let stem = trimmed.split_once('.').map_or(trimmed, |(s, _)| s);
+    let stem = stem.trim_end_matches(' ');
+    if stem.eq_ignore_ascii_case("con")
+        || stem.eq_ignore_ascii_case("prn")
+        || stem.eq_ignore_ascii_case("aux")
+        || stem.eq_ignore_ascii_case("nul")
+        || stem.eq_ignore_ascii_case("conin$")
+        || stem.eq_ignore_ascii_case("conout$")
+    {
+        return true;
+    }
+    let bytes = stem.as_bytes();
+    if bytes.len() >= 4 {
+        let prefix = &bytes[..3];
+        if prefix.eq_ignore_ascii_case(b"com") {
+            return matches!(
+                &stem[3..],
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            );
+        }
+        if prefix.eq_ignore_ascii_case(b"lpt") {
+            return matches!(
+                &stem[3..],
+                "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            );
+        }
+    }
+    false
+}
+
 /// A short human-readable alias, unique-ish by construction.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(try_from = "CompactString", into = "CompactString")]
@@ -51,14 +88,15 @@ impl Slug {
 
     /// Accepts a caller-provided slug if it is safe as a path segment and git
     /// branch component: 1–64 chars of `[a-z0-9-]`, not starting or ending
-    /// with `-`.
+    /// with `-`, and not a Windows reserved device name.
     #[must_use]
     pub fn parse(s: &str) -> Option<Self> {
         let ok = (1..=64).contains(&s.len())
             && s.bytes()
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
             && !s.starts_with('-')
-            && !s.ends_with('-');
+            && !s.ends_with('-')
+            && !is_windows_reserved_name(s);
         ok.then(|| Self(CompactString::from(s)))
     }
 
@@ -108,10 +146,53 @@ mod tests {
 
     #[test]
     fn parse_rejects_unsafe_input() {
-        for bad in ["", "-a", "a-", "A", "a/b", "a b", "..", &"a".repeat(65)] {
+        for bad in [
+            "",
+            "-a",
+            "a-",
+            "A",
+            "a/b",
+            "a b",
+            "..",
+            &"a".repeat(65),
+            "con",
+            "prn",
+            "aux",
+            "nul",
+            "com1",
+            "com9",
+            "lpt1",
+            "lpt9",
+        ] {
             assert_eq!(Slug::parse(bad), None, "{bad:?}");
         }
-        assert!(Slug::parse("feature-42").is_some());
+        for ok in ["feature-42", "console", "con-1", "com10", "aux-helper"] {
+            assert!(Slug::parse(ok).is_some(), "{ok:?}");
+        }
+    }
+
+    #[test]
+    fn windows_reserved_name_matches_stems_and_extensions() {
+        for reserved in [
+            "CON",
+            "con.txt",
+            "aux.tar.gz",
+            "NUL.",
+            "prn .txt",
+            "COM1",
+            "com9.log",
+            "LPT0",
+            "lpt9.dat",
+            "CONIN$",
+            "conout$.txt",
+            "com¹",
+            "lpt³.md",
+        ] {
+            assert!(is_windows_reserved_name(reserved), "{reserved:?}");
+        }
+        for safe in ["console", "file-con.txt", "com10", "aux_ext", "a.txt", ""] {
+            assert!(!is_windows_reserved_name(safe), "{safe:?}");
+        }
     }
 
     #[test]
