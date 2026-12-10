@@ -10,6 +10,7 @@ use fleet_client::{
 };
 use fleet_proc::OrphanRegistry;
 use fleet_protocol::{ClientKind, DaemonStatus};
+#[cfg(unix)]
 use rustix::process::{Pid, Signal, kill_process};
 #[allow(
     clippy::disallowed_types,
@@ -17,6 +18,9 @@ use rustix::process::{Pid, Signal, kill_process};
 )]
 use tempfile::TempDir;
 use tokio::process::{Child, Command};
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 use super::sample::{self, ProcSample};
 use crate::out::note;
@@ -138,12 +142,14 @@ impl BenchDaemon {
         let fleetd = resolve_fleetd(opts.fleetd.as_deref())?;
         // macOS verifies a binary the first time it runs (about a second for
         // a fresh build); that is not the daemon's startup time.
-        let _ = Command::new(&fleetd)
+        let mut warmup = Command::new(&fleetd);
+        warmup
             .arg("--version")
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .await;
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        warmup.creation_flags(CREATE_NO_WINDOW);
+        let _ = warmup.status().await;
         let paths = Paths::new(&home);
         let mut daemon = Self {
             opts,
@@ -170,6 +176,8 @@ impl BenchDaemon {
             .stdout(Stdio::null())
             .stderr(stderr)
             .kill_on_drop(true);
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
         for (k, v) in &self.opts.env {
             cmd.env(k, v);
         }
@@ -238,22 +246,50 @@ impl BenchDaemon {
         sample::sample(self.pid).await
     }
 
-    /// SIGTERM, then wait for the process to exit. Returns how long it took.
+    /// Stops the daemon gracefully (`SIGTERM` on Unix, `Shutdown` RPC on
+    /// Windows), then waits for the process to exit. Returns how long it took.
     ///
     /// Whatever happens, the daemon's children are swept afterwards. If this
     /// returns early with an error before the daemon was reaped, `Drop`
     /// finishes the job.
     pub(super) async fn terminate(&mut self, limit: Duration) -> Result<Duration> {
+        #[cfg(unix)]
+        let started = {
+            let Some(child) = self.child.as_mut() else {
+                bail!("the daemon is not running");
+            };
+            let pid = child
+                .id()
+                .and_then(|id| i32::try_from(id).ok())
+                .and_then(Pid::from_raw)
+                .context("the daemon was already reaped")?;
+            let started = Instant::now();
+            kill_process(pid, Signal::TERM).context("send SIGTERM to fleetd")?;
+            started
+        };
+        #[cfg(windows)]
+        let started = {
+            let Some(child) = self.child.as_ref() else {
+                bail!("the daemon is not running");
+            };
+            if child.id().is_none() {
+                bail!("the daemon was already reaped");
+            }
+            let started = Instant::now();
+            let client = self
+                .client("fleet-bench-shutdown")
+                .await
+                .context("connect to fleetd for shutdown")?;
+            client
+                .shutdown()
+                .await
+                .context("send shutdown request to fleetd")?;
+            drop(client);
+            started
+        };
         let Some(child) = self.child.as_mut() else {
             bail!("the daemon is not running");
         };
-        let pid = child
-            .id()
-            .and_then(|id| i32::try_from(id).ok())
-            .and_then(Pid::from_raw)
-            .context("the daemon was already reaped")?;
-        let started = Instant::now();
-        kill_process(pid, Signal::TERM).context("send SIGTERM to fleetd")?;
         let waited = tokio::time::timeout(limit, child.wait()).await;
         let took = started.elapsed();
         let outcome = if let Ok(status) = waited {
@@ -261,7 +297,7 @@ impl BenchDaemon {
         } else {
             let _ = child.kill().await;
             Err(anyhow::anyhow!(
-                "fleetd did not exit within {limit:?} of SIGTERM"
+                "fleetd did not exit within {limit:?} of shutdown request"
             ))
         };
         // `id()` is `None` once the child was reaped (it exited, or the kill
@@ -276,7 +312,7 @@ impl BenchDaemon {
             .context("sweep the daemon's leftover children")?;
         let status = outcome?;
         if !status.success() {
-            bail!("fleetd exited with {status} after SIGTERM");
+            bail!("fleetd exited with {status} after shutdown request");
         }
         Ok(took)
     }
@@ -300,26 +336,37 @@ impl Drop for BenchDaemon {
     }
 }
 
-/// Stops a daemon from a context that cannot await: SIGTERM, a wait of at most
-/// `grace` for its own shutdown (which stops its children), then SIGKILL.
-/// Returns once the process is reaped or the kill has had time to land.
+/// Stops a daemon from a context that cannot await: on Unix sends SIGTERM,
+/// waits at most `grace` for its own shutdown (which stops its children), then
+/// sends SIGKILL; on Windows terminates the owned child handle and waits for
+/// it to be reaped.
 fn stop_blocking(child: &mut Child, grace: Duration) {
     let poll = Duration::from_millis(20);
     // `id()` is `None` once the child was reaped: its pid may be someone
     // else's by now, so signal nothing.
-    if let Some(pid) = child
-        .id()
-        .and_then(|id| i32::try_from(id).ok())
-        .and_then(Pid::from_raw)
+    #[cfg(unix)]
     {
-        let _ = kill_process(pid, Signal::TERM);
+        if let Some(pid) = child
+            .id()
+            .and_then(|id| i32::try_from(id).ok())
+            .and_then(Pid::from_raw)
+        {
+            let _ = kill_process(pid, Signal::TERM);
+        }
+        let deadline = Instant::now() + grace;
+        while Instant::now() < deadline {
+            if !matches!(child.try_wait(), Ok(None)) {
+                return;
+            }
+            std::thread::sleep(poll);
+        }
     }
-    let deadline = Instant::now() + grace;
-    while Instant::now() < deadline {
-        if !matches!(child.try_wait(), Ok(None)) {
+    #[cfg(windows)]
+    {
+        let _ = grace;
+        if child.id().is_none() {
             return;
         }
-        std::thread::sleep(poll);
     }
     let _ = child.start_kill();
     for _ in 0..250 {
@@ -380,17 +427,23 @@ pub(super) async fn wait_status(
 mod tests {
     use fleet_test_tempdir as tempfile;
 
+    #[cfg(unix)]
     use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
+    #[cfg(windows)]
+    use std::os::windows::process::CommandExt as _;
 
     use fleet_proc::OrphanRecord;
+    #[cfg(unix)]
     use tokio::io::{AsyncBufReadExt as _, BufReader};
 
     use super::*;
 
+    #[cfg(unix)]
     fn shell(script: &str) -> Child {
         shell_with_stdout(script, Stdio::null())
     }
 
+    #[cfg(unix)]
     fn shell_with_stdout(script: &str, stdout: Stdio) -> Child {
         Command::new("/bin/sh")
             .args(["-c", script])
@@ -402,6 +455,7 @@ mod tests {
             .expect("spawn sh")
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_daemon_that_obeys_sigterm_is_stopped_without_a_kill() {
         let mut child = shell("exec sleep 30");
@@ -412,6 +466,7 @@ mod tests {
         assert_eq!(status.signal(), Some(15), "SIGTERM, not SIGKILL");
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_daemon_that_ignores_sigterm_is_killed_after_the_grace() {
         // Deliberately slow setup models the scheduling delay seen on CI.
@@ -438,7 +493,18 @@ mod tests {
 
     #[tokio::test]
     async fn a_daemon_that_was_already_reaped_is_not_signalled() {
+        #[cfg(unix)]
         let mut child = shell("exit 0");
+        #[cfg(windows)]
+        let mut child = Command::new(std::env::current_exe().expect("current exe"))
+            .arg("--help")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn short-lived helper");
         child.wait().await.expect("reaped");
         assert_eq!(child.id(), None);
         let started = Instant::now();
@@ -446,15 +512,43 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(1));
     }
 
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn stop_blocking_terminates_a_running_child() {
+        let mut child = Command::new("findstr.exe")
+            .arg("$^")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn findstr");
+        let started = Instant::now();
+        stop_blocking(&mut child, Duration::from_secs(5));
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(child.try_wait().expect("wait").is_some());
+    }
+
     #[test]
     fn the_sweep_leaves_the_process_groups_the_registry_lists_alone() {
         let run_dir = tempfile::tempdir().expect("tempdir");
         // A child that outlives its "daemon": a group leader of its own.
+        #[cfg(unix)]
         let mut orphan = std::process::Command::new("sleep")
             .arg("30")
             .process_group(0)
             .spawn()
             .expect("spawn sleep");
+        #[cfg(windows)]
+        let mut orphan = std::process::Command::new("findstr.exe")
+            .arg("$^")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .expect("spawn findstr");
         let pid = orphan.id();
         let registry = OrphanRegistry::in_run_dir(run_dir.path()).expect("registry");
         registry.record(OrphanRecord::for_pid(pid, pid, "bench-test"));

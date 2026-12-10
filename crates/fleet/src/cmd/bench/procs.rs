@@ -48,6 +48,8 @@ pub(super) async fn run(args: ProcsArgs) -> Result<Report> {
         crate::cli::ReaperArg::Auto => vec![(
             if cfg!(target_os = "macos") {
                 "kqueue"
+            } else if cfg!(windows) {
+                "windows job"
             } else {
                 "tokio (pidfd)"
             },
@@ -63,11 +65,45 @@ pub(super) async fn run(args: ProcsArgs) -> Result<Report> {
     Ok(report)
 }
 
+#[cfg(unix)]
 fn raise_nofile(want: u64) {
     let mut lim = rustix::process::getrlimit(rustix::process::Resource::Nofile);
     let max = lim.maximum.unwrap_or(want);
     lim.current = Some(want.min(max).max(lim.current.unwrap_or(0)));
     let _ = rustix::process::setrlimit(rustix::process::Resource::Nofile, lim);
+}
+
+#[cfg(not(unix))]
+const fn raise_nofile(_want: u64) {}
+
+fn short_lived_spec() -> SpawnSpec {
+    #[cfg(windows)]
+    {
+        let exe = std::env::current_exe().unwrap_or_else(|_| "fleet.exe".into());
+        SpawnSpec::new(exe)
+            .arg("--version")
+            .stdin(StdioMode::Null)
+            .stdout(StdioMode::Null)
+    }
+    #[cfg(not(windows))]
+    {
+        SpawnSpec::new("true")
+            .stdin(StdioMode::Null)
+            .stdout(StdioMode::Null)
+    }
+}
+
+fn long_lived_spec() -> SpawnSpec {
+    #[cfg(windows)]
+    {
+        // `findstr.exe` blocks quietly reading piped stdin and exits on EOF or
+        // Job Object termination without spawning a console window.
+        SpawnSpec::new("findstr.exe").arg("$^")
+    }
+    #[cfg(not(windows))]
+    {
+        SpawnSpec::new("sleep").arg("1000000")
+    }
 }
 
 async fn churn(
@@ -83,13 +119,7 @@ async fn churn(
             let sup = sup.clone();
             async move {
                 let t = Instant::now();
-                let child = sup
-                    .spawn(
-                        SpawnSpec::new("true")
-                            .stdin(StdioMode::Null)
-                            .stdout(StdioMode::Null),
-                    )
-                    .ok()?;
+                let child = sup.spawn(short_lived_spec()).ok()?;
                 child.wait().await.ok()?;
                 Some(t.elapsed())
             }
@@ -131,7 +161,7 @@ async fn one(args: &ProcsArgs, name: &str, kind: ReaperKind) -> Result<Vec<Secti
     let mut spawn_lat = Vec::with_capacity(args.long);
     for _ in 0..args.long {
         let t = Instant::now();
-        match sup.spawn(SpawnSpec::new("sleep").arg("1000000")) {
+        match sup.spawn(long_lived_spec()) {
             Ok(child) => {
                 spawn_lat.push(t.elapsed());
                 longs.push(child);

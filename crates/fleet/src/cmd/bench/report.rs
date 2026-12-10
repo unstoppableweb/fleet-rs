@@ -133,6 +133,12 @@ impl Machine {
     }
 }
 
+#[cfg(windows)]
+const fn load_avg_1m() -> Option<f64> {
+    None
+}
+
+#[cfg(not(windows))]
 fn load_avg_1m() -> Option<f64> {
     if let Ok(text) = std::fs::read_to_string("/proc/loadavg") {
         return text.split_whitespace().next()?.parse().ok();
