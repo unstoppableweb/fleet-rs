@@ -41,9 +41,10 @@ env:
   # fleet-gui keeps opt-level 1 through its own override in Cargo.toml.
   CARGO_PROFILE_DEV_OPT_LEVEL: 0
 
-# Required checks run on GitHub-hosted Linux. An advisory Windows ARM64 job
-# exercises the headless workspace on windows-11-arm. macOS checks (fleet-gui
-# and the macOS-only code) run locally: see docs/agents/rust.md.
+# Required checks run on GitHub-hosted Linux. Advisory Windows jobs exercise
+# the headless workspace on windows-11-arm and windows-latest (x64). macOS
+# checks (fleet-gui and the macOS-only code) run locally: see
+# docs/agents/rust.md.
 #
 # Time budget (2-vCPU ubuntu-latest), measured on `main` earlier: linux 43-59
 # min (it hit the 60 min limit once). Expected now: see each job. A job that exceeds its cold-cache
@@ -212,6 +213,46 @@ jobs:
             $env:PATH = "$found;$env:PATH"
           }
           clang --version
+      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067 # master
+        with:
+          toolchain: "1.99.0"
+          components: clippy
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          cache-on-failure: true
+      - name: Build daemon and CLI binaries
+        run: cargo build -p fleetd -p fleet
+      - name: Clippy headless workspace
+        run: >-
+          cargo clippy --workspace --exclude fleet-gui --all-targets --features
+          fleet-daemon/live,fleet-daemon/perf,fleet-git/perf,fleet-remote/perf,fleet-harness-acp/live,fleet-harness-claude/live,fleet-harness-codex/live,fleet-plugins/live
+          -- -D warnings
+      - name: Build tests
+        run: cargo test --workspace --exclude fleet-gui --lib --bins --tests --no-run
+      - name: Run tests
+        run: cargo test --workspace --exclude fleet-gui --lib --bins --tests --no-fail-fast
+
+  # Advisory Windows x64 headless check (fake harness only, ephemeral vault
+  # keys). Runs on GitHub-hosted windows-latest for PRs and pushes to main
+  # (not merge_group); not a required merge check.
+  windows-x64:
+    name: windows-x64 (headless crates, advisory)
+    if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    concurrency:
+      group: windows-x64-${{ github.ref }}
+      cancel-in-progress: true
+    runs-on: windows-latest
+    continue-on-error: true
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      FLEET_VAULT_KEYS: ephemeral
+    steps:
+      - name: Enable git long paths
+        run: git config --global core.longpaths true
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067 # master
         with:
           toolchain: "1.99.0"
