@@ -49,10 +49,17 @@
 //! comment.
 
 #![cfg_attr(
-    any(target_os = "macos", windows),
+    target_os = "macos",
     expect(
         unsafe_code,
-        reason = "macOS and Windows process supervision and inspection require OS FFI calls"
+        reason = "macOS process inspection and kqueue reaping require OS calls"
+    )
+)]
+#![cfg_attr(
+    windows,
+    expect(
+        unsafe_code,
+        reason = "Windows process supervision and inspection require OS FFI calls"
     )
 )]
 

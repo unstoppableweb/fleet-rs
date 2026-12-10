@@ -742,7 +742,13 @@ mod imp {
         }
     }
 
-    pub(super) fn capture_parent_map() -> Option<std::collections::HashMap<u32, u32>> {
+    #[derive(Debug, Clone, Copy)]
+    pub(super) struct SnapshotEntry {
+        pub(super) ppid: u32,
+        pub(super) child_start: u64,
+    }
+
+    pub(super) fn capture_parent_map() -> Option<std::collections::HashMap<u32, SnapshotEntry>> {
         // SAFETY: `CreateToolhelp32Snapshot` takes integer flags and returns
         // either `INVALID_HANDLE_VALUE` or a fresh owned snapshot handle.
         let raw_snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
@@ -756,26 +762,55 @@ mod imp {
             dwSize: u32::try_from(size_of::<PROCESSENTRY32W>()).ok()?,
             ..Default::default()
         };
-        let mut parents = std::collections::HashMap::new();
+        let mut raw_edges = Vec::new();
         // SAFETY: `snap` is a valid Toolhelp32 handle and `entry.dwSize` is set
         // to `size_of::<PROCESSENTRY32W>()`.
         let mut ok = unsafe { Process32FirstW(snap.as_raw_handle().cast(), &raw mut entry) };
         while ok != 0 {
-            parents.insert(entry.th32ProcessID, entry.th32ParentProcessID);
+            if entry.th32ProcessID != 0 {
+                raw_edges.push((entry.th32ProcessID, entry.th32ParentProcessID));
+            }
             // SAFETY: `snap` and `entry` remain valid for the iteration.
             ok = unsafe { Process32NextW(snap.as_raw_handle().cast(), &raw mut entry) };
         }
-        Some(parents)
+        drop(snap);
+
+        let mut entries = std::collections::HashMap::with_capacity(raw_edges.len());
+        for (pid, ppid) in raw_edges {
+            // Fail closed: omit any process whose creation time cannot be
+            // captured at snapshot time so lookups never validate against a
+            // post-capture incarnation.
+            if let Some(child_start) = start_time(pid) {
+                entries.insert(pid, SnapshotEntry { ppid, child_start });
+            }
+        }
+        Some(entries)
     }
 
-    pub(super) fn verify_parent(pid: u32, ppid: u32, child_start: u64) -> Option<u32> {
+    pub(super) fn verify_parent(
+        pid: u32,
+        ppid: u32,
+        child_start: u64,
+        expected_parent_start: Option<u64>,
+    ) -> Option<u32> {
         if ppid == 0 || ppid == pid {
             return None;
         }
         let parent_start = start_time(ppid)?;
-        // Re-confirm the child did not get recycled around the snapshot, and
-        // reject any parent that started after the child (Windows PID reuse).
+        if let Some(expected) = expected_parent_start
+            && parent_start != expected
+        {
+            return None;
+        }
+        // Confirm the live child still matches the captured creation time
+        // (rejecting PID reuse between capture and lookup) and that the parent
+        // started no later than the child (rejecting parent PID reuse).
         if start_time(pid) != Some(child_start) || parent_start > child_start {
+            return None;
+        }
+        // Re-confirm the parent creation time did not change across the child
+        // check.
+        if start_time(ppid) != Some(parent_start) {
             return None;
         }
         Some(ppid)
@@ -808,19 +843,20 @@ mod imp {
             // SAFETY: `snap` and `entry` remain valid for the iteration.
             ok = unsafe { Process32NextW(snap.as_raw_handle().cast(), &raw mut entry) };
         }
-        verify_parent(pid, found_ppid?, child_start)
+        verify_parent(pid, found_ppid?, child_start, None)
     }
 }
 
 /// Reusable single-snapshot Windows process table for ancestor walks.
 ///
-/// Capturing one `CreateToolhelp32Snapshot` avoids taking a new OS-wide
-/// snapshot on every hop while still enforcing
+/// Capturing one `CreateToolhelp32Snapshot` along with each process's creation
+/// time avoids taking a new OS-wide snapshot on every hop while verifying both
+/// the captured child incarnation and
 /// `creation_time(parent) <= creation_time(child)` on each hop.
 #[cfg(windows)]
 #[derive(Debug)]
 pub struct ProcessSnapshot {
-    parents: std::collections::HashMap<u32, u32>,
+    entries: std::collections::HashMap<u32, imp::SnapshotEntry>,
 }
 
 #[cfg(windows)]
@@ -829,7 +865,7 @@ impl ProcessSnapshot {
     #[must_use]
     pub fn capture() -> Option<Self> {
         Some(Self {
-            parents: imp::capture_parent_map()?,
+            entries: imp::capture_parent_map()?,
         })
     }
 
@@ -841,14 +877,15 @@ impl ProcessSnapshot {
             .flatten()
     }
 
-    /// Returns the verified parent PID of `pid` from this snapshot, enforcing
-    /// `creation_time(parent) <= creation_time(child)` to prevent Windows PID
-    /// reuse misattribution.
+    /// Returns the verified parent PID of `pid` from this snapshot, requiring
+    /// the live child's creation time to match the captured snapshot and
+    /// enforcing `creation_time(parent) <= creation_time(child)` to prevent
+    /// Windows PID reuse misattribution.
     #[must_use]
     pub fn parent_pid(&self, pid: u32) -> Option<u32> {
-        let child_start = imp::start_time(pid)?;
-        let ppid = *self.parents.get(&pid)?;
-        imp::verify_parent(pid, ppid, child_start)
+        let entry = self.entries.get(&pid)?;
+        let expected_parent_start = self.entries.get(&entry.ppid).map(|p| p.child_start);
+        imp::verify_parent(pid, entry.ppid, entry.child_start, expected_parent_start)
     }
 
     /// Walks up to `max_depth` verified ancestors of `pid` using this single
@@ -1139,5 +1176,68 @@ mod tests {
         drop(child);
         assert_eq!(process_exists(pid), Some(false));
         assert_ne!(process_is_zombie(pid), Some(false));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn process_snapshot_rejects_mismatched_captured_start_times() {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const PHASE: &str = "FLEET_PROC_SNAPSHOT_STALE_HELPER";
+
+        if std::env::var(PHASE).as_deref() == Ok("wait-eof") {
+            let mut buf = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut std::io::stdin(), &mut buf);
+            return;
+        }
+
+        let me = std::process::id();
+        let mut child = std::process::Command::new(std::env::current_exe().expect("current_exe"))
+            .args([
+                "--exact",
+                "identity::tests::process_snapshot_rejects_mismatched_captured_start_times",
+            ])
+            .env(PHASE, "wait-eof")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .expect("spawn child");
+        let pid = child.id();
+
+        let snap = ProcessSnapshot::capture().expect("capture snapshot");
+        assert_eq!(snap.parent_pid(pid), Some(me));
+        assert_eq!(snap.parent_chain(pid, 4).first().copied(), Some(me));
+
+        // Simulate child PID reuse between snapshot capture and lookup: the
+        // snapshot holds an earlier creation time for `pid` than the live
+        // process now occupying `pid`.
+        let mut stale_child_snap = ProcessSnapshot {
+            entries: snap.entries.clone(),
+        };
+        let child_entry = stale_child_snap
+            .entries
+            .get_mut(&pid)
+            .expect("child entry present in snapshot");
+        child_entry.child_start = child_entry.child_start.saturating_sub(1);
+        assert_eq!(stale_child_snap.parent_pid(pid), None);
+        assert_eq!(stale_child_snap.parent_chain(pid, 4), Vec::<u32>::new());
+
+        // Simulate parent PID reuse between snapshot capture and lookup: the
+        // snapshot holds a stale creation time for `me`.
+        let mut stale_parent_snap = ProcessSnapshot {
+            entries: snap.entries,
+        };
+        let parent_entry = stale_parent_snap
+            .entries
+            .get_mut(&me)
+            .expect("parent entry present in snapshot");
+        parent_entry.child_start = parent_entry.child_start.saturating_sub(1);
+        assert_eq!(stale_parent_snap.parent_pid(pid), None);
+        assert_eq!(stale_parent_snap.parent_chain(pid, 4), Vec::<u32>::new());
+
+        drop(child.stdin.take());
+        child.wait().expect("wait child");
     }
 }
