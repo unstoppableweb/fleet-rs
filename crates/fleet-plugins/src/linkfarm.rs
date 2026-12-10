@@ -143,15 +143,23 @@ fn link_name(name: &str) -> String {
             }
         })
         .collect();
-    let clean = clean.trim_start_matches('.');
-    if clean == name {
+    let clean = clean.trim_start_matches('.').trim_end_matches(['.', ' ']);
+    if clean == name && !clean.is_empty() && !crate::path::is_windows_reserved_name(clean) {
         return clean.to_owned();
     }
-    // Sanitizing changed the name: keep distinct names distinct.
+    // Sanitizing changed the name (or it uses a Windows reserved device stem):
+    // keep distinct names distinct and neutralize dotted reserved stems such
+    // as `aux.ext`.
     let digest = Sha256::digest(name.as_bytes());
     let suffix = HEXLOWER.encode(&digest[..4]);
-    let clean = if clean.is_empty() { "plugin" } else { clean };
-    format!("{clean}-{suffix}")
+    let base = if clean.is_empty() {
+        "plugin".to_owned()
+    } else if crate::path::is_windows_reserved_name(clean) {
+        clean.replace('.', "_")
+    } else {
+        clean.to_owned()
+    };
+    format!("{base}-{suffix}")
 }
 
 #[cfg(not(windows))]
@@ -610,6 +618,17 @@ mod tests {
         assert_ne!(a, b);
         assert!(!a.contains('/'));
         assert!(!link_name("..").starts_with('.'));
+        for bad in ["CON", "aux.ext", "NUL.", "com1", "foo.", "foo "] {
+            let out = link_name(bad);
+            assert!(
+                !crate::path::is_windows_reserved_name(&out),
+                "{bad} -> {out}"
+            );
+            assert!(!out.ends_with(['.', ' ']), "{bad} -> {out}");
+            assert_ne!(out, bad, "{bad}");
+        }
+        assert_ne!(link_name("foo."), link_name("foo"));
+        assert_ne!(link_name("CON"), link_name("con"));
     }
 
     #[test]

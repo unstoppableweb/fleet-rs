@@ -219,6 +219,8 @@ pub fn disk_name(name: &str) -> String {
     let trimmed = out.trim_matches('-');
     let mut stem = if trimmed.is_empty() {
         "attachment".to_owned()
+    } else if crate::slug::is_windows_reserved_name(trimmed) {
+        format!("file-{trimmed}")
     } else {
         trimmed.to_owned()
     };
@@ -307,6 +309,19 @@ mod tests {
         for name in ["a/b", "a\\b", "..", "\0"] {
             let out = disk_name(name);
             assert!(!out.contains(['/', '\\', '\0']) && out != "..", "{out}");
+        }
+        assert_eq!(disk_name("CON.txt"), "file-con.txt");
+        assert_eq!(disk_name("nul.png"), "file-nul.png");
+        assert_eq!(disk_name("PRN"), "file-prn");
+        assert_eq!(disk_name("AUX."), "file-aux");
+        assert_eq!(disk_name("LPT9 .log"), "file-lpt9.log");
+        assert_eq!(disk_name("foo."), "foo");
+        assert_eq!(disk_name("foo ."), "foo");
+        for reserved in ["CON.txt", "nul.png", "PRN", "AUX.", "COM1.dat", "foo."] {
+            let out = disk_name(reserved);
+            assert!(!crate::slug::is_windows_reserved_name(&out), "{out}");
+            assert!(!out.ends_with(['.', ' ']), "{out}");
+            assert_eq!(disk_name(&out), out, "idempotent for {out}");
         }
     }
 
