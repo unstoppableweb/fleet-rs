@@ -6,10 +6,12 @@
 //! and exclude live files. Unsupported identity operations fail closed.
 
 use std::fs;
+#[cfg(test)]
+use std::fs::File;
 #[cfg(not(windows))]
 use std::fs::Metadata;
 #[cfg(all(test, unix))]
-use std::fs::{File, OpenOptions};
+use std::fs::OpenOptions;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -393,18 +395,36 @@ fn options() -> io::Result<OpenOptions> {
     Ok(options)
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 fn regular_identity(path: &Path) -> io::Result<Option<Identity>> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_file() => {
-            let file = options()?.read(true).open(path)?;
-            Ok(Some(
-                namespace::read_identity(&file).or_else(|_| Identity::of(&metadata))?,
-            ))
+    #[cfg(unix)]
+    {
+        match fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.is_file() => {
+                let file = options()?.read(true).open(path)?;
+                Ok(Some(
+                    namespace::read_identity(&file).or_else(|_| Identity::of(&metadata))?,
+                ))
+            }
+            Ok(_) => Ok(None),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
         }
-        Ok(_) => Ok(None),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
+    }
+    #[cfg(windows)]
+    {
+        let Some(id) = fleet_core::win_fs::path_identity_no_follow(path)? else {
+            return Ok(None);
+        };
+        if id.is_reparse_point() || id.is_dir() {
+            return Ok(None);
+        }
+        let file = fleet_core::win_fs::open_file_no_follow(path)?;
+        Ok(Some(namespace::read_identity(&file).unwrap_or(Identity {
+            device: u64::from(id.volume_serial),
+            inode: id.file_index,
+            generation: None,
+        })))
     }
 }
 
@@ -1524,15 +1544,157 @@ impl Backups {
     }
 }
 
-#[cfg(all(test, unix))]
-#[expect(clippy::unwrap_used, reason = "critical store contract tests")]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::migrate::{Step, user_version};
     use std::io::Write as _;
 
+    fn scratch_dir() -> tempfile::TempDir {
+        #[cfg(unix)]
+        {
+            tempfile::tempdir_in("/tmp").unwrap()
+        }
+        #[cfg(not(unix))]
+        {
+            tempfile::tempdir().unwrap()
+        }
+    }
+
+    fn path_identity(path: &Path) -> Identity {
+        Identity::of_path(path).unwrap().unwrap()
+    }
+
+    fn create_private_file(path: &Path, bytes: &[u8]) {
+        #[cfg(unix)]
+        let mut file = options()
+            .unwrap()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .unwrap();
+        #[cfg(windows)]
+        let mut file = fleet_core::win_fs::create_private_file_new(path).unwrap();
+        file.write_all(bytes).unwrap();
+        file.sync_all().unwrap();
+    }
+
+    fn make_file_private(path: &Path) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            let bytes = fs::read(path).unwrap();
+            let tmp = append(path, ".private-tmp");
+            create_private_file(&tmp, &bytes);
+            fleet_core::win_fs::rename_replace(&tmp, path).unwrap();
+        }
+    }
+
+    fn set_generation_bytes(path: &Path, bytes: &[u8], replace: bool) {
+        #[cfg(unix)]
+        {
+            let file = File::open(path).unwrap();
+            let flags = if replace {
+                rustix::fs::XattrFlags::REPLACE
+            } else {
+                rustix::fs::XattrFlags::CREATE
+            };
+            rustix::fs::fsetxattr(&file, namespace::GENERATION, bytes, flags).unwrap();
+            file.sync_all().unwrap();
+        }
+        #[cfg(windows)]
+        {
+            let _ = replace;
+            namespace::test_set_generation(path, bytes).unwrap();
+        }
+    }
+
+    fn remove_generation(path: &Path) {
+        #[cfg(unix)]
+        {
+            let file = File::open(path).unwrap();
+            rustix::fs::fremovexattr(&file, namespace::GENERATION).unwrap();
+            file.sync_all().unwrap();
+        }
+        #[cfg(windows)]
+        {
+            namespace::test_remove_generation(path).unwrap();
+        }
+    }
+
+    #[cfg(windows)]
+    fn create_junction(link: &Path, target: &Path) {
+        use std::os::windows::process::CommandExt as _;
+        use std::process::{Command, Stdio};
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let status = Command::new("cmd.exe")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mklink /J failed");
+    }
+
+    struct OwnershipObstruction {
+        #[cfg(unix)]
+        path: PathBuf,
+        #[cfg(windows)]
+        hold: Option<PathBuf>,
+    }
+
+    impl OwnershipObstruction {
+        fn obstruct(path: &Path) -> Self {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                fs::set_permissions(path, fs::Permissions::from_mode(0o400)).unwrap();
+                Self {
+                    path: path.to_owned(),
+                }
+            }
+            #[cfg(windows)]
+            {
+                let outer = path.parent().unwrap().parent().unwrap();
+                let hold = outer.join(format!("obstruct-{}", Uuid::now_v7()));
+                fs::hard_link(path, &hold).unwrap();
+                Self { hold: Some(hold) }
+            }
+        }
+
+        #[cfg(unix)]
+        fn unblock(self) {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&self.path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        #[cfg(windows)]
+        fn unblock(mut self) {
+            if let Some(hold) = self.hold.take() {
+                fs::remove_file(hold).unwrap();
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    impl Drop for OwnershipObstruction {
+        fn drop(&mut self) {
+            if let Some(hold) = self.hold.take() {
+                let _ = fs::remove_file(hold);
+            }
+        }
+    }
+
     fn database() -> (tempfile::TempDir, PathBuf, Connection) {
-        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let dir = scratch_dir();
         let path = dir.path().join("fleet.db");
         let conn = Connection::open(&path).unwrap();
         conn.pragma_update(None, "journal_mode", "WAL").unwrap();
@@ -1574,27 +1736,52 @@ mod tests {
 
     fn copy_with_generation(source: &Path, destination: &Path) {
         let metadata = fs::metadata(source).unwrap();
-        if metadata.is_dir() {
-            fs::create_dir(destination).unwrap();
-            for entry in fs::read_dir(source).unwrap() {
-                let entry = entry.unwrap();
-                copy_with_generation(&entry.path(), &destination.join(entry.file_name()));
+        #[cfg(unix)]
+        {
+            if metadata.is_dir() {
+                fs::create_dir(destination).unwrap();
+                for entry in fs::read_dir(source).unwrap() {
+                    let entry = entry.unwrap();
+                    copy_with_generation(&entry.path(), &destination.join(entry.file_name()));
+                }
+            } else {
+                fs::copy(source, destination).unwrap();
             }
-        } else {
-            fs::copy(source, destination).unwrap();
+            fs::set_permissions(destination, metadata.permissions()).unwrap();
+            let source = File::open(source).unwrap();
+            if let Ok(identity) = namespace::read_identity(&source) {
+                let file = File::open(destination).unwrap();
+                rustix::fs::fsetxattr(
+                    &file,
+                    namespace::GENERATION,
+                    &namespace::encode_generation(identity.generation.unwrap()),
+                    rustix::fs::XattrFlags::empty(),
+                )
+                .unwrap();
+                file.sync_all().unwrap();
+            }
         }
-        fs::set_permissions(destination, metadata.permissions()).unwrap();
-        let source = File::open(source).unwrap();
-        if let Ok(identity) = namespace::read_identity(&source) {
-            let file = File::open(destination).unwrap();
-            rustix::fs::fsetxattr(
-                &file,
-                namespace::GENERATION,
-                &namespace::encode_generation(identity.generation.unwrap()),
-                rustix::fs::XattrFlags::empty(),
-            )
-            .unwrap();
-            file.sync_all().unwrap();
+        #[cfg(windows)]
+        {
+            let source_handle = if metadata.is_dir() {
+                fleet_core::win_fs::create_private_dir_one(destination).unwrap();
+                for entry in fs::read_dir(source).unwrap() {
+                    let entry = entry.unwrap();
+                    copy_with_generation(&entry.path(), &destination.join(entry.file_name()));
+                }
+                fleet_core::win_fs::open_dir_no_follow(source).unwrap()
+            } else {
+                let bytes = fs::read(source).unwrap();
+                create_private_file(destination, &bytes);
+                fleet_core::win_fs::open_file_no_follow(source).unwrap()
+            };
+            if let Ok(identity) = namespace::read_identity(&source_handle) {
+                namespace::test_set_generation(
+                    destination,
+                    &namespace::encode_generation(identity.generation.unwrap()),
+                )
+                .unwrap();
+            }
         }
     }
 
@@ -1623,7 +1810,7 @@ mod tests {
         let historical = backup_path(&path, 2);
         let historical_bytes = fs::read(&historical).unwrap();
         let original = regular_identity(&historical).unwrap().unwrap();
-        let relocated = tempfile::tempdir_in("/tmp").unwrap();
+        let relocated = scratch_dir();
         let home = relocated.path().join("copied-home");
         copy_with_generation(dir.path(), &home);
         let copied = home.join("fleet.db");
@@ -1658,7 +1845,7 @@ mod tests {
             snapshots.push(backups.copy(&conn, version).unwrap());
         }
         backups.plan_retention(&snapshots[3]).unwrap();
-        let live = Identity::of(&fs::metadata(&path).unwrap()).unwrap();
+        let live = path_identity(&path);
         // Model copied/remounted metadata independently of the frozen plan.
         // Stale persisted pairs must not accidentally classify history as live.
         for entry in &mut backups.registry.entries {
@@ -1694,16 +1881,11 @@ mod tests {
         }
         backups.plan_retention(&snapshots[3]).unwrap();
         let before = fs::read(&snapshots[0]).unwrap();
-        let file = File::open(&snapshots[0]).unwrap();
-        rustix::fs::fsetxattr(
-            &file,
-            namespace::GENERATION,
+        set_generation_bytes(
+            &snapshots[0],
             &namespace::encode_generation(Uuid::now_v7()),
-            rustix::fs::XattrFlags::REPLACE,
-        )
-        .unwrap();
-        file.sync_all().unwrap();
-        drop(file);
+            true,
+        );
         backups.prune_with_hook(&mut |_, _| Ok(())).unwrap();
         assert_eq!(fs::read(&snapshots[0]).unwrap(), before);
         assert!(
@@ -1761,20 +1943,15 @@ mod tests {
             let replacement =
                 managed_path(&path, &backups.registry.entries.last().unwrap().destination);
             let new_bytes = fs::read(&replacement).unwrap();
-            let file = File::open(&predecessor).unwrap();
             if missing {
-                rustix::fs::fremovexattr(&file, namespace::GENERATION).unwrap();
+                remove_generation(&predecessor);
             } else {
-                rustix::fs::fsetxattr(
-                    &file,
-                    namespace::GENERATION,
+                set_generation_bytes(
+                    &predecessor,
                     &namespace::encode_generation(Uuid::now_v7()),
-                    rustix::fs::XattrFlags::REPLACE,
-                )
-                .unwrap();
+                    true,
+                );
             }
-            file.sync_all().unwrap();
-            drop(file);
             backups
                 .cleanup_failed_retries(&replacement, &mut |_, _| Ok(()))
                 .unwrap();
@@ -1932,17 +2109,10 @@ mod tests {
             let (dir, path, conn) = database();
             if legacy {
                 let root = append(&path, ".fleet-backups.json");
-                let mut file = options()
-                    .unwrap()
-                    .write(true)
-                    .create_new(true)
-                    .open(root)
-                    .unwrap();
-                file.write_all(
+                create_private_file(
+                    &root,
                     b"{\"format\":1,\"entries\":[],\"pin\":null,\"prune_pending\":false}",
-                )
-                .unwrap();
-                file.sync_all().unwrap();
+                );
             }
             let not_directory = dir.path().join("regular-live-path-sentinel");
             fs::write(&not_directory, b"live generation must not be queried").unwrap();
@@ -2174,7 +2344,9 @@ mod tests {
             snapshots.push(backups.copy(&conn, version).unwrap());
         }
         for snapshot in &snapshots[..2] {
-            File::open(snapshot)
+            fs::OpenOptions::new()
+                .write(true)
+                .open(snapshot)
                 .unwrap()
                 .set_modified(std::time::SystemTime::now() + std::time::Duration::from_hours(24))
                 .unwrap();
@@ -2188,8 +2360,8 @@ mod tests {
 
     #[test]
     fn staging_replacement_and_unregistered_sidecars_are_preserved() {
-        for symlink in [false, true] {
-            let (_dir, path, conn) = database();
+        for reparse in [false, true] {
+            let (dir, path, conn) = database();
             let mut backups = Backups::open(&path, Some(&conn)).unwrap();
             let mut stage = None;
             assert!(
@@ -2205,8 +2377,18 @@ mod tests {
             );
             let stage = stage.unwrap();
             fs::rename(&stage, append(&stage, ".saved")).unwrap();
-            if symlink {
+            #[cfg(windows)]
+            let junction_target = dir.path().join("stage-junction-target");
+            #[cfg(not(windows))]
+            let _ = &dir;
+            if reparse {
+                #[cfg(unix)]
                 std::os::unix::fs::symlink(&path, &stage).unwrap();
+                #[cfg(windows)]
+                {
+                    fs::create_dir(&junction_target).unwrap();
+                    create_junction(&stage, &junction_target);
+                }
             } else {
                 fs::write(&stage, b"foreign replacement").unwrap();
             }
@@ -2218,8 +2400,17 @@ mod tests {
                 "unsafe incomplete recovery must refuse"
             );
             assert!(fs::symlink_metadata(&stage).is_ok());
-            if symlink {
+            if reparse {
+                #[cfg(unix)]
                 assert_eq!(fs::read_link(&stage).unwrap(), path);
+                #[cfg(windows)]
+                {
+                    let id = fleet_core::win_fs::path_identity_no_follow(&stage)
+                        .unwrap()
+                        .unwrap();
+                    assert!(id.is_reparse_point());
+                    fleet_core::win_fs::remove_dir_all_no_follow(&stage).unwrap();
+                }
             } else {
                 assert_eq!(fs::read(&stage).unwrap(), b"foreign replacement");
             }
@@ -2230,6 +2421,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn live_inode_protection_survives_path_replacement_and_follows_sidecar_aliases() {
         let (dir, path, conn) = database();
@@ -2272,9 +2464,30 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn live_inode_protection_protects_hardlinked_database_and_sidecars_on_windows() {
+        let (dir, path, conn) = database();
+        let live = LiveFiles::capture(&path, Some(&conn)).unwrap();
+        let scratch = dir.path().join("live-candidates");
+        fs::create_dir(&scratch).unwrap();
+        for (index, source) in [path.clone(), append(&path, "-wal"), append(&path, "-shm")]
+            .iter()
+            .enumerate()
+        {
+            let candidate = scratch.join(format!("backup-{index}"));
+            fs::hard_link(source, &candidate).unwrap();
+            let identity = path_identity(&candidate);
+            assert!(
+                live.protects(identity).unwrap(),
+                "hardlinked live database or sidecar identity must be protected"
+            );
+        }
+    }
+
     #[test]
     fn corrupt_or_unsafe_registry_never_authorizes_migration() {
-        let (_dir, path, mut conn) = database();
+        let (dir, path, mut conn) = database();
         let registry_path = append(&path, ".fleet-backups.json");
         for bytes in [b"{".as_slice(), b"[]", b"{\"format\":1}"] {
             fs::write(&registry_path, bytes).unwrap();
@@ -2301,14 +2514,30 @@ mod tests {
         .unwrap();
         assert!(Backups::open(&path, Some(&conn)).is_err());
         fs::remove_file(&registry_path).unwrap();
-        std::os::unix::fs::symlink(&path, &registry_path).unwrap();
-        assert!(Backups::open(&path, Some(&conn)).is_err());
-        assert!(
-            fs::symlink_metadata(&registry_path)
+        #[cfg(unix)]
+        {
+            let _ = &dir;
+            std::os::unix::fs::symlink(&path, &registry_path).unwrap();
+            assert!(Backups::open(&path, Some(&conn)).is_err());
+            assert!(
+                fs::symlink_metadata(&registry_path)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+        }
+        #[cfg(windows)]
+        {
+            let target = dir.path().join("registry-junction-target");
+            fs::create_dir(&target).unwrap();
+            create_junction(&registry_path, &target);
+            assert!(Backups::open(&path, Some(&conn)).is_err());
+            let id = fleet_core::win_fs::path_identity_no_follow(&registry_path)
                 .unwrap()
-                .file_type()
-                .is_symlink()
-        );
+                .unwrap();
+            assert!(id.is_reparse_point());
+            fleet_core::win_fs::remove_dir_all_no_follow(&registry_path).unwrap();
+        }
     }
 
     #[test]
@@ -2349,6 +2578,11 @@ mod tests {
         backups.copy(&conn, 1).unwrap();
         let before = fs::read(&backups.registry_path).unwrap();
         let identity = regular_identity(&backups.registry_path).unwrap();
+        // On Windows, SQLite holds the database handle without FILE_SHARE_DELETE,
+        // so drop the handle before renaming `&path`; `Backups` still tracks
+        // `&path` in `LiveFiles` and re-checks it on save.
+        #[cfg(windows)]
+        drop(conn);
         fs::rename(&path, dir.path().join("still-open.db")).unwrap();
         fs::hard_link(&backups.registry_path, &path).unwrap();
         assert!(backups.save().is_err());
@@ -2708,20 +2942,10 @@ mod tests {
             drop(backups);
             if fault == "missing" {
                 fs::remove_file(&oldest).unwrap();
+            } else if fault == "stripped" {
+                remove_generation(&oldest);
             } else {
-                let file = File::open(&oldest).unwrap();
-                if fault == "stripped" {
-                    rustix::fs::fremovexattr(&file, namespace::GENERATION).unwrap();
-                } else {
-                    rustix::fs::fsetxattr(
-                        &file,
-                        namespace::GENERATION,
-                        &namespace::encode_generation(Uuid::now_v7()),
-                        rustix::fs::XattrFlags::REPLACE,
-                    )
-                    .unwrap();
-                }
-                file.sync_all().unwrap();
+                set_generation_bytes(&oldest, &namespace::encode_generation(Uuid::now_v7()), true);
             }
             let failed_steps = [
                 Step { sql: "SELECT 1;" },
@@ -2784,7 +3008,6 @@ mod tests {
 
     #[test]
     fn blocked_successful_retention_victim_never_refuses_later_migrations() {
-        use std::os::unix::fs::PermissionsExt as _;
         let (_dir, path, mut conn) = database();
         let mut backups = Backups::open(&path, Some(&conn)).unwrap();
         let old = backups.copy(&conn, 1).unwrap();
@@ -2795,7 +3018,7 @@ mod tests {
             let snapshot = backups.copy(&conn, version).unwrap();
             backups.plan_retention(&snapshot).unwrap();
         }
-        fs::set_permissions(&old, fs::Permissions::from_mode(0o400)).unwrap();
+        let guard = OwnershipObstruction::obstruct(&old);
         drop(backups);
         for version in [4, 5] {
             let steps: Vec<_> = (0..version).map(|_| Step { sql: "SELECT 1;" }).collect();
@@ -2819,7 +3042,7 @@ mod tests {
             drop(conn);
             conn = Connection::open(&path).unwrap();
         }
-        fs::set_permissions(&old, fs::Permissions::from_mode(0o600)).unwrap();
+        guard.unblock();
         let mut reopened = Backups::open(&path, Some(&conn)).unwrap();
         reopened.recover().unwrap();
         assert!(
@@ -2830,12 +3053,11 @@ mod tests {
 
     #[test]
     fn inaccessible_oldest_history_is_neither_kept_nor_a_retry_victim() {
-        use std::os::unix::fs::PermissionsExt as _;
         let (_dir, path, conn) = database();
         let mut backups = Backups::open(&path, Some(&conn)).unwrap();
         let oldest = backups.copy(&conn, 1).unwrap();
         let oldest_bytes = fs::read(&oldest).unwrap();
-        fs::set_permissions(&oldest, fs::Permissions::from_mode(0o400)).unwrap();
+        let guard = OwnershipObstruction::obstruct(&oldest);
         for attempt in 0..4 {
             conn.execute("INSERT INTO a VALUES(2)", []).unwrap();
             let registry_path = backups.registry_path.clone();
@@ -2879,16 +3101,16 @@ mod tests {
                 .iter()
                 .any(|entry| { managed_path(&path, &entry.destination) == oldest })
         );
+        guard.unblock();
     }
 
     #[test]
     fn complete_registered_crash_does_not_resume_sql_with_blocked_failed_copy() {
-        use std::os::unix::fs::PermissionsExt as _;
         let (_dir, path, mut conn) = database();
         let mut backups = Backups::open(&path, Some(&conn)).unwrap();
         let failed = backups.copy(&conn, 1).unwrap();
         backups.failed_attempt(&failed).unwrap();
-        fs::set_permissions(&failed, fs::Permissions::from_mode(0o400)).unwrap();
+        let guard = OwnershipObstruction::obstruct(&failed);
         conn.execute("INSERT INTO a VALUES(2)", []).unwrap();
         let mut durable = None;
         assert!(
@@ -2926,7 +3148,7 @@ mod tests {
                 .len(),
             records
         );
-        fs::set_permissions(&failed, fs::Permissions::from_mode(0o600)).unwrap();
+        guard.unblock();
         crate::migrate::run(&mut conn, &path, &steps).unwrap();
         assert_eq!(user_version(&conn).unwrap(), 2);
         let reopened = Backups::open(&path, Some(&conn)).unwrap();
@@ -2985,13 +3207,12 @@ mod tests {
 
     #[test]
     fn owner_policy_blocked_retry_cleanup_allows_durable_copy_to_migrate() {
-        use std::os::unix::fs::PermissionsExt as _;
         let (_dir, path, conn) = database();
         let mut backups = Backups::open(&path, Some(&conn)).unwrap();
         let failed = backups.copy(&conn, 1).unwrap();
         backups.failed_attempt(&failed).unwrap();
         let failed_bytes = fs::read(&failed).unwrap();
-        fs::set_permissions(&failed, fs::Permissions::from_mode(0o400)).unwrap();
+        let guard = OwnershipObstruction::obstruct(&failed);
         conn.execute("INSERT INTO a VALUES(2)", []).unwrap();
         drop(backups);
         drop(conn);
@@ -3055,7 +3276,7 @@ mod tests {
             2
         );
         drop(conn);
-        fs::set_permissions(&failed, fs::Permissions::from_mode(0o600)).unwrap();
+        guard.unblock();
         reopened.recover().unwrap();
         assert!(!failed.exists(), "unblocked retry cleanup resumes");
         assert!(snapshot.exists());
@@ -3481,8 +3702,6 @@ mod tests {
 
     #[test]
     fn stale_entry_and_frozen_victim_cannot_delete_recycled_inode_with_foreign_generation() {
-        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
-
         let (_dir, path, conn) = database();
         let mut backups = Backups::open(&path, Some(&conn)).unwrap();
         let mut snapshots = Vec::new();
@@ -3504,31 +3723,23 @@ mod tests {
         assert!(!snapshots[0].exists());
         // Retain both stale ownership entry and frozen deletion intent. Only
         // the weak device/inode pair is changed to deterministically model reuse.
-        fs::write(&snapshots[0], b"foreign file after inode reuse").unwrap();
-        fs::set_permissions(&snapshots[0], fs::Permissions::from_mode(0o600)).unwrap();
-        let foreign = File::open(&snapshots[0]).unwrap();
+        create_private_file(&snapshots[0], b"foreign file after inode reuse");
         let generation = namespace::encode_generation(Uuid::now_v7());
-        rustix::fs::fsetxattr(
-            &foreign,
-            namespace::GENERATION,
-            &generation,
-            rustix::fs::XattrFlags::CREATE,
-        )
-        .unwrap();
+        set_generation_bytes(&snapshots[0], &generation, false);
+        let foreign = File::open(&snapshots[0]).unwrap();
         let actual = namespace::read_identity(&foreign).unwrap();
         assert!(actual.generation.is_some());
         assert_ne!(
             actual.generation, backups.registry.entries[0].identity.generation,
             "oracle must exercise a present, valid, different generation"
         );
-        foreign.sync_all().unwrap();
-        let metadata = foreign.metadata().unwrap();
+        drop(foreign);
         let stale = &mut backups.registry.entries[0].identity;
-        stale.device = metadata.dev();
-        stale.inode = metadata.ino();
+        stale.device = actual.device;
+        stale.inode = actual.inode;
         let stale = &mut backups.registry.prune_plan.as_mut().unwrap().victims[0].identity;
-        stale.device = metadata.dev();
-        stale.inode = metadata.ino();
+        stale.device = actual.device;
+        stale.inode = actual.inode;
         backups.save().unwrap();
         drop(backups);
 
@@ -3611,26 +3822,17 @@ mod tests {
 
     #[test]
     fn legacy_upgrade_preserves_exact_bytes_and_never_stamps_generationless_candidates() {
-        use std::os::unix::fs::MetadataExt as _;
         let (_dir, path, conn) = database();
         let candidate = append(&path, ".bak-v1");
         fs::write(&candidate, b"unowned legacy snapshot").unwrap();
-        let metadata = fs::metadata(&candidate).unwrap();
+        let candidate_id = path_identity(&candidate);
         let legacy = serde_json::json!({"format":1,"entries":[{
             "version":1,"stage":format!(".bak-v1.tmp-{}",Uuid::now_v7()),"destination":".bak-v1",
-            "identity":{"device":metadata.dev(),"inode":metadata.ino()},"phase":"complete"
+            "identity":{"device":candidate_id.device,"inode":candidate_id.inode},"phase":"complete"
         }],"pin":".bak-v1","prune_pending":false});
         let bytes = serde_json::to_vec_pretty(&legacy).unwrap();
         let root = append(&path, ".fleet-backups.json");
-        let mut file = options()
-            .unwrap()
-            .write(true)
-            .create_new(true)
-            .open(&root)
-            .unwrap();
-        file.write_all(&bytes).unwrap();
-        file.sync_all().unwrap();
-        drop(file);
+        create_private_file(&root, &bytes);
         let mut backups = Backups::open(&path, Some(&conn)).unwrap();
         assert_eq!(backups.registry.format, 2);
         assert!(
@@ -3675,14 +3877,7 @@ mod tests {
         let (dir, path, conn) = database();
         let root = append(&path, ".fleet-backups.json");
         let bytes = b"{\"format\":1,\"entries\":[],\"pin\":null,\"prune_pending\":false}";
-        let mut file = options()
-            .unwrap()
-            .write(true)
-            .create_new(true)
-            .open(&root)
-            .unwrap();
-        file.write_all(bytes).unwrap();
-        drop(file);
+        create_private_file(&root, bytes);
         let alias = dir.path().join("operator-hardlink");
         fs::hard_link(&root, &alias).unwrap();
         assert!(Backups::open(&path, Some(&conn)).is_err());
@@ -3719,35 +3914,57 @@ mod tests {
         let history = backups.copy(&conn, 1).unwrap();
         let history_bytes = fs::read(&history).unwrap();
         let moved = append(dir.path(), ".moved");
-        assert!(
-            backups
+        #[cfg(unix)]
+        {
+            assert!(
+                backups
+                    .copy_with_hook(&conn, 1, &mut |boundary, _| {
+                        if boundary == Boundary::StageRegistered {
+                            fs::rename(dir.path(), &moved).unwrap();
+                            fs::create_dir(dir.path()).unwrap();
+                            fs::create_dir(namespace_path(&path)).unwrap();
+                            fs::write(
+                                namespace_path(&path).join("registry.json"),
+                                b"foreign registry",
+                            )
+                            .unwrap();
+                        }
+                        Ok(())
+                    })
+                    .is_err()
+            );
+            assert_eq!(
+                fs::read(namespace_path(&path).join("registry.json")).unwrap(),
+                b"foreign registry"
+            );
+            let original = moved
+                .join("fleet.db.fleet-backup-state")
+                .join(history.file_name().unwrap());
+            assert_eq!(fs::read(&original).unwrap(), history_bytes);
+            assert!(backups.save().is_err());
+            drop(backups);
+            drop(conn);
+            fs::remove_dir_all(&moved).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            // On Windows, the pinned namespace directory handle omits
+            // FILE_SHARE_DELETE so NTFS refuses ancestor renames while open.
+            let mut rename_blocked = false;
+            let _ = backups
                 .copy_with_hook(&conn, 1, &mut |boundary, _| {
                     if boundary == Boundary::StageRegistered {
-                        fs::rename(dir.path(), &moved).unwrap();
-                        fs::create_dir(dir.path()).unwrap();
-                        fs::create_dir(namespace_path(&path)).unwrap();
-                        fs::write(
-                            namespace_path(&path).join("registry.json"),
-                            b"foreign registry",
-                        )
-                        .unwrap();
+                        rename_blocked = fs::rename(dir.path(), &moved).is_err();
                     }
                     Ok(())
                 })
-                .is_err()
-        );
-        assert_eq!(
-            fs::read(namespace_path(&path).join("registry.json")).unwrap(),
-            b"foreign registry"
-        );
-        let original = moved
-            .join("fleet.db.fleet-backup-state")
-            .join(history.file_name().unwrap());
-        assert_eq!(fs::read(&original).unwrap(), history_bytes);
-        assert!(backups.save().is_err());
-        drop(backups);
-        drop(conn);
-        fs::remove_dir_all(&moved).unwrap();
+                .unwrap();
+            assert!(
+                rename_blocked,
+                "pinned Windows namespace must block ancestor directory rename"
+            );
+            assert_eq!(fs::read(&history).unwrap(), history_bytes);
+        }
     }
 
     #[test]
@@ -3890,7 +4107,7 @@ mod tests {
                 })
                 .unwrap();
             assert_eq!(count, if restore_pin { 2 } else { 1 });
-            let weak = Identity::of(&fs::metadata(&path).unwrap()).unwrap();
+            let weak = path_identity(&path);
             if copied {
                 assert_ne!((weak.device, weak.inode), (identity.device, identity.inode));
             } else {
@@ -3921,7 +4138,6 @@ mod tests {
 
     #[test]
     fn stage_generation_and_sqlite_open_boundaries_refuse_replacement_before_mutating() {
-        use std::os::unix::fs::PermissionsExt as _;
         for stop in [
             Boundary::BeforeStageSqliteOpen,
             Boundary::AfterStageSqliteOpen,
@@ -3934,27 +4150,50 @@ mod tests {
                 .execute_batch("CREATE TABLE sentinel(x); INSERT INTO sentinel VALUES('keep');")
                 .unwrap();
             drop(foreign);
-            fs::set_permissions(&foreign_path, fs::Permissions::from_mode(0o600)).unwrap();
+            make_file_private(&foreign_path);
             let bytes = fs::read(&foreign_path).unwrap();
             let mut stage = None;
+            #[cfg(windows)]
+            let mut rename_blocked = false;
+            #[cfg(not(windows))]
+            let rename_blocked = false;
             let mut backups = Backups::open(&path, Some(&conn)).unwrap();
-            assert!(
-                backups
-                    .copy_with_hook(&conn, 1, &mut |boundary, candidate| {
-                        if boundary == stop {
-                            fs::rename(candidate, append(candidate, ".held-original")).unwrap();
+            let result = backups.copy_with_hook(&conn, 1, &mut |boundary, candidate| {
+                if boundary == stop {
+                    match fs::rename(candidate, append(candidate, ".held-original")) {
+                        Ok(()) => {
                             fs::rename(&foreign_path, candidate).unwrap();
                             stage = Some(candidate.to_owned());
                         }
-                        Ok(())
-                    })
-                    .is_err()
-            );
-            assert_eq!(
-                fs::read(stage.unwrap()).unwrap(),
-                bytes,
-                "foreign SQLite bytes untouched at {stop:?}"
-            );
+                        #[cfg(windows)]
+                        Err(_) if stop != Boundary::BeforeStageSqliteOpen => {
+                            // After SQLite opens the stage file on Windows, its
+                            // share mode blocks replacing the open file on NTFS.
+                            rename_blocked = true;
+                        }
+                        Err(err) => panic!("unexpected rename failure at {stop:?}: {err}"),
+                    }
+                }
+                Ok(())
+            });
+            if rename_blocked {
+                assert!(
+                    result.is_ok(),
+                    "blocked swap leaves the genuine stage copy valid at {stop:?}"
+                );
+                assert_eq!(
+                    fs::read(&foreign_path).unwrap(),
+                    bytes,
+                    "foreign SQLite bytes untouched at {stop:?}"
+                );
+            } else {
+                assert!(result.is_err());
+                assert_eq!(
+                    fs::read(stage.unwrap()).unwrap(),
+                    bytes,
+                    "foreign SQLite bytes untouched at {stop:?}"
+                );
+            }
             assert_eq!(user_version(&conn).unwrap(), 1);
         }
     }
@@ -3965,14 +4204,7 @@ mod tests {
         let (_dir, path, conn) = database();
         let root = append(&path, ".fleet-backups.json");
         let legacy = b"{\"format\":1,\"entries\":[],\"pin\":null,\"prune_pending\":false}";
-        let mut file = options()
-            .unwrap()
-            .write(true)
-            .create_new(true)
-            .open(&root)
-            .unwrap();
-        file.write_all(legacy).unwrap();
-        drop(file);
+        create_private_file(&root, legacy);
         let saved = append(&root, ".saved");
         let live = LiveFiles::capture(&path, Some(&conn)).unwrap();
         assert!(
@@ -3995,28 +4227,34 @@ mod tests {
 
     #[test]
     fn errno_injected_no_replace_failure_preserves_data_and_never_advances_schema() {
-        for errno in [
-            rustix::io::Errno::NOTSUP,
-            rustix::io::Errno::XDEV,
-            rustix::io::Errno::INVAL,
-        ] {
+        #[cfg(unix)]
+        let errors = [
+            io::Error::from(rustix::io::Errno::NOTSUP),
+            io::Error::from(rustix::io::Errno::XDEV),
+            io::Error::from(rustix::io::Errno::INVAL),
+        ];
+        #[cfg(not(unix))]
+        let errors = [
+            io::Error::from(io::ErrorKind::Unsupported),
+            io::Error::from(io::ErrorKind::CrossesDevices),
+            io::Error::from(io::ErrorKind::InvalidInput),
+        ];
+        for injected in errors {
+            let expected = injected.to_string();
             let (_dir, path, conn) = database();
             let mut backups = Backups::open(&path, Some(&conn)).unwrap();
             let old = backups.copy(&conn, 1).unwrap();
             let bytes = fs::read(&old).unwrap();
+            let mut injected = Some(injected);
             let error = backups
                 .copy_with_hook(&conn, 1, &mut |boundary, _| {
                     if boundary == Boundary::BeforeNoReplaceRename {
-                        return Err(io::Error::from(errno).into());
+                        return Err(injected.take().unwrap().into());
                     }
                     Ok(())
                 })
                 .unwrap_err();
-            assert!(
-                error
-                    .to_string()
-                    .contains(&io::Error::from(errno).to_string())
-            );
+            assert!(error.to_string().contains(&expected));
             assert_eq!(fs::read(old).unwrap(), bytes);
             assert_eq!(user_version(&conn).unwrap(), 1);
         }
@@ -4036,18 +4274,10 @@ mod tests {
             let current = backups.copy(&conn, 3).unwrap();
             backups.plan_retention(&current).unwrap();
             let bytes = fs::read(&victim).unwrap();
-            let file = File::open(&victim).unwrap();
-            rustix::fs::fremovexattr(&file, namespace::GENERATION).unwrap();
+            remove_generation(&victim);
             if let Some(value) = value {
-                rustix::fs::fsetxattr(
-                    &file,
-                    namespace::GENERATION,
-                    &value,
-                    rustix::fs::XattrFlags::CREATE,
-                )
-                .unwrap();
+                set_generation_bytes(&victim, &value, false);
             }
-            drop(file);
             backups.prune_with_hook(&mut |_, _| Ok(())).unwrap();
             assert_eq!(fs::read(&victim).unwrap(), bytes);
             assert!(backups.registry.prune_pending);

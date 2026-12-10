@@ -102,9 +102,20 @@ async fn worktree_page(
         .unwrap()
 }
 
+fn scratch_dir() -> tempfile::TempDir {
+    #[cfg(unix)]
+    {
+        tempfile::tempdir_in("/tmp").unwrap()
+    }
+    #[cfg(not(unix))]
+    {
+        tempfile::tempdir().unwrap()
+    }
+}
+
 #[tokio::test]
 async fn migration_0011_backfills_creation_keys_and_keeps_existing_ranks() {
-    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let dir = scratch_dir();
     let path = db_path(&dir);
     let mut ranked_project = project("ranked");
     ranked_project.created_at = Timestamp(1_000);
@@ -177,7 +188,7 @@ async fn migration_0011_backfills_creation_keys_and_keeps_existing_ranks() {
 
 #[tokio::test]
 async fn rank_writes_patch_rows_and_survive_reopen() {
-    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let dir = scratch_dir();
     let store = open(&dir);
     let project = project("rank writes");
     let first = Worktree {
@@ -258,7 +269,7 @@ async fn rank_writes_patch_rows_and_survive_reopen() {
 
 #[tokio::test]
 async fn stale_unranked_upserts_keep_ranks_and_explicit_ranks_replace_them() {
-    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let dir = scratch_dir();
     let store = open(&dir);
     let project = project("original");
     let worktree = worktree(project.id);
@@ -327,7 +338,7 @@ async fn stale_unranked_upserts_keep_ranks_and_explicit_ranks_replace_them() {
 
 #[tokio::test]
 async fn project_and_worktree_pages_follow_rank_keys_including_minimum() {
-    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let dir = scratch_dir();
     let store = open(&dir);
     let project_keys = [Some(i64::MIN), Some(4), None, Some(4), None];
     let project_created = [90, 80, 1, 70, 3];
@@ -391,7 +402,7 @@ async fn project_and_worktree_pages_follow_rank_keys_including_minimum() {
 
 #[tokio::test]
 async fn parent_filtered_sessions_page_in_tab_order_and_use_the_parent_index() {
-    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let dir = scratch_dir();
     let store = open(&dir);
     let parent = session();
     store
@@ -478,7 +489,7 @@ async fn assert_project_move_persists(
     expected: &[usize],
     rebalance: bool,
 ) {
-    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let dir = scratch_dir();
     let store = open(&dir);
     let mut all = Vec::new();
     for (index, key) in keys.iter().enumerate() {
