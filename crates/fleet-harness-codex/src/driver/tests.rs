@@ -116,22 +116,29 @@ mod patch_shim {
     #[test]
     fn patch_shim_reuses_matching_file() {
         let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("run/codex-bin");
         let target = "/bin/sh";
-        let dir = publish_patch_shim(temp.path(), target).unwrap();
+        let dir = publish_patch_shim(&root, target).unwrap();
+        let modes = || [&root, &dir].map(|path| path.metadata().unwrap().mode() & 0o7777);
+        assert_eq!(modes(), [0o700; 2], "shim directory modes");
         let shim = dir.join("apply_patch");
         let first = fs::File::open(&shim).unwrap();
         let expected = fs::read(&shim).unwrap();
-        publish_patch_shim(temp.path(), target).unwrap();
+        for path in [&root, &dir] {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        publish_patch_shim(&root, target).unwrap();
+        assert_eq!(modes(), [0o700; 2], "reused shim directory modes");
         assert_eq!(
             first.metadata().unwrap().ino(),
             shim.metadata().unwrap().ino(),
             "equal shim was replaced"
         );
         fs::write(&shim, b"different").unwrap();
-        publish_patch_shim(temp.path(), target).unwrap();
+        publish_patch_shim(&root, target).unwrap();
         assert_eq!(fs::read(&shim).unwrap(), expected);
         fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
-        publish_patch_shim(temp.path(), target).unwrap();
+        publish_patch_shim(&root, target).unwrap();
         assert_eq!(shim.metadata().unwrap().mode() & 0o777, 0o700);
     }
 }

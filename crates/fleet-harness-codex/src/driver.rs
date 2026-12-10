@@ -1341,17 +1341,20 @@ pub(crate) fn plan_open(cfg: &CodexConfig, spec: &SessionSpec) -> Result<OpenPla
 fn publish_patch_shim(root: &std::path::Path, target: &str) -> Result<PathBuf, HarnessError> {
     use sha2::{Digest as _, Sha256};
     use std::{fs, io::Write as _, os::unix::fs::PermissionsExt as _};
+    use std::{fs::DirBuilder, os::unix::fs::DirBuilderExt as _};
     let quoted = target.replace('\'', "'\\''");
     let script = format!("#!/bin/sh\nexec '{quoted}' --codex-run-as-apply-patch \"$@\"\n");
     let dir = root.join(data_encoding::HEXLOWER.encode(&Sha256::digest(script.as_bytes())));
     let destination = dir.join("apply_patch");
+    DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
+    fs::set_permissions(root, fs::Permissions::from_mode(0o700))?;
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
     if fs::symlink_metadata(&destination)
         .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o7777 == 0o700)
         && fs::read(&destination).is_ok_and(|bytes| bytes == script.as_bytes())
     {
         return Ok(dir);
     }
-    fs::create_dir_all(&dir)?;
     let mut file = shim_tempfile::NamedTempFile::new_in(&dir)?;
     file.write_all(script.as_bytes())?;
     file.as_file()

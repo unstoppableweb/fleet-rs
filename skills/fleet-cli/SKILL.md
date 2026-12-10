@@ -894,7 +894,9 @@ fleet session new --harness claude --worktree app/fix-x \
   When the shell relies on PATH inheritance, `inherit = "none"` or a PATH filter can leave `apply_patch` unavailable.
   A login profile that replaces PATH can also hide the command.
   If `apply_patch` is unavailable, run `"/absolute/path/to/selected/codex" --codex-run-as-apply-patch "$patch"`.
-  Replace the example path with the absolute path of the Codex binary Fleet selected for the session.
+  Replace the example path with the absolute path of the Codex executable Fleet selected for the session.
+  An npm-installed Codex launcher requires `node` on the session shell's PATH.
+  If that PATH omits `node`, use the absolute path of the native Codex executable when available.
   `--model`, `--effort` default to the harness's own; `fleet harnesses` lists valid values.
   With `--harness acp --agent antigravity`, standalone creation accepts `--effort`
   for the built-in preset before Fleet learns the route's model levels.
