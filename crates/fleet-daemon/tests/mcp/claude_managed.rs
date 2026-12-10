@@ -490,15 +490,17 @@ async fn claude_runs_managed_stdio_with_scoped_environment() {
     ) {
         return;
     }
-    let native_sign_in = tokio::time::timeout(
-        std::time::Duration::from_secs(10),
+    let native_sign_in = tokio::time::timeout(std::time::Duration::from_secs(10), async {
         tokio::process::Command::new("claude")
             .args(["auth", "status"])
             .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
             .kill_on_drop(true)
-            .output(),
-    )
+            .spawn()?
+            .wait_with_output()
+            .await
+    })
     .await
     .ok()
     .and_then(Result::ok)
@@ -523,7 +525,7 @@ async fn claude_runs_managed_stdio_with_scoped_environment() {
         .await
         .unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(240), async {
-        let mut failure_code = "unclassified".into();
+        let mut failure_code = "claude_result_failed".into();
         loop {
             let Delivery::Event(entry) = sub.next().await.unwrap() else { continue };
             let EventBody::Session { event, .. } = &*entry.body else { continue };

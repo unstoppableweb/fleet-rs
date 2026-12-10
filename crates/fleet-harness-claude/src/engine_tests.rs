@@ -1971,13 +1971,25 @@ async fn limit_and_error_results_map_to_outcomes() {
         r.cli.send(result).await;
         let evs = r.events.until_turn_end().await;
         assert_eq!(turn_ends(&evs), [&expect]);
-        assert_eq!(
-            evs.iter().any(
-                |event| matches!(event, HarnessEvent::Event(EventKind::Notice { notice })
-                if notice.code == "claude_http_5xx" && notice.message == "Claude turn failed.")
-            ),
-            matches!(expect, TurnOutcome::Failed { .. }),
-        );
+        let failures: Vec<_> = kinds(&evs)
+            .into_iter()
+            .filter_map(|event| match event {
+                EventKind::Notice { notice } if notice.code.starts_with("claude_") => Some((
+                    notice.code.as_str(),
+                    notice.message.as_str(),
+                    notice.severity,
+                )),
+                _ => None,
+            })
+            .collect();
+        if matches!(expect, TurnOutcome::Failed { .. }) {
+            assert_eq!(
+                failures,
+                [("claude_http_5xx", "Claude turn failed.", Severity::Debug)]
+            );
+        } else {
+            assert_eq!(failures, [] as [(&str, &str, Severity); 0]);
+        }
     }
 }
 
