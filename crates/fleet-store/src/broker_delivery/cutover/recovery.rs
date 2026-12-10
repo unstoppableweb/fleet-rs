@@ -760,13 +760,19 @@ async fn interrupt(
             return false;
         };
         let expired = owner.phase == OwnerPhase::WaitClosed;
-        if !expired && unresolved.is_none() {
+        // The broker reserves UUID version 8 for retry wait IDs.
+        let retry_wait = wait.get_version() == Some(uuid::Version::Custom);
+        if !expired && !retry_wait && unresolved.is_none() {
             return true;
         }
         let mut record = interrupted_record(record, now, unresolved);
-        if expired {
+        if expired || retry_wait {
             record.status = DelegationStatus::Failed;
-            record.reason = Some("background_wait_timeout".into());
+            if expired {
+                record.reason = Some("background_wait_timeout".into());
+            } else {
+                record.reason = Some("daemon_restarted".into());
+            }
             if let Some(result) = record.results.last_mut() {
                 result.status = record.status;
                 result.reason.clone_from(&record.reason);

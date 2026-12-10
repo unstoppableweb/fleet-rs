@@ -5,8 +5,11 @@
 //! the directory path cannot redirect a write after the check.
 
 use std::fs::File;
+#[cfg(unix)]
 use std::io::{Read as _, Write as _};
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
 
 use fleet_harness::endpoint::Secret;
 use sha2::{Digest as _, Sha256};
@@ -59,6 +62,7 @@ pub(super) static LOCK: parking_lot::RwLock<()> = parking_lot::RwLock::new(());
 // size. OAuth entries contain access/refresh JWTs and validated discovery
 // metadata; each upstream response is capped at 256 KiB, and their aggregate
 // stays bounded.
+#[cfg(unix)]
 fn entry_limit(id: &str) -> usize {
     super::sealed::sealed_len(super::sealed::plaintext_limit(id))
 }
@@ -170,6 +174,10 @@ impl FileVault {
     }
 
     #[cfg(not(unix))]
+    #[expect(
+        clippy::unused_self,
+        reason = "matches the Unix signature while non-Unix vault directory checks are unimplemented"
+    )]
     fn directory(&self) -> Result<File, SecretError> {
         // Refuse to weaken descriptor-relative privacy on unsupported platforms.
         Err(SecretError::Unsupported(

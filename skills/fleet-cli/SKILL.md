@@ -533,7 +533,7 @@ exit code. Branch on `code` and `details.feature`, never on the message text.
 
 ## Scheduled sends
 
-`fleet session schedule <ses> (--at <time> | --in <duration>) [--attach PATH]
+`fleet session schedule <ses> (--at <time> | --in <duration>) [--every <duration>] [--attach PATH]
 [--if-state ...] [--steer] <text|->` stores a message for later. The daemon sends it at the
 due time through the same path as `fleet session send`: a parked session is resumed,
 `--if-state` and `--steer` are checked then, and attached files are read then.
@@ -541,11 +541,18 @@ due time through the same path as `fleet session send`: a parked session is resu
   RFC 3339 time. A local time the clock skips (spring forward) is refused; a repeated one
   (fall back) takes the earlier instant.
 - `--in` takes a number and `s`, `m`, `h` or `d` (`90s`, `15m`, `2h`, `1d`).
+- `--every` uses the same units. Set an interval from 60 seconds to 366 days.
+  `--at` or `--in` sets the first due time. For daily UTC, use a UTC `--at` and `--every 24h`.
 - At most 366 days ahead, at most 64 text blocks and 1 MiB of text. Attachments must be
   absolute paths of files on disk that exist; a folder or a pasted upload is refused
   (fleet removes uploads after a day).
-- At most 100 pending sends per session, 10 000 in all and 64 MiB of their text:
-  scheduling more is refused (`ResourceExhausted`) until some are sent or cancelled.
+- Fleet allows at most 100 open sends per session and 10 000 in all. The 64 MiB
+  open-queue budget includes text, attachment paths, and creator trees.
+  Fleet refuses a send that exceeds a limit with `ResourceExhausted`.
+  A one-shot send frees capacity when it finishes. Cancelling a schedule also
+  frees capacity. A recurring schedule keeps its slot and its 1,056-byte
+  diagnostic reserve as part of the budget across occurrences until you cancel
+  it or remove its target.
 
 Each send has an id (`sch_...`) and a state: `pending` (waiting), `sending` (being sent
 now), then `sent` (with its `turn`), `failed` (with `error.code`, for example
@@ -568,6 +575,13 @@ recording the receipt a finite number of times without sending again. This statu
 remain after the retries stop or after a restart. Do not schedule a replacement for an
 accepted send. `failed` means delivery did not happen. A scheduled message is not your live reply: it does not answer the
 agent's open questions or plan.
+
+One recurring send keeps the same ID. Fleet combines missed intervals into one send.
+The next due time follows the fixed interval. Changing the due time of a pending schedule resets the cadence.
+A refusal consumes an occurrence.
+List and show report the interval, next due time, and latest outcome. The receipt retry
+limit described above applies only to one-shot sends. Fleet does not replay an accepted
+or uncertain occurrence. Cancel while the send is pending to stop future occurrences.
 
 An agent can update only the sends it scheduled itself (from the same agent process), and
 cancel those its session tree scheduled; the person can change any. A send
@@ -1121,8 +1135,9 @@ fleet session deny <ses> <req>                       # keep planning, send nothi
   across a daemon restart while the old process still exists. If the session
   was the last one on that app-server, the park waits for it to stop; if fleet
   cannot confirm the stop, the park fails and the session becomes `failed`.
-- `stop` ends the agent (`--tree` also stops every descendant). Without `--tree`, children
-  keep running. A stopped session is resumed by the next `send` (if it can resume).
+- `stop` ends the agent (`--tree` also stops every descendant). Stopping only the
+  parent ends pending retries for its delegates. Other delegate work continues.
+  A stopped session is resumed by the next `send` (if it can resume).
   A Codex thread unload that is not confirmed is handled as for `park`: the
   session stops, its siblings keep running, and a resume or fork waits for the
   old process (retryable `unavailable` after 60 s). If the session's running
@@ -1486,9 +1501,9 @@ Every live session gets eleven tools injected by the daemon (`fleet_delegate`,
 `fleet_set_base_branch`, `fleet_session_usage`, `fleet_send_focused_response`; see the `fleet-mcp`
 skill). The CLI is how a human or supervising agent *observes* that:
 
-If the daemon restarts with an unadmitted follow-up, the sender's transcript shows
-`followup_requires_new_request` with the follow-up ID and target. Fleet does not send
-the held prompt after restart. A new request is needed to continue it.
+Automatic delegate retries are off by default. To enable them, set `[daemon].delegate_retries` to `true`. Fleet tracks the known limits of automatic delegate retries as follow-up work.
+
+If a delegate enters a retry wait with an accepted follow-up still pending, Fleet records a `followup_requires_new_request` notice in the sender's transcript. The notice is available on the next transcript read or refresh. A daemon restart before admission produces a notice with the same code. The notice gives the follow-up ID and target. Match the tool reply's `followup_id` to the notice item's `id`. Send a new request if the work is still needed.
 
 ```bash
 fleet session delegates <ses>          # direct delegates: status, phase, generation, reported
@@ -1796,12 +1811,11 @@ Both operations use the server's current revision, and neither echoes the
 value. Use `fleet project plugins <p> --enable-mcp NAME` to make a server a
 default for new sessions, or `fleet session plugins <ses> --enable-mcp NAME`
 for one session; `--disable-mcp NAME` switches it off. `fleet session new
---mcp-server NAME` repeats to override the project defaults. Managed stdio
-environment values and static HTTP headers are injected into the harness at
-open and at the next-turn boundary. Signed-in OAuth servers are routed through
-fleet's loopback auth proxy, which holds and refreshes their tokens; signed-out
-servers are skipped with a session notice. `mcp-server rm` reports project
-defaults and session usage before it removes the server.
+--mcp-server NAME` repeats to override the project defaults. Fleet starts managed stdio servers for Claude. Claude uses them through the SDK channel.
+Claude sessions do not use managed HTTP MCP servers. Fleet keeps those servers selected.
+For Codex and ACP, Fleet applies managed configuration at open and at a turn boundary.
+For supported harnesses, Fleet routes signed-in OAuth servers through its auth proxy. Fleet skips signed-out servers with a session notice.
+`mcp-server rm` reports project defaults and session usage before it removes the server.
 
 ## Canopy account
 
@@ -1971,7 +1985,8 @@ Remote Control needs a valid Canopy sign-in and access to the OS keychain for it
   its daemon, it does not signal the processes that daemon left behind: it prints how
   many of the groups in the daemon's child registry still run (`not signalled`).
   The fake harness's `proc=1` child is `cat`, which exits when its daemon's stdin
-  pipe closes.
+  pipe closes. `fleet bench` runs on Unix only and returns an unsupported-platform
+  error on other platforms.
 
 ## Practising safely (no tokens, no network)
 
@@ -2007,7 +2022,9 @@ Always stop the daemon you started.
 - A stopped session that can resume is resumed by a `send`; one that cannot is refused with
   the reason. A running session refuses a `send` unless the send qualifies for a hold. `close` hides,
   `stop` ends the agent.
-- `stop` without `--tree` leaves delegates running; `session tree` shows them.
+- Stopping only the parent ends pending retries for its delegates. Other
+  delegate work continues. Reopening the parent does not restore a cancelled
+  retry. `session tree` shows the delegates.
 - `--home` is a global flag (anywhere on the line). A child process that inherits
   `FLEET_HOME` from your shell talks to the same daemon.
 - Never write into `~/.fleet`, `~/.claude`, `~/.codex` or an attached checkout by hand;

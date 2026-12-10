@@ -115,15 +115,17 @@ async fn recovery_rig(
     let dir = crate::test_tempdir::tempdir().unwrap();
     let mut config = crate::DaemonConfig::default();
     if driver.guarded {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let ferric = dir.path().join("ferric");
         let bin = ferric.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         for name in ["ferric", "cargo"] {
             let file = bin.join(name);
             std::fs::write(&file, []).unwrap();
-            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o700)).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
         }
         let install = crate::config::FerricInstall::inspect(&ferric).unwrap();
         config.agent_build = crate::config::AgentBuild::Ferric(install);

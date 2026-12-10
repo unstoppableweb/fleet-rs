@@ -794,36 +794,39 @@ mod tests {
         assert_eq!(resolve_within(&checkout, limit), Some(CheckoutLink::Broken));
         std::fs::remove_file(&dot_git).unwrap();
 
-        // A symlink to a file that never ends, and to a device, is refused.
-        std::os::unix::fs::symlink("/dev/zero", &dot_git).unwrap();
-        assert_eq!(resolve_within(&checkout, limit), Some(CheckoutLink::Broken));
-        std::fs::remove_file(&dot_git).unwrap();
-        // A symlink that leads nowhere is not "no checkout".
-        std::os::unix::fs::symlink(root.join("nowhere"), &dot_git).unwrap();
-        assert_eq!(resolve_within(&checkout, limit), Some(CheckoutLink::Broken));
-        std::fs::remove_file(&dot_git).unwrap();
-        // A symlink to a regular gitfile still works (git accepts it).
-        let real = root.join("real-gitfile");
-        std::fs::write(&real, &good).unwrap();
-        std::os::unix::fs::symlink(&real, &dot_git).unwrap();
-        assert_eq!(
-            resolve_within(&checkout, limit),
-            Some(CheckoutLink::GitDir(admin))
-        );
-        std::fs::remove_file(&dot_git).unwrap();
+        #[cfg(unix)]
+        {
+            // A symlink to a file that never ends, and to a device, is refused.
+            std::os::unix::fs::symlink("/dev/zero", &dot_git).unwrap();
+            assert_eq!(resolve_within(&checkout, limit), Some(CheckoutLink::Broken));
+            std::fs::remove_file(&dot_git).unwrap();
+            // A symlink that leads nowhere is not "no checkout".
+            std::os::unix::fs::symlink(root.join("nowhere"), &dot_git).unwrap();
+            assert_eq!(resolve_within(&checkout, limit), Some(CheckoutLink::Broken));
+            std::fs::remove_file(&dot_git).unwrap();
+            // A symlink to a regular gitfile still works (git accepts it).
+            let real = root.join("real-gitfile");
+            std::fs::write(&real, &good).unwrap();
+            std::os::unix::fs::symlink(&real, &dot_git).unwrap();
+            assert_eq!(
+                resolve_within(&checkout, limit),
+                Some(CheckoutLink::GitDir(admin))
+            );
+            std::fs::remove_file(&dot_git).unwrap();
 
-        // A FIFO is never opened for reading: it would block until a writer
-        // shows up, and one bad checkout must not stall everything else.
-        let made = std::process::Command::new("mkfifo")
-            .arg(&dot_git)
-            .status()
-            .unwrap();
-        assert!(made.success(), "mkfifo failed");
-        assert_eq!(
-            resolve_within(&checkout, limit),
-            Some(CheckoutLink::Broken),
-            "a FIFO named .git must not block"
-        );
+            // A FIFO is never opened for reading: it would block until a writer
+            // shows up, and one bad checkout must not stall everything else.
+            let made = std::process::Command::new("mkfifo")
+                .arg(&dot_git)
+                .status()
+                .unwrap();
+            assert!(made.success(), "mkfifo failed");
+            assert_eq!(
+                resolve_within(&checkout, limit),
+                Some(CheckoutLink::Broken),
+                "a FIFO named .git must not block"
+            );
+        }
     }
 
     #[test]

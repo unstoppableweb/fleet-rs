@@ -468,6 +468,8 @@ pub struct DaemonConfig {
     /// into sessions whose harness can serve in-band tools. Off: agents get
     /// no fleet tools and the broker records nothing.
     pub delegation: bool,
+    /// Allow automatic retries for delegate turns with a provider retry hint.
+    pub delegate_retries: bool,
     /// Whether an agent may launch Antigravity.
     #[serde(skip)]
     pub antigravity_delegates: bool,
@@ -559,6 +561,7 @@ impl FerricInstall {
 }
 
 impl ExecutableIdentity {
+    #[cfg(unix)]
     fn read(home: &Path, name: &str) -> std::io::Result<Self> {
         use std::os::unix::fs::MetadataExt as _;
 
@@ -578,6 +581,14 @@ impl ExecutableIdentity {
             modified: (metadata.mtime(), metadata.mtime_nsec()),
             changed: (metadata.ctime(), metadata.ctime_nsec()),
         })
+    }
+
+    #[cfg(not(unix))]
+    fn read(_home: &Path, _name: &str) -> std::io::Result<Self> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "ferric build guard is not implemented on this platform",
+        ))
     }
 }
 
@@ -688,6 +699,7 @@ impl Default for DaemonConfig {
             idle_exit_after: None,
             fetch_interval: Duration::from_mins(10),
             delegation: true,
+            delegate_retries: false,
             antigravity_delegates: true,
             antigravity_auto_resume: true,
             agent_grants: crate::policy::AgentGrants::default(),
@@ -781,6 +793,7 @@ mod tests {
     fn delegation_defaults_and_ceilings() {
         let cfg = DaemonConfig::default();
         assert!(cfg.delegation);
+        assert!(!cfg.delegate_retries);
         let limits = cfg.limits.agent();
         assert_eq!(limits.max_delegation_depth, 10);
         assert_eq!(limits.max_tree_concurrency, 64);

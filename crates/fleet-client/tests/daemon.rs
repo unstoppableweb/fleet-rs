@@ -11,6 +11,7 @@
 //! target directory (`target/debug/fleetd`, which is where a plain
 //! `cargo build -p fleetd` puts it).
 
+#![cfg(unix)]
 #![expect(
     clippy::unwrap_used,
     clippy::expect_used,

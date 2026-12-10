@@ -13,6 +13,7 @@ use fleet_core::event::{
 };
 use fleet_core::model::{NativeRef, PermissionMode, UsageLimitKind};
 use fleet_core::{SessionId, TurnId};
+use fleet_harness::managed_mcp::{MANAGED_STDIO_UNAVAILABLE, MAX_MANAGED_MCP_LINE, ManagedMcp};
 use fleet_harness::sink::{EventStream, channel};
 use fleet_harness::{
     CloseMode, HarnessError, HarnessEvent, HarnessSession, ToolDef, ToolHost, ToolOutput,
@@ -273,6 +274,7 @@ fn tags(events: &[HarnessEvent]) -> Vec<String> {
 
 struct RigOptions {
     tools: Option<Arc<dyn ToolHost>>,
+    managed: Option<Arc<ManagedMcp>>,
     limits: Limits,
     fresh: bool,
     native_extra: Value,
@@ -311,6 +313,7 @@ impl Default for RigOptions {
     fn default() -> Self {
         Self {
             tools: None,
+            managed: None,
             limits: Limits {
                 max_line_bytes: 64 * 1024 * 1024,
                 startup_timeout: Duration::from_secs(5),
@@ -364,6 +367,7 @@ fn rig(opts: RigOptions) -> Rig {
             shared: Arc::clone(&shared),
             sink,
             tools: opts.tools,
+            managed: opts.managed,
             proc: if opts.unreaped {
                 Arc::new(UnreapedProcess)
             } else {
@@ -389,6 +393,87 @@ fn rig(opts: RigOptions) -> Rig {
             wr: cw,
         },
     }
+}
+
+#[tokio::test]
+async fn managed_dispatch_replies_to_rejections_and_cancels_at_capacity() {
+    use tokio::sync::Notify;
+
+    #[derive(Default)]
+    struct HeldTool {
+        entered: Notify,
+        release: Notify,
+    }
+    #[async_trait]
+    impl ToolHost for HeldTool {
+        fn tools(&self) -> Vec<ToolDef> {
+            Vec::new()
+        }
+        async fn call(&self, _: fleet_harness::ToolCallCtx, _: &str, _: Value) -> ToolOutput {
+            self.entered.notify_one();
+            self.release.notified().await;
+            ToolOutput::ok("held")
+        }
+    }
+    let builtin = Arc::new(HeldTool::default());
+    let (sender, mut requests) = mpsc::channel(17);
+    let managed = Arc::new(ManagedMcp {
+        servers: vec![("managed".into(), sender)],
+        notifications: parking_lot::Mutex::new(None),
+        cancel: tokio_util::sync::CancellationToken::new(),
+    });
+    let mut rig = rig(RigOptions {
+        managed: Some(managed.clone()),
+        tools: Some(builtin.clone()),
+        ..RigOptions::default()
+    });
+    let cli = &mut rig.cli;
+    let frame = |id: &str, server: &str, message: Value| {
+        json!({
+            "type":"control_request","request_id":id,
+            "request":{"subtype":"mcp_message","server_name":server,"message":message}
+        })
+        .to_string()
+    };
+    let call = json!({"jsonrpc":"2.0","id":1,"method":"ping"});
+    let ask = |id: &str, message: Value| frame(id, "managed", message);
+    let oversized =
+        json!({"jsonrpc":"2.0","id":1,"method":"ping","params":"x".repeat(MAX_MANAGED_MCP_LINE)});
+    cli.send(&ask("oversized", oversized)).await;
+    for id in [0, 0].into_iter().chain(1..16) {
+        cli.send(&ask(&id.to_string(), call.clone())).await;
+    }
+    cli.send(&ask("extra", call.clone())).await;
+    let tool = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"held"}});
+    cli.send(&frame("builtin", "fleet", tool)).await;
+    tokio::time::timeout(T, builtin.entered.notified())
+        .await
+        .unwrap();
+    cli.send(&ask("builtin", call.clone())).await;
+    let cancel =
+        json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}});
+    cli.send(&ask("cancel", cancel.clone())).await;
+    cli.send(&frame("barrier", "unknown", call.clone())).await;
+    for id in ["oversized", "0", "extra", "builtin"] {
+        let response = cli.recv().await["response"].take();
+        assert_eq!(response["request_id"], id);
+        assert_eq!(response["error"], MANAGED_STDIO_UNAVAILABLE);
+    }
+    assert_eq!(cli.recv().await["response"]["request_id"], "barrier");
+    let _held: Vec<_> = (0..16).map(|_| requests.try_recv().unwrap()).collect();
+    let forwarded = requests.try_recv().unwrap();
+    assert_eq!(forwarded.message, cancel);
+    let ack = json!({"jsonrpc":"2.0","result":{}});
+    forwarded.reply.send(ack.clone()).unwrap();
+    let response = cli.recv().await["response"].take();
+    assert_eq!(response["response"]["mcp_response"], ack);
+    managed.cancel.cancel();
+    cli.send(&ask("closed", call)).await;
+    let closed = cli.recv().await;
+    assert_eq!(closed["response"]["request_id"], "closed");
+    assert_eq!(closed["response"]["error"], MANAGED_STDIO_UNAVAILABLE);
+    builtin.release.notify_one();
+    assert_eq!(cli.recv().await["response"]["request_id"], "builtin");
 }
 
 #[tokio::test]
@@ -1886,6 +1971,25 @@ async fn limit_and_error_results_map_to_outcomes() {
         r.cli.send(result).await;
         let evs = r.events.until_turn_end().await;
         assert_eq!(turn_ends(&evs), [&expect]);
+        let failures: Vec<_> = kinds(&evs)
+            .into_iter()
+            .filter_map(|event| match event {
+                EventKind::Notice { notice } if notice.code.starts_with("claude_") => Some((
+                    notice.code.as_str(),
+                    notice.message.as_str(),
+                    notice.severity,
+                )),
+                _ => None,
+            })
+            .collect();
+        if matches!(expect, TurnOutcome::Failed { .. }) {
+            assert_eq!(
+                failures,
+                [("claude_http_5xx", "Claude turn failed.", Severity::Debug)]
+            );
+        } else {
+            assert_eq!(failures, [] as [(&str, &str, Severity); 0]);
+        }
     }
 }
 

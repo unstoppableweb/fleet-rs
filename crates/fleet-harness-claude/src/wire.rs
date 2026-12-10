@@ -666,6 +666,10 @@ pub(crate) enum OutRequest<'a> {
         #[serde(rename = "sdkMcpServers", skip_serializing_if = "Option::is_none")]
         sdk_mcp_servers: Option<&'a [&'a str]>,
     },
+    McpMessage {
+        server_name: &'a str,
+        message: &'a serde_json::Value,
+    },
     Interrupt {
         /// Also drops the messages still queued in the CLI (steering
         /// messages that have not been folded into the turn), which would

@@ -1,12 +1,17 @@
 //! `fleet status` and `fleet daemon ...`.
 
+#[cfg(unix)]
 use std::os::unix::process::CommandExt as _;
-use std::process::{Command, ExitCode};
+#[cfg(unix)]
+use std::process::Command;
+use std::process::ExitCode;
 use std::time::Duration;
 
 use crate::BUILD_ID;
 use anyhow::{Context as _, Result, bail};
-use fleet_client::{BuildMatch, Client, resolve_fleetd};
+#[cfg(unix)]
+use fleet_client::resolve_fleetd;
+use fleet_client::{BuildMatch, Client};
 use fleet_protocol::{
     CallerKind, DaemonStatus, GithubAuth, GithubStatus, LeftoverReason, RateLimit,
 };
@@ -60,10 +65,17 @@ async fn start(ctx: &Ctx, foreground: bool) -> Result<ExitCode> {
         refuse_if_session_home(ctx, "starting")?;
     }
     if foreground {
-        let bin = resolve_fleetd(ctx.spawn.fleetd_bin.as_deref())?;
-        // Replaces this process: the daemon owns the terminal and signals.
-        let error = Command::new(&bin).arg("--home").arg(&ctx.paths.home).exec();
-        bail!("failed to exec {}: {error}", bin.display());
+        #[cfg(unix)]
+        {
+            let bin = resolve_fleetd(ctx.spawn.fleetd_bin.as_deref())?;
+            // Replaces this process: the daemon owns the terminal and signals.
+            let error = Command::new(&bin).arg("--home").arg(&ctx.paths.home).exec();
+            bail!("failed to exec {}: {error}", bin.display());
+        }
+        #[cfg(not(unix))]
+        {
+            bail!("--foreground is not implemented on this platform");
+        }
     }
     let (client, already_running) = match ctx.running_client().await? {
         Some(client) => (client, true),

@@ -118,7 +118,7 @@ mod held_input;
 mod owned_dispatch;
 use owned_dispatch::OwnedTurn;
 
-use super::env::{Admitted, Env};
+use super::env::{Admitted, Env, managed_stdio_exit_error};
 use super::hooks::{OwnedEnd, SessionEnd, TurnEnd, TurnEndSource};
 use super::index::{Live, MailboxClose, Phase};
 use super::pending::{PendingItems, stretched};
@@ -1284,6 +1284,13 @@ struct Registration {
 }
 
 impl Registration {
+    #[cfg_attr(
+        not(feature = "test-support"),
+        expect(
+            clippy::unused_async,
+            reason = "awaits the test-support slot pause hook when feature test-support is enabled"
+        )
+    )]
     async fn release(&mut self) {
         self.unregister();
         #[cfg(feature = "test-support")]
@@ -1890,13 +1897,22 @@ impl Actor {
                 "turn names were not written before the session ended"
             );
         }
+        if self.endpoint_change.is_some()
+            && let Some(admitted) = self.admitted.as_mut()
+        {
+            admitted.release_routes();
+        }
+        let managed_reaped = self.reap_managed_stdio().await;
+        if !managed_reaped {
+            self.env.unconfirmed_managed_stdio.lock().insert(self.id);
+        }
         let endpoint_result = if let Some(command) = self.endpoint_change.take() {
-            Some(Box::pin(self.finish_endpoint_change(*command)).await)
+            Some(Box::pin(self.finish_endpoint_change(*command, managed_reaped)).await)
         } else {
             None
         };
         let mut teardown = Some(self.env.source_uses.invalidate(self.id).await);
-        self.end(&mut teardown).await;
+        self.end(&mut teardown, managed_reaped).await;
         if let Some((reply, result)) = endpoint_result {
             let _ = reply.send(result);
         }
@@ -2199,7 +2215,11 @@ impl Actor {
 
     /// Final bookkeeping. Order matters: leave the index, then give the permit
     /// back, then answer whoever waits for the close.
-    async fn end(&mut self, teardown: &mut Option<super::source_use::SourceHold>) {
+    async fn end(
+        &mut self,
+        teardown: &mut Option<super::source_use::SourceHold>,
+        managed_reaped: bool,
+    ) {
         self.reg.release().await;
         drop(self.admitted.take());
         if let Some((reply, usage)) = self.close_reply.take() {
@@ -2211,7 +2231,9 @@ impl Actor {
                 .closing
                 .as_ref()
                 .is_some_and(|closing| closing.policy == ClosePolicy::BackgroundWait);
-            let result = if expiring_wait && self.expired_wait.is_some() {
+            let result = if !managed_reaped {
+                Err(managed_stdio_exit_error())
+            } else if expiring_wait && self.expired_wait.is_some() {
                 Err(ServiceError::unavailable(
                     "background_wait_close_unconfirmed",
                 ))
@@ -2238,6 +2260,17 @@ impl Actor {
             }
             self.publish_acp_close(result.clone());
             let _ = reply.send(result.map_err(CallError::from));
+        }
+    }
+
+    async fn reap_managed_stdio(&mut self) -> bool {
+        match self
+            .admitted
+            .as_mut()
+            .and_then(|admitted| admitted.managed_stdio.as_mut())
+        {
+            Some(stdio) => stdio.reap().await,
+            None => true,
         }
     }
 
@@ -2823,9 +2856,10 @@ impl Actor {
     async fn finish_endpoint_change(
         &mut self,
         command: EndpointCmd,
+        managed_reaped: bool,
     ) -> (Reply<Session>, Result<Session, CallError>) {
-        if let Some(admitted) = self.admitted.as_mut() {
-            admitted.release_routes();
+        if !managed_reaped {
+            return (command.reply, Err(managed_stdio_exit_error().into()));
         }
         let mut row = self.live.row.lock().clone();
         let result = if let Some(error) = command.failure {
@@ -3335,7 +3369,12 @@ impl Actor {
             Err(if continuation || scheduled {
                 ServiceError::from(error).not_sent().into()
             } else {
-                CallError::from(error)
+                match CallError::from(error) {
+                    CallError::Rejected(error) if additions.dispatch_fence.is_some() => {
+                        error.not_sent().into()
+                    }
+                    other => other,
+                }
             })
         } else {
             // Check the resolved caller input before broker notices and mail
@@ -3649,7 +3688,12 @@ impl Actor {
         self.live
             .handle
             .preflight_turn(&first.preflight_input)
-            .map_err(CallError::from)?;
+            .map_err(|error| match CallError::from(error) {
+                CallError::Rejected(error) if first.dispatch_fence.is_some() => {
+                    CallError::Rejected(error.not_sent())
+                }
+                other => other,
+            })?;
         #[cfg(test)]
         if self.env.reopen_first_turn.take(self.id) {
             return Err(StartFailed {
@@ -3816,7 +3860,13 @@ impl Actor {
             let _ =
                 tokio::time::timeout(Duration::from_secs(5), self.reconcile_prior_history()).await;
         }
-        let checkpoint = self.begin_model_check().await?;
+        let checkpoint = self
+            .begin_model_check()
+            .await
+            .map_err(|error| match error {
+                CallError::Rejected(error) => CallError::Rejected(error.not_sent()),
+                other => other,
+            })?;
         let model_check_hold = dispatch_hold
             .as_ref()
             .map(super::source_use::SourceHold::retain);
@@ -4454,7 +4504,15 @@ impl Actor {
             if let Some(owner) = owner.filter(|_| !self.owns_committed_turn(turn)) {
                 if committed_input.is_none() {
                     if let Err(failed) = self
-                        .commit_owned_turn(owner, &input, conditions, &dispatch)
+                        .commit_owned_turn(
+                            owner,
+                            &input,
+                            conditions,
+                            &dispatch,
+                            dispatch_fence
+                                .as_ref()
+                                .and_then(|fence| fence.retry_cancel.clone()),
+                        )
                         .await
                     {
                         if failed.outcome == StartOutcome::NotSent && handoff.is_some() {
@@ -4538,7 +4596,12 @@ impl Actor {
             if let Some(owner) = owner.filter(|owner| owner.key.reservation.is_some())
                 && let Some(hooks) = self.env.hooks()
             {
-                hooks.owned_turn_submitting(self.id, turn, owner.key);
+                hooks.owned_turn_submitting(
+                    self.id,
+                    turn,
+                    owner.key,
+                    provenance == Provenance::Human,
+                );
             }
             match self.claim_owned_submission(turn).await {
                 Ok(()) => {}
@@ -4873,13 +4936,15 @@ impl Actor {
     /// caller to park and resume the session; every other problem is reported
     /// as a notice and the turn goes ahead with what the harness has.
     async fn settle_plugins(&mut self) -> Result<(), CallError> {
+        const MANAGED_RESTART: &str =
+            "Restart the Claude session to apply this managed MCP selection.";
         let desired = self.live.plugins.desired.load(Ordering::Acquire);
         if desired == self.live.plugins.applied.load(Ordering::Acquire) {
             return Ok(());
         }
-        let current_routes = self.admitted.as_ref().map_or(&[][..], Admitted::mcp_routes);
         let prepared =
-            super::plugins::prepare(&self.env, &self.live, &self.caps, current_routes).await;
+            super::plugins::prepare(&self.env, &self.live, &self.caps, self.admitted.as_ref())
+                .await;
         let (generation, set, notices, route_guards, auth_changed) = match prepared {
             super::plugins::Prepared::Current { generation } => {
                 let fingerprint = self.live.plugins.fingerprint.lock().clone();
@@ -4901,6 +4966,17 @@ impl Actor {
                     self.announce_plugins();
                 }
                 return Ok(());
+            }
+            super::plugins::Prepared::ManagedRestart { known, notices } => {
+                let reaped = self.reap_managed_stdio().await;
+                for notice in notices {
+                    self.emitter.emit(EventKind::Notice { notice });
+                }
+                return if known && reaped && self.can_restart_for_plugins() {
+                    Err(CallError::Reopen)
+                } else {
+                    Err(ServiceError::conflict(MANAGED_RESTART).into())
+                };
             }
             super::plugins::Prepared::Switch {
                 generation,
@@ -4946,11 +5022,7 @@ impl Actor {
             Err(HarnessError::Closed) => Err(CallError::Gone),
             Err(HarnessError::Unsupported(_)) => {
                 // Restart + resume with the new set, if that loses nothing.
-                let can_restart = self.live.resumable.load(Ordering::Relaxed)
-                    && !self.live.background.load(Ordering::Relaxed)
-                    && self.live.delegates.load(Ordering::Relaxed) == 0
-                    && self.live.handle.parkable();
-                if can_restart {
+                if self.can_restart_for_plugins() {
                     Err(CallError::Reopen)
                 } else {
                     self.emitter.emit(EventKind::Notice {
@@ -4979,6 +5051,13 @@ impl Actor {
                 Ok(())
             }
         }
+    }
+
+    fn can_restart_for_plugins(&self) -> bool {
+        self.live.resumable.load(Ordering::Relaxed)
+            && !self.live.background.load(Ordering::Relaxed)
+            && self.live.delegates.load(Ordering::Relaxed) == 0
+            && self.live.handle.parkable()
     }
 
     /// Brings the harness up to date with the row's permission mode, model
@@ -5971,6 +6050,11 @@ impl Actor {
         let retry = self.interrupt_retry.take();
         result?;
         self.accepted_interrupt = turn.filter(|turn| self.has_turn(*turn));
+        if let Some(turn) = turn.filter(|turn| self.accepted_interrupt != Some(*turn))
+            && let Some(hooks) = self.env.hooks()
+        {
+            hooks.cancel_delegate_retry(self.id, turn);
+        }
         if let (Some(mark), Some(scheduled)) = (retry, self.env.scheduled()) {
             scheduled.supersede_usage_resume(self.id, mark).await;
             self.live.row.lock().interrupted = None;
@@ -8506,6 +8590,13 @@ impl Actor {
     }
 
     /// A test-injected failure of an owed handoff's store read.
+    #[cfg_attr(
+        not(feature = "test-support"),
+        expect(
+            clippy::unused_self,
+            reason = "reads the test-support fault flag when feature test-support is enabled"
+        )
+    )]
     fn handoff_read_fault(&self) -> bool {
         #[cfg(feature = "test-support")]
         return self
@@ -8827,6 +8918,13 @@ impl Actor {
 
     /// A test-injected failure of a handoff settle write (the proof batch
     /// or a refused send's cleared `due_sent`).
+    #[cfg_attr(
+        not(feature = "test-support"),
+        expect(
+            clippy::unused_self,
+            reason = "reads the test-support fault counter when feature test-support is enabled"
+        )
+    )]
     fn settle_fault(&self) -> bool {
         #[cfg(feature = "test-support")]
         return self
@@ -9516,6 +9614,7 @@ impl Actor {
                     parent,
                     turn,
                     outcome,
+                    retry: false,
                     source,
                     owned: Some(owned),
                     final_message: None,
@@ -9759,6 +9858,7 @@ impl Actor {
                 parent,
                 turn,
                 outcome,
+                retry: retry_hinted && !interrupted,
                 source,
                 owned,
                 final_message,

@@ -20,7 +20,6 @@ compact_str.workspace = true
 futures.workspace = true
 jiff.workspace = true
 parking_lot.workspace = true
-rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -31,6 +30,7 @@ uuid.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 data-encoding.workspace = true
+rustix.workspace = true
 sha2.workspace = true
 shim-tempfile = { package = "tempfile", version = "3.27" }
 

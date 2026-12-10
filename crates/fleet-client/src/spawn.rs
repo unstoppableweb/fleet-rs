@@ -25,11 +25,13 @@
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::io;
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::Duration;
 
+#[cfg(unix)]
 use rustix::fs::{FlockOperation, flock};
 use tokio::time::Instant;
 
@@ -106,9 +108,15 @@ fn resolve_from(
     Err(SpawnError::NotFound { tried })
 }
 
+#[cfg(unix)]
 fn is_executable(path: &Path) -> bool {
     path.metadata()
         .is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0)
+}
+
+#[cfg(not(unix))]
+fn is_executable(path: &Path) -> bool {
+    path.metadata().is_ok_and(|m| m.is_file())
 }
 
 /// Exclusive advisory lock serializing daemon spawns. Released on drop.
@@ -119,6 +127,7 @@ struct SpawnLock {
 
 impl SpawnLock {
     /// `Ok(None)` while someone else holds it.
+    #[cfg(unix)]
     fn try_acquire(paths: &Paths) -> Result<Option<Self>, SpawnError> {
         let lock_err = |source| SpawnError::Lock {
             path: paths.spawn_lock.clone(),
@@ -142,6 +151,17 @@ impl SpawnLock {
             Err(errno) => Err(lock_err(errno.into())),
         }
     }
+
+    #[cfg(not(unix))]
+    fn try_acquire(paths: &Paths) -> Result<Option<Self>, SpawnError> {
+        Err(SpawnError::Lock {
+            path: paths.spawn_lock.clone(),
+            source: io::Error::new(
+                io::ErrorKind::Unsupported,
+                "daemon spawn locking is not implemented on this platform",
+            ),
+        })
+    }
 }
 
 fn stderr_path(paths: &Paths) -> PathBuf {
@@ -150,6 +170,7 @@ fn stderr_path(paths: &Paths) -> PathBuf {
 
 /// Opens (and truncates) the daemon's stderr file. Append mode, so a later
 /// `set_len(0)` really empties it while the daemon keeps writing.
+#[cfg(unix)]
 fn open_stderr(paths: &Paths) -> io::Result<File> {
     let file = OpenOptions::new()
         .create(true)
@@ -158,6 +179,14 @@ fn open_stderr(paths: &Paths) -> io::Result<File> {
         .open(stderr_path(paths))?;
     file.set_len(0)?;
     Ok(file)
+}
+
+#[cfg(not(unix))]
+fn open_stderr(_paths: &Paths) -> io::Result<File> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "private stderr files are not implemented on this platform",
+    ))
 }
 
 fn read_tail(path: &Path) -> String {
@@ -349,13 +378,15 @@ async fn wait_for_daemon(
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt as _;
-
     use super::*;
 
     fn touch_exe(path: &Path) {
         std::fs::write(path, b"#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
     }
 
     #[test]

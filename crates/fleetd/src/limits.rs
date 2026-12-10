@@ -1,5 +1,6 @@
 //! Process resource limits.
 
+#[cfg(unix)]
 use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 
 /// Never ask for more descriptors than this, even if the hard limit allows
@@ -8,6 +9,7 @@ pub(crate) const NOFILE_CAP: u64 = 65_536;
 
 /// macOS rejects `RLIMIT_NOFILE` soft limits above `OPEN_MAX` even when the
 /// hard limit is "unlimited".
+#[cfg(unix)]
 const MACOS_OPEN_MAX: u64 = 10_240;
 
 /// What [`raise_nofile`] ended up with.
@@ -25,6 +27,7 @@ pub(crate) struct Nofile {
 /// default soft limit (256 on macOS) is exhausted in the low hundreds. This
 /// uses rustix's safe wrapper over `setrlimit`, so no `unsafe` is involved.
 /// Failure is not fatal: the daemon still runs, with fewer sessions.
+#[cfg(unix)]
 pub(crate) fn raise_nofile(cap: u64) -> Nofile {
     let current = getrlimit(Resource::Nofile);
     let before = current.current;
@@ -63,7 +66,15 @@ pub(crate) fn raise_nofile(cap: u64) -> Nofile {
     }
 }
 
-#[cfg(test)]
+#[cfg(not(unix))]
+pub(crate) fn raise_nofile(_cap: u64) -> Nofile {
+    Nofile {
+        before: None,
+        after: None,
+    }
+}
+
+#[cfg(all(unix, test))]
 mod tests {
     use super::*;
 

@@ -2315,12 +2315,14 @@ fn real_file(base: &Path, rel: &str) -> bool {
 }
 
 /// Largest `marketplace.json` read.
+#[cfg(unix)]
 const MAX_MARKETPLACE_BYTES: u64 = 1024 * 1024;
 
 /// The text of `dir/.claude-plugin/marketplace.json`, read through real
 /// folders only and capped at [`MAX_MARKETPLACE_BYTES`]. The file is opened
 /// without following a link and without blocking (a fifo), and its type is
 /// checked on the opened handle.
+#[cfg(unix)]
 fn marketplace_json(dir: &Path) -> Option<String> {
     use rustix::fs::{CWD, Mode, OFlags, openat};
     let folder = real_subdir(dir, Path::new(".claude-plugin")).ok()?;
@@ -2329,6 +2331,12 @@ fn marketplace_json(dir: &Path) -> Option<String> {
     read_marketplace_json(fd.into())
 }
 
+#[cfg(not(unix))]
+fn marketplace_json(_dir: &Path) -> Option<String> {
+    None
+}
+
+#[cfg(unix)]
 fn read_marketplace_json(file: std::fs::File) -> Option<String> {
     use std::io::Read as _;
     if !file.metadata().ok()?.is_file() {
@@ -2497,6 +2505,7 @@ mod tests {
 
     /// Gate item 3: a symlink at any component of a git sub-directory, or a
     /// local plugin folder that is a symlink, is refused.
+    #[cfg(unix)]
     #[tokio::test]
     async fn plugin_sources_are_read_without_following_symlinks() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2521,6 +2530,7 @@ mod tests {
     /// Gate re-check item 2: marketplace discovery never follows a symlink
     /// (at `plugins/`, a candidate, a marker, or any component of a listed
     /// `source`), and caps the `marketplace.json` read.
+    #[cfg(unix)]
     #[test]
     fn marketplace_candidates_never_follow_symlinks() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2571,6 +2581,7 @@ mod tests {
     }
 
     /// A FIFO handle stays a FIFO after the path names a regular file.
+    #[cfg(unix)]
     #[test]
     fn marketplace_json_checks_the_opened_handle() {
         use rustix::fs::{CWD, Mode, OFlags, openat};

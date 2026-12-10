@@ -26,7 +26,6 @@ fleet-proc.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 compact_str.workspace = true
-rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
@@ -35,6 +34,9 @@ tokio-util.workspace = true
 toml.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
 
 [dev-dependencies]
 # tests/drills.rs: state checks after a SIGKILL, and the stalled-socket drill

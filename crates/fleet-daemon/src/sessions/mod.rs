@@ -675,6 +675,11 @@ impl SessionManager {
     }
 
     #[cfg(test)]
+    pub(crate) fn mark_managed_stdio_exit_unconfirmed(&self, session: SessionId) {
+        self.env.unconfirmed_managed_stdio.lock().insert(session);
+    }
+
+    #[cfg(test)]
     pub(crate) fn cancel_worktree_holds(&self, worktree: fleet_core::WorktreeId) -> usize {
         self.env.index.cancel_holds_in(worktree)
     }

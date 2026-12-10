@@ -262,7 +262,7 @@ impl Supervisor {
         cmd.args(&spec.args)
             .stdin(spec.stdin)
             .stdout(spec.stdout)
-            .stderr(std::process::Stdio::piped())
+            .stderr(spec.stderr)
             .kill_on_drop(true);
         if let Some(cwd) = &spec.cwd {
             cmd.current_dir(cwd);

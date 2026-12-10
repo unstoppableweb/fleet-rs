@@ -199,6 +199,7 @@ fn walk(
 /// a fifo), and its type is checked on the opened handle: an entry swapped
 /// after it was listed can never make this read a special file or follow a
 /// link.
+#[cfg(unix)]
 fn read_capped(path: &Path, cap: u64) -> Result<Vec<u8>, FileMapError> {
     use rustix::fs::{CWD, FileType, Mode, OFlags, fstat, openat};
     use std::io::Read as _;
@@ -219,6 +220,14 @@ fn read_capped(path: &Path, cap: u64) -> Result<Vec<u8>, FileMapError> {
         .read_to_end(&mut bytes)
         .map_err(io_err("read", path))?;
     Ok(bytes)
+}
+
+#[cfg(not(unix))]
+fn read_capped(path: &Path, _cap: u64) -> Result<Vec<u8>, FileMapError> {
+    Err(io_err("open", path)(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "safe non-following file reads are not implemented on this platform",
+    )))
 }
 
 /// Convenience accessors on [`FileMap`].
@@ -429,6 +438,7 @@ mod tests {
     /// N4: a source entry is opened without following a link and checked
     /// on the opened handle, so a swapped entry (a symlink, a fifo) is never
     /// followed or read.
+    #[cfg(unix)]
     #[test]
     fn swapped_entries_are_never_followed_or_read() {
         let dir = tempfile::tempdir().unwrap();

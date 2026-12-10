@@ -784,6 +784,13 @@ pub struct EndpointService {
     proxy_writing: Arc<tokio::sync::Mutex<()>>,
     /// How long an account-proxy check waits.
     proxy_timeout: Duration,
+    #[cfg_attr(
+        all(not(unix), not(test)),
+        expect(
+            dead_code,
+            reason = "account labels are only read by the Unix socket writer"
+        )
+    )]
     labels: labels::Labels,
     quotas: quota::Quotas,
     /// What proxies said about management keys (rejected key fingerprints,
@@ -3272,6 +3279,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     mod provider_environment {
         use super::*;
         use std::os::unix::fs::PermissionsExt as _;
@@ -3513,6 +3521,7 @@ printf '%s:%s:%s\n' "$(kind "${{{client}-absent}}")" "$(kind "${{{management}-ab
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn startup_policy_ignores_unreadable_and_invalid_stored_rows() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -3955,6 +3964,7 @@ printf '%s:%s:%s\n' "$(kind "${{{client}-absent}}")" "$(kind "${{{management}-ab
         assert!(validate_profile(&p).is_err());
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn the_route_credential_follows_rotation_and_survives_a_failed_read() {
         use std::os::unix::fs::PermissionsExt as _;
