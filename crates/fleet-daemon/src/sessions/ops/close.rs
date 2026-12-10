@@ -10,11 +10,11 @@ use fleet_store::WriteCmd;
 
 use super::super::actor::{CallError, ClosePolicy, Command, Emitter};
 use super::super::env::{Claim, Env};
-use super::super::index::Slot;
+use super::super::index::{Generation, Slot};
 use super::{MAX_ATTEMPTS, RETRY_PAUSE, check_live_admission, kind_of};
 use crate::ctx::Caller;
 use crate::error::{ServiceError, ServiceResult};
-use crate::reach::Reach;
+use crate::reach::{Reach, SendGuard};
 
 impl Env {
     #[expect(clippy::too_many_arguments, reason = "one close path for every caller")]
@@ -26,8 +26,8 @@ impl Env {
         ancestor: bool,
         tree_stop: Option<Arc<super::tree::TreeStop>>,
         admission: Option<(&Reach, &Caller)>,
-        expected: Option<&super::super::index::Generation>,
-    ) -> ServiceResult<()> {
+        expected: Option<(&Generation, Option<&SendGuard>)>,
+    ) -> ServiceResult<Option<Generation>> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(40);
         let mut admitted = None;
         for _ in 0..MAX_ATTEMPTS {
@@ -36,7 +36,7 @@ impl Env {
             self.close_pauses.observed.pause(id).await;
             match slot {
                 Some(Slot::Live(live)) => {
-                    if expected.is_some_and(|expected| *expected != live.generation) {
+                    if expected.is_some_and(|(generation, _)| *generation != live.generation) {
                         return Err(ServiceError::conflict(
                             "the session was replaced; read its current state and try again",
                         ));
@@ -71,6 +71,7 @@ impl Env {
                             reply,
                             ancestor,
                             tree_stop: tree_stop.clone(),
+                            guard: expected.and_then(|(_, guard)| guard.cloned()),
                         });
                         let closed = if acp {
                             tokio::time::timeout_at(deadline, call).await.map_err(|_| {
@@ -82,7 +83,7 @@ impl Env {
                             call.await
                         };
                         match closed {
-                            Ok(()) => return Ok(()),
+                            Ok(()) => return Ok(expected.map(|(generation, _)| generation.clone())),
                             Err(CallError::Rejected(e) | CallError::Busy(e)) => return Err(e),
                             Err(CallError::Gone | CallError::Reopen) => wait_close = in_progress(),
                         }
@@ -103,7 +104,7 @@ impl Env {
                                 })?;
                         result?;
                         if mode == closing_mode || mode == CloseMode::Park {
-                            return Ok(());
+                            return Ok(None);
                         }
                     }
                     #[cfg(feature = "test-support")]
@@ -132,7 +133,7 @@ impl Env {
                         self.close_cold(claim, id, mode, ancestor, tree_stop.as_deref())
                             .await?;
                         self.supersede_usage_resume(id, usage).await;
-                        return Ok(());
+                        return Ok(None);
                     }
                 }
             }
@@ -156,6 +157,7 @@ impl Env {
         tree_stop: Option<&super::tree::TreeStop>,
     ) -> ServiceResult<()> {
         let mut session = self.load(id).await?;
+        self.require_managed_stdio_exit(id)?;
         if self.model_choice_phase(&session, false)
             != Some(fleet_core::model::ModelChoicePhase::Orphaned)
             && let Some(blocked) = super::choice::blocked(self, &session, false)

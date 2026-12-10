@@ -278,6 +278,7 @@ impl HarnessDriver for ClaudeDriver {
                 shared,
                 sink,
                 tools: sdk_tools.clone(),
+                managed: spec.managed_mcp,
                 proc,
                 limits,
                 fresh: launch.fresh,

@@ -668,6 +668,10 @@ pub(crate) enum OutRequest<'a> {
         #[serde(rename = "appendSystemPrompt", skip_serializing_if = "Option::is_none")]
         append_system_prompt: Option<&'a str>,
     },
+    McpMessage {
+        server_name: &'a str,
+        message: &'a serde_json::Value,
+    },
     Interrupt {
         /// Also drops the messages still queued in the CLI (steering
         /// messages that have not been folded into the turn), which would

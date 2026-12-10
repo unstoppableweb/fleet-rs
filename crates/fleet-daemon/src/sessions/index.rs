@@ -675,8 +675,8 @@ struct HoldInfo {
 #[derive(Default)]
 pub(super) struct Index {
     map: RwLock<HashMap<SessionId, Slot>>,
-    /// Successful claims per session; the count outlives the slot so a released claim stays seen.
-    claims: Mutex<HashMap<SessionId, u64>>,
+    /// Claim count and most recent live generation per session, even after the slot is released.
+    claims: Mutex<HashMap<SessionId, (u64, Option<Generation>)>>,
     #[cfg(feature = "test-support")]
     close_choice_check: Mutex<Option<(SessionId, oneshot::Sender<bool>)>>,
     holds: Mutex<HashMap<u64, HoldInfo>>,
@@ -751,14 +751,19 @@ impl Index {
             Entry::Vacant(e) => {
                 let generation = Generation(Arc::new(()));
                 e.insert(Slot::Opening(generation.clone()));
-                *self.claims.lock().entry(id).or_default() += 1;
+                self.claims.lock().entry(id).or_default().0 += 1;
                 Ok(generation)
             }
         }
     }
 
     pub(super) fn claims(&self, id: SessionId) -> Option<u64> {
-        self.claims.lock().get(&id).copied()
+        self.claims.lock().get(&id).map(|(count, _)| *count)
+    }
+
+    pub(super) fn was_last_live(&self, id: SessionId, generation: &Generation) -> bool {
+        let claims = self.claims.lock();
+        matches!(claims.get(&id), Some((_, Some(live))) if live == generation)
     }
 
     pub(super) fn forget_claims(&self, id: SessionId) {
@@ -780,6 +785,7 @@ impl Index {
         if !matches!(map.get(&id), Some(Slot::Opening(current)) if *current == live.generation) {
             return false;
         }
+        self.claims.lock().entry(id).or_default().1 = Some(live.generation.clone());
         map.insert(id, Slot::Live(live));
         drop(map);
         self.slot_changed.notify_waiters();
@@ -1200,6 +1206,7 @@ mod tests {
             model_hold: None,
             model_choice: None,
             handoff: None,
+            labels: fleet_core::session_labels::SessionLabels::default(),
             native_sign_in: None,
             id,
             parent: None,

@@ -199,6 +199,7 @@ impl Rig {
 
 fn create_req(cwd: &Path, agent: Option<&str>, prompt: Option<&str>) -> CreateSession {
     CreateSession {
+        labels: fleet_core::session_labels::SessionLabels::default(),
         speed: None,
         mcp_servers: None,
         harness: HarnessRef {
@@ -2595,6 +2596,7 @@ async fn recovery_parks_or_fails_sessions_left_live() {
             model_hold: None,
             model_choice: None,
             handoff: None,
+            labels: fleet_core::session_labels::SessionLabels::default(),
             native_sign_in: None,
             id,
             parent: None,
@@ -2757,6 +2759,84 @@ async fn shutdown_parks_live_sessions_and_stops_drivers() {
     // New work is refused.
     let err = rig.send(idle.id, "late").await.unwrap_err();
     assert_eq!(err.code, ErrorCode::Unavailable);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn session_labels_create_has_one_publication_and_no_retry_write() {
+    let rig = rig(limits(8, 4), FakeConfig::default()).await;
+    let labels = serde_json::json!({"task": "repo#4", "phase": "build"});
+    let mut params = serde_json::to_value(rig.req(None, None)).unwrap();
+    params["labels"] = labels.clone();
+    let body = RequestBody::CreateSession(serde_json::from_value(params).unwrap());
+    let mut ctx = RequestCtx::internal();
+    ctx.meta.idempotency_key = Some("labeled-create".into());
+    let mut sub = rig.subscribe();
+
+    let ResponseBody::Session(created) = rig.kernel.handle(&ctx, body.clone()).await.unwrap()
+    else {
+        panic!("expected a session");
+    };
+    let id = created.id;
+    assert_eq!(serde_json::to_value(&created).unwrap()["labels"], labels);
+    rig.wait_state(id, "idle", |state| *state == SessionState::Idle)
+        .await;
+    let head = rig.kernel.bus().head();
+    let retried = rig.kernel.handle(&ctx, body).await.unwrap();
+    assert!(matches!(retried, ResponseBody::Session(row) if row.id == id));
+    assert_eq!(rig.kernel.bus().head(), head);
+
+    let get = rig
+        .kernel
+        .handle(&ctx, RequestBody::GetSession { id })
+        .await
+        .unwrap();
+    assert!(
+        matches!(get, ResponseBody::Session(row) if serde_json::to_value(&row).unwrap()["labels"] == labels)
+    );
+    let items = rig.items(id).await;
+    assert_eq!(items.len(), 1);
+    let item = &items[0];
+    let body = serde_json::to_value(&item.body).unwrap();
+    assert_eq!(body["type"], "session_labels");
+    assert_eq!(body["labels"], labels);
+    assert_eq!(body["at"], created.created_at.as_millis());
+    assert_eq!(item.order, Some(2));
+    assert!(item.created_at.is_some());
+
+    let mut label_items = 0;
+    let mut starting_rows = 0;
+    loop {
+        let Some(Delivery::Event(entry)) = tokio::time::timeout(WAIT, sub.next()).await.unwrap()
+        else {
+            panic!("expected a journal event");
+        };
+        match entry.body.as_ref() {
+            EventBody::Session { event, .. } if event.session == id => {
+                if let EventKind::ItemUpserted { item: sent } = &event.kind
+                    && sent.body == item.body
+                {
+                    assert_eq!(sent.id, item.id);
+                    assert_eq!(sent.order, item.order);
+                    label_items += 1;
+                }
+            }
+            EventBody::SessionUpserted(row)
+                if row.id == id && row.state == SessionState::Starting =>
+            {
+                assert_eq!(label_items, 1, "the label item precedes the row event");
+                assert_eq!(serde_json::to_value(row).unwrap()["labels"], labels);
+                starting_rows += 1;
+            }
+            _ => {}
+        }
+        if entry.cursor == head {
+            break;
+        }
+    }
+    assert_eq!((label_items, starting_rows), (1, 1));
+
+    let empty = rig.create(None, None).await;
+    assert_eq!(rig.items(empty.id).await.len(), 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3805,6 +3885,7 @@ struct Probe {
     parks_enabled: std::sync::atomic::AtomicBool,
     dispatch_entry: std::sync::Mutex<Option<Arc<Gate>>>,
     hang_start_turn: std::sync::atomic::AtomicBool,
+    opened_managed_stdio: std::sync::atomic::AtomicBool,
     ambiguous_start: std::sync::atomic::AtomicBool,
     definite_start_refusal: std::sync::atomic::AtomicBool,
     startup_effort_refusal: bool,
@@ -4226,6 +4307,9 @@ impl HarnessDriver for ProbeDriver {
         } else {
             None
         };
+        self.probe
+            .opened_managed_stdio
+            .store(spec.managed_mcp.is_some(), Ordering::Relaxed);
         self.probe.sinks.lock().unwrap().insert(spec.session, sink);
         // A new connection: nothing withdrawn on it yet.
         *self.probe.withdrawal.lock().unwrap() = None;
@@ -7478,7 +7562,7 @@ async fn model_choice_lifecycle_reaffirm_parks_only_the_checked_generation() {
     let request = || RequestBody::ReaffirmModelChoice { id, revision };
     // A reaffirmation parks only the session generation it checked.
     let (reached, release) = sessions.close_pauses().observed.arm(id);
-    let reaffirm = rig.kernel.handle(&ctx, request());
+    let reaffirm = Box::pin(rig.kernel.handle(&ctx, request()));
     let replace = async {
         reached.await.unwrap();
         rig.kernel.handle(&ctx, request()).await.unwrap();
@@ -7827,6 +7911,15 @@ async fn model_guard_review_reopen_refusal_before_consume_leaves_choice_untouche
 }
 
 #[tokio::test]
+async fn managed_stdio_does_not_start_on_refused_reopen() {
+    Box::pin(assert_choice_write_rechecks_authority(
+        false,
+        ChoiceAuthorityChange::BeforeConsumeWithManagedStdio,
+    ))
+    .await;
+}
+
+#[tokio::test]
 async fn model_guard_review_reopen_shows_hold_if_restore_cannot_commit() {
     Box::pin(assert_choice_write_rechecks_authority(
         false,
@@ -7953,6 +8046,7 @@ async fn model_choice_prompt_checks_both_epoch_and_scheduled_guard() {
 #[derive(Clone, Copy)]
 enum ChoiceAuthorityChange {
     BeforeConsume,
+    BeforeConsumeWithManagedStdio,
     DuringConsume,
     RejectRestore,
     RejectRestoreAfterRecording,
@@ -7964,13 +8058,67 @@ enum ChoiceAuthorityChange {
 
 async fn assert_choice_write_rechecks_authority(send: bool, change: ChoiceAuthorityChange) {
     use fleet_daemon::ctx::{Caller, Evidence, ProcessIdentity, SessionCaller};
+    use fleet_store::broker_delivery::{OwnerPhase, owner_snapshot};
 
+    let managed = matches!(change, ChoiceAuthorityChange::BeforeConsumeWithManagedStdio);
     let probe = Arc::new(Probe {
         confirm_parked_choice: true,
+        claude: managed,
         ..Probe::default()
     });
     let rig = rig_with(limits(4, 4), probe_registry(&probe, true)).await;
-    let id = parked_model_choice(&rig, &probe).await.id;
+    let create_request = |mode| {
+        let mut req = rig.req(None, None);
+        req.permission_mode = Some(mode);
+        if managed {
+            req.harness = HarnessRef::new(HarnessKind::Claude);
+        }
+        req
+    };
+    let sessions = &rig.kernel.sessions;
+    let select_managed = |id| async move {
+        let patch = fleet_core::plugins::PluginPatch {
+            enable_mcp: vec!["synthetic".into()],
+            ..Default::default()
+        };
+        sessions
+            .change_plugins(id, fleet_daemon::plugins::SelectionChange::Patch(patch))
+            .await
+            .unwrap();
+    };
+    let session = rig
+        .kernel
+        .sessions
+        .create(
+            &RequestCtx::internal(),
+            create_request(PermissionMode::Plan),
+        )
+        .await
+        .unwrap();
+    let id = park_with_model_choice(&rig, &probe, session).await.id;
+    if managed {
+        use fleet_core::mcp_servers::{
+            McpAuth, McpServerConfig, McpServerSource, McpServerTransport, SecretSlot,
+        };
+        use std::os::unix::fs::PermissionsExt as _;
+        let value = rig.cwd.path().join("value");
+        std::fs::write(&value, "synthetic").unwrap();
+        std::fs::set_permissions(&value, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let source = fleet_core::endpoint::SecretRef(format!("file:{}", value.display()).into());
+        let config = McpServerConfig {
+            name: "synthetic".parse().unwrap(),
+            description: None,
+            source: McpServerSource::User,
+            transport: McpServerTransport::Stdio {
+                command: "/bin/cat".into(),
+                args: vec![],
+                env: vec![("SYNTHETIC".into(), SecretSlot::Ref(source))],
+            },
+            auth: McpAuth::None,
+        };
+        rig.kernel.deps.mcp_servers.put(config, None).await.unwrap();
+        select_managed(id).await;
+    }
     rig.kernel
         .handle(
             &RequestCtx::internal(),
@@ -7985,12 +8133,8 @@ async fn assert_choice_write_rechecks_authority(send: bool, change: ChoiceAuthor
         )
         .await
         .unwrap();
-    let mut req = rig.req(None, None);
-    req.permission_mode = Some(PermissionMode::Ask);
-    let owner = rig
-        .kernel
-        .sessions
-        .create(&RequestCtx::internal(), req)
+    let owner = sessions
+        .create(&RequestCtx::internal(), create_request(PermissionMode::Ask))
         .await
         .unwrap();
     let pid = std::process::id();
@@ -8004,9 +8148,11 @@ async fn assert_choice_write_rechecks_authority(send: bool, change: ChoiceAuthor
         harness: Some(identity),
         evidence: Evidence::Tree,
     });
-    let sessions = &rig.kernel.sessions;
     let (prepared, proceed) = sessions.reopen_prepared_pause().arm(id);
-    let before_consume = matches!(change, ChoiceAuthorityChange::BeforeConsume);
+    let before_consume = matches!(
+        change,
+        ChoiceAuthorityChange::BeforeConsume | ChoiceAuthorityChange::BeforeConsumeWithManagedStdio
+    );
     let reject_restore = matches!(
         change,
         ChoiceAuthorityChange::RejectRestore
@@ -8022,7 +8168,10 @@ async fn assert_choice_write_rechecks_authority(send: bool, change: ChoiceAuthor
             | ChoiceAuthorityChange::BeforeDispatch
     );
     let (blocked, release) = match change {
-        ChoiceAuthorityChange::BeforeConsume => sessions.reopen_choice_prepared_pause().arm(id),
+        ChoiceAuthorityChange::BeforeConsume
+        | ChoiceAuthorityChange::BeforeConsumeWithManagedStdio => {
+            sessions.reopen_choice_prepared_pause().arm(id)
+        }
         ChoiceAuthorityChange::AfterOpen | ChoiceAuthorityChange::RejectRestoreAfterOpen => {
             sessions.reopen_opened_pause().arm(id)
         }
@@ -8084,21 +8233,35 @@ async fn assert_choice_write_rechecks_authority(send: bool, change: ChoiceAuthor
             scope: StopScope::Session,
         }
     };
-    let (result, ()) = tokio::join!(rig.kernel.handle(&ctx, request), async {
+    let managed_started = || {
+        rig.kernel
+            .deps
+            .supervisor
+            .children()
+            .iter()
+            .any(|child| child.label == "mcp-stdio")
+    };
+    let (result, spawned_before_guard) = tokio::join!(rig.kernel.handle(&ctx, request), async {
         tokio::time::timeout(WAIT, prepared).await.unwrap().unwrap();
         if block_write {
             sqlite.execute_batch("BEGIN IMMEDIATE").unwrap();
         }
         proceed.send(()).unwrap();
         tokio::time::timeout(WAIT, blocked).await.unwrap().unwrap();
+        let spawned = managed && managed_started();
         credentials.lower_floor(identity, PermissionMode::Plan);
         if block_write {
             sqlite.execute_batch("ROLLBACK").unwrap();
         }
         release.send(()).unwrap();
+        spawned
     },);
     let refusal = result.unwrap_err();
     assert_eq!(refusal.code, ErrorCode::Unauthorized);
+    assert!(
+        !spawned_before_guard,
+        "Managed stdio can start only after reopen authorization passes."
+    );
     assert_eq!(
         probe.opened.lock().unwrap().len(),
         opens + usize::from(after_open)
@@ -8121,6 +8284,38 @@ async fn assert_choice_write_rechecks_authority(send: bool, change: ChoiceAuthor
     }
     assert_eq!(durable.state, SessionState::Parked);
     assert_eq!(durable.model_hold.unwrap().chosen, !reject_restore);
+    if managed {
+        let control = sessions
+            .create(
+                &RequestCtx::internal(),
+                create_request(PermissionMode::Plan),
+            )
+            .await
+            .unwrap();
+        let control = park_with_model_choice(&rig, &probe, control).await.id;
+        select_managed(control).await;
+        wait_for("authorized control owner to settle", || async {
+            rig.kernel
+                .deps
+                .store
+                .read(move |conn| owner_snapshot(conn, control))
+                .await
+                .unwrap()
+                .filter(|owner| {
+                    !owner.reopening && owner.phase == OwnerPhase::Idle && owner.turn.is_none()
+                })
+        })
+        .await;
+        sessions
+            .resume(&RequestCtx::internal(), control, StopScope::Session)
+            .await
+            .unwrap();
+        assert!(
+            probe.opened_managed_stdio.load(Ordering::Relaxed),
+            "the authorized reopen must deliver an admitted managed stdio handle"
+        );
+        sessions.stop(control).await.unwrap();
+    }
     if reject_restore {
         let outcome = sessions
             .resume(&RequestCtx::internal(), id, StopScope::Session)
@@ -12959,6 +13154,10 @@ async fn model_guard_review_cold_send_keeps_pending_confirmation_without_effort_
 
 async fn parked_model_choice(rig: &Rig, probe: &Probe) -> Session {
     let (session, _) = guard_rig(rig).await;
+    park_with_model_choice(rig, probe, session).await
+}
+
+async fn park_with_model_choice(rig: &Rig, probe: &Probe, session: Session) -> Session {
     let turn = rig.probe_turn(probe, session.id).await;
     let sink = probe.sink(session.id);
     sink.send(HarnessEvent::ModelFault {

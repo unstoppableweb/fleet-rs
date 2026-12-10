@@ -282,6 +282,24 @@ impl Item {
         }
     }
 
+    /// The first label snapshot, if creation changes the empty map.
+    #[must_use]
+    pub fn session_labels_on_create(session: &crate::model::Session) -> Option<Self> {
+        (!session.labels.is_empty()).then(|| Self {
+            id: ItemId::from_uuid(uuid::Uuid::new_v5(&session.id.as_uuid(), b"session_labels")),
+            turn: None,
+            body: ItemBody::SessionLabels {
+                at: session.created_at,
+                labels: session.labels.clone(),
+            },
+            parent: None,
+            native_id: None,
+            order: Some(2),
+            created_at: None,
+            source: None,
+        })
+    }
+
     /// Downgrades account entries for clients without `session.accounts`.
     #[must_use]
     pub fn downgraded_account(&self) -> Option<Self> {
@@ -430,6 +448,13 @@ pub enum ItemBody {
     SessionCreated {
         /// The session's original creation time.
         at: Timestamp,
+    },
+    /// The current map after an effective change. Negotiated with `session.labels`.
+    SessionLabels {
+        /// When the labels changed.
+        at: Timestamp,
+        /// The resulting label map.
+        labels: crate::session_labels::SessionLabels,
     },
     /// A reply the agent sent with `fleet_send_focused_response`: what the
     /// person sees in Focus Mode. Written by the daemon, never by a harness

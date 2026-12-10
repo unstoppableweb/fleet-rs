@@ -249,6 +249,7 @@ const LARGE: usize = 1_500;
 
 fn create_req(cwd: &Path, agent: &str) -> CreateSession {
     CreateSession {
+        labels: fleet_core::session_labels::SessionLabels::default(),
         speed: None,
         mcp_servers: None,
         harness: HarnessRef {

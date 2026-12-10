@@ -34,6 +34,10 @@ use fleet_core::event::{
 use fleet_core::model::PermissionMode;
 use fleet_core::question::QuestionDelivery;
 use fleet_core::{ItemId, RequestId, TurnId};
+use fleet_harness::managed_mcp::{
+    MANAGED_STDIO_UNAVAILABLE, MAX_MANAGED_MCP_LINE, ManagedMcp, ManagedMcpNotification,
+    ManagedMcpRequest,
+};
 use fleet_harness::spi::{OpenCheck, check_admission};
 use fleet_harness::tools::FLEET_MCP_SERVER_NAME;
 use fleet_harness::{
@@ -41,7 +45,7 @@ use fleet_harness::{
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{Semaphore, mpsc, oneshot, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -129,11 +133,24 @@ fn compaction_of(
 }
 
 /// An item on the stdin queue.
-pub(crate) enum Out {
+enum Out {
     /// One complete NDJSON line, `\n` included.
     Line(Vec<u8>),
+    Managed(Vec<u8>, CancellationToken, Option<ManagedMcpLine>),
     /// Close stdin and stop writing.
     Close,
+}
+
+struct ManagedMcpLine {
+    id: String,
+    shared: Arc<Shared>,
+    _slot: OwnedSemaphorePermit,
+}
+
+impl Drop for ManagedMcpLine {
+    fn drop(&mut self) {
+        self.shared.inflight.lock().remove(&self.id);
+    }
 }
 
 /// Commands from the session handle to the actor.
@@ -272,6 +289,7 @@ pub(crate) struct Params {
     pub(crate) shared: Arc<Shared>,
     pub(crate) sink: EventSink,
     pub(crate) tools: Option<Arc<dyn ToolHost>>,
+    pub(crate) managed: Option<Arc<ManagedMcp>>,
     pub(crate) proc: Arc<dyn ProcessControl>,
     pub(crate) limits: Limits,
     /// `total_cost_usd` starts at zero (new session).
@@ -378,6 +396,7 @@ where
         shared,
         sink,
         tools,
+        managed,
         proc,
         limits,
         fresh,
@@ -400,6 +419,9 @@ where
         tool_slots: Semaphore::new(MAX_CONCURRENT_TOOL_CALLS),
     });
     let link_sink = sink.clone();
+    let guard_managed = managed
+        .as_ref()
+        .map(|managed| managed.cancel.clone().drop_guard());
     let actor = Actor {
         build_check,
         reader: LineReader::new(reader, limits.max_line_bytes),
@@ -409,6 +431,9 @@ where
         cmd_rx,
         cmd_open: true,
         tracker: TaskTracker::new(),
+        managed,
+        managed_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_TOOL_CALLS + 1)),
+        managed_notifications: None,
         token: CancellationToken::new(),
         ctx,
         proc,
@@ -445,6 +470,7 @@ where
     let task = tokio::spawn(async move {
         // Runs `on_exit` even when the task is aborted.
         let _guard = guard;
+        let _managed = guard_managed;
         actor.run().await;
         let _ = finished_tx.send(true);
     });
@@ -464,20 +490,25 @@ async fn writer_loop<W: AsyncWrite + Unpin>(
     shared: Arc<Shared>,
 ) {
     while let Some(msg) = rx.recv().await {
-        match msg {
-            Out::Line(bytes) => {
-                let res = async {
-                    writer.write_all(&bytes).await?;
-                    writer.flush().await
+        let (bytes, _managed) = match msg {
+            Out::Managed(bytes, cancel, guard) => {
+                if cancel.is_cancelled() {
+                    continue;
                 }
-                .await;
-                if let Err(error) = res {
-                    tracing::debug!(session = %shared.session, %error, "stdin write failed");
-                    shared.writer_failed.notify_one();
-                    break;
-                }
+                (bytes, guard)
             }
+            Out::Line(bytes) => (bytes, None),
             Out::Close => break,
+        };
+        let res = async {
+            writer.write_all(&bytes).await?;
+            writer.flush().await
+        }
+        .await;
+        if res.is_err() {
+            tracing::debug!(session = %shared.session, "stdin write failed");
+            shared.writer_failed.notify_one();
+            break;
         }
     }
     let _ = writer.shutdown().await;
@@ -508,6 +539,7 @@ enum EndReason {
 /// An SDK-originated control request awaiting its answer.
 enum PendingKind {
     Init(oneshot::Sender<Result<(), HarnessError>>),
+    ManagedMcpAck,
     Interrupt,
     Mode(PermissionMode),
     Model(String),
@@ -547,6 +579,9 @@ struct Actor<R> {
     cmd_rx: mpsc::Receiver<Cmd>,
     cmd_open: bool,
     tracker: TaskTracker,
+    managed: Option<Arc<ManagedMcp>>,
+    managed_slots: Arc<Semaphore>,
+    managed_notifications: Option<mpsc::Receiver<ManagedMcpNotification>>,
     token: CancellationToken,
     ctx: Arc<TaskCtx>,
     proc: Arc<dyn ProcessControl>,
@@ -668,6 +703,24 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
                     }
                     Err(FrameError::Io(e)) => return EndReason::Io(e.to_string()),
                 },
+                message = async {
+                    match &mut self.managed_notifications {
+                        Some(receiver) => receiver.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if let Some((name, message)) = message {
+                        if self.closing.is_none() && self.pending.len() < MAX_CONCURRENT_TOOL_CALLS {
+                            self.send_ctl(
+                                OutRequest::McpMessage { server_name: &name, message: &message },
+                                PendingKind::ManagedMcpAck,
+                                self.limits.control_timeout,
+                            ).await;
+                        }
+                    } else {
+                        self.managed_notifications = None;
+                    }
+                }
             }
         }
     }
@@ -710,7 +763,11 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
     }
 
     async fn write(&mut self, line: Vec<u8>) {
-        if self.out_tx.send(Out::Line(line)).await.is_err() && self.closing.is_none() {
+        self.queue(Out::Line(line)).await;
+    }
+
+    async fn queue(&mut self, out: Out) {
+        if self.out_tx.send(out).await.is_err() && self.closing.is_none() {
             self.fatal.get_or_insert(EndReason::WriterFailed);
         }
     }
@@ -842,6 +899,12 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
     async fn send_ctl(&mut self, request: OutRequest<'_>, kind: PendingKind, timeout: Duration) {
         let id = self.next_request_id();
         let line = request_line(&id, request);
+        let out = match (&kind, &self.managed) {
+            (PendingKind::ManagedMcpAck, Some(managed)) => {
+                Out::Managed(line, managed.cancel.clone(), None)
+            }
+            _ => Out::Line(line),
+        };
         self.pending.insert(
             id,
             PendingCtl {
@@ -849,7 +912,7 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
                 deadline: Instant::now() + timeout,
             },
         );
-        self.write(line).await;
+        self.queue(out).await;
     }
 
     fn next_deadline(&self) -> Option<Instant> {
@@ -907,6 +970,7 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
                     PendingKind::Reload(reply) => {
                         let _ = reply.send(Err(HarnessError::Timeout("reload_plugins")));
                     }
+                    PendingKind::ManagedMcpAck => {}
                 }
             }
         }
@@ -986,10 +1050,18 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
                 reply,
             } => {
                 self.private_startup = append_system_prompt.is_some();
-                let servers = [FLEET_MCP_SERVER_NAME];
+                let managed = self.managed.clone();
+                let mut servers = Vec::new();
+                if sdk_servers {
+                    servers.push(FLEET_MCP_SERVER_NAME);
+                }
+                if let Some(managed) = &managed {
+                    servers.extend(managed.servers.iter().map(|(name, _)| name.as_str()));
+                    self.managed_notifications = managed.notifications.lock().take();
+                }
                 let request = OutRequest::Initialize {
                     hooks: None,
-                    sdk_mcp_servers: sdk_servers.then_some(&servers[..]),
+                    sdk_mcp_servers: (!servers.is_empty()).then_some(&servers),
                     append_system_prompt: append_system_prompt.as_deref(),
                 };
                 let timeout = self.limits.startup_timeout;
@@ -1349,6 +1421,9 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
             return;
         }
         self.shared.closed.store(true, Ordering::Release);
+        if let Some(managed) = &self.managed {
+            managed.cancel.cancel();
+        }
         self.cancel_approvals(true).await;
         if self.turn_now().is_some() {
             self.end_turn(EndBy::Fleet, TurnOutcome::Interrupted, None)
@@ -2076,6 +2151,7 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
         };
         let mut payload = body.response;
         match pending.kind {
+            PendingKind::ManagedMcpAck => {}
             PendingKind::Init(reply) => {
                 if result.is_ok() {
                     self.private_startup &= !self.init_seen;
@@ -2204,7 +2280,7 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
                 .await;
             return;
         }
-        let task = self.shared.inflight.lock().remove(id);
+        let task = self.shared.inflight.lock().get(id).cloned();
         if let Some(token) = task {
             token.cancel();
         }
@@ -2445,6 +2521,18 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
                 return;
             }
         };
+        if let Some(managed) = &self.managed
+            && let Some((_, sender)) = managed
+                .servers
+                .iter()
+                .find(|(name, _)| *name == req.server_name)
+        {
+            if !self.dispatch_managed(&managed.cancel, sender, &cli_id, &req.message) {
+                self.write(error_line(&cli_id, MANAGED_STDIO_UNAVAILABLE))
+                    .await;
+            }
+            return;
+        }
         let serves = req.server_name.as_str() == FLEET_MCP_SERVER_NAME && self.ctx.tools.is_some();
         if !serves {
             let reply = mcp::server_not_found(req.message.get(), &req.server_name);
@@ -2465,10 +2553,13 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
             native_call_id: native,
         };
         let token = self.token.child_token();
-        self.shared
-            .inflight
-            .lock()
-            .insert(cli_id.clone(), token.clone());
+        {
+            let mut inflight = self.shared.inflight.lock();
+            if inflight.contains_key(&cli_id) {
+                return;
+            }
+            inflight.insert(cli_id.clone(), token.clone());
+        }
         let ctx = Arc::clone(&self.ctx);
         self.tracker.spawn(async move {
             let reply = tokio::select! {
@@ -2483,10 +2574,74 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
         });
     }
 
+    fn dispatch_managed(
+        &self,
+        admission: &CancellationToken,
+        sender: &mpsc::Sender<ManagedMcpRequest>,
+        id: &str,
+        raw: &serde_json::value::RawValue,
+    ) -> bool {
+        if admission.is_cancelled() || raw.get().len() > MAX_MANAGED_MCP_LINE {
+            return false;
+        }
+        let Ok(message) = serde_json::from_str::<Value>(raw.get()) else {
+            return false;
+        };
+        let cancellation =
+            message.get("id").is_none() && message["method"] == "notifications/cancelled";
+        if !cancellation && (sender.capacity() <= 1 || self.managed_slots.available_permits() <= 1)
+        {
+            return false;
+        }
+        let Ok(slot) = Arc::clone(&self.managed_slots).try_acquire_owned() else {
+            return false;
+        };
+        let cancel = admission.child_token();
+        {
+            let mut inflight = self.shared.inflight.lock();
+            if inflight.contains_key(id) {
+                return false;
+            }
+            inflight.insert(id.to_owned(), cancel.clone());
+        }
+        let guard = ManagedMcpLine {
+            id: id.to_owned(),
+            shared: Arc::clone(&self.shared),
+            _slot: slot,
+        };
+        let inner_id = message.get("id").cloned();
+        let (reply, receive) = oneshot::channel();
+        let request = ManagedMcpRequest {
+            message,
+            reply,
+            cancel: cancel.clone(),
+        };
+        if sender.try_send(request).is_err() {
+            return false;
+        }
+        let out = self.out_tx.clone();
+        self.tracker.spawn(async move {
+            let result = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return,
+                result = receive => result.ok(),
+            };
+            let result = result.unwrap_or_else(|| {
+                mcp::error_response(inner_id, -32603, MANAGED_STDIO_UNAVAILABLE)
+            });
+            let line = success_line(&guard.id, Some(json!({ "mcp_response": result })));
+            let _ = out.send(Out::Managed(line, cancel, Some(guard))).await;
+        });
+        true
+    }
+
     // ----- shutdown --------------------------------------------------------
 
     async fn finish(mut self, reason: EndReason) {
         self.shared.closed.store(true, Ordering::Release);
+        if let Some(managed) = &self.managed {
+            managed.cancel.cancel();
+        }
         let requested = self.closing.is_some();
         match &reason {
             EndReason::Eof => {}
@@ -2545,7 +2700,8 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
                 PendingKind::Mode(_)
                 | PendingKind::Model(_)
                 | PendingKind::Effort(_)
-                | PendingKind::Interrupt => {}
+                | PendingKind::Interrupt
+                | PendingKind::ManagedMcpAck => {}
             }
         }
 

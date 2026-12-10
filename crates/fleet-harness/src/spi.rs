@@ -176,6 +176,10 @@ pub struct SessionSpec {
     pub speed: fleet_core::SessionSpeed,
     /// Additional MCP servers to expose to the agent (beyond fleet tools).
     pub mcp_servers: Vec<McpServerSpec>,
+    /// Dispatch handle for managed MCP servers in this admission.
+    pub managed_mcp: Option<Arc<crate::managed_mcp::ManagedMcp>>,
+    /// Environment variable names to omit from the Claude launch environment.
+    pub managed_mcp_env_names: Option<Vec<String>>,
     /// Where Claude Code reads settings, memory and skills from
     /// (`--setting-sources`), already resolved by the daemon for this launch;
     /// `None` = the driver's configured default. Read only by the Claude
@@ -284,6 +288,8 @@ impl SessionSpec {
             startup_effort_check: StartupEffortCheck::None,
             speed: fleet_core::SessionSpeed::Normal,
             mcp_servers: Vec::new(),
+            managed_mcp: None,
+            managed_mcp_env_names: Some(Vec::new()),
             setting_sources: None,
             model_hold: None,
             acp_journal: None,
