@@ -782,11 +782,19 @@ fn a_plugin_selection_turns_the_plugins_feature_on_and_lists_the_roots() {
     // On for this thread only; apps stay off.
     assert_eq!(plan.config.0["features.plugins"], true);
     assert_eq!(plan.config.0["features.apps"], false);
+    let aa11 = std::path::absolute("/store/roots/aa11")
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let bb22 = std::path::absolute("/store/roots/bb22")
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
     assert_eq!(
         serde_json::to_value(&plan.plugin_roots).unwrap(),
         json!([
-            {"id": "aa11", "location": {"type": "environment", "environmentId": "local", "path": "/store/roots/aa11"}},
-            {"id": "bb22", "location": {"type": "environment", "environmentId": "local", "path": "/store/roots/bb22"}},
+            {"id": "aa11", "location": {"type": "environment", "environmentId": "local", "path": aa11}},
+            {"id": "bb22", "location": {"type": "environment", "environmentId": "local", "path": bb22}},
         ])
     );
     assert_eq!(plan.native_extra, json!({"plugins": "fp1"}));

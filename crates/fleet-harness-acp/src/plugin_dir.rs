@@ -34,6 +34,7 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::{ErrorKind, Read as _, Write as _};
+#[cfg(unix)]
 use std::os::unix::fs::{
     DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _,
 };
@@ -42,7 +43,9 @@ use std::path::{Component, Path, PathBuf};
 use fleet_plugins::{
     FileMap, FileMapError, FileMapLimits, ReadDirOptions, agents_dir, read_dir, root_id,
 };
+#[cfg(unix)]
 use rustix::fs::{CWD, RenameFlags, renameat_with};
+#[cfg(unix)]
 use rustix::io::Errno;
 
 use crate::agents::PluginFolders;
@@ -53,8 +56,23 @@ const MAX_SELECTION_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_SELECTION_FILES: usize = 10_000;
 /// Names tried for one selection (`<hash>`, `<hash>-1`, …) before giving up.
 const MAX_CANDIDATES: usize = 8;
+#[cfg(unix)]
 const SEALED_DIR: u32 = 0o555;
+#[cfg(unix)]
 const PRIVATE_DIR: u32 = 0o700;
+
+fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & fleet_core::win_fs::FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
 
 /// The folder to pass as an additional directory, and what was left out.
 #[derive(Debug)]
@@ -72,14 +90,18 @@ pub(crate) struct Projected {
 pub(crate) fn project(folders: &PluginFolders, roots: &[PathBuf]) -> Result<Projected, String> {
     // Reasons reach session events: they never carry the absolute home.
     project_in(folders, roots).map_err(|e| {
-        let forms: Vec<String> = [
-            std::path::absolute(&folders.home).ok(),
-            fs::canonicalize(&folders.home).ok(),
-        ]
-        .into_iter()
-        .flatten()
-        .map(|p| p.to_string_lossy().into_owned())
-        .collect();
+        let canonical = fs::canonicalize(&folders.home).ok();
+        #[cfg(windows)]
+        let stripped = canonical
+            .as_deref()
+            .map(fleet_core::win_fs::strip_verbatim_prefix);
+        #[cfg(not(windows))]
+        let stripped: Option<PathBuf> = None;
+        let forms: Vec<String> = [std::path::absolute(&folders.home).ok(), canonical, stripped]
+            .into_iter()
+            .flatten()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
         fleet_core::private_paths::hide_with(&e, &forms, None)
     })
 }
@@ -130,7 +152,7 @@ fn project_in(folders: &PluginFolders, roots: &[PathBuf]) -> Result<Projected, S
     let mut maps = Vec::with_capacity(roots.len());
     let mut refused = Vec::new();
     for root in roots {
-        if fs::symlink_metadata(root).is_ok_and(|m| m.file_type().is_symlink()) {
+        if fs::symlink_metadata(root).is_ok_and(|m| is_reparse_or_symlink(&m)) {
             refused.push(format!(
                 "plugin root `{}` is a symlink; fleet does not follow it, so it was not loaded",
                 root_name(root)
@@ -201,6 +223,7 @@ fn base_dir(folders: &PluginFolders) -> Result<PathBuf, String> {
 /// # Errors
 ///
 /// The reason, when the home is missing or is not the person's own.
+#[cfg(unix)]
 pub fn checked_fleet_home(home: &Path) -> Result<PathBuf, String> {
     let dir =
         fs::canonicalize(home).map_err(|e| format!("the fleet home {}: {e}", home.display()))?;
@@ -219,6 +242,21 @@ pub fn checked_fleet_home(home: &Path) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
+#[cfg(windows)]
+pub fn checked_fleet_home(home: &Path) -> Result<PathBuf, String> {
+    let dir = fleet_core::win_fs::canonicalize(home)
+        .map_err(|e| format!("the fleet home {}: {e}", home.display()))?;
+    let handle = fleet_core::win_fs::open_dir_no_follow(&dir)
+        .map_err(|e| format!("the fleet home {} is not a real folder: {e}", dir.display()))?;
+    fleet_core::win_fs::verify_private_handle(&handle, true).map_err(|e| {
+        format!(
+            "the fleet home {} is not private to this user ({e}); fleet refuses it for plugin folders",
+            dir.display()
+        )
+    })?;
+    Ok(dir)
+}
+
 /// Checks one fleet-owned folder level below the home, or creates it: a
 /// real folder (never a symlink) of this user that group and others cannot
 /// write and (macOS) whose ACL allows no change; a new one is made `0700`
@@ -234,6 +272,7 @@ pub fn private_level(dir: &Path) -> Result<(), String> {
 /// Checks that `dir` is a real folder of this user that group and others
 /// cannot write, without following a symlink, and creates it (one level,
 /// mode `0700`) when missing; a concurrent creation is fine.
+#[cfg(unix)]
 fn real_dir(dir: &Path) -> Result<(), String> {
     let meta = match fs::symlink_metadata(dir) {
         Err(e) if e.kind() == ErrorKind::NotFound => {
@@ -265,7 +304,28 @@ fn real_dir(dir: &Path) -> Result<(), String> {
     refuse_write_acl(dir)
 }
 
+#[cfg(windows)]
+fn real_dir(dir: &Path) -> Result<(), String> {
+    match fleet_core::win_fs::create_private_dir_one(dir) {
+        Ok(_) => {}
+        Err(e) => return Err(format!("creating {}: {e}", dir.display())),
+    }
+    let handle = fleet_core::win_fs::open_dir_no_follow(dir).map_err(|_| {
+        format!(
+            "{} is a symlink or a file; fleet needs a real folder inside FLEET_HOME",
+            dir.display()
+        )
+    })?;
+    fleet_core::win_fs::verify_private_handle(&handle, true).map_err(|e| {
+        format!(
+            "{} is not private to this user ({e}); fleet refuses it for plugin folders",
+            dir.display()
+        )
+    })
+}
+
 /// Whether `meta` belongs to this user and group and others cannot write it.
+#[cfg(unix)]
 fn private_to_user(meta: &fs::Metadata) -> bool {
     meta.uid() == rustix::process::geteuid().as_raw() && meta.mode() & 0o022 == 0
 }
@@ -382,7 +442,7 @@ fn refuse_write_acl_tree(dir: &Path) -> Result<(), String> {
 
 // On Linux a POSIX ACL entry that allows a write raises the group mode bits
 // (the ACL mask), which `private_to_user` refuses.
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 #[allow(
     clippy::unnecessary_wraps,
     reason = "same signature as the macOS version"
@@ -391,7 +451,7 @@ fn clear_acl(_: &Path) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 #[allow(
     clippy::unnecessary_wraps,
     reason = "same signature as the macOS version"
@@ -410,6 +470,7 @@ fn refuse_write_acl_tree(_: &Path) -> Result<(), String> {
 }
 
 /// The mode a published file has.
+#[cfg(unix)]
 fn file_mode(bytes: &[u8]) -> u32 {
     if bytes.starts_with(b"#!") {
         0o555
@@ -465,11 +526,22 @@ fn publish(base: &Path, hash: &str, files: &FileMap) -> Result<(PathBuf, (u64, u
     ))
 }
 
-/// The (device, inode) of `dir`, not following a symlink.
+/// The (device, inode) or Windows (`volume_serial`, `file_index`) of `dir`, not
+/// following a symlink or reparse point.
 fn identity(dir: &Path) -> Result<(u64, u64), String> {
-    fs::symlink_metadata(dir)
-        .map(|m| (m.dev(), m.ino()))
-        .map_err(|e| format!("reading {}: {e}", dir.display()))
+    #[cfg(unix)]
+    {
+        fs::symlink_metadata(dir)
+            .map(|m| (m.dev(), m.ino()))
+            .map_err(|e| format!("reading {}: {e}", dir.display()))
+    }
+    #[cfg(windows)]
+    {
+        fleet_core::win_fs::open_dir_no_follow(dir)
+            .and_then(|handle| fleet_core::win_fs::file_identity(&handle))
+            .map(|id| id.id())
+            .map_err(|e| format!("reading {}: {e}", dir.display()))
+    }
 }
 
 /// Whether `dir` is still the folder fleet built or checked (`identity` from
@@ -481,6 +553,7 @@ pub(crate) fn is_same_folder(dir: &Path, id: (u64, u64)) -> bool {
 /// Whether the folder `dir` holds exactly `files`: the same folders and
 /// files, files with one link, the published modes and the same bytes.
 /// Never follows a symlink; keeps at most one folder and one file open.
+#[cfg(unix)]
 fn holds_exactly(dir: &Path, files: &FileMap) -> bool {
     let folders = folders_of(files);
     let sealed = |meta: &fs::Metadata| meta.permissions().mode() & 0o7777 == SEALED_DIR;
@@ -539,10 +612,89 @@ fn holds_exactly(dir: &Path, files: &FileMap) -> bool {
     seen_files == files.len() && seen_folders == folders.len()
 }
 
+#[cfg(windows)]
+fn holds_exactly(dir: &Path, files: &FileMap) -> bool {
+    let folders = folders_of(files);
+    let is_sealed_dir = |path: &Path| {
+        let Ok(handle) = fleet_core::win_fs::open_dir_no_follow(path) else {
+            return false;
+        };
+        if fleet_core::win_fs::verify_private_handle(&handle, true).is_err() {
+            return false;
+        }
+        fleet_core::win_fs::file_identity(&handle)
+            .is_ok_and(|id| (id.attributes & fleet_core::win_fs::FILE_ATTRIBUTE_READONLY) != 0)
+    };
+    if !is_sealed_dir(dir) {
+        return false;
+    }
+    let (mut seen_files, mut seen_folders) = (0usize, 0usize);
+    let mut stack = vec![(dir.to_path_buf(), String::new())];
+    while let Some((path, prefix)) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&path).and_then(Iterator::collect::<Result<Vec<_>, _>>)
+        else {
+            return false;
+        };
+        for entry in entries {
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                return false;
+            };
+            let rel = if prefix.is_empty() {
+                name
+            } else {
+                format!("{prefix}/{name}")
+            };
+            let Ok(meta) = entry.metadata() else {
+                return false;
+            };
+            if is_reparse_or_symlink(&meta) {
+                return false;
+            }
+            let entry_path = entry.path();
+            if meta.is_dir() {
+                if !folders.contains(&rel) || !is_sealed_dir(&entry_path) {
+                    return false;
+                }
+                seen_folders += 1;
+                stack.push((entry_path, rel));
+            } else if meta.is_file() {
+                let Some(bytes) = files.get(rel.as_str()) else {
+                    return false;
+                };
+                let Ok(file) = fleet_core::win_fs::open_file_no_follow(&entry_path) else {
+                    return false;
+                };
+                if fleet_core::win_fs::verify_private_handle(&file, false).is_err() {
+                    return false;
+                }
+                let Ok(id) = fleet_core::win_fs::file_identity(&file) else {
+                    return false;
+                };
+                if id.links != 1
+                    || (id.attributes & fleet_core::win_fs::FILE_ATTRIBUTE_READONLY) == 0
+                    || id.size != bytes.len() as u64
+                {
+                    return false;
+                }
+                let mut found = Vec::with_capacity(bytes.len());
+                let read = file.take(bytes.len() as u64 + 1).read_to_end(&mut found);
+                if read.is_err() || found != bytes.as_ref() {
+                    return false;
+                }
+                seen_files += 1;
+            } else {
+                return false;
+            }
+        }
+    }
+    seen_files == files.len() && seen_folders == folders.len()
+}
+
 /// Builds `files` in a new private staging folder in `base`, seals it, and
 /// publishes it as `dir` by one rename that never replaces anything.
 /// Returns the (device, inode) of the published folder, or `None` when `dir`
 /// appeared meanwhile. On any error nothing is published.
+#[cfg(unix)]
 fn build(base: &Path, dir: &Path, files: &FileMap) -> Result<Option<(u64, u64)>, String> {
     let stage = base.join(format!(".tmp-{}", unique()));
     fs::DirBuilder::new()
@@ -585,13 +737,55 @@ fn build(base: &Path, dir: &Path, files: &FileMap) -> Result<Option<(u64, u64)>,
     Ok(Some(identity))
 }
 
+#[cfg(windows)]
+fn build(base: &Path, dir: &Path, files: &FileMap) -> Result<Option<(u64, u64)>, String> {
+    let stage = base.join(format!(".tmp-{}", unique()));
+    match fleet_core::win_fs::create_private_dir_one(&stage) {
+        Ok(true) => {}
+        Ok(false) => return Err(format!("staging folder {} already exists", stage.display())),
+        Err(e) => return Err(format!("creating {}: {e}", stage.display())),
+    }
+    let prepared = write_tree(&stage, files)
+        .and_then(|()| seal(&stage, files))
+        .inspect(|()| tests::after_seal(&stage))
+        .map_err(|e| format!("building {}: {e}", dir.display()))
+        .and_then(|()| identity(&stage));
+    let id = match prepared {
+        Ok(id) => id,
+        Err(e) => return Err(with_cleanup(e, discard(&stage))),
+    };
+    match fleet_core::win_fs::rename_no_replace(&stage, dir) {
+        Ok(()) => {}
+        Err(e)
+            if e.kind() == ErrorKind::AlreadyExists
+                || (e.kind() == ErrorKind::PermissionDenied
+                    && fs::symlink_metadata(dir).is_ok()) =>
+        {
+            if let Err(cleanup) = discard(&stage) {
+                tracing::warn!(error = %cleanup, "plugin folder staging was not removed");
+            }
+            return Ok(None);
+        }
+        Err(e) => {
+            return Err(with_cleanup(
+                format!("publishing {}: {e}", dir.display()),
+                discard(&stage),
+            ));
+        }
+    }
+    tests::after_rename(dir);
+    Ok(Some(id))
+}
+
 /// Renames `from` to `to`, failing with `EEXIST` when `to` exists. There is
 /// no fallback: without a no-replace rename, nothing is published.
+#[cfg(unix)]
 fn rename_new(from: &Path, to: &Path) -> Result<(), Errno> {
     renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE)
 }
 
 /// The `plugins_failed` reason for a publishing rename that failed.
+#[cfg(unix)]
 fn publish_error(dir: &Path, e: Errno) -> String {
     match e {
         Errno::INVAL | Errno::NOSYS | Errno::NOTSUP => format!(
@@ -610,6 +804,7 @@ fn publish_error(dir: &Path, e: Errno) -> String {
 }
 
 /// Writes `files` below the private folder `stage`.
+#[cfg(unix)]
 fn write_tree(stage: &Path, files: &FileMap) -> std::io::Result<()> {
     for folder in folders_of(files) {
         fs::DirBuilder::new()
@@ -630,7 +825,30 @@ fn write_tree(stage: &Path, files: &FileMap) -> std::io::Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
+fn write_tree(stage: &Path, files: &FileMap) -> std::io::Result<()> {
+    for folder in folders_of(files) {
+        let dir = stage.join(folder);
+        if !fleet_core::win_fs::create_private_dir_one(&dir)? {
+            return Err(std::io::Error::new(
+                ErrorKind::AlreadyExists,
+                "plugin staging folder already exists",
+            ));
+        }
+    }
+    for (path, bytes) in files {
+        let file_path = stage.join(path.as_str());
+        let mut file = fleet_core::win_fs::create_private_file_new(&file_path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fleet_core::win_fs::set_readonly_no_follow(&file_path, true)?;
+    }
+    Ok(())
+}
+
 /// Seals the folders of `stage`, deepest first, then `stage` itself.
+#[cfg(unix)]
 fn seal(stage: &Path, files: &FileMap) -> std::io::Result<()> {
     for folder in folders_of(files).iter().rev() {
         fs::set_permissions(stage.join(folder), fs::Permissions::from_mode(SEALED_DIR))?;
@@ -639,7 +857,16 @@ fn seal(stage: &Path, files: &FileMap) -> std::io::Result<()> {
     fs::File::open(stage)?.sync_all()
 }
 
+#[cfg(windows)]
+fn seal(stage: &Path, files: &FileMap) -> std::io::Result<()> {
+    for folder in folders_of(files).iter().rev() {
+        fleet_core::win_fs::set_readonly_no_follow(&stage.join(folder), true)?;
+    }
+    fleet_core::win_fs::set_readonly_no_follow(stage, true)
+}
+
 /// Removes a staging folder this call created (its folders may be sealed).
+#[cfg(unix)]
 fn discard(stage: &Path) -> Result<(), String> {
     let mut stack = vec![stage.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -653,6 +880,12 @@ fn discard(stage: &Path) -> Result<(), String> {
     }
     // A leftover staging folder is never published, but it is reported.
     fs::remove_dir_all(stage)
+        .map_err(|e| format!("removing the staging folder {}: {e}", stage.display()))
+}
+
+#[cfg(windows)]
+fn discard(stage: &Path) -> Result<(), String> {
+    fleet_core::win_fs::remove_dir_all_no_follow(stage)
         .map_err(|e| format!("removing the staging folder {}: {e}", stage.display()))
 }
 
@@ -729,7 +962,10 @@ mod tests {
         let swap_to = moved.clone();
         AFTER_RENAME.with(|hook| {
             *hook.borrow_mut() = Some(Box::new(move |dir: &Path| {
+                #[cfg(unix)]
                 chmod(dir, 0o755);
+                #[cfg(windows)]
+                fleet_core::win_fs::set_readonly_no_follow(dir, false).unwrap();
                 std::fs::rename(dir, &swap_to).unwrap();
                 std::fs::create_dir(dir).unwrap();
             }));
@@ -737,10 +973,9 @@ mod tests {
         let projected = project(&folders(&home), &[a]);
         AFTER_RENAME.with(|hook| *hook.borrow_mut() = None);
         let (dir, id) = projected.unwrap().dir.unwrap();
-        let sealed = std::fs::symlink_metadata(&moved).unwrap();
         assert_eq!(
             id,
-            (sealed.dev(), sealed.ino()),
+            identity(&moved).unwrap(),
             "the sealed folder's identity"
         );
         assert!(!is_same_folder(&dir, id), "the swap is caught before use");
@@ -779,7 +1014,8 @@ mod tests {
         }
     }
 
-    /// Every file and folder under `dir`, relative, with its permission bits.
+    /// Every file and folder under `dir`, relative (with `/` separators), with
+    /// its Unix mode bits (or readonly bit on Windows).
     fn tree(dir: &Path) -> Vec<(String, u32)> {
         let mut out = Vec::new();
         let mut stack = vec![dir.to_path_buf()];
@@ -787,9 +1023,21 @@ mod tests {
             for entry in std::fs::read_dir(&next).unwrap() {
                 let path = entry.unwrap().path();
                 let meta = std::fs::symlink_metadata(&path).unwrap();
-                let rel = path.strip_prefix(dir).unwrap().display().to_string();
-                out.push((rel, meta.permissions().mode() & 0o7777));
-                if meta.is_dir() {
+                let rel = path
+                    .strip_prefix(dir)
+                    .unwrap()
+                    .display()
+                    .to_string()
+                    .replace('\\', "/");
+                #[cfg(unix)]
+                let bits = meta.permissions().mode() & 0o7777;
+                #[cfg(windows)]
+                let bits = {
+                    use std::os::windows::fs::MetadataExt as _;
+                    meta.file_attributes() & fleet_core::win_fs::FILE_ATTRIBUTE_READONLY
+                };
+                out.push((rel, bits));
+                if meta.is_dir() && !is_reparse_or_symlink(&meta) {
                     stack.push(path);
                 }
             }
@@ -798,16 +1046,27 @@ mod tests {
         out
     }
 
+    #[cfg(unix)]
     fn chmod(path: &Path, bits: u32) {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(bits)).unwrap();
     }
 
     /// Makes a sealed tree writable again so the temp dir can be removed.
+    #[cfg(unix)]
     fn unseal(dir: &Path) {
         chmod(dir, 0o755);
         for (rel, _) in tree(dir) {
             let path = dir.join(rel);
             chmod(&path, if path.is_dir() { 0o755 } else { 0o644 });
+        }
+    }
+
+    #[cfg(windows)]
+    fn unseal(dir: &Path) {
+        let _ = fleet_core::win_fs::set_readonly_no_follow(dir, false);
+        for (rel, _) in tree(dir) {
+            let path = dir.join(rel);
+            let _ = fleet_core::win_fs::set_readonly_no_follow(&path, false);
         }
     }
 
@@ -944,7 +1203,12 @@ mod tests {
         let home = tmp.path().join("fleet-home");
         std::fs::create_dir(&home).unwrap();
         // The home is resolved once (macOS `/var` is a symlink).
+        #[cfg(unix)]
         let base = std::fs::canonicalize(&home)
+            .unwrap()
+            .join("acp/antigravity/sel");
+        #[cfg(windows)]
+        let base = fleet_core::win_fs::canonicalize(&home)
             .unwrap()
             .join("acp/antigravity/sel");
         let catalog_before = tree(&catalog);
@@ -968,25 +1232,44 @@ mod tests {
               copied (it loses its commands)"
             ]
         );
-        assert_eq!(
-            tree(&dir),
-            [
-                (".agents".to_owned(), 0o555),
-                (".agents/plugins".to_owned(), 0o555),
-                (".agents/plugins/alpha".to_owned(), 0o555),
-                (".agents/plugins/alpha/plugin.json".to_owned(), 0o444),
-                (".agents/plugins/alpha/skills".to_owned(), 0o555),
-                (".agents/plugins/alpha/skills/one".to_owned(), 0o555),
-                (
-                    ".agents/plugins/alpha/skills/one/SKILL.md".to_owned(),
-                    0o444
-                ),
-            ]
-        );
-        assert_eq!(
-            std::fs::metadata(&dir).unwrap().permissions().mode() & 0o7777,
-            0o555
-        );
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                tree(&dir),
+                [
+                    (".agents".to_owned(), 0o555),
+                    (".agents/plugins".to_owned(), 0o555),
+                    (".agents/plugins/alpha".to_owned(), 0o555),
+                    (".agents/plugins/alpha/plugin.json".to_owned(), 0o444),
+                    (".agents/plugins/alpha/skills".to_owned(), 0o555),
+                    (".agents/plugins/alpha/skills/one".to_owned(), 0o555),
+                    (
+                        ".agents/plugins/alpha/skills/one/SKILL.md".to_owned(),
+                        0o444
+                    ),
+                ]
+            );
+            assert_eq!(
+                std::fs::metadata(&dir).unwrap().permissions().mode() & 0o7777,
+                0o555
+            );
+        }
+        #[cfg(windows)]
+        {
+            let ro = fleet_core::win_fs::FILE_ATTRIBUTE_READONLY;
+            assert_eq!(
+                tree(&dir),
+                [
+                    (".agents".to_owned(), ro),
+                    (".agents/plugins".to_owned(), ro),
+                    (".agents/plugins/alpha".to_owned(), ro),
+                    (".agents/plugins/alpha/plugin.json".to_owned(), ro),
+                    (".agents/plugins/alpha/skills".to_owned(), ro),
+                    (".agents/plugins/alpha/skills/one".to_owned(), ro),
+                    (".agents/plugins/alpha/skills/one/SKILL.md".to_owned(), ro),
+                ]
+            );
+        }
 
         let again = project(&folders(&home), std::slice::from_ref(&a)).unwrap();
         assert_eq!(again.dir.map(|(d, _)| d), Some(dir.clone()), "reused");
@@ -1033,7 +1316,10 @@ mod tests {
         assert_eq!(tree(&catalog), catalog_before, "roots untouched");
         // A folder swapped after the check is not the same folder.
         let moved = tmp.path().join("moved");
+        #[cfg(unix)]
         chmod(&dir, 0o755);
+        #[cfg(windows)]
+        fleet_core::win_fs::set_readonly_no_follow(&dir, false).unwrap();
         std::fs::rename(&dir, &moved).unwrap();
         std::fs::create_dir(&dir).unwrap();
         assert!(!is_same_folder(&dir, first_id));
@@ -1046,6 +1332,7 @@ mod tests {
     /// `sel`) is refused, and nothing is written through it; a symlink under
     /// the selection's own name is never used: the selection gets the next
     /// name.
+    #[cfg(unix)]
     #[test]
     fn symlinks_on_the_way_are_refused() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1084,6 +1371,7 @@ mod tests {
     /// No fallback rename exists. Each refused publish names its cause in the
     /// `plugins_failed`
     /// reason.
+    #[cfg(unix)]
     #[test]
     fn publish_failures_name_their_cause() {
         let dir = Path::new("sel/h");
@@ -1105,6 +1393,7 @@ mod tests {
     /// Fleet creates its levels with mode `0700`, and
     /// refuses a level (here `sel`, or a parent of it) that group or others
     /// can write; nothing is published under it.
+    #[cfg(unix)]
     #[test]
     fn a_group_writable_level_is_refused() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1158,6 +1447,7 @@ mod tests {
 
     /// When the OS refuses to rename the sealed folder, the reason says so,
     /// nothing is published and the staging folder is gone.
+    #[cfg(unix)]
     #[test]
     fn a_refused_rename_is_named_in_the_reason() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1180,6 +1470,7 @@ mod tests {
 
     /// `$FLEET_HOME` itself must be the person's and not writable by
     /// group or others.
+    #[cfg(unix)]
     #[test]
     fn a_group_writable_home_is_refused() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1195,6 +1486,7 @@ mod tests {
 
     /// A plugin root that is a symlink is not followed; it is named,
     /// and the other roots still load.
+    #[cfg(unix)]
     #[test]
     fn a_symlinked_root_is_refused() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1272,6 +1564,7 @@ mod tests {
     }
 
     /// Gate item 4: a cleanup that fails is reported, not dropped.
+    #[cfg(unix)]
     #[test]
     fn a_failed_cleanup_is_reported() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1293,6 +1586,7 @@ mod tests {
     /// Gate item 6: what reaches session events never carries an absolute
     /// path: plugin roots are named by their folder name, and `$FLEET_HOME`
     /// stands for the home.
+    #[cfg(unix)]
     #[test]
     fn event_texts_carry_no_absolute_paths() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1385,6 +1679,7 @@ mod tests {
 
     /// A relative `$FLEET_HOME` still gives an absolute folder (an ACP
     /// additional directory must be absolute).
+    #[cfg(unix)]
     #[test]
     fn a_relative_home_gives_an_absolute_folder() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1450,15 +1745,37 @@ mod tests {
             unseal(&dir);
             tamper(&dir, tmp.path());
             // Seal it again: only the tampering differs.
-            for (rel, _) in tree(&dir) {
-                let path = dir.join(&rel);
-                chmod(&path, if path.is_dir() { 0o555 } else { 0o444 });
+            #[cfg(unix)]
+            {
+                for (rel, _) in tree(&dir) {
+                    let path = dir.join(&rel);
+                    chmod(&path, if path.is_dir() { 0o555 } else { 0o444 });
+                }
+                chmod(&dir, 0o555);
+                match what {
+                    "writable folder" => chmod(&dir.join(".agents/plugins/alpha"), 0o755),
+                    "writable top" => chmod(&dir, 0o755),
+                    _ => {}
+                }
             }
-            chmod(&dir, 0o555);
-            match what {
-                "writable folder" => chmod(&dir.join(".agents/plugins/alpha"), 0o755),
-                "writable top" => chmod(&dir, 0o755),
-                _ => {}
+            #[cfg(windows)]
+            {
+                for (rel, _) in tree(&dir) {
+                    let path = dir.join(&rel);
+                    fleet_core::win_fs::set_readonly_no_follow(&path, true).unwrap();
+                }
+                fleet_core::win_fs::set_readonly_no_follow(&dir, true).unwrap();
+                match what {
+                    "writable folder" => fleet_core::win_fs::set_readonly_no_follow(
+                        &dir.join(".agents/plugins/alpha"),
+                        false,
+                    )
+                    .unwrap(),
+                    "writable top" => {
+                        fleet_core::win_fs::set_readonly_no_follow(&dir, false).unwrap();
+                    }
+                    _ => {}
+                }
             }
             let before = tree(&dir);
             let next = project(&folders(&home), std::slice::from_ref(&a))
@@ -1472,9 +1789,20 @@ mod tests {
                 "{what}"
             );
             assert_eq!(tree(&dir), before, "{what}: the old folder is untouched");
+            #[cfg(unix)]
             if what == "hard link" {
                 let mode = std::fs::metadata(tmp.path().join("link")).unwrap();
                 assert_eq!(mode.permissions().mode() & 0o7777, 0o444, "{what}");
+            }
+            #[cfg(windows)]
+            if what == "hard link" {
+                let file =
+                    fleet_core::win_fs::open_file_no_follow(&tmp.path().join("link")).unwrap();
+                let id = fleet_core::win_fs::file_identity(&file).unwrap();
+                assert_ne!(
+                    id.attributes & fleet_core::win_fs::FILE_ATTRIBUTE_READONLY,
+                    0
+                );
             }
             let again = project(&folders(&home), std::slice::from_ref(&a))
                 .unwrap()
@@ -1561,5 +1889,83 @@ mod tests {
         assert!(error.contains("larger than fleet copies"), "{error}");
         let base = home.join("acp/antigravity/sel");
         assert_eq!(names(&base).len(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_junctions_on_levels_and_roots_are_refused() {
+        use std::os::windows::process::CommandExt as _;
+        use std::process::{Command, Stdio};
+
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        fn make_junction(link: &Path, target: &Path) {
+            let status = Command::new("cmd.exe")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .status()
+                .unwrap();
+            assert!(status.success(), "mklink /J failed");
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let catalog = tmp.path().join("catalog");
+        let a = plugin(&catalog, "alpha", "one");
+        let b = plugin(&catalog, "beta", "two");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        let home = tmp.path().join("home");
+
+        for (level, prepare) in [
+            (&["acp"][..], &[][..]),
+            (&["acp", "antigravity"][..], &["acp"][..]),
+            (
+                &["acp", "antigravity", "sel"][..],
+                &["acp", "antigravity"][..],
+            ),
+        ] {
+            let mut parent = home.clone();
+            for part in prepare {
+                parent.push(part);
+            }
+            std::fs::create_dir_all(&parent).unwrap();
+            let mut link = home.clone();
+            for part in level {
+                link.push(part);
+            }
+            make_junction(&link, &outside);
+            let error = project(&folders(&home), std::slice::from_ref(&a)).unwrap_err();
+            assert!(error.contains("symlink"), "{level:?}: {error}");
+            assert_eq!(names(&outside), Vec::<String>::new(), "{level:?}");
+            fleet_core::win_fs::remove_dir_all_no_follow(&link).unwrap();
+        }
+
+        // Junction at a plugin root is refused without loading it while other roots load.
+        let link_root = tmp.path().join("link-root");
+        make_junction(&link_root, &b);
+        let out = project(&folders(&home), &[a.clone(), link_root.clone()]).unwrap();
+        let dir = out.dir.unwrap().0;
+        assert!(dir.join(".agents/plugins/alpha/plugin.json").is_file());
+        assert!(!dir.join(".agents/plugins/beta").exists());
+        assert!(
+            out.skipped[0].contains("is a symlink; fleet does not follow it"),
+            "{:?}",
+            out.skipped
+        );
+        fleet_core::win_fs::remove_dir_all_no_follow(&link_root).unwrap();
+
+        // Junction at selection hash slot is never written into; next slot `-1` is used.
+        fleet_core::win_fs::remove_dir_all_no_follow(&dir).unwrap();
+        make_junction(&dir, &outside);
+        let next = project(&folders(&home), &[a]).unwrap().dir.unwrap().0;
+        assert_eq!(next, PathBuf::from(format!("{}-1", dir.display())));
+        assert_eq!(names(&outside), Vec::<String>::new());
+        fleet_core::win_fs::remove_dir_all_no_follow(&dir).unwrap();
+        unseal(&next);
     }
 }

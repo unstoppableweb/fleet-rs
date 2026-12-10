@@ -4326,10 +4326,14 @@ async fn a_changed_selection_starts_a_new_thread_and_replays_the_conversation() 
 
     // 1. A fresh thread with the new roots and the plugins feature on.
     let start = server.expect("thread/start").await;
+    let root_path = std::path::absolute("/store/roots/abc123")
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
     assert_eq!(
         start["params"]["selectedCapabilityRoots"],
         json!([{"id": "abc123", "location":
-            {"type": "environment", "environmentId": "local", "path": "/store/roots/abc123"}}])
+            {"type": "environment", "environmentId": "local", "path": root_path}}])
     );
     assert_eq!(start["params"]["config"]["features.plugins"], true);
     server
@@ -5693,10 +5697,14 @@ async fn assert_changed_selection_replays_history(
         start = server.expect("thread/start") => start,
         outcome = &mut open => panic!("history carryover failed before opening: {outcome:?}"),
     };
+    let root_path = std::path::absolute("/store/roots/abc123")
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
     assert_eq!(
         start["params"]["selectedCapabilityRoots"],
         json!([{"id": "abc123", "location":
-            {"type": "environment", "environmentId": "local", "path": "/store/roots/abc123"}}])
+            {"type": "environment", "environmentId": "local", "path": root_path}}])
     );
     assert_eq!(start["params"]["config"]["features.plugins"], true);
     server

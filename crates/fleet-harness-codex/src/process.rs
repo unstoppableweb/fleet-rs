@@ -110,7 +110,17 @@ impl EnvScope {
             .collect();
         allowed.extend(present.filter(|name| {
             let n = name.to_string_lossy();
-            CODEX_ENV_PREFIXES.iter().any(|p| n.starts_with(p))
+            #[cfg(windows)]
+            {
+                CODEX_ENV_PREFIXES.iter().any(|p| {
+                    n.get(..p.len())
+                        .is_some_and(|head| head.eq_ignore_ascii_case(p))
+                })
+            }
+            #[cfg(not(windows))]
+            {
+                CODEX_ENV_PREFIXES.iter().any(|p| n.starts_with(p))
+            }
         }));
         Some(allowed)
     }

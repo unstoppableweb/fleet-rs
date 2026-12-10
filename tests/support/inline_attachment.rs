@@ -15,11 +15,10 @@ pub(super) fn prepared(
     name: &str,
     swap: bool,
 ) -> (PathBuf, TurnInput) {
-    let dir = home
-        .canonicalize()
-        .unwrap()
-        .join("attachments")
-        .join(owner.to_string());
+    let canon_home = home.canonicalize().unwrap();
+    #[cfg(windows)]
+    let canon_home = fleet_core::win_fs::strip_verbatim_prefix(&canon_home);
+    let dir = canon_home.join("attachments").join(owner.to_string());
     fs::create_dir_all(&dir).unwrap();
     let path = dir.join(name);
     fs::write(&path, IMAGE).unwrap();

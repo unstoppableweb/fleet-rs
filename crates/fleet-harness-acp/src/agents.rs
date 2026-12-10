@@ -774,10 +774,13 @@ mod tests {
         assert_eq!(cfg.id, "claude-acp");
         assert_eq!(cfg.version, "0.100.0");
         assert_eq!(cfg.command, PathBuf::from("/usr/bin/node"));
-        assert_eq!(
-            cfg.args,
-            vec!["/opt/fleet/acp/node_modules/@agentclientprotocol/claude-agent-acp/dist/index.js"]
-        );
+        let expected = Path::new("/opt/fleet/acp")
+            .join("node_modules")
+            .join("@agentclientprotocol/claude-agent-acp")
+            .join("dist/index.js")
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(cfg.args, vec![expected]);
         assert_eq!(cfg.max_sessions_per_process, 16);
         assert!(cfg.known.resume && cfg.known.mcp_http);
         assert_eq!(cfg.env_inherit, ["ANTHROPIC_*", "CLAUDE_*"]);
@@ -788,7 +791,11 @@ mod tests {
         let cfg = AcpAgentConfig::codex_acp("node", Path::new("/p"));
         assert_eq!(cfg.id, "codex-acp");
         assert_eq!(cfg.version, "2.5.0");
-        assert!(cfg.args[0].ends_with("@agentclientprotocol/codex-acp/dist/index.js"));
+        assert!(
+            cfg.args[0]
+                .replace('\\', "/")
+                .ends_with("@agentclientprotocol/codex-acp/dist/index.js")
+        );
         assert_eq!(cfg.env_inherit, ["OPENAI_*", "CODEX_*"]);
     }
 

@@ -19,9 +19,21 @@ fn selects(pattern: &str, name: &OsStr) -> bool {
     let Some(name) = name.to_str() else {
         return false;
     };
-    match pattern.strip_suffix('*') {
-        Some(prefix) => name.starts_with(prefix),
-        None => name == pattern,
+    #[cfg(windows)]
+    {
+        match pattern.strip_suffix('*') {
+            Some(prefix) => name
+                .get(..prefix.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(prefix)),
+            None => name.eq_ignore_ascii_case(pattern),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        match pattern.strip_suffix('*') {
+            Some(prefix) => name.starts_with(prefix),
+            None => name == pattern,
+        }
     }
 }
 
@@ -252,5 +264,25 @@ mod tests {
         let b = InheritedEnv::resolve_from(&EnvInherit::All, &[], changed.into_iter());
         assert!(matches!(a, InheritedEnv::All { .. }));
         assert_ne!(a, b);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_selection_matches_env_names_case_insensitively() {
+        let ambient = [
+            ("Path", r"C:\Windows\System32"),
+            ("SystemRoot", r"C:\Windows"),
+            ("ComSpec", r"C:\Windows\System32\cmd.exe"),
+            ("claude_config_dir", r"C:\Users\example\.claude"),
+            ("SECRET_TOKEN", "should-not-pass"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (OsString::from(k), OsString::from(v)));
+        let inherited =
+            InheritedEnv::resolve_from(&EnvInherit::Minimal, &["CLAUDE_*".to_owned()], ambient);
+        assert_eq!(
+            inherited.names(),
+            ["ComSpec", "Path", "SystemRoot", "claude_config_dir"]
+        );
     }
 }

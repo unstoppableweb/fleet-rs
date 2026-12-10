@@ -51,7 +51,18 @@ fn trace_display(event: &HarnessEvent) -> Option<ToolStatus> {
 
 const WAIT: Duration = Duration::from_secs(1);
 const TOOL: &str = "synthetic-tool";
+#[cfg(not(windows))]
 const PATH: &str = "/work/request.txt";
+#[cfg(windows)]
+const PATH: &str = "C:/wk/request.txt";
+#[cfg(not(windows))]
+const ANNOUNCEMENT_PATH: &str = "/work/announcement.txt";
+#[cfg(windows)]
+const ANNOUNCEMENT_PATH: &str = "C:/wk/announcement.txt";
+#[cfg(not(windows))]
+const TRAVERSAL_PATH: &str = "/work/folder/../request.txt";
+#[cfg(windows)]
+const TRAVERSAL_PATH: &str = "C:/wk/folder/../request.txt";
 
 struct Peer {
     session: Arc<AcpSession>,
@@ -283,7 +294,7 @@ impl Peer {
             json!({"jsonrpc":"2.0", "method":"session/update", "params":{
                 "sessionId":"synthetic-session", "update":{"sessionUpdate":"tool_call",
                     "toolCallId":tool, "name":name, "kind":"edit", "title":"Edit file",
-                    "status":"pending", "locations":[{"path":"/work/announcement.txt"}]}
+                    "status":"pending", "locations":[{"path":ANNOUNCEMENT_PATH}]}
             }}),
         );
         while !matches!(
@@ -2104,10 +2115,7 @@ async fn regression_automatic_approval_requires_absolute_targets() {
                 3,
                 json!({"content":[{"type":"diff","path":"request.txt","newText":"example"}]}),
             ),
-            (
-                4,
-                json!({"locations":[{"path":"/work/folder/../request.txt"}]}),
-            ),
+            (4, json!({"locations":[{"path":TRAVERSAL_PATH}]})),
         ] {
             let tool = format!("tool-{id}");
             peer.announce(&tool, "write_file").await;

@@ -393,7 +393,79 @@ fn rollout_lookup_rejects_symlink_files_and_roots() {
     );
 }
 
-#[cfg(unix)]
+#[cfg(windows)]
+#[test]
+fn rollout_lookup_and_read_reject_junction_dirs_and_reparse_roots() {
+    use std::os::windows::process::CommandExt as _;
+    use std::process::{Command, Stdio};
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    fn make_junction(link: &Path, target: &Path) {
+        let status = Command::new("cmd.exe")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mklink /J failed");
+    }
+
+    let outside = tempfile::tempdir().unwrap();
+    let target = exact_archive_path(outside.path());
+    std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+    let mut lines = prefix();
+    lines.push(line("response_item", msg("user", "outside")));
+    std::fs::write(&target, rollout(&lines)).unwrap();
+
+    // Junction at `archived_sessions` root must be rejected by both lookup and read_seed.
+    let linked_root = tempfile::tempdir().unwrap();
+    make_junction(
+        &linked_root.path().join("archived_sessions"),
+        target.parent().unwrap(),
+    );
+    assert_eq!(
+        find_rollout(linked_root.path(), ROLLOUT_V7_ID, 4),
+        RolloutLookup::NotFound
+    );
+    assert!(matches!(
+        read_seed(linked_root.path(), &exact_archive_path(linked_root.path())),
+        Err(SeedError::Io(_))
+    ));
+
+    // Junction at intermediate `sessions/<year>` directory must not be traversed.
+    let time = "1970-01-01T00:00:00Z".parse::<jiff::Timestamp>().unwrap();
+    let local = time.to_zoned(jiff::tz::TimeZone::system());
+    let year_home = tempfile::tempdir().unwrap();
+    let sessions = year_home.path().join("sessions");
+    let year = sessions.join(local.strftime("%Y").to_string());
+    let matching_day = outside.path().join(local.strftime("%m/%d").to_string());
+    std::fs::create_dir(&sessions).unwrap();
+    std::fs::create_dir_all(&matching_day).unwrap();
+    std::fs::write(
+        matching_day.join(target.file_name().unwrap()),
+        rollout(&lines),
+    )
+    .unwrap();
+    make_junction(&year, outside.path());
+
+    assert_eq!(
+        find_rollout(year_home.path(), ROLLOUT_V7_ID, 4),
+        RolloutLookup::NotFound
+    );
+    let via_year = year
+        .join(local.strftime("%m/%d").to_string())
+        .join(target.file_name().unwrap());
+    assert!(matches!(
+        read_seed(year_home.path(), &via_year),
+        Err(SeedError::Io(_))
+    ));
+}
+
 #[test]
 fn rollout_read_accepts_hard_linked_files() {
     let home = tempfile::tempdir().unwrap();

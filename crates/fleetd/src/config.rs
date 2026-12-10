@@ -189,7 +189,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -203,7 +203,7 @@ use fleet_daemon::endpoints::{
 };
 use fleet_daemon::{DaemonConfig, DriverRegistry};
 use fleet_harness::{HarnessDriver as _, fake::FakeDriver};
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use fleet_harness_acp::ANTIGRAVITY_APP_DATA_DIR;
 use fleet_harness_acp::{
     ANTIGRAVITY_ID, AcpAgentConfig, AcpDriver, AcpDriverConfig, CLAUDE_ACP_ID, CODEX_ACP_ID,
@@ -856,7 +856,71 @@ fn agy_home(home: &Path, routed: bool) -> anyhow::Result<String> {
     Ok(path)
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn agy_home(home: &Path, routed: bool) -> anyhow::Result<String> {
+    if home.to_str().is_none() {
+        bail!("the agy home is not UTF-8");
+    }
+    let profile = if routed {
+        "antigravity-routed"
+    } else {
+        ANTIGRAVITY_ID
+    };
+    let mut dir = fleet_harness_acp::checked_fleet_home(home).map_err(anyhow::Error::msg)?;
+    let mut pinned =
+        vec![fleet_core::win_fs::open_dir_pinned_no_follow(&dir).context("opening FLEET_HOME")?];
+    for part in ["acp", profile, ANTIGRAVITY_APP_DATA_DIR] {
+        dir.push(part);
+        fleet_harness_acp::private_level(&dir).map_err(|e| anyhow::anyhow!("the agy home: {e}"))?;
+        let handle = fleet_core::win_fs::open_dir_pinned_no_follow(&dir).with_context(|| {
+            format!("opening the agy home {} as a real directory", dir.display())
+        })?;
+        fleet_core::win_fs::verify_private_handle(&handle, true)
+            .with_context(|| format!("verifying the agy home {} is private", dir.display()))?;
+        pinned.push(handle);
+    }
+    let app_data_dir = dir.clone();
+    dir.pop();
+    let path = dir
+        .into_os_string()
+        .into_string()
+        .map_err(|path| anyhow::anyhow!("the agy home {} is not UTF-8", path.to_string_lossy()))?;
+    if routed {
+        gemini_settings_windows(&app_data_dir)
+            .context("preparing the routed Antigravity settings")?;
+    }
+    drop(pinned);
+    Ok(path)
+}
+
+#[cfg(windows)]
+fn gemini_settings_windows(dir: &Path) -> anyhow::Result<()> {
+    const MAX_SETTINGS_BYTES: usize = 64 * 1024;
+    let settings = dir.join("settings.json");
+    match fleet_core::win_fs::create_private_file_new(&settings) {
+        Ok(mut file) => file.write_all(br#"{"modelProvider":"gemini"}"#)?,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let file = fleet_core::win_fs::open_file_no_follow(&settings)?;
+            fleet_core::win_fs::verify_private_handle(&file, false)?;
+            let mut bytes = Vec::new();
+            file.take(MAX_SETTINGS_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)?;
+            if bytes.len() > MAX_SETTINGS_BYTES {
+                bail!("the routed Antigravity settings exceed 64 KiB");
+            }
+            let existing: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| {
+                anyhow::anyhow!("the routed Antigravity settings are not valid JSON")
+            })?;
+            if existing["modelProvider"].as_str() != Some("gemini") {
+                bail!("the routed Antigravity settings must set modelProvider to gemini");
+            }
+        }
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
 fn agy_home(_home: &Path, _routed: bool) -> anyhow::Result<String> {
     bail!("preparing the Antigravity home is not implemented on this platform")
 }
@@ -1443,7 +1507,6 @@ esac
         assert_eq!(actual, expected);
     }
 
-    #[cfg(unix)]
     #[test]
     fn antigravity_gemini_settings_are_only_in_the_routed_home() {
         let cfg = parse(
@@ -1487,6 +1550,94 @@ esac
         std::os::unix::fs::symlink(&external, settings_dir.join("settings.json")).unwrap();
         assert!(agy_home(home.path(), true).is_err());
         assert_eq!(std::fs::read(external).unwrap(), contents);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_agy_home_and_settings_refuse_junctions_files_and_bad_json() {
+        use std::os::windows::ffi::OsStringExt as _;
+        use std::os::windows::process::CommandExt as _;
+        use std::process::{Command, Stdio};
+
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        fn make_junction(link: &Path, target: &Path) {
+            let status = Command::new("cmd.exe")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .status()
+                .unwrap();
+            assert!(status.success(), "mklink /J failed");
+        }
+
+        // Fresh home succeeds and creates private levels + routed settings.
+        let fresh = tempfile::tempdir().unwrap();
+        let plain = agy_home(fresh.path(), false).unwrap();
+        assert!(Path::new(&plain).join(ANTIGRAVITY_APP_DATA_DIR).is_dir());
+        assert!(
+            !Path::new(&plain)
+                .join(ANTIGRAVITY_APP_DATA_DIR)
+                .join("settings.json")
+                .exists()
+        );
+        let routed = agy_home(fresh.path(), true).unwrap();
+        let settings = Path::new(&routed)
+            .join(ANTIGRAVITY_APP_DATA_DIR)
+            .join("settings.json");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&std::fs::read(&settings).unwrap())
+                .unwrap(),
+            serde_json::json!({"modelProvider": "gemini"})
+        );
+        // Re-running validates existing valid settings.
+        assert_eq!(agy_home(fresh.path(), true).unwrap(), routed);
+
+        // Wrong modelProvider in existing settings is refused.
+        std::fs::write(&settings, br#"{"modelProvider":"other"}"#).unwrap();
+        assert!(agy_home(fresh.path(), true).is_err());
+
+        // Junction at `acp/antigravity` or file in place of directory is refused.
+        let outside = tempfile::tempdir().unwrap();
+        for use_junction in [false, true] {
+            let home = tempfile::tempdir().unwrap();
+            std::fs::create_dir(home.path().join("acp")).unwrap();
+            let target = home.path().join("acp").join(ANTIGRAVITY_ID);
+            if use_junction {
+                make_junction(&target, outside.path());
+            } else {
+                std::fs::write(&target, b"not a dir").unwrap();
+            }
+            assert!(agy_home(home.path(), false).is_err());
+            assert!(!outside.path().join(ANTIGRAVITY_APP_DATA_DIR).exists());
+            if use_junction {
+                fleet_core::win_fs::remove_dir_all_no_follow(&target).unwrap();
+            }
+        }
+
+        // Junction at `settings.json` inside routed app-data dir is refused.
+        let jhome = tempfile::tempdir().unwrap();
+        let jdir = jhome
+            .path()
+            .join("acp")
+            .join("antigravity-routed")
+            .join(ANTIGRAVITY_APP_DATA_DIR);
+        std::fs::create_dir_all(&jdir).unwrap();
+        let settings_junction = jdir.join("settings.json");
+        make_junction(&settings_junction, outside.path());
+        assert!(agy_home(jhome.path(), true).is_err());
+        fleet_core::win_fs::remove_dir_all_no_follow(&settings_junction).unwrap();
+
+        // Non-UTF-8 (lone surrogate) home path is refused.
+        let invalid = fresh.path().join(std::ffi::OsString::from_wide(&[0xD800]));
+        assert_eq!(
+            agy_home(&invalid, false).unwrap_err().to_string(),
+            "the agy home is not UTF-8"
+        );
     }
 
     #[test]

@@ -968,6 +968,35 @@ async fn an_unreadable_log_refuses_every_thread_and_is_not_overwritten() {
     drop(lease);
 }
 
+/// Spawns a portable child process that waits on stdin EOF and exits cleanly
+/// with zero console window popups on Windows.
+fn spawn_wait_stdin() -> std::process::Child {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let program = std::env::var_os("SystemRoot").map_or_else(
+            || std::path::PathBuf::from(r"C:\Windows\System32\sort.exe"),
+            |root| std::path::PathBuf::from(root).join(r"System32\sort.exe"),
+        );
+        std::process::Command::new(program)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .unwrap()
+    }
+    #[cfg(not(windows))]
+    {
+        std::process::Command::new("cat")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+}
+
 #[tokio::test]
 async fn a_logged_quarantine_refuses_its_thread_while_the_old_process_exists() {
     let dir = tempfile::tempdir().unwrap();
@@ -977,12 +1006,10 @@ async fn a_logged_quarantine_refuses_its_thread_while_the_old_process_exists() {
     // that exited on its own.
     let me = std::process::id();
     let me_start = fleet_proc::process_start_time(me).unwrap();
-    let mut child = std::process::Command::new("sleep")
-        .arg("0.2")
-        .spawn()
-        .unwrap();
+    let mut child = spawn_wait_stdin();
     let gone = child.id();
     let gone_start = fleet_proc::process_start_time(gone).unwrap();
+    drop(child.stdin.take());
     child.wait().unwrap();
     std::fs::write(
         &path,
@@ -1041,11 +1068,7 @@ async fn a_restarted_pool_refuses_threads_until_the_swept_app_servers_have_exite
     // An earlier app-server: a child this test started, held on a stdin
     // pipe the test owns. It exits only when the test closes that pipe
     // (end of input, no signal), and a thread reaps it.
-    let mut child = std::process::Command::new("cat")
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
+    let mut child = spawn_wait_stdin();
     let hold = child.stdin.take().unwrap();
     let swept = (
         child.id(),
@@ -1091,11 +1114,7 @@ async fn swept_app_servers_stay_refused_across_a_second_restart_until_they_exit(
     // An earlier app-server: a child this test started, held on a stdin
     // pipe the test owns (end of input ends it; no signal), reaped by a
     // thread.
-    let mut child = std::process::Command::new("cat")
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
+    let mut child = spawn_wait_stdin();
     let hold = child.stdin.take().unwrap();
     let swept = (
         child.id(),

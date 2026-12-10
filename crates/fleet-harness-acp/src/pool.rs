@@ -975,6 +975,20 @@ mod tests {
         assert!(!router.eligible(true));
     }
 
+    fn test_program() -> String {
+        #[cfg(windows)]
+        {
+            std::env::var("SystemRoot").map_or_else(
+                |_| r"C:\Windows\System32\sort.exe".to_owned(),
+                |root| format!(r"{root}\System32\sort.exe"),
+            )
+        }
+        #[cfg(not(windows))]
+        {
+            "true".to_owned()
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn policy_growth_before_spawn_keeps_the_new_child_reusable() {
         let supervisor = Supervisor::new();
@@ -987,7 +1001,7 @@ mod tests {
                 .insert("FLEET_TEST_SYNTHETIC_LATE_REMOVAL".into());
         }));
         let agent = Arc::new(
-            AcpAgentConfig::new("synthetic", "true")
+            AcpAgentConfig::new("synthetic", test_program())
                 .max_sessions_per_process(2)
                 .with_test_request_window(1, 1024),
         );
@@ -1028,7 +1042,7 @@ mod tests {
         let names = fleet_harness::endpoint::GatewayEnvNames::default();
         pool.gateway_env().bind(&names).unwrap();
         let agent = Arc::new(
-            AcpAgentConfig::new("synthetic", "true")
+            AcpAgentConfig::new("synthetic", test_program())
                 .max_sessions_per_process(2)
                 .with_test_request_window(1, 1024),
         );
@@ -1053,7 +1067,7 @@ mod tests {
     async fn draining_placements_do_not_charge_other_keys() {
         let supervisor = Supervisor::new();
         let pool = test_pool(supervisor.clone());
-        let agent = Arc::new(AcpAgentConfig::new("synthetic", "true"));
+        let agent = Arc::new(AcpAgentConfig::new("synthetic", test_program()));
         let draining = test_connections(&pool, &agent, MAX_POOLED_CHILDREN_PER_KEY);
         for conn in &draining {
             conn.retire();
@@ -1192,7 +1206,7 @@ mod tests {
         let supervisor = Supervisor::new();
         let pool = test_pool(supervisor.clone());
         let agent = Arc::new(
-            AcpAgentConfig::new("synthetic-agent", "true")
+            AcpAgentConfig::new("synthetic-agent", test_program())
                 .max_sessions_per_process(2)
                 .with_test_request_window(1, 1024),
         );
