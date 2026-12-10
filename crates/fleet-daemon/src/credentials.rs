@@ -141,6 +141,10 @@ pub(crate) enum Liveness {
 /// `kill(pid, 0)` proves the pid absent (`ESRCH`); any other failure to read
 /// it is `Unknown`, never taken for an exit.
 pub(crate) fn os_liveness(identity: ProcessIdentity) -> Liveness {
+    #[cfg(windows)]
+    if fleet_proc::process_exists(identity.pid) == Some(false) {
+        return Liveness::Gone;
+    }
     match process_start_time(identity.pid) {
         Some(start_time) if start_time == identity.start_time => Liveness::Current,
         Some(_) => Liveness::Gone,
@@ -158,7 +162,14 @@ pub(crate) fn os_liveness(identity: ProcessIdentity) -> Liveness {
                     _ => Liveness::Unknown,
                 }
             }
-            #[cfg(not(unix))]
+            #[cfg(windows)]
+            {
+                match fleet_proc::process_exists(identity.pid) {
+                    Some(false) => Liveness::Gone,
+                    _ => Liveness::Unknown,
+                }
+            }
+            #[cfg(not(any(unix, windows)))]
             {
                 Liveness::Unknown
             }
@@ -958,13 +969,34 @@ mod tests {
         drop(stale);
     }
 
+    fn spawn_idle_child() -> std::process::Child {
+        #[cfg(unix)]
+        {
+            Command::new("sleep")
+                .arg("30")
+                .spawn()
+                .expect("spawn child process")
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt as _;
+            use std::process::Stdio;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            Command::new("ping.exe")
+                .args(["-n", "30", "127.0.0.1"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()
+                .expect("spawn child process")
+        }
+    }
+
     #[test]
     fn querying_an_exited_process_prunes_its_history() {
         let registry = Credentials::new();
-        let mut child = Command::new("sleep")
-            .arg("30")
-            .spawn()
-            .expect("spawn child process");
+        let mut child = spawn_idle_child();
         let pid = child.id();
         let identity = ProcessIdentity {
             pid,
@@ -980,6 +1012,7 @@ mod tests {
 
         child.kill().expect("kill child process");
         child.wait().expect("wait for child process");
+        drop(child);
 
         assert_eq!(registry.process_authority(identity), None);
         let inner = registry.inner.lock();
@@ -991,10 +1024,7 @@ mod tests {
     fn exited_processes_history_is_reclaimed_without_being_queried() {
         let registry = Credentials::new();
         let spawn = || {
-            let child = Command::new("sleep")
-                .arg("30")
-                .spawn()
-                .expect("spawn child process");
+            let child = spawn_idle_child();
             let pid = child.id();
             let identity = ProcessIdentity {
                 pid,
@@ -1015,12 +1045,14 @@ mod tests {
         let binding = bind(first_id);
         first.kill().expect("kill child");
         first.wait().expect("wait child");
+        drop(first);
         drop(binding);
         // Unbound first, exits later: the next harness bind reclaims it.
         let (mut second, second_id) = spawn();
         drop(bind(second_id));
         second.kill().expect("kill child");
         second.wait().expect("wait child");
+        drop(second);
         // An idle live process with no sessions keeps its floor.
         let (mut idle, idle_id) = spawn();
         drop(bind(idle_id));
@@ -1190,8 +1222,14 @@ mod tests {
     fn an_inherited_credential_is_the_person_only_for_another_home() {
         let nonce = Nonce::random();
         let inherited = SessionCredential::generate(SessionId::new());
+        #[cfg(unix)]
         let mine = Path::new("/fleet/test/home").to_path_buf();
+        #[cfg(unix)]
         let other = Path::new("/fleet/test/other-home").to_path_buf();
+        #[cfg(windows)]
+        let mine = Path::new(r"C:\fleet\test\home").to_path_buf();
+        #[cfg(windows)]
+        let other = Path::new(r"C:\fleet\test\other-home").to_path_buf();
         let check = |registry: &Credentials| registry.check(&proof(&inherited, &nonce), &nonce);
         // A test daemon an agent started for another root: its creator is its
         // person, and its own agents learn the whole chain above them.

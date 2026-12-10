@@ -251,16 +251,43 @@ pub struct WorktreeLabels {
     by_path: HashMap<PathBuf, WorktreeLabel>,
 }
 
+#[cfg(windows)]
+fn normalize_label_key(path: &Path) -> PathBuf {
+    let stripped = fleet_core::win_fs::strip_verbatim_prefix(path);
+    PathBuf::from(
+        stripped
+            .to_string_lossy()
+            .replace('/', "\\")
+            .to_ascii_lowercase(),
+    )
+}
+
 impl WorktreeLabels {
     /// Records a label for a checkout directory.
+    #[cfg_attr(
+        windows,
+        expect(
+            clippy::needless_pass_by_value,
+            reason = "non-Windows inserts the owned PathBuf without reallocating"
+        )
+    )]
     pub fn insert(&mut self, path: PathBuf, label: WorktreeLabel) {
+        #[cfg(windows)]
+        let path = normalize_label_key(&path);
         self.by_path.insert(path, label);
     }
 
     /// The label of the checkout at `path`, if the source's user gave it one.
     #[must_use]
     pub fn get(&self, path: &Path) -> Option<&WorktreeLabel> {
-        self.by_path.get(path)
+        #[cfg(windows)]
+        {
+            self.by_path.get(&normalize_label_key(path))
+        }
+        #[cfg(not(windows))]
+        {
+            self.by_path.get(path)
+        }
     }
 
     /// Folds `other` in; a label already here wins.
@@ -435,5 +462,16 @@ mod tests {
                 .to_item(ImportState::AlreadyImported, None, None, 0)
                 .selected
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_worktree_labels_normalize_verbatim_case_and_slashes() {
+        let mut labels = WorktreeLabels::default();
+        let label = WorktreeLabel::parse("feat").unwrap().unwrap();
+        labels.insert(PathBuf::from(r"\\?\C:\Dev\Repo\Worktree"), label.clone());
+
+        assert_eq!(labels.get(Path::new("c:/dev/repo/worktree")), Some(&label));
+        assert_eq!(labels.get(Path::new(r"C:\DEV\REPO\WORKTREE")), Some(&label));
     }
 }

@@ -449,6 +449,31 @@ impl GitRunner {
         mutating: bool,
         cancelled: impl Future<Output = ()>,
     ) -> Result<GitOutput, GitError> {
+        #[cfg(windows)]
+        let result = {
+            tokio::pin!(cancelled);
+            let mut attempt = 0_u32;
+            loop {
+                let res = Box::pin(self.exec_inner(&call, mutating, &mut cancelled)).await;
+                let retryable = attempt < 5 && is_retryable_win_permission_denied(mutating, &res);
+                if !retryable {
+                    break res;
+                }
+                attempt += 1;
+                let delay = Duration::from_millis(15_u64 << attempt.min(4));
+                tokio::select! {
+                    biased;
+                    () = &mut cancelled => {
+                        break Err(GitError::io(
+                            "git call cancelled",
+                            std::io::ErrorKind::Interrupted.into(),
+                        ));
+                    }
+                    () = tokio::time::sleep(delay) => {}
+                }
+            }
+        };
+        #[cfg(not(windows))]
         // Process execution is cold; keep its buffers/select state out of
         // every caller's future (notably daemon initialization).
         let result = Box::pin(self.exec_inner(&call, mutating, cancelled)).await;
@@ -887,4 +912,47 @@ async fn drive(
         stdout_capped,
         stderr,
     })
+}
+
+#[cfg(windows)]
+fn is_retryable_win_permission_denied(mutating: bool, res: &Result<GitOutput, GitError>) -> bool {
+    !mutating
+        && matches!(
+            res,
+            Err(GitError::Failed {
+                code: Some(128),
+                stderr,
+                ..
+            }) if stderr.contains("unable to access") && stderr.contains("Permission denied")
+        )
+}
+
+#[cfg(all(test, windows))]
+mod win_tests {
+    use super::*;
+
+    #[test]
+    fn windows_permission_denied_retry_only_matches_non_mutating_exit_128() {
+        let retryable: Result<GitOutput, GitError> = Err(GitError::Failed {
+            argv: "git status".to_owned(),
+            code: Some(128),
+            stderr: "fatal: unable to access 'C:/repo/.git/config': Permission denied".to_owned(),
+        });
+        assert!(is_retryable_win_permission_denied(false, &retryable));
+        assert!(!is_retryable_win_permission_denied(true, &retryable));
+
+        let wrong_code: Result<GitOutput, GitError> = Err(GitError::Failed {
+            argv: "git status".to_owned(),
+            code: Some(1),
+            stderr: "fatal: unable to access 'C:/repo/.git/config': Permission denied".to_owned(),
+        });
+        assert!(!is_retryable_win_permission_denied(false, &wrong_code));
+
+        let other_stderr: Result<GitOutput, GitError> = Err(GitError::Failed {
+            argv: "git status".to_owned(),
+            code: Some(128),
+            stderr: "fatal: not a git repository".to_owned(),
+        });
+        assert!(!is_retryable_win_permission_denied(false, &other_stderr));
+    }
 }

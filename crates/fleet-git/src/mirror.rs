@@ -86,6 +86,8 @@ async fn clone_steps(
     mirror: &Path,
 ) -> Result<CloneOutcome, GitError> {
     let p = Priority::Interactive;
+    #[cfg(windows)]
+    let mirror = &fleet_core::win_fs::strip_verbatim_prefix(mirror);
     guard
         .run(
             GitCall::new(["clone", "--bare", "--quiet", "-c"])
