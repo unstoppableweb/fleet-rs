@@ -1041,7 +1041,8 @@ impl SessionManager {
                                     .reopen_interrupted(
                                         id,
                                         at,
-                                        row.parent.is_some(),
+                                        row.parent.is_some()
+                                            && !env.is_antigravity_recovery_target(&row),
                                         (&context, origin),
                                         guard.as_ref(),
                                     )

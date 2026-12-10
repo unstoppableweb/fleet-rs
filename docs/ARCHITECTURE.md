@@ -582,7 +582,8 @@ daemon restart without a persisted counter or deleted-child records.
     ordinary admission, `max_starting` and worktree leases. It bounds
     outstanding reopens and shutdown cancels its waits. Manual mode starts
     nothing. Interrupted delegates reopen as parked rows unless they need a
-    continuation; person-stopped descendants are never selected.
+    continuation or use Antigravity; person-stopped descendants are never
+    selected.
     Startup recovery checks the Antigravity automatic-resume guard before
     reopening a session or sending a continuation. With `[antigravity]
     auto_resume = false`, it leaves the session parked and
@@ -590,10 +591,11 @@ daemon restart without a persisted counter or deleted-child records.
     An interrupted Antigravity session counts as resumed only after recovery
     opens or finds a live harness. If the driver or agent is missing, the
     agent is unavailable, or the reopen only restores a parked row, recovery
-    keeps the interruption and records the reason. This includes idle delegates
-    and roots that wait for a saved model choice. Usage-limit retries check
-    availability before recovery schedules or dispatches them. Only acceptance
-    by a live harness clears the interruption on a retry.
+    keeps the interruption and records the reason. Recovery opens the harness
+    for idle Antigravity delegates when the guard permits it. Roots that wait
+    for a saved model choice stay parked and keep the interruption. Usage-limit
+    retries check availability before recovery schedules or dispatches them.
+    Only acceptance by a live harness clears the interruption on a retry.
     Both automatic and manual restart recovery wait for the worktree index
     before reopening shutdown or crash sessions. Usage-limit requests do
     not need that wait because they do not reopen sessions.

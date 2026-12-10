@@ -2155,7 +2155,7 @@ enum AntigravityRecoveryCase<'a> {
     Unavailable(&'a str),
     Disabled,
     Unregistered,
-    IdleDelegate,
+    AutoResumeDisabled,
     RootModelChoice,
 }
 
@@ -2174,6 +2174,7 @@ async fn check_parked_antigravity_recovery(case: AntigravityRecoveryCase<'_>, re
     use fleet_harness_acp::{AcpAgentConfig, AcpDriver, AcpDriverConfig};
 
     let config = DaemonConfig {
+        antigravity_auto_resume: !matches!(case, AntigravityRecoveryCase::AutoResumeDisabled),
         limits: limits().into(),
         ..DaemonConfig::default()
     };
@@ -2411,9 +2412,79 @@ async fn unregistered_antigravity_keeps_the_delegate_interruption() {
 }
 
 #[tokio::test]
-async fn idle_antigravity_delegate_keeps_its_interruption_until_the_harness_opens() {
-    assert_parked_antigravity_recovery(AntigravityRecoveryCase::IdleDelegate, "remains parked")
+async fn idle_antigravity_delegate_stays_parked_when_auto_resume_is_disabled() {
+    let case = AntigravityRecoveryCase::AutoResumeDisabled;
+    assert_parked_antigravity_recovery(case, "auto_resume = false").await;
+}
+
+#[tokio::test]
+async fn interrupted_resume_opens_an_idle_antigravity_delegate_but_not_codex() {
+    use fleet_protocol::{request::RequestBody, response::ResponseBody};
+
+    let config = DaemonConfig::default();
+    let registry = || drivers().with(Arc::new(AsKind(FakeDriver::default(), HarnessKind::Acp)));
+    let rig = rig_with_drivers(config.clone(), registry()).await;
+    let root = rig.root(FAST).await;
+    let (_, antigravity) = rig
+        .delegate_row(
+            root.id,
+            json!({"harness": "acp", "agent": "antigravity", "prompt": FAST}),
+        )
         .await;
+    let (_, codex) = rig
+        .delegate_row(root.id, json!({"harness": "codex", "prompt": FAST}))
+        .await;
+    let sessions = [antigravity.id, codex.id];
+    for id in sessions {
+        rig.reported(root.id, id).await;
+        rig.wait_idle(id).await;
+    }
+    rig.kernel.shutdown().await;
+    drop(rig.kernel);
+
+    let restarted = fleet_daemon::test_support::open(
+        Paths::new(&rig.home),
+        config,
+        registry(),
+        Supervisor::new(),
+    )
+    .await
+    .unwrap();
+    for id in sessions {
+        let row = restarted.sessions.get(id).await.unwrap();
+        assert_eq!(row.state, SessionState::Parked);
+        assert!(!row.interrupted.unwrap().mid_turn);
+    }
+    let ResponseBody::InterruptedOutcome(outcome) = restarted
+        .handle(
+            &RequestCtx::internal(),
+            RequestBody::ResumeInterrupted {
+                sessions: sessions.to_vec(),
+                all: false,
+                continue_turns: false,
+                cause: None,
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected an interrupted resume outcome");
+    };
+    assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
+    for (id, live) in [(antigravity.id, true), (codex.id, false)] {
+        assert!(outcome.resumed.contains(&id));
+        assert_eq!(restarted.sessions.is_live(id), live);
+        assert!(
+            restarted
+                .sessions
+                .get(id)
+                .await
+                .unwrap()
+                .interrupted
+                .is_none()
+        );
+    }
+    restarted.shutdown().await;
 }
 
 #[tokio::test]
