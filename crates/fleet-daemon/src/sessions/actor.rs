@@ -4681,7 +4681,7 @@ impl Actor {
                 _ => StartOutcome::Ambiguous,
             };
             let held_unknown = held_acp && outcome == StartOutcome::Ambiguous;
-            let uncharged_unknown = !held
+            let uncharged_unknown = (!held || held_unknown)
                 && pending
                 && owner.map_or(!delegated, |owner| owner.key.reservation.is_none())
                 && matches!(dispatch, Dispatch::Turn { .. })

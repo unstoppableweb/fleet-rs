@@ -563,6 +563,34 @@ async fn checked_start_requires_current_authority() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn blocked_writer_admission_reports_launch_cancellation() {
+    let (session, mut events, mut peer) = prompt_fixture().await;
+    let (entered, release) = hold_prompt(&session, false);
+    let cancel = LaunchCancellation::new(CancellationToken::new());
+    let deadline = Instant::now() + CONFIRM_BUDGET;
+    let mut start = Box::pin(session.start_launch_turn(
+        TurnId::new(),
+        TurnInput::text("unused"),
+        None,
+        None,
+        &cancel,
+    ));
+    assert!(futures::poll!(&mut start).is_pending());
+    tokio::time::timeout(STALL, entered).await.unwrap().unwrap();
+    cancel.cancel();
+    let result = start.await;
+    assert!(
+        matches!(&result, Err(HarnessError::NotDispatched(cause)) if matches!(**cause, HarnessError::LaunchCancelled)),
+        "{result:?}"
+    );
+    assert!(Instant::now() < deadline);
+    tokio::time::advance(CONFIRM_BUDGET).await;
+    release.send(()).unwrap();
+    assert_eq!(peer.drain(&session).await, [] as [serde_json::Value; 0]);
+    assert!(events.try_recv().is_none());
+}
+
+#[tokio::test(start_paused = true)]
 async fn abandoned_checked_start_never_reaches_the_fifo() {
     let (session, mut events, mut peer) = prompt_fixture().await;
     let (entered, release) = hold_prompt(&session, false);

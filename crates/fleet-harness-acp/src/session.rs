@@ -99,7 +99,7 @@ use fleet_harness::{
     HarnessSession, LaunchCancellation, ModeEditId, ResumeMode, SessionSpec, SettingNow,
     StartupEffortCheck, TurnModelEvent, TurnModelHook,
 };
-use futures::future::BoxFuture;
+use futures::future::{BoxFuture, OptionFuture};
 use parking_lot::Mutex;
 use serde::Deserialize as _;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -1081,14 +1081,14 @@ impl CheckedPrompt {
         };
         shared.finish_prompt(shared.turns.lock(), Some(self.key), |turns, pending| {
             shared.check_open()?;
-            if Instant::now() >= pending.deadline {
-                return Err(HarnessError::Timeout("harness did not answer in time"));
-            }
             let _dispatch = pending
                 .cancel
                 .as_ref()
                 .map(LaunchCancellation::enter_dispatch)
                 .transpose()?;
+            if Instant::now() >= pending.deadline {
+                return Err(HarnessError::Timeout("harness did not answer in time"));
+            }
             let mut options = shared.options.lock();
             let modes = pending.held.as_ref().map(|_| shared.modes.lock());
             if let (Some(held), Some(modes)) = (&pending.held, &modes)
@@ -5406,9 +5406,12 @@ impl AcpSession {
             verdict,
             hook: model_hook,
         };
-        let _ = tokio::time::timeout_at(deadline, accepted).await;
-        wait.settle(HarnessError::Timeout("harness did not answer in time"))
-            .unwrap_or(Err(HarnessError::Closed))
+        let error = tokio::select! {
+            biased;
+            Some(()) = OptionFuture::from(cancel.map(|cancel| cancel.token().cancelled())) => HarnessError::LaunchCancelled,
+            _ = tokio::time::timeout_at(deadline, accepted) => HarnessError::Timeout("harness did not answer in time"),
+        };
+        wait.settle(error).unwrap_or(Err(HarnessError::Closed))
     }
 }
 
