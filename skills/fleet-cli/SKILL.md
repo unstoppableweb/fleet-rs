@@ -891,6 +891,8 @@ fleet session new --harness claude --worktree app/fix-x \
   recreated its checkout: start a new session there instead.
   `--speed normal|fast|ultrafast` selects Codex inference speed (default normal).
   In a Unix Codex session, use `apply_patch "$patch"`.
+  When the shell relies on PATH inheritance, `inherit = "none"` or a PATH filter can leave `apply_patch` unavailable.
+  A login profile that replaces PATH can also hide the command.
   If `apply_patch` is unavailable, run `"/absolute/path/to/selected/codex" --codex-run-as-apply-patch "$patch"`.
   Replace the example path with the absolute path of the Codex binary Fleet selected for the session.
   `--model`, `--effort` default to the harness's own; `fleet harnesses` lists valid values.
