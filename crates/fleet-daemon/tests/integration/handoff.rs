@@ -1978,6 +1978,7 @@ async fn open_kernel(
 
 fn create_req(cwd: &Path) -> CreateSession {
     CreateSession {
+        labels: fleet_core::session_labels::SessionLabels::default(),
         speed: None,
         mcp_servers: None,
         harness: FAKE,

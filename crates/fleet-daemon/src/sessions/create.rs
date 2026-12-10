@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use compact_str::CompactString;
-use fleet_core::event::{ContentBlock, Item, Provenance, TurnInput};
+use fleet_core::event::{ContentBlock, Provenance, TurnInput};
 use fleet_core::model::{
     HarnessKind, HarnessRef, NativeRef, PermissionMode, Session, SessionState,
 };
@@ -619,6 +619,7 @@ impl Env {
             mut endpoint,
             mut no_endpoint,
             title,
+            labels,
             initial_prompt,
             plugins,
             mcp_servers,
@@ -1066,6 +1067,7 @@ impl Env {
                 permission_mode: permission_mode.unwrap_or(PermissionMode::Ask),
                 endpoint: endpoint_id,
                 title,
+                labels,
                 state: SessionState::Starting,
                 native: NativeRef::default(),
                 created_at: now,
@@ -1178,13 +1180,7 @@ impl Env {
                     },
                 ))
             } else {
-                WriteCmd::Batch(vec![
-                    WriteCmd::UpsertSession(session.clone()),
-                    WriteCmd::UpsertItem {
-                        session: id,
-                        item: Item::session_created(id, session.created_at),
-                    },
-                ])
+                WriteCmd::create_session(session.clone())
             };
             let fork_owner = fork.as_ref().map(|source| source.harness.clone());
             let (resume, resume_mode, fork_history) = match fork {

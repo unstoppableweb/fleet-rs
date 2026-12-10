@@ -577,6 +577,7 @@ pub(crate) struct SessionView {
     pub dispatch_unconfirmed: Option<fleet_core::TurnId>,
     pub id: String,
     pub title: String,
+    pub labels: fleet_core::session_labels::SessionLabels,
     pub state: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub turn: Option<String>,
@@ -815,6 +816,7 @@ impl From<Session> for SessionView {
             dispatch_unconfirmed: None,
             id: s.id.to_string(),
             title: clip(&s.title, 160),
+            labels: s.labels,
             state: session_state(&s.state),
             turn,
             reason,
@@ -1163,6 +1165,10 @@ impl ItemView {
             ItemBody::SessionCreated { at } => {
                 view.kind = "session_created";
                 view.text = Some(format!("Session created · {}", at.as_millis()));
+            }
+            ItemBody::SessionLabels { at, .. } => {
+                view.kind = "session_labels";
+                view.text = Some(format!("Session labels changed · {}", at.as_millis()));
             }
             ItemBody::SessionState { at, state, .. } => {
                 view.kind = "session_state";

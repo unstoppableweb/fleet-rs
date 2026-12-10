@@ -505,8 +505,7 @@ An older daemon refuses either new option (exit 5); restart fleetd to upgrade.
 All send options also work with `--attach` and `--json`.
 Claude and ACP sessions read the image bytes that Fleet checked.
 A Codex session gets an image by file path, so an image that is swapped after the check can be read.
-A conditional send that needs a plugin/model restart refuses with `Conflict`
-instead of changing its own predicate by parking; resume/restart explicitly first.
+When a pending plugin, model, or effort change requires a restart, Fleet parks and resumes the idle session before sending. A send that matched `idle` keeps that match across the park it starts.
 
 If a fork holds the source, an interactive person's send can reserve the next
 send. A priority conflict exits `1` without sending anything. In text, stderr
@@ -1475,6 +1474,7 @@ fleet harnesses set claude --setting-sources default         # forget the choice
   `project_plugins`); an unknown `kind` is a newer daemon's, ignore it.
 - `fleet session list --json` is the cheap way to poll state. Do not poll in a tight loop;
   prefer `--wait` or `fleet watch`.
+- Session JSON includes `labels`. The map is `{}` when the session has no labels.
 
 ## Delegation (agents starting agents)
 

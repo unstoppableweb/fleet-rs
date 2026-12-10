@@ -599,6 +599,7 @@ async fn rig_with_drivers(config: DaemonConfig, drivers: DriverRegistry) -> Rig 
 
 fn create(agent: &str, worktree: WorktreeId) -> CreateSession {
     CreateSession {
+        labels: fleet_core::session_labels::SessionLabels::default(),
         speed: None,
         mcp_servers: None,
         harness: HarnessRef {

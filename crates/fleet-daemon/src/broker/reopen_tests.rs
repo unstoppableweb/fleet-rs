@@ -2227,6 +2227,7 @@ impl Rig {
         permission_mode: Option<fleet_core::model::PermissionMode>,
     ) -> SessionId {
         let req = CreateSession {
+            labels: fleet_core::session_labels::SessionLabels::default(),
             speed: None,
             mcp_servers: None,
             harness: HarnessRef {
@@ -8366,6 +8367,80 @@ async fn cutover_first_person_send_to_a_parked_waiter_reopens_and_dispatches_onc
 }
 
 #[tokio::test]
+async fn cutover_person_send_restarts_an_idle_waiter_and_dispatches_once() {
+    use fleet_protocol::{
+        RequestBody, ResponseBody,
+        request::{SendOptions, SendTurnIfBusy},
+    };
+
+    Box::pin(tokio::time::timeout(WAIT, async {
+        for steer in [false, true] {
+            let rig = Rig::new().await;
+            enable_cutover(&rig).await;
+            let root = rig.root().await;
+            rig.probe.close_refusal.get_or_init(Arc::default);
+            let receiver = rig
+                .delegate(root, "fake:chunks=1,steer=1,dispatch_gate=1", "!wait")
+                .await;
+            let _child = rig.long_delegate(receiver).await;
+            rig.end_person_send_wait(receiver).await;
+            rig.kernel
+                .sessions
+                .update_settings(
+                    receiver,
+                    fleet_core::Change::Set("fake-deep".into()),
+                    fleet_core::Change::Keep,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+
+            let (transport, mut attempts) = tokio::sync::mpsc::unbounded_channel();
+            *rig.probe.dispatch.lock() = Some(transport);
+            let ctx = RequestCtx::internal();
+            let sending = rig.kernel.handle(
+                &ctx,
+                RequestBody::SendTurn {
+                    session: receiver,
+                    input: TurnInput::text("first input after restart"),
+                    options: SendOptions {
+                        steer,
+                        ..SendOptions::default()
+                    },
+                    if_busy: SendTurnIfBusy::Queue,
+                    source_label: None,
+                },
+            );
+            tokio::pin!(sending);
+            let attempt = tokio::select! {
+                reply = &mut sending => panic!("no dispatch on the new harness: {reply:?}"),
+                attempt = attempts.recv() => attempt.unwrap(),
+            };
+            attempt.reply.send(Ok(())).unwrap();
+            let ResponseBody::TurnStarted { turn } = sending.await.unwrap() else {
+                panic!("the waiting delegate must start");
+            };
+            assert_eq!(turn, attempt.turn);
+            rig.turn_ended(receiver, turn).await;
+            rig.actor_idle(receiver).await;
+            assert!(attempts.try_recv().is_err());
+            assert_eq!(
+                rig.user_texts(receiver)
+                    .await
+                    .iter()
+                    .filter(|text| *text == "first input after restart")
+                    .count(),
+                1
+            );
+            rig.kernel.shutdown().await;
+        }
+    }))
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn cutover_unkeyed_person_send_never_queues_but_uses_a_free_slot() {
     use fleet_protocol::{ErrorCode, RequestBody, ResponseBody, request::SendOptions};
 
@@ -12576,6 +12651,7 @@ async fn a_start_that_finds_every_starting_slot_taken_is_told_so() {
     let mut ctx = RequestCtx::internal();
     ctx.meta.deadline_ms = Some(600);
     let req = CreateSession {
+        labels: fleet_core::session_labels::SessionLabels::default(),
         speed: None,
         mcp_servers: None,
         harness: HarnessRef {
@@ -15289,8 +15365,10 @@ async fn parent_reopen_does_not_restore_a_cancelled_delegate_retry() {
     let parent = rig.root().await;
     let child = retry_delegate(&rig, parent, &mut attempts, "!fail-retry 503", 0).await;
     assert_retry_wait(&rig, parent, child).await;
+    let (_reached, settle) = rig.inner().persist.before_settle.arm(child);
     retry_parent_stopped(&rig, parent).await;
     retry_parent_reopened(&rig, parent).await;
+    settle.send(()).unwrap();
     advance_retry_step(1, child).await;
     let retry_dispatch_count = tokio::select! {
         () = wait_for_retry_settlement(&rig, parent, child) => 0,

@@ -647,7 +647,7 @@ impl Default for PluginsConfig {
     fn default() -> Self {
         Self {
             gc_interval: Duration::from_mins(10),
-            gc_min_age: Duration::from_hours(1),
+            gc_min_age: Duration::from_hours(24),
         }
     }
 }

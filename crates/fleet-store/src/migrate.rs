@@ -125,6 +125,9 @@ pub(crate) const STEPS: &[Step] = &[
     Step {
         sql: include_str!("migrations/0032_pins.sql"),
     },
+    Step {
+        sql: include_str!("migrations/0033_session_labels.sql"),
+    },
     Step { sql: "" },
 ];
 
@@ -738,11 +741,11 @@ mod tests {
         let path = dir.path().join("fleet.db");
         let config = crate::StoreConfig::default();
         drop(crate::Store::open_with_steps(&path, &config, STEPS).unwrap());
-        let opened = crate::Store::open_with_steps(&path, &config, &STEPS[..32]);
+        let opened = crate::Store::open_with_steps(&path, &config, &STEPS[..33]);
         assert!(matches!(opened, Err(StoreError::SchemaTooNew { .. })));
         assert!(matches!(
             opened,
-            Err(StoreError::SchemaTooNew { found, supported: 32 }) if found == SCHEMA_VERSION
+            Err(StoreError::SchemaTooNew { found, supported: 33 }) if found == SCHEMA_VERSION
         ));
         let conn = Connection::open(&path).unwrap();
         assert_eq!(user_version(&conn).unwrap(), SCHEMA_VERSION);
@@ -754,11 +757,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("fleet.db");
         let config = crate::StoreConfig::default();
-        let compatible = &STEPS[..32];
+        let compatible = &STEPS[..33];
         drop(crate::Store::open_with_steps(&path, &config, compatible).unwrap());
         let opened = crate::Store::open_with_steps(&path, &config, compatible);
         assert!(opened.is_ok());
-        assert_eq!(opened.unwrap().read_blocking(user_version).unwrap(), 32);
+        assert_eq!(opened.unwrap().read_blocking(user_version).unwrap(), 33);
     }
 
     #[test]

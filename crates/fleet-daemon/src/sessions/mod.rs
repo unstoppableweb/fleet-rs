@@ -1024,6 +1024,7 @@ impl SessionManager {
                     wait_until: Some(tokio::time::Instant::now() + SCHEDULED_RACE_WAIT),
                     scheduled: true,
                     explicit: false,
+                    restarted_idle: false,
                     interactive_person: false,
                     hand_off: false,
                     handoff_deferred: false,
@@ -1569,19 +1570,19 @@ impl SessionManager {
         let deadline = start + limit;
         let close = async {
             match mode {
-                fleet_harness::CloseMode::Park => {
-                    self.env
-                        .close_session(
-                            id,
-                            mode,
-                            actor::ClosePolicy::RequestPark(ctx.caller.open_origin()),
-                            false,
-                            None,
-                            admission,
-                            None,
-                        )
-                        .await
-                }
+                fleet_harness::CloseMode::Park => self
+                    .env
+                    .close_session(
+                        id,
+                        mode,
+                        actor::ClosePolicy::RequestPark(ctx.caller.open_origin()),
+                        false,
+                        None,
+                        admission,
+                        None,
+                    )
+                    .await
+                    .map(drop),
                 fleet_harness::CloseMode::Stop => match scope {
                     StopScope::Session => self.env.stop_with_admission(id, admission).await,
                     StopScope::Tree => self.env.stop_tree(id).await,

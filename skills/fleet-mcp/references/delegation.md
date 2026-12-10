@@ -10,6 +10,7 @@ Use the bare name in the tool call.
 The connection supplies the caller's identity. Delegation actions affect only the
 caller's delegates and descendants. Discovery, peer messages and usage reads use
 the scopes below.
+Session rows include the `labels` map. The map is `{}` when the session has no labels.
 
 | Tool | Use it to |
 |---|---|
