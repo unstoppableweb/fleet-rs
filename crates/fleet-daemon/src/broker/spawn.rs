@@ -1497,7 +1497,8 @@ impl Inner {
         let expected = retry
             .as_ref()
             .map(|retry| (retry.id, Some(&retry.cancel)))
-            .or(requeued.map(|(wait, _)| (wait, None)));
+            .or(requeued.and_then(|(wait, _)| wait.map(|wait| (wait, None))));
+        let rebased = matches!(requeued, Some((None, _)));
         let mut conflicts = 0;
         let mut retry_deadline = None;
         let sent = loop {
@@ -1511,8 +1512,15 @@ impl Inner {
                     return;
                 }
             }
-            if requeued.is_some_and(|(_, deadline)| tokio::time::Instant::now() >= deadline) {
-                undo(&mut self.state.lock());
+            if let Some((_, deadline)) = requeued
+                && tokio::time::Instant::now() >= deadline
+            {
+                self.report_unsent_followups(authority.as_ref());
+                if rebased {
+                    self.resume_retry_expired(attempt, deadline);
+                } else {
+                    undo(&mut self.state.lock());
+                }
                 return;
             }
             if retry_deadline.is_some_and(|deadline| self.resume_retry_expired(attempt, deadline)) {
@@ -1571,6 +1579,11 @@ impl Inner {
                         retry.cancel.cancel();
                     } else if requeued.is_none() {
                         break Err(error);
+                    } else {
+                        self.report_unsent_followups(authority.as_ref());
+                        if rebased {
+                            break Err(error);
+                        }
                     }
                     undo(&mut self.state.lock());
                     return;
@@ -1614,8 +1627,12 @@ impl Inner {
                 || continuation.as_ref().is_some_and(|wake| {
                     wake.waiting.wait.get_version() == Some(uuid::Version::Custom)
                 });
-            if retry_wait && !e.not_sent {
+            if (retry_wait || rebased) && !e.not_sent {
                 return;
+            }
+            if rebased {
+                self.report_unsent_followups(authority.as_ref());
+                break Err(e);
             }
             let deadline = retry_deadline
                 .unwrap_or_else(|| tokio::time::Instant::now() + RESUME_REOPEN_BUDGET);
@@ -1630,11 +1647,14 @@ impl Inner {
                     retry.cancel.cancel();
                 }
                 let mut st = self.state.lock();
+                let caps = Caps::of(&self.limits());
                 if expected.is_none()
                     && restart.is_none()
                     && (e.acp_admission_deferred || e.code == ErrorCode::Conflict)
                     && let Some(claim) = continuation
                     && let Some(run) = st.runs.get(&child).filter(|run| attempt.can_send(run))
+                    && !st.queue_full(run.rec.root, caps.queue, false)
+                    && st.bytes_fit(text.len(), caps.budget)
                 {
                     let root = run.rec.root;
                     st.push_job(
@@ -1642,7 +1662,7 @@ impl Inner {
                         Job::Resume(Box::new(ResumeJob {
                             retry: None,
                             restart: None,
-                            requeued: Some((claim.waiting.wait, deadline)),
+                            requeued: Some((Some(claim.waiting.wait), deadline)),
                             child,
                             from,
                             text,
@@ -1650,6 +1670,8 @@ impl Inner {
                         })),
                         false,
                     );
+                } else {
+                    self.report_unsent_followups(authority.as_ref());
                 }
                 undo(&mut st);
                 return;

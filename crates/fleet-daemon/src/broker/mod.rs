@@ -643,12 +643,16 @@ impl SessionHooks for Hooks {
         session: SessionId,
         turn: TurnId,
         owner: fleet_store::broker_delivery::InputOwner,
+        person: bool,
     ) {
         if let Some(inner) = self.0.upgrade()
             && let Some(run) = inner.state.lock().runs.get_mut(&session)
             && run.matches_owner(owner)
         {
             run.owned_wait = None;
+            if person {
+                run.retries = 0;
+            }
             run.submit_turn(turn, None);
         }
     }
@@ -731,6 +735,15 @@ impl SessionHooks for Hooks {
             st.remove_retry(root, session, wait);
             inner.reconcile_retry(session);
             inner.publish_waits(&mut st);
+        }
+    }
+
+    fn session_hidden(&self, session: SessionId) {
+        if let Some(inner) = self.0.upgrade() {
+            let mut st = inner.state.lock();
+            if st.kids_of(session) > 0 {
+                inner.cancel_child_retries(&mut st, session);
+            }
         }
     }
 

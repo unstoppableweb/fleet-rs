@@ -535,6 +535,28 @@ impl Inner {
         Ok(out)
     }
 
+    pub(super) fn report_unsent_followups(
+        &self,
+        authority: Option<&crate::reach::QueuedAuthority>,
+    ) {
+        let Some(authority) = authority.filter(|authority| !authority.followups.is_empty()) else {
+            return;
+        };
+        let batch = WriteCmd::Batch(
+            authority
+                .followups
+                .iter()
+                .map(|id| WriteCmd::BrokerDelivery(Box::new(Write::FailHeldFollowup(*id))))
+                .collect(),
+        );
+        let store = self.deps.store.clone();
+        tokio::spawn(async move {
+            if let Err(error) = store.write(batch).await {
+                tracing::warn!(%error, "Could not record the unsent follow-up.");
+            }
+        });
+    }
+
     async fn discard_held_followup(&self, id: Option<uuid::Uuid>) -> Result<(), ToolError> {
         if let Some(id) = id {
             self.deps

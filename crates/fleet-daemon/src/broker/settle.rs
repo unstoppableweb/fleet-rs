@@ -628,6 +628,11 @@ impl Inner {
                 }
                 () = tokio::time::sleep_until(deadline) => {}
             }
+            let parent_visible = inner
+                .sessions
+                .get(parent)
+                .await
+                .is_ok_and(|row| !row.hidden);
             let launched = {
                 let mut st = inner.state.lock();
                 if inner.closing()
@@ -647,6 +652,8 @@ impl Inner {
                 let limits = inner.limits();
                 let caps = Caps::of(&limits);
                 if retry.cancel.is_cancelled()
+                    || !parent_visible
+                    || st.away.get(&parent) == Some(&Away::Stopped)
                     || st.retry_blocked(root, child)
                     || st.queue_full(root, caps.queue, false)
                     || !st.bytes_fit(RETRY_TEXT.len(), caps.budget)
@@ -1075,6 +1082,23 @@ impl Inner {
         }
     }
 
+    pub(super) fn cancel_child_retries(self: &Arc<Self>, st: &mut State, parent: SessionId) {
+        let retries: Vec<_> = st
+            .runs
+            .values_mut()
+            .filter(|run| run.rec.parent == parent)
+            .filter_map(|run| {
+                let wait = run.cancel_retry()?;
+                Some((run.rec.root, run.rec.child, wait))
+            })
+            .collect();
+        for (root, child, wait) in retries {
+            st.remove_retry(root, child, wait);
+            self.reconcile_retry(child);
+        }
+        self.publish_waits(st);
+    }
+
     /// Apply session-end changes that must precede a reopen.
     pub(super) fn left(self: &Arc<Self>, ev: &SessionEnd, shutting_down: bool) -> EndScope {
         if let Some(life) = ev.writer_life.filter(|_| ev.state == SessionState::Parked) {
@@ -1117,20 +1141,7 @@ impl Inner {
         st.drop_batch(ev.session);
         if st.kids_of(ev.session) > 0 {
             st.away.insert(ev.session, Away::Stopped);
-            let retries: Vec<_> = st
-                .runs
-                .values_mut()
-                .filter(|run| run.rec.parent == ev.session)
-                .filter_map(|run| {
-                    let wait = run.cancel_retry()?;
-                    Some((run.rec.root, run.rec.child, wait))
-                })
-                .collect();
-            for (root, child, wait) in retries {
-                st.remove_retry(root, child, wait);
-                self.reconcile_retry(child);
-            }
-            self.publish_waits(&mut st);
+            self.cancel_child_retries(&mut st, ev.session);
         }
         if had {
             self.interest_changed(&st, ev.session);
@@ -1613,8 +1624,7 @@ impl Inner {
         match st.away.get(&generation.parent) {
             Some(Away::Stopped) => st.runs.get(&generation.child).and_then(|run| {
                 (GenerationId::from(&run.rec) == generation
-                    && run.queued_followup.is_some()
-                    && status.is_none_or(|status| Self::can_follow(run, status)))
+                    && Self::continues(st, run, status.unwrap_or(DelegationStatus::Completed)))
                 .then_some(Hold::ForPerson)
             }),
             Some(Away::Reopening(_)) => Some(Hold::UntilOpen),
@@ -1768,7 +1778,7 @@ impl Inner {
         let mut record = run.rec.clone();
         let now = self.deps.clock.now();
         let parent = record.parent;
-        let continues = run.queued_followup.is_some() && Self::can_follow(run, outcome.status);
+        let continues = Self::continues(st, run, outcome.status);
         // A silent settlement (the parent stopped it) still wakes a parent
         // waiting for its delegates when it was the last: nothing else would
         // ever end that parent's run. Not a tree stop's: that parent is going
@@ -1802,6 +1812,12 @@ impl Inner {
             || (status == DelegationStatus::Stopped && run.resume_after_stop)
     }
 
+    fn continues(st: &State, run: &super::state::Run, status: DelegationStatus) -> bool {
+        (run.queued_followup.is_some() && Self::can_follow(run, status))
+            || (status == DelegationStatus::Completed
+                && st.requeued_position(run.rec.root, run.rec.child).is_some())
+    }
+
     /// Counts active children after applying the exact settlements in this batch.
     /// A store load can see a committed report before the live run leaves the count.
     pub(super) fn kids_after_reports(
@@ -1813,7 +1829,7 @@ impl Inner {
             let ends = st.runs.get(&entry.child).is_some_and(|run| {
                 run.rec.parent == parent
                     && run.rec.generation == entry.generation
-                    && !(run.queued_followup.is_some() && Self::can_follow(run, entry.status))
+                    && !Self::continues(st, run, entry.status)
             });
             kids.saturating_sub(u32::from(ends))
         })
@@ -1842,7 +1858,16 @@ impl Inner {
         let followup = st
             .take_followup(child)
             .filter(|_| can_follow && !matches!(durability, SettlementState::Quarantined));
-        let continues = followup.is_some();
+        let requeued = st.take_requeued(root, child).filter(|job| {
+            if status == DelegationStatus::Completed
+                && !matches!(durability, SettlementState::Quarantined)
+            {
+                return true;
+            }
+            self.report_unsent_followups(job.authority.as_ref());
+            false
+        });
+        let continues = followup.is_some() || requeued.is_some();
         st.waiting.remove(&child);
         st.release_slot(child);
         st.intents.remove(&child);
@@ -1881,7 +1906,7 @@ impl Inner {
             );
             self.interest_changed(st, parent);
         }
-        if let Some((from, text, authority)) = followup {
+        if continues {
             if let Some(run) = st.runs.get_mut(&child) {
                 run.rec = record.clone();
                 run.rec.generation += 1;
@@ -1902,7 +1927,13 @@ impl Inner {
                 run.retries = 0;
             }
             st.bind_notice_generation(child, generation + 1);
-            st.enqueue_resume(root, child, from, text, true, authority);
+            if let Some((from, text, authority)) = followup {
+                st.enqueue_resume(root, child, from, text, true, authority);
+            }
+            if let Some(mut job) = requeued {
+                job.requeued = job.requeued.map(|(_, deadline)| (None, deadline));
+                st.push_job(root, Job::Resume(job), true);
+            }
         } else {
             st.runs.remove(&child);
             st.settlement_epoch += 1;

@@ -372,6 +372,7 @@ pub trait SessionHooks: Send + Sync + 'static {
         _session: SessionId,
         _turn: fleet_core::TurnId,
         _owner: fleet_store::broker_delivery::InputOwner,
+        _person: bool,
     ) {
     }
 
@@ -391,6 +392,8 @@ pub trait SessionHooks: Send + Sync + 'static {
     fn turn_ended(&self, event: TurnEnd);
 
     fn cancel_delegate_retry(&self, _session: SessionId, _turn: TurnId) {}
+
+    fn session_hidden(&self, _session: SessionId) {}
 
     /// A session ended.
     fn session_ended(&self, event: SessionEnd);

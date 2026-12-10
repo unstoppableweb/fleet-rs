@@ -195,7 +195,7 @@ pub(crate) struct RestartContinuation {
 
 pub(crate) struct ResumeJob {
     pub(super) retry: Option<RetryWait>,
-    pub(super) requeued: Option<(Uuid, tokio::time::Instant)>,
+    pub(super) requeued: Option<(Option<Uuid>, tokio::time::Instant)>,
     pub(crate) restart: Option<RestartContinuation>,
     pub(crate) child: SessionId,
     /// Who sent it (the follow-up's author).
@@ -1671,8 +1671,11 @@ impl State {
                 .iter()
                 .position(|job| {
                     !self.uncharged_turns.contains_key(&job.owner())
+                        && !matches!(job, Job::Resume(job) if job.retry.as_ref().is_some_and(|retry|
+                            self.runs.get(&job.child).and_then(|run| run.retry_wait.as_ref())
+                                .is_some_and(|wait| wait.id == retry.id && wait.reopening)))
                         && !matches!(job, Job::Resume(job) if job.requeued.is_some()
-                            && self.runs.get(&job.child).is_some_and(|run| run.reservation.is_some()))
+                            && self.runs.get(&job.child).is_some_and(|run| run.reservation.is_some() || run.settlement_pending))
                 })
             else {
                 break;
@@ -1853,6 +1856,25 @@ impl State {
                 Job::Spawn(spawn) if spawn.child == child => Some(&mut spawn.plan),
                 _ => None,
             })
+    }
+
+    pub(super) fn requeued_position(&self, root: SessionId, child: SessionId) -> Option<usize> {
+        self.trees.get(&root)?.queue.iter().position(
+            |job| matches!(job, Job::Resume(job) if job.child == child && job.requeued.is_some()),
+        )
+    }
+
+    pub(super) fn take_requeued(
+        &mut self,
+        root: SessionId,
+        child: SessionId,
+    ) -> Option<Box<ResumeJob>> {
+        let position = self.requeued_position(root, child)?;
+        let Job::Resume(job) = self.trees.get_mut(&root)?.queue.remove(position)? else {
+            unreachable!()
+        };
+        self.queued_bytes = self.queued_bytes.saturating_sub(job.text.len());
+        Some(job)
     }
 
     /// Removes and returns the queued job of `owner`, if any.

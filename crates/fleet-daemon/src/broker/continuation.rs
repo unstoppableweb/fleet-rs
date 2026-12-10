@@ -77,20 +77,29 @@ impl Drop for WriterReopen {
 }
 
 fn retry_reopened(broker: &Weak<Inner>, session: SessionId, wait: Option<Uuid>) {
-    if let Some(inner) = broker.upgrade()
-        && let Some(retry) = inner
-            .state
-            .lock()
-            .runs
-            .get_mut(&session)
-            .and_then(|run| run.retry_wait.as_mut())
-            .filter(|retry| Some(retry.id) == wait)
-    {
-        retry.reopening = false;
-        if retry.cancel.is_cancelled() {
-            inner.reconcile_retry(session);
-        }
+    let Some(inner) = broker.upgrade() else {
+        return;
+    };
+    let mut state = inner.state.lock();
+    let Some(run) = state.runs.get_mut(&session) else {
+        return;
+    };
+    let Some(retry) = run
+        .retry_wait
+        .as_mut()
+        .filter(|retry| Some(retry.id) == wait)
+    else {
+        return;
+    };
+    retry.reopening = false;
+    if retry.cancel.is_cancelled() {
+        inner.reconcile_retry(session);
     }
+    let root = run.rec.root;
+    let launched = inner.pump(&mut state, root, inner.limits().tree_concurrency_cap());
+    inner.publish_waits(&mut state);
+    drop(state);
+    inner.launch(launched);
 }
 
 async fn abort_reopen(store: &Store, session: SessionId, begun: OwnerSnapshot) -> bool {
@@ -138,7 +147,7 @@ impl Inner {
                         .as_mut()
                         .filter(|retry| Some(retry.id) == expected.wait)
                 {
-                    if run.settling || retry.reopening {
+                    if run.settling || retry.reopening || run.reservation.is_some() {
                         return Err(stale());
                     }
                     retry.reopening = true;

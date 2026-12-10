@@ -149,9 +149,9 @@ delivery is not retried. Inspection does not accept a report or change its wake.
 Rows in the other views carry `status`
 (`queued`, `running`, `completed`, `failed`, `stopped`), `phase` (`queued`, `starting`,
 `running`, `idle`), `generation`, `depth`, `result_available`, `notified`, and, once the
-session exists, `harness`, `model` and `reasoning_effort` (absent = the agent's default). Status `running` with
-phase `idle` means the delegate is waiting on delegates of its own or reported
-background work. An optional `notice_overdue` diagnostic is on the receiving
+session exists, `harness`, `model` and `reasoning_effort` (absent = the agent's default).
+Status `running` with phase `idle` means the delegate waits for its own delegates,
+reported background work, or a retry. An optional `notice_overdue` diagnostic is on the receiving
 delegate's row: that delegate is still owed a completion notice from one of its
 own children. The receiving delegate can read the child's result with
 `fleet_delegate_output`. This does not mark the report read or change the

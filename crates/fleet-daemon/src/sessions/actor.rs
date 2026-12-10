@@ -3335,7 +3335,12 @@ impl Actor {
             Err(if continuation || scheduled {
                 ServiceError::from(error).not_sent().into()
             } else {
-                CallError::from(error)
+                match CallError::from(error) {
+                    CallError::Rejected(error) if additions.dispatch_fence.is_some() => {
+                        error.not_sent().into()
+                    }
+                    other => other,
+                }
             })
         } else {
             // Check the resolved caller input before broker notices and mail
@@ -3649,7 +3654,12 @@ impl Actor {
         self.live
             .handle
             .preflight_turn(&first.preflight_input)
-            .map_err(CallError::from)?;
+            .map_err(|error| match CallError::from(error) {
+                CallError::Rejected(error) if first.dispatch_fence.is_some() => {
+                    CallError::Rejected(error.not_sent())
+                }
+                other => other,
+            })?;
         #[cfg(test)]
         if self.env.reopen_first_turn.take(self.id) {
             return Err(StartFailed {
@@ -4546,7 +4556,12 @@ impl Actor {
             if let Some(owner) = owner.filter(|owner| owner.key.reservation.is_some())
                 && let Some(hooks) = self.env.hooks()
             {
-                hooks.owned_turn_submitting(self.id, turn, owner.key);
+                hooks.owned_turn_submitting(
+                    self.id,
+                    turn,
+                    owner.key,
+                    provenance == Provenance::Human,
+                );
             }
             match self.claim_owned_submission(turn).await {
                 Ok(()) => {}

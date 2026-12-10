@@ -9184,7 +9184,7 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     descendants of a tree stop `ancestor_stopped`; a client's plain stop
     `stopped`; an interrupted turn `interrupted`; work left running by a
     previous daemon, or a delegate cut off by the shutdown, `daemon_restarted`
-    (status `stopped`, never `completed` or `failed`); a child that could not
+    (status `stopped` for interrupted turns); a child that could not
     start `launch_failed: …`. The stopper's own parent is not sent a notice,
     unless it is a delegate waiting for its delegates (its turn over) and this
     was its last one: nothing else would ever wake it to end its run, so it
@@ -9197,16 +9197,17 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     a delegate that settles while the notice is sent is still counted. A zero
     count describes active work, not reports outside the batch.
   - *Daemon restarts.* A shutdown parks the delegate (resumable) and leaves its
-    delegation `running`; the next start settles it `stopped` /
-    `daemon_restarted` with `notified: false` (a crash lands in the same
-    place). The parent's next turn is prefixed with a notice that says so
+    delegation `running`. Recovery reports an interrupted turn as `stopped`
+    with reason `daemon_restarted` and `notified: false`. A crash uses the same
+    recovery. The parent's next turn is prefixed with a notice that says so
     ("The daemon restarted; N delegates were interrupted before they
     finished", or "N delegates reported (K interrupted because the daemon
     restarted)" when mixed) and that the delegate's session is kept: a
     `fleet_delegate_message` starts its next generation on the same
     conversation. A delegate that had to be stopped at shutdown (it could not
     resume) settles with the same reason. Before it closes the store, shutdown
-    drains queued session hooks and commits their settlements.
+    drains queued session hooks and commits their settlements. When recovery
+    settles a retry wait, it reports `failed` with reason `daemon_restarted`.
   - *Slot reservation identity.* A reservation ID names one grant of an
     existing tree slot. It does not name a child, generation, or turn.
 
