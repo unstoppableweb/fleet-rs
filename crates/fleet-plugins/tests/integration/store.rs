@@ -38,6 +38,26 @@ fn plugin(name: &str, extra: &[(&str, &str)]) -> FileMap {
     m
 }
 
+fn set_dir_modified(path: &Path, time: std::time::SystemTime) {
+    #[cfg(not(windows))]
+    {
+        fs::File::open(path).unwrap().set_modified(time).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+        fs::OpenOptions::new()
+            .access_mode(FILE_WRITE_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+    }
+}
+
 fn open() -> (tempfile::TempDir, PluginStore) {
     let dir = tempfile::tempdir().unwrap();
     let store = PluginStore::open(dir.path().join("plugins")).unwrap();
@@ -203,6 +223,31 @@ fn ingest_dir_rejects_symlinks_and_oversize() {
             Err(StoreError::FileMap(_))
         ));
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        use std::process::{Command, Stdio};
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let outside = g.path().join("outside-target");
+        fs::create_dir(&outside).unwrap();
+        let leak = src.join("leak");
+        let status = Command::new("cmd.exe")
+            .args(["/C", "mklink", "/J"])
+            .arg(&leak)
+            .arg(&outside)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mklink /J failed");
+        assert!(matches!(
+            store.ingest_dir(&src),
+            Err(StoreError::FileMap(_))
+        ));
+        fs::remove_dir(&leak).unwrap();
+    }
     assert!(
         store.list().unwrap().is_empty(),
         "failed ingests publish nothing"
@@ -299,10 +344,7 @@ fn stale_staging_directories_are_invisible_and_swept() {
     assert_eq!(report.swept_tmp, 0);
     // Once it is abandoned for hours it goes.
     let two_hours_ago = std::time::SystemTime::now() - Duration::from_hours(2);
-    fs::File::open(&stale)
-        .unwrap()
-        .set_modified(two_hours_ago)
-        .unwrap();
+    set_dir_modified(&stale, two_hours_ago);
     let report = store.gc(Duration::ZERO).unwrap();
     assert!(!stale.exists() && live.exists());
     assert_eq!(report.swept_tmp, 1);
@@ -322,6 +364,17 @@ fn verify_detects_tampering() {
             fs::Permissions::from_mode(0o644),
         )
         .unwrap();
+    }
+    #[cfg(windows)]
+    {
+        let target = root.join("skills/s/SKILL.md");
+        let mut perms = fs::metadata(&target).unwrap().permissions();
+        #[expect(
+            clippy::permissions_set_readonly_false,
+            reason = "Windows-only test clearing read-only attribute to simulate tampering"
+        )]
+        perms.set_readonly(false);
+        fs::set_permissions(&target, perms).unwrap();
     }
     fs::write(root.join("skills/s/SKILL.md"), "evil").unwrap();
     assert!(matches!(store.verify(&r), Err(StoreError::Corrupt { .. })));
@@ -481,10 +534,7 @@ fn using_a_root_again_protects_it_from_gc() {
     let files = plugin("a", &[]);
     let r = store.ingest_map(&files).unwrap();
     let long_ago = std::time::SystemTime::now() - Duration::from_hours(48);
-    fs::File::open(store.root_path(&r))
-        .unwrap()
-        .set_modified(long_ago)
-        .unwrap();
+    set_dir_modified(&store.root_path(&r), long_ago);
     // A dedupe hit counts as a use ...
     store.ingest_map(&files).unwrap();
     assert!(
@@ -496,10 +546,7 @@ fn using_a_root_again_protects_it_from_gc() {
         "re-ingest must refresh the root"
     );
     // ... and so does pinning, and unpinning.
-    fs::File::open(store.root_path(&r))
-        .unwrap()
-        .set_modified(long_ago)
-        .unwrap();
+    set_dir_modified(&store.root_path(&r), long_ago);
     store.pin(&r, "s").unwrap();
     store.unpin(&r, "s").unwrap();
     assert!(
@@ -511,10 +558,7 @@ fn using_a_root_again_protects_it_from_gc() {
         "pin/unpin must refresh the root"
     );
     // Otherwise it is collected once old enough.
-    fs::File::open(store.root_path(&r))
-        .unwrap()
-        .set_modified(long_ago)
-        .unwrap();
+    set_dir_modified(&store.root_path(&r), long_ago);
     assert_eq!(
         store.gc(Duration::from_hours(24)).unwrap().removed,
         [r.id()]
@@ -539,7 +583,7 @@ fn stale_trash_is_swept_but_fresh_trash_is_left_to_its_gc() {
     // The directories' own mtimes are "ancient" in both cases: only the embedded time counts.
     let ancient = std::time::SystemTime::now() - Duration::from_hours(100);
     for d in [&old, &fresh] {
-        fs::File::open(d).unwrap().set_modified(ancient).unwrap();
+        set_dir_modified(d, ancient);
     }
     let report = store.gc(Duration::ZERO).unwrap();
     assert!(!old.exists() && fresh.exists());

@@ -3080,6 +3080,7 @@ async fn shutdown_refresh_queued_sign_out_revokes_rotated_token() {
 #[tokio::test(flavor = "current_thread")]
 async fn large_oauth_token_round_trips_through_private_file_vault_and_refresh() {
     use fleet_daemon::secrets::vault::FileVault;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt as _;
     let provider = ProviderStub::start(3600).await;
     provider.omit_expiry();
@@ -3129,10 +3130,17 @@ async fn large_oauth_token_round_trips_through_private_file_vault_and_refresh() 
             .is_some()
     );
     for entry in std::fs::read_dir(&vault_dir).unwrap() {
+        let entry = entry.unwrap();
+        #[cfg(unix)]
         assert_eq!(
-            entry.unwrap().metadata().unwrap().permissions().mode() & 0o777,
+            entry.metadata().unwrap().permissions().mode() & 0o777,
             0o600
         );
+        #[cfg(windows)]
+        {
+            let file = fleet_core::win_fs::open_file_no_follow(&entry.path()).unwrap();
+            fleet_core::win_fs::verify_private_handle(&file, false).unwrap();
+        }
     }
     // Every entry is stored sealed, so the file vault caps each at its sealed
     // size; the 16 KiB plaintext cap is the sealed vault's.

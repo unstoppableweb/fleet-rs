@@ -5,7 +5,6 @@
 //! at boot, so a restarted daemon lists the real models (with versions)
 //! before any session has run. The real driver runs against a scripted
 //! stand-in for `claude` that prints a help text and answers `initialize`.
-#![cfg(unix)]
 #![expect(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -16,6 +15,7 @@ use crate::test_tempdir as tempfile;
 
 use crate::wait;
 
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -43,6 +43,7 @@ Options:
 
 /// A `claude` that prints [`HELP`] and answers `initialize` with models in the
 /// shape of 2.1.316 (scrubbed): the account has no Fable.
+#[cfg(unix)]
 const SCRIPT: &str = r#"#!/bin/sh
 if [ "$1" = "--help" ]; then exec cat "${0%/*}/help.txt"; fi
 while IFS= read -r line; do
@@ -60,6 +61,7 @@ done
 /// Runs a freshly written script once, so its first exec is not inside a timed
 /// call, retrying while another test's fork still holds it open for writing
 /// (Linux ETXTBSY, errno 26). The script answers `__warm_up__` at once.
+#[cfg(unix)]
 fn warm_up(path: &Path) {
     for _ in 0..500 {
         match std::process::Command::new(path).arg("__warm_up__").status() {
@@ -75,18 +77,73 @@ fn warm_up(path: &Path) {
     panic!("{} stayed busy (ETXTBSY) for 5 s", path.display());
 }
 
+#[cfg(windows)]
+fn cached_stand_in_exe() -> &'static Path {
+    static BIN: std::sync::OnceLock<(TempDir, PathBuf)> = std::sync::OnceLock::new();
+    const SRC: &str = r#"
+use std::env;
+use std::fs;
+use std::io::{self, BufRead, Write};
+
+fn main() {
+    let exe = env::current_exe().unwrap();
+    if env::args().nth(1).as_deref() == Some("--help") {
+        let help = fs::read_to_string(exe.parent().unwrap().join("help.txt")).unwrap();
+        print!("{help}");
+        let _ = io::stdout().flush();
+        return;
+    }
+    let stdin = io::stdin();
+    for line in stdin.lock().lines().map_while(Result::ok) {
+        if line.contains("\"subtype\":\"initialize\"") {
+            let needle = "\"request_id\":\"";
+            let id = line
+                .find(needle)
+                .and_then(|i| {
+                    let rest = &line[i + needle.len()..];
+                    rest.find('"').map(|e| &rest[..e])
+                })
+                .unwrap_or("");
+            println!(
+                "{{\"type\":\"control_response\",\"response\":{{\"subtype\":\"success\",\"request_id\":\"{id}\",\"response\":{{\"commands\":[],\"models\":[{{\"value\":\"default\",\"resolvedModel\":\"claude-opus-5-5\",\"displayName\":\"Default (recommended)\",\"description\":\"Use the default model\",\"supportsEffort\":true,\"supportedEffortLevels\":[\"low\",\"medium\",\"high\",\"xhigh\",\"max\"]}},{{\"value\":\"opus\",\"resolvedModel\":\"claude-opus-5-5\",\"displayName\":\"Opus\",\"description\":\"Opus 5.5\",\"supportsEffort\":true,\"supportedEffortLevels\":[\"low\",\"medium\",\"high\",\"xhigh\",\"max\"]}},{{\"value\":\"sonnet\",\"resolvedModel\":\"claude-sonnet-5-5\",\"displayName\":\"Sonnet\",\"description\":\"Efficient for routine tasks\",\"supportsEffort\":true,\"supportedEffortLevels\":[\"low\",\"medium\",\"high\"]}},{{\"value\":\"haiku\",\"resolvedModel\":\"claude-haiku-4-5-20251001\",\"displayName\":\"Haiku\",\"description\":\"Fastest for quick answers\"}}]}}}}}}"
+            );
+            let _ = io::stdout().flush();
+        }
+    }
+}
+"#;
+    let (_, path) = BIN.get_or_init(|| {
+        let dir = TempDir::new().unwrap();
+        let bin = crate::common::compile_win_exe(dir.path(), "claude_catalog_stub", SRC);
+        (dir, bin)
+    });
+    path.as_path()
+}
+
 fn stand_in(dir: &Path) -> PathBuf {
     std::fs::write(dir.join("help.txt"), HELP).unwrap();
-    let binary = dir.join("claude");
-    let script = SCRIPT.replacen(
-        "#!/bin/sh\n",
-        "#!/bin/sh\n[ \"$1\" = __warm_up__ ] && exit 0\n",
-        1,
-    );
-    std::fs::write(&binary, script).unwrap();
-    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
-    warm_up(&binary);
-    binary
+    #[cfg(unix)]
+    {
+        let binary = dir.join("claude");
+        let script = SCRIPT.replacen(
+            "#!/bin/sh\n",
+            "#!/bin/sh\n[ \"$1\" = __warm_up__ ] && exit 0\n",
+            1,
+        );
+        std::fs::write(&binary, script).unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        warm_up(&binary);
+        binary
+    }
+    #[cfg(windows)]
+    {
+        let binary = dir.join("claude.exe");
+        let base = cached_stand_in_exe();
+        if std::fs::hard_link(base, &binary).is_err() {
+            std::fs::copy(base, &binary).unwrap();
+        }
+        binary
+    }
 }
 
 async fn open(paths: &Paths, binary: PathBuf) -> Arc<Kernel> {

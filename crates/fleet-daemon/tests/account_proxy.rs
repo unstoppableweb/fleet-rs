@@ -8,7 +8,6 @@
 //! references from its own process environment, and setting one here would
 //! need `unsafe`.
 
-#![cfg(unix)]
 #![expect(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -19,6 +18,7 @@ use crate::test_tempdir as tempfile;
 
 use std::io;
 use std::net::SocketAddr;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
@@ -349,12 +349,27 @@ fn id_list(models: &[ModelInfo]) -> Vec<&str> {
     models.iter().map(|m| m.id.as_str()).collect()
 }
 
+fn write_private_key_file(path: &Path, text: &str) {
+    #[cfg(unix)]
+    {
+        std::fs::write(path, format!("{text}\n")).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        use std::io::Write as _;
+        let _ = std::fs::remove_file(path);
+        let mut file = fleet_core::win_fs::create_private_file_new(path).unwrap();
+        writeln!(file, "{text}").unwrap();
+        file.sync_all().unwrap();
+    }
+}
+
 impl Rig {
-    /// A client key in a 0600 file, as a reference.
+    /// A client key in a private file, as a reference.
     fn key_file(&self, name: &str, text: &str) -> SecretRef {
         let path = self.keys.path().join(name);
-        std::fs::write(&path, format!("{text}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        write_private_key_file(&path, text);
         SecretRef(format!("file:{}", path.display()).into())
     }
 
@@ -1554,8 +1569,7 @@ async fn agy_quota_reads_through_the_management_api_and_never_shows_a_secret() {
         let configured = url.trim_start_matches("http://").to_owned();
         let keys = TempDir::new().unwrap();
         let path = keys.path().join("management.key");
-        std::fs::write(&path, format!("{KEY}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        write_private_key_file(&path, KEY);
         let rig = rig(RoutingConfig {
             account_proxies: vec![AccountProxyConfig {
                 name: "cpa".into(),
@@ -1716,8 +1730,7 @@ fn quota_warned(logs: &LogBuf, harness: &str, warning: &str) -> bool {
 async fn quota_rig(url: String, key: &str, harness: HarnessKind) -> (Rig, TempDir) {
     let keys = TempDir::new().unwrap();
     let path = keys.path().join("management.key");
-    std::fs::write(&path, format!("{key}\n")).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    write_private_key_file(&path, key);
     let source = Some("cpa".into());
     let rig = rig(RoutingConfig {
         account_proxies: vec![AccountProxyConfig {
@@ -1927,8 +1940,7 @@ async fn a_key_rejected_for_one_source_is_not_sent_by_another() {
     let (url, seen, task) = quota_fake(QuotaMode::Status(401), "claude", String::new()).await;
     let keys = TempDir::new().unwrap();
     let path = keys.path().join("management.key");
-    std::fs::write(&path, format!("{KEY}\n")).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    write_private_key_file(&path, KEY);
     let rig = rig(RoutingConfig {
         account_proxies: vec![AccountProxyConfig {
             name: "cpa".into(),
@@ -1994,8 +2006,7 @@ async fn one_request_per_proxy_and_a_rejection_stops_every_source() {
     let (url, seen, task) = quota_fake(QuotaMode::HoldThenReject, "claude", usage).await;
     let keys = TempDir::new().unwrap();
     let path = keys.path().join("management.key");
-    std::fs::write(&path, format!("{KEY}\n")).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    write_private_key_file(&path, KEY);
     let rig = rig(RoutingConfig {
         account_proxies: vec![AccountProxyConfig {
             name: "cpa".into(),

@@ -29,6 +29,7 @@ const WAIT: Duration = Duration::from_secs(30);
 /// Runs a freshly written script once, so its first exec is not inside a timed
 /// call, retrying while another test's fork still holds it open for writing
 /// (Linux ETXTBSY, errno 26). The script answers `__warm_up__` at once.
+#[cfg(unix)]
 fn warm_up(path: &Path) {
     for _ in 0..500 {
         match Command::new(path).arg("__warm_up__").status() {
@@ -93,8 +94,10 @@ struct Env {
 
 impl Env {
     async fn new(git_bin: Option<PathBuf>) -> TestResult<Self> {
-        let tmp = tempfile::tempdir_in("/tmp")?;
+        let tmp = crate::common::scratch_dir()?;
         let root = tmp.path().canonicalize()?;
+        #[cfg(windows)]
+        let root = fleet_core::win_fs::strip_verbatim_prefix(&root);
         let config = DaemonConfig {
             fetch_interval: Duration::from_hours(24),
             canopy_roots: Some(Vec::new()),

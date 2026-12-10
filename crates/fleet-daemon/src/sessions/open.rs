@@ -2182,7 +2182,10 @@ mod tests {
         assert_eq!(env, agent_env(&configured, &homes));
         // A root the path list cannot hold makes the chain unknown, never
         // absent, so agents (with a credential or not) start no daemon.
+        #[cfg(unix)]
         let unlistable = vec![std::path::PathBuf::from("/fleet/test/a:b")];
+        #[cfg(windows)]
+        let unlistable = vec![std::path::PathBuf::from("C:\\fleet\\test\\a\"b")];
         let env = agent_env(&configured, &unlistable);
         let chain = env
             .iter()

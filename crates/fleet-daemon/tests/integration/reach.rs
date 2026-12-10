@@ -254,13 +254,33 @@ fn caller_child_helper() {
             .build()
             .expect("runtime")
             .block_on(async {
+                #[cfg(unix)]
                 let mut relay = tokio::net::UnixStream::connect(relay).await.expect("relay");
-                let mut socket = tokio::net::UnixStream::connect(socket)
+                #[cfg(windows)]
+                let relay = tokio::net::TcpStream::connect(relay.to_string_lossy().as_ref())
+                    .await
+                    .expect("relay");
+                #[cfg(unix)]
+                let mut socket = crate::common::connect_ipc(std::path::Path::new(&socket))
                     .await
                     .expect("socket");
+                #[cfg(windows)]
+                let socket = crate::common::connect_ipc(std::path::Path::new(&socket))
+                    .await
+                    .expect("socket");
+                #[cfg(unix)]
                 tokio::io::copy_bidirectional(&mut relay, &mut socket)
                     .await
                     .expect("relay ends");
+                #[cfg(windows)]
+                {
+                    let (mut r_read, mut r_write) = tokio::io::split(relay);
+                    let (mut s_read, mut s_write) = tokio::io::split(socket);
+                    tokio::select! {
+                        _ = tokio::io::copy(&mut r_read, &mut s_write) => {}
+                        _ = tokio::io::copy(&mut s_read, &mut r_write) => {}
+                    }
+                }
             });
         return;
     }

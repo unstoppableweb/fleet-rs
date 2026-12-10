@@ -42,7 +42,7 @@ impl Env {
 
     async fn with_watch(watch: Arc<FakeWatchSource>) -> TestResult<Self> {
         let tmp = tempfile::tempdir()?;
-        let root = tmp.path().canonicalize()?;
+        let root = common::canonical(tmp.path())?;
         let paths = Paths::new(root.join("fleet"));
         let log = common::GitLog::install(&root)?;
         let kernel = open(&paths, &log, Arc::clone(&watch)).await?;
@@ -399,6 +399,7 @@ async fn wait_snapshot(kernel: &Kernel, key: &str) -> TestResult<Vec<u8>> {
     }
 }
 
+#[cfg(unix)]
 fn snapshot_has_fresh_worktree(value: &[u8], worktree: &str) -> bool {
     serde_json::from_slice::<serde_json::Value>(value)
         .ok()
@@ -415,6 +416,7 @@ fn snapshot_has_fresh_worktree(value: &[u8], worktree: &str) -> bool {
 /// A status scan can finish before its admin-dir fingerprint is settled. The
 /// snapshot writer omits that row, so keep requesting scans until boot can
 /// adopt the exact worktree from a complete snapshot.
+#[cfg(unix)]
 async fn wait_snapshot_for_worktree(
     kernel: &Kernel,
     key: &str,
@@ -479,6 +481,7 @@ async fn wait_snapshot_for_worktree(
     }
 }
 
+#[cfg(unix)]
 async fn refresh_snapshot_with_deadline(
     deadline: Instant,
     key: &str,
@@ -929,6 +932,7 @@ async fn tracked_local_base_commit_in_another_checkout_only_rescans_dependents()
     Ok(())
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn failed_base_resolution_still_publishes_plain_status_and_later_recovers() -> TestResult {
     let env = Env::new().await?;
@@ -977,6 +981,7 @@ async fn failed_base_resolution_still_publishes_plain_status_and_later_recovers(
     Ok(())
 }
 
+#[cfg(unix)]
 async fn retained_diff_is_replaced_after_resolution(restart_stale: bool) -> TestResult {
     let mut env = Env::new().await?;
     let source = env.source_path("retained-diff");
@@ -1105,11 +1110,13 @@ async fn retained_diff_is_replaced_after_resolution(restart_stale: bool) -> Test
     Ok(())
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn resolving_a_base_replaces_a_retained_stale_uncommitted_diff() -> TestResult {
     retained_diff_is_replaced_after_resolution(false).await
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn restart_rescans_a_stale_diff_even_with_unchanged_head_base_and_fingerprint() -> TestResult
 {
@@ -1845,6 +1852,7 @@ async fn reresolving_an_attachment_to_a_new_repository_discards_diff_caches() ->
     Ok(())
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn diff_failure_still_publishes_fresh_status_and_retries() -> TestResult {
     let env = Env::new().await?;
@@ -2184,14 +2192,17 @@ async fn a_vanished_attached_checkout_drops_its_published_diff() -> TestResult {
     Ok(())
 }
 
+#[cfg(unix)]
 struct ReleaseGitOnDrop(PathBuf);
 
+#[cfg(unix)]
 impl Drop for ReleaseGitOnDrop {
     fn drop(&mut self) {
         let _ = std::fs::write(&self.0, "");
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn boot_resolves_repository_bases_concurrently_with_a_bound_of_four() -> TestResult {
     let mut env = Env::new().await?;
@@ -2485,6 +2496,7 @@ async fn creating_with_a_ready_repository_base_does_not_walk_refs() -> TestResul
     Ok(())
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_create_during_tracking_inherits_the_base_published_by_that_pass() -> TestResult {
     let mut env = Env::new().await?;
@@ -2841,6 +2853,7 @@ async fn periodic_base_check_repairs_missed_ref_events() -> TestResult {
     check_missed_base_event(true, false).await
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn periodic_base_check_retries_failed_tracking_until_it_succeeds() -> TestResult {
     check_missed_base_event(false, true).await

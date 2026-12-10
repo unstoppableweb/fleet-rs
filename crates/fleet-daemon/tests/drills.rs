@@ -249,7 +249,14 @@ async fn a_subscriber_that_stops_reading_is_lagged_and_the_others_lose_nothing()
 // ---- 2. a harness process dying mid-turn -------------------------------------------
 
 fn git(dir: &Path, args: &[&str]) -> TestResult<()> {
-    let out = Command::new("git")
+    let mut cmd = Command::new("git");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let out = cmd
         .args([
             "-c",
             "user.name=t",
@@ -354,9 +361,23 @@ async fn a_harness_process_crashing_mid_turn_fails_the_turn_and_leaks_nothing() 
     let pid = rig.supervisor.children()[0].pid;
 
     // The harness process is killed from outside.
+    #[cfg(unix)]
     let status = Command::new("kill")
         .args(["-9", &pid.to_string()])
         .status()?;
+    #[cfg(windows)]
+    let status = {
+        use std::os::windows::process::CommandExt as _;
+        use std::process::Stdio;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        Command::new("taskkill.exe")
+            .args(["/F", "/PID", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()?
+    };
     assert!(status.success());
 
     // The turn fails (retryably) and the session is left resumable.

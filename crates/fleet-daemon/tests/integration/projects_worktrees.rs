@@ -113,7 +113,7 @@ impl Env {
 
     async fn with_config(config: DaemonConfig) -> TestResult<Self> {
         let tmp = tempfile::tempdir()?;
-        let root = tmp.path().canonicalize()?;
+        let root = crate::common::canonical(tmp.path())?;
         let paths = Paths::new(root.join("fleet"));
         let kernel = open(&paths, config).await?;
         Ok(Self {
@@ -126,7 +126,7 @@ impl Env {
 
     async fn with_fake_driver() -> TestResult<Self> {
         let tmp = tempfile::tempdir()?;
-        let root = tmp.path().canonicalize()?;
+        let root = crate::common::canonical(tmp.path())?;
         let paths = Paths::new(root.join("fleet"));
         let kernel = Kernel::open_with_watch_source(
             paths.clone(),
@@ -359,7 +359,7 @@ async fn add_project_from_local_path() -> TestResult {
     assert_eq!(
         project.source,
         ProjectSource::Local {
-            path: src.canonicalize()?
+            path: crate::common::canonical(&src)?
         }
     );
     assert!(project.mirror_path.join("HEAD").exists(), "mirror exists");
@@ -900,9 +900,7 @@ async fn create_worktree_lifecycle_events_and_checkout() -> TestResult {
     assert_eq!(wt.base_ref, "refs/remotes/origin/main");
     assert_eq!(
         wt.path,
-        env.paths
-            .worktrees
-            .canonicalize()?
+        crate::common::canonical(&env.paths.worktrees)?
             .join(project.slug.as_str())
             .join(wt.slug.as_str())
     );
@@ -1926,7 +1924,7 @@ async fn retried_create_after_a_crash_without_a_checkout_creates_afresh() -> Tes
         .worktree;
     rewind_create(&env.kernel, "ghosty", &wt).await?;
     // The crash happened before git made anything.
-    std::fs::remove_dir_all(&wt.path)?;
+    crate::common::remove_dir_all_retry(&wt.path).await?;
     git(&project.mirror_path, &["worktree", "prune"])?;
 
     let (kernel, _paths, _tmp) = restart(env).await?;
@@ -2847,7 +2845,7 @@ async fn a_background_add_answers_at_once_and_prepares_the_mirror_afterwards() -
     );
     assert_eq!(
         project.local_repo.as_deref(),
-        Some(src.canonicalize()?.as_path())
+        Some(crate::common::canonical(&src)?.as_path())
     );
 
     // It is announced as preparing, then ready.
@@ -3233,11 +3231,11 @@ async fn a_project_left_preparing_by_a_restart_is_prepared_again() -> TestResult
             slug: Slug::parse("repo").ok_or("slug")?,
             name: "repo".into(),
             source: ProjectSource::Local {
-                path: src.canonicalize()?,
+                path: crate::common::canonical(&src)?,
             },
             mirror_path: mirror,
             default_branch: "".into(),
-            local_repo: Some(src.canonicalize()?),
+            local_repo: Some(crate::common::canonical(&src)?),
             state: ProjectState::Preparing {
                 step: PrepareStep::Cloning,
                 note: None,
@@ -3375,7 +3373,7 @@ impl Env {
                 &remote.display().to_string(),
             ],
         )?;
-        let url = format!("file://{}", remote.display());
+        let url = fleet_core::file_uri::path_to_literal_uri(&remote.to_string_lossy());
         let seed = self.root.join("seed");
         git(
             &self.root,
@@ -3830,7 +3828,7 @@ async fn set_source_accepts_related_url_moves_and_backfills_an_empty_local_repo(
             relocated.to_str().ok_or("path")?,
         ],
     )?;
-    let url = format!("file://{}", relocated.display());
+    let url = fleet_core::file_uri::path_to_literal_uri(&relocated.to_string_lossy());
     let session = Caller::Session(SessionCaller {
         session: Some(fleet_core::SessionId::new()),
         harness: None,
@@ -3861,7 +3859,7 @@ async fn set_source_accepts_related_url_moves_and_backfills_an_empty_local_repo(
     );
     assert_eq!(moved.local_repo, updated.local_repo);
     let fresh = env.source("unrelated-source", 3)?;
-    let fresh_url = format!("file://{}", fresh.display());
+    let fresh_url = fleet_core::file_uri::path_to_literal_uri(&fresh.to_string_lossy());
     let update = RequestBody::UpdateProject {
         id: project.id,
         local_repo: None,
@@ -3904,7 +3902,7 @@ async fn set_source_refuses_to_prune_the_configured_default_branch() -> TestResu
     let before = repo_fingerprint(&mirror)?;
     let fresh = env.source("no-wip", 3)?;
     git(&fresh, &["tag", "refs/remotes/origin/wip"])?;
-    let fresh_url = format!("file://{}", fresh.display());
+    let fresh_url = fleet_core::file_uri::path_to_literal_uri(&fresh.to_string_lossy());
     for (url, allow_unrelated_history) in [(s.url, false), (fresh_url, true)] {
         let error = env
             .kernel
@@ -3939,21 +3937,25 @@ async fn set_source_refuses_disguised_local_paths_and_credentials_without_events
     git(&s.seed, &["checkout", "-q", "main"])?;
     let project = env.add_project(&s.seed).await?;
     let mirror = env.paths.mirror(project.id);
-    let disguised = env.paths.home.join("repo@local:copy.git");
-    git(
-        &env.root,
-        &[
-            "clone",
-            "--bare",
-            "-q",
-            s.remote.to_str().ok_or("path")?,
-            disguised.to_str().ok_or("path")?,
-        ],
-    )?;
+    #[cfg(unix)]
+    let disguised = {
+        let disguised = env.paths.home.join("repo@local:copy.git");
+        git(
+            &env.root,
+            &[
+                "clone",
+                "--bare",
+                "-q",
+                s.remote.to_str().ok_or("path")?,
+                disguised.to_str().ok_or("path")?,
+            ],
+        )?;
+        disguised
+    };
     let before = repo_fingerprint(&mirror)?;
     let mut events = env.subscribe()?;
-    for url in [
-        disguised.display().to_string(),
+    #[cfg(unix)]
+    let mut urls: Vec<String> = vec![
         "https://name:placeholder@host/repo.git".into(),
         "https://placeholder@host/repo.git".into(),
         "ssh://git:placeholder@host/repo.git".into(),
@@ -3964,7 +3966,23 @@ async fn set_source_refuses_disguised_local_paths_and_credentials_without_events
         "https:////name:placeholder@host/repo.git".into(),
         "HTTPS:///placeholder@host/repo.git".into(),
         "ssh:///git:placeholder@host/repo.git".into(),
-    ] {
+    ];
+    #[cfg(unix)]
+    urls.insert(0, disguised.display().to_string());
+    #[cfg(not(unix))]
+    let urls: Vec<String> = vec![
+        "https://name:placeholder@host/repo.git".into(),
+        "https://placeholder@host/repo.git".into(),
+        "ssh://git:placeholder@host/repo.git".into(),
+        "https::https://name:placeholder@host/repo.git".into(),
+        "https::https://host/repo.git?access_token=placeholder".into(),
+        "file::/repo.git".into(),
+        "https:///name:placeholder@host/repo.git".into(),
+        "https:////name:placeholder@host/repo.git".into(),
+        "HTTPS:///placeholder@host/repo.git".into(),
+        "ssh:///git:placeholder@host/repo.git".into(),
+    ];
+    for url in urls {
         let error = env
             .kernel
             .projects

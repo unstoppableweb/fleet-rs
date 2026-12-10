@@ -110,7 +110,7 @@ impl Env {
     /// root has to point at them).
     async fn with(configure: impl FnOnce(&Self) -> TestResult<DaemonConfig>) -> TestResult<Self> {
         let tmp = tempfile::tempdir()?;
-        let root = tmp.path().canonicalize()?;
+        let root = crate::common::canonical(tmp.path())?;
         let repo = root.join("work").join("repo");
         make_repo(&repo)?;
         let wt_a = root.join("work").join("repo-feature-a");
@@ -477,12 +477,10 @@ fn canopy_root(dir: &Path, target: &Path, label: &str) -> TestResult<PathBuf> {
         "worktrees": [{ "id": "hare", "branchName": "feature-a", "label": label }],
     });
     std::fs::write(ws.join("worktrees.json"), rows.to_string())?;
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(target, ws.join("worktrees/hare"))?;
+    crate::common::create_dir_alias(&ws.join("worktrees/hare"), target)?;
     Ok(root)
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn attaching_a_checkout_canopy_knows_takes_its_label_for_a_new_row_only() -> TestResult {
     let env = Env::with(|env| {
@@ -561,7 +559,6 @@ async fn attaching_a_checkout_canopy_knows_takes_its_label_for_a_new_row_only() 
 
 /// A name that is not valid for fleet is fitted, not refused, and the lookup
 /// can be turned off.
-#[cfg(unix)]
 #[tokio::test]
 async fn a_canopy_label_is_fitted_and_the_lookup_can_be_turned_off() -> TestResult {
     let long = format!("  {}\n\u{202e}tail ", "w".repeat(200));

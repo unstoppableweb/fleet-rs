@@ -20,17 +20,27 @@ use fleet_protocol::{
     ServerMessage, SessionProof, StopScope,
 };
 use futures::{SinkExt as _, StreamExt as _};
+use std::collections::HashMap;
+#[cfg(unix)]
+use std::ffi::OsStr;
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::time::Duration;
-use std::{collections::HashMap, ffi::OsStr, os::unix::ffi::OsStrExt};
+use tokio::io::{AsyncRead, AsyncWrite};
+#[cfg(unix)]
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+#[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
 use tokio::process::{Child, Command};
 use tokio_util::codec::Framed;
 
 const WAIT: Duration = Duration::from_secs(10);
-type Socket = Framed<UnixStream, ClientCodec>;
+
+trait AsyncIo: AsyncRead + AsyncWrite + Send + Unpin {}
+impl<T: AsyncRead + AsyncWrite + Send + Unpin> AsyncIo for T {}
+type Socket = Framed<Box<dyn AsyncIo>, ClientCodec>;
 
 #[derive(Debug, Default)]
 struct Probe {
@@ -260,11 +270,22 @@ impl Fixture {
         claim: SessionId,
     ) -> Agent {
         let index = self.next_relay.fetch_add(1, SeqCst);
-        let relay_path = self.rig.home.path().join(format!("relay-{index}"));
-        let relay = UnixListener::bind(&relay_path).unwrap();
+        #[cfg(unix)]
+        let (relay, relay_env) = {
+            let relay_path = self.rig.home.path().join(format!("relay-{index}"));
+            let relay = UnixListener::bind(&relay_path).unwrap();
+            (relay, relay_path.into_os_string())
+        };
+        #[cfg(windows)]
+        let (relay, relay_env) = {
+            let _ = index;
+            let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = relay.local_addr().unwrap().to_string();
+            (relay, std::ffi::OsString::from(addr))
+        };
         let child = command
             .args(["--exact", "reach::caller_child_helper", "--test-threads=1"])
-            .env("FLEET_TEST_REACH_RELAY", relay_path)
+            .env("FLEET_TEST_REACH_RELAY", relay_env)
             .env(
                 "FLEET_TEST_REACH_SOCKET",
                 &self.rig.kernel.deps.paths.socket,
@@ -287,7 +308,7 @@ impl Fixture {
             .unwrap()
             .unwrap();
         Agent {
-            io: self.authenticate(stream, claim, kind).await,
+            io: self.authenticate(Box::new(stream), claim, kind).await,
             identity: ProcessIdentity { pid, start_time },
             _binding: binding,
             _child: child,
@@ -296,7 +317,7 @@ impl Fixture {
 
     async fn authenticate(
         &self,
-        stream: UnixStream,
+        stream: Box<dyn AsyncIo>,
         session: SessionId,
         kind: ClientKind,
     ) -> Socket {
@@ -321,10 +342,10 @@ impl Fixture {
     }
 
     async fn local(&self, session: SessionId, kind: ClientKind) -> Socket {
-        let stream = UnixStream::connect(&self.rig.kernel.deps.paths.socket)
+        let stream = crate::common::connect_ipc(&self.rig.kernel.deps.paths.socket)
             .await
             .unwrap();
-        self.authenticate(stream, session, kind).await
+        self.authenticate(Box::new(stream), session, kind).await
     }
 
     async fn acp(&self, mode: PermissionMode) -> Session {
@@ -383,7 +404,7 @@ impl Fixture {
     }
 }
 
-async fn challenge(stream: UnixStream, kind: ClientKind) -> (Socket, Nonce) {
+async fn challenge(stream: Box<dyn AsyncIo>, kind: ClientKind) -> (Socket, Nonce) {
     let mut io = Framed::new(stream, ClientCodec::new(Codec::MessagePack));
     io.send(ClientMessage::Hello(Hello {
         protocol: ProtocolRange::CURRENT,
@@ -1337,10 +1358,10 @@ async fn conflicting_session_evidence_is_checked() {
     let fixture = Fixture::new().await;
     let owner = fixture.rig.session(PermissionMode::Ask).await;
     let other = fixture.rig.session(PermissionMode::Ask).await;
-    let stream = UnixStream::connect(&fixture.rig.kernel.deps.paths.socket)
+    let stream = crate::common::connect_ipc(&fixture.rig.kernel.deps.paths.socket)
         .await
         .unwrap();
-    let (mut invalid, _) = challenge(stream, ClientKind::Cli).await;
+    let (mut invalid, _) = challenge(Box::new(stream), ClientKind::Cli).await;
     invalid
         .send(ClientMessage::Auth(Auth {
             proof: Proof::ZERO,
@@ -1435,16 +1456,26 @@ async fn assert_socket_bounds(
 async fn admission_follows_authenticated_evidence() {
     let fixture = Fixture::new().await;
     let owner = fixture.rig.session(PermissionMode::Ask).await;
-    let mut command = Command::new("/bin/sh");
-    command
-        .args(["-c", r#""$@" & wait $!"#, "sh"])
-        .arg(std::env::current_exe().unwrap());
-    for (kind, command) in [
+    #[cfg(unix)]
+    let cases = {
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", r#""$@" & wait $!"#, "sh"])
+            .arg(std::env::current_exe().unwrap());
+        vec![
+            (ClientKind::Cli, None),
+            (ClientKind::McpStdio, None),
+            (ClientKind::McpHttp, None),
+            (ClientKind::McpHttp, Some(command)),
+        ]
+    };
+    #[cfg(windows)]
+    let cases: Vec<(ClientKind, Option<Command>)> = vec![
         (ClientKind::Cli, None),
         (ClientKind::McpStdio, None),
         (ClientKind::McpHttp, None),
-        (ClientKind::McpHttp, Some(command)),
-    ] {
+    ];
+    for (kind, command) in cases {
         let mut agent = if let Some(command) = command {
             fixture.spawn_agent(command, &owner, kind, owner.id).await
         } else {
@@ -1467,6 +1498,7 @@ async fn admission_follows_authenticated_evidence() {
     fixture.finish().await;
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn credential_only_session_is_checked() {
     const RELAY: &str = "FLEET_TEST_ADMISSION_RELAY";

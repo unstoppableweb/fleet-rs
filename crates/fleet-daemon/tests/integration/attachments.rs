@@ -338,7 +338,7 @@ async fn attached_files_are_copied_and_the_transcript_keeps_their_metadata() {
 
     // Copies with Canopy's safe names, byte for byte; the originals stay.
     assert_eq!(r.stored(s.id), ["notes.md", "screen-shot-1.png"]);
-    let dir = r.dir(s.id).canonicalize().unwrap();
+    let dir = crate::common::canonical(&r.dir(s.id)).unwrap();
     assert_eq!(std::fs::read(dir.join("screen-shot-1.png")).unwrap(), PNG);
     assert!(shot.exists() && notes.exists());
 
@@ -767,7 +767,9 @@ async fn a_refused_turn_undoes_its_copies_and_keeps_its_uploads() {
 }
 
 fn mark_old(path: &Path) {
-    std::fs::File::open(path)
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
         .unwrap()
         .set_modified(std::time::SystemTime::UNIX_EPOCH)
         .unwrap();
@@ -835,7 +837,7 @@ async fn cleanup_keeps_other_names() {
         for path in kept {
             assert_eq!(std::fs::read(path).unwrap(), [2]);
         }
-        assert!(!file.exists() && !numbered.exists());
+        assert!(!file.exists() && !numbered.exists(), "route={route}");
         assert_eq!(sent.exists(), route != "orphan");
     }
 }
@@ -853,8 +855,9 @@ async fn cleanup_keeps_the_redirected_session() {
     let staged = outside.path().join("staged");
     std::fs::create_dir(&staged).unwrap();
     std::fs::write(staged.join("note"), [2]).unwrap();
-    std::os::unix::fs::symlink(outside.path(), &session).unwrap();
+    crate::common::create_dir_alias(&session, outside.path()).unwrap();
     store.discard_staged(id).await;
+    let _ = crate::common::remove_dir_alias(&session);
     assert_eq!(std::fs::read(saved.join("staged/note")).unwrap(), [1]);
     assert_eq!(std::fs::read(staged.join("note")).unwrap(), [2]);
 }
@@ -911,16 +914,19 @@ async fn cleanup_contract_expiry() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn cleanup_contract_session_snapshot() {
     check_cleanup_snapshot(false).await;
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn cleanup_contract_root_snapshot() {
     check_cleanup_snapshot(true).await;
 }
 
+#[cfg(unix)]
 async fn check_cleanup_snapshot(replace_root: bool) {
     let root = TempDir::new().unwrap();
     let store = fleet_daemon::attachments::Attachments::new(&Paths::new(root.path()));
@@ -1277,7 +1283,9 @@ async fn references_are_scoped_to_the_receiving_checkout() {
         req.worktree = Some(entry.worktree.id);
         sessions.push(r.kernel.sessions.create(&ctx, req).await.unwrap());
     }
-    let block = ContentBlock::resource(format!("file://{}/note", sessions[0].cwd.display()));
+    let block = ContentBlock::resource(fleet_core::file_uri::path_to_literal_uri(
+        &sessions[0].cwd.join("note").to_string_lossy(),
+    ));
     let input = TurnInput::blocks(vec![block.clone()]);
     assert!(
         r.kernel

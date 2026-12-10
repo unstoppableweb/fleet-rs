@@ -112,8 +112,10 @@ impl Env {
     }
 
     async fn with_git_bin(git_bin: Option<PathBuf>) -> TestResult<Self> {
-        let tmp = tempfile::tempdir_in("/tmp")?;
+        let tmp = crate::common::scratch_dir()?;
         let root = tmp.path().canonicalize()?;
+        #[cfg(windows)]
+        let root = fleet_core::win_fs::strip_verbatim_prefix(&root);
         let repo = root.join("source").join("repo");
         make_repo(&repo)?;
         let wt_a = root.join("source").join("repo-a");
@@ -1199,6 +1201,7 @@ async fn detach_leaves_non_retained_group_and_persists_removal_across_restart() 
     Ok(())
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn reuse_retires_grouped_worktree_and_new_row_is_ungrouped_after_restart() -> TestResult {
     let mut env = Env::new().await?;
@@ -1429,6 +1432,21 @@ async fn interrupted_grouped_create_recovery_leaves_group() -> TestResult {
     fleet_store::Store::open(&env.paths.db, fleet_store::StoreConfig::default())?
         .write(fleet_store::WriteCmd::UpsertWorktree(creating.clone()))
         .await?;
+    #[cfg(windows)]
+    {
+        let mut attempts = 0_u32;
+        loop {
+            match fleet_core::win_fs::remove_dir_all_no_follow(&creating.path) {
+                Ok(()) => break,
+                Err(err) if matches!(err.raw_os_error(), Some(5 | 32 | 33)) && attempts < 20 => {
+                    attempts += 1;
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+    }
+    #[cfg(not(windows))]
     std::fs::remove_dir_all(&creating.path)?;
     env.kernel = open(&env.paths, env.git_bin.clone()).await?;
     let deadline = tokio::time::Instant::now() + WAIT;

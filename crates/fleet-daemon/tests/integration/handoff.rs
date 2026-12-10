@@ -365,6 +365,90 @@ async fn acp_lifecycle_rig(resume: AcpFixtureResume) -> Rig {
     }
 }
 
+#[cfg(windows)]
+fn cached_acp_lifecycle_exe() -> &'static Path {
+    static BIN: std::sync::OnceLock<(TempDir, std::path::PathBuf)> = std::sync::OnceLock::new();
+    const SRC: &str = r#"
+use std::env;
+use std::fs::{self, OpenOptions};
+use std::io::{self, BufRead, Write};
+use std::path::PathBuf;
+use std::process;
+use std::thread;
+use std::time::Duration;
+
+fn extract_id(line: &str) -> String {
+    let needle = "\"id\":";
+    let Some(idx) = line.find(needle) else { return "0".to_owned(); };
+    let rest = line[idx + needle.len()..].trim_start();
+    if let Some(after) = rest.strip_prefix('"') {
+        if let Some(end) = after.find('"') {
+            return format!("\"{}\"", &after[..end]);
+        }
+    }
+    rest.chars().take_while(|c| c.is_ascii_digit()).collect()
+}
+
+fn main() {
+    let mut args = env::args().skip(1);
+    let caps = args.next().unwrap_or_default();
+    let dir = PathBuf::from(args.next().unwrap_or_default());
+    let pid = process::id();
+    let stdin = io::stdin();
+    for line in stdin.lock().lines().map_while(Result::ok) {
+        let id = extract_id(&line);
+        if line.contains("\"initialize\"") {
+            println!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"protocolVersion\":1,\"agentCapabilities\":{caps}}}}}");
+        } else if line.contains("\"session/new\"") {
+            while dir.join("block-new").is_file() && !dir.join("release-new").is_file() {
+                thread::sleep(Duration::from_millis(10));
+            }
+            println!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"sessionId\":\"synthetic-acp-{pid}\"}}}}");
+        } else if line.contains("\"session/resume\"") {
+            let _ = fs::write(dir.join("resume-was-sent"), "");
+            if dir.join("refuse-restore").is_file() {
+                println!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"error\":{{\"code\":-32603,\"message\":\"synthetic provider detail\"}}}}");
+            } else {
+                println!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{}}}}");
+            }
+        } else if line.contains("\"session/fork\"") {
+            let _ = fs::write(dir.join("fork-was-sent"), "");
+            let child = if dir.join("distinct-fork-child").is_file() {
+                "synthetic-discarded"
+            } else {
+                "synthetic-parked"
+            };
+            println!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"sessionId\":\"{child}\"}}}}");
+        } else if line.contains("\"session/close\"") {
+            if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(dir.join("close-requests")) {
+                let _ = writeln!(f, "{line}");
+            }
+            println!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{}}}}");
+        } else if line.contains("\"session/load\"") {
+            let _ = fs::write(dir.join("load-was-sent"), "");
+            println!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{}}}}");
+        } else if line.contains("\"session/prompt\"") {
+            if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(dir.join("prompt-requests")) {
+                let _ = writeln!(f, "{line}");
+            }
+            let _ = fs::write(dir.join("prompt-was-sent"), "");
+            while dir.join("block-prompt").is_file() && !dir.join("release-prompt").is_file() {
+                thread::sleep(Duration::from_millis(10));
+            }
+            println!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"stopReason\":\"end_turn\"}}}}");
+        }
+        let _ = io::stdout().flush();
+    }
+}
+"#;
+    let (_, path) = BIN.get_or_init(|| {
+        let dir = TempDir::new().unwrap();
+        let bin = crate::common::compile_win_exe(dir.path(), "acp_lifecycle_fixture", SRC);
+        (dir, bin)
+    });
+    path.as_path()
+}
+
 async fn open_acp_lifecycle_kernel(
     home: &Path,
     cwd: &Path,
@@ -374,7 +458,20 @@ async fn open_acp_lifecycle_kernel(
 ) -> Arc<Kernel> {
     use fleet_harness_acp::{AcpAgentConfig, AcpDriver, AcpDriverConfig, KnownAgentCaps};
 
-    let script = r#"
+    let caps = match resume {
+        AcpFixtureResume::Resume => r#"{"sessionCapabilities":{"resume":{},"close":{}}}"#,
+        AcpFixtureResume::ResumeWithFork => {
+            r#"{"sessionCapabilities":{"resume":{},"close":{},"fork":{}}}"#
+        }
+        AcpFixtureResume::LoadOnly => r#"{"loadSession":true,"sessionCapabilities":{"close":{}}}"#,
+        AcpFixtureResume::Unsupported => r#"{"sessionCapabilities":{"close":{}}}"#,
+    };
+    let supervisor = Supervisor::new();
+    let mut known = KnownAgentCaps::default();
+    known.resume = !matches!(resume, AcpFixtureResume::Unsupported);
+    #[cfg(unix)]
+    let agent_cfg = {
+        let script = r#"
         while IFS= read -r line; do
             id=$(printf '%s\n' "$line" | /usr/bin/sed -En 's/.*"id":[ ]*([0-9]+|"[^"]+").*/\1/p')
             case "$line" in
@@ -408,18 +505,6 @@ async fn open_acp_lifecycle_kernel(
             esac
         done
     "#;
-    let caps = match resume {
-        AcpFixtureResume::Resume => r#"{"sessionCapabilities":{"resume":{},"close":{}}}"#,
-        AcpFixtureResume::ResumeWithFork => {
-            r#"{"sessionCapabilities":{"resume":{},"close":{},"fork":{}}}"#
-        }
-        AcpFixtureResume::LoadOnly => r#"{"loadSession":true,"sessionCapabilities":{"close":{}}}"#,
-        AcpFixtureResume::Unsupported => r#"{"sessionCapabilities":{"close":{}}}"#,
-    };
-    let supervisor = Supervisor::new();
-    let mut known = KnownAgentCaps::default();
-    known.resume = !matches!(resume, AcpFixtureResume::Unsupported);
-    let mut config = AcpDriverConfig::new().agent(
         AcpAgentConfig::new("lifecycle-fixture", "/bin/sh")
             .args([
                 "-c",
@@ -428,8 +513,13 @@ async fn open_acp_lifecycle_kernel(
                 caps,
                 cwd.to_str().unwrap(),
             ])
-            .known(known),
-    );
+            .known(known)
+    };
+    #[cfg(windows)]
+    let agent_cfg = AcpAgentConfig::new("lifecycle-fixture", cached_acp_lifecycle_exe())
+        .args([caps, cwd.to_str().unwrap()])
+        .known(known);
+    let mut config = AcpDriverConfig::new().agent(agent_cfg);
     config.supervisor = Some(supervisor.clone());
     let drivers = DriverRegistry::new()
         .with(Arc::new(Probe {
@@ -3161,10 +3251,11 @@ async fn a_structured_file_with_an_at_sign_is_one_reference() {
         .expect("one checked resource");
     assert_eq!(
         rig.last_input(HarnessKind::Claude).content,
-        vec![ContentBlock::resource(format!(
-            "file://{}",
-            note.canonicalize().unwrap().display()
-        ))]
+        vec![ContentBlock::resource(
+            fleet_core::file_uri::path_to_literal_uri(
+                &crate::common::canonical(&note).unwrap().to_string_lossy()
+            )
+        )]
     );
     rig.kernel.shutdown().await;
 }
@@ -3217,10 +3308,15 @@ async fn first_caller_turn_at_handoff_checks_the_reference_before_dispatch() {
     send(&ordinary).await.expect("ordinary reference");
     assert_eq!(rig.log.inputs.lock().len(), before + 1);
     let input = rig.last_input(HarnessKind::Claude);
-    assert!(input.content.contains(&ContentBlock::resource(format!(
-        "file://{}",
-        ordinary.canonicalize().unwrap().display()
-    ))));
+    assert!(
+        input.content.contains(&ContentBlock::resource(
+            fleet_core::file_uri::path_to_literal_uri(
+                &crate::common::canonical(&ordinary)
+                    .unwrap()
+                    .to_string_lossy()
+            )
+        ))
+    );
     rig.kernel.shutdown().await;
 }
 
@@ -5571,17 +5667,67 @@ async fn acp_replacement_exit_does_not_prove_the_parked_process_exited() {
         done
     "#;
     let supervisor = Supervisor::new();
-    let mut config = AcpDriverConfig::new().agent(
-        AcpAgentConfig::new("checkpoint-fixture", "/bin/sh")
-            .args([
-                "-c",
-                script,
-                "checkpoint-fixture",
-                exit_flag.to_str().unwrap(),
-            ])
+    #[cfg(unix)]
+    let checkpoint_agent = AcpAgentConfig::new("checkpoint-fixture", "/bin/sh")
+        .args([
+            "-c",
+            script,
+            "checkpoint-fixture",
+            exit_flag.to_str().unwrap(),
+        ])
+        .max_sessions_per_process(2)
+        .with_test_request_window(1, 1024);
+    #[cfg(windows)]
+    let checkpoint_agent = {
+        let _ = script;
+        let bin = crate::common::compile_win_exe(
+            home.path(),
+            "acp_checkpoint_fixture",
+            r#"
+use std::env;
+use std::io::{self, BufRead, Write};
+use std::path::PathBuf;
+use std::process;
+fn extract_id(line: &str) -> String {
+    let needle = "\"id\":";
+    let Some(idx) = line.find(needle) else { return "0".to_owned(); };
+    let rest = line[idx + needle.len()..].trim_start();
+    if let Some(after) = rest.strip_prefix('"') {
+        if let Some(end) = after.find('"') {
+            return format!("\"{}\"", &after[..end]);
+        }
+    }
+    rest.chars().take_while(|c| c.is_ascii_digit()).collect()
+}
+fn main() {
+    let flag = PathBuf::from(env::args().nth(1).unwrap_or_default());
+    let pid = process::id();
+    let mut next = 0u64;
+    let stdin = io::stdin();
+    for line in stdin.lock().lines().map_while(Result::ok) {
+        let id = extract_id(&line);
+        if line.contains("\"initialize\"") {
+            println!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"protocolVersion\":1,\"agentCapabilities\":{{\"sessionCapabilities\":{{\"resume\":{{}},\"close\":{{}}}}}}}}}}");
+        } else if line.contains("\"session/new\"") {
+            next += 1;
+            println!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"sessionId\":\"conversation-{pid}-{next}\"}}}}");
+        } else if line.contains("\"session/resume\"") {
+            println!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{}}}}");
+        } else if line.contains("\"session/close\"") {
+            if flag.is_file() { process::exit(0); }
+            println!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{}}}}");
+        }
+        let _ = io::stdout().flush();
+    }
+}
+"#,
+        );
+        AcpAgentConfig::new("checkpoint-fixture", bin)
+            .args([exit_flag.to_str().unwrap()])
             .max_sessions_per_process(2)
-            .with_test_request_window(1, 1024),
-    );
+            .with_test_request_window(1, 1024)
+    };
+    let mut config = AcpDriverConfig::new().agent(checkpoint_agent);
     config.supervisor = Some(supervisor.clone());
     let driver = Arc::new(AcpDriver::new(config));
     let kernel = fleet_daemon::test_support::open(

@@ -1,6 +1,5 @@
 //! The fleet-daemon integration tests as one binary: each extra test binary
 //! links the whole crate graph again (docs/agents/rust.md, "Test layout").
-#![cfg(unix)]
 
 mod attach;
 mod attachments;

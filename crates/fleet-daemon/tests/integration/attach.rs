@@ -135,7 +135,7 @@ async fn open(paths: &Paths, watch: &Arc<FakeWatchSource>) -> TestResult<Arc<Ker
 impl Env {
     async fn new() -> TestResult<Self> {
         let tmp = tempfile::tempdir()?;
-        let root = tmp.path().canonicalize()?;
+        let root = crate::common::canonical(tmp.path())?;
         let repo = root.join("work").join("repo");
         make_repo(&repo)?;
         let wt_a = root.join("work").join("repo-feature-a");
@@ -514,7 +514,7 @@ async fn attach_main_checkout_and_linked_worktree_is_idempotent() -> TestResult 
     let again = env.attach(project.id, &env.wt_a).await?;
     assert_eq!(again.worktree.id, linked.worktree.id);
     let link = env.root.join("link-to-a");
-    std::os::unix::fs::symlink(&env.wt_a, &link)?;
+    crate::common::create_dir_alias(&link, &env.wt_a)?;
     let via_link = env.attach(project.id, &link).await?;
     assert_eq!(via_link.worktree.id, linked.worktree.id);
 
@@ -1810,7 +1810,7 @@ async fn a_checkout_that_vanished_while_down_is_marked_and_the_repo_is_left_alon
     let env = Env::new().await?;
     let (_project, wts) = attached_trio(&env).await?;
     let down = env.stop().await;
-    std::fs::remove_dir_all(&down.wt_a)?;
+    crate::common::remove_dir_all_retry(&down.wt_a).await?;
     let list_before = git(&down.repo, &["worktree", "list", "--porcelain"])?;
     let admins_before = admin_dirs(&down.repo)?;
     let (env, log) = down.start_logged().await?;
@@ -2026,7 +2026,7 @@ async fn an_unrelated_repository_at_a_tracked_path_is_never_adopted() -> TestRes
     let (project, wts) = attached_trio(&env).await?;
     let before = sorted(git_records(&env.kernel, project.id).await?);
     let down = env.stop().await;
-    std::fs::remove_dir_all(&down.wt_a)?;
+    crate::common::remove_dir_all_retry(&down.wt_a).await?;
     make_repo(&down.wt_a)?;
     let (env, _log) = down.start_logged().await?;
 
@@ -2088,7 +2088,7 @@ async fn a_checkout_replaced_by_a_symlink_to_a_sibling_is_never_adopted() -> Tes
     let before = sorted(git_records(&env.kernel, project.id).await?);
     let down = env.stop().await;
     std::fs::remove_dir_all(&down.wt_b)?;
-    std::os::unix::fs::symlink(&down.wt_a, &down.wt_b)?;
+    crate::common::create_dir_alias(&down.wt_b, &down.wt_a)?;
     let env = down.start().await?;
 
     eventually("replaced checkout marked", || async {
@@ -2258,6 +2258,7 @@ async fn legacy_rows_are_resolved_in_parallel() -> TestResult {
 /// A checkout whose `.git` is a FIFO (opening it for reading blocks until a
 /// writer shows up) must not stall the daemon's start, the checks of the
 /// other worktrees, or its own marking.
+#[cfg(unix)]
 #[tokio::test]
 async fn a_fifo_named_dot_git_does_not_stall_the_daemon() -> TestResult {
     let env = Env::new().await?;

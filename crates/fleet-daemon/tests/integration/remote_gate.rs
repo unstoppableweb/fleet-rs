@@ -10,6 +10,7 @@ use crate::test_tempdir as tempfile;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::common::{IpcStream, connect_ipc};
 use fleet_core::{SessionId, remote::RemoteKind};
 use fleet_daemon::policy::{Authority, PersonOnly, REMOTE_CHANGES, REMOTE_READS, authority};
 use fleet_daemon::server::{Server, ServerOptions};
@@ -22,7 +23,6 @@ use fleet_protocol::{
     RequestBody, ResponseBody, ServerMessage, SessionProof, SubscriptionFilter,
 };
 use futures::{SinkExt as _, StreamExt as _};
-use tokio::net::UnixStream;
 use tokio_util::codec::Framed;
 
 const WAIT: Duration = Duration::from_secs(10);
@@ -62,9 +62,7 @@ impl Daemon {
     }
 
     async fn challenge(&self, kind: ClientKind) -> (Wire, Nonce) {
-        let io = UnixStream::connect(&self.paths.socket)
-            .await
-            .expect("connect");
+        let io = connect_ipc(&self.paths.socket).await.expect("connect");
         let mut wire = Wire(Framed::new(io, ClientCodec::new(Codec::MessagePack)));
         wire.0
             .send(ClientMessage::Hello(Hello {
@@ -118,7 +116,7 @@ impl Daemon {
     }
 }
 
-struct Wire(Framed<UnixStream, ClientCodec>);
+struct Wire(Framed<IpcStream, ClientCodec>);
 
 impl Wire {
     async fn recv(&mut self) -> ServerMessage {

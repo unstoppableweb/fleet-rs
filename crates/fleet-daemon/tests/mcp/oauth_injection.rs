@@ -525,6 +525,7 @@ fn private_client_secret_file(temp: &TempDir) -> PathBuf {
     path
 }
 
+#[cfg(unix)]
 pub(super) async fn signed_in_claude_http(kernel: &Kernel, temp: &TempDir) -> OAuthStub {
     let stub = OAuthStub::start().await;
     let name = "docs".parse::<McpServerName>().unwrap();
