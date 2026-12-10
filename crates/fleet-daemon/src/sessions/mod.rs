@@ -1284,6 +1284,11 @@ impl SessionManager {
     }
 
     #[cfg(feature = "test-support")]
+    pub fn idle_handoff_finished(&self) -> &env::QueuedProbe {
+        &self.env.idle_handoff_finished
+    }
+
+    #[cfg(feature = "test-support")]
     pub fn lineage_route_wait_pause(&self) -> &env::TestPause {
         &endpoint::LINEAGE_ROUTE_WAIT_PAUSE
     }
@@ -2098,6 +2103,11 @@ impl SessionManager {
     #[cfg(test)]
     pub(crate) fn turn_settlement_gate(&self) -> &crate::test_gate::Gate {
         &self.env.turn_settlement_gate
+    }
+
+    #[cfg(test)]
+    pub(crate) fn idle_handoff_waiting(&self) -> &crate::test_gate::Gate {
+        &self.env.idle_handoff_waiting
     }
 
     #[cfg(test)]

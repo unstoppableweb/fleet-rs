@@ -100,6 +100,9 @@ pub(super) struct Env {
     /// session (no deadline): a stop of the session cancels the wait instead
     /// of finding it "starting" for as long as the queue is.
     pub(super) queued_opens: Mutex<HashMap<SessionId, CancellationToken>>,
+    pub(super) idle_handoff_opens: Mutex<HashMap<SessionId, Arc<CancellationToken>>>,
+    #[cfg(feature = "test-support")]
+    pub(super) idle_handoff_finished: QueuedProbe,
     /// The delegation broker's hooks, registered once after construction
     /// (the broker needs the manager, so the manager cannot take it).
     pub(super) hooks: OnceLock<SharedHooks>,
@@ -176,6 +179,8 @@ pub(super) struct Env {
     pub(crate) local_end_batch_gate: crate::test_gate::Gate,
     #[cfg(test)]
     pub(crate) turn_settlement_gate: crate::test_gate::Gate,
+    #[cfg(test)]
+    pub(crate) idle_handoff_waiting: crate::test_gate::Gate,
     #[cfg(test)]
     pub(crate) background_expiry_committed: crate::test_gate::Gate,
     #[cfg(test)]
@@ -588,6 +593,9 @@ impl Env {
             },
             attachments: crate::attachments::Attachments::new(&deps.paths),
             queued_opens: Mutex::new(HashMap::new()),
+            idle_handoff_opens: Mutex::new(HashMap::new()),
+            #[cfg(feature = "test-support")]
+            idle_handoff_finished: QueuedProbe::default(),
             deps,
             drivers,
             worktrees,
@@ -641,6 +649,8 @@ impl Env {
             local_end_batch_gate: crate::test_gate::Gate::default(),
             #[cfg(test)]
             turn_settlement_gate: crate::test_gate::Gate::default(),
+            #[cfg(test)]
+            idle_handoff_waiting: crate::test_gate::Gate::default(),
             #[cfg(test)]
             background_expiry_committed: crate::test_gate::Gate::default(),
             #[cfg(test)]

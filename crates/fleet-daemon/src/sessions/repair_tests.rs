@@ -536,7 +536,7 @@ async fn gate230_send_after_mailbox_close_resolves_idle_park() {
 
 #[tokio::test]
 async fn gate230_send_after_mailbox_close_resolves_handoff_park() {
-    send_after_parked_mailbox_close(super::super::actor::ClosePolicy::Handoff).await;
+    send_after_parked_mailbox_close(super::super::actor::ClosePolicy::Handoff(false)).await;
 }
 
 async fn send_after_parked_mailbox_close(policy: super::super::actor::ClosePolicy) {
@@ -545,7 +545,7 @@ async fn send_after_parked_mailbox_close(policy: super::super::actor::ClosePolic
     let rig = Rig::new().await;
     let session = rig.live_session().await;
     let turn = TurnId::new();
-    let pending = if policy == ClosePolicy::Handoff {
+    let pending = if matches!(policy, ClosePolicy::Handoff(_)) {
         let row = rig
             .kernel
             .sessions
@@ -576,6 +576,7 @@ async fn send_after_parked_mailbox_close(policy: super::super::actor::ClosePolic
             let live = rig.env().index.live(session).unwrap();
             live.call(|reply| {
                 Command::HandoffPark(Box::new(HandoffParkCmd {
+                    automatic: false,
                     pending,
                     attachments: false,
                     guard: None,

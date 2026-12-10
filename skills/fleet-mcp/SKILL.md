@@ -634,10 +634,12 @@ its turn with its answer, so a plan-mode delegate never waits on an approval nob
 ### Harness handoff
 
 `fleet_session_set {session, harness: "claude" | "codex" | "acp", agent?, model?, effort?,
-force?, stop_tasks?}` queues a handoff: the session's **next message** (a person's or an agent's; not a
-conditional or scheduled send) parks the current agent, opens the new harness and sends
-it selected recent history from fleet's record in front of the message. The session keeps
-its id, worktree, transcript and permission mode (the authorized one, never a higher one).
+force?, stop_tasks?}` queues a handoff. The session keeps its id, worktree, transcript
+and authorized permission mode. If the person queues an unforced handoff during a turn,
+Fleet applies it when that turn ends and the session can safely restart. The person does
+not need to send a message. If Fleet cannot apply it at that boundary, the handoff stays
+pending. A later unconditional, unscheduled send can apply it. Agent and forced requests
+wait for such a send. Fleet sends the owed context with the first turn on the new harness.
 The new harness starts a new conversation, or resumes the one it had when the session
 left it and gets only the turns since then. `model`/`effort` are the new harness's;
 `agent` names an ACP agent (only with `harness: acp`). A session with background work is
@@ -653,8 +655,10 @@ agent's force, with or without `stop_tasks`; `stop_tasks` goes only with `force:
 result lists the named work as `stops_background_work` (kind, short id, start time; never a
 task's text) and the new harness reads how much of each kind. The result shows `pending_handoff`; picking the current harness
 or `{session, cancel_handoff: true}` (alone) drops it. Not with `speed` or
-`permission_mode`. If the new harness does not open, the message is refused and the
-session stays on its harness; the transcript records each handoff (`harness_transition`).
+`permission_mode`. If the target cannot open at the turn boundary, Fleet leaves the session
+parked on the current harness with a notice. The handoff stays pending. If a send starts the
+handoff and the target cannot open, Fleet refuses the message and keeps the old harness.
+The transcript records each committed handoff (`harness_transition`).
 An unresolved source checkpoint can postpone the handoff. The send uses the
 current harness and the session posts a `handoff_checkpoint_pending` notice,
 whether or not it had to reopen. After Fleet confirms the old process exited,

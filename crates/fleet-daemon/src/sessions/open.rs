@@ -1207,7 +1207,11 @@ async fn open_session_inner(
                 turn.choice_authority = choice_authority;
             }
             if let Some(stop) = delegate_stop {
-                turn.guard = Some(guard_first_dispatch(stop.clone(), turn.guard));
+                turn.guard = Some(guard_until_cancelled(
+                    stop.clone(),
+                    turn.guard,
+                    spawn_stopped,
+                ));
             }
             turn
         })
@@ -1627,19 +1631,23 @@ fn spawn_stopped() -> ServiceError {
     ServiceError::conflict("the delegation was stopped before its first turn").not_sent()
 }
 
-fn guard_first_dispatch(stop: CancellationToken, guard: Option<SendGuard>) -> SendGuard {
+pub(super) fn guard_until_cancelled(
+    cancel: CancellationToken,
+    guard: Option<SendGuard>,
+    cancelled: fn() -> ServiceError,
+) -> SendGuard {
     Arc::new(move || {
-        let stop = stop.clone();
+        let cancel = cancel.clone();
         let guard = guard.clone();
         Box::pin(async move {
-            if stop.is_cancelled() {
-                return Err(spawn_stopped());
+            if cancel.is_cancelled() {
+                return Err(cancelled());
             }
             if let Some(guard) = guard {
                 guard().await?;
             }
-            if stop.is_cancelled() {
-                return Err(spawn_stopped());
+            if cancel.is_cancelled() {
+                return Err(cancelled());
             }
             Ok(())
         })

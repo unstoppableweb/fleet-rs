@@ -1928,10 +1928,11 @@ pub(crate) enum SessionCommand {
     /// used alone on a settled, resumable session; it parks a live idle agent
     /// and the next message resumes the same conversation with the chosen auth.
     /// Start a new Antigravity session to change between native and Gemini auth.
-    /// `--harness` queues a harness handoff instead: the next message that
-    /// is not conditional or scheduled parks this agent, opens the new harness (a new conversation, or the one it
-    /// had when the session left it) and sends it selected recent history in
-    /// front of the message. `--model` and `--effort` given with it are the
+    /// `--harness` queues a harness handoff instead. If you queue it without
+    /// force during a turn, Fleet applies it when that turn ends and the session
+    /// can safely restart. A later unconditional, unscheduled send can apply a
+    /// pending handoff. Fleet sends the owed context with the first turn on the
+    /// new harness. `--model` and `--effort` given with it are the
     /// new harness's. Background work refuses it unless `--force` with a
     /// `--stop <token>` for each running task, which stops that work and
     /// lists it. `--cancel-handoff` drops a pending handoff.
@@ -1959,10 +1960,9 @@ pub(crate) enum SessionCommand {
         /// Use alone.
         #[arg(long, conflicts_with_all = ["endpoint", "model", "effort", "speed", "mode"])]
         no_endpoint: bool,
-        /// Hand the session to another harness with its next message that is
-        /// not conditional or scheduled (`--model`/`--effort` are for that
-        /// harness). Picking the current
-        /// harness cancels a pending handoff.
+        /// Queue a handoff to another harness. Your unforced request during a
+        /// turn can apply when that turn ends. A later unconditional, unscheduled
+        /// send can apply a pending handoff. Picking the current harness cancels it.
         #[arg(long, value_enum, conflicts_with_all = ["endpoint", "no_endpoint", "speed", "mode", "cancel_handoff", "reaffirm_model_choice"])]
         harness: Option<HarnessArg>,
         /// The ACP agent of `--harness acp` (e.g. `antigravity`); the

@@ -443,6 +443,12 @@ impl Env {
                 }
             }
         };
+        if matches!(edit, HandoffEdit::Cancel)
+            && let Some(cancel) = self.idle_handoff_open(id)
+        {
+            self.check_reopen_guard(guard.as_ref()).await?;
+            cancel.cancel();
+        }
         // The caller's reach is checked again where the row changes, after
         // any wait for the actor or the slot.
         self.edit_row_from(
@@ -488,6 +494,7 @@ pub(super) fn may_hand_off(
 /// What an open that applies a handoff carries: the durable row as it stays
 /// until the new harness is open, and what the actor writes at the commit.
 pub(super) struct HandoffOpen {
+    pub(super) idle: Option<Box<IdleHandoff>>,
     /// The row with the old harness and its native ref. The open's `Starting`
     /// and failure writes use it; only the committed row names the target.
     pub(super) durable: Session,
@@ -508,6 +515,12 @@ pub(super) struct HandoffOpen {
     /// commit so no fork pairs the old harness with the new native ref;
     /// released before the first turn (a guarded ACP model check takes it).
     pub(super) hold: Option<super::source_use::SourceHold>,
+}
+
+pub(super) struct IdleHandoff {
+    pub(super) pending: ItemId,
+    pub(super) guard: Option<crate::reach::SendGuard>,
+    pub(super) cancel: Arc<tokio_util::sync::CancellationToken>,
 }
 
 /// The header facts of a handoff context.
@@ -594,7 +607,7 @@ impl Env {
     pub(super) async fn prepare_handoff(
         &self,
         row: &Session,
-        input: &fleet_core::event::TurnInput,
+        attachments: bool,
     ) -> Result<(Session, HandoffOpen), (ServiceError, HandoffFailure)> {
         let pending = row
             .handoff
@@ -610,7 +623,7 @@ impl Env {
             .driver_for(pending.harness.kind)
             .map_err(|e| (e, HandoffFailure::Unavailable))?;
         let caps = driver.capabilities(pending.harness.agent.as_deref());
-        if !input.attachments.is_empty() && !caps.attachments {
+        if attachments && !caps.attachments {
             return Err((
                 ServiceError::unsupported("the new harness cannot take attached files"),
                 HandoffFailure::Attachments,
@@ -810,6 +823,7 @@ impl Env {
         Ok((
             target,
             HandoffOpen {
+                idle: None,
                 durable: row.clone(),
                 pending,
                 resumed,
@@ -861,10 +875,15 @@ impl Env {
             .as_ref()
             .map(|h| h.stopped.clone())
             .unwrap_or_default();
-        let item = (!stored).then(|| fleet_core::event::Item {
+        let recovery = if pending.is_some() {
+            ItemId::new()
+        } else {
+            applying
+        };
+        let item = (!stored || recovery != applying).then(|| fleet_core::event::Item {
             created_at: None,
             source: None,
-            id: applying,
+            id: recovery,
             turn: None,
             parent: None,
             native_id: None,
@@ -894,14 +913,10 @@ impl Env {
         let mut target = row.clone();
         target.native = fleet_core::model::NativeRef::default();
         let mut state = row.handoff.as_deref().cloned().unwrap_or_default();
-        if state.pending.as_ref().is_some_and(|p| p.id == applying) {
-            state.pending = None;
-            state.rev += 1;
-        }
         state.applying = None;
         state.stopped.clear();
         state.due_sent = None;
-        state.due = Some(applying);
+        state.due = Some(recovery);
         state.earlier.retain(|e| e.harness != row.harness);
         target.handoff = Some(Box::new(state));
         // Not a handoff of its own: the record is only what the open needs.
@@ -917,6 +932,7 @@ impl Env {
         Ok((
             target,
             HandoffOpen {
+                idle: None,
                 durable: row.clone(),
                 pending,
                 resumed: false,

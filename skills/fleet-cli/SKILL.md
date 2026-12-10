@@ -1364,9 +1364,12 @@ fleet session deny <ses> <req>                       # keep planning, send nothi
   Requires `fleetd` feature `session.endpoint`; upgrade and restart the daemon if missing.
 - `fleet session set <ses> --harness claude|codex|acp [--agent NAME] [--model M]
   [--effort E] [--force --stop <token>…]` queues a **harness handoff**: the session keeps its id,
-  worktree and transcript, and its **next message** (yours or an agent's; not a
-  conditional or scheduled send) parks the current agent, opens the new harness and
-  sends it selected recent history from fleet's record in front of the message. The
+  worktree and transcript. If the person queues an unforced handoff during a turn,
+  Fleet applies it when that turn ends and the session can safely restart. The
+  person does not need to send a message. If Fleet cannot apply it then, the handoff
+  stays pending. A later unconditional, unscheduled send can apply it. Agent and
+  forced requests wait for such a send. Fleet sends the owed context with the
+  first turn on the new harness. The
   new harness starts a new conversation, or resumes the one it had when the session
   left it (only the turns since then are sent). `--model`/`--effort` are the new
   harness's; `--agent` names an ACP agent (`antigravity`). It opens with the session's
@@ -1395,8 +1398,10 @@ fleet session deny <ses> <req>                       # keep planning, send nothi
   `handoff_transcript_gap` notice if some records may be missing. A checked
   native fork still needs native history agreement. A recorded Codex transcript
   gap also adds a warning to the context sent to the new harness.
-  If the new harness does not open, the
-  message is refused and the session stays on its harness. Not with `--endpoint`,
+  If the target cannot open at the turn boundary, Fleet leaves the session parked
+  on its current harness with a notice. The handoff stays pending. If a send
+  starts the handoff and the target cannot open, Fleet refuses the message and
+  keeps the old harness. Not with `--endpoint`,
   `--no-endpoint`, `--speed` or `--mode`. Requires `fleetd` feature `session.handoff`;
   an older daemon is refused locally (it would apply `--model` to the current harness).
   `--force` also requires `session.handoff_named_force`; without it the force is refused

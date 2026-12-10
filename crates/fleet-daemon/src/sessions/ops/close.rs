@@ -47,6 +47,9 @@ impl Env {
                         check_live_admission(reach, caller, &live).await?;
                         admitted = Some(live.generation.clone());
                     }
+                    if mode == CloseMode::Stop {
+                        self.cancel_idle_handoff(id);
+                    }
                     let acp = live.row.lock().harness.kind == HarnessKind::Acp;
                     let in_progress = || {
                         let close = live.acp_close.lock();
@@ -118,12 +121,16 @@ impl Env {
                 // (Only a stop: a park leaves the start in line and is
                 // refused like any park of a session that is starting.)
                 Some(Slot::Opening(_))
-                    if mode == CloseMode::Stop && self.cancel_queued_open(id) => {}
+                    if mode == CloseMode::Stop
+                        && (self.cancel_queued_open(id) || self.cancel_idle_handoff(id)) => {}
                 Some(Slot::Opening(_)) if !ancestor => {
                     return Err(ServiceError::conflict(format!("session {id} is starting")));
                 }
                 Some(Slot::Opening(_)) => {}
                 None => {
+                    if mode == CloseMode::Stop {
+                        self.cancel_idle_handoff(id);
+                    }
                     if let Ok(claim) = self.claim(id) {
                         let usage = if mode == CloseMode::Stop {
                             self.usage_mark(id)
