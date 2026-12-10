@@ -497,130 +497,24 @@ async fn startup_failure_surfaces_stderr_in_the_launch_error() {
 }
 
 #[tokio::test]
-async fn appended_prompt_is_not_in_initialize_failure_diagnostics() {
-    for response in [CONTROL_FAILURE, RESULT_FAILURE, ""] {
-        check_initialize_failure(response, "", false).await;
-    }
-}
-
-#[tokio::test]
-async fn append_startup_classifies_numeric_401() {
-    let response = RESULT_FAILURE.replace(
-        "\"is_error\":true",
-        "\"is_error\":true,\"api_error_status\":401",
-    );
-    check_initialize_failure(&response, "", true).await;
-}
-
-#[tokio::test]
-async fn append_startup_classifies_terminal_auth_status() {
-    check_initialize_failure(CONTROL_FAILURE, r#", "isAuthenticating":false"#, true).await;
-    check_initialize_failure("", r#", "isAuthenticating":false"#, true).await;
-}
-
-#[tokio::test]
-async fn echoed_auth_word_does_not_classify_as_auth() {
-    check_initialize_failure(
-        &CONTROL_FAILURE.replace("MARKER", "login MARKER"),
-        "",
-        false,
-    )
-    .await;
-}
-
-const CONTROL_FAILURE: &str = r#"{"type":"control_response","response":{"subtype":"error","request_id":"%s","error":"MARKER"}}"#;
-const RESULT_FAILURE: &str =
-    r#"{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["MARKER"]}"#;
-
-async fn check_initialize_failure(response: &str, auth_status: &str, auth: bool) {
-    const MARKER: &str = "fleet-initialize-echo-marker";
-    let response = response.replace("MARKER", MARKER);
+async fn a_session_with_an_append_discards_stderr() {
+    const MARKER: &str = "fleet-stderr-marker";
     let body = format!(
         r#"IFS= read -r line
-case "$line $*" in *'{MARKER}'*) ;; *) exit 2 ;; esac
-printf yes > "$FAKE_DIR/echoed.txt"
-id=$(printf '%s' "$line" | sed 's/.*"request_id":"\([^"]*\)".*/\1/')
-echo 'Unauthorized: {MARKER}' >&2
-if [ -n '{response}{auth_status}' ]; then
-    printf '%s\n' '{{"type":"auth_status","error":"{MARKER}"{auth_status}}}'
-fi
-if [ -n '{response}' ]; then printf '{response}\n' "$id"; fi
+case "$line" in *'{MARKER}'*) ;; *) exit 2 ;; esac
+echo '{MARKER}' >&2
+printf yes > "$FAKE_DIR/wrote-stderr.txt"
+exit 1
 "#
     );
     let (fx, driver) = Fixture::new(&body);
     let mut spec = fx.spec();
-    spec.system_prompt_append = Some(if response.contains("login") {
-        format!("login {MARKER}")
-    } else {
-        MARKER.into()
-    });
-    let path = fx.dir.path().join("log.txt");
-    let subscriber = tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::TRACE)
-        .with_writer(std::fs::File::create(&path).unwrap())
-        .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
-    let (sink, mut stream) = channel(64);
-    let error = driver.open(spec, sink).await.unwrap_err();
-    let mut event_echo = false;
-    while let Some(event) = tokio::time::timeout(Duration::from_secs(30), stream.recv())
-        .await
-        .unwrap()
-    {
-        event_echo |= format!("{event:?}").contains(MARKER);
-    }
-    let logs = std::fs::read_to_string(path).unwrap();
-    assert_eq!(fx.read("echoed.txt"), "yes");
-    assert!(logs.contains("spawned child"));
-    assert_eq!(
-        (
-            format!("{error:?}").contains(MARKER),
-            event_echo,
-            logs.contains(MARKER)
-        ),
-        (false, false, false)
-    );
-    assert_eq!(matches!(error, HarnessError::Auth(_)), auth, "{error:?}");
-}
-
-#[tokio::test]
-async fn appended_prompt_is_not_in_first_native_init_diagnostics() {
-    const MARKER: &str = "fleet-native-init-echo-marker";
-    let body = r#"
-IFS= read -r init
-reply_ok "$init"
-IFS= read -r user
-case "$user" in *'"type":"user"'*) ;; *) exit 2 ;; esac
-printf '{"type":"system","subtype":"init","plugin_errors":["fleet-native-init-echo-marker"],"permissionMode":"fleet-native-init-echo-marker"}\n'
-printf '{"type":"assistant","message":{"id":"m1","content":[{"type":"text","text":"ordinary reply"}]}}\n'
-echo 'fleet-native-init-echo-marker' >&2
-exit 3
-"#;
-    let (fx, driver) = Fixture::new(body);
-    let mut spec = fx.spec();
     spec.system_prompt_append = Some(MARKER.into());
-    let path = fx.dir.path().join("log.txt");
-    let subscriber = tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::TRACE)
-        .with_writer(std::fs::File::create(&path).unwrap())
-        .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
-    let (sink, mut stream) = channel(64);
-    let session = driver.open(spec, sink).await.unwrap();
-    session
-        .start_turn(TurnId::new(), TurnInput::text("go"))
-        .await
-        .unwrap();
-    let events = format!("{:?}", until(&mut stream, is_exit).await);
-    let logs = std::fs::read_to_string(path).unwrap();
-    assert!(
-        events.contains("plugin_error") && events.contains(r#"Text { text: "ordinary reply" }"#)
-    );
-    assert!(logs.contains("spawned child"));
-    assert_eq!(
-        (events.contains(MARKER), logs.contains(MARKER)),
-        (false, false)
-    );
+    let (sink, _stream) = channel(8);
+    let error = driver.open(spec, sink).await.unwrap_err();
+    assert_eq!(fx.read("wrote-stderr.txt"), "yes");
+    assert!(matches!(&error, HarnessError::Launch { .. }), "{error:?}");
+    assert!(!format!("{error:?}").contains(MARKER));
 }
 
 #[tokio::test]

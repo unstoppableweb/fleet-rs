@@ -156,8 +156,7 @@ impl Drop for ManagedMcpLine {
 /// Commands from the session handle to the actor.
 pub(crate) enum Cmd {
     Initialize {
-        sdk_servers: bool,
-        append_system_prompt: Option<String>,
+        append: Option<String>,
         reply: oneshot::Sender<Result<(), HarnessError>>,
     },
     StartTurn {
@@ -324,18 +323,10 @@ impl Drop for ExitGuard {
 
 impl Link {
     /// Sends `initialize` and waits for the CLI's answer.
-    pub(crate) async fn initialize(
-        &self,
-        sdk_servers: bool,
-        append_system_prompt: Option<String>,
-    ) -> Result<(), HarnessError> {
+    pub(crate) async fn initialize(&self, append: Option<String>) -> Result<(), HarnessError> {
         let (reply, rx) = oneshot::channel();
         self.cmd_tx
-            .send(Cmd::Initialize {
-                sdk_servers,
-                append_system_prompt,
-                reply,
-            })
+            .send(Cmd::Initialize { append, reply })
             .await
             .map_err(|_| HarnessError::Closed)?;
         rx.await.map_err(|_| HarnessError::Closed)?
@@ -444,9 +435,6 @@ where
         background_truncated: false,
         limits,
         pending: HashMap::new(),
-        private_startup: false,
-        init_acknowledged: false,
-        startup_auth_failed: false,
         next_ctl: 0,
         usage: crate::usage::Tracker::new(fresh, &shared.native.lock().extra),
         cost_baseline: fresh.then_some(0.0),
@@ -597,9 +585,6 @@ struct Actor<R> {
     background_truncated: bool,
     limits: Limits,
     pending: HashMap<String, PendingCtl>,
-    private_startup: bool,
-    init_acknowledged: bool,
-    startup_auth_failed: bool,
     next_ctl: u64,
     /// Last cumulative `total_cost_usd`; `None` while unknown (resumed).
     cost_baseline: Option<f64>,
@@ -731,16 +716,10 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
 
     // ----- emitting and writing ------------------------------------------
 
-    fn diagnostic<'a>(&self, text: &'a str) -> &'a str {
-        if self.private_startup {
-            STARTUP_TEXT
-        } else {
-            text
-        }
-    }
-
     async fn emit(&mut self, kind: EventKind) {
-        self.send_event(HarnessEvent::Event(kind)).await;
+        if self.sink.emit(kind).await.is_err() {
+            self.fatal.get_or_insert(EndReason::SinkClosed);
+        }
     }
 
     async fn emit_all(&mut self, events: &mut Vec<EventKind>) {
@@ -753,9 +732,6 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
     /// unless they are what was reported last. A value that is not a list
     /// reports nothing.
     async fn report_commands(&mut self, commands: Option<Value>) {
-        if self.private_startup {
-            return;
-        }
         let Some(entries) = commands.and_then(slash_commands) else {
             return;
         };
@@ -765,14 +741,7 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
     }
 
     async fn send_event(&mut self, event: HarnessEvent) {
-        let event = if self.private_startup {
-            startup_event(event)
-        } else {
-            Some(event)
-        };
-        if let Some(event) = event
-            && self.sink.send(event).await.is_err()
-        {
+        if self.sink.send(event).await.is_err() {
             self.fatal.get_or_insert(EndReason::SinkClosed);
         }
     }
@@ -889,20 +858,14 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
         if let EndBy::Native(Some(status)) = by {
             self.send_event(HarnessEvent::RetryHint { status }).await;
         }
-        let event = if by == EndBy::Fleet {
-            HarnessEvent::LocalTurnEnd {
-                turn,
-                outcome,
-                usage,
-            }
-        } else {
-            HarnessEvent::Event(EventKind::TurnEnded {
-                turn,
-                outcome,
-                usage,
-            })
-        };
-        self.send_event(event).await;
+        if self
+            .sink
+            .emit_turn_end(turn, outcome, usage, by == EndBy::Fleet)
+            .await
+            .is_err()
+        {
+            self.fatal.get_or_insert(EndReason::SinkClosed);
+        }
     }
 
     // ----- control requests we send --------------------------------------
@@ -953,8 +916,7 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
             if let Some(p) = self.pending.remove(&id) {
                 match p.kind {
                     PendingKind::Init(reply) => {
-                        let _ = reply
-                            .send(Err(self.startup_error(HarnessError::Timeout("initialize"))));
+                        let _ = reply.send(Err(HarnessError::Timeout("initialize")));
                     }
                     PendingKind::Mode(_) => {
                         self.emit(notice(
@@ -1061,16 +1023,10 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
             return;
         }
         match cmd {
-            Cmd::Initialize {
-                sdk_servers,
-                append_system_prompt,
-                reply,
-            } => {
-                self.private_startup = append_system_prompt.is_some();
-                self.startup_auth_failed = false;
+            Cmd::Initialize { append, reply } => {
                 let managed = self.managed.clone();
                 let mut servers = Vec::new();
-                if sdk_servers {
+                if self.ctx.tools.is_some() {
                     servers.push(FLEET_MCP_SERVER_NAME);
                 }
                 if let Some(managed) = &managed {
@@ -1080,7 +1036,7 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
                 let request = OutRequest::Initialize {
                     hooks: None,
                     sdk_mcp_servers: (!servers.is_empty()).then_some(&servers),
-                    append_system_prompt: append_system_prompt.as_deref(),
+                    append_system_prompt: append.as_deref(),
                 };
                 let timeout = self.limits.startup_timeout;
                 self.send_ctl(request, PendingKind::Init(reply), timeout)
@@ -1305,7 +1261,6 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
             let message = error
                 .filter(|e| !e.trim().is_empty())
                 .unwrap_or_else(|| "compaction failed".to_owned());
-            let message = self.diagnostic(&message).to_owned();
             self.emit(notice(Severity::Warning, "compact_failed", message.clone()))
                 .await;
             self.compact_failed = Some(message);
@@ -1526,7 +1481,6 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
     }
 
     async fn unknown(&mut self, name: &str) {
-        let name = self.diagnostic(name);
         if self.unknown_seen.len() < MAX_UNKNOWN_KINDS && self.unknown_seen.insert(name.to_owned())
         {
             self.emit(notice(
@@ -1540,9 +1494,7 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
 
     async fn on_content(&mut self, frame: &Frame<'_>) {
         if let Some(parent) = frame.parent_tool_use_id.as_deref() {
-            if !self.private_startup {
-                self.on_sidechain(frame, parent).await;
-            }
+            self.on_sidechain(frame, parent).await;
             return;
         }
         let turn = if matches!(frame.ty.as_ref(), "stream_event" | "assistant") {
@@ -1558,13 +1510,6 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
             }
             turn
         };
-        if self.private_startup {
-            if frame.ty == "assistant" && frame.error.is_some() {
-                self.emit(notice(Severity::Warning, "assistant_error", ""))
-                    .await;
-            }
-            return;
-        }
         let mut out = Vec::new();
         let shared = &self.shared;
         let res = self.norm.on_frame(
@@ -1628,7 +1573,7 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
     }
 
     async fn on_result(&mut self, text: &str) {
-        let mut parsed: ResultMsg = serde_json::from_str(text).unwrap_or_else(|e| ResultMsg {
+        let parsed: ResultMsg = serde_json::from_str(text).unwrap_or_else(|e| ResultMsg {
             is_error: true,
             result: Some(format!("unreadable result message: {e}")),
             ..ResultMsg::default()
@@ -1641,11 +1586,6 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
         }
         if !self.usage.accepts(parsed.result_index) {
             return;
-        }
-        if self.private_startup {
-            (parsed.errors, parsed.result) = (Vec::new(), Some(STARTUP_TEXT.into()));
-            parsed.model_usage = None;
-            parsed.model_usage_since_last_result = None;
         }
         let tokens = self.usage.report(&parsed);
         // Every accepted snapshot changes continuity, including abandoned turns.
@@ -1679,12 +1619,10 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
                 TurnOutcome::Failed { message, .. } => message,
                 other => format!("claude ended before initialize: {other:?}"),
             };
-            self.startup_auth_failed |= self.private_startup
-                && parsed.api_error_status.as_ref().and_then(Value::as_u64) == Some(401);
-            let _ = reply.send(Err(self.startup_error(HarnessError::Launch {
+            let _ = reply.send(Err(HarnessError::Launch {
                 program: "claude".into(),
-                message: self.diagnostic(&message).into(),
-            })));
+                message,
+            }));
             return;
         }
         let Some(turn) = self.turn_now() else {
@@ -1833,7 +1771,6 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
             SystemKind::Init => {
                 if let Ok(init) = serde_json::from_str::<InitMsg>(text) {
                     self.on_init(init).await;
-                    self.private_startup &= !self.init_acknowledged;
                 }
             }
             SystemKind::CommandsChanged => {
@@ -1949,7 +1886,7 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
     /// of (for example `ExitPlanMode`) is announced.
     async fn on_cli_mode(&mut self, arg: &str) {
         let Some(mode) = permission_mode_from_arg(arg) else {
-            tracing::debug!(session = %self.shared.session, mode = self.diagnostic(arg), "claude is in a permission mode fleet has no equivalent for");
+            tracing::debug!(session = %self.shared.session, mode = arg, "claude is in a permission mode fleet has no equivalent for");
             return;
         };
         self.apply_mode(mode).await;
@@ -1983,17 +1920,6 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
     /// changed (always, when a task has no `run_id`). Tasks that were already running keep their start time (the
     /// CLI reports a task's existence, not its age).
     async fn set_background(&mut self, reported: Vec<crate::wire::BackgroundTask>) {
-        if self.private_startup {
-            let busy = reported.iter().any(|task| !task.ambient);
-            self.background_truncated = busy;
-            self.shared.background.store(busy, Ordering::Release);
-            self.send_event(HarnessEvent::BackgroundWork {
-                tasks: Vec::new(),
-                truncated: busy,
-            })
-            .await;
-            return;
-        }
         let (mut tasks, truncated) = background::bound(
             reported
                 .into_iter()
@@ -2049,11 +1975,7 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
         self.shared
             .ask_unanswered
             .store(unanswered, Ordering::Release);
-        if let Some(id) = init
-            .session_id
-            .as_deref()
-            .filter(|id| !self.private_startup || uuid::Uuid::parse_str(id).is_ok())
-        {
+        if let Some(id) = init.session_id.as_deref() {
             let changed = {
                 let mut native = self.shared.native.lock();
                 if native.id.as_deref() == Some(id) {
@@ -2076,10 +1998,9 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
             self.on_cli_mode(mode).await;
         }
         // Every turn's `init` lists the skills again; only a change is news.
-        if !self.private_startup
-            && let Some(report) = self
-                .commands
-                .init(init.slash_commands.as_deref(), init.skills.as_deref())
+        if let Some(report) = self
+            .commands
+            .init(init.slash_commands.as_deref(), init.skills.as_deref())
         {
             self.send_event(HarnessEvent::Commands(report)).await;
         }
@@ -2114,7 +2035,7 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
             self.emit(notice(
                 Severity::Warning,
                 "plugin_error",
-                normalize::one_line(self.diagnostic(&err.to_string()), 300),
+                normalize::one_line(&err.to_string(), 300),
             ))
             .await;
         }
@@ -2156,26 +2077,12 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
 
     async fn on_auth_status(&mut self, text: &str) {
         let v: Value = serde_json::from_str(text).unwrap_or_default();
-        if self.private_startup
-            && let Some(authenticating) = v["isAuthenticating"].as_bool()
-        {
-            self.startup_auth_failed =
-                !authenticating && v["error"].as_str().is_some_and(|error| !error.is_empty());
-        }
         if let Some(err) = v.get("error").and_then(Value::as_str) {
             self.emit(notice(Severity::Error, "auth_status", err)).await;
         }
     }
 
     // ----- control_response / control_cancel_request ----------------------
-
-    fn startup_error(&self, fallback: HarnessError) -> HarnessError {
-        if self.startup_auth_failed {
-            HarnessError::Auth("Claude authentication failed.".into())
-        } else {
-            fallback
-        }
-    }
 
     async fn on_control_response(&mut self, frame: &Frame<'_>) {
         let Some(raw) = frame.response else {
@@ -2191,9 +2098,7 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
         let result = if body.subtype.as_ref() == "success" {
             Ok(())
         } else {
-            Err(self
-                .diagnostic(body.error.as_deref().unwrap_or("request failed"))
-                .to_owned())
+            Err(body.error.unwrap_or_else(|| "request failed".to_owned()))
         };
         let mut payload = body.response;
         match pending.kind {
@@ -2206,9 +2111,7 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
                             .and_then(|info| info.get("claude_code_version"))
                             .and_then(Value::as_str),
                     );
-                    if !self.private_startup
-                        && let Some(models) = payload.as_ref().and_then(|p| p.get("models"))
-                    {
+                    if let Some(models) = payload.as_ref().and_then(|p| p.get("models")) {
                         self.models.learn(models);
                     }
                     // Before the open completes: a session has its list
@@ -2216,14 +2119,8 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
                     // details) is dropped unread.
                     let commands = payload.as_mut().and_then(|p| p.get_mut("commands"));
                     self.report_commands(commands.map(Value::take)).await;
-                    self.init_acknowledged = true;
-                    self.private_startup &= !self.init_seen;
                 }
-                let _ =
-                    reply
-                        .send(result.map_err(|message| {
-                            self.startup_error(HarnessError::Protocol(message))
-                        }));
+                let _ = reply.send(result.map_err(HarnessError::Protocol));
             }
             PendingKind::Effort(effort) => match result {
                 Ok(()) => {
@@ -2442,19 +2339,18 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
         };
         // Cancellation wins over permission mode, and must not create a new
         // System turn from a timed-out turn's late permission request.
-        if self.private_startup
-            || self.stale
+        if self.stale
             || self.shared.turn.lock().interrupting
             || self.shared.closed.load(Ordering::Acquire)
             || self.closing.is_some()
         {
             let result = PermissionResult::Deny {
-                message: self.diagnostic("The turn was interrupted").to_owned(),
+                message: "The turn was interrupted".to_owned(),
                 interrupt: true,
             };
             self.write(success_line(&cli_id, serde_json::to_value(&result).ok()))
                 .await;
-            tracing::info!(session = %self.shared.session, request = %self.diagnostic(&cli_id), tool = %self.diagnostic(&req.tool_name),
+            tracing::info!(session = %self.shared.session, request = %cli_id, tool = %req.tool_name,
                 "permission_auto_cancelled: turn interrupted");
             self.emit(notice(
                 Severity::Info,
@@ -2476,7 +2372,7 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
                 updated_input: req.input,
                 updated_permissions: None,
             };
-            tracing::info!(session = %self.shared.session, request = %self.diagnostic(&cli_id), tool = %self.diagnostic(&req.tool_name), tool_use_id = ?req.tool_use_id.as_deref().map(|id| self.diagnostic(id)),
+            tracing::info!(session = %self.shared.session, request = %cli_id, tool = %req.tool_name, tool_use_id = ?req.tool_use_id,
                 "permission_auto_approved: full access");
             self.write(success_line(&cli_id, serde_json::to_value(&result).ok()))
                 .await;
@@ -2722,9 +2618,6 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
         self.shared.inflight.lock().clear();
 
         let Reaped { detail, exited } = self.proc.reaped().await;
-        let detail = self.diagnostic(&detail);
-        let exit_message = self.diagnostic(&exit_message(&reason, detail)).to_owned();
-        let unconfirmed = (!exited).then(|| format!("claude did not confirm its exit ({detail}); its process may still write to the conversation"));
         self.shared
             .history_process_exited
             .store(exited, Ordering::Release);
@@ -2733,20 +2626,20 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
                 TurnOutcome::Interrupted
             } else {
                 TurnOutcome::Failed {
-                    message: exit_message.clone(),
+                    message: exit_message(&reason, &detail),
                     retryable: !matches!(reason, EndReason::Protocol(_)),
                 }
             };
             let by = if exited { EndBy::Reaped } else { EndBy::Fleet };
             self.end_turn(by, outcome, None).await;
         }
-        for (_, pending) in std::mem::take(&mut self.pending) {
+        for (_, pending) in self.pending.drain() {
             match pending.kind {
                 PendingKind::Init(reply) => {
-                    let _ = reply.send(Err(self.startup_error(HarnessError::Launch {
+                    let _ = reply.send(Err(HarnessError::Launch {
                         program: "claude".into(),
-                        message: exit_message.clone(),
-                    })));
+                        message: exit_message(&reason, &detail),
+                    }));
                 }
                 PendingKind::Reload(reply) => {
                     let _ = reply.send(Err(HarnessError::Closed));
@@ -2762,6 +2655,7 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
         // stdin: ask the writer to stop; abort it if it is stuck on a pipe
         // nobody reads.
         let _ = self.out_tx.try_send(Out::Close);
+        drop(self.out_tx);
         self.writer_task.abort();
 
         // Only a confirmed exit ends a compaction that may still run; a
@@ -2770,90 +2664,19 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
         let exit = if exited {
             self.shared.compaction_step(CompactionStep::Closed);
             HarnessEvent::Exited {
-                error: (!requested).then_some(exit_message),
+                error: (!requested).then(|| exit_message(&reason, &detail)),
             }
         } else {
-            HarnessEvent::UnconfirmedExit { error: unconfirmed }
+            HarnessEvent::UnconfirmedExit {
+                error: Some(format!(
+                    "claude did not confirm its exit ({detail}); its process may still write to the conversation"
+                )),
+            }
         };
         if self.shared.claim_exit() {
-            self.send_event(exit).await;
+            let _ = self.sink.send(exit).await;
         }
     }
-}
-
-const STARTUP_TEXT: &str = "Claude startup diagnostic omitted.";
-
-pub(crate) fn startup_event(event: HarnessEvent) -> Option<HarnessEvent> {
-    use HarnessEvent::{
-        BackgroundWork, Event, Exited, InputSettled, LocalTurnEnd, NativeRef, PermissionMode,
-        RetryHint, UnconfirmedExit,
-    };
-    let outcome = |mut outcome| {
-        match &mut outcome {
-            TurnOutcome::Completed | TurnOutcome::Interrupted => {}
-            TurnOutcome::Failed {
-                message,
-                retryable: _,
-            } => *message = STARTUP_TEXT.into(),
-            TurnOutcome::LimitReached { limit } => *limit = STARTUP_TEXT.into(),
-        }
-        outcome
-    };
-    Some(match event {
-        Event(EventKind::Notice { notice: original }) => {
-            let code = match original.code.as_str() {
-                code @ ("assistant_error"
-                | "auth_status"
-                | "claude_init"
-                | "compact_boundary"
-                | "compact_failed"
-                | "fleet_tools_unavailable"
-                | "permission_auto_cancelled"
-                | "plugin_error"
-                | "rate_limited") => code,
-                _ => "claude_startup",
-            };
-            Event(notice(original.severity, code, STARTUP_TEXT))
-        }
-        Event(EventKind::TurnEnded {
-            turn, outcome: end, ..
-        }) => Event(EventKind::TurnEnded {
-            turn,
-            outcome: outcome(end),
-            usage: None,
-        }),
-        LocalTurnEnd {
-            turn, outcome: end, ..
-        } => LocalTurnEnd {
-            turn,
-            outcome: outcome(end),
-            usage: None,
-        },
-        BackgroundWork { tasks, truncated } => {
-            let busy = truncated || !tasks.is_empty();
-            let task =
-                || BackgroundTask::new("startup", background::BackgroundKind::Other, STARTUP_TEXT);
-            BackgroundWork {
-                tasks: busy.then(task).into_iter().collect(),
-                truncated: busy,
-            }
-        }
-        NativeRef(native) => NativeRef(fleet_core::model::NativeRef {
-            id: native.id.filter(|id| uuid::Uuid::parse_str(id).is_ok()),
-            extra: Value::Null,
-        }),
-        Exited { error } => Exited {
-            error: error.map(|_| STARTUP_TEXT.into()),
-        },
-        UnconfirmedExit { error } => UnconfirmedExit {
-            error: error.map(|_| STARTUP_TEXT.into()),
-        },
-        safe @ (Event(EventKind::TurnStarted { .. })
-        | PermissionMode(_)
-        | InputSettled { .. }
-        | RetryHint { .. }) => safe,
-        _ => return None,
-    })
 }
 
 fn exit_message(reason: &EndReason, detail: &str) -> String {

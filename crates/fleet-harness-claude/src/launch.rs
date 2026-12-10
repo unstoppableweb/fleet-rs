@@ -20,8 +20,6 @@ use uuid::Uuid;
 use crate::catalog::EFFORT_LEVELS;
 use crate::config::ClaudeConfig;
 
-/// Longest `--mcp-config` value passed on the command line
-/// (Linux caps a single argument at 128 KiB).
 const MAX_ARG_BYTES: usize = 100 * 1024;
 
 /// Asks for readable thinking (see [`plan`]).

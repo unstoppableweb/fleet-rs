@@ -14,7 +14,7 @@ use fleet_harness::tools::FLEET_MCP_SERVER_NAME;
 use fleet_harness::{
     CloseMode, EventSink, HarnessDriver, HarnessError, HarnessSession, ModelsSaved, SessionSpec,
 };
-use fleet_proc::{Child, ExitKind, ProcError, ShutdownLadder, SpawnSpec, StdioMode, Supervisor};
+use fleet_proc::{Child, ExitKind, ProcError, ShutdownLadder, SpawnSpec, Supervisor};
 use parking_lot::Mutex;
 
 use crate::catalog::ModelCache;
@@ -206,17 +206,14 @@ impl HarnessDriver for ClaudeDriver {
                 None => policy.remove(key),
             };
         }
-        let stderr = if spec.system_prompt_append.is_some() {
-            StdioMode::Null
-        } else {
-            StdioMode::Piped
-        };
-        let process = SpawnSpec::new(&cfg.binary)
+        let mut process = SpawnSpec::new(&cfg.binary)
             .args(&launch.args)
             .cwd(&spec.cwd)
             .env(policy)
-            .stderr(stderr)
             .label(format!("claude:{}", spec.session));
+        if spec.system_prompt_append.is_some() {
+            process = process.stderr(fleet_proc::StdioMode::Null);
+        }
         spec.ensure_can_open()?;
         let mut child = self
             .gateway_env
@@ -294,7 +291,7 @@ impl HarnessDriver for ClaudeDriver {
         // and registers the in-band fleet tool server when there is one.
         let init = tokio::time::timeout(
             cfg.startup_timeout + Duration::from_secs(5),
-            link.initialize(sdk_tools.is_some(), spec.system_prompt_append),
+            link.initialize(spec.system_prompt_append),
         )
         .await
         .unwrap_or(Err(HarnessError::Timeout("initialize")));
@@ -451,22 +448,21 @@ fn launch_error(cfg: &ClaudeConfig, error: &ProcError) -> HarnessError {
     }
 }
 
-fn looks_like_auth(s: &str) -> bool {
-    let s = s.to_ascii_lowercase();
-    [
-        "not logged in",
-        "login",
-        "authenticat",
-        "unauthorized",
-        "invalid api key",
-    ]
-    .iter()
-    .any(|needle| s.contains(needle))
-}
-
 /// Enriches a handshake failure with what the process said on stderr.
 fn startup_error(error: HarnessError, child: &Child) -> HarnessError {
     let tail = tail_of(&child.stderr_tail(), STDERR_TAIL_IN_ERROR);
+    let looks_like_auth = |s: &str| {
+        let s = s.to_ascii_lowercase();
+        [
+            "not logged in",
+            "login",
+            "authenticat",
+            "unauthorized",
+            "invalid api key",
+        ]
+        .iter()
+        .any(|needle| s.contains(needle))
+    };
     match error {
         HarnessError::Launch { program, message }
             if looks_like_auth(&format!("{message} {tail}")) =>

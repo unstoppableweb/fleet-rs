@@ -177,12 +177,14 @@ Unknown subtype => `{"subtype":"error","request_id":..,"error":"Unsupported cont
 - Other fields: `systemPrompt: string[]`, `appendSystemPrompt`, `systemPromptSnapshot`, `excludeDynamicSections`, `jsonSchema`, `planModeInstructions`, `toolAliases`, `title`, `skills[]`, `promptSuggestions`, `agentProgressSummaries`, `forwardSubagentText`, `supportedDialogKinds[]`, `perTaskStopAffordance`, `plugins[]` (needs `--await-initialize`), `workspaceTrust` [TS buildInitializeRequest]. Effect of `appendSystemPrompt` on the model is **not verified** (only acceptance).
 
 **Fleet append transport [UNVERIFIED with the real CLI].** Fake peers check
-that Fleet sends `appendSystemPrompt` over stdin on open. Fleet omits
+that Fleet sends `appendSystemPrompt` over stdin on open. Fleet does not add
+the appended instructions to command-line arguments or the environment. Fleet omits
 `systemPrompt` and `systemPromptSnapshot`. A successful handshake does not
 show that Claude used the append. The owner must approve a live check of
 new, resumed, forked, and handoff sessions, including after compaction.
-With an append, Fleet uses structured auth signals and discards stderr. A failure reported only on stderr cannot produce a typed auth error.
-Until Fleet handles both a successful initialize acknowledgment and the first native init, or the child exits, Fleet emits only fixed notices and typed lifecycle data. It drops early transcript content.
+With an append, Fleet discards stderr. A failure reported only on stderr cannot produce a typed auth error.
+
+During startup, the Claude CLI can include the appended instructions in a diagnostic. Fleet tracks this limit as follow-up work. Live validation that the Claude CLI applies the appended instructions is pending.
 
 Initialize **response** keys (success `response`) [LIVE run1 line 1]:
 `account{email,organization,subscriptionType,apiProvider}, agents[{name,description}], analytics_disabled, available_output_styles, capabilities, claude_code_version, commands[{name,description,argumentHint,builtin}], current_permission_mode, fast_mode_state, fast_mode_disabled_reason, feedback_mode, models[{value,resolvedModel,displayName,description,supportsEffort,supportedEffortLevels,supportsAdaptiveThinking,supportsFastMode,supportsAutoMode,supportsThinkingOff}], output_style, pid, session_state, user_output_styles_dir, remote_control_*`; the envelope also carries `pending_permission_requests` / `pending_user_dialog_requests` (null on a fresh session). **Contains account email/org: never log it raw.** With `sdkMcpServers`, the CLI performs the MCP `initialize` handshake *before* answering `initialize`; the SDK must keep reading and answering `mcp_message` while it waits [LIVE run10: mcp_message at 346 ms, init response at 350 ms].

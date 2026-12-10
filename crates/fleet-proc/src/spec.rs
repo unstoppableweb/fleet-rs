@@ -287,7 +287,7 @@ impl SpawnSpec {
         self
     }
 
-    /// Wire stderr (default [`StdioMode::Piped`]). Null disables capture and logging.
+    /// Wire stderr (default [`StdioMode::Piped`]).
     #[must_use]
     pub fn stderr(mut self, mode: StdioMode) -> Self {
         self.stderr = mode;

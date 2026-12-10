@@ -427,8 +427,11 @@ async fn managed_dispatch_replies_to_rejections_and_cancels_at_capacity() {
         tools: Some(builtin.clone()),
         ..RigOptions::default()
     });
-    let (initialize, open) = begin_private_initialize(&mut rig).await;
-    assert_eq!(initialize["request"]["sdkMcpServers"], json!(["managed"]));
+    let (initialize, open) = begin_append_initialize(&mut rig).await;
+    assert_eq!(
+        initialize["request"]["sdkMcpServers"],
+        json!(["fleet", "managed"])
+    );
     let cli = &mut rig.cli;
     let frame = |id: &str, server: &str, message: Value| {
         json!({
@@ -558,12 +561,15 @@ impl ToolHost for EchoHost {
 
 #[tokio::test]
 async fn initialize_handshake_registers_the_fleet_server() {
-    let mut r = rig(RigOptions::default());
+    let mut r = rig(RigOptions {
+        tools: Some(Arc::new(EchoHost)),
+        ..RigOptions::default()
+    });
     let session = Arc::clone(&r.session);
     let init = tokio::spawn(async move {
         session
             .link()
-            .initialize(true, Some("-wire marker\nélan".into()))
+            .initialize(Some("-wire marker\nélan".into()))
             .await
     });
     let req = r.cli.recv().await;
@@ -577,267 +583,19 @@ async fn initialize_handshake_registers_the_fleet_server() {
     init.await.unwrap().unwrap();
 }
 
-const PRIVATE_DIAGNOSTIC: &str = "fleet-private-diagnostic-marker";
-
-#[test]
-fn private_event_projection_has_no_child_text() {
-    let marker = PRIVATE_DIAGNOSTIC;
-    let turn = TurnId::new();
-    let item = fleet_core::ItemId::new();
-    let request = fleet_core::RequestId::new();
-    let notice = json!({"severity":"warning","message":marker,"code":marker,
-        "limit":{"window":marker,"percent":80,"resets_at":99}});
-    let failed = json!({"outcome":"failed","message":marker,"retryable":true});
-    let state = json!({"state":"failed","reason":marker});
-    let harness = json!({"kind":"claude","agent":marker});
-    let bodies = [
-        json!({"type":"message","role":"assistant","content":[{"type":"text","text":marker}]}),
-        json!({"type":"reasoning","text":marker}),
-        json!({"type":"tool_call","name":marker,"title":marker,"kind":"execute","input":{(marker):marker},"status":"failed","output":marker,"output_blob":marker}),
-        json!({"type":"plan","entries":[{"text":marker,"status":"pending"}],"markdown":marker,"explanation":marker}),
-        json!({"type":"turn_end","outcome":"failed","message":marker,"retryable":true}),
-        json!({"type":"notice","severity":"warning","message":marker,"code":marker,"limit":{"window":marker}}),
-        json!({"type":"account_transition","at":0,"connection":marker,"from":marker,"to":marker,"from_label":marker,"to_label":marker}),
-        json!({"type":"harness_transition","at":0,"from":harness,"to":harness,"from_model":marker,"to_model":marker,"from_native":marker,"outcome":{"kind":"applied"}}),
-        json!({"type":"session_created","at":0}),
-        json!({"type":"session_labels","at":0,"labels":{"task":marker}}),
-        json!({"type":"focused_response","text":marker}),
-        json!({"type":"session_state","at":0,"state":state}),
-    ];
-    let mut cases = vec![
-        json!({"type":"state","state":state}),
-        json!({"type":"turn_started","turn":turn,"provenance":{"by":"human"}}),
-        json!({"type":"turn_ended","turn":turn,"outcome":failed}),
-        json!({"type":"turn_ended","turn":turn,"outcome":{"outcome":"limit_reached","limit":marker}}),
-        json!({"type":"item_delta","item":item,"delta":{"type":"text","text":marker}}),
-        json!({"type":"item_delta","item":item,"delta":{"type":"tool_output","text":marker}}),
-        json!({"type":"approval_requested","request":{"id":request,"turn":turn,"subject":{"kind":"question","prompt":marker},"options":[{"id":marker,"label":marker,"effect":"deny_once"}]}}),
-        json!({"type":"approval_resolved","request":request,"decision":{"decision":"selected","option":marker,"effect":"deny_once","message":marker}}),
-        json!({"type":"usage","usage":{"scope":"turn","input_tokens":13,"output_tokens":0,"cache_read_tokens":0,"cache_write_tokens":0}}),
-        json!({"type":"notice","notice":notice}),
-        json!({"type":"child_linked","child":SessionId::new()}),
-    ];
-    cases.extend(bodies.map(|body| json!({"type":"item_upserted","item":{"id":item,"turn":turn,"body":body,"native_id":marker}})));
-    for input in cases {
-        let event: EventKind = serde_json::from_value(input.clone())
-            .unwrap_or_else(|error| panic!("{error}: {input}"));
-        let can_contain_text = match &event {
-            EventKind::State { .. }
-            | EventKind::TurnEnded { .. }
-            | EventKind::ItemDelta { .. }
-            | EventKind::ApprovalRequested { .. }
-            | EventKind::ApprovalResolved { .. }
-            | EventKind::Notice { .. } => true,
-            EventKind::TurnStarted { .. }
-            | EventKind::Usage { .. }
-            | EventKind::ChildLinked { .. } => false,
-            EventKind::ItemUpserted { item } => match &item.body {
-                ItemBody::Message { .. }
-                | ItemBody::Reasoning { .. }
-                | ItemBody::ToolCall(_)
-                | ItemBody::Plan { .. }
-                | ItemBody::TurnEnd(_)
-                | ItemBody::Notice(_)
-                | ItemBody::AccountTransition(_)
-                | ItemBody::HarnessTransition(_)
-                | ItemBody::SessionLabels { .. }
-                | ItemBody::FocusedResponse { .. }
-                | ItemBody::SessionState { .. } => true,
-                ItemBody::SessionCreated { .. } => item.native_id.is_some(),
-            },
-        };
-        assert_eq!(
-            serde_json::to_string(&event).unwrap().contains(marker),
-            can_contain_text
-        );
-        let output = engine::startup_event(HarnessEvent::Event(event.clone()));
-        if matches!(event, EventKind::TurnStarted { .. }) {
-            assert_eq!(output, Some(HarnessEvent::Event(event)));
-        } else if let Some(HarnessEvent::Event(output)) = output {
-            assert!(!serde_json::to_string(&output).unwrap().contains(marker));
-        } else {
-            assert!(output.is_none());
-        }
-    }
-}
-
-async fn begin_private_initialize(
+async fn begin_append_initialize(
     rig: &mut Rig,
 ) -> (Value, tokio::task::JoinHandle<Result<(), HarnessError>>) {
     let session = Arc::clone(&rig.session);
-    let open = tokio::spawn(async move {
-        session
-            .link()
-            .initialize(false, Some(PRIVATE_DIAGNOSTIC.into()))
-            .await
-    });
+    let open = tokio::spawn(async move { session.link().initialize(Some("append".into())).await });
     (rig.cli.recv().await, open)
-}
-
-#[tokio::test(start_paused = true)]
-async fn failed_or_timed_out_initialize_keeps_startup_mask() {
-    for reject in [true, false] {
-        let mut rig = rig(RigOptions::default());
-        let (request, open) = begin_private_initialize(&mut rig).await;
-        if reject {
-            rig.cli.send(&json!({"type":"control_response","response":{"subtype":"error","request_id":request["request_id"],"error":"rejected"}}).to_string()).await;
-        }
-        assert!(open.await.unwrap().is_err());
-        rig.cli.send(r#"{"type":"system","subtype":"init"}"#).await;
-        rig.cli
-            .send(&json!({"type":"auth_status","error":PRIVATE_DIAGNOSTIC}).to_string())
-            .await;
-        let events = rig
-            .events
-            .until(|event| tag(event) == "notice:auth_status")
-            .await;
-        assert!(
-            !format!("{events:?}").contains(PRIVATE_DIAGNOSTIC),
-            "reject={reject}"
-        );
-    }
-}
-
-async fn private_ready_rig() -> Rig {
-    let mut rig = rig(RigOptions::default());
-    let (request, open) = begin_private_initialize(&mut rig).await;
-    rig.cli.ack(&request, json!({})).await;
-    open.await.unwrap().unwrap();
-    rig
-}
-
-#[tokio::test]
-async fn pre_init_compaction_error_stays_masked_after_init() {
-    let mut rig = private_ready_rig().await;
-    rig.session.compact(TurnId::new(), None).await.unwrap();
-    let _ = rig.cli.recv().await;
-    rig.cli.send(RUNNING).await;
-    rig.cli.send(&json!({"type":"system","subtype":"status","status":null,"compact_result":"failed","compact_error":PRIVATE_DIAGNOSTIC}).to_string()).await;
-    rig.cli.send(r#"{"type":"system","subtype":"init"}"#).await;
-    rig.cli.send(RESULT_OK).await;
-    let events = rig.events.until_turn_end().await;
-    let outcomes = turn_ends(&events);
-    assert!(matches!(outcomes.as_slice(), [TurnOutcome::Failed { .. }]));
-    assert!(!format!("{outcomes:?}").contains(PRIVATE_DIAGNOSTIC));
-}
-
-#[tokio::test]
-async fn pre_init_rate_limit_window_is_masked() {
-    let mut rig = private_ready_rig().await;
-    rig.cli.send(&json!({"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning","rateLimitType":PRIVATE_DIAGNOSTIC,"utilization":0.8}}).to_string()).await;
-    let events = rig
-        .events
-        .until(|event| tag(event) == "notice:rate_limited")
-        .await;
-    assert!(!format!("{events:?}").contains(PRIVATE_DIAGNOSTIC));
-}
-
-#[tokio::test]
-async fn pre_init_assistant_error_items_are_masked() {
-    let mut rig = private_ready_rig().await;
-    rig.start("go").await;
-    rig.cli.send(&json!({"type":"assistant","error":PRIVATE_DIAGNOSTIC,"message":{"id":"m1","content":[{"type":"text","text":PRIVATE_DIAGNOSTIC}]}}).to_string()).await;
-    let events = rig
-        .events
-        .until(|event| tag(event) == "notice:assistant_error")
-        .await;
-    assert!(!format!("{events:?}").contains(PRIVATE_DIAGNOSTIC));
-}
-
-async fn interrupt_private_rig() -> Rig {
-    let mut opts = RigOptions::default();
-    opts.limits.interrupt_timeout = Duration::from_secs(1);
-    let mut rig = rig(opts);
-    let session = Arc::clone(&rig.session);
-    let open = session
-        .link()
-        .initialize(false, Some(PRIVATE_DIAGNOSTIC.into()));
-    let ack = async {
-        let request = rig.cli.recv().await;
-        rig.cli.ack(&request, json!({})).await;
-    };
-    tokio::join!(open, ack).0.unwrap();
-    rig.start("go").await;
-    rig.session.interrupt().await.unwrap();
-    rig
-}
-
-#[tokio::test(start_paused = true)]
-async fn delayed_init_after_interrupt_watchdog_masks_diagnostics() {
-    let mut rig = interrupt_private_rig().await;
-    assert_eq!(
-        turn_ends(&rig.events.until_turn_end().await),
-        [&TurnOutcome::Interrupted]
-    );
-    rig.cli.send(r#"{"type":"system","subtype":"init","plugin_errors":["fleet-private-diagnostic-marker"]}"#).await;
-    let events = rig.events.until(|event| matches!(event, HarnessEvent::Event(EventKind::Notice { notice }) if notice.code == "plugin_error")).await;
-    assert!(!format!("{events:?}").contains(PRIVATE_DIAGNOSTIC));
-    rig.cli
-        .send(r#"{"type":"auth_status","error":"ordinary diagnostic"}"#)
-        .await;
-    assert!(format!("{:?}", rig.events.next().await).contains("ordinary diagnostic"));
-}
-
-fn diagnostic_log() -> (tempfile::NamedTempFile, tracing::subscriber::DefaultGuard) {
-    let log = tempfile::NamedTempFile::new().unwrap();
-    let guard = tracing::subscriber::set_default(
-        tracing_subscriber::fmt()
-            .with_writer(log.reopen().unwrap())
-            .finish(),
-    );
-    (log, guard)
-}
-
-#[tokio::test]
-async fn pre_init_control_failures_mask_interrupt_and_reload() {
-    let (log, _guard) = diagnostic_log();
-    let mut rig = interrupt_private_rig().await;
-    let (reply, reload) = tokio::sync::oneshot::channel();
-    rig.session
-        .link()
-        .cmd_tx
-        .send(engine::Cmd::ReloadPlugins {
-            add: Vec::new(),
-            reply,
-        })
-        .await
-        .ok()
-        .unwrap();
-    for expected in ["interrupt", "reload_plugins"] {
-        let request = rig.cli.recv().await;
-        assert_eq!(request["request"]["subtype"], expected);
-        rig.cli.send(&json!({"type":"control_response","response":{"subtype":"error","request_id":request["request_id"],"error":PRIVATE_DIAGNOSTIC}}).to_string()).await;
-    }
-    let error = reload.await.unwrap().unwrap_err().to_string();
-    let logs = std::fs::read_to_string(log.path()).unwrap();
-    assert!(logs.contains("interrupt rejected"));
-    assert!(
-        !logs.contains(PRIVATE_DIAGNOSTIC),
-        "interrupt log echoed the marker"
-    );
-    assert!(
-        !error.contains(PRIVATE_DIAGNOSTIC),
-        "reload error echoed the marker"
-    );
-}
-
-#[tokio::test]
-async fn private_startup_masks_child_fields_in_permission_logs() {
-    let (log, _guard) = diagnostic_log();
-    let mut rig = interrupt_private_rig().await;
-    let _ = rig.cli.recv().await;
-    rig.cli.send(r#"{"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"fleet-private-diagnostic-marker"}}"#).await;
-    let event = rig.events.until(|event| matches!(event, HarnessEvent::Event(EventKind::Notice { notice }) if notice.code == "permission_auto_cancelled")).await;
-    let logs = std::fs::read_to_string(log.path()).unwrap();
-    assert!(logs.contains("permission_auto_cancelled"));
-    assert!(!format!("{logs}{event:?}").contains(PRIVATE_DIAGNOSTIC));
 }
 
 #[tokio::test]
 async fn initialize_without_tools_omits_the_server_list() {
     let mut r = rig(RigOptions::default());
     let session = Arc::clone(&r.session);
-    let init = tokio::spawn(async move { session.link().initialize(false, None).await });
+    let init = tokio::spawn(async move { session.link().initialize(None).await });
     let req = r.cli.recv().await;
     assert_eq!(
         req["request"],
@@ -851,7 +609,7 @@ async fn initialize_without_tools_omits_the_server_list() {
 async fn startup_failure_result_fails_initialize_with_the_cli_error() {
     let mut r = rig(RigOptions::default());
     let session = Arc::clone(&r.session);
-    let init = tokio::spawn(async move { session.link().initialize(false, None).await });
+    let init = tokio::spawn(async move { session.link().initialize(None).await });
     let _req = r.cli.recv().await;
     r.cli.send_fixture("resume_failure").await;
     let err = init.await.unwrap().unwrap_err();
@@ -1122,7 +880,7 @@ async fn generated_text_is_flagged_without_being_rewritten_as_a_file() {
     use fleet_core::handoff::InputOrigin;
     let mut rig = rig(RigOptions::default());
     let session = Arc::clone(&rig.session);
-    let init = tokio::spawn(async move { session.link().initialize(false, None).await });
+    let init = tokio::spawn(async move { session.link().initialize(None).await });
     let request = rig.cli.recv().await;
     rig.cli
         .ack(&request, json!({"claude_code_version":"2.1.248"}))
@@ -1145,7 +903,7 @@ async fn generated_parts_arrive_in_order_without_native_mentions_on_an_older_or_
     for version in [None, Some("2.1.247"), Some("2.1.248")] {
         let mut rig = rig(RigOptions::default());
         let session = Arc::clone(&rig.session);
-        let init = tokio::spawn(async move { session.link().initialize(false, None).await });
+        let init = tokio::spawn(async move { session.link().initialize(None).await });
         let request = rig.cli.recv().await;
         rig.cli
             .ack(
@@ -1240,7 +998,7 @@ async fn an_attachment_with_an_at_token_is_never_silently_omitted() {
             .unwrap(),
         );
         let session = Arc::clone(&rig.session);
-        let init = tokio::spawn(async move { session.link().initialize(false, None).await });
+        let init = tokio::spawn(async move { session.link().initialize(None).await });
         let request = rig.cli.recv().await;
         let reply = version.map_or_else(
             || json!({}),
@@ -2499,7 +2257,7 @@ async fn the_initialize_answer_feeds_the_model_cache() {
         "before any answer"
     );
     let session = Arc::clone(&r.session);
-    let init = tokio::spawn(async move { session.link().initialize(false, None).await });
+    let init = tokio::spawn(async move { session.link().initialize(Some("append".into())).await });
     let req = r.cli.recv().await;
     r.cli
         .ack(
@@ -2522,6 +2280,23 @@ async fn the_initialize_answer_feeds_the_model_cache() {
     assert!(models[0].is_default);
     assert_eq!(models[0].efforts, ["low", "high"]);
     assert!(models[1..].iter().all(|m| !m.is_default));
+}
+
+#[tokio::test]
+async fn the_first_prompt_reaches_the_transcript_before_native_init() {
+    let mut rig = rig(RigOptions::default());
+    let (request, open) = begin_append_initialize(&mut rig).await;
+    rig.cli.ack(&request, json!({})).await;
+    open.await.unwrap().unwrap();
+    let (turn, _) = rig.start("first prompt").await;
+    rig.send_handled(RESULT_OK).await;
+    let events = rig.events.until_turn_end().await;
+    assert_eq!(
+        user_message_turns(&events, "first prompt").len(),
+        1,
+        "{events:?}"
+    );
+    assert_eq!(user_message_turns(&events, "first prompt")[0].1, turn);
 }
 
 #[tokio::test]
@@ -3443,7 +3218,7 @@ fn entry<'a>(report: &'a CommandReport, name: &str) -> &'a fleet_core::commands:
 /// and returns once the open completed.
 async fn open_with(r: &mut Rig, response: Value) {
     let session = Arc::clone(&r.session);
-    let init = tokio::spawn(async move { session.link().initialize(false, None).await });
+    let init = tokio::spawn(async move { session.link().initialize(None).await });
     let req = r.cli.recv().await;
     r.cli.ack(&req, response).await;
     init.await.unwrap().unwrap();
@@ -3456,7 +3231,11 @@ fn fixture_value(name: &str) -> Value {
 #[tokio::test]
 async fn the_initialize_answer_reports_the_list_before_the_open_completes() {
     let mut r = rig(RigOptions::default());
-    open_with(&mut r, fixture_value("commands_initialize")).await;
+    let (request, open) = begin_append_initialize(&mut r).await;
+    r.cli
+        .ack(&request, fixture_value("commands_initialize"))
+        .await;
+    open.await.unwrap().unwrap();
     // It is the very first event, and it is already queued: the report went
     // out before the reply that completed the open.
     let ev = r.events.next().await;
