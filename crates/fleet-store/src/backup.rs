@@ -5,7 +5,9 @@
 //! Generations persist across restores; device/inode checks pin each session
 //! and exclude live files. Unsupported identity operations fail closed.
 
-use std::fs::{self, Metadata};
+use std::fs;
+#[cfg(not(windows))]
+use std::fs::Metadata;
 #[cfg(all(test, unix))]
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -19,7 +21,10 @@ use crate::error::{Result, StoreError};
 
 #[cfg(unix)]
 mod namespace;
-#[cfg(not(unix))]
+#[cfg(windows)]
+#[path = "backup/namespace_windows.rs"]
+mod namespace;
+#[cfg(not(any(unix, windows)))]
 #[path = "backup/namespace_unsupported.rs"]
 mod namespace;
 use namespace::Namespace;
@@ -41,6 +46,7 @@ impl Identity {
         self.generation.is_some() && self.generation == other.generation
     }
 
+    #[cfg(not(windows))]
     #[cfg_attr(
         unix,
         expect(
@@ -65,6 +71,27 @@ impl Identity {
                 io::ErrorKind::Unsupported,
                 "database backup ownership requires filesystem identity",
             ))
+        }
+    }
+
+    fn of_path(path: &Path) -> io::Result<Option<Self>> {
+        #[cfg(windows)]
+        {
+            Ok(
+                fleet_core::win_fs::path_identity_no_follow(path)?.map(|id| Self {
+                    device: u64::from(id.volume_serial),
+                    inode: id.file_index,
+                    generation: None,
+                }),
+            )
+        }
+        #[cfg(not(windows))]
+        {
+            match fs::metadata(path) {
+                Ok(metadata) => Self::of(&metadata).map(Some),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(error),
+            }
         }
     }
 }
@@ -381,9 +408,8 @@ fn regular_identity(path: &Path) -> io::Result<Option<Identity>> {
     }
 }
 
-fn metadata_identity_matches(metadata: &Metadata, identity: Identity) -> io::Result<bool> {
-    let weak = Identity::of(metadata)?;
-    Ok(weak.device == identity.device && weak.inode == identity.inode)
+fn same_file_identity(a: Identity, b: Identity) -> bool {
+    a.device == b.device && a.inode == b.inode
 }
 
 /// Both the initially open database inode and fresh path resolutions are live.
@@ -396,10 +422,10 @@ struct LiveFiles {
 
 impl LiveFiles {
     #[cfg_attr(
-        not(unix),
+        not(any(unix, windows)),
         expect(
             dead_code,
-            reason = "live-file pinning is only invoked on Unix while non-Unix backup namespaces fail closed"
+            reason = "live-file pinning is only invoked on supported platforms"
         )
     )]
     fn capture(path: &Path, conn: Option<&Connection>) -> io::Result<Self> {
@@ -419,10 +445,8 @@ impl LiveFiles {
             pinned: Vec::new(),
         };
         for path in &live.paths {
-            match fs::metadata(path) {
-                Ok(metadata) => live.pinned.push(Identity::of(&metadata)?),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
+            if let Some(identity) = Identity::of_path(path)? {
+                live.pinned.push(identity);
             }
         }
         Ok(live)
@@ -432,16 +456,13 @@ impl LiveFiles {
         if self
             .pinned
             .iter()
-            .any(|id| id.device == identity.device && id.inode == identity.inode)
+            .any(|id| same_file_identity(*id, identity))
         {
             return Ok(true);
         }
         for path in &self.paths {
-            match fs::metadata(path) {
-                Ok(metadata) if metadata_identity_matches(&metadata, identity)? => return Ok(true),
-                Ok(_) => {}
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
+            if Identity::of_path(path)?.is_some_and(|id| same_file_identity(id, identity)) {
+                return Ok(true);
             }
         }
         Ok(false)
@@ -465,10 +486,10 @@ impl LiveFiles {
 /// Local interruption hooks also exercise production ordering without globals.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[cfg_attr(
-    not(unix),
+    not(any(unix, windows)),
     expect(
         dead_code,
-        reason = "namespace boundary variants are only constructed on Unix"
+        reason = "namespace boundary variants are only constructed on supported platforms"
     )
 )]
 pub(crate) enum Boundary {
@@ -518,7 +539,7 @@ pub(crate) struct Backups {
 
 impl Backups {
     pub(crate) fn open(path: &Path, conn: Option<&Connection>) -> Result<Self> {
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = conn;
             let namespace = Namespace::open(
@@ -541,7 +562,7 @@ impl Backups {
                 namespace,
             })
         }
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             let live = LiveFiles::capture(path, conn)?;
             let namespace = Namespace::open(path, false, &live)?;
@@ -944,7 +965,11 @@ impl Backups {
             // SQLite NOFOLLOW rejects symlinked ancestors too (for example
             // macOS /tmp). Resolve only the directory; never resolve the leaf
             // that NOFOLLOW must still reject if it is swapped for a symlink.
-            let sqlite_stage = fs::canonicalize(parent(&stage))?.join(
+            #[cfg(windows)]
+            let sqlite_parent = fleet_core::win_fs::canonicalize(parent(&stage))?;
+            #[cfg(not(windows))]
+            let sqlite_parent = fs::canonicalize(parent(&stage))?;
+            let sqlite_stage = sqlite_parent.join(
                 stage
                     .file_name()
                     .ok_or_else(|| invalid("backup stage has no filename"))?,

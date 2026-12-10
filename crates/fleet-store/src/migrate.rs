@@ -345,7 +345,7 @@ mod tests {
 
     #[test]
     fn unregistered_matching_files_are_never_pruned() {
-        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let dir = tempfile::tempdir().unwrap();
         let (path, _conn) = open(&dir);
         let foreign: Vec<_> = [0, 1, 2, 999]
             .into_iter()
@@ -362,7 +362,7 @@ mod tests {
 
     #[test]
     fn foreign_backup_destination_is_never_overwritten() {
-        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let dir = tempfile::tempdir().unwrap();
         let (path, mut conn) = open(&dir);
         run(&mut conn, &path, &[V1]).unwrap();
         let foreign = legacy_backup_path(&path, 1);
@@ -504,7 +504,9 @@ mod tests {
         }
         // An older backup with a future timestamp must never displace the
         // backup of the migration that just succeeded.
-        std::fs::File::open(backup_path(&path, 1))
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(backup_path(&path, 1))
             .unwrap()
             .set_modified(std::time::SystemTime::now() + std::time::Duration::from_hours(24))
             .unwrap();

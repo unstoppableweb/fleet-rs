@@ -8,11 +8,11 @@
     reason = "isolated Win32 kernel32/advapi32 FFI for handle identity, owner-only DACLs, and process helpers"
 )]
 
-use std::ffi::{OsStr, c_void};
+use std::ffi::{OsStr, OsString, c_void};
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::mem::{MaybeUninit, offset_of, size_of};
-use std::os::windows::ffi::OsStrExt as _;
+use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
 use std::os::windows::fs::{FileExt as _, MetadataExt as _, OpenOptionsExt as _};
 use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
 use std::path::{Path, PathBuf};
@@ -102,12 +102,25 @@ struct FileBasicInfo {
     _pad: u32,
 }
 
+#[repr(C)]
+struct FileDispositionInfo {
+    delete_file: u8,
+}
+
+#[repr(C)]
+struct FileDispositionInfoEx {
+    flags: u32,
+}
+
 const TOKEN_QUERY: u32 = 0x0008;
 const TOKEN_USER_CLASS: u32 = 1;
 const SDDL_REVISION_1: u32 = 1;
+const ERROR_INVALID_FUNCTION: i32 = 1;
 const ERROR_SHARING_VIOLATION: i32 = 32;
 const ERROR_LOCK_VIOLATION: i32 = 33;
+const ERROR_NOT_SUPPORTED: i32 = 50;
 const ERROR_INVALID_PARAMETER: u32 = 87;
+const ERROR_INVALID_NAME: i32 = 123;
 const ERROR_ALREADY_EXISTS: u32 = 183;
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 const ERROR_SUCCESS: u32 = 0;
@@ -124,8 +137,10 @@ const WIN_LOCAL_SYSTEM_SID: i32 = 22;
 const WIN_BUILTIN_ADMINISTRATORS_SID: i32 = 26;
 const GENERIC_READ: u32 = 0x8000_0000;
 const GENERIC_WRITE: u32 = 0x4000_0000;
+const DELETE: u32 = 0x0001_0000;
 const READ_CONTROL: u32 = 0x0002_0000;
 const WRITE_DAC: u32 = 0x0004_0000;
+const FILE_APPEND_DATA: u32 = 0x0004;
 const FILE_READ_ATTRIBUTES: u32 = 0x0080;
 const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
 const FILE_SHARE_READ: u32 = 0x0000_0001;
@@ -135,6 +150,13 @@ const CREATE_NEW: u32 = 1;
 const OPEN_EXISTING: u32 = 3;
 const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080;
 const FILE_BASIC_INFO_CLASS: i32 = 0;
+const FILE_DISPOSITION_INFO_CLASS: i32 = 4;
+const FILE_DISPOSITION_INFO_EX_CLASS: i32 = 21;
+const FILE_DISPOSITION_FLAG_DELETE: u32 = 0x0000_0001;
+const FILE_DISPOSITION_FLAG_POSIX_SEMANTICS: u32 = 0x0000_0002;
+const FILE_NAME_NORMALIZED: u32 = 0;
+const MOVEFILE_REPLACE_EXISTING: u32 = 0x0000_0001;
+const MOVEFILE_WRITE_THROUGH: u32 = 0x0000_0008;
 const SECURITY_SQOS_PRESENT: u32 = 0x0010_0000;
 const SECURITY_IDENTIFICATION: u32 = 0x0001_0000;
 const PROCESS_TERMINATE: u32 = 0x0001;
@@ -158,6 +180,12 @@ unsafe extern "system" {
     fn CreateDirectoryW(path: *const u16, sa: *const SecurityAttributes) -> i32;
     fn RemoveDirectoryW(path: *const u16) -> i32;
     fn MoveFileExW(existing_name: *const u16, new_name: *const u16, flags: u32) -> i32;
+    fn GetFinalPathNameByHandleW(
+        file: *mut c_void,
+        file_path: *mut u16,
+        cch_file_path: u32,
+        flags: u32,
+    ) -> u32;
     fn CreateFileW(
         name: *const u16,
         desired_access: u32,
@@ -279,6 +307,12 @@ impl FileIdentity {
     pub const fn is_dir(&self) -> bool {
         (self.attributes & FILE_ATTRIBUTE_DIRECTORY) != 0
     }
+
+    /// Whether `self` and `other` identify the same file object on the same volume.
+    #[must_use]
+    pub const fn same_file(self, other: Self) -> bool {
+        self.volume_serial == other.volume_serial && self.file_index == other.file_index
+    }
 }
 
 /// Queries handle-level identity for an already-open file or directory handle.
@@ -327,6 +361,113 @@ pub fn open_file_no_follow(path: &Path) -> io::Result<File> {
         return Err(io::ErrorKind::IsADirectory.into());
     }
     Ok(file)
+}
+
+/// Opens an existing non-reparse regular file for read/write (or append) without
+/// following a reparse point on the final component.
+///
+/// # Errors
+/// Returns `PermissionDenied` for reparse points, `IsADirectory` for
+/// directories, or the underlying OS error.
+pub fn open_file_rw_no_follow(path: &Path, append: bool, share_delete: bool) -> io::Result<File> {
+    let access = GENERIC_READ
+        | if append {
+            FILE_APPEND_DATA
+        } else {
+            GENERIC_WRITE
+        };
+    let share =
+        FILE_SHARE_READ | FILE_SHARE_WRITE | if share_delete { FILE_SHARE_DELETE } else { 0 };
+    let file = OpenOptions::new()
+        .access_mode(access)
+        .share_mode(share)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let id = file_identity(&file)?;
+    if id.is_reparse_point() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "path is a reparse point",
+        ));
+    }
+    if id.is_dir() {
+        return Err(io::ErrorKind::IsADirectory.into());
+    }
+    Ok(file)
+}
+
+/// Queries [`FileIdentity`] for `path` without following reparse points and
+/// using only `FILE_READ_ATTRIBUTES` (compatible with open SQLite files).
+///
+/// Returns `Ok(None)` when `path` does not exist.
+///
+/// # Errors
+/// Returns an OS error if `path` cannot be inspected.
+pub fn path_identity_no_follow(path: &Path) -> io::Result<Option<FileIdentity>> {
+    let wide = encode_wide_nul(path.as_os_str())?;
+    // SAFETY: `wide` is NUL-terminated UTF-16; `FILE_READ_ATTRIBUTES` queries
+    // file metadata without conflicting with data-stream locks.
+    let raw = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            ptr::null_mut(),
+        )
+    };
+    if raw.is_null() || raw == INVALID_HANDLE_VALUE {
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::NotFound {
+            return Ok(None);
+        }
+        return Err(err);
+    }
+    // SAFETY: `CreateFileW` succeeded and returned an owned kernel handle.
+    let file = unsafe { File::from_raw_handle(raw) };
+    file_identity(&file).map(Some)
+}
+
+/// Returns the normalized Win32 path (`\\?\...`) of an already-open file or
+/// directory handle via `GetFinalPathNameByHandleW`.
+///
+/// # Errors
+/// Returns an OS error if the handle path cannot be queried.
+pub fn handle_path(file: &File) -> io::Result<PathBuf> {
+    let mut len: usize = 512;
+    while len <= 32_768 {
+        let mut buf = vec![0u16; len];
+        let cap = u32::try_from(buf.len()).map_err(|_| io::Error::other("path length overflow"))?;
+        // SAFETY: `file` owns a valid handle and `buf` is writable for `cap` `u16`s.
+        let written = unsafe {
+            GetFinalPathNameByHandleW(
+                file.as_raw_handle(),
+                buf.as_mut_ptr(),
+                cap,
+                FILE_NAME_NORMALIZED,
+            )
+        };
+        if written == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let written_usize = usize::try_from(written).unwrap_or(usize::MAX);
+        if written_usize < buf.len() {
+            return Ok(PathBuf::from(OsString::from_wide(&buf[..written_usize])));
+        }
+        len = written_usize.saturating_add(1);
+    }
+    Err(io::Error::other("handle path exceeds maximum length"))
+}
+
+/// Whether `err` indicates that the volume does not support NTFS Alternate Data Streams.
+#[must_use]
+pub fn is_ads_unsupported_error(err: &io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED | ERROR_INVALID_NAME)
+    ) || err.raw_os_error() == i32::try_from(ERROR_INVALID_PARAMETER).ok()
 }
 
 /// Opens a directory handle without following a reparse point on the final
@@ -692,17 +833,57 @@ pub fn create_private_dir(dir: &Path) -> io::Result<()> {
 /// # Errors
 /// Returns `AlreadyExists` if `path` already exists, or the underlying OS error.
 pub fn create_private_file_new(path: &Path) -> io::Result<File> {
+    create_private_file_new_shared(path, false, true)
+}
+
+/// Atomically creates a brand-new regular file at `path` (`CREATE_NEW`) with a
+/// protected owner-only DACL and explicit Windows sharing flags.
+///
+/// # Errors
+/// Returns `AlreadyExists` if `path` already exists, or the underlying OS error.
+pub fn create_private_file_new_shared(
+    path: &Path,
+    share_write: bool,
+    share_delete: bool,
+) -> io::Result<File> {
+    create_private_file_new_with_access(
+        path,
+        GENERIC_READ | GENERIC_WRITE,
+        share_write,
+        share_delete,
+    )
+}
+
+/// Atomically creates a brand-new regular file at `path` (`CREATE_NEW`) opened
+/// for read + append (`GENERIC_READ | FILE_APPEND_DATA`) with a protected
+/// owner-only DACL and full sharing.
+///
+/// # Errors
+/// Returns `AlreadyExists` if `path` already exists, or the underlying OS error.
+pub fn create_private_file_new_append(path: &Path) -> io::Result<File> {
+    create_private_file_new_with_access(path, GENERIC_READ | FILE_APPEND_DATA, true, true)
+}
+
+fn create_private_file_new_with_access(
+    path: &Path,
+    access: u32,
+    share_write: bool,
+    share_delete: bool,
+) -> io::Result<File> {
     let sid = current_user_sid_string()?;
     let sd = sddl_sd(&format!("D:P(A;;FA;;;{sid})"))?;
     let wide = encode_wide_nul(path.as_os_str())?;
     let sa = security_attributes(&sd);
+    let share = FILE_SHARE_READ
+        | if share_write { FILE_SHARE_WRITE } else { 0 }
+        | if share_delete { FILE_SHARE_DELETE } else { 0 };
     // SAFETY: `wide` is NUL-terminated UTF-16 and `sa` stays valid for the
     // synchronous `CreateFileW` call; returned handle is owned on success.
     let raw = unsafe {
         CreateFileW(
             wide.as_ptr(),
-            GENERIC_READ | GENERIC_WRITE,
-            FILE_SHARE_READ | FILE_SHARE_DELETE,
+            access,
+            share,
             &raw const sa,
             CREATE_NEW,
             FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
@@ -714,6 +895,31 @@ pub fn create_private_file_new(path: &Path) -> io::Result<File> {
     }
     // SAFETY: `CreateFileW` succeeded and returned an owned kernel file handle.
     Ok(unsafe { File::from_raw_handle(raw) })
+}
+
+/// Opens an existing private regular single-link file at `path` or creates one
+/// atomically with an owner-only protected DACL.
+///
+/// # Errors
+/// Returns `PermissionDenied` or `InvalidInput` if an existing entry is a
+/// reparse point, directory, multi-linked file, or non-private.
+pub fn open_or_create_private_file_rw(path: &Path, share_delete: bool) -> io::Result<File> {
+    match create_private_file_new_shared(path, true, share_delete) {
+        Ok(file) => Ok(file),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            let file = open_file_rw_no_follow(path, false, share_delete)?;
+            let id = file_identity(&file)?;
+            if id.links != 1 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "private file must have exactly one hard link",
+                ));
+            }
+            verify_private_handle(&file, false)?;
+            Ok(file)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 /// Queries the server process id of an active local named pipe without
@@ -1096,6 +1302,20 @@ pub fn verify_private_handle(file: &File, expect_dir: bool) -> io::Result<()> {
 /// # Errors
 /// Returns an OS error if `to` already exists or the rename fails.
 pub fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+    move_file_with_retry(from, to, 0)
+}
+
+/// Atomically renames `from` to `to`, replacing an existing destination and
+/// flushing metadata (`MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH`),
+/// with bounded retries on transient Windows sharing/lock violations.
+///
+/// # Errors
+/// Returns an OS error if the rename fails.
+pub fn rename_replace(from: &Path, to: &Path) -> io::Result<()> {
+    move_file_with_retry(from, to, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)
+}
+
+fn move_file_with_retry(from: &Path, to: &Path, flags: u32) -> io::Result<()> {
     const BACKOFF_MS: [u64; 5] = [5, 15, 30, 50, 100];
     let wide_from = encode_wide_nul(from.as_os_str())?;
     let wide_to = encode_wide_nul(to.as_os_str())?;
@@ -1103,7 +1323,7 @@ pub fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
     loop {
         // SAFETY: Both buffers are NUL-terminated UTF-16 and stay valid for the
         // synchronous `MoveFileExW` call.
-        if unsafe { MoveFileExW(wide_from.as_ptr(), wide_to.as_ptr(), 0) } != 0 {
+        if unsafe { MoveFileExW(wide_from.as_ptr(), wide_to.as_ptr(), flags) } != 0 {
             return Ok(());
         }
         let err = io::Error::last_os_error();
@@ -1118,6 +1338,124 @@ pub fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
         }
         return Err(err);
     }
+}
+
+fn unlink_file_inner(path: &Path, expected: Option<(u64, u64)>) -> io::Result<bool> {
+    const BACKOFF_MS: [u64; 5] = [5, 15, 30, 50, 100];
+    let wide = encode_wide_nul(path.as_os_str())?;
+    let mut attempt = 0usize;
+    loop {
+        // SAFETY: `wide` is NUL-terminated UTF-16; `FILE_FLAG_OPEN_REPARSE_POINT`
+        // opens a reparse entry itself so we can refuse it before deletion.
+        let raw = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                DELETE | FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_OPEN_REPARSE_POINT,
+                ptr::null_mut(),
+            )
+        };
+        if raw.is_null() || raw == INVALID_HANDLE_VALUE {
+            let err = io::Error::last_os_error();
+            let retryable = matches!(
+                err.raw_os_error(),
+                Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
+            );
+            if retryable && attempt < BACKOFF_MS.len() {
+                std::thread::sleep(Duration::from_millis(BACKOFF_MS[attempt]));
+                attempt += 1;
+                continue;
+            }
+            return Err(err);
+        }
+        // SAFETY: `CreateFileW` succeeded and returned an owned kernel handle.
+        let file = unsafe { File::from_raw_handle(raw) };
+        let id = file_identity(&file)?;
+        if id.is_reparse_point() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "refused to unlink a reparse point",
+            ));
+        }
+        if id.is_dir() {
+            return Err(io::ErrorKind::IsADirectory.into());
+        }
+        if expected.is_some_and(|expected_id| id.id() != expected_id) {
+            return Ok(false);
+        }
+        let ex = FileDispositionInfoEx {
+            flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
+        };
+        let ex_size = u32::try_from(size_of::<FileDispositionInfoEx>()).unwrap_or(0);
+        // SAFETY: `file` has `DELETE` access and `ex` is valid for `ex_size` bytes.
+        let ok = unsafe {
+            SetFileInformationByHandle(
+                file.as_raw_handle(),
+                FILE_DISPOSITION_INFO_EX_CLASS,
+                (&raw const ex).cast(),
+                ex_size,
+            )
+        };
+        if ok != 0 {
+            return Ok(true);
+        }
+        let legacy = FileDispositionInfo { delete_file: 1 };
+        let legacy_size = u32::try_from(size_of::<FileDispositionInfo>()).unwrap_or(0);
+        // SAFETY: `file` has `DELETE` access and `legacy` is valid for `legacy_size` bytes.
+        let ok = unsafe {
+            SetFileInformationByHandle(
+                file.as_raw_handle(),
+                FILE_DISPOSITION_INFO_CLASS,
+                (&raw const legacy).cast(),
+                legacy_size,
+            )
+        };
+        if ok != 0 {
+            return Ok(true);
+        }
+        let err = io::Error::last_os_error();
+        let retryable = matches!(
+            err.raw_os_error(),
+            Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
+        );
+        if retryable && attempt < BACKOFF_MS.len() {
+            std::thread::sleep(Duration::from_millis(BACKOFF_MS[attempt]));
+            attempt += 1;
+            continue;
+        }
+        return Err(err);
+    }
+}
+
+/// Unlinks a regular non-reparse file at `path` without following reparse
+/// points, using POSIX unlink semantics where supported and retrying transient
+/// sharing/lock violations with bounded backoff.
+///
+/// # Errors
+/// Returns `PermissionDenied` for reparse points, `IsADirectory` for
+/// directories, or the underlying OS error.
+pub fn unlink_file_no_follow(path: &Path) -> io::Result<()> {
+    let _ = unlink_file_inner(path, None)?;
+    Ok(())
+}
+
+/// Unlinks a regular non-reparse file at `path` only if the opened `DELETE`
+/// handle matches `(expected_device, expected_inode)` (volume serial and file
+/// index). Returns `Ok(true)` if the file was unlinked, or `Ok(false)` without
+/// deleting if the file identity no longer matches.
+///
+/// # Errors
+/// Returns `PermissionDenied` for reparse points, `IsADirectory` for
+/// directories, or the underlying OS error.
+pub fn unlink_file_identity_no_follow(
+    path: &Path,
+    expected_device: u64,
+    expected_inode: u64,
+) -> io::Result<bool> {
+    unlink_file_inner(path, Some((expected_device, expected_inode)))
 }
 
 /// Sets or clears `FILE_ATTRIBUTE_READONLY` on a non-reparse file or directory
@@ -1377,5 +1715,23 @@ mod tests {
         remove_dir_all_no_follow(&stage).unwrap();
         remove_dir_all_no_follow(&dest).unwrap();
         assert!(!stage.exists() && !dest.exists());
+    }
+
+    #[test]
+    fn unlink_file_identity_no_follow_checks_identity_before_deleting() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("target.bin");
+        std::fs::write(&path, b"keep").unwrap();
+        let file = open_file_no_follow(&path).unwrap();
+        let (device, inode) = file_identity(&file).unwrap().id();
+        drop(file);
+
+        // Wrong inode refuses deletion and leaves the file intact.
+        assert!(!unlink_file_identity_no_follow(&path, device, inode ^ 1).unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(), b"keep");
+
+        // Matching (device, inode) deletes the file.
+        assert!(unlink_file_identity_no_follow(&path, device, inode).unwrap());
+        assert!(!path.exists());
     }
 }
