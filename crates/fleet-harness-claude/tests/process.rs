@@ -48,6 +48,7 @@ while IFS= read -r line; do
     *'"subtype":"initialize"'*) printf '%s\n' "$line" > "$FAKE_DIR/initialize.txt"; reply_ok "$line" ;;
     *'"type":"user"'*)
       if [ -n "${FAKE_ATTACHMENT_FRAME:-}" ]; then printf '%s\n' "$line" > "$FAKE_ATTACHMENT_FRAME"; fi
+      printf '{"type":"system","subtype":"init"}\n'
       printf '{"type":"system","subtype":"session_state_changed","state":"running"}\n'
       printf '{"type":"assistant","message":{"id":"m1","content":[{"type":"text","text":"pong"}]}}\n'
       printf '{"type":"result","subtype":"success","is_error":false,"result":"pong","total_cost_usd":0.001,"usage":{"input_tokens":1,"output_tokens":1}}\n'
@@ -612,7 +613,9 @@ exit 3
         .unwrap();
     let events = format!("{:?}", until(&mut stream, is_exit).await);
     let logs = std::fs::read_to_string(path).unwrap();
-    assert!(events.contains("plugin_error") && events.contains("ordinary reply"));
+    assert!(
+        events.contains("plugin_error") && events.contains(r#"Text { text: "ordinary reply" }"#)
+    );
     assert!(logs.contains("spawned child"));
     assert_eq!(
         (events.contains(MARKER), logs.contains(MARKER)),

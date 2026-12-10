@@ -427,6 +427,8 @@ async fn managed_dispatch_replies_to_rejections_and_cancels_at_capacity() {
         tools: Some(builtin.clone()),
         ..RigOptions::default()
     });
+    let (initialize, open) = begin_private_initialize(&mut rig).await;
+    assert_eq!(initialize["request"]["sdkMcpServers"], json!(["managed"]));
     let cli = &mut rig.cli;
     let frame = |id: &str, server: &str, message: Value| {
         json!({
@@ -474,6 +476,8 @@ async fn managed_dispatch_replies_to_rejections_and_cancels_at_capacity() {
     assert_eq!(closed["response"]["error"], MANAGED_STDIO_UNAVAILABLE);
     builtin.release.notify_one();
     assert_eq!(cli.recv().await["response"]["request_id"], "builtin");
+    cli.ack(&initialize, json!({})).await;
+    open.await.unwrap().unwrap();
 }
 
 #[tokio::test]
@@ -574,6 +578,171 @@ async fn initialize_handshake_registers_the_fleet_server() {
 }
 
 const PRIVATE_DIAGNOSTIC: &str = "fleet-private-diagnostic-marker";
+
+#[test]
+fn private_event_projection_has_no_child_text() {
+    let marker = PRIVATE_DIAGNOSTIC;
+    let turn = TurnId::new();
+    let item = fleet_core::ItemId::new();
+    let request = fleet_core::RequestId::new();
+    let notice = json!({"severity":"warning","message":marker,"code":marker,
+        "limit":{"window":marker,"percent":80,"resets_at":99}});
+    let failed = json!({"outcome":"failed","message":marker,"retryable":true});
+    let state = json!({"state":"failed","reason":marker});
+    let harness = json!({"kind":"claude","agent":marker});
+    let bodies = [
+        json!({"type":"message","role":"assistant","content":[{"type":"text","text":marker}]}),
+        json!({"type":"reasoning","text":marker}),
+        json!({"type":"tool_call","name":marker,"title":marker,"kind":"execute","input":{(marker):marker},"status":"failed","output":marker,"output_blob":marker}),
+        json!({"type":"plan","entries":[{"text":marker,"status":"pending"}],"markdown":marker,"explanation":marker}),
+        json!({"type":"turn_end","outcome":"failed","message":marker,"retryable":true}),
+        json!({"type":"notice","severity":"warning","message":marker,"code":marker,"limit":{"window":marker}}),
+        json!({"type":"account_transition","at":0,"connection":marker,"from":marker,"to":marker,"from_label":marker,"to_label":marker}),
+        json!({"type":"harness_transition","at":0,"from":harness,"to":harness,"from_model":marker,"to_model":marker,"from_native":marker,"outcome":{"kind":"applied"}}),
+        json!({"type":"session_created","at":0}),
+        json!({"type":"session_labels","at":0,"labels":{"task":marker}}),
+        json!({"type":"focused_response","text":marker}),
+        json!({"type":"session_state","at":0,"state":state}),
+    ];
+    let mut cases = vec![
+        json!({"type":"state","state":state}),
+        json!({"type":"turn_started","turn":turn,"provenance":{"by":"human"}}),
+        json!({"type":"turn_ended","turn":turn,"outcome":failed}),
+        json!({"type":"turn_ended","turn":turn,"outcome":{"outcome":"limit_reached","limit":marker}}),
+        json!({"type":"item_delta","item":item,"delta":{"type":"text","text":marker}}),
+        json!({"type":"item_delta","item":item,"delta":{"type":"tool_output","text":marker}}),
+        json!({"type":"approval_requested","request":{"id":request,"turn":turn,"subject":{"kind":"question","prompt":marker},"options":[{"id":marker,"label":marker,"effect":"deny_once"}]}}),
+        json!({"type":"approval_resolved","request":request,"decision":{"decision":"selected","option":marker,"effect":"deny_once","message":marker}}),
+        json!({"type":"usage","usage":{"scope":"turn","input_tokens":13,"output_tokens":0,"cache_read_tokens":0,"cache_write_tokens":0}}),
+        json!({"type":"notice","notice":notice}),
+        json!({"type":"child_linked","child":SessionId::new()}),
+    ];
+    cases.extend(bodies.map(|body| json!({"type":"item_upserted","item":{"id":item,"turn":turn,"body":body,"native_id":marker}})));
+    for input in cases {
+        let event: EventKind = serde_json::from_value(input.clone())
+            .unwrap_or_else(|error| panic!("{error}: {input}"));
+        let can_contain_text = match &event {
+            EventKind::State { .. }
+            | EventKind::TurnEnded { .. }
+            | EventKind::ItemDelta { .. }
+            | EventKind::ApprovalRequested { .. }
+            | EventKind::ApprovalResolved { .. }
+            | EventKind::Notice { .. } => true,
+            EventKind::TurnStarted { .. }
+            | EventKind::Usage { .. }
+            | EventKind::ChildLinked { .. } => false,
+            EventKind::ItemUpserted { item } => match &item.body {
+                ItemBody::Message { .. }
+                | ItemBody::Reasoning { .. }
+                | ItemBody::ToolCall(_)
+                | ItemBody::Plan { .. }
+                | ItemBody::TurnEnd(_)
+                | ItemBody::Notice(_)
+                | ItemBody::AccountTransition(_)
+                | ItemBody::HarnessTransition(_)
+                | ItemBody::SessionLabels { .. }
+                | ItemBody::FocusedResponse { .. }
+                | ItemBody::SessionState { .. } => true,
+                ItemBody::SessionCreated { .. } => item.native_id.is_some(),
+            },
+        };
+        assert_eq!(
+            serde_json::to_string(&event).unwrap().contains(marker),
+            can_contain_text
+        );
+        let output = engine::startup_event(HarnessEvent::Event(event.clone()));
+        if matches!(event, EventKind::TurnStarted { .. }) {
+            assert_eq!(output, Some(HarnessEvent::Event(event)));
+        } else if let Some(HarnessEvent::Event(output)) = output {
+            assert!(!serde_json::to_string(&output).unwrap().contains(marker));
+        } else {
+            assert!(output.is_none());
+        }
+    }
+}
+
+async fn begin_private_initialize(
+    rig: &mut Rig,
+) -> (Value, tokio::task::JoinHandle<Result<(), HarnessError>>) {
+    let session = Arc::clone(&rig.session);
+    let open = tokio::spawn(async move {
+        session
+            .link()
+            .initialize(false, Some(PRIVATE_DIAGNOSTIC.into()))
+            .await
+    });
+    (rig.cli.recv().await, open)
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_or_timed_out_initialize_keeps_startup_mask() {
+    for reject in [true, false] {
+        let mut rig = rig(RigOptions::default());
+        let (request, open) = begin_private_initialize(&mut rig).await;
+        if reject {
+            rig.cli.send(&json!({"type":"control_response","response":{"subtype":"error","request_id":request["request_id"],"error":"rejected"}}).to_string()).await;
+        }
+        assert!(open.await.unwrap().is_err());
+        rig.cli.send(r#"{"type":"system","subtype":"init"}"#).await;
+        rig.cli
+            .send(&json!({"type":"auth_status","error":PRIVATE_DIAGNOSTIC}).to_string())
+            .await;
+        let events = rig
+            .events
+            .until(|event| tag(event) == "notice:auth_status")
+            .await;
+        assert!(
+            !format!("{events:?}").contains(PRIVATE_DIAGNOSTIC),
+            "reject={reject}"
+        );
+    }
+}
+
+async fn private_ready_rig() -> Rig {
+    let mut rig = rig(RigOptions::default());
+    let (request, open) = begin_private_initialize(&mut rig).await;
+    rig.cli.ack(&request, json!({})).await;
+    open.await.unwrap().unwrap();
+    rig
+}
+
+#[tokio::test]
+async fn pre_init_compaction_error_stays_masked_after_init() {
+    let mut rig = private_ready_rig().await;
+    rig.session.compact(TurnId::new(), None).await.unwrap();
+    let _ = rig.cli.recv().await;
+    rig.cli.send(RUNNING).await;
+    rig.cli.send(&json!({"type":"system","subtype":"status","status":null,"compact_result":"failed","compact_error":PRIVATE_DIAGNOSTIC}).to_string()).await;
+    rig.cli.send(r#"{"type":"system","subtype":"init"}"#).await;
+    rig.cli.send(RESULT_OK).await;
+    let events = rig.events.until_turn_end().await;
+    let outcomes = turn_ends(&events);
+    assert!(matches!(outcomes.as_slice(), [TurnOutcome::Failed { .. }]));
+    assert!(!format!("{outcomes:?}").contains(PRIVATE_DIAGNOSTIC));
+}
+
+#[tokio::test]
+async fn pre_init_rate_limit_window_is_masked() {
+    let mut rig = private_ready_rig().await;
+    rig.cli.send(&json!({"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning","rateLimitType":PRIVATE_DIAGNOSTIC,"utilization":0.8}}).to_string()).await;
+    let events = rig
+        .events
+        .until(|event| tag(event) == "notice:rate_limited")
+        .await;
+    assert!(!format!("{events:?}").contains(PRIVATE_DIAGNOSTIC));
+}
+
+#[tokio::test]
+async fn pre_init_assistant_error_items_are_masked() {
+    let mut rig = private_ready_rig().await;
+    rig.start("go").await;
+    rig.cli.send(&json!({"type":"assistant","error":PRIVATE_DIAGNOSTIC,"message":{"id":"m1","content":[{"type":"text","text":PRIVATE_DIAGNOSTIC}]}}).to_string()).await;
+    let events = rig
+        .events
+        .until(|event| tag(event) == "notice:assistant_error")
+        .await;
+    assert!(!format!("{events:?}").contains(PRIVATE_DIAGNOSTIC));
+}
 
 async fn interrupt_private_rig() -> Rig {
     let mut opts = RigOptions::default();
