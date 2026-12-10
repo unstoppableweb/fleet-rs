@@ -2000,6 +2000,29 @@ async fn plugin_mcp_servers_are_run_through_the_spec_with_the_root_substituted_a
 
 // ---- pins and gc ----------------------------------------------------------------
 
+fn set_dir_modified(path: &std::path::Path, time: std::time::SystemTime) {
+    #[cfg(not(windows))]
+    {
+        std::fs::File::open(path)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+        std::fs::OpenOptions::new()
+            .access_mode(FILE_WRITE_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+    }
+}
+
 #[tokio::test]
 async fn default_gc_keeps_recent_and_pinned_roots() {
     use fleet_plugins::{FileMap, FileMapExt as _};
@@ -2027,10 +2050,7 @@ async fn default_gc_keeps_recent_and_pinned_roots() {
         } else {
             store.ingest_map(&files).unwrap()
         };
-        std::fs::File::open(store.root_path(&root))
-            .unwrap()
-            .set_modified(now - Duration::from_hours(hours))
-            .unwrap();
+        set_dir_modified(&store.root_path(&root), now - Duration::from_hours(hours));
         root
     });
 
