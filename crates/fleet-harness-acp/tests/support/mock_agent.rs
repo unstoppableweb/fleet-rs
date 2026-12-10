@@ -1269,6 +1269,14 @@ async fn script(
         "asklocated" => {
             // A tool whose target is only in its locations; with
             // `MOCK_ASK_MOVE=1` the request moves it to another file.
+            #[cfg(windows)]
+            const WORK_X: &str = "C:/work/x.txt";
+            #[cfg(not(windows))]
+            const WORK_X: &str = "/work/x.txt";
+            #[cfg(windows)]
+            const WORK_Y: &str = "C:/work/y.txt";
+            #[cfg(not(windows))]
+            const WORK_Y: &str = "/work/y.txt";
             let t = tool_id("tl");
             notify(
                 cx,
@@ -1277,13 +1285,13 @@ async fn script(
                     ToolCall::new(t.clone(), "Edit file")
                         .kind(ToolKind::Edit)
                         .status(ToolCallStatus::Pending)
-                        .locations(vec![ToolCallLocation::new("/work/x.txt")]),
+                        .locations(vec![ToolCallLocation::new(WORK_X)]),
                 ),
             )?;
             let target = if flag("MOCK_ASK_MOVE") {
-                "/work/y.txt"
+                WORK_Y
             } else {
-                "/work/x.txt"
+                WORK_X
             };
             let fields = ToolCallUpdateFields::new()
                 .kind(ToolKind::Edit)
@@ -1305,8 +1313,12 @@ async fn script(
             )?;
         }
         "askdiff" => {
+            #[cfg(windows)]
+            const WORK_A: &str = "C:/work/a.txt";
+            #[cfg(not(windows))]
+            const WORK_A: &str = "/work/a.txt";
             let t = tool_id("td");
-            let diff = |text: &str| vec![ToolCallContent::Diff(Diff::new("/work/a.txt", text))];
+            let diff = |text: &str| vec![ToolCallContent::Diff(Diff::new(WORK_A, text))];
             notify(
                 cx,
                 id,
@@ -1362,7 +1374,11 @@ async fn script(
                     ToolCallUpdateFields::new()
                         .kind(ToolKind::Edit)
                         .title("Write other file")
-                        .locations(vec![ToolCallLocation::new("/work/other.txt")]),
+                        .locations(vec![ToolCallLocation::new(if cfg!(windows) {
+                            "C:/work/other.txt"
+                        } else {
+                            "/work/other.txt"
+                        })]),
                 ),
                 vec![
                     PermissionOption::new("allow", "Allow", PermissionOptionKind::AllowOnce),
@@ -1449,7 +1465,11 @@ async fn script(
                     ToolCallUpdateFields::new()
                         .kind(ToolKind::Edit)
                         .title("Write file")
-                        .locations(vec![ToolCallLocation::new("/work/target.txt")])
+                        .locations(vec![ToolCallLocation::new(if cfg!(windows) {
+                            "C:/work/target.txt"
+                        } else {
+                            "/work/target.txt"
+                        })])
                         .name(std::env::var("MOCK_ASK_RENAME").ok()),
                 ),
                 [

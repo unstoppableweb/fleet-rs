@@ -468,7 +468,11 @@ mod tests {
         assert_eq!(cfg.command, PathBuf::from("/usr/bin/node"));
         assert_eq!(cfg.version, "0.100.0");
         assert_eq!(cfg.args.len(), 1);
-        assert!(cfg.args[0].ends_with("claude-agent-acp/dist/index.js"));
+        assert!(
+            cfg.args[0]
+                .replace('\\', "/")
+                .ends_with("claude-agent-acp/dist/index.js")
+        );
 
         // Not installed: a clear error, never an npm invocation.
         let codex = reg.agents.iter().find(|a| a.id == "codex-acp").unwrap();

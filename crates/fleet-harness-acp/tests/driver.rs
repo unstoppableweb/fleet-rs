@@ -84,13 +84,14 @@ async fn inline_attachment_delivers_prepared_bytes() {
 
 #[tokio::test]
 async fn attachment_uri_preserves_the_native_filename() {
+    #[cfg(windows)]
+    let (name, suffix) = ("colors #%20.gif", "/colors%20%23%2520.gif");
+    #[cfg(not(windows))]
+    let (name, suffix) = ("colors #?%20.gif", "/colors%20%23%3F%2520.gif");
     for inline in [false, true] {
-        let (path, block) = attachment_frame("colors #?%20.gif", inline, false).await;
+        let (path, block) = attachment_frame(name, inline, false).await;
         let uri = block["uri"].as_str().unwrap();
-        assert!(
-            uri.ends_with("/colors%20%23%3F%2520.gif"),
-            "encoded filename: {uri}"
-        );
+        assert!(uri.ends_with(suffix), "encoded filename: {uri}");
         assert_eq!(url::Url::parse(uri).unwrap().to_file_path().unwrap(), path);
     }
 }
@@ -1396,12 +1397,17 @@ async fn a_changed_tool_call_is_shown_before_the_automatic_allow() {
     s.permission_mode = PermissionMode::FullAccess;
     let (session, mut stream) = open_spec(&driver, s).await.unwrap();
     let events = run_turn(&session, &mut stream, "askchanged").await;
+    let expected_target = if cfg!(windows) {
+        "C:/work/other.txt"
+    } else {
+        "/work/other.txt"
+    };
     let shown = events.iter().position(|e| matches!(
         e,
         EventKind::ItemUpserted { item } if matches!(
             &item.body,
             ItemBody::ToolCall(call)
-                if call.title.contains("Write other file") && call.title.contains("/work/other.txt")
+                if call.title.contains("Write other file") && call.title.contains(expected_target)
         )
     ));
     let approved = events.iter().position(|e| {
@@ -1762,7 +1768,11 @@ async fn a_replayed_request_for_a_finished_tool_is_never_allowed_automatically()
 /// that moves the target has the moved item queued before the allow.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_shown_tool_names_its_target_before_an_automatic_allow() {
-    for (moved, target) in [(false, "/work/x.txt"), (true, "/work/y.txt")] {
+    #[cfg(windows)]
+    let cases = [(false, "C:/work/x.txt"), (true, "C:/work/y.txt")];
+    #[cfg(not(windows))]
+    let cases = [(false, "/work/x.txt"), (true, "/work/y.txt")];
+    for (moved, target) in cases {
         let mut agent = mock("mock").env("MOCK_MODES", "1");
         if moved {
             agent = agent.env("MOCK_ASK_MOVE", "1");
@@ -5407,8 +5417,16 @@ async fn agent_processes_do_not_inherit_the_daemons_environment() {
     let (driver, supervisor) = driver(vec![mock("mock")]);
     // Minimal: PATH (safe set) yes, CARGO_PKG_NAME no.
     let report = env_report(&driver, spec("mock"), "CARGO_PKG_NAME,PATH").await;
+    #[cfg(not(windows))]
     assert!(
         report.starts_with("CARGO_PKG_NAME=unset;PATH=/"),
+        "{report}"
+    );
+    #[cfg(windows)]
+    assert!(
+        report.starts_with("CARGO_PKG_NAME=unset;PATH=")
+            && report != "CARGO_PKG_NAME=unset;PATH=unset"
+            && report.len() > "CARGO_PKG_NAME=unset;PATH=".len(),
         "{report}"
     );
 

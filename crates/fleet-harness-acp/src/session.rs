@@ -5035,11 +5035,20 @@ fn to_prompt(
                             .not_dispatched()
                     };
                     let (native, _) = block.as_attachment().ok_or_else(refused)?;
+                    #[cfg(windows)]
+                    let native_buf =
+                        fleet_core::win_fs::strip_verbatim_prefix(std::path::Path::new(native));
+                    #[cfg(windows)]
+                    let native = native_buf.as_path();
+                    #[cfg(not(windows))]
                     let native = std::path::Path::new(native);
                     encoded = url::Url::from_file_path(native).map_err(|()| refused())?;
-                    if encoded.to_file_path().map_err(|()| refused())?.as_os_str()
-                        != native.as_os_str()
-                    {
+                    let roundtrip = encoded.to_file_path().map_err(|()| refused())?;
+                    #[cfg(windows)]
+                    let roundtrip_matches = fleet_core::win_fs::path_eq_ci(&roundtrip, native);
+                    #[cfg(not(windows))]
+                    let roundtrip_matches = roundtrip.as_os_str() == native.as_os_str();
+                    if !roundtrip_matches {
                         return Err(refused());
                     }
                     encoded.as_str()
@@ -8874,15 +8883,23 @@ mod tests {
 
     /// Every send checks each plugin folder against the identity
     /// fleet built or checked it with; a swapped folder refuses the open.
-    #[cfg(unix)]
     #[test]
     fn sent_dirs_refuses_a_swapped_folder() {
-        use std::os::unix::fs::MetadataExt as _;
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("sel-h");
         std::fs::create_dir(&dir).unwrap();
-        let meta = std::fs::symlink_metadata(&dir).unwrap();
-        let checked = vec![(dir.clone(), (meta.dev(), meta.ino()))];
+        #[cfg(unix)]
+        let id = {
+            use std::os::unix::fs::MetadataExt as _;
+            let meta = std::fs::symlink_metadata(&dir).unwrap();
+            (meta.dev(), meta.ino())
+        };
+        #[cfg(windows)]
+        let id = {
+            let handle = fleet_core::win_fs::open_dir_no_follow(&dir).unwrap();
+            fleet_core::win_fs::file_identity(&handle).unwrap().id()
+        };
+        let checked = vec![(dir.clone(), id)];
         assert_eq!(sent_dirs(&checked).unwrap(), vec![dir.clone()]);
         std::fs::rename(&dir, tmp.path().join("moved")).unwrap();
         std::fs::create_dir(&dir).unwrap();
@@ -8998,6 +9015,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let owner = fleet_core::SessionId::new();
         let home = dir.path().canonicalize().unwrap();
+        #[cfg(windows)]
+        let home = fleet_core::win_fs::strip_verbatim_prefix(&home);
         let folder = home.join("attachments").join(owner.to_string());
         std::fs::create_dir_all(&folder).unwrap();
         let notes = folder.join("notes.md");

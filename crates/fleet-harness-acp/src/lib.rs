@@ -43,9 +43,9 @@ mod env;
 mod guard;
 mod lifecycle;
 mod limits;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod plugin_dir;
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 mod plugin_dir {
     use std::path::{Path, PathBuf};
 
@@ -99,5 +99,5 @@ pub use env::spawn_env_for_test;
 pub use plugin_dir::{checked_fleet_home, private_level};
 pub use session::AcpSession;
 
-#[cfg(all(unix, test))]
+#[cfg(test)]
 use ::tempfile as test_tempdir;
