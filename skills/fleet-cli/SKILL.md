@@ -1498,9 +1498,7 @@ Every live session gets eleven tools injected by the daemon (`fleet_delegate`,
 `fleet_set_base_branch`, `fleet_session_usage`, `fleet_send_focused_response`; see the `fleet-mcp`
 skill). The CLI is how a human or supervising agent *observes* that:
 
-If the daemon restarts with an unadmitted follow-up, the sender's transcript shows
-`followup_requires_new_request` with the follow-up ID and target. Fleet does not send
-the held prompt after restart. A new request is needed to continue it.
+If a delegate enters a retry wait with an accepted follow-up still pending, Fleet records a `followup_requires_new_request` notice in the sender's transcript. The notice is available on the next transcript read or refresh. A daemon restart before admission produces a notice with the same code. The notice gives the follow-up ID and target. Match the tool reply's `followup_id` to the notice item's `id`. Send a new request if the work is still needed.
 
 ```bash
 fleet session delegates <ses>          # direct delegates: status, phase, generation, reported

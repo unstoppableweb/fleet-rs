@@ -187,10 +187,11 @@ it, otherwise queued like a follow-up), `if_busy`, `model` and `reasoning_effort
 next run on, checked like `fleet_delegate`'s (a bad level is `invalid_request` and nothing
 is sent or changed). Omitted means unchanged; the delegate keeps the new values for later
 runs. The result echoes the effective `model` / `reasoning_effort` when you passed either.
-For a follow-up (not a steer), the result includes a `followup_id` when the daemon
-supports it. If the daemon restarts before the follow-up is admitted, the sender's
-transcript shows one `followup_requires_new_request` notice with its ID and target.
-Fleet does not replay the prompt. Send a new request if the work is still needed.
+
+While a delegate waits to retry, Fleet refuses new parent follow-ups with the retryable error `delegate_retry_wait`. Fleet leaves the follow-up unsent. You can send it again after the wait ends.
+
+An accepted follow-up can return `followup_id`. If a delegate enters a retry wait with an accepted follow-up still pending, Fleet records a `followup_requires_new_request` notice in the sender's transcript. The notice is available on the next transcript read or refresh. A daemon restart before admission produces a notice with the same code. The notice gives the follow-up ID and target. Match the tool reply's `followup_id` to the notice item's `id`. Send a new request if the work is still needed.
+
 A `steer` is your message, not the user's: it does not settle the delegate's open async
 questions or its offered plan, which stay for the user. A `steer` never alters the run in progress. A delegate still waiting in the queue for its
 first slot takes them on its launch. If another edit changes those queued settings during
