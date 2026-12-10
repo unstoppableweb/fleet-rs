@@ -16,7 +16,9 @@ use std::path::{Path, PathBuf};
 use fleet_core::import::{ImportFact, ImportItemId, ImportItemKind, ImportNote};
 use fleet_plugins::parse_frontmatter;
 
-use super::files::{Loaded, Notes, is_dir, is_safe_segment, read_head, read_plain, read_versioned};
+use super::files::{
+    Loaded, Notes, is_dir, is_link_meta, is_safe_segment, read_head, read_plain, read_versioned,
+};
 use super::model::{LockEntry, SkillsLock, SourceJson};
 use crate::source::{Intent, SkillIntent, SourceItem, slugify};
 
@@ -318,9 +320,9 @@ fn valid_skill_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
-/// Whether `path` is itself a symbolic link (not what it points at).
+/// Whether `path` is itself a symbolic link or Windows reparse point.
 fn is_symlink(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+    fs::symlink_metadata(path).is_ok_and(|m| is_link_meta(&m))
 }
 
 /// `source_linked`: the directory holding the skill is a symbolic link.
@@ -428,7 +430,10 @@ fn count_files(dir: &Path) -> (usize, bool) {
             if kind.is_file() {
                 count += 1;
             } else if kind.is_dir() && depth < MAX_COUNT_DEPTH {
-                stack.push((entry.path(), depth + 1));
+                let child = entry.path();
+                if !is_symlink(&child) {
+                    stack.push((child, depth + 1));
+                }
             }
         }
     }

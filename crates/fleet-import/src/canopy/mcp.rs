@@ -29,7 +29,7 @@ use super::credentials::{
     is_env_reference, is_header_flag, is_secret_flag, looks_like_credential, redact_url,
     shell_tokens,
 };
-use super::files::{Loaded, Notes, is_safe_segment, read_versioned};
+use super::files::{Loaded, Notes, is_link_meta, is_safe_segment, read_versioned};
 use super::model::{McpConfig, McpDefinition, McpIndex, McpOAuth, McpServerFile, Secret};
 use crate::source::{Intent, McpIntent, McpSpec, SourceItem, slugify};
 
@@ -778,13 +778,11 @@ fn safe_staging_path(staging: &Path) -> bool {
 }
 
 fn is_real_directory(path: &Path) -> bool {
-    fs::symlink_metadata(path)
-        .is_ok_and(|metadata| metadata.is_dir() && !metadata.file_type().is_symlink())
+    fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir() && !is_link_meta(&metadata))
 }
 
 fn is_regular_file(path: &Path) -> bool {
-    fs::symlink_metadata(path)
-        .is_ok_and(|metadata| metadata.is_file() && !metadata.file_type().is_symlink())
+    fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file() && !is_link_meta(&metadata))
 }
 
 fn read_json_file(path: &Path) -> Option<Value> {

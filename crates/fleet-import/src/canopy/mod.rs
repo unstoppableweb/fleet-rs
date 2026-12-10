@@ -51,6 +51,38 @@ const CHANNELS: &[(&str, &str)] = &[
     (".unstoppable-code-internal", "Unstoppable Code (internal)"),
 ];
 
+/// Windows `AppData` directory names checked under `%APPDATA%` and
+/// `%LOCALAPPDATA%` after `%USERPROFILE%` channels, with the label shown.
+#[cfg(windows)]
+const WINDOWS_APP_DATA_DIRS: &[(&str, &str)] = &[
+    ("Canopy", "Canopy"),
+    ("Canopy (rc)", "Canopy (rc)"),
+    ("Canopy (dev)", "Canopy (dev)"),
+    ("Canopy (internal)", "Canopy (internal)"),
+    ("Canopy RC", "Canopy (rc)"),
+    ("Canopy Dev", "Canopy (dev)"),
+    ("Canopy Internal", "Canopy (internal)"),
+    ("canopy-rc", "Canopy (rc)"),
+    ("canopy-dev", "Canopy (dev)"),
+    ("canopy-internal", "Canopy (internal)"),
+    ("Unstoppable Code", "Unstoppable Code"),
+    ("Unstoppable Code (rc)", "Unstoppable Code (rc)"),
+    ("Unstoppable Code (dev)", "Unstoppable Code (dev)"),
+    ("Unstoppable Code (internal)", "Unstoppable Code (internal)"),
+    ("unstoppable-code", "Unstoppable Code"),
+    ("unstoppable-code-rc", "Unstoppable Code (rc)"),
+    ("unstoppable-code-dev", "Unstoppable Code (dev)"),
+    ("unstoppable-code-internal", "Unstoppable Code (internal)"),
+    (".canopy", "Canopy"),
+    (".canopy-rc", "Canopy (rc)"),
+    (".canopy-dev", "Canopy (dev)"),
+    (".unstoppable-code", "Unstoppable Code"),
+    (".unstoppable-code-rc", "Unstoppable Code (rc)"),
+    (".unstoppable-code-dev", "Unstoppable Code (dev)"),
+    (".canopy-internal", "Canopy (internal)"),
+    (".unstoppable-code-internal", "Unstoppable Code (internal)"),
+];
+
 /// Files whose presence marks a directory as holding Canopy data.
 const MARKERS: &[&str] = &[
     "workspaces/index.json",
@@ -186,6 +218,14 @@ fn install_dirs(env: &DetectEnv) -> Vec<(PathBuf, String)> {
                 .map(|(name, label)| (home.join(name), (*label).to_owned())),
         );
     }
+    #[cfg(windows)]
+    for base in [&env.app_data, &env.local_app_data].into_iter().flatten() {
+        candidates.extend(
+            WINDOWS_APP_DATA_DIRS
+                .iter()
+                .map(|(name, label)| (base.join(name), (*label).to_owned())),
+        );
+    }
     candidates.extend(
         env.extra_roots
             .iter()
@@ -194,8 +234,11 @@ fn install_dirs(env: &DetectEnv) -> Vec<(PathBuf, String)> {
     let mut seen: Vec<PathBuf> = Vec::new();
     let mut installs = Vec::new();
     for (dir, label) in candidates {
+        if !fs::metadata(&dir).is_ok_and(|m| m.is_dir()) {
+            continue;
+        }
         let canonical = fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
-        if seen.contains(&canonical) || !fs::metadata(&dir).is_ok_and(|m| m.is_dir()) {
+        if already_seen(&seen, &canonical) {
             continue;
         }
         seen.push(canonical);
@@ -204,6 +247,18 @@ fn install_dirs(env: &DetectEnv) -> Vec<(PathBuf, String)> {
         }
     }
     installs
+}
+
+fn already_seen(seen: &[PathBuf], candidate: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        seen.iter()
+            .any(|prev| fleet_core::win_fs::path_eq_ci(prev, candidate))
+    }
+    #[cfg(not(windows))]
+    {
+        seen.iter().any(|prev| prev == candidate)
+    }
 }
 
 fn lower(text: Option<&str>) -> String {
@@ -234,7 +289,14 @@ fn label_of(root: &Path) -> String {
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or_default();
-    CHANNELS.iter().find(|(dir, _)| *dir == name).map_or_else(
+    #[cfg(windows)]
+    let matched = CHANNELS
+        .iter()
+        .chain(WINDOWS_APP_DATA_DIRS)
+        .find(|(dir, _)| dir.eq_ignore_ascii_case(name));
+    #[cfg(not(windows))]
+    let matched = CHANNELS.iter().find(|(dir, _)| *dir == name);
+    matched.map_or_else(
         || {
             format!(
                 "Canopy ({})",
@@ -292,4 +354,195 @@ fn glance(root: &Path, label: String) -> ImportInstall {
 fn short_hash(text: &str) -> String {
     let digest = Sha256::digest(text.as_bytes());
     HEXLOWER.encode(&digest[..4])
+}
+
+#[cfg(all(test, windows))]
+mod win_tests {
+    use std::os::windows::process::CommandExt as _;
+    use std::process::Command;
+
+    use super::*;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    fn write_marker(root: &Path) -> std::io::Result<()> {
+        fs::create_dir_all(root.join("workspaces"))?;
+        fs::write(
+            root.join("workspaces/index.json"),
+            r#"{"version":1,"workspaces":[]}"#,
+        )
+    }
+
+    fn create_junction(link: &Path, target: &Path) -> std::io::Result<()> {
+        let link = link.to_string_lossy().replace('/', r"\");
+        let target = target.to_string_lossy().replace('/', r"\");
+        let status = Command::new("cmd.exe")
+            .args(["/C", "mklink", "/J", &link, &target])
+            .stdout(std::process::Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()?;
+        assert!(status.success(), "mklink /J failed");
+        Ok(())
+    }
+
+    #[test]
+    fn windows_detects_appdata_and_local_appdata_with_precedence_and_dedup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let app_data = tmp.path().join("Roaming");
+        let local_app_data = tmp.path().join("Local");
+        let override_dir = tmp.path().join("override-root");
+        let extra_dir = tmp.path().join("custom-extra");
+
+        write_marker(&override_dir).unwrap();
+        write_marker(&home.join(".canopy")).unwrap();
+        write_marker(&app_data.join("Canopy")).unwrap();
+        write_marker(&app_data.join("Canopy (dev)")).unwrap();
+        // Non-Canopy directory under APPDATA must be ignored.
+        fs::create_dir_all(app_data.join("Canopy (rc)")).unwrap();
+        write_marker(&local_app_data.join("Unstoppable Code")).unwrap();
+        write_marker(&local_app_data.join(".canopy-internal")).unwrap();
+        write_marker(&extra_dir).unwrap();
+
+        let dup_appdata_upper = PathBuf::from(
+            app_data
+                .join("Canopy")
+                .to_string_lossy()
+                .to_ascii_uppercase()
+                .replace('\\', "/"),
+        );
+        let env = DetectEnv {
+            home: Some(home.clone()),
+            app_data: Some(app_data.clone()),
+            local_app_data: Some(local_app_data.clone()),
+            data_dir_override: Some(override_dir.clone()),
+            extra_roots: vec![dup_appdata_upper, extra_dir.clone()],
+        };
+
+        let installs = CanopySource.detect(&env);
+        let got: Vec<(PathBuf, &str)> = installs
+            .iter()
+            .map(|i| (i.root.clone(), i.label.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (override_dir, "Canopy (CANOPY_DATA_DIR)"),
+                (home.join(".canopy"), "Canopy"),
+                (app_data.join("Canopy"), "Canopy"),
+                (app_data.join("Canopy (dev)"), "Canopy (dev)"),
+                (local_app_data.join("Unstoppable Code"), "Unstoppable Code"),
+                (local_app_data.join(".canopy-internal"), "Canopy (internal)"),
+                (extra_dir, "Canopy (custom-extra)"),
+            ]
+        );
+
+        // When APPDATA and LOCALAPPDATA point to the same directory, each root
+        // is reported only once.
+        let shared = DetectEnv {
+            home: None,
+            app_data: Some(app_data.clone()),
+            local_app_data: Some(app_data.clone()),
+            data_dir_override: None,
+            extra_roots: Vec::new(),
+        };
+        assert_eq!(CanopySource.roots(&shared).len(), 2);
+    }
+
+    #[test]
+    fn windows_handles_missing_home_and_app_data_envs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app_data = tmp.path().join("Roaming");
+        let local_app_data = tmp.path().join("Local");
+        write_marker(&app_data.join("Canopy")).unwrap();
+        write_marker(&local_app_data.join("Canopy")).unwrap();
+
+        let only_roaming = DetectEnv {
+            home: None,
+            app_data: Some(app_data.clone()),
+            local_app_data: None,
+            data_dir_override: None,
+            extra_roots: Vec::new(),
+        };
+        assert_eq!(
+            CanopySource.roots(&only_roaming),
+            vec![app_data.join("Canopy")]
+        );
+
+        let only_local = DetectEnv {
+            home: None,
+            app_data: None,
+            local_app_data: Some(local_app_data.clone()),
+            data_dir_override: None,
+            extra_roots: Vec::new(),
+        };
+        assert_eq!(
+            CanopySource.roots(&only_local),
+            vec![local_app_data.join("Canopy")]
+        );
+
+        assert_eq!(
+            CanopySource.roots(&DetectEnv::default()),
+            Vec::<PathBuf>::new()
+        );
+    }
+
+    #[test]
+    fn windows_label_of_recognizes_appdata_names_case_insensitively() {
+        assert_eq!(label_of(Path::new(r"C:\AppData\Roaming\Canopy")), "Canopy");
+        assert_eq!(label_of(Path::new(r"C:\AppData\Roaming\canopy")), "Canopy");
+        assert_eq!(
+            label_of(Path::new(r"C:\AppData\Local\Unstoppable Code")),
+            "Unstoppable Code"
+        );
+        assert_eq!(
+            label_of(Path::new(r"C:\AppData\Local\.CANOPY-INTERNAL")),
+            "Canopy (internal)"
+        );
+        assert_eq!(
+            label_of(Path::new(r"C:\Custom\my-root")),
+            "Canopy (my-root)"
+        );
+    }
+
+    #[test]
+    fn windows_rejects_ntfs_junctions_in_skills_and_mcp_staging() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        write_marker(&root).unwrap();
+        let source = root.join("skills/custom%3Aapp");
+        let plain = source.join("plain");
+        let outside = tmp.path().join("outside-skill");
+        fs::create_dir_all(&plain).unwrap();
+        fs::write(plain.join("SKILL.md"), "body").unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("SKILL.md"), "body").unwrap();
+        create_junction(&source.join("linked"), &outside).unwrap();
+
+        let scan = CanopySource.scan(&root).unwrap();
+        let plain_item = scan.items.iter().find(|i| i.name == "plain").unwrap();
+        let linked_item = scan.items.iter().find(|i| i.name == "linked").unwrap();
+        assert!(plain_item.unavailable.is_none());
+        assert!(
+            linked_item
+                .unavailable
+                .as_deref()
+                .is_some_and(|why| why.contains("symbolic link"))
+        );
+
+        // An NTFS junction inside MCP staging must be skipped while a real
+        // wrapper directory next to it is returned.
+        let staging = tmp.path().join("fleet/imports/canopy");
+        let real_wrapper = staging.join("canopy-mcp-real");
+        let outside_wrapper = tmp.path().join("outside-wrapper");
+        fs::create_dir_all(&real_wrapper).unwrap();
+        fs::create_dir_all(&outside_wrapper).unwrap();
+        let ledger = r#"{"version":1,"source":"canopy","items":["mcp:s/c"]}"#;
+        fs::write(real_wrapper.join("import.json"), ledger).unwrap();
+        fs::write(outside_wrapper.join("import.json"), ledger).unwrap();
+        create_junction(&staging.join("canopy-mcp-linked"), &outside_wrapper).unwrap();
+        let migrations = mcp_migrations(&scan, &staging);
+        assert_eq!(migrations.len(), 1);
+        assert_eq!(migrations[0].name, "canopy-mcp-real");
+    }
 }
