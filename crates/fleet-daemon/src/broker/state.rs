@@ -195,6 +195,7 @@ pub(crate) struct RestartContinuation {
 
 pub(crate) struct ResumeJob {
     pub(super) retry: Option<RetryWait>,
+    pub(super) requeued: Option<(Uuid, tokio::time::Instant)>,
     pub(crate) restart: Option<RestartContinuation>,
     pub(crate) child: SessionId,
     /// Who sent it (the follow-up's author).
@@ -1582,6 +1583,7 @@ impl State {
             }
             *job = Job::Resume(Box::new(ResumeJob {
                 retry: None,
+                requeued: None,
                 restart: None,
                 child,
                 from,
@@ -1618,6 +1620,7 @@ impl State {
                 root,
                 Job::Resume(Box::new(ResumeJob {
                     retry: None,
+                    requeued: None,
                     child,
                     from,
                     text,
@@ -1666,7 +1669,11 @@ impl State {
             let Some(position) = tree
                 .queue
                 .iter()
-                .position(|job| !self.uncharged_turns.contains_key(&job.owner()))
+                .position(|job| {
+                    !self.uncharged_turns.contains_key(&job.owner())
+                        && !matches!(job, Job::Resume(job) if job.requeued.is_some()
+                            && self.runs.get(&job.child).is_some_and(|run| run.reservation.is_some()))
+                })
             else {
                 break;
             };
@@ -1744,12 +1751,12 @@ impl State {
                 }
                 Some(run) => match job {
                     Job::Wake { .. } => run.wake_queued = false,
-                    Job::Resume(j) => {
+                    Job::Resume(j) if j.requeued.is_none() => {
                         // Bounded: each queued follow-up was capped when it
                         // was accepted, and the daemon budget covers the sum.
                         self.queued_bytes += run.hold(j.from, &j.text, j.authority);
                     }
-                    Job::Spawn(_) => {}
+                    Job::Spawn(_) | Job::Resume(_) => {}
                     Job::Person(send) => send.refused("reservation_stale"),
                 },
                 None => {}
@@ -2205,6 +2212,7 @@ mod tests {
 
     fn resume(child: SessionId, text: &str) -> Job {
         Job::Resume(Box::new(ResumeJob {
+            requeued: None,
             retry: None,
             restart: None,
             authority: None,

@@ -344,6 +344,7 @@ impl Inner {
                             st.push_job(
                                 rec.root,
                                 Job::Resume(Box::new(ResumeJob {
+                                    requeued: None,
                                     retry: None,
                                     restart: restart.take(),
                                     child,
@@ -400,6 +401,7 @@ impl Inner {
                 st.push_job(
                     rec.root,
                     Job::Resume(Box::new(ResumeJob {
+                        requeued: None,
                         retry: None,
                         restart: restart.take(),
                         child,

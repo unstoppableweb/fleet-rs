@@ -675,6 +675,11 @@ impl SessionManager {
     }
 
     #[cfg(test)]
+    pub(crate) fn refuse_owned_input_once(&self) -> &crate::test_gate::FailOnce {
+        &self.env.refuse_owned_input_once
+    }
+
+    #[cfg(test)]
     pub(crate) fn cancel_worktree_holds(&self, worktree: fleet_core::WorktreeId) -> usize {
         self.env.index.cancel_holds_in(worktree)
     }

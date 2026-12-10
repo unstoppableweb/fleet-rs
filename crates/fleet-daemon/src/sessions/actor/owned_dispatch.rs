@@ -335,6 +335,12 @@ impl Actor {
     ) -> Result<(), StartFailed> {
         #[cfg(test)]
         self.env.before_owned_input_commit.pause(self.id).await;
+        #[cfg(test)]
+        if self.env.refuse_owned_input_once.take(self.id) {
+            return Err(ServiceError::conflict("reservation_stale")
+                .not_sent()
+                .into());
+        }
         let cancel = match dispatch {
             Dispatch::Turn { cancel, .. } => cancel.clone(),
             Dispatch::Compact { .. } => None,

@@ -209,7 +209,7 @@ impl Inner {
     pub(super) async fn claim_continuation(
         &self,
         attempt: ResumeAttempt,
-        retry: Option<&super::state::RetryWait>,
+        expected: Option<(Uuid, Option<&CancellationToken>)>,
     ) -> ServiceResult<Option<WakeClaim>> {
         let child = attempt.key.child;
         let (proof, end, scope) = {
@@ -223,9 +223,9 @@ impl Inner {
             let scope = (run.turn_life, run.rec.root, run.background_epoch);
             (grant.proof(), run.owned_wait, scope)
         };
-        if retry.is_some_and(|retry| {
-            retry.cancel.is_cancelled()
-                || !end.is_some_and(|end| end.evidence == EndEvidence::Waiting(retry.id))
+        if expected.is_some_and(|(wait, cancel)| {
+            cancel.is_some_and(CancellationToken::is_cancelled)
+                || !end.is_some_and(|end| end.evidence == EndEvidence::Waiting(wait))
         }) {
             return Err(stale());
         }
@@ -376,6 +376,10 @@ impl Inner {
     }
 
     async fn write_continuation(&self, command: Write) -> ServiceResult<()> {
+        #[cfg(test)]
+        if let Write::UndoWake { wake, .. } = &command {
+            self.gates.before_wake_undo.pause(wake.receiver).await;
+        }
         #[cfg(all(test, feature = "test-support"))]
         if let Write::UndoWake { wake, .. } = &command
             && self.gates.wake_undo_unknown.take(wake.receiver)

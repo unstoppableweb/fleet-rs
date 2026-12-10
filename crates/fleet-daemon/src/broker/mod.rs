@@ -281,6 +281,7 @@ pub(crate) struct Gates {
     /// An overdue listing, after reading the dropped-report evidence.
     pub(crate) overdue_read: crate::test_gate::Gate,
     pub(crate) background_expiring: crate::test_gate::Gate,
+    pub(crate) before_wake_undo: crate::test_gate::Gate,
     #[cfg(feature = "test-support")]
     pub(crate) background_observed: crate::test_gate::Gate,
     #[cfg(feature = "test-support")]
