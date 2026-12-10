@@ -71,6 +71,11 @@ struct TokenUser {
 }
 
 #[repr(C)]
+struct TokenOwner {
+    owner: *mut c_void,
+}
+
+#[repr(C)]
 #[derive(Clone, Copy)]
 struct AceHeader {
     kind: u8,
@@ -104,6 +109,7 @@ struct FileBasicInfo {
 
 const TOKEN_QUERY: u32 = 0x0008;
 const TOKEN_USER_CLASS: u32 = 1;
+const TOKEN_OWNER_CLASS: u32 = 4;
 const SDDL_REVISION_1: u32 = 1;
 const ERROR_SHARING_VIOLATION: i32 = 32;
 const ERROR_LOCK_VIOLATION: i32 = 33;
@@ -213,6 +219,12 @@ unsafe extern "system" {
         dacl_present: *mut i32,
         dacl: *mut *mut c_void,
         dacl_defaulted: *mut i32,
+    ) -> i32;
+    #[cfg(test)]
+    fn GetSecurityDescriptorOwner(
+        sd: *mut c_void,
+        owner: *mut *mut c_void,
+        owner_defaulted: *mut i32,
     ) -> i32;
     fn GetSecurityInfo(
         handle: *mut c_void,
@@ -497,7 +509,25 @@ pub fn current_user_sid_string() -> io::Result<&'static str> {
     Ok(SID.get_or_init(|| sid).as_str())
 }
 
-fn query_current_user_token_buf() -> io::Result<Vec<usize>> {
+struct UserSid(Vec<usize>);
+
+impl UserSid {
+    fn psid(&self) -> *mut c_void {
+        // SAFETY: `query_current_user_sid` verified `TokenUser` and non-null `sid`.
+        unsafe { (*self.0.as_ptr().cast::<TokenUser>()).user.sid }
+    }
+}
+
+struct OwnerSid(Vec<usize>);
+
+impl OwnerSid {
+    fn psid(&self) -> *mut c_void {
+        // SAFETY: `query_current_owner_sid` verified `TokenOwner` and non-null `owner`.
+        unsafe { (*self.0.as_ptr().cast::<TokenOwner>()).owner }
+    }
+}
+
+fn query_token_info(info_class: u32, min_len: usize) -> io::Result<Vec<usize>> {
     let mut raw_token: *mut c_void = ptr::null_mut();
     // SAFETY: `GetCurrentProcess` returns a pseudo-handle valid for the
     // lifetime of this process; `OpenProcessToken` writes an owned token handle.
@@ -513,7 +543,7 @@ fn query_current_user_token_buf() -> io::Result<Vec<usize>> {
     let ok = unsafe {
         GetTokenInformation(
             token.as_raw_handle(),
-            TOKEN_USER_CLASS,
+            info_class,
             ptr::null_mut(),
             0,
             &raw mut needed,
@@ -529,21 +559,20 @@ fn query_current_user_token_buf() -> io::Result<Vec<usize>> {
         }
     }
     let needed_usize =
-        usize::try_from(needed).map_err(|_| io::Error::other("token user size overflow"))?;
-    if needed_usize < size_of::<TokenUser>() {
-        return Err(io::Error::other("token user buffer too small"));
+        usize::try_from(needed).map_err(|_| io::Error::other("token info size overflow"))?;
+    if needed_usize < min_len {
+        return Err(io::Error::other("token info buffer too small"));
     }
     let words = needed_usize.div_ceil(size_of::<usize>());
     let mut buf = vec![0usize; words];
     let buf_len = u32::try_from(words * size_of::<usize>())
-        .map_err(|_| io::Error::other("token user buffer length overflow"))?;
+        .map_err(|_| io::Error::other("token info buffer length overflow"))?;
     let mut actual: u32 = 0;
-    // SAFETY: `buf` is word-aligned (sufficient for `TokenUser`) and writable
-    // for `buf_len` bytes.
+    // SAFETY: `buf` is word-aligned and writable for `buf_len` bytes.
     let ok = unsafe {
         GetTokenInformation(
             token.as_raw_handle(),
-            TOKEN_USER_CLASS,
+            info_class,
             buf.as_mut_ptr().cast(),
             buf_len,
             &raw mut actual,
@@ -552,25 +581,40 @@ fn query_current_user_token_buf() -> io::Result<Vec<usize>> {
     if ok == 0 {
         return Err(io::Error::last_os_error());
     }
-    if usize::try_from(actual).unwrap_or(0) < size_of::<TokenUser>() {
-        return Err(io::Error::other("token user payload too small"));
-    }
-    // SAFETY: `GetTokenInformation` populated at least `size_of::<TokenUser>()`
-    // bytes at the start of `buf`.
-    let sid_ptr = unsafe { (*buf.as_ptr().cast::<TokenUser>()).user.sid };
-    if sid_ptr.is_null() {
-        return Err(io::Error::other("token user SID is null"));
+    if usize::try_from(actual).unwrap_or(0) < min_len {
+        return Err(io::Error::other("token info payload too small"));
     }
     Ok(buf)
 }
 
-fn query_current_user_sid_string() -> io::Result<String> {
-    let buf = query_current_user_token_buf()?;
-    // SAFETY: `query_current_user_token_buf` verified `TokenUser` and non-null `sid`.
+fn query_current_user_sid() -> io::Result<UserSid> {
+    let buf = query_token_info(TOKEN_USER_CLASS, size_of::<TokenUser>())?;
+    // SAFETY: `query_token_info` verified at least `size_of::<TokenUser>()`
+    // bytes at the start of word-aligned `buf`.
     let sid_ptr = unsafe { (*buf.as_ptr().cast::<TokenUser>()).user.sid };
+    if sid_ptr.is_null() {
+        return Err(io::Error::other("token user SID is null"));
+    }
+    Ok(UserSid(buf))
+}
+
+fn query_current_owner_sid() -> io::Result<OwnerSid> {
+    let buf = query_token_info(TOKEN_OWNER_CLASS, size_of::<TokenOwner>())?;
+    // SAFETY: `query_token_info` verified at least `size_of::<TokenOwner>()`
+    // bytes at the start of word-aligned `buf`.
+    let owner_ptr = unsafe { (*buf.as_ptr().cast::<TokenOwner>()).owner };
+    if owner_ptr.is_null() {
+        return Err(io::Error::other("token owner SID is null"));
+    }
+    Ok(OwnerSid(buf))
+}
+
+fn query_current_user_sid_string() -> io::Result<String> {
+    let user = query_current_user_sid()?;
+    let sid_ptr = user.psid();
 
     let mut wide_sid: *mut u16 = ptr::null_mut();
-    // SAFETY: `sid_ptr` points into live `buf`; `ConvertSidToStringSidW`
+    // SAFETY: `sid_ptr` points into live `user`; `ConvertSidToStringSidW`
     // allocates a NUL-terminated UTF-16 string freed via `LocalFree`.
     let ok = unsafe { ConvertSidToStringSidW(sid_ptr, &raw mut wide_sid) };
     if ok == 0 || wide_sid.is_null() {
@@ -614,12 +658,68 @@ fn security_attributes(sd: &LocalMem) -> SecurityAttributes {
     }
 }
 
+fn dacl_ptr(sd: &LocalMem) -> io::Result<*mut c_void> {
+    let mut present: i32 = 0;
+    let mut dacl: *mut c_void = ptr::null_mut();
+    let mut defaulted: i32 = 0;
+    // SAFETY: `sd.0` is a valid self-relative security descriptor.
+    let ok = unsafe {
+        GetSecurityDescriptorDacl(sd.0, &raw mut present, &raw mut dacl, &raw mut defaulted)
+    };
+    if ok == 0 || present == 0 || dacl.is_null() {
+        return Err(io::Error::other("security descriptor lacks a DACL"));
+    }
+    Ok(dacl)
+}
+
+fn query_security_info(
+    file: &File,
+    include_dacl: bool,
+) -> io::Result<(*mut c_void, *mut c_void, LocalMem)> {
+    let mut owner_sid: *mut c_void = ptr::null_mut();
+    let mut dacl: *mut c_void = ptr::null_mut();
+    let mut sd: *mut c_void = ptr::null_mut();
+    let flags = OWNER_SECURITY_INFORMATION
+        | if include_dacl {
+            DACL_SECURITY_INFORMATION
+        } else {
+            0
+        };
+    let dacl_out = if include_dacl {
+        &raw mut dacl
+    } else {
+        ptr::null_mut()
+    };
+    // SAFETY: `file` owns a valid kernel handle; on success Windows allocates
+    // `sd` via `LocalAlloc`, immediately guarded by `LocalMem`.
+    let status = unsafe {
+        GetSecurityInfo(
+            file.as_raw_handle(),
+            SE_FILE_OBJECT,
+            flags,
+            &raw mut owner_sid,
+            ptr::null_mut(),
+            dacl_out,
+            ptr::null_mut(),
+            &raw mut sd,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return Err(io::Error::from_raw_os_error(
+            i32::try_from(status).unwrap_or(0),
+        ));
+    }
+    Ok((owner_sid, dacl, LocalMem(sd)))
+}
+
 /// Creates `dir` (and missing parent directories) with a protected owner-only
 /// DACL (`D:P(A;OICI;FA;;;<USER_SID>)`) atomically at creation time; if `dir`
-/// already exists, opens its non-reparse handle and tightens its DACL.
+/// already exists, opens its non-reparse handle, verifies ownership, and
+/// tightens its DACL.
 ///
 /// # Errors
-/// Returns an OS error if creation, reparse validation, or ACL hardening fails.
+/// Returns an OS error if creation, reparse validation, ownership validation,
+/// or ACL hardening fails.
 pub fn create_private_dir(dir: &Path) -> io::Result<()> {
     if let Some(parent) = dir.parent()
         && !parent.as_os_str().is_empty()
@@ -655,16 +755,10 @@ pub fn create_private_dir(dir: &Path) -> io::Result<()> {
             "directory is a reparse point or not a directory",
         ));
     }
-    let mut present: i32 = 0;
-    let mut dacl: *mut c_void = ptr::null_mut();
-    let mut defaulted: i32 = 0;
-    // SAFETY: `sd.0` is a valid self-relative security descriptor.
-    let ok = unsafe {
-        GetSecurityDescriptorDacl(sd.0, &raw mut present, &raw mut dacl, &raw mut defaulted)
-    };
-    if ok == 0 || present == 0 || dacl.is_null() {
-        return Err(io::Error::other("security descriptor lacks a DACL"));
-    }
+    let (user, owner) = (query_current_user_sid()?, query_current_owner_sid()?);
+    let (owner_sid, _, _owner_sd_guard) = query_security_info(&handle, false)?;
+    verify_owner_sid(owner_sid, user.psid(), owner.psid())?;
+    let dacl = dacl_ptr(&sd)?;
     // SAFETY: `handle` is open with `WRITE_DAC`, and `dacl` points inside `sd`
     // for the duration of the synchronous `SetSecurityInfo` call.
     let status = unsafe {
@@ -912,10 +1006,39 @@ pub fn create_private_dir_one(dir: &Path) -> io::Result<bool> {
     ))
 }
 
+/// Accepts handles owned by `token_user`, or by `token_owner` to support
+/// elevated tokens whose default owner is Administrators.
+fn verify_owner_sid(
+    owner_sid: *mut c_void,
+    token_user: *mut c_void,
+    token_owner: *mut c_void,
+) -> io::Result<()> {
+    if owner_sid.is_null() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "missing file owner SID",
+        ));
+    }
+    // SAFETY: Both `owner_sid` and `token_user` are valid SID pointers.
+    if unsafe { EqualSid(owner_sid, token_user) } != 0 {
+        return Ok(());
+    }
+    // SAFETY: `token_owner`, `token_user`, and `owner_sid` are valid SID pointers.
+    if unsafe { EqualSid(token_owner, token_user) == 0 && EqualSid(owner_sid, token_owner) != 0 } {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "owned by another user",
+    ))
+}
+
 /// Verifies on an already-open handle that the target is not a reparse point,
-/// matches `expect_dir`, is owned by the current user, has a non-null DACL
-/// granting effective access to the current user, and grants allow ACEs only
-/// to the current user, `NT AUTHORITY\SYSTEM`, or `BUILTIN\Administrators`.
+/// matches `expect_dir`, is owned by the current user (or the token default
+/// owner to support elevated tokens whose default owner is Administrators),
+/// has a non-null DACL granting effective access to the current user, and
+/// grants allow ACEs only to the current user, `NT AUTHORITY\SYSTEM`, or
+/// `BUILTIN\Administrators`.
 ///
 /// # Errors
 /// Returns `PermissionDenied` on ownership, ACL, reparse, or type violations,
@@ -938,47 +1061,18 @@ pub fn verify_private_handle(file: &File, expect_dir: bool) -> io::Result<()> {
             },
         ));
     }
-    let current_buf = query_current_user_token_buf()?;
-    // SAFETY: `query_current_user_token_buf` verified `TokenUser` and non-null `sid`.
-    let current_sid = unsafe { (*current_buf.as_ptr().cast::<TokenUser>()).user.sid };
+    let (user, owner) = (query_current_user_sid()?, query_current_owner_sid()?);
+    let (owner_sid, dacl, _guard) = query_security_info(file, true)?;
+    verify_private_sd(owner_sid, dacl, user.psid(), owner.psid())
+}
 
-    let mut owner_sid: *mut c_void = ptr::null_mut();
-    let mut dacl: *mut c_void = ptr::null_mut();
-    let mut sd: *mut c_void = ptr::null_mut();
-    // SAFETY: `file` owns a valid kernel handle; on success Windows allocates
-    // `sd` via `LocalAlloc`, immediately guarded by `LocalMem`.
-    let status = unsafe {
-        GetSecurityInfo(
-            file.as_raw_handle(),
-            SE_FILE_OBJECT,
-            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-            &raw mut owner_sid,
-            ptr::null_mut(),
-            &raw mut dacl,
-            ptr::null_mut(),
-            &raw mut sd,
-        )
-    };
-    if status != ERROR_SUCCESS {
-        return Err(io::Error::from_raw_os_error(
-            i32::try_from(status).unwrap_or(0),
-        ));
-    }
-    let _guard = LocalMem(sd);
-    if owner_sid.is_null() {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "missing file owner SID",
-        ));
-    }
-    // SAFETY: Both `owner_sid` (inside guarded `sd`) and `current_sid` (inside
-    // `current_buf`) are valid SID pointers.
-    if unsafe { EqualSid(owner_sid, current_sid) } == 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "owned by another user",
-        ));
-    }
+fn verify_private_sd(
+    owner_sid: *mut c_void,
+    dacl: *mut c_void,
+    token_user: *mut c_void,
+    token_owner: *mut c_void,
+) -> io::Result<()> {
+    verify_owner_sid(owner_sid, token_user, token_owner)?;
     if dacl.is_null() {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -988,7 +1082,7 @@ pub fn verify_private_handle(file: &File, expect_dir: bool) -> io::Result<()> {
 
     let mut info = MaybeUninit::<AclSizeInfo>::zeroed();
     let info_len = u32::try_from(size_of::<AclSizeInfo>()).unwrap_or(0);
-    // SAFETY: `dacl` points inside guarded `sd`, and `info` is writable for `info_len`.
+    // SAFETY: `dacl` points inside a valid security descriptor, and `info` is writable for `info_len`.
     let ok = unsafe {
         GetAclInformation(
             dacl,
@@ -1005,7 +1099,7 @@ pub fn verify_private_handle(file: &File, expect_dir: bool) -> io::Result<()> {
     let mut has_owner_allow = false;
     for index in 0..info.ace_count {
         let mut ace_ptr: *mut c_void = ptr::null_mut();
-        // SAFETY: `index < info.ace_count` and `dacl` is valid inside guarded `sd`.
+        // SAFETY: `index < info.ace_count` and `dacl` is valid.
         let ok = unsafe { GetAce(dacl, index, &raw mut ace_ptr) };
         if ok == 0 || ace_ptr.is_null() {
             return Err(io::Error::new(
@@ -1029,13 +1123,13 @@ pub fn verify_private_handle(file: &File, expect_dir: bool) -> io::Result<()> {
                     ));
                 }
                 // SAFETY: `ace_ptr` is an `AccessAllowedAce` with at least 8
-                // bytes starting at `sid_start` inside guarded `sd`.
+                // bytes starting at `sid_start`.
                 let sid_ptr: *mut c_void = unsafe {
                     (&raw const (*ace_ptr.cast::<AccessAllowedAce>()).sid_start)
                         .cast_mut()
                         .cast()
                 };
-                // SAFETY: `sid_ptr` points to at least an 8-byte SID header inside `sd`.
+                // SAFETY: `sid_ptr` points to at least an 8-byte SID header.
                 if unsafe { IsValidSid(sid_ptr) } == 0 {
                     return Err(io::Error::new(
                         io::ErrorKind::PermissionDenied,
@@ -1054,8 +1148,8 @@ pub fn verify_private_handle(file: &File, expect_dir: bool) -> io::Result<()> {
                         "SID extends past ACE bounds",
                     ));
                 }
-                // SAFETY: `sid_ptr` and `current_sid` are valid SIDs.
-                let is_owner = unsafe { EqualSid(sid_ptr, current_sid) } != 0;
+                // SAFETY: `sid_ptr` and `token_user` are valid SIDs.
+                let is_owner = unsafe { EqualSid(sid_ptr, token_user) } != 0;
                 // SAFETY: `sid_ptr` is a valid SID.
                 let is_privileged = unsafe {
                     IsWellKnownSid(sid_ptr, WIN_LOCAL_SYSTEM_SID) != 0
@@ -1377,5 +1471,57 @@ mod tests {
         remove_dir_all_no_follow(&stage).unwrap();
         remove_dir_all_no_follow(&dest).unwrap();
         assert!(!stage.exists() && !dest.exists());
+    }
+
+    #[test]
+    fn verify_private_sd_token_owner_cases() {
+        let user = query_current_user_sid().unwrap();
+        let live_owner = query_current_owner_sid().unwrap();
+        // SAFETY: `live_owner.psid()` is a valid SID from `query_current_owner_sid`.
+        assert_ne!(unsafe { IsValidSid(live_owner.psid()) }, 0);
+
+        let user_sid = current_user_sid_string().unwrap();
+        let admin = sddl_sd(&format!("O:BAD:P(A;;FA;;;{user_sid})")).unwrap();
+        let foreign = sddl_sd(&format!("O:BAD:P(A;;FA;;;{user_sid})(A;;FR;;;WD)")).unwrap();
+        let other = sddl_sd("O:BAD:P(A;;FA;;;S-1-5-21-0-0-0-1002)").unwrap();
+
+        let mut ba_sid: *mut c_void = ptr::null_mut();
+        let mut defaulted: i32 = 0;
+        // SAFETY: `admin.0` is a valid self-relative security descriptor.
+        let ok =
+            unsafe { GetSecurityDescriptorOwner(admin.0, &raw mut ba_sid, &raw mut defaulted) };
+        assert_ne!(ok, 0);
+        assert!(!ba_sid.is_null());
+        // SAFETY: `ba_sid` and `user.psid()` are valid SID pointers.
+        assert_eq!(unsafe { EqualSid(ba_sid, user.psid()) }, 0);
+
+        let admin_dacl = dacl_ptr(&admin).unwrap();
+        let foreign_dacl = dacl_ptr(&foreign).unwrap();
+        let other_dacl = dacl_ptr(&other).unwrap();
+        let user_psid = user.psid();
+
+        // Unelevated token (`token_owner == token_user`) refuses Administrators-owned entry.
+        assert_eq!(
+            verify_private_sd(ba_sid, admin_dacl, user_psid, user_psid)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        // Elevated token (`token_owner == BA != token_user`) accepts own private DACL.
+        verify_private_sd(ba_sid, admin_dacl, user_psid, ba_sid).unwrap();
+        // Elevated token refuses foreign Everyone (`WD`) read ACE.
+        assert_eq!(
+            verify_private_sd(ba_sid, foreign_dacl, user_psid, ba_sid)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        // Elevated token refuses another account's private DACL.
+        assert_eq!(
+            verify_private_sd(ba_sid, other_dacl, user_psid, ba_sid)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
     }
 }
