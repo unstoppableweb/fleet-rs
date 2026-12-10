@@ -8106,13 +8106,17 @@ async fn assert_choice_write_rechecks_authority(send: bool, change: ChoiceAuthor
         let value = rig.cwd.path().join("value");
         crate::common::write_private_file(&value, "synthetic").unwrap();
         let source = fleet_core::endpoint::SecretRef(format!("file:{}", value.display()).into());
+        #[cfg(not(windows))]
+        let (command, args) = ("/bin/cat", vec![]);
+        #[cfg(windows)]
+        let (command, args) = ("findstr.exe", vec!["$^".into()]);
         let config = McpServerConfig {
             name: "synthetic".parse().unwrap(),
             description: None,
             source: McpServerSource::User,
             transport: McpServerTransport::Stdio {
-                command: "/bin/cat".into(),
-                args: vec![],
+                command: command.into(),
+                args,
                 env: vec![("SYNTHETIC".into(), SecretSlot::Ref(source))],
             },
             auth: McpAuth::None,
