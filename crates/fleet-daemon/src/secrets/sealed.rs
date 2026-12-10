@@ -7,10 +7,10 @@
 //! (as Canopy does). [`SealedVault`] does the same
 //! for fleet's file vault, as the record format `fleet-sealed:v2:`:
 //!
-//! - The slot ([`KeyStore`]: the macOS Keychain or the Linux Secret Service)
-//!   holds a random 256-bit KEK. It is read once per daemon and kept in
-//!   memory; the gateway never reaches this code (it reads the in-memory token
-//!   cell).
+//! - The slot ([`KeyStore`]: the macOS Keychain, the Linux Secret Service, or
+//!   the Windows Credential Manager) holds a random 256-bit KEK. It is read
+//!   once per daemon and kept in memory; the gateway never reaches this code
+//!   (it reads the in-memory token cell).
 //! - The header ([`HEADER_ID`], a 0600 file beside the entries) holds the
 //!   vault id and the data key, AES-256-GCM-wrapped under the KEK with the
 //!   vault id as associated data. The first sealed write creates it. A header
@@ -236,14 +236,14 @@ fn seeded_memory_store() -> MemoryKeyStore {
     store
 }
 
-/// The OS keychain: the macOS login Keychain or the Linux Secret Service
-/// default collection; unavailable elsewhere.
+/// The OS keychain: the macOS login Keychain, the Linux Secret Service
+/// default collection, or the Windows Credential Manager; unavailable elsewhere.
 #[derive(Debug, Clone)]
 pub struct OsKeychain {
     account: String,
 }
 
-/// The keychain service (macOS) / `application` attribute (Linux).
+/// The keychain service (macOS) / `application` attribute (Linux) / target prefix (Windows).
 pub const KEYCHAIN_SERVICE: &str = "fleet Safe Storage";
 
 impl OsKeychain {
@@ -258,7 +258,7 @@ impl OsKeychain {
         }
     }
 
-    /// The keychain account (macOS) / `account` attribute (Linux).
+    /// The keychain account (macOS) / `account` attribute (Linux) / target suffix (Windows).
     #[must_use]
     pub fn account(&self) -> &str {
         &self.account
@@ -351,7 +351,185 @@ impl KeyStore for OsKeychain {
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(windows)]
+mod windows_cred {
+    use std::ptr;
+
+    use windows_sys::Win32::Foundation::{ERROR_NOT_FOUND, GetLastError};
+    use windows_sys::Win32::Security::Credentials::{
+        CRED_MAX_CREDENTIAL_BLOB_SIZE, CRED_MAX_GENERIC_TARGET_NAME_LENGTH,
+        CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW, CredFree,
+        CredReadW, CredWriteW,
+    };
+    use zeroize::{Zeroize as _, Zeroizing};
+
+    use super::{KEYCHAIN_SERVICE, KeyStore, OsKeychain, SecretError, SlotKey};
+
+    struct CredGuard(*mut CREDENTIALW);
+
+    impl Drop for CredGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` was allocated by `CredReadW` and is released
+                // at most once via `CredFree`.
+                unsafe { CredFree(self.0.cast()) };
+            }
+        }
+    }
+
+    pub(super) fn target_name(account: &str) -> String {
+        format!("{KEYCHAIN_SERVICE}/{account}")
+    }
+
+    pub(super) fn encode_target_wide(target: &str) -> Result<Vec<u16>, SecretError> {
+        if target.is_empty() || target.contains('\0') {
+            return Err(SecretError::SecureStorage(
+                "invalid Windows Credential Manager target name".into(),
+            ));
+        }
+        let max_chars = usize::try_from(CRED_MAX_GENERIC_TARGET_NAME_LENGTH).unwrap_or(32_767);
+        let mut wide: Vec<u16> = target.encode_utf16().collect();
+        if wide.len() >= max_chars {
+            return Err(SecretError::SecureStorage(
+                "Windows Credential Manager target name exceeds limit".into(),
+            ));
+        }
+        wide.push(0);
+        Ok(wide)
+    }
+
+    pub(super) fn max_blob_size() -> usize {
+        usize::try_from(CRED_MAX_CREDENTIAL_BLOB_SIZE).unwrap_or(2560)
+    }
+
+    pub(super) fn decode_blob(bytes: &[u8]) -> Result<SlotKey, SecretError> {
+        if bytes.is_empty() || bytes.len() > max_blob_size() {
+            return Err(SecretError::SecureStorage(
+                "the keychain's vault key is malformed".into(),
+            ));
+        }
+        SlotKey::decode(bytes)
+    }
+
+    pub(super) fn map_read_error(code: u32) -> Result<Option<SlotKey>, SecretError> {
+        if code == ERROR_NOT_FOUND {
+            Ok(None)
+        } else {
+            Err(windows_error(code))
+        }
+    }
+
+    pub(super) fn map_delete_error(code: u32) -> Result<(), SecretError> {
+        if code == ERROR_NOT_FOUND {
+            Ok(())
+        } else {
+            Err(windows_error(code))
+        }
+    }
+
+    pub(super) fn windows_error(code: u32) -> SecretError {
+        // The Win32 error code names the failure class only; it holds no secret value.
+        SecretError::SecureStorage(format!(
+            "Windows Credential Manager refused access (error {code})"
+        ))
+    }
+
+    impl OsKeychain {
+        /// Deletes the stored vault key from Windows Credential Manager.
+        ///
+        /// Deleting an already-absent target is idempotent (`Ok(())`).
+        ///
+        /// # Errors
+        ///
+        /// [`SecretError::SecureStorage`] if Windows Credential Manager refuses the delete.
+        pub fn delete(&self) -> Result<(), SecretError> {
+            let target = encode_target_wide(&target_name(&self.account))?;
+            // SAFETY: `target` is NUL-terminated UTF-16 and stays alive across
+            // the synchronous `CredDeleteW` call.
+            let ok = unsafe { CredDeleteW(target.as_ptr(), CRED_TYPE_GENERIC, 0) };
+            if ok != 0 {
+                return Ok(());
+            }
+            // SAFETY: Reads the thread-local Win32 error set by `CredDeleteW`.
+            let err = unsafe { GetLastError() };
+            map_delete_error(err)
+        }
+    }
+
+    impl KeyStore for OsKeychain {
+        fn load(&self) -> Result<Option<SlotKey>, SecretError> {
+            let target = encode_target_wide(&target_name(&self.account))?;
+            let mut raw: *mut CREDENTIALW = ptr::null_mut();
+            // SAFETY: `target` is NUL-terminated UTF-16 and `raw` receives a
+            // newly allocated `CREDENTIALW*` on success, released via `CredGuard`.
+            let ok = unsafe { CredReadW(target.as_ptr(), CRED_TYPE_GENERIC, 0, &raw mut raw) };
+            if ok == 0 {
+                // SAFETY: Reads the thread-local Win32 error set by `CredReadW`.
+                let err = unsafe { GetLastError() };
+                return map_read_error(err);
+            }
+            if raw.is_null() {
+                return Err(SecretError::SecureStorage(
+                    "Windows Credential Manager returned an empty credential".into(),
+                ));
+            }
+            let guard = CredGuard(raw);
+            // SAFETY: `CredReadW` succeeded and returned a valid non-null `CREDENTIALW`
+            // owned by `guard` for the rest of this scope.
+            let cred = unsafe { &*guard.0 };
+            let blob_len = usize::try_from(cred.CredentialBlobSize).unwrap_or(usize::MAX);
+            if cred.CredentialBlob.is_null() || blob_len == 0 || blob_len > max_blob_size() {
+                return Err(SecretError::SecureStorage(
+                    "the keychain's vault key is malformed".into(),
+                ));
+            }
+            let mut copy = Zeroizing::new(vec![0u8; blob_len]);
+            // SAFETY: `cred.CredentialBlob` is non-null and valid for `blob_len` bytes
+            // inside the `CredReadW` allocation owned by `guard`.
+            unsafe {
+                let raw_slice = std::slice::from_raw_parts_mut(cred.CredentialBlob, blob_len);
+                copy.copy_from_slice(raw_slice);
+                raw_slice.zeroize();
+            }
+            decode_blob(&copy).map(Some)
+        }
+
+        fn store(&self, key: &SlotKey) -> Result<(), SecretError> {
+            let mut target = encode_target_wide(&target_name(&self.account))?;
+            let encoded = key.encode();
+            let mut blob = Zeroizing::new(encoded.as_bytes().to_vec());
+            if blob.len() > max_blob_size() {
+                return Err(SecretError::SecureStorage(
+                    "vault key exceeds Windows Credential Manager blob limit".into(),
+                ));
+            }
+            let blob_len = u32::try_from(blob.len()).map_err(|_| {
+                SecretError::SecureStorage(
+                    "vault key exceeds Windows Credential Manager blob limit".into(),
+                )
+            })?;
+            // SAFETY: `CREDENTIALW` is a plain Win32 C struct where all-zero is
+            // valid for omitted optional fields.
+            let mut cred: CREDENTIALW = unsafe { std::mem::zeroed() };
+            cred.Type = CRED_TYPE_GENERIC;
+            cred.TargetName = target.as_mut_ptr();
+            cred.CredentialBlobSize = blob_len;
+            cred.CredentialBlob = blob.as_mut_ptr();
+            cred.Persist = CRED_PERSIST_LOCAL_MACHINE;
+            // SAFETY: `target` and `blob` remain valid and pinned in place for
+            // the synchronous `CredWriteW` call.
+            let ok = unsafe { CredWriteW(&raw mut cred, 0) };
+            if ok != 0 {
+                return Ok(());
+            }
+            // SAFETY: Reads the thread-local Win32 error set by `CredWriteW`.
+            let err = unsafe { GetLastError() };
+            Err(windows_error(err))
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 impl KeyStore for OsKeychain {
     fn load(&self) -> Result<Option<SlotKey>, SecretError> {
         Err(SecretError::SecureStorage(
@@ -1118,7 +1296,7 @@ impl<V: Vault> Vault for SealedVault<V> {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     #[test]
     fn the_ephemeral_store_holds_its_key_before_any_vault_asks() {
@@ -1143,10 +1321,6 @@ mod tests {
         keys: Arc<MemoryKeyStore>,
     }
 
-    #[expect(
-        clippy::unwrap_used,
-        reason = "test fixture: a failure is the test failing"
-    )]
     impl Rig {
         fn new() -> Self {
             let root = tempfile::tempdir().unwrap();
@@ -1187,16 +1361,20 @@ mod tests {
         }
     }
 
-    #[expect(
-        clippy::unwrap_used,
-        reason = "test fixture: a failure is the test failing"
-    )]
-    fn mode(rig: &Rig, id: &str) -> u32 {
-        std::os::unix::fs::PermissionsExt::mode(
-            &std::fs::metadata(rig.dir.join(FileVault::filename(id)))
-                .unwrap()
-                .permissions(),
-        ) & 0o777
+    fn assert_private_file(rig: &Rig, id: &str) {
+        let path = rig.dir.join(FileVault::filename(id));
+        #[cfg(unix)]
+        {
+            let mode = std::os::unix::fs::PermissionsExt::mode(
+                &std::fs::metadata(&path).unwrap().permissions(),
+            ) & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        #[cfg(windows)]
+        {
+            let file = fleet_core::win_fs::open_file_no_follow(&path).unwrap();
+            crate::win_fs::verify_private_handle(&file, false, true).unwrap();
+        }
     }
 
     #[test]
@@ -1215,7 +1393,7 @@ mod tests {
         for (id, value) in entries {
             vault.put(id, &Secret::new(value)).unwrap();
             assert!(rig.raw(id).starts_with(SEALED_PREFIX), "{id}");
-            assert_eq!(mode(&rig, id), 0o600);
+            assert_private_file(&rig, id);
         }
         for needle in [
             "plain-access-token-value",
@@ -1226,7 +1404,7 @@ mod tests {
             assert!(!rig.grep(needle), "{needle}");
         }
         assert!(rig.raw(HEADER_ID).starts_with(HEADER_PREFIX));
-        assert_eq!(mode(&rig, HEADER_ID), 0o600);
+        assert_private_file(&rig, HEADER_ID);
         // A restart reads the slot once however many entries it opens.
         let vault = rig.vault();
         for _ in 0..3 {
@@ -1259,19 +1437,11 @@ mod tests {
     const KAT_V1: &str =
         "fleet-sealed:v1:YGFiY2RlZmdoaWprgbrveMg04hsVddRdE-G0JrUXAawuBqMpBQkLfVMw-Nk";
 
-    #[expect(
-        clippy::unwrap_used,
-        reason = "test fixture: a failure is the test failing"
-    )]
     fn seq<const N: usize>(start: u8) -> [u8; N] {
         std::array::from_fn(|i| start + u8::try_from(i).unwrap())
     }
 
     /// A rig whose slot holds the KAT's KEK.
-    #[expect(
-        clippy::unwrap_used,
-        reason = "test fixture: a failure is the test failing"
-    )]
     fn kat_rig() -> Rig {
         let rig = Rig::new();
         rig.keys.store(&SlotKey(seq(0x00))).unwrap();
@@ -1319,7 +1489,7 @@ mod tests {
         let header = rig.raw(HEADER_ID);
         let (vault_id, _) = open_header(&kek, &header).unwrap();
         assert!(is_vault_id(vault_id) && vault_id.len() == 32);
-        assert_eq!(mode(&rig, HEADER_ID), 0o600);
+        assert_private_file(&rig, HEADER_ID);
         let restarted = rig.vault();
         assert_eq!(restarted.get(KAT_ID).unwrap().unwrap().expose(), KAT_VALUE);
         assert_eq!(rig.keys.loads(), 2, "one slot read per daemon start");
@@ -1448,10 +1618,6 @@ mod tests {
 
     /// What a daemon from before the move reads for the slot: main's
     /// `is_sealed_id` passes `mcp/` ids through, so the file is the credential.
-    #[expect(
-        clippy::unwrap_used,
-        reason = "test fixture: a failure is the test failing"
-    )]
     fn older_daemon_reads(rig: &Rig) -> Option<String> {
         FileVault::open(&rig.dir)
             .unwrap()
@@ -1748,6 +1914,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn an_unreadable_header_never_lets_legacy_plaintext_skip_the_keychain() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -1796,10 +1963,6 @@ mod tests {
         answer: std::sync::Condvar,
     }
 
-    #[expect(
-        clippy::unwrap_used,
-        reason = "test fixture: a poisoned lock is the test failing"
-    )]
     impl KeyStore for Prompt {
         fn load(&self) -> Result<Option<SlotKey>, SecretError> {
             let guard = self.answered.lock().unwrap();
@@ -1994,6 +2157,7 @@ mod tests {
         assert_eq!(rig.raw(HEADER_ID), current);
     }
 
+    #[cfg(unix)]
     #[test]
     fn an_unreadable_archive_never_lets_legacy_plaintext_through() {
         let rig = Rig::new();
@@ -2092,5 +2256,82 @@ mod tests {
             OsKeychain::for_vault(&dir).account(),
             OsKeychain::for_vault(&dotted).account()
         );
+    }
+
+    #[test]
+    fn ephemeral_vault_keys_never_use_os_keychain() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("secrets");
+        FileVault::open(&dir).unwrap();
+        let store = VaultKeys::Ephemeral.store_for(&dir);
+        assert!(store.ephemeral());
+        let vault = SealedVault::new(FileVault::open(&dir).unwrap(), store);
+        vault.put(ID, &Secret::new(TOKEN)).unwrap();
+        assert_eq!(vault.get(ID).unwrap().unwrap().expose(), TOKEN);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_target_name_and_utf16_encoding_validate_bounds() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("secrets");
+        std::fs::create_dir(&dir).unwrap();
+        let keychain = OsKeychain::for_vault(&dir);
+        let target = windows_cred::target_name(keychain.account());
+        assert!(
+            target.starts_with("fleet Safe Storage/vault-key-"),
+            "{target}"
+        );
+        let wide = windows_cred::encode_target_wide(&target).unwrap();
+        assert_eq!(wide.last().copied(), Some(0));
+        let decoded = String::from_utf16(&wide[..wide.len() - 1]).unwrap();
+        assert_eq!(decoded, target);
+
+        assert!(matches!(
+            windows_cred::encode_target_wide(""),
+            Err(SecretError::SecureStorage(_))
+        ));
+        assert!(matches!(
+            windows_cred::encode_target_wide("fleet Safe Storage/vault\0bad"),
+            Err(SecretError::SecureStorage(_))
+        ));
+        let oversized = "a".repeat(32_767);
+        assert!(matches!(
+            windows_cred::encode_target_wide(&oversized),
+            Err(SecretError::SecureStorage(_))
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_error_and_blob_mapping_are_value_free() {
+        use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_NOT_FOUND};
+
+        assert!(
+            windows_cred::map_read_error(ERROR_NOT_FOUND)
+                .unwrap()
+                .is_none()
+        );
+        windows_cred::map_delete_error(ERROR_NOT_FOUND).unwrap();
+
+        let err = windows_cred::map_read_error(ERROR_ACCESS_DENIED).unwrap_err();
+        let msg = err.to_string();
+        assert!(matches!(err, SecretError::SecureStorage(_)));
+        assert!(msg.contains("error 5"), "{msg}");
+
+        let key = SlotKey::generate().unwrap();
+        let hex = key.encode();
+        assert_eq!(windows_cred::decode_blob(hex.as_bytes()).unwrap(), key);
+
+        for bad in [
+            b"".as_slice(),
+            b"not-a-key".as_slice(),
+            &vec![b'a'; windows_cred::max_blob_size() + 1],
+        ] {
+            let err = windows_cred::decode_blob(bad).unwrap_err();
+            let rendered = err.to_string();
+            assert!(matches!(err, SecretError::SecureStorage(_)));
+            assert!(!rendered.contains("not-a-key"), "{rendered}");
+        }
     }
 }
