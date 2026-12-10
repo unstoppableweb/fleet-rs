@@ -30,8 +30,26 @@ const LONG_LABEL: usize = 32;
 /// `…/`. Pure; the caller passes the home directory.
 #[must_use]
 pub fn short_path(path: &Path, home: Option<&Path>) -> String {
-    let label = match home.and_then(|h| path.strip_prefix(h).ok()) {
+    #[cfg(windows)]
+    let clean = fleet_core::win_fs::strip_verbatim_prefix(path);
+    #[cfg(windows)]
+    let path = clean.as_path();
+
+    #[cfg(windows)]
+    let stripped = home.and_then(|h| {
+        path.strip_prefix(h)
+            .ok()
+            .map(Path::to_path_buf)
+            .or_else(|| fleet_core::win_fs::strip_prefix_ci(path, h))
+    });
+    #[cfg(not(windows))]
+    let stripped = home.and_then(|h| path.strip_prefix(h).ok());
+
+    let label = match stripped {
         Some(rest) if rest.as_os_str().is_empty() => "~".to_owned(),
+        #[cfg(windows)]
+        Some(rest) => format!("~/{}", rest.to_string_lossy().replace('\\', "/")),
+        #[cfg(not(windows))]
         Some(rest) => format!("~/{}", rest.display()),
         None => path.display().to_string(),
     };
@@ -85,11 +103,10 @@ pub(super) struct Dirs {
     listed: Vec<DirId>,
 }
 
-/// `$HOME`, read once per process.
+/// The user's home directory, read once per process.
 fn home() -> Option<&'static Path> {
     static HOME: OnceLock<Option<PathBuf>> = OnceLock::new();
-    HOME.get_or_init(|| std::env::var_os("HOME").map(PathBuf::from))
-        .as_deref()
+    HOME.get_or_init(std::env::home_dir).as_deref()
 }
 
 impl Dirs {
@@ -245,6 +262,36 @@ mod tests {
         assert_eq!(
             short_path(Path::new("/var/folders/very/long/temporary/dir/proj"), None),
             "…/dir/proj"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn short_path_handles_windows_casing_and_verbatim_prefixes() {
+        let home = Some(Path::new(r"C:\Users\Ann"));
+        assert_eq!(short_path(Path::new(r"c:\users\ann"), home), "~");
+        assert_eq!(
+            short_path(Path::new(r"c:\users\ann\code\app"), home),
+            "~/code/app"
+        );
+        assert_eq!(
+            short_path(Path::new(r"\\?\C:\Users\Ann\code\app"), home),
+            "~/code/app"
+        );
+        assert_eq!(
+            short_path(Path::new(r"\\?\D:\work\repo"), home),
+            r"D:\work\repo"
+        );
+        assert_eq!(
+            short_path(Path::new(r"C:\Users\Anna\x"), home),
+            r"C:\Users\Anna\x"
+        );
+        assert_eq!(
+            short_path(
+                Path::new(r"C:\Users\Ann\work\clients\acme\services\billing-api"),
+                home
+            ),
+            "…/services/billing-api"
         );
     }
 }

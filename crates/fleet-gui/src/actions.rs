@@ -50,6 +50,7 @@ pub fn bind_keys(cx: &mut App) {
     crate::views::bind_attachment_keys(cx);
     crate::views::bind_question_keys(cx);
     crate::views::bind_transcript_keys(cx);
+    #[cfg(target_os = "macos")]
     cx.bind_keys([
         KeyBinding::new("cmd-q", Quit, None),
         KeyBinding::new("cmd-r", Refresh, None),
@@ -62,6 +63,26 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-l", FocusComposer, None),
         KeyBinding::new("cmd-shift-p", ShowPlugins, None),
         KeyBinding::new("cmd-,", OpenSettings, None),
+        KeyBinding::new("cmd-shift-e", ExpandAll, None),
+        KeyBinding::new("cmd-shift-c", CollapseAll, None),
+    ]);
+    #[cfg(not(target_os = "macos"))]
+    cx.bind_keys([
+        KeyBinding::new("ctrl-q", Quit, None),
+        KeyBinding::new("ctrl-r", Refresh, None),
+        KeyBinding::new("ctrl-shift-t", ToggleTheme, None),
+        KeyBinding::new("ctrl-1", FocusSidebar, None),
+        KeyBinding::new("ctrl-t", NewTab, None),
+        KeyBinding::new("ctrl-w", CloseTab, None),
+        KeyBinding::new("ctrl-shift-o", AddProject, None),
+        KeyBinding::new("ctrl-shift-i", ImportFromCanopy, None),
+        KeyBinding::new("ctrl-l", FocusComposer, None),
+        KeyBinding::new("ctrl-shift-p", ShowPlugins, None),
+        KeyBinding::new("ctrl-,", OpenSettings, None),
+        KeyBinding::new("ctrl-shift-e", ExpandAll, None),
+        KeyBinding::new("ctrl-shift-c", CollapseAll, None),
+    ]);
+    cx.bind_keys([
         KeyBinding::new("ctrl-tab", NextSettingsSection, None),
         KeyBinding::new("ctrl-shift-tab", PrevSettingsSection, None),
         KeyBinding::new(
@@ -69,8 +90,6 @@ pub fn bind_keys(cx: &mut App) {
             crate::ui::text_input::Cancel,
             Some(OVERLAY_CONTEXT),
         ),
-        KeyBinding::new("cmd-shift-e", ExpandAll, None),
-        KeyBinding::new("cmd-shift-c", CollapseAll, None),
         KeyBinding::new("down", SelectNext, Some(SIDEBAR_CONTEXT)),
         KeyBinding::new("up", SelectPrev, Some(SIDEBAR_CONTEXT)),
         KeyBinding::new("alt-up", MoveRowUp, Some(SIDEBAR_CONTEXT)),
