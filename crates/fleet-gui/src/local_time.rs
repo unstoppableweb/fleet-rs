@@ -50,3 +50,26 @@ pub fn format(at: Timestamp, full: bool) -> String {
             )
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use fleet_core::Timestamp;
+
+    use super::format;
+
+    #[test]
+    fn formats_short_and_full_local_timestamps() {
+        let at = Timestamp(1_700_000_000_000);
+        let short = format(at, false);
+        let full = format(at, true);
+        assert!(
+            !short.trim().is_empty(),
+            "short timestamp should not be empty"
+        );
+        assert!(
+            !full.trim().is_empty(),
+            "full timestamp should not be empty"
+        );
+        assert!(full.len() >= short.len(), "{full:?} vs {short:?}");
+    }
+}

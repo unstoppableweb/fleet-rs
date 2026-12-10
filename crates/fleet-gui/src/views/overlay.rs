@@ -873,7 +873,11 @@ impl Render for GroupEditor {
 // -- projects menu ------------------------------------------------------------
 
 /// Width of the sidebar "+" menu.
+#[cfg(target_os = "macos")]
 pub(super) const PROJECTS_MENU_WIDTH: f32 = 248.0;
+/// Width of the sidebar "+" menu (wider off macOS for `Ctrl+Shift+…` hints).
+#[cfg(not(target_os = "macos"))]
+pub(super) const PROJECTS_MENU_WIDTH: f32 = 280.0;
 
 /// The menu behind the sidebar's "+": the two ways projects arrive. Both stay
 /// reachable however many projects exist.
@@ -911,11 +915,16 @@ impl ProjectsMenu {
 
 impl Render for ProjectsMenu {
     fn render(&mut self, _: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+        let (add_hint, import_hint) = if cfg!(target_os = "macos") {
+            ("\u{2318}\u{21e7}O", "\u{2318}\u{21e7}I")
+        } else {
+            ("Ctrl+Shift+O", "Ctrl+Shift+I")
+        };
         let menu = MenuSurface::new(PROJECTS_MENU_WIDTH)
             .child(
                 MenuItem::new("menu-add-project", "Add project\u{2026}")
                     .icon(IconName::Plus)
-                    .hint("\u{2318}\u{21e7}O")
+                    .hint(add_hint)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.open(OverlayRequest::AddProject, cx);
                     })),
@@ -923,7 +932,7 @@ impl Render for ProjectsMenu {
             .child(
                 MenuItem::new("menu-import-canopy", "Import from Canopy\u{2026}")
                     .icon(IconName::Folder)
-                    .hint("\u{2318}\u{21e7}I")
+                    .hint(import_hint)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.open(OverlayRequest::ImportFromCanopy, cx);
                     })),

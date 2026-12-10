@@ -170,7 +170,7 @@ impl AddProjectDialog {
     }
 
     fn typed(&self, cx: &gpui::App) -> Option<ProjectInput> {
-        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let home = std::env::home_dir();
         ProjectInput::parse(self.input.read(cx).text(), home.as_deref())
     }
 

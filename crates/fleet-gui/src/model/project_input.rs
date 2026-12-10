@@ -18,7 +18,11 @@ pub enum FolderError {
 /// Expands a leading `~` to `home`. Without a home, or for `~user/..`, the
 /// text stays as typed.
 fn expand_home(text: &str, home: Option<&Path>) -> PathBuf {
-    match (text.strip_prefix("~/"), home) {
+    #[cfg(windows)]
+    let rest = text.strip_prefix("~/").or_else(|| text.strip_prefix(r"~\"));
+    #[cfg(not(windows))]
+    let rest = text.strip_prefix("~/");
+    match (rest, home) {
         (Some(rest), Some(home)) => home.join(rest),
         (None, Some(home)) if text == "~" => home.to_owned(),
         _ => PathBuf::from(text),
@@ -97,7 +101,7 @@ fn is_url(text: &str) -> bool {
     // `git@github.com:owner/repo.git`: an `@` before a `:` and no path
     // separator before either.
     match (text.find('@'), text.find(':')) {
-        (Some(at), Some(colon)) => at < colon && !text[..at].contains('/'),
+        (Some(at), Some(colon)) => at < colon && !text[..at].contains(['/', '\\']),
         _ => false,
     }
 }
@@ -160,13 +164,20 @@ mod tests {
 
     #[test]
     fn a_typed_folder_is_expanded_and_must_be_absolute() {
-        let home = Some(Path::new("/Users/me"));
+        #[cfg(windows)]
+        let (home_path, abs_path) = (Path::new(r"C:\Users\me"), Path::new(r"C:\data\canopy"));
+        #[cfg(not(windows))]
+        let (home_path, abs_path) = (Path::new("/Users/me"), Path::new("/data/canopy"));
+        let home = Some(home_path);
         assert_eq!(
             folder_root("  ~/Library/Canopy ", home),
-            Ok(PathBuf::from("/Users/me/Library/Canopy"))
+            Ok(home_path.join("Library/Canopy"))
         );
-        assert_eq!(folder_root("~", home), Ok(PathBuf::from("/Users/me")));
-        assert_eq!(folder_root("/data/canopy", home), Ok("/data/canopy".into()));
+        assert_eq!(folder_root("~", home), Ok(home_path.to_path_buf()));
+        assert_eq!(
+            folder_root(&abs_path.to_string_lossy(), home),
+            Ok(abs_path.to_path_buf())
+        );
         // Relative paths, and a tilde that cannot be expanded, are refused
         // before anything is sent.
         assert_eq!(
@@ -186,6 +197,28 @@ mod tests {
             FolderError::Relative("a".into())
                 .to_string()
                 .contains("start it with")
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_drive_paths_and_backslash_tilde_are_handled() {
+        let home = Some(Path::new(r"C:\Users\me"));
+        assert_eq!(
+            folder_root(r"~\AppData\Roaming\Canopy", home),
+            Ok(PathBuf::from(r"C:\Users\me\AppData\Roaming\Canopy"))
+        );
+        assert_eq!(
+            ProjectInput::parse(r"C:\work\with@sign\repo", home),
+            Some(ProjectInput::Local(PathBuf::from(
+                r"C:\work\with@sign\repo"
+            )))
+        );
+        assert_eq!(
+            ProjectInput::parse(r"work\with@sign\and:colon", home),
+            Some(ProjectInput::Local(PathBuf::from(
+                r"work\with@sign\and:colon"
+            )))
         );
     }
 

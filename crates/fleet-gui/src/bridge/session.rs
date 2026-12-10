@@ -461,7 +461,7 @@ async fn run(
             // The project shows up in the sidebar at once, preparing; its
             // mirror is made in the background (an older daemon ignores
             // that and answers when the mirror exists).
-            let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+            let home = std::env::home_dir();
             let params = match ProjectInput::parse(&path, home.as_deref()) {
                 Some(ProjectInput::Remote(url)) => AddProject::remote(url),
                 Some(ProjectInput::Local(path)) => AddProject::local(path),

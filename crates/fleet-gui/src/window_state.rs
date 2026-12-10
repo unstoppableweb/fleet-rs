@@ -215,6 +215,13 @@ pub(crate) fn restore(
 
 /// GPUI does not expose the decorations its macOS constructor adds to content.
 /// Query the same native style once at startup, without creating a window.
+#[cfg_attr(
+    not(target_os = "macos"),
+    expect(
+        clippy::unnecessary_wraps,
+        reason = "macOS queries MainThreadMarker and can return None"
+    )
+)]
 pub(crate) fn native_frame_inset() -> Option<Size<Pixels>> {
     #[cfg(target_os = "macos")]
     {

@@ -189,7 +189,14 @@ impl Prefs {
         }
         let tmp = path.with_extension("json.tmp");
         std::fs::write(&tmp, json).map_err(io)?;
-        std::fs::rename(&tmp, path).map_err(io)
+        #[cfg(windows)]
+        {
+            fleet_core::win_fs::rename_replace(&tmp, path).map_err(io)
+        }
+        #[cfg(not(windows))]
+        {
+            std::fs::rename(&tmp, path).map_err(io)
+        }
     }
 }
 
