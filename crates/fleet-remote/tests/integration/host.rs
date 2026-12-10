@@ -667,7 +667,6 @@ async fn removal_after_authorization_is_rechecked_at_admission() {
     finish(host, controller).await;
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn matching_version_serves_tier0_and_refuses_other_channels() {
     let (env, host, controller) = setup().await;
@@ -1305,7 +1304,6 @@ async fn delegated_revoke_removes_root_and_ends_root_and_children() {
     finish(host, root).await;
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn production_version_22_negotiates_with_all_security_features() {
     let (env, host, controller) = setup().await;
@@ -1372,6 +1370,5 @@ async fn production_version_22_negotiates_with_all_security_features() {
     finish(host, controller).await;
 }
 
-#[cfg(unix)]
 #[path = "tier0.rs"]
 mod tier0;

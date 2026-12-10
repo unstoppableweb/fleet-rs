@@ -41,8 +41,9 @@ env:
   # fleet-gui keeps opt-level 1 through its own override in Cargo.toml.
   CARGO_PROFILE_DEV_OPT_LEVEL: 0
 
-# CI runs on GitHub-hosted Linux only. macOS checks (fleet-gui and the
-# macOS-only code) run locally: see docs/agents/rust.md.
+# Required checks run on GitHub-hosted Linux. An advisory Windows ARM64 job
+# exercises the headless workspace on windows-11-arm. macOS checks (fleet-gui
+# and the macOS-only code) run locally: see docs/agents/rust.md.
 #
 # Time budget (2-vCPU ubuntu-latest), measured on `main` earlier: linux 43-59
 # min (it hit the 60 min limit once). Expected now: see each job. A job that exceeds its cold-cache
@@ -156,3 +157,76 @@ jobs:
         with:
           cache-on-failure: true
       - run: cargo deny --locked check
+
+  # Advisory Windows ARM64 headless check (fake harness only, ephemeral vault
+  # keys). Runs on GitHub-hosted windows-11-arm for PRs and pushes to main
+  # (not merge_group); not a required merge check.
+  windows-arm64:
+    name: windows-arm64 (headless crates, advisory)
+    if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    concurrency:
+      group: windows-arm64-${{ github.ref }}
+      cancel-in-progress: true
+    runs-on: windows-11-arm
+    continue-on-error: true
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      FLEET_VAULT_KEYS: ephemeral
+    steps:
+      - name: Enable git long paths
+        run: git config --global core.longpaths true
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Ensure ARM64 LLVM/Clang for ring
+        run: |
+          function Find-ClangDir {
+            $candidates = @(
+              (Join-Path $env:ProgramFiles "LLVM\bin"),
+              (Join-Path $env:LOCALAPPDATA "Programs\LLVM\bin")
+            )
+            $vsRoot = Join-Path $env:ProgramFiles "Microsoft Visual Studio"
+            if (Test-Path $vsRoot) {
+              $candidates += Get-ChildItem -Path $vsRoot -Directory -ErrorAction SilentlyContinue |
+                ForEach-Object { Get-ChildItem -Path $_.FullName -Directory -ErrorAction SilentlyContinue } |
+                ForEach-Object {
+                  Join-Path $_.FullName "VC\Tools\Llvm\ARM64\bin"
+                  Join-Path $_.FullName "VC\Tools\Llvm\x64\bin"
+                }
+            }
+            $candidates | Where-Object { Test-Path (Join-Path $_ "clang.exe") } | Select-Object -First 1
+          }
+          if (-not (Get-Command clang -ErrorAction SilentlyContinue)) {
+            $found = Find-ClangDir
+            if (-not $found) {
+              winget install --id LLVM.LLVM --source winget --architecture arm64 --accept-package-agreements --accept-source-agreements --silent
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              $found = Find-ClangDir
+            }
+            if (-not $found) {
+              Write-Error "clang.exe not found after probing preinstalled LLVM/Visual Studio directories and winget fallback"
+              exit 1
+            }
+            Add-Content -Path $env:GITHUB_PATH -Value $found
+            $env:PATH = "$found;$env:PATH"
+          }
+          clang --version
+      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067 # master
+        with:
+          toolchain: "1.99.0"
+          components: clippy
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          cache-on-failure: true
+      - name: Build daemon and CLI binaries
+        run: cargo build -p fleetd -p fleet
+      - name: Clippy headless workspace
+        run: >-
+          cargo clippy --workspace --exclude fleet-gui --all-targets --features
+          fleet-daemon/live,fleet-daemon/perf,fleet-git/perf,fleet-remote/perf,fleet-harness-acp/live,fleet-harness-claude/live,fleet-harness-codex/live,fleet-plugins/live
+          -- -D warnings
+      - name: Build tests
+        run: cargo test --workspace --exclude fleet-gui --lib --bins --tests --no-run
+      - name: Run tests
+        run: cargo test --workspace --exclude fleet-gui --lib --bins --tests --no-fail-fast

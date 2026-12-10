@@ -957,6 +957,24 @@ pub fn pipe_server_pid(pipe_name: &str) -> Option<u32> {
     (ok != 0 && pid != 0).then_some(pid)
 }
 
+/// Returns `true` if `pid` currently refers to a running (not yet exited) process.
+#[must_use]
+pub fn process_is_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    // SAFETY: `OpenProcess` takes integer arguments and returns null or an owned handle.
+    let raw = unsafe { OpenProcess(SYNCHRONIZE, 0, pid) };
+    if raw.is_null() {
+        // SAFETY: Reads thread-local Win32 error set by `OpenProcess`.
+        return unsafe { GetLastError() } != ERROR_INVALID_PARAMETER;
+    }
+    // SAFETY: `OpenProcess` succeeded and returned an owned process handle.
+    let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
+    // SAFETY: `handle` has `SYNCHRONIZE`; zero timeout polls without blocking.
+    unsafe { WaitForSingleObject(handle.as_raw_handle(), 0) != WAIT_OBJECT_0 }
+}
+
 /// Terminates `pid` and waits up to `timeout` for the process handle to signal.
 ///
 /// Returns `true` if the process exited (or was already absent) within `timeout`.

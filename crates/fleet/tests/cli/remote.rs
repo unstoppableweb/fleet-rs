@@ -108,7 +108,11 @@ fn pair_json_prints_link_first_and_eof_or_ctrl_c_closes_window() {
     assert!(status.success());
     assert_eq!(fleet.json(&["remote", "enable"])["enabled"], true);
 
-    for ctrl_c in [false, true] {
+    #[cfg(unix)]
+    let modes = [false, true];
+    #[cfg(not(unix))]
+    let modes = [false];
+    for ctrl_c in modes {
         let mut pair = fleet
             .cmd(&["remote", "pair", "--json"])
             .stdin(Stdio::piped())
@@ -135,8 +139,14 @@ fn pair_json_prints_link_first_and_eof_or_ctrl_c_closes_window() {
         assert!(text.contains("link open until "));
         assert!(!text.contains("secret="));
         if ctrl_c {
-            let pid = rustix::process::Pid::from_raw(i32::try_from(pair.id()).unwrap()).unwrap();
-            rustix::process::kill_process(pid, rustix::process::Signal::INT).unwrap();
+            #[cfg(unix)]
+            {
+                let pid =
+                    rustix::process::Pid::from_raw(i32::try_from(pair.id()).unwrap()).unwrap();
+                rustix::process::kill_process(pid, rustix::process::Signal::INT).unwrap();
+            }
+            #[cfg(not(unix))]
+            drop(input);
         } else {
             drop(input);
         }

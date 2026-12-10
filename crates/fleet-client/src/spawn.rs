@@ -28,8 +28,15 @@ use std::io;
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::ExitStatus;
+#[cfg(not(windows))]
+use std::process::{Child, Command, Stdio};
 use std::time::Duration;
+
+#[cfg(windows)]
+type SpawnedChild = crate::win_spawn::WinChild;
+#[cfg(not(windows))]
+type SpawnedChild = Child;
 
 #[cfg(unix)]
 use rustix::fs::{FlockOperation, flock};
@@ -261,7 +268,12 @@ fn read_tail(path: &Path) -> String {
     String::from_utf8_lossy(&buf).into_owned()
 }
 
-fn launch(bin: &Path, paths: &Paths, args: &[OsString], detach: bool) -> Result<Child, SpawnError> {
+fn launch(
+    bin: &Path,
+    paths: &Paths,
+    args: &[OsString],
+    detach: bool,
+) -> Result<SpawnedChild, SpawnError> {
     let launch_err = |source| SpawnError::Launch {
         bin: bin.to_owned(),
         source,
@@ -289,26 +301,23 @@ fn launch(bin: &Path, paths: &Paths, args: &[OsString], detach: bool) -> Result<
     }
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt as _;
         use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
         use windows_sys::Win32::System::Threading::{
             CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW,
         };
 
+        let mut full_args = Vec::with_capacity(args.len() + 3);
+        full_args.push(OsString::from("--home"));
+        full_args.push(paths.home.as_os_str().to_os_string());
+        full_args.extend(args.iter().cloned());
+        if detach {
+            full_args.push(OsString::from("--detach"));
+        }
+
         let base_flags = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP;
-        let spawn_with_flags = |flags: u32| -> io::Result<Child> {
-            let stderr = open_stderr(paths).map_or_else(|_| Stdio::null(), Stdio::from);
-            let mut command = Command::new(bin);
-            command.arg("--home").arg(&paths.home).args(args);
-            if detach {
-                command.arg("--detach");
-            }
-            command
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(stderr)
-                .creation_flags(flags)
-                .spawn()
+        let spawn_with_flags = |flags: u32| -> io::Result<SpawnedChild> {
+            let stderr = open_stderr(paths).ok();
+            crate::win_spawn::spawn_no_inherit(bin, &full_args, stderr, flags)
         };
 
         if detach {
@@ -334,7 +343,7 @@ fn launch(bin: &Path, paths: &Paths, args: &[OsString], detach: bool) -> Result<
 
 /// Waits for the child on a helper thread so that a daemon exiting while
 /// this (long-lived) process still runs does not linger as a zombie.
-fn reap(mut child: Child) {
+fn reap(mut child: SpawnedChild) {
     let _ = std::thread::Builder::new()
         .name("fleetd-reaper".into())
         .spawn(move || {
@@ -411,7 +420,7 @@ pub(crate) async fn connect_or_spawn(
 
 async fn wait_for_daemon(
     connector: &Connector,
-    child: &mut Option<Child>,
+    child: &mut Option<SpawnedChild>,
     spawn: &SpawnOptions,
     deadline: Instant,
     timeout_error: impl Fn() -> ClientError,

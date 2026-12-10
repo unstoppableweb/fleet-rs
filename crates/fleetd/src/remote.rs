@@ -947,10 +947,13 @@ mod tests {
     async fn shutdown_request_ends_control_session_before_rpc_and_process_exit() {
         let stub = Arc::new(StubRelay::start().await.unwrap());
         let provider = Provider::start(Arc::clone(&stub)).await;
+        #[cfg(unix)]
         let temp = tempfile::Builder::new()
             .prefix("fl.")
             .tempdir_in("/tmp")
             .unwrap();
+        #[cfg(not(unix))]
+        let temp = tempfile::Builder::new().prefix("fl.").tempdir().unwrap();
         std::fs::write(
             temp.path().join("config.toml"),
             format!(
@@ -966,12 +969,15 @@ mod tests {
             .unwrap()
             .parent()
             .unwrap()
-            .join("fleetd");
+            .join(format!("fleetd{}", std::env::consts::EXE_SUFFIX));
         assert!(
             binary.is_file(),
             "Run cargo build -p fleetd before this test."
         );
-        let mut child = tokio::process::Command::new(binary)
+        let mut cmd = tokio::process::Command::new(binary);
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000);
+        let mut child = cmd
             .arg("--home")
             .arg(temp.path())
             .arg("--detach")

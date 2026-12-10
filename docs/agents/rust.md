@@ -22,7 +22,8 @@ each change on the latest `main` plus earlier queued PRs; do not re-merge
 `main` into a branch merely to bring it current. Resolve actual conflicts.
 The required checks are `lint (fmt, clippy)`, `linux (headless crates)` and
 `deny`. CI runs these for every PR and `merge_group`, including docs-only
-changes. CI runs on GitHub-hosted Linux only.
+changes. Required checks run on GitHub-hosted Linux; an advisory Windows ARM64
+job runs the headless workspace on `windows-11-arm`.
 
 The `main` merge queue ruleset
 uses squash and `ALLGREEN`, with three concurrent builds and one or two PRs
@@ -54,6 +55,25 @@ cargo test --lib --bins --tests --features fleet-gui/headless \
 cargo test -p fleet-daemon --lib secrets
 cargo test -p fleet-daemon --test integration real_watcher::
 FLEET_HOME="$(mktemp -d /tmp/fl.XXXX)" cargo run -p fleet-gui --features headless --example headless_typeahead
+```
+
+When a change touches Windows code or cross-platform seams, run the headless
+Windows ARM64 and x64 checks locally (keep `FLEET_VAULT_KEYS=ephemeral` so
+tests never write to Windows Credential Manager; building `ring` on Windows
+ARM64 requires ARM64 LLVM/Clang on `PATH`):
+
+```powershell
+$env:CARGO_BUILD_JOBS = "8"
+$env:FLEET_VAULT_KEYS = "ephemeral"
+cargo fmt --all --check
+cargo build -p fleetd -p fleet
+cargo clippy --workspace --exclude fleet-gui --all-targets --features `
+  fleet-daemon/live,fleet-daemon/perf,fleet-git/perf,fleet-remote/perf,fleet-harness-acp/live,fleet-harness-claude/live,fleet-harness-codex/live,fleet-plugins/live `
+  -- -D warnings
+cargo clippy --target x86_64-pc-windows-msvc --workspace --exclude fleet-gui --all-targets --features `
+  fleet-daemon/live,fleet-daemon/perf,fleet-git/perf,fleet-remote/perf,fleet-harness-acp/live,fleet-harness-claude/live,fleet-harness-codex/live,fleet-plugins/live `
+  -- -D warnings
+cargo test --workspace --exclude fleet-gui --lib --bins --tests --no-fail-fast
 ```
 
 `cargo test` at the root runs `default-members` (everything except

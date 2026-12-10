@@ -1,7 +1,6 @@
 //! Runs the real `fleetd` binary against a temporary data root and talks to
 //! it over its socket with `fleet-protocol`.
 
-#![cfg(unix)]
 #![expect(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -11,6 +10,7 @@
 #[path = "../../../tests/support/daemon.rs"]
 mod daemon_guard;
 
+#[cfg(unix)]
 mod build_guard;
 
 use crate::test_tempdir as tempfile;
@@ -27,9 +27,13 @@ use fleet_protocol::{
     ProtocolRange, Request, RequestBody, ResponseBody, ServerMessage, SessionProof, auth_proof,
 };
 use futures::{SinkExt as _, StreamExt as _};
-use tokio::net::UnixStream;
 use tokio::process::Command;
 use tokio_util::codec::Framed;
+
+#[cfg(unix)]
+type Transport = tokio::net::UnixStream;
+#[cfg(windows)]
+type Transport = tokio::net::windows::named_pipe::NamedPipeClient;
 
 const WAIT: Duration = Duration::from_secs(30);
 
@@ -40,6 +44,8 @@ struct Daemon {
 
 fn command(home: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_fleetd"));
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
     cmd.arg("--home")
         .arg(home)
         // As `fleet` starts it: outside an agent session the daemon leads its
@@ -49,6 +55,7 @@ fn command(home: &Path) -> Command {
         // credential instead (ARCHITECTURE §4, "Callers").
         .arg("--detach")
         .args(["--log-level", "warn"])
+        .env("FLEET_VAULT_KEYS", "ephemeral")
         .env_remove("FLEET_LOG")
         .env_remove("FLEET_HOME")
         // An outer fleet's agent environment (these tests may run in one).
@@ -93,10 +100,32 @@ impl Daemon {
         daemon
     }
 
-    async fn connect(&self) -> Framed<UnixStream, ClientCodec> {
-        let stream = UnixStream::connect(&self.paths.socket)
+    async fn connect(&self) -> Framed<Transport, ClientCodec> {
+        #[cfg(unix)]
+        let stream = tokio::net::UnixStream::connect(&self.paths.socket)
             .await
             .expect("connect");
+        #[cfg(windows)]
+        let stream = {
+            let pipe = read_discovery(&self.paths)["socket"]
+                .as_str()
+                .expect("discovery carries pipe name")
+                .to_owned();
+            let deadline = tokio::time::Instant::now() + WAIT;
+            loop {
+                match tokio::net::windows::named_pipe::ClientOptions::new().open(&pipe) {
+                    Ok(client) => break client,
+                    Err(err) if err.raw_os_error() == Some(231) => {
+                        assert!(
+                            tokio::time::Instant::now() < deadline,
+                            "timed out waiting for busy pipe {pipe}"
+                        );
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    Err(err) => panic!("connect to {pipe}: {err}"),
+                }
+            }
+        };
         let mut io = Framed::new(stream, ClientCodec::new(Codec::MessagePack));
         io.send(ClientMessage::Hello(Hello {
             protocol: ProtocolRange::CURRENT,
@@ -148,11 +177,7 @@ impl Daemon {
     }
 }
 
-async fn call(
-    io: &mut Framed<UnixStream, ClientCodec>,
-    id: u64,
-    body: RequestBody,
-) -> ResponseBody {
+async fn call(io: &mut Framed<Transport, ClientCodec>, id: u64, body: RequestBody) -> ResponseBody {
     io.send(ClientMessage::Request(Request::new(id, body)))
         .await
         .unwrap();
@@ -178,15 +203,16 @@ async fn missing_agy_keeps_the_daemon_running_and_the_preset_visible() {
         "[claude]\nenabled = false\n[codex]\nenabled = false\n[antigravity]\nbinary = \"agy\"\n",
     )
     .unwrap();
-    let mut daemon = Daemon::start_with(
-        home.path(),
-        command(home.path())
-            .arg("--log-json")
-            .env("PATH", empty_path.path())
-            .env("HOME", empty_path.path())
-            .env("FLEET_VAULT_KEYS", "ephemeral"),
-    )
-    .await;
+    let mut cmd = command(home.path());
+    cmd.arg("--log-json")
+        .env("PATH", empty_path.path())
+        .env("HOME", empty_path.path())
+        .env("FLEET_VAULT_KEYS", "ephemeral");
+    #[cfg(windows)]
+    cmd.env("USERPROFILE", empty_path.path())
+        .env("LOCALAPPDATA", empty_path.path())
+        .env("APPDATA", empty_path.path());
+    let mut daemon = Daemon::start_with(home.path(), &mut cmd).await;
     let mut io = daemon.connect().await;
     for id in 1..=3 {
         let ResponseBody::Harnesses(harnesses) =
@@ -290,14 +316,15 @@ async fn an_old_default_key_cannot_select_the_auto_registered_antigravity_preset
             format!("[acp]\ndefault_agent = 'antigravity'\n{selection}"),
         )
         .unwrap();
-        let mut daemon = Daemon::start_with(
-            home.path(),
-            command(home.path())
-                .arg("--log-json")
-                .env("PATH", empty_path.path())
-                .env("FLEET_VAULT_KEYS", "ephemeral"),
-        )
-        .await;
+        let mut cmd = command(home.path());
+        cmd.arg("--log-json")
+            .env("PATH", empty_path.path())
+            .env("FLEET_VAULT_KEYS", "ephemeral");
+        #[cfg(windows)]
+        cmd.env("USERPROFILE", empty_path.path())
+            .env("LOCALAPPDATA", empty_path.path())
+            .env("APPDATA", empty_path.path());
+        let mut daemon = Daemon::start_with(home.path(), &mut cmd).await;
         let mut io = daemon.connect().await;
         let ResponseBody::Harnesses(harnesses) = call(&mut io, 1, RequestBody::ListHarnesses).await
         else {
@@ -402,7 +429,14 @@ async fn unsafe_antigravity_home_does_not_take_other_harnesses_offline() {
 async fn serves_pings_and_exits_cleanly_on_shutdown_request() {
     let home = tempfile::tempdir().unwrap();
     let mut daemon = Daemon::start(home.path()).await;
+    #[cfg(unix)]
     assert!(daemon.paths.socket.exists());
+    #[cfg(windows)]
+    assert!(
+        read_discovery(&daemon.paths)["socket"]
+            .as_str()
+            .is_some_and(|s| s.starts_with(r"\\.\pipe\"))
+    );
 
     let mut io = daemon.connect().await;
     assert!(matches!(
@@ -430,12 +464,14 @@ async fn serves_pings_and_exits_cleanly_on_shutdown_request() {
 
     let status = daemon.wait_exit().await;
     assert!(status.success(), "exit status {status}");
+    #[cfg(unix)]
     assert!(!daemon.paths.socket.exists(), "socket removed");
     assert!(!daemon.paths.discovery.exists(), "discovery removed");
     // The log file lives under the data root.
     assert!(daemon.paths.logs.is_dir());
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn sigterm_shuts_down_gracefully() {
     let home = tempfile::tempdir().unwrap();
@@ -495,7 +531,9 @@ async fn invalid_config_fails_fast_with_a_message() {
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("config.toml"), "stderr: {stderr}");
+    #[cfg(unix)]
     assert!(!Paths::new(home.path()).socket.exists());
+    assert!(!Paths::new(home.path()).discovery.exists());
 }
 
 #[tokio::test]
@@ -520,6 +558,7 @@ async fn config_selects_drivers_and_missing_binaries_do_not_block_startup() {
     assert!(daemon.wait_exit().await.success());
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn sighup_shuts_down_gracefully_like_sigterm() {
     let home = tempfile::tempdir().unwrap();
@@ -546,20 +585,29 @@ async fn sighup_shuts_down_gracefully_like_sigterm() {
 
 #[tokio::test]
 async fn data_root_and_every_directory_in_it_are_private() {
-    use std::os::unix::fs::PermissionsExt as _;
-
     let parent = tempfile::tempdir().unwrap();
     let home = parent.path().join("fleet-home");
     let mut daemon = Daemon::start(&home).await;
     let mut io = daemon.connect().await;
     let paths = Paths::new(&home);
     for dir in paths.private_dirs() {
-        let mode = std::fs::metadata(dir)
-            .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(mode, 0o700, "{} is {mode:o}", dir.display());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(dir)
+                .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o700, "{} is {mode:o}", dir.display());
+        }
+        #[cfg(windows)]
+        {
+            let handle = fleet_core::win_fs::open_dir_no_follow(dir)
+                .unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+            fleet_core::win_fs::verify_private_handle(&handle, true)
+                .unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+        }
     }
     assert!(matches!(
         call(&mut io, 1, RequestBody::Shutdown).await,
@@ -580,7 +628,9 @@ async fn idle_exit_after_stops_a_daemon_nobody_uses() {
     // No client ever connects: the daemon leaves on its own.
     let status = daemon.wait_exit().await;
     assert!(status.success(), "exit status {status}");
+    #[cfg(unix)]
     assert!(!daemon.paths.socket.exists());
+    assert!(!daemon.paths.discovery.exists());
 }
 
 #[tokio::test]
@@ -591,10 +641,13 @@ async fn antigravity_proxy_risk_warns_once_at_startup() {
         ("quota_account_proxy = 'cpa'\n", 1),
         ("account_proxy = 'cpa'\nquota_account_proxy = 'cpa'\n", 1),
     ] {
+        #[cfg(unix)]
         let home = tempfile::Builder::new()
             .prefix("fl.")
             .tempdir_in("/tmp")
             .unwrap();
+        #[cfg(not(unix))]
+        let home = tempfile::Builder::new().prefix("fl.").tempdir().unwrap();
         std::fs::write(
             home.path().join("config.toml"),
             format!(
@@ -713,8 +766,6 @@ async fn http_mcp_is_off_unless_configured() {
 
 #[tokio::test]
 async fn http_mcp_endpoint_is_published_private_and_authenticated() {
-    use std::os::unix::fs::PermissionsExt as _;
-
     let home = tempfile::tempdir().unwrap();
     std::fs::write(
         home.path().join("config.toml"),
@@ -743,16 +794,25 @@ async fn http_mcp_endpoint_is_published_private_and_authenticated() {
     };
     assert_eq!(status.mcp_http.map(|m| m.url), Some(url.clone()));
 
-    // The token: fresh, 64 hex characters, mode 0600.
+    // The token: fresh, 64 hex characters, mode 0600 (or private owner-only DACL on Windows).
     let token = std::fs::read_to_string(&daemon.paths.mcp_token).unwrap();
     assert_eq!(token.len(), 64, "token file holds only the token");
     assert!(token.bytes().all(|b| b.is_ascii_hexdigit()));
-    let mode = std::fs::metadata(&daemon.paths.mcp_token)
-        .unwrap()
-        .permissions()
-        .mode()
-        & 0o777;
-    assert_eq!(mode, 0o600);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&daemon.paths.mcp_token)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    #[cfg(windows)]
+    {
+        let handle = fleet_core::win_fs::open_file_no_follow(&daemon.paths.mcp_token).unwrap();
+        fleet_core::win_fs::verify_private_handle(&handle, false).unwrap();
+    }
     assert_ne!(
         token.trim(),
         std::fs::read_to_string(&daemon.paths.token).unwrap().trim()
@@ -789,7 +849,9 @@ async fn a_non_loopback_mcp_address_fails_startup_with_a_message() {
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("HTTP MCP"), "stderr: {stderr}");
+    #[cfg(unix)]
     assert!(!Paths::new(home.path()).socket.exists());
+    assert!(!Paths::new(home.path()).discovery.exists());
 }
 
 #[tokio::test]
@@ -849,10 +911,17 @@ async fn startup_releases_orphan_recheck_notices() {
     use serde_json::json;
 
     let short_home = || {
-        tempfile::Builder::new()
-            .prefix("fl.")
-            .tempdir_in("/tmp")
-            .unwrap()
+        #[cfg(unix)]
+        {
+            tempfile::Builder::new()
+                .prefix("fl.")
+                .tempdir_in("/tmp")
+                .unwrap()
+        }
+        #[cfg(not(unix))]
+        {
+            tempfile::Builder::new().prefix("fl.").tempdir().unwrap()
+        }
     };
     let source = short_home();
     let home = short_home();
@@ -881,6 +950,9 @@ async fn startup_releases_orphan_recheck_notices() {
                     kind: HarnessKind::Fake,
                     agent: Some(agent.into()),
                 },
+                #[cfg(windows)]
+                cwd: Some(fleet_core::win_fs::canonicalize(source.path()).unwrap()),
+                #[cfg(not(windows))]
                 cwd: Some(source.path().canonicalize().unwrap()),
                 initial_prompt: Some(TurnInput::text(format!(
                     "!tool fleet_delegate {}",
@@ -933,6 +1005,7 @@ async fn startup_releases_orphan_recheck_notices() {
     drop(db);
     seed.shutdown().await;
 
+    #[cfg(unix)]
     let mut survivor = Command::new("cat")
         .process_group(0)
         .stdin(Stdio::piped())
@@ -940,6 +1013,21 @@ async fn startup_releases_orphan_recheck_notices() {
         .kill_on_drop(true)
         .spawn()
         .unwrap();
+    #[cfg(windows)]
+    let mut survivor = {
+        let program = std::env::var_os("SystemRoot").map_or_else(
+            || std::path::PathBuf::from(r"C:\Windows\System32\sort.exe"),
+            |root| std::path::PathBuf::from(root).join(r"System32\sort.exe"),
+        );
+        Command::new(program)
+            .creation_flags(0x0800_0000 | 0x0000_0200)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap()
+    };
     let pid = survivor.id().unwrap();
     let record = OrphanRecord::for_pid(pid, pid, "test transport");
     let transport = json!({"Process": {"pid": pid, "start_time": record.start_time.unwrap()}});

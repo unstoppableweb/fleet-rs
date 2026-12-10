@@ -2916,7 +2916,7 @@ async fn a_background_add_reports_its_steps_in_order() -> TestResult {
 async fn a_background_add_that_cannot_clone_is_failed_and_a_retry_recovers() -> TestResult {
     let env = Env::new().await?;
     let remote = env.root.join("late.git");
-    let url = format!("file://{}", remote.display());
+    let url = fleet_core::file_uri::path_to_literal_uri(remote.to_str().unwrap());
     let mut sub = env.subscribe()?;
 
     let project = env

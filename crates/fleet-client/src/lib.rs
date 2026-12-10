@@ -63,7 +63,7 @@
     windows,
     expect(
         unsafe_code,
-        reason = "Windows process liveness wait requires Win32 FFI"
+        reason = "Windows process liveness wait and handle-isolated daemon spawn require Win32 FFI"
     )
 )]
 
@@ -82,6 +82,8 @@ mod resumable;
 mod subscription;
 mod transcript;
 mod view;
+#[cfg(windows)]
+mod win_spawn;
 
 #[cfg(test)]
 mod tests;

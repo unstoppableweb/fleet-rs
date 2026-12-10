@@ -11,13 +11,14 @@ pub(super) fn fleetd_bin() -> PathBuf {
     if let Some(bin) = std::env::var_os("FLEETD_BIN").filter(|v| !v.is_empty()) {
         return PathBuf::from(bin);
     }
+    let name = format!("fleetd{}", std::env::consts::EXE_SUFFIX);
     if let Some(dir) = std::env::var_os("CARGO_TARGET_DIR").filter(|v| !v.is_empty()) {
-        let bin = Path::new(&dir).join("debug").join("fleetd");
+        let bin = Path::new(&dir).join("debug").join(&name);
         if bin.is_file() {
             return bin;
         }
     }
-    let beside = Path::new(env!("CARGO_BIN_EXE_fleet")).with_file_name("fleetd");
+    let beside = Path::new(env!("CARGO_BIN_EXE_fleet")).with_file_name(&name);
     assert!(
         beside.is_file(),
         "fleetd not found; build it first: cargo build -p fleetd (same CARGO_TARGET_DIR), \
@@ -49,10 +50,13 @@ fn without_session_env(cmd: &mut Command) -> &mut Command {
 
 impl Fleet {
     fn temp_home() -> tempfile::TempDir {
+        #[cfg(unix)]
         let home = tempfile::Builder::new()
             .prefix("fl")
             .tempdir_in("/tmp")
             .unwrap();
+        #[cfg(not(unix))]
+        let home = tempfile::Builder::new().prefix("fl").tempdir().unwrap();
         std::fs::write(
             home.path().join("config.toml"),
             "[agents.build]\nenabled = false\n",
@@ -75,6 +79,11 @@ impl Fleet {
     pub(super) fn new_as_person() -> Self {
         let home = Self::temp_home();
         let mut cmd = Command::new(fleetd_bin());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt as _;
+            cmd.creation_flags(0x0800_0000);
+        }
         let mut child = ChildGuard(
             without_session_env(&mut cmd)
                 .arg("--detach")
@@ -105,6 +114,11 @@ impl Fleet {
 
     pub(super) fn cmd(&self, args: &[&str]) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_fleet"));
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt as _;
+            cmd.creation_flags(0x0800_0000);
+        }
         cmd.args(args)
             .env("FLEET_HOME", self.home.path())
             // Never the person's OS keychain: seal sign-ins with a memory key.
@@ -159,6 +173,7 @@ impl Fleet {
 
 /// Runs `fleet bench <args> --json` (it starts its own daemon in its own
 /// temporary data root) and returns the JSON report.
+#[cfg(unix)]
 pub(super) fn bench(args: &[&str]) -> Value {
     let fleet = Fleet::new();
     let mut all = vec!["bench"];
@@ -166,6 +181,7 @@ pub(super) fn bench(args: &[&str]) -> Value {
     fleet.json(&all)
 }
 
+#[cfg(unix)]
 pub(super) fn metric(report: &Value, section: &str, name: &str) -> f64 {
     report["sections"]
         .as_array()

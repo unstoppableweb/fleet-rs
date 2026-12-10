@@ -187,7 +187,11 @@ async fn refused_connections_are_retried_then_reported_as_bad_gateway() {
     let dead = dead_addr().await;
     let gw = gateway().await;
     let mut spec = bearer_spec(format!("http://{dead}"), REAL);
-    spec.retry = Some(fast_retry());
+    let mut retry = fast_retry();
+    // Windows TCP/IP loopback SYN retries take ~2 s per refused connect; give
+    // all three retries enough budget while keeping delays at 5 ms.
+    retry.budget = Duration::from_secs(15);
+    spec.retry = Some(retry);
     let route = gw.register(spec).unwrap();
     let url = format!("{}/v1/messages", route.base_url());
     let r = send(
