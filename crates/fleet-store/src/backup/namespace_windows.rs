@@ -90,6 +90,25 @@ pub(super) fn encode_generation(token: Uuid) -> [u8; 17] {
     bytes
 }
 
+#[cfg(test)]
+pub(super) fn test_set_generation(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let stream_path = append_stream(path, GENERATION_STREAM);
+    let mut stream = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .share_mode(SHARE_ALL)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(&stream_path)?;
+    stream.write_all(bytes)?;
+    stream.sync_all()
+}
+
+#[cfg(test)]
+pub(super) fn test_remove_generation(path: &Path) -> io::Result<()> {
+    fs::remove_file(append_stream(path, GENERATION_STREAM))
+}
+
 fn read_ads_generation(file: &File) -> io::Result<Option<Uuid>> {
     let base_id = file_identity(file)?;
     let stream_path = append_stream(&handle_path(file)?, GENERATION_STREAM);

@@ -1819,7 +1819,24 @@ async fn batch_is_atomic() {
 
 // ---- open / migrate ----------------------------------------------------------
 
-#[cfg(unix)]
+#[cfg(windows)]
+fn create_junction(link: &std::path::Path, target: &std::path::Path) {
+    use std::os::windows::process::CommandExt as _;
+    use std::process::{Command, Stdio};
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let status = Command::new("cmd.exe")
+        .args(["/C", "mklink", "/J"])
+        .arg(link)
+        .arg(target)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .unwrap();
+    assert!(status.success(), "mklink /J failed");
+}
+
 fn older_database_with_main_and_wal_rows(path: &std::path::Path) -> rusqlite::Connection {
     let conn = rusqlite::Connection::open(path).unwrap();
     conn.execute_batch(include_str!("../../src/migrations/0001_init.sql"))
@@ -1837,20 +1854,32 @@ fn older_database_with_main_and_wal_rows(path: &std::path::Path) -> rusqlite::Co
     conn
 }
 
-#[cfg(unix)]
 #[test]
 fn database_leaf_aliases_refuse_both_homes_before_migration_or_backup_changes() {
-    for kind in ["directory", "fifo", "socket", "symlink", "hardlink"] {
+    #[cfg(unix)]
+    let kinds = ["directory", "fifo", "socket", "symlink", "hardlink"];
+    #[cfg(windows)]
+    let kinds = ["directory", "junction", "hardlink"];
+
+    for kind in kinds {
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("source.db");
         let conn = older_database_with_main_and_wal_rows(&source);
         let homes = [dir.path().join("home-a"), dir.path().join("home-b")];
+        #[cfg(unix)]
         let mut listeners = Vec::new();
+        #[cfg(windows)]
+        let junction_target = dir.path().join("junction-target");
+        #[cfg(windows)]
+        if kind == "junction" {
+            std::fs::create_dir(&junction_target).unwrap();
+        }
         for home in &homes {
             std::fs::create_dir(home).unwrap();
             let alias = home.join("fleet.db");
             match kind {
                 "directory" => std::fs::create_dir(alias).unwrap(),
+                #[cfg(unix)]
                 "fifo" => assert!(
                     std::process::Command::new("mkfifo")
                         .arg("-m")
@@ -1860,10 +1889,14 @@ fn database_leaf_aliases_refuse_both_homes_before_migration_or_backup_changes() 
                         .unwrap()
                         .success()
                 ),
+                #[cfg(unix)]
                 "socket" => {
                     listeners.push(std::os::unix::net::UnixListener::bind(alias).unwrap());
                 }
+                #[cfg(unix)]
                 "symlink" => std::os::unix::fs::symlink(&source, alias).unwrap(),
+                #[cfg(windows)]
+                "junction" => create_junction(&alias, &junction_target),
                 "hardlink" => std::fs::hard_link(&source, alias).unwrap(),
                 _ => unreachable!("unknown database-leaf fixture"),
             }
@@ -1915,35 +1948,57 @@ fn database_leaf_aliases_refuse_both_homes_before_migration_or_backup_changes() 
             .map(|entry| entry.unwrap().file_name())
             .collect();
         entries.sort();
+        let mut expected = vec![
+            "home-a",
+            "home-b",
+            "source.db",
+            "source.db-shm",
+            "source.db-wal",
+        ];
+        if kind == "junction" {
+            expected.push("junction-target");
+            expected.sort_unstable();
+        }
         assert_eq!(
             entries,
-            [
-                "home-a",
-                "home-b",
-                "source.db",
-                "source.db-shm",
-                "source.db-wal"
-            ]
-            .map(std::ffi::OsString::from),
+            expected
+                .into_iter()
+                .map(std::ffi::OsString::from)
+                .collect::<Vec<_>>(),
             "no backup or ownership registry may be created at the source"
         );
+        #[cfg(windows)]
+        if kind == "junction" {
+            for home in &homes {
+                fleet_core::win_fs::remove_dir_all_no_follow(&home.join("fleet.db")).unwrap();
+            }
+        }
     }
 }
 
-#[cfg(unix)]
 #[test]
 fn unsafe_store_open_locks_refuse_without_touching_foreign_files_or_database() {
+    #[cfg(unix)]
     use std::os::unix::fs::MetadataExt as _;
 
-    for kind in ["symlink", "fifo", "hardlink", "directory"] {
+    #[cfg(unix)]
+    let kinds = ["symlink", "fifo", "hardlink", "directory"];
+    #[cfg(windows)]
+    let kinds = ["junction", "hardlink", "directory"];
+
+    for kind in kinds {
         let dir = tempfile::tempdir().unwrap();
         let path = db_path(&dir);
         let conn = older_database_with_main_and_wal_rows(&path);
         let foreign = dir.path().join("foreign-lock-sentinel");
         std::fs::write(&foreign, b"foreign lock sentinel").unwrap();
         let lock = dir.path().join("fleet.db.open-lock");
+        #[cfg(windows)]
+        let junction_target = dir.path().join("junction-lock-target");
         match kind {
+            #[cfg(unix)]
             "symlink" => std::os::unix::fs::symlink(&foreign, &lock).unwrap(),
+            #[cfg(unix)]
             "fifo" => assert!(
                 std::process::Command::new("mkfifo")
                     .arg("-m")
@@ -1953,11 +2008,24 @@ fn unsafe_store_open_locks_refuse_without_touching_foreign_files_or_database() {
                     .unwrap()
                     .success()
             ),
+            #[cfg(windows)]
+            "junction" => {
+                std::fs::create_dir(&junction_target).unwrap();
+                create_junction(&lock, &junction_target);
+            }
             "hardlink" => std::fs::hard_link(&foreign, &lock).unwrap(),
             "directory" => std::fs::create_dir(&lock).unwrap(),
             _ => unreachable!("unknown store-open-lock fixture"),
         }
-        let before_lock = std::fs::symlink_metadata(&lock).unwrap();
+        #[cfg(unix)]
+        let before_lock = {
+            let meta = std::fs::symlink_metadata(&lock).unwrap();
+            (meta.dev(), meta.ino(), meta.mode(), meta.nlink())
+        };
+        #[cfg(windows)]
+        let before_lock = fleet_core::win_fs::path_identity_no_follow(&lock)
+            .unwrap()
+            .unwrap();
         let before: Vec<_> = ["", "-wal", "-shm"]
             .map(|suffix| dir.path().join(format!("fleet.db{suffix}")))
             .into_iter()
@@ -1987,22 +2055,31 @@ fn unsafe_store_open_locks_refuse_without_touching_foreign_files_or_database() {
             message.contains("stop"),
             "missing offline remedy: {message}"
         );
-        let after_lock = std::fs::symlink_metadata(&lock).unwrap();
-        assert_eq!(
-            (
-                after_lock.dev(),
-                after_lock.ino(),
-                after_lock.mode(),
-                after_lock.nlink()
-            ),
-            (
-                before_lock.dev(),
-                before_lock.ino(),
-                before_lock.mode(),
-                before_lock.nlink()
-            ),
-            "foreign {kind} lock must remain untouched"
-        );
+        #[cfg(unix)]
+        {
+            let after_lock = std::fs::symlink_metadata(&lock).unwrap();
+            assert_eq!(
+                (
+                    after_lock.dev(),
+                    after_lock.ino(),
+                    after_lock.mode(),
+                    after_lock.nlink()
+                ),
+                before_lock,
+                "foreign {kind} lock must remain untouched"
+            );
+        }
+        #[cfg(windows)]
+        {
+            let after_lock = fleet_core::win_fs::path_identity_no_follow(&lock)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                (after_lock.id(), after_lock.attributes, after_lock.links),
+                (before_lock.id(), before_lock.attributes, before_lock.links),
+                "foreign {kind} lock must remain untouched"
+            );
+        }
         assert_eq!(std::fs::read(foreign).unwrap(), b"foreign lock sentinel");
         for (path, bytes) in &before {
             assert_eq!(std::fs::read(path).unwrap(), *bytes, "{}", path.display());
@@ -2019,10 +2096,13 @@ fn unsafe_store_open_locks_refuse_without_touching_foreign_files_or_database() {
             after_names, before_names,
             "no backup or registry allocation"
         );
+        #[cfg(windows)]
+        if kind == "junction" {
+            fleet_core::win_fs::remove_dir_all_no_follow(&lock).unwrap();
+        }
     }
 }
 
-#[cfg(unix)]
 #[test]
 fn parent_directory_aliases_serialize_fresh_opens_and_label_one_older_snapshot() {
     for older in [false, true] {
@@ -2030,7 +2110,10 @@ fn parent_directory_aliases_serialize_fresh_opens_and_label_one_older_snapshot()
         let home = dir.path().join("home");
         std::fs::create_dir(&home).unwrap();
         let alias = dir.path().join("home-alias");
+        #[cfg(unix)]
         std::os::unix::fs::symlink(&home, &alias).unwrap();
+        #[cfg(windows)]
+        create_junction(&alias, &home);
         let path = home.join("fleet.db");
         let _source = older.then(|| older_database_with_main_and_wal_rows(&path));
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(6));
@@ -2093,6 +2176,8 @@ fn parent_directory_aliases_serialize_fresh_opens_and_label_one_older_snapshot()
                 .unwrap();
             assert_eq!(count, 2, "snapshot includes committed WAL rows");
         }
+        #[cfg(windows)]
+        fleet_core::win_fs::remove_dir_all_no_follow(&alias).unwrap();
     }
 }
 

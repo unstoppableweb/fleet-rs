@@ -331,6 +331,17 @@ mod tests {
         sql: "CREATE TABLE b (z); THIS IS NOT SQL;",
     };
 
+    fn scratch_dir() -> tempfile::TempDir {
+        #[cfg(unix)]
+        {
+            tempfile::tempdir_in("/tmp").unwrap()
+        }
+        #[cfg(not(unix))]
+        {
+            tempfile::tempdir().unwrap()
+        }
+    }
+
     fn open(dir: &tempfile::TempDir) -> (PathBuf, Connection) {
         let path = dir.path().join("t.db");
         let conn = Connection::open(&path).unwrap();
@@ -372,10 +383,9 @@ mod tests {
         assert_eq!(user_version(&conn).unwrap(), 2);
     }
 
-    #[cfg(unix)]
     #[test]
     fn aliased_live_database_and_sidecars_are_never_pruned() {
-        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let dir = scratch_dir();
         let (path, mut conn) = open(&dir);
         conn.pragma_update(None, "journal_mode", "WAL").unwrap();
         conn.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
@@ -398,7 +408,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn symlinked_live_database_target_is_never_pruned() {
-        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let dir = scratch_dir();
         let path = dir.path().join("t.db");
         let target = legacy_backup_path(&path, 0);
         let mut conn = Connection::open(&target).unwrap();
@@ -413,40 +423,70 @@ mod tests {
         assert_eq!(user_version(&conn).unwrap(), 1);
     }
 
-    #[cfg(unix)]
     #[test]
     fn publication_preserves_foreign_live_alias_destinations() {
-        use std::os::unix::fs::MetadataExt as _;
+        #[cfg(unix)]
+        let modes = [false, true];
+        #[cfg(not(unix))]
+        let modes = [false];
 
         for suffix in ["", "-wal", "-shm"] {
-            for symlink in [false, true] {
-                let dir = tempfile::tempdir_in("/tmp").unwrap();
+            for symlink in modes {
+                let dir = scratch_dir();
                 let (path, mut conn) = open(&dir);
                 conn.pragma_update(None, "journal_mode", "WAL").unwrap();
                 conn.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
                 run(&mut conn, &path, &[V1]).unwrap();
                 let source = PathBuf::from(format!("{}{suffix}", path.display()));
                 let foreign = legacy_backup_path(&path, 1);
+                #[cfg(unix)]
                 if symlink {
                     std::os::unix::fs::symlink(&source, &foreign).unwrap();
                 } else {
                     std::fs::hard_link(&source, &foreign).unwrap();
                 }
-                let before = std::fs::symlink_metadata(&foreign).unwrap();
+                #[cfg(not(unix))]
+                {
+                    let _ = symlink;
+                    std::fs::hard_link(&source, &foreign).unwrap();
+                }
+                #[cfg(unix)]
+                let before = {
+                    use std::os::unix::fs::MetadataExt as _;
+                    let meta = std::fs::symlink_metadata(&foreign).unwrap();
+                    (meta.dev(), meta.ino(), meta.file_type().is_symlink())
+                };
+                #[cfg(windows)]
+                let before = fleet_core::win_fs::path_identity_no_follow(&foreign)
+                    .unwrap()
+                    .unwrap()
+                    .id();
                 run(&mut conn, &path, &[V1, V2]).unwrap();
-                let after = std::fs::symlink_metadata(&foreign).unwrap();
-                assert_eq!(
-                    (after.dev(), after.ino(), after.file_type().is_symlink()),
-                    (before.dev(), before.ino(), symlink),
-                    "foreign destination alias changed: {suffix}, symlink={symlink}"
-                );
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt as _;
+                    let after = std::fs::symlink_metadata(&foreign).unwrap();
+                    assert_eq!(
+                        (after.dev(), after.ino(), after.file_type().is_symlink()),
+                        before,
+                        "foreign destination alias changed: {suffix}, symlink={symlink}"
+                    );
+                }
+                #[cfg(windows)]
+                {
+                    let after = fleet_core::win_fs::path_identity_no_follow(&foreign)
+                        .unwrap()
+                        .unwrap()
+                        .id();
+                    assert_eq!(after, before, "foreign destination alias changed: {suffix}");
+                }
             }
         }
     }
 
     #[test]
     fn unregistered_legacy_staging_files_are_never_adopted_or_removed() {
-        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let dir = scratch_dir();
         let (path, mut conn) = open(&dir);
         run(&mut conn, &path, &[V1]).unwrap();
         let foreign = dir.path().join("t.db.bak-v1.tmp-1-0000000000000001");
@@ -536,14 +576,15 @@ mod tests {
         assert!(!backup_path(&path, 1).exists());
     }
 
-    #[cfg(unix)]
     #[test]
     fn current_store_serves_with_unverifiable_backup_state_but_migration_refuses() {
+        #[cfg(unix)]
         use std::os::unix::fs::PermissionsExt as _;
 
         let mut failures = Vec::new();
         let faults = [
             "corrupt-registry",
+            #[cfg(unix)]
             "namespace-mode",
             "missing-namespace",
             "missing-generation",
@@ -552,8 +593,11 @@ mod tests {
             "namespace-acl",
         ];
         for fault in faults {
-            let dir = tempfile::tempdir_in("/tmp").unwrap();
-            let path = std::fs::canonicalize(dir.path()).unwrap().join("fleet.db");
+            let dir = scratch_dir();
+            let base = std::fs::canonicalize(dir.path()).unwrap();
+            #[cfg(windows)]
+            let base = fleet_core::win_fs::strip_verbatim_prefix(&base);
+            let path = base.join("fleet.db");
             let config = crate::StoreConfig {
                 wal_presize_bytes: 0,
                 ..crate::StoreConfig::default()
@@ -573,16 +617,18 @@ mod tests {
             let mut extra = None;
             match fault {
                 "corrupt-registry" => std::fs::write(&registry, b"{interrupted").unwrap(),
+                #[cfg(unix)]
                 "namespace-mode" => {
                     std::fs::set_permissions(&namespace, std::fs::Permissions::from_mode(0o755))
                         .unwrap();
                 }
                 "missing-namespace" => {
-                    let preserved = dir.path().join("preserved-backups");
+                    let preserved = base.join("preserved-backups");
                     std::fs::rename(&namespace, &preserved).unwrap();
                     kept_snapshot = preserved.join(snapshot.file_name().unwrap());
                     kept_registry = preserved.join("registry.json");
                 }
+                #[cfg(unix)]
                 "missing-generation" => {
                     #[cfg(target_os = "macos")]
                     let attribute = "com.fleet.backup-generation";
@@ -590,6 +636,12 @@ mod tests {
                     let attribute = "user.fleet.backup-generation";
                     let directory = std::fs::File::open(&namespace).unwrap();
                     rustix::fs::fremovexattr(&directory, attribute).unwrap();
+                }
+                #[cfg(windows)]
+                "missing-generation" => {
+                    let mut stream = namespace.as_os_str().to_os_string();
+                    stream.push(":fleet-backup-generation");
+                    std::fs::remove_file(PathBuf::from(stream)).unwrap();
                 }
                 "recovery-stage" => {
                     let mut state: serde_json::Value =
@@ -679,13 +731,13 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn current_store_defers_legacy_upgrade_until_a_copy_is_required() {
-        use std::os::unix::fs::PermissionsExt as _;
-
-        let dir = tempfile::tempdir_in("/tmp").unwrap();
-        let path = std::fs::canonicalize(dir.path()).unwrap().join("fleet.db");
+        let dir = scratch_dir();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        #[cfg(windows)]
+        let base = fleet_core::win_fs::strip_verbatim_prefix(&base);
+        let path = base.join("fleet.db");
         let config = crate::StoreConfig {
             wal_presize_bytes: 0,
             ..crate::StoreConfig::default()
@@ -695,8 +747,19 @@ mod tests {
         let namespace = path.with_file_name("fleet.db.fleet-backup-state");
         let legacy =
             br#"{"format":1,"entries":[],"pin":null,"prune_pending":false,"prune_plan":null}"#;
-        std::fs::write(&root, legacy).unwrap();
-        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o600)).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::write(&root, legacy).unwrap();
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            use std::io::Write as _;
+            let mut file = fleet_core::win_fs::create_private_file_new(&root).unwrap();
+            file.write_all(legacy).unwrap();
+            file.sync_all().unwrap();
+        }
         drop(crate::Store::open(&path, config.clone()).unwrap());
         assert_eq!(
             std::fs::read(&root).unwrap(),
