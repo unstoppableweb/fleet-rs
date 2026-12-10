@@ -313,8 +313,8 @@ impl WorktreeService {
         // One reaper per trash directory, shared with the project service.
         let reaper = Reaper::shared(deps.paths.trash.clone(), REAPER_CONCURRENCY);
         let pruner = Pruner::new(deps.clone());
-        let owned_root = std::fs::canonicalize(&deps.paths.worktrees)
-            .unwrap_or_else(|_| deps.paths.worktrees.clone());
+        let owned_root = canonicalize_sync(&deps.paths.worktrees)
+            .unwrap_or_else(|_| strip_verbatim_fallback(&deps.paths.worktrees));
         let canopy_roots = deps.config.canopy_roots.clone();
         let runner = deps.git.clone();
         let concurrency = deps.config.git_budget.max(2);
@@ -1204,5 +1204,43 @@ impl Inner {
             row.group = current.group;
         }
         Ok(())
+    }
+}
+
+pub(super) fn strip_verbatim_fallback(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        fleet_core::win_fs::strip_verbatim_prefix(path)
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_owned()
+    }
+}
+
+pub(super) fn canonicalize_sync(path: &Path) -> std::io::Result<PathBuf> {
+    #[cfg(windows)]
+    {
+        fleet_core::win_fs::canonicalize(path)
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::canonicalize(path)
+    }
+}
+
+pub(super) async fn canonicalize_async(path: impl AsRef<Path>) -> std::io::Result<PathBuf> {
+    let canon = tokio::fs::canonicalize(path).await?;
+    Ok(strip_verbatim_fallback(&canon))
+}
+
+pub(super) fn same_path(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        fleet_core::win_fs::path_eq_ci(a, b)
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
     }
 }

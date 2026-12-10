@@ -193,11 +193,11 @@ async fn checkout(
     if let Err(error) = result {
         let cleanup = async {
             if may_leave_checkout(&error) && !has_deliberate_lock(mirror, path).await? {
-                match tokio::fs::remove_dir_all(path).await {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(GitError::io("remove partial checkout", e)),
-                }
+                let target = path.to_owned();
+                tokio::task::spawn_blocking(move || remove_dir_all_repairing(&target))
+                    .await
+                    .map_err(|e| GitError::io("remove partial checkout task", io::Error::other(e)))?
+                    .map_err(|e| GitError::io("remove partial checkout", e))?;
                 clear_registration(guard, mirror, path, priority).await?;
             }
             if base.is_some() {
@@ -520,7 +520,7 @@ pub async fn trash_path(path: &Path, trash_dir: &Path) -> Result<Option<PathBuf>
         .await
         .map_err(|e| GitError::io(format!("create {}", trash_dir.display()), e))?;
     let dest = trash_dir.join(unique_trash_name(path));
-    match tokio::fs::rename(path, &dest).await {
+    match rename_for_trash(path, &dest).await {
         Ok(()) => Ok(Some(dest)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {
@@ -603,18 +603,55 @@ pub async fn path_for_admin(mirror: &Path, name: &str) -> io::Result<Option<Path
 
 fn gitdir_to_checkout(bytes: &[u8]) -> Option<PathBuf> {
     let line = bytes.split(|&b| b == b'\n').next()?;
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
     let git_file = path_from_bytes(line);
     git_file.parent().map(Path::to_owned)
 }
 
+async fn rename_for_trash(src: &Path, dst: &Path) -> io::Result<()> {
+    #[cfg(not(windows))]
+    {
+        tokio::fs::rename(src, dst).await
+    }
+    #[cfg(windows)]
+    {
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        const ERROR_ACCESS_DENIED: i32 = 5;
+        for attempt in 0..10 {
+            match tokio::fs::rename(src, dst).await {
+                Ok(()) => return Ok(()),
+                Err(e)
+                    if attempt < 9
+                        && matches!(
+                            e.raw_os_error(),
+                            Some(ERROR_SHARING_VIOLATION | ERROR_ACCESS_DENIED)
+                        ) =>
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(io::Error::other("rename retries exhausted"))
+    }
+}
+
 async fn same_path(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    if fleet_core::win_fs::path_eq_ci(a, b) {
+        return true;
+    }
+    #[cfg(not(windows))]
     if a == b {
         return true;
     }
     match (
-        tokio::fs::canonicalize(a).await,
-        tokio::fs::canonicalize(b).await,
+        crate::canonicalize_async(a).await,
+        crate::canonicalize_async(b).await,
     ) {
+        #[cfg(windows)]
+        (Ok(a), Ok(b)) => fleet_core::win_fs::path_eq_ci(&a, &b),
+        #[cfg(not(windows))]
         (Ok(a), Ok(b)) => a == b,
         _ => false,
     }
@@ -684,6 +721,10 @@ mod tests {
         assert_eq!(
             gitdir_to_checkout(b"/w/a b/.git"),
             Some(PathBuf::from("/w/a b"))
+        );
+        assert_eq!(
+            gitdir_to_checkout(b"C:/work/wt-1/.git\r\n"),
+            Some(PathBuf::from("C:/work/wt-1"))
         );
     }
 

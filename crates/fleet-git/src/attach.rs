@@ -33,7 +33,11 @@ impl Probe {
     /// the admin directory name, or [`MAIN_CHECKOUT`] for the main checkout.
     #[must_use]
     pub fn admin_name(&self) -> CompactString {
-        if self.git_dir == self.common_dir {
+        #[cfg(windows)]
+        let is_main = fleet_core::win_fs::path_eq_ci(&self.git_dir, &self.common_dir);
+        #[cfg(not(windows))]
+        let is_main = self.git_dir == self.common_dir;
+        if is_main {
             return CompactString::from(MAIN_CHECKOUT);
         }
         self.git_dir.file_name().map_or_else(
@@ -73,9 +77,14 @@ struct PackedRefsStamp {
     inode: u64,
     #[cfg(unix)]
     device: u64,
+    #[cfg(windows)]
+    volume_serial: u32,
+    #[cfg(windows)]
+    file_index: u64,
 }
 
 impl PackedRefsStamp {
+    #[cfg(not(windows))]
     fn read(metadata: &std::fs::Metadata) -> Option<Self> {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt as _;
@@ -91,6 +100,23 @@ impl PackedRefsStamp {
             inode: metadata.ino(),
             #[cfg(unix)]
             device: metadata.dev(),
+        })
+    }
+
+    #[cfg(windows)]
+    fn read_file(file: &std::fs::File) -> Option<Self> {
+        let metadata = file.metadata().ok()?;
+        let id = fleet_core::win_fs::file_identity(file).ok()?;
+        (!id.is_dir()).then_some(Self {
+            mtime_ns: metadata
+                .modified()
+                .ok()?
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()?
+                .as_nanos(),
+            size: id.size,
+            volume_serial: id.volume_serial,
+            file_index: id.file_index,
         })
     }
 }
@@ -121,33 +147,58 @@ pub fn read_local_ref_oid(
         Err(_) => return None,
     }
     let packed = common.join("packed-refs");
-    let metadata = match std::fs::metadata(&packed) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            cache.stamp = None;
-            cache.refs.clear();
-            return None;
+    #[cfg(not(windows))]
+    {
+        let metadata = match std::fs::metadata(&packed) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                cache.stamp = None;
+                cache.refs.clear();
+                return None;
+            }
+            Err(_) => return None,
+        };
+        let stamp = PackedRefsStamp::read(&metadata)?;
+        if cache.stamp.as_ref() != Some(&stamp) {
+            #[cfg(test)]
+            {
+                cache.parses += 1;
+            }
+            let refs = read_packed_local_refs(&packed, &stamp)?;
+            cache.refs = refs;
+            cache.stamp = Some(stamp);
         }
-        Err(_) => return None,
-    };
-    let stamp = PackedRefsStamp::read(&metadata)?;
-    if cache.stamp.as_ref() != Some(&stamp) {
-        #[cfg(test)]
-        {
-            cache.parses += 1;
+    }
+    #[cfg(windows)]
+    {
+        let file = match std::fs::File::open(&packed) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                cache.stamp = None;
+                cache.refs.clear();
+                return None;
+            }
+            Err(_) => return None,
+        };
+        let stamp = PackedRefsStamp::read_file(&file)?;
+        if cache.stamp.as_ref() != Some(&stamp) {
+            #[cfg(test)]
+            {
+                cache.parses += 1;
+            }
+            let refs = read_packed_local_refs_file(file, &stamp)?;
+            cache.refs = refs;
+            cache.stamp = Some(stamp);
         }
-        let refs = read_packed_local_refs(&packed, &stamp)?;
-        cache.refs = refs;
-        cache.stamp = Some(stamp);
     }
     cache.refs.get(reference).cloned()
 }
 
+#[cfg(not(windows))]
 fn read_packed_local_refs(
     path: &Path,
     stamp: &PackedRefsStamp,
 ) -> Option<HashMap<CompactString, CompactString>> {
-    use std::io::{BufRead as _, Read as _};
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -159,6 +210,22 @@ fn read_packed_local_refs(
     if PackedRefsStamp::read(&packed.metadata().ok()?).as_ref() != Some(stamp) {
         return None;
     }
+    read_packed_local_refs_inner(packed, stamp)
+}
+
+#[cfg(windows)]
+fn read_packed_local_refs_file(
+    packed: std::fs::File,
+    stamp: &PackedRefsStamp,
+) -> Option<HashMap<CompactString, CompactString>> {
+    read_packed_local_refs_inner(packed, stamp)
+}
+
+fn read_packed_local_refs_inner(
+    packed: std::fs::File,
+    stamp: &PackedRefsStamp,
+) -> Option<HashMap<CompactString, CompactString>> {
+    use std::io::{BufRead as _, Read as _};
     let mut reader = std::io::BufReader::new(packed);
     let mut refs = HashMap::new();
     let mut line = Vec::new();
@@ -182,8 +249,12 @@ fn read_packed_local_refs(
             refs.insert(CompactString::from(reference), oid);
         }
     }
-    (PackedRefsStamp::read(&reader.get_ref().metadata().ok()?).as_ref() == Some(stamp))
-        .then_some(refs)
+    #[cfg(not(windows))]
+    let still_matches =
+        PackedRefsStamp::read(&reader.get_ref().metadata().ok()?).as_ref() == Some(stamp);
+    #[cfg(windows)]
+    let still_matches = PackedRefsStamp::read_file(reader.get_ref()).as_ref() == Some(stamp);
+    still_matches.then_some(refs)
 }
 
 fn parse_ref_oid(bytes: &[u8]) -> Option<CompactString> {
@@ -251,7 +322,7 @@ pub fn resolve_link(checkout: &Path) -> CheckoutLink {
     } else {
         return CheckoutLink::Broken;
     };
-    std::fs::canonicalize(target).map_or(CheckoutLink::Broken, CheckoutLink::GitDir)
+    crate::canonicalize(&target).map_or(CheckoutLink::Broken, CheckoutLink::GitDir)
 }
 
 /// The path named by the first line of the `.git` file at `path`
@@ -295,7 +366,7 @@ pub(crate) fn read_small_file(path: &Path) -> Option<Vec<u8>> {
 }
 
 async fn canon(path: &str, what: &str) -> Result<PathBuf, GitError> {
-    tokio::fs::canonicalize(path)
+    crate::canonicalize_async(Path::new(path))
         .await
         .map_err(|e| GitError::io(format!("canonicalize {what} {path}"), e))
 }
@@ -339,10 +410,14 @@ pub async fn probe(runner: &GitRunner, path: &Path, priority: Priority) -> Resul
         return Err(not_a_worktree());
     };
     let toplevel = canon(top, "work tree").await?;
-    let want = tokio::fs::canonicalize(path)
+    let want = crate::canonicalize_async(path)
         .await
         .map_err(|e| GitError::io(format!("canonicalize {}", path.display()), e))?;
-    if toplevel != want {
+    #[cfg(windows)]
+    let matches = fleet_core::win_fs::path_eq_ci(&toplevel, &want);
+    #[cfg(not(windows))]
+    let matches = toplevel == want;
+    if !matches {
         return Err(not_a_worktree());
     }
     Ok(Probe {
@@ -453,7 +528,7 @@ pub fn read_origin_url(checkout: &Path) -> OriginRead {
             if rel.is_empty() {
                 return OriginRead::NeedsGit;
             }
-            match std::fs::canonicalize(git_dir.join(rel)) {
+            match crate::canonicalize(&git_dir.join(rel)) {
                 Ok(common) => common,
                 Err(_) => return OriginRead::NeedsGit,
             }
@@ -640,7 +715,9 @@ mod tests {
         let modified = std::fs::metadata(&packed)?.modified()?;
         let replacement = common.join("replacement");
         std::fs::write(&replacement, contents.replace(&first, &second))?;
-        std::fs::File::open(&replacement)?
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&replacement)?
             .set_times(std::fs::FileTimes::new().set_modified(modified))?;
         std::fs::rename(&replacement, &packed)?;
         assert_eq!(
@@ -722,7 +799,7 @@ mod tests {
     #[test]
     fn checkout_links_resolve_without_git() {
         let tmp = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let root = crate::canonicalize(tmp.path()).unwrap();
         let admin = root.join("repo/.git/worktrees/feat");
         std::fs::create_dir_all(&admin).unwrap();
         // A main checkout: `.git` is a directory.
@@ -765,7 +842,7 @@ mod tests {
     fn the_git_entry_of_a_checkout_is_untrusted() {
         let limit = std::time::Duration::from_secs(5);
         let tmp = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let root = crate::canonicalize(tmp.path()).unwrap();
         let admin = root.join("repo/.git/worktrees/feat");
         std::fs::create_dir_all(&admin).unwrap();
         let checkout = root.join("feat");

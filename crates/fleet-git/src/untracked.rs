@@ -175,6 +175,8 @@ fn read_regular_file(path: &Path, before: &fs::Metadata) -> std::io::Result<u32>
             "untracked file changed identity before reading",
         ));
     }
+    #[cfg(windows)]
+    let opened_id = fleet_core::win_fs::file_identity(&file)?;
 
     let mut contents = Vec::new();
     (&mut file)
@@ -186,6 +188,16 @@ fn read_regular_file(path: &Path, before: &fs::Metadata) -> std::io::Result<u32>
         return Err(std::io::Error::other(
             "untracked file changed identity while reading",
         ));
+    }
+    #[cfg(windows)]
+    {
+        let after_file = open_nofollow(path)?;
+        let after_id = fleet_core::win_fs::file_identity(&after_file)?;
+        if after_id.id() != opened_id.id() {
+            return Err(std::io::Error::other(
+                "untracked file changed identity while reading",
+            ));
+        }
     }
     if opened_after.len() > MAX_UNTRACKED_FILE_SIZE
         || u64::try_from(contents.len()).unwrap_or(u64::MAX) > MAX_UNTRACKED_FILE_SIZE
@@ -226,7 +238,12 @@ fn open_nofollow(path: &Path) -> std::io::Result<File> {
     options.open(path)
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn open_nofollow(path: &Path) -> std::io::Result<File> {
+    fleet_core::win_fs::open_file_no_follow(path)
+}
+
+#[cfg(not(any(unix, windows)))]
 fn open_nofollow(_path: &Path) -> std::io::Result<File> {
     // shortcut: platforms without O_NOFOLLOW report unreadable untracked
     // files as a capped lower bound; upgrade when a no-follow opener with file-identity
@@ -248,7 +265,7 @@ fn same_file(left: &std::fs::Metadata, right: &std::fs::Metadata) -> bool {
     left.len() == right.len() && left.modified().ok() == right.modified().ok()
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -338,6 +355,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[test]
     fn nofollow_open_also_sets_nonblock() -> std::io::Result<()> {
         let temporary = tempfile::NamedTempFile::new()?;
@@ -357,6 +375,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[test]
     fn fifo_replacement_after_lstat_is_rejected_without_blocking() -> std::io::Result<()> {
         let temporary = tempfile::tempdir()?;

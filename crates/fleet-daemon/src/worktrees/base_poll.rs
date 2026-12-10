@@ -128,12 +128,19 @@ struct RefStamp {
     len: u64,
     #[cfg(unix)]
     identity: (u64, u64, i64, i64),
+    #[cfg(windows)]
+    identity: Option<(u64, u64)>,
 }
 
 fn stamp(path: &Path) -> Option<RefStamp> {
     #[cfg(unix)]
     use std::os::unix::fs::MetadataExt as _;
     let metadata = std::fs::metadata(path).ok()?;
+    #[cfg(windows)]
+    let identity = fleet_core::win_fs::open_file_no_follow(path)
+        .ok()
+        .and_then(|file| fleet_core::win_fs::file_identity(&file).ok())
+        .map(|id| id.id());
     Some(RefStamp {
         modified: metadata.modified().ok(),
         len: metadata.len(),
@@ -144,6 +151,8 @@ fn stamp(path: &Path) -> Option<RefStamp> {
             metadata.ctime(),
             metadata.ctime_nsec(),
         ),
+        #[cfg(windows)]
+        identity,
     })
 }
 
@@ -168,7 +177,7 @@ impl RefFiles {
                 paths.insert(repository.join(relative));
             }
         }
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         let root = repository.to_owned();
         checks
             .run(repository, device, move || {
@@ -177,7 +186,12 @@ impl RefFiles {
                     use std::os::unix::fs::MetadataExt as _;
                     Some(root.metadata().ok()?.dev())
                 };
-                #[cfg(not(unix))]
+                #[cfg(windows)]
+                let device = fleet_core::win_fs::open_dir_no_follow(&root)
+                    .ok()
+                    .and_then(|dir| fleet_core::win_fs::file_identity(&dir).ok())
+                    .map(|id| u64::from(id.volume_serial));
+                #[cfg(not(any(unix, windows)))]
                 let device = None;
                 Some(Self {
                     device,

@@ -342,11 +342,19 @@ pub async fn seed_mirror(
             .map_err(|e| GitError::io(format!("create {}", parent.display()), e))?;
     }
     let result = seed_steps(runner, &guard, url, seed, mirror, &upstream).await;
-    if result.is_err()
-        && let Err(e) = tokio::fs::remove_dir_all(mirror).await
-        && e.kind() != std::io::ErrorKind::NotFound
-    {
-        tracing::warn!(mirror = %mirror.display(), error = %e, "failed to clean up partial mirror");
+    if result.is_err() {
+        let target = mirror.to_owned();
+        match tokio::task::spawn_blocking(move || crate::reaper::remove_dir_all_repairing(&target))
+            .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                tracing::warn!(mirror = %mirror.display(), error = %e, "failed to clean up partial mirror");
+            }
+            Err(e) => {
+                tracing::warn!(mirror = %mirror.display(), error = %e, "partial mirror cleanup task failed");
+            }
+        }
     }
     Ok(result?)
 }

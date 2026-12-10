@@ -243,6 +243,10 @@ pub fn parse_tracking(out: &[u8]) -> Result<HashMap<CompactString, Tracking>, Pa
     const WHAT: &str = "git for-each-ref";
     let mut map = HashMap::new();
     for line in out.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.is_empty() {
+            continue;
+        }
         let mut f = line.split(|&b| b == 0);
         let (Some(refname), Some(upstream), Some(track), Some(oid), None) =
             (f.next(), f.next(), f.next(), f.next(), f.next())
@@ -568,6 +572,10 @@ mod tests {
         assert!(parse_tracking(b"refs/heads/x\0\0\n").is_err());
         assert!(parse_tracking(&fe(&["refs/heads/x|u|sideways 1|abc"])).is_err());
         assert!(parse_tracking(b"").unwrap().is_empty());
+        let crlf = b"refs/heads/main\0refs/remotes/origin/main\0ahead 1\0abcdef\r\n";
+        let parsed = parse_tracking(crlf).unwrap();
+        assert_eq!(parsed["main"].head, "abcdef");
+        assert_eq!(parsed["main"].ahead, 1);
     }
 
     #[test]

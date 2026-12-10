@@ -119,9 +119,9 @@ impl Inner {
                 tracing::warn!(project = %project.id, cap = MAX_CANDIDATES, "worktree discovery truncated");
                 break;
             }
-            let path = tokio::fs::canonicalize(&entry.path)
+            let path = super::canonicalize_async(&entry.path)
                 .await
-                .unwrap_or_else(|_| entry.path.clone());
+                .unwrap_or_else(|_| super::strip_verbatim_fallback(&entry.path));
             if inside_any(&path, &home) {
                 continue;
             }
@@ -149,9 +149,9 @@ impl Inner {
         let mut out = Vec::with_capacity(2);
         for p in [&self.deps.paths.home, &self.deps.paths.run_dir] {
             out.push(
-                tokio::fs::canonicalize(p)
+                super::canonicalize_async(p)
                     .await
-                    .unwrap_or_else(|_| p.clone()),
+                    .unwrap_or_else(|_| super::strip_verbatim_fallback(p)),
             );
         }
         out
@@ -354,7 +354,7 @@ impl Inner {
     /// Validates one path of an attach request, without touching any state.
     async fn check_path(&self, batch: &Batch, path: &Path) -> ServiceResult<Checked> {
         crate::projects::require_absolute(path, "worktree path")?;
-        let canonical = tokio::fs::canonicalize(path)
+        let canonical = super::canonicalize_async(path)
             .await
             .map_err(|e| ServiceError::invalid(format!("{}: {e}", path.display())))?;
         if inside_any(&canonical, &batch.fleet_dirs) {
@@ -618,5 +618,13 @@ impl Inner {
 }
 
 pub(super) fn inside_any(path: &Path, dirs: &[PathBuf]) -> bool {
-    dirs.iter().any(|d| path.starts_with(d))
+    #[cfg(windows)]
+    {
+        dirs.iter()
+            .any(|d| fleet_core::win_fs::path_starts_with_ci(path, d))
+    }
+    #[cfg(not(windows))]
+    {
+        dirs.iter().any(|d| path.starts_with(d))
+    }
 }

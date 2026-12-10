@@ -561,10 +561,12 @@ impl Inner {
             || ServiceError::conflict("checkout ownership proof failed; directory left untouched");
         if row.origin != WorktreeOrigin::Owned
             || !self.owns_dir(project, row).await
-            || tokio::fs::canonicalize(&row.path)
-                .await
-                .map_err(|_| refuse())?
-                != row.path
+            || !super::same_path(
+                &super::canonicalize_async(&row.path)
+                    .await
+                    .map_err(|_| refuse())?,
+                &row.path,
+            )
             || Path::new(admin).components().count() != 1
         {
             return Err(refuse());
@@ -578,22 +580,26 @@ impl Inner {
         {
             return Err(refuse());
         }
-        let mirror = tokio::fs::canonicalize(&project.mirror_path)
+        let mirror = super::canonicalize_async(&project.mirror_path)
             .await
             .map_err(|_| refuse())?;
         let expected = mirror.join("worktrees").join(admin);
-        if tokio::fs::canonicalize(&expected)
-            .await
-            .map_err(|_| refuse())?
-            != expected
-        {
+        if !super::same_path(
+            &super::canonicalize_async(&expected)
+                .await
+                .map_err(|_| refuse())?,
+            &expected,
+        ) {
             return Err(refuse());
         }
         let path = row.path.clone();
         let link = tokio::task::spawn_blocking(move || fleet_git::attach::resolve_link(&path))
             .await
             .map_err(|_| refuse())?;
-        if link != fleet_git::attach::CheckoutLink::GitDir(expected.clone()) {
+        let fleet_git::attach::CheckoutLink::GitDir(resolved_git_dir) = link else {
+            return Err(refuse());
+        };
+        if !super::same_path(&resolved_git_dir, &expected) {
             return Err(refuse());
         }
         let reverse = expected.join("gitdir");
@@ -612,7 +618,22 @@ impl Inner {
             i32::try_from((rustix::fs::OFlags::NONBLOCK | rustix::fs::OFlags::NOFOLLOW).bits())
                 .map_err(|_| refuse())?,
         );
+        #[cfg(windows)]
+        options.custom_flags(fleet_core::win_fs::FILE_FLAG_OPEN_REPARSE_POINT);
         let file = options.open(reverse).await.map_err(|_| refuse())?;
+        #[cfg(windows)]
+        {
+            let std_file = file
+                .try_clone()
+                .await
+                .map_err(|_| refuse())?
+                .into_std()
+                .await;
+            let id = fleet_core::win_fs::file_identity(&std_file).map_err(|_| refuse())?;
+            if id.is_reparse_point() || id.is_dir() {
+                return Err(refuse());
+            }
+        }
         let metadata = file.metadata().await.map_err(|_| refuse())?;
         if !metadata.is_file() || metadata.len() >= 16 * 1024 {
             return Err(refuse());
@@ -632,11 +653,12 @@ impl Inner {
         } else {
             expected.join(backlink)
         };
-        if tokio::fs::canonicalize(backlink)
-            .await
-            .map_err(|_| refuse())?
-            != dotgit
-        {
+        if !super::same_path(
+            &super::canonicalize_async(backlink)
+                .await
+                .map_err(|_| refuse())?,
+            &dotgit,
+        ) {
             return Err(refuse());
         }
         Ok(())

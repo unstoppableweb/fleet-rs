@@ -15,24 +15,48 @@ use anyhow::{Context as _, Result, bail};
 use fleet_git::{GitRunner, Priority, RunnerConfig, mirror};
 use tempfile::TempDir;
 
+/// Canonicalizes `path`, stripping Windows verbatim prefixes (`\\?\`).
+pub fn canon(path: &Path) -> Result<PathBuf> {
+    #[cfg(windows)]
+    {
+        Ok(fleet_core::win_fs::canonicalize(path)?)
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(path.canonicalize()?)
+    }
+}
+
 /// Runs plain git (never through `GitRunner`) with an isolated config.
 pub fn git(dir: &Path, args: &[&str]) -> Result<String> {
-    let out = Command::new("git")
-        .args([
-            "-c",
-            "user.name=t",
-            "-c",
-            "user.email=t@t",
-            "-c",
-            "commit.gpgsign=false",
-            "-c",
-            "init.defaultBranch=main",
-            "-c",
-            "core.hooksPath=/dev/null",
-        ])
+    #[cfg(windows)]
+    let null_path = "nul";
+    #[cfg(not(windows))]
+    let null_path = "/dev/null";
+    let mut cmd = Command::new("git");
+    cmd.args([
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@t",
+        "-c",
+        "commit.gpgsign=false",
+        "-c",
+        "init.defaultBranch=main",
+        "-c",
+        &format!("core.hooksPath={null_path}"),
+    ]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.args(["-c", "core.longpaths=true"])
+            .creation_flags(CREATE_NO_WINDOW);
+    }
+    let out = cmd
         .args(args)
         .current_dir(dir)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_GLOBAL", null_path)
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
@@ -103,7 +127,7 @@ impl Fixture {
 pub async fn fixture_with(files: usize, runner: GitRunner) -> Result<Fixture> {
     let tmp = tempfile::tempdir()?;
     // Canonical so paths compare equal to what git/FSEvents report.
-    let root = tmp.path().canonicalize()?;
+    let root = canon(tmp.path())?;
     let source = root.join("source");
     make_source(&source, "main", files)?;
     let mirror = root.join("repos").join("p.git");
