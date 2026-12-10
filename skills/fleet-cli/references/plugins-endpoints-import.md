@@ -85,14 +85,17 @@ the managed MCP servers are kept. `P:S` names a skill, command or agent of plugi
 creation, independently of `--plugin`.
 
 - A project default only affects **new** sessions; existing sessions are untouched.
-- A session change is stored at once and applied **at the next turn**; a running turn is
-  never interrupted. `fleet session plugins` shows `pending: applies at the next turn`
-  until the harness has caught up. The composer's command list
+- Fleet saves session changes immediately and checks for them at the next turn boundary.
+  A Claude managed MCP selection can stay pending until the session restarts.
+  The `fleet session plugins` output shows whether a selection is pending. The composer's command list
   (`fleet session commands <ses>`) follows the stored selection immediately and
   overlays only plugins that the harness can load.
 - Disabling a skill does not disable separately selected skills nested under it.
 - Some harness/plugin combinations restart the agent process (and resume it) to apply a
-  change; a busy session keeps its old plugins and says so in a notice.
+  change. A Claude session can continue with revoked managed MCP routes unavailable
+  while its new selection is pending. If a change removes a plugin MCP server or
+  newly protects an environment variable, Fleet restarts the session before sending
+  when it can. If it cannot restart the session at that point, it refuses the send.
 
 ## The account proxy (`fleet proxy`)
 

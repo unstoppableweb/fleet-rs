@@ -10382,7 +10382,11 @@ the project defaults and per-session selection. `fleet project plugins` and
 `fleet session new --mcp-server` supplies an independent session override, and
 without it the project default applies. Fleet configures Claude's managed servers separately from plugin MCP servers.
 At a Claude turn boundary, a change to the managed fingerprint revokes the entire managed admission until Fleet restarts the session.
-Claude sessions can still accept sends after a managed MCP selection change, with revoked managed servers unavailable. Fleet applies the new selection at the next session restart.
+A Claude session can accept sends with revoked managed MCP routes unavailable.
+Fleet applies the pending managed MCP selection at the next session restart.
+Fleet applies compatible skill changes to the running process.
+If a change removes a plugin MCP server or requires Fleet to exclude an additional environment variable from the launch environment, Fleet restarts the session before sending when it can.
+If it cannot restart the session at that point, it refuses the send.
 If Fleet cannot determine the managed MCP selection at a Claude turn boundary, it refuses the turn and reports that error.
 Fleet starts each admitted managed stdio server with a minimal safe environment and that server's configured assignments.
 Fleet checks a 60-second deadline for managed stdio calls. Managed servers in a session share capacity for calls and cancellations. A stalled pipe write can delay completion in that session, including cancellation on another server, until the write times out and Fleet closes the connection. Other sessions are unaffected.

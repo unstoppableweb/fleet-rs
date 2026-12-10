@@ -842,6 +842,12 @@ with the existing requests promptly; steering does not grant them.
 An older daemon refuses either new option with `Unsupported`; restart fleetd.
 When a pending plugin, model, or effort change requires a restart, Fleet parks and resumes the idle session before sending. A send that matched `idle` keeps that match across the park it starts.
 
+A Claude managed MCP selection can stay pending until the session restarts.
+Revoked managed MCP routes stay unavailable. Fleet must restart the session
+before it can send a message after a plugin MCP server is removed or an
+environment variable becomes protected. If Fleet cannot restart the session
+at that point, it refuses the send.
+
 ## Scheduled sends
 
 `fleet_schedule_send {session, text, at | in_s, every_s, attachments, if_state, steer}` stores a message
