@@ -1221,6 +1221,10 @@ impl Shared {
         self.cancel_held_forms(&mut turns);
         let cancelled = self.pending.lock().cancel_all();
         self.loss_resolutions.lock().extend(cancelled);
+        self.finish_prompt(turns, None, |_, pending| {
+            let cancelled = pending.cancel.filter(LaunchCancellation::is_cancelled);
+            Err(cancelled.map_or(HarnessError::Closed, |_| HarnessError::LaunchCancelled))
+        });
     }
 
     fn native_ref(&self) -> NativeRef {

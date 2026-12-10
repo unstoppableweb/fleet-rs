@@ -7499,12 +7499,12 @@ A process-free daemon config test checks that omitting `telemetry` adds
     to the gateway route the live harness uses. The ACP adapter calls the
     hook after the model guard confirms the model. The hook commits the
     `TurnId`, model key, and monotonic registration time synchronously, under
-    the config lock, before the adapter publishes `session/prompt`. Keep
-    the final authority check after registration and before publication,
-    with no await between these steps. Pin the harness route generation
-    when registering. Do not register on a replacement route the harness
-    does not use. A failed model check or a compaction does not register a
-    turn.
+    the config lock, before the adapter publishes `session/prompt`. ACP
+    registers the model before it waits for writer capacity. ACP checks
+    authority again before the prompt enters the writer queue. Pin the
+    harness route generation when registering. Do not register on a
+    replacement route the harness does not use. A failed model check or a
+    compaction does not register a turn.
   - Map the model selector ID from the ACP confirmation reply, not a
     requested or cached value, to the model key the gateway extracts from
     the Gemini generation URL. Remove an optional `models/` prefix and

@@ -591,6 +591,44 @@ async fn blocked_writer_admission_reports_launch_cancellation() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn connection_loss_settles_a_staged_checked_start_before_drain() {
+    const LOSS: &str = "Synthetic loss";
+    for cancelled in [false, true] {
+        let (session, mut events, _peer) = prompt_fixture().await;
+        let (entered, release) = hold_prompt(&session, false);
+        let cancel = LaunchCancellation::new(CancellationToken::new());
+        let mut start = Box::pin(session.start_launch_turn(
+            TurnId::new(),
+            TurnInput::text("unused"),
+            None,
+            None,
+            &cancel,
+        ));
+        assert!(futures::poll!(&mut start).is_pending());
+        tokio::time::timeout(STALL, entered).await.unwrap().unwrap();
+        if cancelled {
+            cancel.cancel();
+        }
+        session
+            .shared
+            .conn
+            .lose_in_memory(Lost::Crashed(LOSS.into()));
+        let exit = tokio::time::timeout(STALL / 2, events.recv()).await;
+        assert!(
+            matches!(&exit, Ok(Some(HarnessEvent::UnconfirmedExit { error })) if error.as_deref() == Some(LOSS)),
+            "{exit:?}"
+        );
+        assert!(matches!(
+            futures::poll!(&mut start),
+            Poll::Ready(Err(HarnessError::NotDispatched(error)))
+                if matches!((error.as_ref(), cancelled),
+                    (HarnessError::Closed, false) | (HarnessError::LaunchCancelled, true))
+        ));
+        let _ = release.send(());
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn checked_start_reports_cancellation_at_writer_commit_for_closed_session() {
     let (session, _, mut peer) = prompt_fixture().await;
     let (entered, release) = hold_prompt(&session, false);
