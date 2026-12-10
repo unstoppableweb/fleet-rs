@@ -45,6 +45,43 @@ fn send(session: SessionId, minutes: i64, text: &str) -> ScheduledSend {
     }
 }
 
+#[test]
+fn scheduled_model_merges_page_revisions() {
+    let session = SessionId::new();
+    let mut older = send(session, 1, "Recurring send");
+    older.every_s = Some(120);
+    let other = send(session, 2, "One-shot send");
+    let mut newer = older.clone();
+    newer.due_at = Timestamp(other.due_at.0 + 60_000);
+    newer.revision += 1;
+    let mut model = crate::model::ScheduledModel::default();
+    for (first, last) in [(&older, &newer), (&newer, &older)] {
+        model.begin_load();
+        model.loaded(Some(vec![first.clone(), other.clone(), last.clone()]));
+        let listed: Vec<_> = model
+            .of_session(session)
+            .map(|row| (row.id, row.revision))
+            .collect();
+        assert_eq!(
+            listed,
+            [(other.id, other.revision), (newer.id, newer.revision)]
+        );
+    }
+    model.begin_load();
+    let mut cancelled = newer.clone();
+    cancelled.revision += 1;
+    cancelled.state = ScheduledState::Cancelled;
+    model.apply(cancelled);
+    model.loaded(Some(vec![older, other.clone(), newer]));
+    assert_eq!(
+        model
+            .of_session(session)
+            .map(|row| row.id)
+            .collect::<Vec<_>>(),
+        [other.id]
+    );
+}
+
 fn shot(app: &mut HeadlessApp, dir: &Path, name: &str, out: &mut Vec<PathBuf>) -> Result<()> {
     let theme = if app.is_light() { "light" } else { "dark" };
     let path = dir.join(format!("{name}-{theme}.png"));

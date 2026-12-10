@@ -546,8 +546,10 @@ due time through the same path as `fleet session send`: a parked session is resu
 - At most 366 days ahead, at most 64 text blocks and 1 MiB of text. Attachments must be
   absolute paths of files on disk that exist; a folder or a pasted upload is refused
   (fleet removes uploads after a day).
-- At most 100 pending sends per session, 10 000 in all and 64 MiB of their text:
+- At most 100 open sends per session, 10 000 in all, and a 64 MiB open-queue budget:
   scheduling more is refused (`ResourceExhausted`) until some are sent or cancelled.
+  The budget includes text, attachment paths, and creator trees. Fleet reserves
+  1,056 bytes per open recurring record for diagnostics as part of the budget.
 
 Each send has an id (`sch_...`) and a state: `pending` (waiting), `sending` (being sent
 now), then `sent` (with its `turn`), `failed` (with `error.code`, for example

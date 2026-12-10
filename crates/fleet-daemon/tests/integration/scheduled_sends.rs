@@ -376,11 +376,106 @@ async fn recurring_busy_coalesces_and_keeps_cadence() {
     let turn = serde_json::from_value(last["turn"].clone()).unwrap();
     crate::wait::turn_ended(&kernel, target, turn).await;
     assert_eq!(turns_started(&kernel, target).await, [active, turn]);
+    clock.advance(Duration::from_millis(next.due_at.0.abs_diff(clock.now().0)));
+    let second = wait_for("the second scheduled occurrence", || async {
+        let row = kernel.scheduled.get(send.id).await.unwrap();
+        (row.state == ScheduledState::Pending && row.due_at > next.due_at).then_some(row)
+    })
+    .await;
+    assert_eq!(second.due_at, Timestamp(T0.0 + 420_000));
+    let outcome = second.last_occurrence.unwrap();
+    assert_eq!(outcome.due_at, next.due_at);
+    assert_eq!(outcome.state, ScheduledState::Sent);
+    let second_turn = outcome.turn.unwrap();
+    assert_ne!(second_turn, turn);
+    crate::wait::turn_ended(&kernel, target, second_turn).await;
+    assert_eq!(
+        turns_started(&kernel, target).await,
+        [active, turn, second_turn]
+    );
     assert_eq!(
         kernel.scheduled.cancel(send.id).await.unwrap().state,
         ScheduledState::Cancelled
     );
     kernel.shutdown().await;
+}
+
+type ScheduledDeliveries = std::sync::Mutex<Vec<(TurnId, Vec<fleet_core::event::ContentBlock>)>>;
+
+struct RecordingScheduledDriver {
+    inner: FakeDriver,
+    target: SessionId,
+    deliveries: Arc<ScheduledDeliveries>,
+}
+
+#[async_trait]
+impl HarnessDriver for RecordingScheduledDriver {
+    fn kind(&self) -> HarnessKind {
+        self.inner.kind()
+    }
+
+    fn capabilities(&self, agent: Option<&str>) -> fleet_core::Capabilities {
+        self.inner.capabilities(agent)
+    }
+
+    async fn open(
+        &self,
+        spec: SessionSpec,
+        sink: EventSink,
+    ) -> Result<Arc<dyn HarnessSession>, HarnessError> {
+        let record = spec.session == self.target;
+        let inner = self.inner.open(spec, sink).await?;
+        if !record {
+            return Ok(inner);
+        }
+        Ok(Arc::new(RecordingScheduledSession {
+            inner,
+            deliveries: Arc::clone(&self.deliveries),
+        }))
+    }
+}
+
+#[derive(Debug)]
+struct RecordingScheduledSession {
+    inner: Arc<dyn HarnessSession>,
+    deliveries: Arc<ScheduledDeliveries>,
+}
+
+#[async_trait]
+impl HarnessSession for RecordingScheduledSession {
+    fn native_ref(&self) -> fleet_core::model::NativeRef {
+        self.inner.native_ref()
+    }
+
+    fn executes_in_process(&self) -> bool {
+        self.inner.executes_in_process()
+    }
+
+    async fn start_turn(&self, turn: TurnId, input: TurnInput) -> Result<(), HarnessError> {
+        let content = input.content.clone();
+        self.inner.start_turn(turn, input).await?;
+        self.deliveries.lock().unwrap().push((turn, content));
+        Ok(())
+    }
+
+    async fn interrupt(&self) -> Result<(), HarnessError> {
+        self.inner.interrupt().await
+    }
+
+    async fn respond(
+        &self,
+        request: fleet_core::RequestId,
+        decision: fleet_core::event::Decision,
+    ) -> Result<(), HarnessError> {
+        self.inner.respond(request, decision).await
+    }
+
+    async fn close(
+        &self,
+        mode: fleet_harness::CloseMode,
+    ) -> Result<fleet_core::model::NativeRef, HarnessError> {
+        self.inner.close(mode).await
+    }
 }
 
 #[tokio::test]
@@ -422,7 +517,20 @@ async fn recurring_restart_never_replays_a_reserved_or_accepted_turn() {
     kernel.shutdown().await;
     drop(kernel);
     clock.advance(31 * 24 * 60 * MINUTE + Duration::from_secs(9));
-    let kernel = open_unstarted(home.path(), Arc::clone(&clock)).await;
+    let deliveries = Arc::new(ScheduledDeliveries::default());
+    let kernel = Kernel::open_with_clock(
+        Paths::new(home.path()),
+        DaemonConfig::default(),
+        DriverRegistry::new().with(Arc::new(RecordingScheduledDriver {
+            inner: FakeDriver::default(),
+            target: receipt_target,
+            deliveries: Arc::clone(&deliveries),
+        })),
+        Supervisor::new(),
+        clock.clone(),
+    )
+    .await
+    .unwrap();
     let next_due = Timestamp(clock.now().0 + 51_000);
     let receipt_turn = rows[1].1;
     for (id, turn, accepted) in rows {
@@ -447,6 +555,10 @@ async fn recurring_restart_never_replays_a_reserved_or_accepted_turn() {
     let turns = turns_started(&kernel, receipt_target).await;
     assert_eq!(turns.len(), 2);
     assert!(turns.contains(&receipt_turn) && turns.contains(&control_turn));
+    assert_eq!(
+        *deliveries.lock().unwrap(),
+        [(control_turn, TurnInput::text("overdue control").content)]
+    );
     kernel.shutdown().await;
 }
 

@@ -1465,9 +1465,9 @@ daemon restart without a persisted counter or deleted-child records.
     Only cancellation caused by daemon shutdown before dispatch (the next
     start sends it once) and that `Busy` put the record back to `pending`
     with no turn.
-    At most 100 open records per session, 10 000 in
-    all and 64 MiB of their text are held (`ResourceExhausted` beyond); the
-    whole records stay in memory, so that bound is the memory bound.
+    Fleet holds at most 100 open records per session and 10 000 in all.
+    The 64 MiB open-queue budget includes text, attachment paths, and creator trees.
+    Fleet reserves 1,056 bytes per open recurring record for diagnostics as part of the budget.
     Shutdown waits (at most 10 s, `ScheduledSendService::drain`) for the
     sends being delivered or finalized to record their outcome before it flushes the
     store. A durable shutdown-before-dispatch verdict returns to `pending`;
