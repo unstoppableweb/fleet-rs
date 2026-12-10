@@ -7,7 +7,6 @@
 //! running, no session stuck "live", no delegation stuck "running", nothing
 //! held that blocks the next action, and clients are told what to do.
 
-#![cfg(unix)]
 #![expect(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -23,26 +22,43 @@ mod daemon_guard;
 use daemon_guard::ChildGuard;
 use std::path::Path;
 use std::pin::Pin;
-use std::process::{Command as StdCommand, Stdio};
+#[cfg(unix)]
+use std::process::Command as StdCommand;
+use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
-use fleet_client::{AddProject, Client, ConnectOptions, Paths, ResumeOptions, SubscriptionItem};
+#[cfg(unix)]
+use fleet_client::{AddProject, ResumeOptions};
+use fleet_client::{Client, ConnectOptions, Paths, SubscriptionItem};
+#[cfg(unix)]
 use fleet_core::SessionId;
+#[cfg(unix)]
 use fleet_core::event::TurnOutcome;
-use fleet_core::model::{DelegationStatus, HarnessKind, HarnessRef, SessionState, WorktreeOrigin};
+#[cfg(unix)]
+use fleet_core::model::{DelegationStatus, WorktreeOrigin};
+use fleet_core::model::{HarnessKind, HarnessRef, SessionState};
+#[cfg(unix)]
 use fleet_proc::{OrphanRecord, OrphanRegistry, StartTime, process_exists, process_start_time};
+#[cfg(unix)]
+use fleet_protocol::SessionFilter;
 use fleet_protocol::{
-    ClientKind, CreateSession, EventBody, SessionFilter, SnapshotReason, SubscriptionFilter,
-    Topics, TurnInput,
+    ClientKind, CreateSession, EventBody, SnapshotReason, SubscriptionFilter, Topics, TurnInput,
 };
+#[cfg(unix)]
 use futures::StreamExt as _;
 use parking_lot::Mutex;
 use std::process::Command;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+#[cfg(unix)]
 use tokio::net::UnixStream;
+
+#[cfg(unix)]
+type Transport = UnixStream;
+#[cfg(windows)]
+type Transport = tokio::net::windows::named_pipe::NamedPipeClient;
 
 const WAIT: Duration = Duration::from_secs(60);
 const STALLED_CLIENT_WAIT: Duration = Duration::from_secs(300);
@@ -50,6 +66,7 @@ const STALLED_CLIENT_WAIT: Duration = Duration::from_secs(300);
 /// Characters to append to a prompt so a fake turn with `chunks=4000` really
 /// has thousands of chunks (the fake splits the echoed reply into at most one
 /// chunk per character): at 25 ms each, a turn of at least 50 s.
+#[cfg(unix)]
 const LONG_PROMPT_PAD: usize = 4000;
 
 // ---- harness ---------------------------------------------------------------------
@@ -78,13 +95,20 @@ fn write_config(home: &Path, extra_limits: &str) {
 impl Daemon {
     async fn start(home: &Path) -> Self {
         let log = std::fs::File::create(home.join("fleetd.stderr")).unwrap();
-        let child = Command::new(env!("CARGO_BIN_EXE_fleetd"))
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_fleetd"));
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt as _;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let child = cmd
             .arg("--home")
             .arg(home)
             // As `fleet` starts it, so the drill's client is the person
             // (`set_on_restart`, `shutdown`; ARCHITECTURE §4, "Callers").
             .arg("--detach")
             .args(["--log-level", "warn"])
+            .env("FLEET_VAULT_KEYS", "ephemeral")
             .env_remove("FLEET_LOG")
             .env_remove("FLEET_HOME")
             .stdin(Stdio::null())
@@ -129,12 +153,14 @@ impl Daemon {
     }
 
     /// SIGKILL: the process is gone at once, with no chance to clean up.
+    #[cfg(unix)]
     fn kill9(&mut self) {
         self.child.0.kill().unwrap();
         self.child.0.wait().unwrap();
     }
 
     /// SIGTERM, then waits for the exit; returns how long it took.
+    #[cfg(unix)]
     async fn terminate(&mut self, limit: Duration) -> (Duration, std::process::ExitStatus) {
         let pid = self.child.0.id();
         let started = Instant::now();
@@ -151,6 +177,7 @@ impl Daemon {
         (started.elapsed(), exit)
     }
 
+    #[cfg(unix)]
     fn stderr(&self) -> String {
         std::fs::read_to_string(self.paths.home.join("fleetd.stderr")).unwrap_or_default()
     }
@@ -197,6 +224,7 @@ async fn eventually<T>(what: &str, limit: Duration, mut f: impl AsyncFnMut() -> 
 
 /// Whether `pid` still exists (a zombie counts). Reads the process table;
 /// sends nothing. Unknown counts as alive.
+#[cfg(unix)]
 fn alive(pid: u32) -> bool {
     process_exists(pid) != Some(false)
 }
@@ -206,8 +234,10 @@ fn alive(pid: u32) -> bool {
 /// person's Unix session (a crashed fleetd's children are in fleetd's own
 /// session): it starts a session of its own, then becomes `sleep`. Stopped
 /// through its own handle when dropped.
+#[cfg(unix)]
 struct OwnSurvivor(std::process::Child);
 
+#[cfg(unix)]
 impl OwnSurvivor {
     fn spawn() -> Self {
         let child = StdCommand::new("python3")
@@ -241,6 +271,7 @@ impl OwnSurvivor {
     }
 }
 
+#[cfg(unix)]
 impl Drop for OwnSurvivor {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -252,6 +283,7 @@ impl Drop for OwnSurvivor {
 /// sessions' harness processes). Anything else the daemon runs meanwhile, a
 /// short-lived `git` for instance, is not a session process and may exit at
 /// any moment.
+#[cfg(unix)]
 fn children_of(parent: u32) -> Vec<u32> {
     let out = StdCommand::new("pgrep")
         .args(["-P", &parent.to_string(), "-x", "cat"])
@@ -271,8 +303,10 @@ fn children_of(parent: u32) -> Vec<u32> {
 /// SIGKILL to whoever holds it now would hit an unrelated process on the
 /// machine. A drill that has verified its children are gone calls
 /// [`disarm`](Self::disarm).
+#[cfg(unix)]
 struct ReapOnDrop(Vec<(u32, StartTime)>);
 
+#[cfg(unix)]
 impl ReapOnDrop {
     /// Records the processes that exist now; any that is already gone is not
     /// recorded.
@@ -290,6 +324,7 @@ impl ReapOnDrop {
     }
 }
 
+#[cfg(unix)]
 impl Drop for ReapOnDrop {
     fn drop(&mut self) {
         for (pid, started) in &self.0 {
@@ -303,6 +338,7 @@ impl Drop for ReapOnDrop {
     }
 }
 
+#[cfg(unix)]
 fn git(dir: &Path, args: &[&str]) {
     let out = StdCommand::new("git")
         .args([
@@ -335,6 +371,7 @@ fn git(dir: &Path, args: &[&str]) {
 /// Sessions with running turns and live processes, a delegation tree with
 /// running and finished-but-unreported delegates, an attached worktree --
 /// then `kill -9` on the daemon.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sigkill_mid_turn_then_restart_recovers_everything() {
     let home = short_home();
@@ -807,6 +844,7 @@ async fn sigkill_mid_turn_then_restart_recovers_everything() {
 
 // ---- drill 2: SIGTERM with 500 live sessions --------------------------------------------
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sigterm_with_500_live_sessions_and_processes_finishes_within_its_budget() {
     const SESSIONS: usize = 500;
@@ -901,7 +939,7 @@ async fn sigterm_with_500_live_sessions_and_processes_finishes_within_its_budget
 /// consuming, which no amount of slow polling in the client can imitate
 /// (the client's own reader would keep draining the socket).
 struct Pausable {
-    inner: UnixStream,
+    inner: Transport,
     paused: Arc<AtomicBool>,
     waker: Arc<Mutex<Option<Waker>>>,
 }
@@ -957,7 +995,26 @@ async fn a_stalled_client_is_lagged_by_the_daemon_and_the_others_see_everything(
 
     // A client whose socket reads we can switch off, subscribed to all.
     let token = std::fs::read(&daemon.paths.token).unwrap();
+    #[cfg(unix)]
     let stream = UnixStream::connect(&daemon.paths.socket).await.unwrap();
+    #[cfg(windows)]
+    let stream = {
+        let pipe = fleet_client::Discovery::read(&daemon.paths)
+            .unwrap()
+            .unwrap()
+            .socket;
+        let deadline = Instant::now() + WAIT;
+        loop {
+            match tokio::net::windows::named_pipe::ClientOptions::new().open(&pipe) {
+                Ok(client) => break client,
+                Err(err) if err.raw_os_error() == Some(231) => {
+                    assert!(Instant::now() < deadline, "timed out waiting for busy pipe");
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(err) => panic!("connect to {}: {err}", pipe.display()),
+            }
+        }
+    };
     let paused = Arc::new(AtomicBool::new(false));
     let waker = Arc::new(Mutex::new(None));
     let stalled_client = Client::handshake_over(
@@ -1105,11 +1162,19 @@ async fn a_stalled_client_is_lagged_by_the_daemon_and_the_others_see_everything(
 #[tokio::test]
 async fn a_panicking_or_timed_out_drill_reaps_its_daemon() {
     use futures::FutureExt as _;
-    for timeout in [false, true] {
+    #[cfg(unix)]
+    let modes = [false, true];
+    #[cfg(not(unix))]
+    let modes = [false];
+    for timeout in modes {
         let home = short_home();
         write_config(home.path(), "");
+        #[cfg(unix)]
         let mut daemon = Daemon::start(home.path()).await;
+        #[cfg(not(unix))]
+        let daemon = Daemon::start(home.path()).await;
         let pid = daemon.pid();
+        #[cfg(unix)]
         let kids = if timeout {
             Vec::new()
         } else {
@@ -1124,8 +1189,10 @@ async fn a_panicking_or_timed_out_drill_reaps_its_daemon() {
             })
             .await
         };
+        #[cfg(unix)]
         let mut reaper = ReapOnDrop::new(&kids);
         let result = std::panic::AssertUnwindSafe(async move {
+            #[cfg(unix)]
             if timeout {
                 // A stopped child cannot handle SIGTERM, so terminate must
                 // time out. Its owner must retain the child across that wait.
@@ -1137,21 +1204,38 @@ async fn a_panicking_or_timed_out_drill_reaps_its_daemon() {
                         .success()
                 );
                 daemon.terminate(Duration::from_millis(20)).await;
-            } else {
-                panic!("simulated mid-drill assertion failure");
+                return;
             }
+            panic!(
+                "simulated mid-drill assertion failure (daemon {})",
+                daemon.pid()
+            );
         })
         .catch_unwind()
         .await;
         assert!(result.is_err(), "the drill must unwind");
-        let pid = rustix::process::Pid::from_raw(i32::try_from(pid).unwrap()).unwrap();
-        assert!(
-            rustix::process::test_kill_process(pid).is_err(),
-            "daemon survived unwind (timeout={timeout})"
-        );
+        #[cfg(unix)]
+        {
+            let pid = rustix::process::Pid::from_raw(i32::try_from(pid).unwrap()).unwrap();
+            assert!(
+                rustix::process::test_kill_process(pid).is_err(),
+                "daemon survived unwind (timeout={timeout})"
+            );
+            assert!(kids.iter().all(|pid| !alive(*pid)), "agent survived unwind");
+            reaper.disarm();
+        }
+        #[cfg(windows)]
+        {
+            let _ = timeout;
+            assert!(
+                !fleet_core::win_fs::process_is_alive(pid),
+                "daemon survived unwind"
+            );
+        }
+        #[cfg(unix)]
         assert_eq!(daemon_guard::pids_for_home(home.path()), Vec::new());
-        assert!(kids.iter().all(|pid| !alive(*pid)), "agent survived unwind");
-        reaper.disarm();
+        #[cfg(windows)]
+        assert_eq!(daemon_guard::pids_for_home(home.path()), Vec::<u32>::new());
     }
 }
 

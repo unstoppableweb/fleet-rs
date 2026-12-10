@@ -515,6 +515,11 @@ async fn a_panicking_stdio_test_reaps_its_server_without_runtime_assistance() {
     .catch_unwind()
     .await;
     assert!(result.is_err());
-    let pid = rustix::process::Pid::from_raw(i32::try_from(pid).unwrap()).unwrap();
-    assert!(rustix::process::test_kill_process(pid).is_err());
+    #[cfg(unix)]
+    {
+        let pid = rustix::process::Pid::from_raw(i32::try_from(pid).unwrap()).unwrap();
+        assert!(rustix::process::test_kill_process(pid).is_err());
+    }
+    #[cfg(windows)]
+    assert!(!fleet_core::win_fs::process_is_alive(pid));
 }

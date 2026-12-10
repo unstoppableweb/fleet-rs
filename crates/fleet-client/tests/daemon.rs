@@ -460,13 +460,30 @@ async fn a_daemon_that_dies_on_startup_is_reported_with_its_stderr() {
     };
     #[cfg(windows)]
     let script = {
-        let script = env.paths.home.parent().unwrap().join("bad-fleetd.cmd");
+        use std::os::windows::process::CommandExt as _;
+
+        let parent = env.paths.home.parent().unwrap();
+        let src = parent.join("bad-fleetd.rs");
+        let exe = parent.join("bad-fleetd.exe");
         std::fs::write(
-            &script,
-            "@echo fleetd: invalid config.toml: unknown key 1>&2\r\n@exit /b 7\r\n",
+            &src,
+            "fn main() { eprintln!(\"fleetd: invalid config.toml: unknown key\"); std::process::exit(7); }\n",
         )
         .unwrap();
-        script
+        let status = Command::new("rustc")
+            .creation_flags(0x0800_0000)
+            .args([
+                "--edition=2024",
+                "-C",
+                "debuginfo=0",
+                src.to_str().unwrap(),
+                "-o",
+                exe.to_str().unwrap(),
+            ])
+            .status()
+            .expect("compile bad-fleetd.exe");
+        assert!(status.success(), "rustc failed to build bad-fleetd.exe");
+        exe
     };
     let spawn = SpawnOptions::with_bin(&script).timeout(WAIT);
 

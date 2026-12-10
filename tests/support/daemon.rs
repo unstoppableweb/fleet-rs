@@ -228,7 +228,7 @@ pub(crate) fn pids_for_home(home: &Path) -> Vec<u32> {
         pids.push(pid);
     }
     for pid in fallback_file_pids(home) {
-        if !pids.contains(&pid) {
+        if !pids.contains(&pid) && fleet_core::win_fs::process_is_alive(pid) {
             pids.push(pid);
         }
     }

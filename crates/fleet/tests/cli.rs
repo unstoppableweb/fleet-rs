@@ -5,7 +5,6 @@
 //! `CARGO_TARGET_DIR`). It is found via, in order: `$FLEETD_BIN`;
 //! `$CARGO_TARGET_DIR/debug/fleetd`; next to the `fleet` binary under test.
 
-#![cfg(unix)]
 #![expect(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -44,9 +43,32 @@ mod skill_drift;
 mod steer_agent;
 
 use daemon_guard::ChildGuard;
-use fleet::{Fleet, bench, fleetd_bin, metric};
+use fleet::{Fleet, fleetd_bin};
+#[cfg(unix)]
+use fleet::{bench, metric};
 #[cfg(unix)]
 use steer_agent::install_steering_fixture;
+
+fn canonical_path(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        fleet_core::win_fs::canonicalize(path).unwrap()
+    }
+    #[cfg(not(windows))]
+    {
+        path.canonicalize().unwrap()
+    }
+}
+
+fn hidden_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut cmd = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd
+}
 
 #[test]
 fn dispatch_repair_cli_has_no_confirmation_bypass() {
@@ -109,14 +131,45 @@ impl Fleet {
 /// A direct fleetd (no spawn.lock) reproduces a daemon migrating after a crash.
 #[test]
 fn start_and_restart_wait_for_a_daemon_opening_its_store_without_spawning_another() {
+    #[cfg(unix)]
     use rustix::fs::{FlockOperation, flock};
+
+    let probe_locked = |path: &Path| -> Option<bool> {
+        #[cfg(unix)]
+        {
+            let file = std::fs::File::open(path).ok()?;
+            match flock(&file, FlockOperation::NonBlockingLockExclusive) {
+                Err(rustix::io::Errno::WOULDBLOCK) => Some(true),
+                Ok(()) => Some(false),
+                Err(error) => panic!("probe lock {}: {error}", path.display()),
+            }
+        }
+        #[cfg(windows)]
+        {
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(path)
+                .ok()?;
+            match file.try_lock() {
+                Err(std::fs::TryLockError::WouldBlock) => Some(true),
+                Ok(()) => Some(false),
+                Err(std::fs::TryLockError::Error(error)) => {
+                    panic!("probe lock {}: {error}", path.display())
+                }
+            }
+        }
+    };
 
     for command in ["start", "restart"] {
         let fleet = Fleet::new();
         let store_lock =
             std::fs::File::create(fleet.home.path().join("fleet.db.open-lock")).unwrap();
+        #[cfg(unix)]
         flock(&store_lock, FlockOperation::LockExclusive).unwrap();
-        let mut daemon = Command::new(fleetd_bin());
+        #[cfg(windows)]
+        store_lock.lock().unwrap();
+        let mut daemon = hidden_command(fleetd_bin());
         daemon
             // Match normal client startup: a daemon outside an agent session
             // leads its own Unix session, so the fixture's CLI can stop it.
@@ -131,17 +184,10 @@ fn start_and_restart_wait_for_a_daemon_opening_its_store_without_spawning_anothe
         let deadline = Instant::now() + Duration::from_secs(300);
         loop {
             if fleet.home.path().join("run/starting.json").exists()
-                && let Ok(file) = std::fs::File::open(fleet.home.path().join("run/fleetd.lock"))
+                && probe_locked(&fleet.home.path().join("run/fleetd.lock")) == Some(true)
+                && fleet.home.path().join("run/starting.json").exists()
             {
-                match flock(&file, FlockOperation::NonBlockingLockExclusive) {
-                    Err(rustix::io::Errno::WOULDBLOCK) => {
-                        if fleet.home.path().join("run/starting.json").exists() {
-                            break;
-                        }
-                    }
-                    Ok(()) => {}
-                    Err(error) => panic!("probe instance lock: {error}"),
-                }
+                break;
             }
             assert!(
                 Instant::now() < deadline,
@@ -153,6 +199,7 @@ fn start_and_restart_wait_for_a_daemon_opening_its_store_without_spawning_anothe
         assert_eq!(status["state"], "starting");
         assert_eq!(status["pid"].as_u64(), Some(u64::from(child.id())));
         assert_eq!(status["running"], false);
+        #[cfg(unix)]
         if command == "restart" {
             use std::os::unix::fs::PermissionsExt as _;
             let marker = fleet.home.path().join("run/starting.json");
@@ -182,10 +229,7 @@ fn start_and_restart_wait_for_a_daemon_opening_its_store_without_spawning_anothe
             if start.try_wait().unwrap().is_some() {
                 break;
             }
-            if let Ok(file) = std::fs::File::open(fleet.home.path().join("run/spawn.lock"))
-                && flock(&file, FlockOperation::NonBlockingLockExclusive)
-                    == Err(rustix::io::Errno::WOULDBLOCK)
-            {
+            if probe_locked(&fleet.home.path().join("run/spawn.lock")) == Some(true) {
                 break;
             }
             assert!(Instant::now() < deadline, "CLI never entered startup");
@@ -365,10 +409,12 @@ impl CanopyStub {
         bearers.len() == 1 && bearers.first().is_some_and(|bearer| bearer == expected)
     }
 
+    #[cfg(unix)]
     fn auth_link_url(&self) -> String {
         synthetic_canopy_web_url(&self.origin)
     }
 
+    #[cfg(unix)]
     fn auth_link_paths(&self) -> Vec<String> {
         self.state
             .auth_link_paths
@@ -573,6 +619,7 @@ fn oauth_stub_reader(stream: TcpStream) -> BufReader<TcpStream> {
     BufReader::new(stream)
 }
 
+#[cfg(unix)]
 #[test]
 fn oauth_stub_reads_blocking_after_accepting_from_a_polling_listener() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -845,7 +892,7 @@ fn collect_login(
 }
 
 fn git(dir: &Path, args: &[&str]) {
-    let status = Command::new("git")
+    let status = hidden_command("git")
         .args(args)
         .current_dir(dir)
         .env("GIT_AUTHOR_NAME", "t")
@@ -906,14 +953,19 @@ fn status_json_starts_the_daemon_and_reports_it() {
 /// process exists here: the damaged file alone is the evidence.
 #[test]
 fn a_damaged_earlier_registry_limits_outside_callers_and_says_how_to_recover() {
-    use std::os::unix::fs::DirBuilderExt as _;
     let fleet = Fleet::new();
     let run = fleet.home.path().join("run");
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&run)
-        .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&run)
+            .unwrap();
+    }
+    #[cfg(windows)]
+    fleet_core::win_fs::create_private_dir(&run).unwrap();
     std::fs::write(run.join("children.json"), b"{not json").unwrap();
 
     let status = fleet.json(&["status"]);
@@ -930,14 +982,20 @@ fn a_damaged_earlier_registry_limits_outside_callers_and_says_how_to_recover() {
         "{text}"
     );
     // The recovery names this home's registry by its resolved path.
-    let registry = run.join("children.json");
-    let remove = format!("(4) only then remove {}", registry.display());
+    let home = run.parent().expect("the home");
+    #[cfg(unix)]
+    let remove = format!(
+        "(4) only then remove {}",
+        run.join("children.json").display()
+    );
+    #[cfg(windows)]
+    let remove = format!("(4) only then remove {}/run/children.json", home.display());
     assert!(text.contains(&remove), "{text}");
     // The restart keeps this home (not the person's default one).
-    let start = format!(
-        "(5) run `fleet --home {} daemon start`",
-        run.parent().expect("the home").display()
-    );
+    #[cfg(unix)]
+    let start = format!("(5) run `fleet --home {} daemon start`", home.display());
+    #[cfg(windows)]
+    let start = format!("(5) run `fleet --home '{}' daemon start`", home.display());
     assert!(text.contains(&start), "{text}");
     assert!(
         text.contains("(2) send SIGTERM once to fleetd's own pid"),
@@ -4126,7 +4184,7 @@ fn delegates_and_tree_show_what_an_agent_delegated() {
         if let Some(m) = direct
             .as_array()
             .and_then(|a| a.first())
-            .filter(|m| m["status"] == "completed")
+            .filter(|m| m["status"] == "completed" && m["notified"] == true)
         {
             let mid_id = m["child"].as_str().unwrap().to_owned();
             let below = fleet.json(&["session", "delegates", &mid_id]);
@@ -4607,7 +4665,6 @@ fn mcp_stdio_serves_the_fleet_tools_and_keeps_stdout_clean() {
 fn mcp_http_prints_the_url_and_a_private_token_file() {
     use std::io::{Read as _, Write as _};
     use std::net::TcpStream;
-    use std::os::unix::fs::PermissionsExt as _;
 
     let fleet = Fleet::new();
     let mut child = fleet
@@ -4630,8 +4687,17 @@ fn mcp_http_prints_the_url_and_a_private_token_file() {
             .join("run")
             .join(format!("mcp-cli-{}.token", child.id()))
     );
-    let mode = std::fs::metadata(&token_file).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode, 0o600);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&token_file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    #[cfg(windows)]
+    {
+        let handle = fleet_core::win_fs::open_file_no_follow(&token_file).unwrap();
+        fleet_core::win_fs::verify_private_handle(&handle, false).unwrap();
+    }
     let token = std::fs::read_to_string(&token_file).unwrap();
 
     let addr = url
@@ -4669,14 +4735,19 @@ fn mcp_http_prints_the_url_and_a_private_token_file() {
     assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
 
     // A terminated server takes its token with it.
-    let term = Command::new("kill")
-        .args(["-TERM", &child.id().to_string()])
-        .status()
-        .unwrap();
-    assert!(term.success());
-    let waited = child.wait().unwrap();
-    assert!(waited.success(), "{waited}");
-    assert!(!token_file.exists(), "the token file is removed on exit");
+    #[cfg(unix)]
+    {
+        let term = Command::new("kill")
+            .args(["-TERM", &child.id().to_string()])
+            .status()
+            .unwrap();
+        assert!(term.success());
+        let waited = child.wait().unwrap();
+        assert!(waited.success(), "{waited}");
+        assert!(!token_file.exists(), "the token file is removed on exit");
+    }
+    #[cfg(windows)]
+    drop(child);
 }
 
 #[test]
@@ -4698,7 +4769,7 @@ fn mcp_help_documents_how_to_register_it() {
 fn existing_worktrees_are_discovered_attached_and_detached() {
     let fleet = Fleet::new();
     let repo = temp_repo();
-    let repo_path = repo.path().canonicalize().unwrap();
+    let repo_path = canonical_path(repo.path());
     let linked = repo_path.with_file_name(format!(
         "{}-linked",
         repo_path.file_name().unwrap().to_string_lossy()
@@ -4815,7 +4886,7 @@ fn existing_worktrees_are_discovered_attached_and_detached() {
 fn worktree_labels_are_set_cleared_listed_and_name_the_worktree() {
     let fleet = Fleet::new();
     let repo = temp_repo();
-    let repo_path = repo.path().canonicalize().unwrap();
+    let repo_path = canonical_path(repo.path());
     let linked = repo_path.with_file_name(format!(
         "{}-labelled",
         repo_path.file_name().unwrap().to_string_lossy()
@@ -4866,7 +4937,7 @@ fn worktree_labels_are_set_cleared_listed_and_name_the_worktree() {
 
     // What the repository says about its worktrees before any label.
     let porcelain = || {
-        let out = std::process::Command::new("git")
+        let out = hidden_command("git")
             .args(["worktree", "list", "--porcelain"])
             .current_dir(&repo_path)
             .output()
@@ -4899,7 +4970,7 @@ fn worktree_labels_are_set_cleared_listed_and_name_the_worktree() {
             std::fs::read_to_string(linked.join(".git")).unwrap()
         )
     );
-    let status = std::process::Command::new("git")
+    let status = hidden_command("git")
         .args(["status", "--porcelain"])
         .current_dir(&linked)
         .output()
@@ -4981,7 +5052,7 @@ fn worktree_labels_are_set_cleared_listed_and_name_the_worktree() {
 fn wt_attach_takes_several_paths_and_reports_each_one() {
     let fleet = Fleet::new();
     let repo = temp_repo();
-    let repo_path = repo.path().canonicalize().unwrap();
+    let repo_path = canonical_path(repo.path());
     let linked = |name: &str| {
         let path = repo_path.with_file_name(format!(
             "{}-{name}",
@@ -5218,12 +5289,16 @@ fn canopy_root() -> TempDir {
         std::fs::write(path, text).unwrap();
     };
     write("skills/skills-lock.json", r#"{"version":2,"skills":{}}"#);
+    #[cfg(windows)]
+    let skill_dir = "skills/custom-app";
+    #[cfg(not(windows))]
+    let skill_dir = "skills/custom:app";
     write(
-        "skills/custom:app/source.json",
+        &format!("{skill_dir}/source.json"),
         r#"{"type":"custom","sourceId":"custom:app","url":""}"#,
     );
     write(
-        "skills/custom:app/notes/SKILL.md",
+        &format!("{skill_dir}/notes/SKILL.md"),
         "---\nname: notes\ndescription: Keeps notes\n---\nBody\n",
     );
     write(
@@ -6053,6 +6128,7 @@ fn project_defaults_seed_new_sessions_unless_overridden() {
     assert!(!missing.status.success());
 }
 
+#[cfg(unix)]
 #[test]
 fn bench_procs_delegation_idle_and_worktrees_smoke() {
     let procs = bench(&[
@@ -6155,9 +6231,9 @@ fn a_project_added_in_the_background_shows_its_state_until_it_is_ready() {
 fn a_project_from_a_url_can_be_seeded_from_a_local_clone() {
     let fleet = Fleet::new();
     let upstream = temp_repo();
-    let url = format!("file://{}", upstream.path().display());
+    let url = fleet_core::file_uri::path_to_literal_uri(upstream.path().to_str().unwrap());
     let seed = tempfile::tempdir().unwrap();
-    let seed_path = seed.path().canonicalize().unwrap();
+    let seed_path = canonical_path(seed.path());
     git(
         seed.path().parent().unwrap(),
         &["clone", "-q", &url, seed_path.to_str().unwrap()],
@@ -6197,7 +6273,7 @@ fn a_project_from_a_url_can_be_seeded_from_a_local_clone() {
 fn a_seed_that_cannot_be_used_is_reported_and_the_url_is_cloned() {
     let fleet = Fleet::new();
     let upstream = temp_repo();
-    let url = format!("file://{}", upstream.path().display());
+    let url = fleet_core::file_uri::path_to_literal_uri(upstream.path().to_str().unwrap());
     // Another repository: its history shares nothing with the URL's.
     let elsewhere = tempfile::tempdir().unwrap();
     git(elsewhere.path(), &["init", "-q", "-b", "main"]);
@@ -7019,7 +7095,7 @@ fn proxy_set_with_a_rejected_key_fails_saves_nothing_and_asks_once() {
 fn project_set_source_keeps_the_project_worktree_and_local_repository() {
     let fleet = Fleet::new_as_person();
     let repo = temp_repo();
-    let local = repo.path().canonicalize().unwrap();
+    let local = canonical_path(repo.path());
     git(&local, &["branch", "old-only"]);
     let remote_dir = tempfile::tempdir().unwrap();
     let remote = remote_dir.path().join("remote.git");
@@ -7033,7 +7109,7 @@ fn project_set_source_keeps_the_project_worktree_and_local_repository() {
             remote.to_str().unwrap(),
         ],
     );
-    let url = format!("file://{}", remote.display());
+    let url = fleet_core::file_uri::path_to_literal_uri(remote.to_str().unwrap());
     git(repo.path(), &["remote", "add", "origin", &url]);
     let added = fleet.json(&[
         "project",
@@ -7089,7 +7165,7 @@ fn project_set_source_keeps_the_project_worktree_and_local_repository() {
         .join(format!("{project_id}.git"));
     let worktree = Path::new(wt["worktree"]["path"].as_str().unwrap());
     let git_value = |dir: &Path, args: &[&str]| {
-        let out = Command::new("git")
+        let out = hidden_command("git")
             .current_dir(dir)
             .args(args)
             .output()
@@ -7112,7 +7188,7 @@ fn project_set_source_keeps_the_project_worktree_and_local_repository() {
     git(fresh.path(), &["add", "README.md"]);
     git(fresh.path(), &["commit", "-qm", "new root"]);
     let fresh_head = git_value(fresh.path(), &["rev-parse", "HEAD"]);
-    let fresh_url = format!("file://{}", fresh.path().display());
+    let fresh_url = fleet_core::file_uri::path_to_literal_uri(fresh.path().to_str().unwrap());
     let args = ["project", "set", "switchable", "--source", &fresh_url];
     let error = fleet.fail(&args);
     assert!(error.contains(
@@ -7308,6 +7384,7 @@ fn a_failed_turn_is_visible_in_transcript_show_and_list_after_the_fact() {
 /// Count a missing process or a zombie with parent PID 1 as exited.
 /// PID 1 reaps the zombie. Do not accept zombies with other parents.
 /// Do not accept a failed `ps` query as proof of exit.
+#[cfg(unix)]
 fn has_exited(pid: rustix::process::Pid) -> bool {
     if rustix::process::test_kill_process(pid).is_err() {
         return true;
@@ -7352,21 +7429,40 @@ fn a_panicking_cli_test_reaps_its_daemon_even_without_discovery() {
     });
     assert!(result.is_err());
     // The spawner's guard reaps the spawner before this check.
-    let spawner_pid = rustix::process::Pid::from_raw(i32::try_from(spawner_pid).unwrap()).unwrap();
-    assert!(rustix::process::test_kill_process(spawner_pid).is_err());
-    // PID 1 adopts the daemon when `fleet status` exits.
-    // A signal-0 check still finds a zombie before PID 1 reaps it.
-    // Wait at most 30 seconds for the daemon to exit.
-    let pid = rustix::process::Pid::from_raw(i32::try_from(pid).unwrap()).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while !has_exited(pid) {
-        assert!(
-            Instant::now() < deadline,
-            "the test daemon {pid:?} still runs 30 s after its home guard ran"
-        );
-        thread::sleep(Duration::from_millis(20));
+    #[cfg(unix)]
+    {
+        let spawner_pid =
+            rustix::process::Pid::from_raw(i32::try_from(spawner_pid).unwrap()).unwrap();
+        assert!(rustix::process::test_kill_process(spawner_pid).is_err());
+        // PID 1 adopts the daemon when `fleet status` exits.
+        // A signal-0 check still finds a zombie before PID 1 reaps it.
+        // Wait at most 30 seconds for the daemon to exit.
+        let pid = rustix::process::Pid::from_raw(i32::try_from(pid).unwrap()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !has_exited(pid) {
+            assert!(
+                Instant::now() < deadline,
+                "the test daemon {pid:?} still runs 30 s after its home guard ran"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
     }
+    #[cfg(windows)]
+    {
+        assert!(!fleet_core::win_fs::process_is_alive(spawner_pid));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while fleet_core::win_fs::process_is_alive(pid) {
+            assert!(
+                Instant::now() < deadline,
+                "the test daemon {pid} still runs 30 s after its home guard ran"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+    #[cfg(unix)]
     assert_eq!(daemon_guard::pids_for_home(&home), Vec::new());
+    #[cfg(windows)]
+    assert_eq!(daemon_guard::pids_for_home(&home), Vec::<u32>::new());
 }
 
 #[test]
@@ -7733,9 +7829,12 @@ fn mcp_oauth_cli_login_paste_status_logout_and_denial() {
 }
 
 #[test]
-#[expect(
-    clippy::assert_is_empty,
-    reason = "opener stderr may contain a sign-in credential; never print it on assertion failure"
+#[cfg_attr(
+    unix,
+    expect(
+        clippy::assert_is_empty,
+        reason = "opener stderr may contain a sign-in credential; never print it on assertion failure"
+    )
 )]
 fn canopy_cli_status_login_open_logout_json_keeps_credentials_out_of_cli() {
     let fleet = Fleet::new();
@@ -8889,6 +8988,7 @@ fn offered_approvals(line: &Value) -> Vec<&Value> {
 
 /// The requests of the `approval_requested` events nested anywhere in
 /// `value`.
+#[cfg(unix)]
 fn approval_requested_events<'a>(value: &'a Value, found: &mut Vec<&'a Value>) {
     match value {
         Value::Object(map) => {

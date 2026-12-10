@@ -20,11 +20,46 @@ use fleet_protocol::{
 };
 use futures::{SinkExt as _, StreamExt as _, stream::FuturesUnordered};
 use serde_json::json;
-use tokio::{
-    net::{UnixListener, UnixStream},
-    task::{JoinHandle, JoinSet},
-};
+#[cfg(unix)]
+use tokio::net::{UnixListener, UnixStream};
+use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::codec::Framed;
+
+#[cfg(unix)]
+type Stream = UnixStream;
+#[cfg(windows)]
+type Stream = tokio::net::windows::named_pipe::NamedPipeServer;
+
+#[cfg(windows)]
+struct TestPipeListener {
+    pipe_name: String,
+    next: tokio::net::windows::named_pipe::NamedPipeServer,
+}
+
+#[cfg(windows)]
+impl TestPipeListener {
+    fn bind() -> (Self, std::path::PathBuf) {
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let pipe_name = format!(r"\\.\pipe\fleet-tier0-test-{}-{id}", std::process::id());
+        let next = tokio::net::windows::named_pipe::ServerOptions::new()
+            .first_pipe_instance(true)
+            .reject_remote_clients(true)
+            .create(&pipe_name)
+            .unwrap();
+        let socket_path = std::path::PathBuf::from(&pipe_name);
+        (Self { pipe_name, next }, socket_path)
+    }
+
+    async fn accept(&mut self) -> std::io::Result<Stream> {
+        self.next.connect().await?;
+        let replacement = tokio::net::windows::named_pipe::ServerOptions::new()
+            .first_pipe_instance(false)
+            .reject_remote_clients(true)
+            .create(&self.pipe_name)?;
+        Ok(std::mem::replace(&mut self.next, replacement))
+    }
+}
 
 const TOKEN: &[u8] = b"tier-zero-fake-daemon-token";
 
@@ -109,14 +144,23 @@ impl Drop for Daemon {
 
 impl Daemon {
     pub(super) fn start(env: &Env, data: Data) -> Self {
+        #[cfg(unix)]
         let dir = tempfile::Builder::new()
             .prefix("fr-")
             .tempdir_in("/tmp")
             .unwrap();
+        #[cfg(not(unix))]
+        let dir = tempfile::Builder::new().prefix("fr-").tempdir().unwrap();
         let paths = Paths::new(dir.path());
         std::fs::create_dir_all(&paths.run_dir).unwrap();
         std::fs::write(&paths.token, TOKEN).unwrap();
-        let listener = UnixListener::bind(&paths.socket).unwrap();
+        #[cfg(unix)]
+        let (listener, socket) = (
+            UnixListener::bind(&paths.socket).unwrap(),
+            paths.socket.clone(),
+        );
+        #[cfg(windows)]
+        let (mut listener, socket) = TestPipeListener::bind();
         std::fs::write(
             &paths.discovery,
             serde_json::to_vec(&Discovery {
@@ -124,7 +168,7 @@ impl Daemon {
                 started_at: Timestamp(0),
                 version: "tier0-fake".into(),
                 protocol: ProtocolRange::CURRENT,
-                socket: paths.socket.clone(),
+                socket,
                 mcp_http: None,
             })
             .unwrap(),
@@ -157,7 +201,10 @@ impl Daemon {
                 loop {
                     tokio::select! {
                         result = listener.accept() => {
+                            #[cfg(unix)]
                             let (stream, _) = result.unwrap();
+                            #[cfg(windows)]
+                            let stream = result.unwrap();
                             connects.fetch_add(1, Ordering::SeqCst);
                             let data = Arc::clone(&data);
                             let active = Arc::clone(&active);
@@ -241,7 +288,7 @@ impl Drop for Active {
     reason = "the fake daemon shares each counter a test reads"
 )]
 async fn serve_daemon(
-    stream: UnixStream,
+    stream: Stream,
     secret: &RemoteSecret,
     data: Arc<Mutex<Data>>,
     active: Arc<AtomicUsize>,
@@ -1499,6 +1546,18 @@ async fn stale_pushes_follow_projects_worktrees_and_top_level_turns_and_coalesce
     let shell = snapshot(&rpc, json!({})).await;
     assert_eq!(shell["worktrees"][0]["isStreaming"], false);
     assert_eq!(shell["worktrees"][0]["awaitingApproval"], false);
+    // Start the burst while the 500 ms push cooldown from the previous stale
+    // push is active so the first event cannot flush ahead of the rest.
+    for _ in 0..20 {
+        daemon.emit(EventBody::WorktreeUpserted(tree.clone())).await;
+    }
+    stale(&mut events).await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(550), events.recv())
+            .await
+            .is_err(),
+        "burst did not coalesce"
+    );
     row.parent = Some(SessionId::new());
     row.id = SessionId::new();
     row.state = SessionState::Running {
@@ -1510,16 +1569,6 @@ async fn stale_pushes_follow_projects_worktrees_and_top_level_turns_and_coalesce
             .await
             .is_err(),
         "a delegated child staled the shell"
-    );
-    for _ in 0..20 {
-        daemon.emit(EventBody::WorktreeUpserted(tree.clone())).await;
-    }
-    stale(&mut events).await;
-    assert!(
-        tokio::time::timeout(Duration::from_millis(550), events.recv())
-            .await
-            .is_err(),
-        "burst did not coalesce"
     );
     daemon
         .emit(EventBody::WorktreeRemoved {

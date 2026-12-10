@@ -38,7 +38,9 @@ pub(crate) fn fleetd_bin() -> PathBuf {
         return PathBuf::from(bin);
     }
     if let Some(dir) = std::env::var_os("CARGO_TARGET_DIR").filter(|v| !v.is_empty()) {
-        let bin = Path::new(&dir).join("debug").join("fleetd");
+        let bin = Path::new(&dir)
+            .join("debug")
+            .join(format!("fleetd{}", std::env::consts::EXE_SUFFIX));
         if bin.is_file() {
             return bin;
         }
@@ -90,7 +92,13 @@ impl Env {
 }
 
 pub(crate) fn git(dir: &Path, args: &[&str]) {
-    let status = Command::new("git")
+    let mut cmd = Command::new("git");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let status = cmd
         .args(args)
         .current_dir(dir)
         .env("GIT_AUTHOR_NAME", "t")

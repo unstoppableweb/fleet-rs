@@ -1731,6 +1731,9 @@ async fn send_without_wait_returns_the_turn_and_interrupt_works() {
 async fn existing_worktrees_are_scanned_and_attached_only_on_request() {
     let env = Env::new();
     let repo = temp_repo();
+    #[cfg(windows)]
+    let repo_path = fleet_core::win_fs::canonicalize(repo.path()).unwrap();
+    #[cfg(not(windows))]
     let repo_path = repo.path().canonicalize().unwrap();
     let linked = |name: &str| {
         let path = repo_path.with_file_name(format!(
@@ -2039,12 +2042,16 @@ async fn canopy_data_is_scanned_and_imported_with_two_tools() {
         std::fs::write(path, text).unwrap();
     };
     write("skills/skills-lock.json", r#"{"version":2,"skills":{}}"#);
+    #[cfg(windows)]
+    let skill_dir = "skills/custom-app";
+    #[cfg(not(windows))]
+    let skill_dir = "skills/custom:app";
     write(
-        "skills/custom:app/source.json",
+        &format!("{skill_dir}/source.json"),
         r#"{"type":"custom","sourceId":"custom:app","url":""}"#,
     );
     write(
-        "skills/custom:app/notes/SKILL.md",
+        &format!("{skill_dir}/notes/SKILL.md"),
         "---\nname: notes\ndescription: Keeps notes\n---\nBody\n",
     );
     write(
@@ -3067,8 +3074,13 @@ async fn a_panicking_mcp_test_reaps_its_daemon_even_without_discovery() {
     .catch_unwind()
     .await;
     assert!(result.is_err());
-    let pid = rustix::process::Pid::from_raw(i32::try_from(pid).unwrap()).unwrap();
-    assert!(rustix::process::test_kill_process(pid).is_err());
+    #[cfg(unix)]
+    {
+        let pid = rustix::process::Pid::from_raw(i32::try_from(pid).unwrap()).unwrap();
+        assert!(rustix::process::test_kill_process(pid).is_err());
+    }
+    #[cfg(windows)]
+    assert!(!fleet_core::win_fs::process_is_alive(pid));
     assert!(common::no_daemons_for_home(&home));
 }
 
