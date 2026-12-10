@@ -1623,6 +1623,8 @@ struct ControlledFake {
     sinks: Mutex<HashMap<SessionId, EventSink>>,
     probe_env: Mutex<Vec<String>>,
     fail_open: Mutex<Option<SessionId>>,
+    refuse_open_launch: Mutex<Option<SessionId>>,
+    stage_timeout: Arc<Mutex<Option<SessionId>>>,
     refuse_open_auth: Mutex<Option<SessionId>>,
     refuse_restore_auth: Mutex<Option<SessionId>>,
     advertise_speed: Mutex<bool>,
@@ -1664,6 +1666,17 @@ impl HarnessDriver for ControlledFake {
             .is_some()
         {
             return Err(HarnessError::Protocol("open failed in test".into()));
+        }
+        if self
+            .refuse_open_launch
+            .lock()
+            .take_if(|child| *child == spec.session)
+            .is_some()
+        {
+            return Err(HarnessError::Launch {
+                program: "fake".into(),
+                message: "open failed in test".into(),
+            });
         }
         if self
             .refuse_open_auth
@@ -1755,6 +1768,7 @@ impl HarnessDriver for ControlledFake {
         {
             Ok(Arc::new(GatedHarness {
                 handle,
+                stage_timeout: Arc::clone(&self.stage_timeout),
                 dispatch,
                 report_steer,
                 interrupt: Arc::clone(&self.interrupt),
@@ -1794,6 +1808,7 @@ struct ReportSteerAttempt {
 #[derive(Debug)]
 struct GatedHarness {
     handle: Arc<dyn HarnessSession>,
+    stage_timeout: Arc<Mutex<Option<SessionId>>>,
     dispatch: Option<tokio::sync::mpsc::UnboundedSender<DispatchAttempt>>,
     report_steer: Option<tokio::sync::mpsc::UnboundedSender<ReportSteerAttempt>>,
     interrupt: InterruptProbe,
@@ -1810,6 +1825,26 @@ struct GatedHarness {
 impl HarnessSession for GatedHarness {
     fn native_ref(&self) -> fleet_core::model::NativeRef {
         self.handle.native_ref()
+    }
+
+    fn confirms_settings(&self) -> bool {
+        *self.stage_timeout.lock() == Some(self.session) || self.handle.confirms_settings()
+    }
+
+    async fn stage_guarded_settings(
+        &self,
+        model: Option<compact_str::CompactString>,
+        effort: Option<compact_str::CompactString>,
+    ) -> Result<(), HarnessError> {
+        if self
+            .stage_timeout
+            .lock()
+            .take_if(|id| *id == self.session)
+            .is_some()
+        {
+            return Err(HarnessError::Timeout("stage model or effort"));
+        }
+        self.handle.stage_guarded_settings(model, effort).await
     }
 
     fn preflight_turn(&self, input: &TurnInput) -> Result<(), HarnessError> {
@@ -8208,7 +8243,6 @@ async fn assert_writer_acceptance_order(acceptance_first: bool) {
             assert!(accepted_test_report(store, report).await.is_none());
             inner.launch(vec![GrantedJob {
                 job: Job::Resume(Box::new(ResumeJob {
-                    requeued: None,
                     retry: None,
                     restart: None,
                     child,
@@ -14813,40 +14847,41 @@ async fn reopening_a_parked_delegate_without_input_keeps_its_due_retry() {
     assert_retry_wait(&rig, parent, child).await;
     rig.kernel.sessions.park(child).await.unwrap();
     assert_eq!(rig.state(child).await, SessionState::Parked);
-    let inner = rig.inner();
-    let mut reopen = inner
-        .begin_reopened_owner(child, retry_owner(&rig, child).await)
-        .await
-        .unwrap();
+    let kernel = Arc::clone(&rig.kernel);
+    let (opening, release_open) = kernel.sessions.reopen_opened_pause().arm(child);
+    let reopen = tokio::spawn(async move {
+        kernel
+            .sessions
+            .resume(&RequestCtx::internal(), child, StopScope::Session)
+            .await
+    });
+    tokio::time::timeout(WAIT, opening).await.unwrap().unwrap();
+    assert!(rig.kernel.sessions.has_slot(child));
+    assert!(!rig.kernel.sessions.is_live(child));
+    let (sending, send) = rig.inner().gates.resume_sending.arm(child);
+    let (mut finished, release_finished) = rig.inner().gates.resume_finished.arm(child);
     advance_retry_step(1, child).await;
-    let queued = wait_for("one retry is queued", || async {
-        let state = inner.state.lock();
-        let retry = state.runs[&child].retry_wait.as_ref().unwrap();
-        if retry.cancel.is_cancelled() {
-            Some(false)
-        } else if state.queued_retry(parent, child).is_some()
-            && state.runs[&child].reservation.is_none()
-        {
-            Some(true)
-        } else {
-            None
-        }
-    })
-    .await;
-    assert!(queued);
-    assert!(retry_owner(&rig, child).await.reopening);
+    tokio::time::timeout(WAIT, sending).await.unwrap().unwrap();
+    send.send(()).unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), &mut finished)
+            .await
+            .is_err()
+    );
     assert!(attempts.try_recv().is_err());
-    rig.kernel
-        .deps
-        .store
-        .write(reopen.finish_row())
+    release_open.send(()).unwrap();
+    tokio::time::timeout(WAIT, reopen)
         .await
+        .unwrap()
+        .unwrap()
         .unwrap();
-    reopen.finished();
+    assert!(rig.kernel.sessions.is_live(child));
     let retry = retry_dispatch(&mut attempts).await;
     assert_eq!(retry.session, child);
     assert_retry_input(&retry);
     retry.reply.send(Ok(())).unwrap();
+    tokio::time::timeout(WAIT, finished).await.unwrap().unwrap();
+    release_finished.send(()).unwrap();
     rig.turn_ended(child, retry.turn).await;
     assert_retry_report(
         &rig,
@@ -15116,41 +15151,48 @@ async fn queued_send_replaces_its_delegate_retry() {
     rig.kernel.shutdown().await;
 }
 
-async fn retry_delegate_with_preflight(
-    rig: &Rig,
-    parent: SessionId,
-    attempts: &mut tokio::sync::mpsc::UnboundedReceiver<DispatchAttempt>,
-) -> SessionId {
-    let (out, (child, turn)) = tokio::join!(
-        rig.tool(
-            parent,
-            "fleet_delegate",
-            json!({"agent": "fake:chunks=1,dispatch_gate=1,preflight_compact=1", "prompt": "!fail-retry 503"}),
-        ),
-        async {
-            let attempt = retry_dispatch(attempts).await;
-            attempt.reply.send(Ok(())).unwrap();
-            (attempt.session, attempt.turn)
-        },
-    );
-    assert_eq!(out["delegate"], json!(child));
-    rig.turn_ended(child, turn).await;
-    child
+#[tokio::test]
+async fn delegate_preflight_refusal_releases_its_retry_slot() {
+    for managed_stdio in [false, true] {
+        let (rig, mut attempts) = retry_rig(1).await;
+        let parent = rig.root().await;
+        let child = retry_delegate(&rig, parent, &mut attempts, "!fail-retry 503", 0).await;
+        assert_retry_wait(&rig, parent, child).await;
+        rig.kernel.sessions.park(child).await.unwrap();
+        if managed_stdio {
+            rig.kernel
+                .sessions
+                .mark_managed_stdio_exit_unconfirmed(child);
+        } else {
+            *rig.probe.refuse_open_launch.lock() = Some(child);
+        }
+        assert_retry_refusal_releases_slot(&rig, parent, child, &mut attempts).await;
+        rig.kernel.shutdown().await;
+    }
 }
 
 #[tokio::test]
-async fn delegate_preflight_refusal_releases_its_retry_slot() {
+async fn delegate_retry_releases_its_slot_when_staging_times_out() {
     let (rig, mut attempts) = retry_rig(1).await;
     let parent = rig.root().await;
-    let child = retry_delegate_with_preflight(&rig, parent, &mut attempts).await;
+    let child = retry_delegate(&rig, parent, &mut attempts, "!fail-retry 503", 0).await;
     assert_retry_wait(&rig, parent, child).await;
+    *rig.probe.stage_timeout.lock() = Some(child);
+    assert_retry_refusal_releases_slot(&rig, parent, child, &mut attempts).await;
+    assert!(rig.probe.stage_timeout.lock().is_none());
+    rig.kernel.shutdown().await;
+}
+
+async fn assert_retry_refusal_releases_slot(
+    rig: &Rig,
+    parent: SessionId,
+    child: SessionId,
+    attempts: &mut tokio::sync::mpsc::UnboundedReceiver<DispatchAttempt>,
+) {
+    let before = retry_owner(rig, child).await;
     let (sending, release) = rig.inner().gates.resume_sending.arm(child);
-    rig.tool(
-        parent,
-        "fleet_delegate_message",
-        json!({"delegate": child, "message": "/compact"}),
-    )
-    .await;
+    let (finished, release_finished) = rig.inner().gates.resume_finished.arm(child);
+    advance_retry_step(1, child).await;
     tokio::time::timeout(WAIT, sending).await.unwrap().unwrap();
     let queued = rig
         .tool(
@@ -15161,6 +15203,11 @@ async fn delegate_preflight_refusal_releases_its_retry_slot() {
         .await;
     assert_eq!(queued["status"], "queued");
     release.send(()).unwrap();
+    tokio::time::timeout(WAIT, finished).await.unwrap().unwrap();
+    release_finished.send(()).unwrap();
+    let restored = retry_owner(rig, child).await;
+    assert!(!restored.slot_held);
+    assert!(restored.wait.is_none() || restored.wait == before.wait);
     let next = tokio::time::timeout(WAIT, attempts.recv())
         .await
         .ok()
@@ -15172,347 +15219,109 @@ async fn delegate_preflight_refusal_releases_its_retry_slot() {
     let next = next.unwrap();
     next.reply.send(Ok(())).unwrap();
     rig.turn_ended(next.session, next.turn).await;
-    wait_for_retry_settlement(&rig, parent, child).await;
-    assert!(!retry_owner(&rig, child).await.slot_held);
+    wait_for_retry_settlement(rig, parent, child).await;
+    assert!(!retry_owner(rig, child).await.slot_held);
+}
+
+#[tokio::test]
+async fn parent_followup_refusal_leaves_the_delegate_retry_wait_intact() {
+    let (rig, mut attempts) = retry_rig(1).await;
+    let parent = rig.root().await;
+    let child = retry_delegate(&rig, parent, &mut attempts, "!fail-retry 503", 0).await;
+    assert_retry_wait(&rig, parent, child).await;
+    let before = retry_owner(&rig, child).await;
+    let refused = rig
+        .kernel
+        .broker
+        .tool_host(parent)
+        .call(
+            ToolCallCtx::default(),
+            "fleet_delegate_message",
+            json!({"delegate": child, "message": "finish the turn"}),
+        )
+        .await;
+    let out: Value = serde_json::from_str(&refused.text).unwrap();
+    assert_eq!(out["error"]["code"], "delegate_retry_wait");
+    assert!(refused.is_error);
+    assert_eq!(out["error"]["retryable"], true);
+    assert_eq!(
+        out["error"]["message"],
+        "This delegate is waiting to retry a failed turn. Fleet did not send your message. You can send it again after the wait ends."
+    );
+    assert_eq!(retry_owner(&rig, child).await, before);
+    let stats = rig.kernel.broker.tree_stats(parent);
+    assert_eq!((stats.running, stats.queued), (0, 0));
+    assert!(attempts.try_recv().is_err());
+    advance_retry_step(1, child).await;
+    let retry = retry_dispatch(&mut attempts).await;
+    assert_eq!(retry.session, child);
+    assert_retry_input(&retry);
+    retry.reply.send(Ok(())).unwrap();
+    rig.turn_ended(child, retry.turn).await;
+    assert!(attempts.try_recv().is_err());
     rig.kernel.shutdown().await;
 }
 
 #[tokio::test]
 async fn undelivered_parent_followup_reports_its_own_failure() {
-    for (temporary, expires) in [(true, false), (false, false), (true, true)] {
-        let (rig, mut attempts) = retry_rig(1).await;
-        let parent = rig.root().await;
-        let child = retry_delegate_with_preflight(&rig, parent, &mut attempts).await;
-        assert_retry_wait(&rig, parent, child).await;
-        let (undo, release) = rig.inner().gates.before_wake_undo.arm(child);
-        if temporary {
-            rig.kernel.sessions.refuse_owned_input_once().arm(child);
-        }
-        let accepted = rig.tool(
-            parent,
-            "fleet_delegate_message",
-            json!({"delegate": child, "message": if temporary { "finish the turn" } else { "/compact" }}),
-        ).await;
-        let id = accepted["followup_id"]
-            .as_str()
-            .unwrap()
-            .parse::<uuid::Uuid>()
-            .unwrap();
-        tokio::time::timeout(WAIT, undo).await.unwrap().unwrap();
-        if expires {
-            advance_retry_time(Duration::from_secs(6)).await;
-        } else if temporary {
-            rig.kernel.sessions.refuse_owned_input_once().arm(child);
-        }
-        release.send(()).unwrap();
-        wait_for_retry_settlement(&rig, parent, child).await;
-        let notice = tokio::time::timeout(WAIT, async {
-            loop {
-                let notice = rig
-                    .kernel
-                    .deps
-                    .store
-                    .read(move |conn| {
-                        Ok(
-                            fleet_store::items::page(conn, parent, &fleet_store::Page::default())?
-                                .rows
-                                .into_iter()
-                                .find_map(|row| {
-                                    if row.item.id.as_uuid() == id
-                                        && let ItemBody::Notice(notice) = row.item.body
-                                    {
-                                        return Some(notice.code);
-                                    }
-                                    None
-                                }),
-                        )
-                    })
-                    .await
-                    .unwrap();
-                if let Some(notice) = notice {
-                    break notice;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .ok();
-        assert_eq!(notice.as_deref(), Some("followup_requires_new_request"));
-        assert!(attempts.try_recv().is_err());
-        assert_eq!(rig.kernel.broker.tree_stats(parent).running, 0);
-        rig.kernel.shutdown().await;
-    }
-}
-
-#[tokio::test]
-async fn parent_followup_survives_a_temporary_refusal() {
     let (rig, mut attempts) = retry_rig(1).await;
     let parent = rig.root().await;
+    let (ending, apply_end) = rig.inner().gates.turn.arm_any();
     let child = retry_delegate(&rig, parent, &mut attempts, "!fail-retry 503", 0).await;
-    assert_retry_wait(&rig, parent, child).await;
-    rig.kernel.sessions.refuse_owned_input_once().arm(child);
-    rig.tool(
-        parent,
-        "fleet_delegate_message",
-        json!({"delegate": child, "message": "finish the turn"}),
-    )
-    .await;
-    let dispatch = tokio::select! {
-        attempt = retry_dispatch(&mut attempts) => Some(attempt),
-        () = wait_for_retry_settlement(&rig, parent, child) => None,
-    };
-    let attempt = dispatch.unwrap();
-    assert_eq!(attempt.session, child);
-    assert_eq!(
-        attempt.input.content.last(),
-        TurnInput::text("finish the turn").content.last()
-    );
-    attempt.reply.send(Ok(())).unwrap();
-    rig.turn_ended(child, attempt.turn).await;
-    assert_retry_report(
-        &rig,
-        parent,
-        child,
-        DelegationStatus::Completed,
-        "completed",
-    )
-    .await;
-    assert!(attempts.try_recv().is_err());
-    rig.kernel.shutdown().await;
-}
-
-async fn refused_parent_followup(
-    rig: &Rig,
-    parent: SessionId,
-    child: SessionId,
-) -> tokio::sync::oneshot::Sender<()> {
-    assert_retry_wait(rig, parent, child).await;
-    let (undo, release) = rig.inner().gates.before_wake_undo.arm(child);
-    rig.kernel.sessions.refuse_owned_input_once().arm(child);
-    rig.tool(
-        parent,
-        "fleet_delegate_message",
-        json!({"delegate": child, "message": "finish the turn"}),
-    )
-    .await;
-    tokio::time::timeout(WAIT, undo).await.unwrap().unwrap();
-    release
-}
-
-#[tokio::test]
-async fn requeued_parent_followup_counts_toward_the_queue_byte_limit() {
-    let prompt = "finish the turn";
-    let (rig, mut attempts) = retry_rig_with_limits(
-        Limits {
-            max_tree_concurrency: 1,
-            max_queued_bytes: prompt.len() as u64,
-            ..quiet()
-        },
-        true,
-    )
-    .await;
-    let parent = rig.root().await;
-    let child = retry_delegate(&rig, parent, &mut attempts, "!fail-retry 503", 0).await;
-    let release = refused_parent_followup(&rig, parent, child).await;
-    let queued = rig
+    tokio::time::timeout(WAIT, ending).await.unwrap().unwrap();
+    let accepted = rig
         .tool(
             parent,
-            "fleet_delegate",
-            json!({"agent": "fake:chunks=1,dispatch_gate=1", "prompt": prompt}),
+            "fleet_delegate_message",
+            json!({"delegate": child, "message": "finish the turn"}),
         )
         .await;
-    assert_eq!(queued["status"], "queued");
-    assert_eq!(rig.inner().state.lock().queued_bytes, prompt.len());
-    release.send(()).unwrap();
-    let next = retry_dispatch(&mut attempts).await;
-    assert_eq!(json!(next.session), queued["delegate"]);
-    assert_eq!(rig.inner().state.lock().queued_bytes, 0);
-    assert_eq!(rig.kernel.broker.tree_stats(parent).queued, 0);
-    next.reply.send(Ok(())).unwrap();
-    rig.turn_ended(next.session, next.turn).await;
-    wait_for_retry_settlement(&rig, parent, child).await;
-    assert!(attempts.try_recv().is_err());
-    rig.kernel.shutdown().await;
-}
-
-#[tokio::test]
-async fn parent_followup_is_delivered_after_the_person_turn() {
-    use super::state::Job;
-
-    let (rig, mut attempts) = retry_rig(1).await;
-    let parent = rig.root().await;
-    let child = retry_delegate(&rig, parent, &mut attempts, "!fail-retry 503", 0).await;
-    let release = refused_parent_followup(&rig, parent, child).await;
-    let send = retry_person_send(&rig, child);
-    wait_for("the send is queued", || async {
-        rig.inner().state.lock().trees[&parent]
-            .queue
-            .iter()
-            .any(|job| matches!(job, Job::Person(_)) && job.owner() == child)
-            .then_some(())
-    })
-    .await;
-    release.send(()).unwrap();
-    let person = retry_dispatch(&mut attempts).await;
-    assert_eq!(person.session, child);
-    assert_eq!(
-        person.input.content.last(),
-        TurnInput::text("!wait").content.last()
-    );
-    person.reply.send(Ok(())).unwrap();
-    assert!(
-        matches!(send.await.unwrap().unwrap(), ResponseBody::TurnStarted { turn } if turn == person.turn)
-    );
-    rig.finish_start_batch(child, person.turn).await;
-    release_retry_holder(&rig, child).await;
-    let followup = tokio::time::timeout(WAIT, attempts.recv())
-        .await
-        .ok()
-        .flatten();
-    assert_eq!(
-        followup
-            .as_ref()
-            .and_then(|attempt| attempt.input.content.last()),
-        TurnInput::text("finish the turn").content.last()
-    );
-    let followup = followup.unwrap();
-    assert_eq!(followup.session, child);
-    followup.reply.send(Ok(())).unwrap();
-    rig.turn_ended(child, followup.turn).await;
-    wait_for("the delegation's terminal result", || async {
-        rig.delegation_settled(parent, child).await.then_some(())
-    })
-    .await;
-    let record = retry_record(&rig, parent, child).await;
-    assert_eq!(record.generation, 2);
-    assert_eq!(record.results.len(), 2);
-    assert_eq!(rig.kernel.broker.tree_stats(parent).running, 0);
-    assert!(attempts.try_recv().is_err());
-    rig.kernel.shutdown().await;
-}
-
-#[tokio::test]
-async fn parent_followup_keeps_its_slot_until_undo_commits() {
-    use fleet_store::broker_delivery::OwnerPhase;
-
-    let (rig, mut attempts) = retry_rig(1).await;
-    let parent = rig.root().await;
-    let child = retry_delegate(&rig, parent, &mut attempts, "!fail-retry 503", 0).await;
-    let release = refused_parent_followup(&rig, parent, child).await;
-    let old = retry_owner(&rig, child).await;
-    assert_eq!(old.phase, OwnerPhase::Reserved);
-    assert!(old.slot_held);
-    assert_eq!(rig.kernel.broker.tree_stats(parent).running, 1);
-    assert!(attempts.try_recv().is_err());
-    release.send(()).unwrap();
-    let dispatch = tokio::select! {
-        attempt = retry_dispatch(&mut attempts) => Some(attempt),
-        () = wait_for_retry_settlement(&rig, parent, child) => None,
-    };
-    assert!(dispatch.is_some());
-    let attempt = dispatch.unwrap();
-    let next = retry_owner(&rig, child).await;
-    assert_ne!(next.key.reservation, old.key.reservation);
-    assert!(next.slot_held);
-    attempt.reply.send(Ok(())).unwrap();
-    rig.turn_ended(child, attempt.turn).await;
-    assert_retry_report(
-        &rig,
-        parent,
-        child,
-        DelegationStatus::Completed,
-        "completed",
-    )
-    .await;
-    rig.kernel.shutdown().await;
-}
-
-#[tokio::test]
-async fn parent_followup_does_not_replay_after_unknown_acceptance() {
-    use fleet_store::broker_delivery::{GenerationState, OwnerPhase};
-
-    let (rig, mut attempts) = retry_rig(1).await;
-    let parent = rig.root().await;
-    let child = retry_delegate(&rig, parent, &mut attempts, "!fail-retry 503", 0).await;
-    let release = refused_parent_followup(&rig, parent, child).await;
-    let old = retry_owner(&rig, child).await;
-    release.send(()).unwrap();
-    let dispatch = tokio::select! {
-        attempt = retry_dispatch(&mut attempts) => Some(attempt),
-        () = wait_for_retry_settlement(&rig, parent, child) => None,
-    };
-    assert!(dispatch.is_some());
-    let attempt = dispatch.unwrap();
-    let submitted = retry_owner(&rig, child).await;
-    assert_ne!(submitted.key.reservation, old.key.reservation);
-    attempt
-        .reply
-        .send(Err(HarnessError::Timeout("dispatch")))
+    let id = accepted["followup_id"]
+        .as_str()
+        .unwrap()
+        .parse::<uuid::Uuid>()
         .unwrap();
-    let unresolved = tokio::time::timeout(WAIT, async {
+    apply_end.send(()).unwrap();
+    let notice = tokio::time::timeout(WAIT, async {
         loop {
-            let owner = retry_owner(&rig, child).await;
-            if owner.phase == OwnerPhase::Unresolved {
-                break owner;
+            let notice = rig
+                .kernel
+                .deps
+                .store
+                .read(move |conn| {
+                    Ok(
+                        fleet_store::items::page(conn, parent, &fleet_store::Page::default())?
+                            .rows
+                            .into_iter()
+                            .find_map(|row| {
+                                if row.item.id.as_uuid() == id
+                                    && let ItemBody::Notice(notice) = row.item.body
+                                {
+                                    return Some(notice.code);
+                                }
+                                None
+                            }),
+                    )
+                })
+                .await
+                .unwrap();
+            if let Some(notice) = notice {
+                break notice;
             }
-            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .unwrap();
-    assert_eq!(unresolved.key.reservation, submitted.key.reservation);
+    .ok();
+    assert_eq!(notice.as_deref(), Some("followup_requires_new_request"));
+    assert!(attempts.try_recv().is_err());
+    assert_retry_wait(&rig, parent, child).await;
     advance_retry_step(1, child).await;
-    drain_broker_events(rig.inner()).await;
-    assert_eq!(retry_owner(&rig, child).await, unresolved);
-    assert_eq!(rig.kernel.broker.tree_stats(parent).running, 1);
-    let run = retry_generation(&rig, parent, child).await;
-    assert_eq!(run.state, GenerationState::Active);
-    assert!(!run.report);
-    assert!(attempts.try_recv().is_err());
-    rig.kernel.shutdown().await;
-}
-
-#[tokio::test]
-async fn parent_followup_requeue_keeps_the_original_deadline() {
-    let (rig, mut attempts) = retry_rig(1).await;
-    let parent = rig.root().await;
-    let child = retry_delegate(&rig, parent, &mut attempts, "!fail-retry 503", 0).await;
-    let release = refused_parent_followup(&rig, parent, child).await;
-    let old = retry_owner(&rig, child).await;
-    let (admitted, dispatch) = rig.inner().gates.resume_sending.arm(child);
-    advance_retry_time(Duration::from_secs(4)).await;
-    release.send(()).unwrap();
-    let fresh = tokio::select! {
-        result = admitted => result.is_ok(),
-        () = wait_for_retry_settlement(&rig, parent, child) => false,
-    };
-    assert!(fresh);
-    let inner = rig.inner();
-    assert_ne!(
-        inner.state.lock().runs[&child]
-            .reservation
-            .as_ref()
-            .map(fleet_store::slot_reservation::SlotReservation::id),
-        old.key.reservation
-    );
-    assert_eq!(rig.kernel.broker.tree_stats(parent).running, 1);
-    advance_retry_time(Duration::from_secs(2)).await;
-    dispatch.send(()).unwrap();
-    let late_dispatch = tokio::select! {
-        attempt = attempts.recv() => attempt,
-        () = wait_for_retry_settlement(&rig, parent, child) => None,
-    };
-    assert!(late_dispatch.is_none());
-    assert_retry_report(
-        &rig,
-        parent,
-        child,
-        DelegationStatus::Failed,
-        "failed (503)",
-    )
-    .await;
-    assert_eq!(rig.kernel.broker.tree_stats(parent).running, 0);
-    assert!(attempts.try_recv().is_err());
+    let retry = retry_dispatch(&mut attempts).await;
+    assert_eq!(retry.session, child);
+    assert_retry_input(&retry);
+    retry.reply.send(Ok(())).unwrap();
+    rig.turn_ended(child, retry.turn).await;
     rig.kernel.shutdown().await;
 }
 
@@ -15983,72 +15792,6 @@ async fn queued_report_wake_takes_precedence_over_a_delegate_retry() {
     }
 }
 
-#[tokio::test]
-async fn held_followup_takes_precedence_over_a_delegate_retry() {
-    use super::state::Job;
-
-    for commit in [true, false] {
-        let (rig, mut attempts) = retry_rig(1).await;
-        let parent = rig.root().await;
-        let child = retry_delegate(&rig, parent, &mut attempts, "!fail-retry 503", 0).await;
-        assert_retry_wait(&rig, parent, child).await;
-        let holder = rig.delegate(parent, "fake:chunks=1,steer=1", "!wait").await;
-        let inner = rig.inner();
-        inner
-            .state
-            .lock()
-            .hold_accepted(child, parent, "finish the turn", None);
-        advance_retry_step(1, child).await;
-        drain_broker_events(inner).await;
-        {
-            let mut state = inner.state.lock();
-            let retry_job_count = state.trees[&parent]
-                .queue
-                .iter()
-                .filter(|job| matches!(job, Job::Resume(_)) && job.owner() == child)
-                .count();
-            assert_eq!(retry_job_count, 0);
-            let (from, input, authority) = state.take_followup(child).unwrap();
-            assert_eq!(input, "finish the turn");
-            state.enqueue_resume(parent, child, from, input, false, authority);
-        }
-        if !commit {
-            refuse_retry_competitor(&rig, child);
-        }
-        release_retry_holder(&rig, holder).await;
-        if commit {
-            let attempt = retry_dispatch(&mut attempts).await;
-            assert_eq!(attempt.session, child);
-            assert_eq!(
-                attempt.input.content.last(),
-                TurnInput::text("finish the turn").content.last()
-            );
-            assert_eq!(rig.kernel.broker.tree_stats(parent).running, 1);
-            attempt.reply.send(Ok(())).unwrap();
-            rig.turn_ended(child, attempt.turn).await;
-            assert_retry_report(
-                &rig,
-                parent,
-                child,
-                DelegationStatus::Completed,
-                "completed",
-            )
-            .await;
-        } else {
-            assert_retry_report(
-                &rig,
-                parent,
-                child,
-                DelegationStatus::Failed,
-                "failed (503)",
-            )
-            .await;
-        }
-        assert!(attempts.try_recv().is_err());
-        assert_eq!(rig.kernel.broker.tree_stats(parent).running, 0);
-        rig.kernel.shutdown().await;
-    }
-}
 #[tokio::test]
 async fn late_recovery_leaves_a_live_delegate_retry_wait() {
     use fleet_store::broker_delivery::{GenerationState, TransportProcess};

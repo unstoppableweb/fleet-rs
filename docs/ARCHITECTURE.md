@@ -9024,6 +9024,10 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     delegate work continues. Reopening the parent does not restore a cancelled
     retry. If the daemon cannot tell whether a competing turn started, it keeps
     that turn's owner and slot.
+    While a delegate waits to retry a failed turn, Fleet refuses new parent
+    follow-ups before queueing them. The parent can send a follow-up again after
+    the wait ends. If an accepted follow-up is still pending when the wait
+    begins, Fleet sends the parent the existing failure notice.
   - *Slots.* A slot is held from admission until the delegate's turn ends.
     Spawns, follow-ups to idle delegates, and the notice turns of delegate
     parents all take one, in the tree's single FIFO queue; the freed slot goes

@@ -195,7 +195,6 @@ pub(crate) struct RestartContinuation {
 
 pub(crate) struct ResumeJob {
     pub(super) retry: Option<RetryWait>,
-    pub(super) requeued: Option<(Option<Uuid>, tokio::time::Instant)>,
     pub(crate) restart: Option<RestartContinuation>,
     pub(crate) child: SessionId,
     /// Who sent it (the follow-up's author).
@@ -1532,10 +1531,6 @@ impl State {
             u64::try_from(held.saturating_sub(replaced).saturating_add(text.len() + 2))
                 .map_or(true, |n| n > caps.budget)
         };
-        let retry_wait = self
-            .runs
-            .get(&child)
-            .and_then(|run| run.retry_wait.as_ref());
         let Some(tree) = self.trees.get_mut(&root) else {
             return Ok(false);
         };
@@ -1570,20 +1565,17 @@ impl State {
             }
             return Ok(true);
         }
-        if let Some(job) = tree.queue.iter_mut().find(|job| {
-            (matches!(job, Job::Wake { .. }) && job.owner() == child)
-                || retry_wait.is_some_and(|retry| job.is_retry_for(child, retry.id))
-        }) {
+        if let Some(job) = tree
+            .queue
+            .iter_mut()
+            .find(|job| matches!(job, Job::Wake { .. }) && job.owner() == child)
+        {
             let replaced = job.bytes();
             if over_budget(replaced) {
                 return Err(Self::budget_error());
             }
-            if let Some(retry) = retry_wait {
-                retry.cancel.cancel();
-            }
             *job = Job::Resume(Box::new(ResumeJob {
                 retry: None,
-                requeued: None,
                 restart: None,
                 child,
                 from,
@@ -1620,7 +1612,6 @@ impl State {
                 root,
                 Job::Resume(Box::new(ResumeJob {
                     retry: None,
-                    requeued: None,
                     child,
                     from,
                     text,
@@ -1666,18 +1657,12 @@ impl State {
             if tree.running >= cap {
                 break;
             }
-            let Some(position) = tree
-                .queue
-                .iter()
-                .position(|job| {
-                    !self.uncharged_turns.contains_key(&job.owner())
-                        && !matches!(job, Job::Resume(job) if job.retry.as_ref().is_some_and(|retry|
+            let Some(position) = tree.queue.iter().position(|job| {
+                !self.uncharged_turns.contains_key(&job.owner())
+                    && !matches!(job, Job::Resume(job) if job.retry.as_ref().is_some_and(|retry|
                             self.runs.get(&job.child).and_then(|run| run.retry_wait.as_ref())
                                 .is_some_and(|wait| wait.id == retry.id && wait.reopening)))
-                        && !matches!(job, Job::Resume(job) if job.requeued.is_some()
-                            && self.runs.get(&job.child).is_some_and(|run| run.reservation.is_some() || run.settlement_pending))
-                })
-            else {
+            }) else {
                 break;
             };
             if let Some(Job::Person(send)) = tree.queue.get(position)
@@ -1754,12 +1739,12 @@ impl State {
                 }
                 Some(run) => match job {
                     Job::Wake { .. } => run.wake_queued = false,
-                    Job::Resume(j) if j.requeued.is_none() => {
+                    Job::Resume(j) => {
                         // Bounded: each queued follow-up was capped when it
                         // was accepted, and the daemon budget covers the sum.
                         self.queued_bytes += run.hold(j.from, &j.text, j.authority);
                     }
-                    Job::Spawn(_) | Job::Resume(_) => {}
+                    Job::Spawn(_) => {}
                     Job::Person(send) => send.refused("reservation_stale"),
                 },
                 None => {}
@@ -1856,25 +1841,6 @@ impl State {
                 Job::Spawn(spawn) if spawn.child == child => Some(&mut spawn.plan),
                 _ => None,
             })
-    }
-
-    pub(super) fn requeued_position(&self, root: SessionId, child: SessionId) -> Option<usize> {
-        self.trees.get(&root)?.queue.iter().position(
-            |job| matches!(job, Job::Resume(job) if job.child == child && job.requeued.is_some()),
-        )
-    }
-
-    pub(super) fn take_requeued(
-        &mut self,
-        root: SessionId,
-        child: SessionId,
-    ) -> Option<Box<ResumeJob>> {
-        let position = self.requeued_position(root, child)?;
-        let Job::Resume(job) = self.trees.get_mut(&root)?.queue.remove(position)? else {
-            unreachable!()
-        };
-        self.queued_bytes = self.queued_bytes.saturating_sub(job.text.len());
-        Some(job)
     }
 
     /// Removes and returns the queued job of `owner`, if any.
@@ -2234,7 +2200,6 @@ mod tests {
 
     fn resume(child: SessionId, text: &str) -> Job {
         Job::Resume(Box::new(ResumeJob {
-            requeued: None,
             retry: None,
             restart: None,
             authority: None,

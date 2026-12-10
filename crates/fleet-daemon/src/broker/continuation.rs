@@ -218,7 +218,7 @@ impl Inner {
     pub(super) async fn claim_continuation(
         &self,
         attempt: ResumeAttempt,
-        expected: Option<(Uuid, Option<&CancellationToken>)>,
+        retry: Option<&super::state::RetryWait>,
     ) -> ServiceResult<Option<WakeClaim>> {
         let child = attempt.key.child;
         let (proof, end, scope) = {
@@ -232,9 +232,9 @@ impl Inner {
             let scope = (run.turn_life, run.rec.root, run.background_epoch);
             (grant.proof(), run.owned_wait, scope)
         };
-        if expected.is_some_and(|(wait, cancel)| {
-            cancel.is_some_and(CancellationToken::is_cancelled)
-                || !end.is_some_and(|end| end.evidence == EndEvidence::Waiting(wait))
+        if retry.is_some_and(|retry| {
+            retry.cancel.is_cancelled()
+                || !end.is_some_and(|end| end.evidence == EndEvidence::Waiting(retry.id))
         }) {
             return Err(stale());
         }

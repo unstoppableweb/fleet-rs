@@ -1466,7 +1466,6 @@ impl Inner {
     ) {
         let ResumeJob {
             retry,
-            requeued,
             child,
             mut from,
             mut text,
@@ -1494,11 +1493,6 @@ impl Inner {
         };
         let undo =
             |st: &mut State| self.launch(self.undo_wake_locked(st, child, attempt.reservation));
-        let expected = retry
-            .as_ref()
-            .map(|retry| (retry.id, Some(&retry.cancel)))
-            .or(requeued.and_then(|(wait, _)| wait.map(|wait| (wait, None))));
-        let rebased = matches!(requeued, Some((None, _)));
         let mut conflicts = 0;
         let mut retry_deadline = None;
         let sent = loop {
@@ -1511,17 +1505,6 @@ impl Inner {
                 if !self.can_send_resume(attempt) {
                     return;
                 }
-            }
-            if let Some((_, deadline)) = requeued
-                && tokio::time::Instant::now() >= deadline
-            {
-                self.report_unsent_followups(authority.as_ref());
-                if rebased {
-                    self.resume_retry_expired(attempt, deadline);
-                } else {
-                    undo(&mut self.state.lock());
-                }
-                return;
             }
             if retry_deadline.is_some_and(|deadline| self.resume_retry_expired(attempt, deadline)) {
                 return;
@@ -1553,7 +1536,7 @@ impl Inner {
                 retry_cancel: retry.as_ref().map(|retry| retry.cancel.clone()),
                 owner: owner.clone(),
                 attempt,
-                deadline: retry_deadline.or(requeued.map(|(_, deadline)| deadline)),
+                deadline: retry_deadline,
                 followups: authority.as_ref().map_or_else(Arc::default, |authority| {
                     Arc::from(authority.followups.as_slice())
                 }),
@@ -1572,18 +1555,13 @@ impl Inner {
                     inner.check_resume_owner(attempt)
                 })
             });
-            let continuation = match self.claim_continuation(attempt, expected).await {
+            let continuation = match self.claim_continuation(attempt, retry.as_ref()).await {
                 Ok(claim) => claim.map(|(wake, ..)| wake),
                 Err(error) if error.not_sent => {
                     if let Some(retry) = &retry {
                         retry.cancel.cancel();
-                    } else if requeued.is_none() {
-                        break Err(error);
                     } else {
-                        self.report_unsent_followups(authority.as_ref());
-                        if rebased {
-                            break Err(error);
-                        }
+                        break Err(error);
                     }
                     undo(&mut self.state.lock());
                     return;
@@ -1627,15 +1605,9 @@ impl Inner {
                 || continuation.as_ref().is_some_and(|wake| {
                     wake.waiting.wait.get_version() == Some(uuid::Version::Custom)
                 });
-            if (retry_wait || rebased) && !e.not_sent {
+            if retry_wait && !e.not_sent {
                 return;
             }
-            if rebased {
-                self.report_unsent_followups(authority.as_ref());
-                break Err(e);
-            }
-            let deadline = retry_deadline
-                .unwrap_or_else(|| tokio::time::Instant::now() + RESUME_REOPEN_BUDGET);
             if let Some(claim) = continuation.as_ref()
                 && let Err(error) = self.restore_continuation(claim, None).await
             {
@@ -1646,34 +1618,7 @@ impl Inner {
                 if let Some(retry) = &retry {
                     retry.cancel.cancel();
                 }
-                let mut st = self.state.lock();
-                let caps = Caps::of(&self.limits());
-                if expected.is_none()
-                    && restart.is_none()
-                    && (e.acp_admission_deferred || e.code == ErrorCode::Conflict)
-                    && let Some(claim) = continuation
-                    && let Some(run) = st.runs.get(&child).filter(|run| attempt.can_send(run))
-                    && !st.queue_full(run.rec.root, caps.queue, false)
-                    && st.bytes_fit(text.len(), caps.budget)
-                {
-                    let root = run.rec.root;
-                    st.push_job(
-                        root,
-                        Job::Resume(Box::new(ResumeJob {
-                            retry: None,
-                            restart: None,
-                            requeued: Some((Some(claim.waiting.wait), deadline)),
-                            child,
-                            from,
-                            text,
-                            authority,
-                        })),
-                        false,
-                    );
-                } else {
-                    self.report_unsent_followups(authority.as_ref());
-                }
-                undo(&mut st);
+                undo(&mut self.state.lock());
                 return;
             }
             if restart.is_none() && e.acp_admission_deferred {

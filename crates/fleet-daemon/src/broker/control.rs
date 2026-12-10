@@ -14,7 +14,7 @@ use fleet_core::{Change, SessionId};
 use fleet_protocol::error::ErrorCode;
 use fleet_protocol::request::StopScope;
 use fleet_store::WriteCmd;
-use fleet_store::broker_delivery::{GenerationId, GenerationState, Write, generation};
+use fleet_store::broker_delivery::{EndEvidence, GenerationId, GenerationState, Write, generation};
 use parking_lot::MutexGuard;
 use serde_json::{Value, json};
 
@@ -235,6 +235,12 @@ impl Inner {
 
         let queued: Result<_, ToolError> = async {
             let (mut st, current) = self.followup_snapshot(child).await?;
+            if let Some(run) = st.runs.get(&child)
+                && let (Some(retry), Some(wait)) = (&run.retry_wait, run.owned_wait)
+                && wait.evidence == EndEvidence::Waiting(retry.id)
+            {
+                return Err(ToolError::new("delegate_retry_wait", "This delegate is waiting to retry a failed turn. Fleet did not send your message. You can send it again after the wait ends.").retryable());
+            }
             let rec = current.as_ref().unwrap_or(&rec);
             if restart.is_some() && st.runs.contains_key(&child) {
                 return Err(ToolError::conflict(
@@ -344,7 +350,6 @@ impl Inner {
                             st.push_job(
                                 rec.root,
                                 Job::Resume(Box::new(ResumeJob {
-                                    requeued: None,
                                     retry: None,
                                     restart: restart.take(),
                                     child,
@@ -401,7 +406,6 @@ impl Inner {
                 st.push_job(
                     rec.root,
                     Job::Resume(Box::new(ResumeJob {
-                        requeued: None,
                         retry: None,
                         restart: restart.take(),
                         child,

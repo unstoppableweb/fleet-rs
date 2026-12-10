@@ -675,8 +675,8 @@ impl SessionManager {
     }
 
     #[cfg(test)]
-    pub(crate) fn refuse_owned_input_once(&self) -> &crate::test_gate::FailOnce {
-        &self.env.refuse_owned_input_once
+    pub(crate) fn mark_managed_stdio_exit_unconfirmed(&self, session: SessionId) {
+        self.env.unconfirmed_managed_stdio.lock().insert(session);
     }
 
     #[cfg(test)]

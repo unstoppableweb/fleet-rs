@@ -602,6 +602,9 @@ impl Inner {
                 run.rec.updated_at = Timestamp::now();
                 inner.persist.upsert(run.rec.clone());
                 st.release_slot(child);
+                if retry_turn && let Some((_, _, authority)) = st.take_followup(child) {
+                    inner.report_unsent_followups(authority.as_ref());
+                }
                 if retry_turn && let Some(ended) = st.ends.get(&child) {
                     let outcome =
                         Outcome::new(ended.status, Some(ended.reason.clone())).silent(ended.silent);
@@ -665,7 +668,6 @@ impl Inner {
                 st.push_job(
                     root,
                     Job::Resume(Box::new(ResumeJob {
-                        requeued: None,
                         retry: Some(retry),
                         child,
                         from: parent,
@@ -1624,7 +1626,7 @@ impl Inner {
         match st.away.get(&generation.parent) {
             Some(Away::Stopped) => st.runs.get(&generation.child).and_then(|run| {
                 (GenerationId::from(&run.rec) == generation
-                    && Self::continues(st, run, status.unwrap_or(DelegationStatus::Completed)))
+                    && Self::continues(run, status.unwrap_or(DelegationStatus::Completed)))
                 .then_some(Hold::ForPerson)
             }),
             Some(Away::Reopening(_)) => Some(Hold::UntilOpen),
@@ -1778,7 +1780,7 @@ impl Inner {
         let mut record = run.rec.clone();
         let now = self.deps.clock.now();
         let parent = record.parent;
-        let continues = Self::continues(st, run, outcome.status);
+        let continues = Self::continues(run, outcome.status);
         // A silent settlement (the parent stopped it) still wakes a parent
         // waiting for its delegates when it was the last: nothing else would
         // ever end that parent's run. Not a tree stop's: that parent is going
@@ -1812,10 +1814,8 @@ impl Inner {
             || (status == DelegationStatus::Stopped && run.resume_after_stop)
     }
 
-    fn continues(st: &State, run: &super::state::Run, status: DelegationStatus) -> bool {
-        (run.queued_followup.is_some() && Self::can_follow(run, status))
-            || (status == DelegationStatus::Completed
-                && st.requeued_position(run.rec.root, run.rec.child).is_some())
+    fn continues(run: &super::state::Run, status: DelegationStatus) -> bool {
+        run.queued_followup.is_some() && Self::can_follow(run, status)
     }
 
     /// Counts active children after applying the exact settlements in this batch.
@@ -1829,7 +1829,7 @@ impl Inner {
             let ends = st.runs.get(&entry.child).is_some_and(|run| {
                 run.rec.parent == parent
                     && run.rec.generation == entry.generation
-                    && !Self::continues(st, run, entry.status)
+                    && !Self::continues(run, entry.status)
             });
             kids.saturating_sub(u32::from(ends))
         })
@@ -1858,16 +1858,7 @@ impl Inner {
         let followup = st
             .take_followup(child)
             .filter(|_| can_follow && !matches!(durability, SettlementState::Quarantined));
-        let requeued = st.take_requeued(root, child).filter(|job| {
-            if status == DelegationStatus::Completed
-                && !matches!(durability, SettlementState::Quarantined)
-            {
-                return true;
-            }
-            self.report_unsent_followups(job.authority.as_ref());
-            false
-        });
-        let continues = followup.is_some() || requeued.is_some();
+        let continues = followup.is_some();
         st.waiting.remove(&child);
         st.release_slot(child);
         st.intents.remove(&child);
@@ -1929,10 +1920,6 @@ impl Inner {
             st.bind_notice_generation(child, generation + 1);
             if let Some((from, text, authority)) = followup {
                 st.enqueue_resume(root, child, from, text, true, authority);
-            }
-            if let Some(mut job) = requeued {
-                job.requeued = job.requeued.map(|(_, deadline)| (None, deadline));
-                st.push_job(root, Job::Resume(job), true);
             }
         } else {
             st.runs.remove(&child);

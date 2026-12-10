@@ -664,6 +664,17 @@ impl Env {
                             ServiceError::not_found(format_args!("session {id}")).not_sent()
                         );
                     }
+                    if let Some(fence) = &plan.dispatch_fence
+                        && fence.retry_cancel.is_some()
+                    {
+                        attempts -= 1;
+                        tokio::select! {
+                            () = request.caller.cancelled() => return Err(self.send_cancelled().not_sent()),
+                            () = self.deps.shutdown.cancelled() => return Err(ServiceError::shutting_down().not_sent()),
+                            () = &mut changed => {}
+                        }
+                        continue;
+                    }
                     // A scheduled send waits for the start to settle, then
                     // checks its predicate against the state it delivers in.
                     let restart_wait = restart_park.is_some().then_some(settling_deadline);
@@ -896,7 +907,8 @@ impl Env {
         let takes = pending
             .filter(|_| plan.hand_off)
             .map_or(&session.harness, |pending| &pending.harness);
-        self.check_harness_launch(takes, origin)?;
+        self.check_harness_launch(takes, origin)
+            .map_err(ServiceError::not_sent)?;
         let (input, undo) = if options.is_some() {
             let caps = self
                 .driver_for(takes.kind)

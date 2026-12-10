@@ -3853,7 +3853,13 @@ impl Actor {
             let _ =
                 tokio::time::timeout(Duration::from_secs(5), self.reconcile_prior_history()).await;
         }
-        let checkpoint = self.begin_model_check().await?;
+        let checkpoint = self
+            .begin_model_check()
+            .await
+            .map_err(|error| match error {
+                CallError::Rejected(error) => CallError::Rejected(error.not_sent()),
+                other => other,
+            })?;
         let model_check_hold = dispatch_hold
             .as_ref()
             .map(super::source_use::SourceHold::retain);

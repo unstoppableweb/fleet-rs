@@ -307,8 +307,6 @@ pub(super) struct Env {
     #[cfg(test)]
     pub(crate) before_owned_input_commit: crate::test_gate::Gate,
     #[cfg(test)]
-    pub(crate) refuse_owned_input_once: crate::test_gate::FailOnce,
-    #[cfg(test)]
     pub(crate) before_first_turn_dispatch: crate::test_gate::Gate,
     #[cfg(test)]
     pub(crate) scheduled_command_queued: crate::test_gate::Gate,
@@ -746,8 +744,6 @@ impl Env {
             scheduled_waiting_for_actor: crate::test_gate::Gate::default(),
             #[cfg(test)]
             before_owned_input_commit: crate::test_gate::Gate::default(),
-            #[cfg(test)]
-            refuse_owned_input_once: crate::test_gate::FailOnce::default(),
             #[cfg(test)]
             before_first_turn_dispatch: crate::test_gate::Gate::default(),
             #[cfg(test)]
