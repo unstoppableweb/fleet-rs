@@ -1514,7 +1514,7 @@ async fn credential_only_session_is_checked() {
             .unwrap();
         stream.write_all(path).await.unwrap();
         let mut io = fixture
-            .authenticate(stream, owner.id, ClientKind::McpStdio)
+            .authenticate(Box::new(stream), owner.id, ClientKind::McpStdio)
             .await;
         let ResponseBody::DaemonStatus(status) =
             call(&mut io, RequestBody::DaemonStatus).await.unwrap()
