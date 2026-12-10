@@ -199,6 +199,7 @@ impl Rig {
 
 fn create_req(cwd: &Path, agent: Option<&str>, prompt: Option<&str>) -> CreateSession {
     CreateSession {
+        labels: fleet_core::session_labels::SessionLabels::default(),
         speed: None,
         mcp_servers: None,
         harness: HarnessRef {
@@ -2595,6 +2596,7 @@ async fn recovery_parks_or_fails_sessions_left_live() {
             model_hold: None,
             model_choice: None,
             handoff: None,
+            labels: fleet_core::session_labels::SessionLabels::default(),
             native_sign_in: None,
             id,
             parent: None,
@@ -2757,6 +2759,84 @@ async fn shutdown_parks_live_sessions_and_stops_drivers() {
     // New work is refused.
     let err = rig.send(idle.id, "late").await.unwrap_err();
     assert_eq!(err.code, ErrorCode::Unavailable);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn session_labels_create_has_one_publication_and_no_retry_write() {
+    let rig = rig(limits(8, 4), FakeConfig::default()).await;
+    let labels = serde_json::json!({"task": "repo#4", "phase": "build"});
+    let mut params = serde_json::to_value(rig.req(None, None)).unwrap();
+    params["labels"] = labels.clone();
+    let body = RequestBody::CreateSession(serde_json::from_value(params).unwrap());
+    let mut ctx = RequestCtx::internal();
+    ctx.meta.idempotency_key = Some("labeled-create".into());
+    let mut sub = rig.subscribe();
+
+    let ResponseBody::Session(created) = rig.kernel.handle(&ctx, body.clone()).await.unwrap()
+    else {
+        panic!("expected a session");
+    };
+    let id = created.id;
+    assert_eq!(serde_json::to_value(&created).unwrap()["labels"], labels);
+    rig.wait_state(id, "idle", |state| *state == SessionState::Idle)
+        .await;
+    let head = rig.kernel.bus().head();
+    let retried = rig.kernel.handle(&ctx, body).await.unwrap();
+    assert!(matches!(retried, ResponseBody::Session(row) if row.id == id));
+    assert_eq!(rig.kernel.bus().head(), head);
+
+    let get = rig
+        .kernel
+        .handle(&ctx, RequestBody::GetSession { id })
+        .await
+        .unwrap();
+    assert!(
+        matches!(get, ResponseBody::Session(row) if serde_json::to_value(&row).unwrap()["labels"] == labels)
+    );
+    let items = rig.items(id).await;
+    assert_eq!(items.len(), 1);
+    let item = &items[0];
+    let body = serde_json::to_value(&item.body).unwrap();
+    assert_eq!(body["type"], "session_labels");
+    assert_eq!(body["labels"], labels);
+    assert_eq!(body["at"], created.created_at.as_millis());
+    assert_eq!(item.order, Some(2));
+    assert!(item.created_at.is_some());
+
+    let mut label_items = 0;
+    let mut starting_rows = 0;
+    loop {
+        let Some(Delivery::Event(entry)) = tokio::time::timeout(WAIT, sub.next()).await.unwrap()
+        else {
+            panic!("expected a journal event");
+        };
+        match entry.body.as_ref() {
+            EventBody::Session { event, .. } if event.session == id => {
+                if let EventKind::ItemUpserted { item: sent } = &event.kind
+                    && sent.body == item.body
+                {
+                    assert_eq!(sent.id, item.id);
+                    assert_eq!(sent.order, item.order);
+                    label_items += 1;
+                }
+            }
+            EventBody::SessionUpserted(row)
+                if row.id == id && row.state == SessionState::Starting =>
+            {
+                assert_eq!(label_items, 1, "the label item precedes the row event");
+                assert_eq!(serde_json::to_value(row).unwrap()["labels"], labels);
+                starting_rows += 1;
+            }
+            _ => {}
+        }
+        if entry.cursor == head {
+            break;
+        }
+    }
+    assert_eq!((label_items, starting_rows), (1, 1));
+
+    let empty = rig.create(None, None).await;
+    assert_eq!(rig.items(empty.id).await.len(), 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -7482,7 +7562,7 @@ async fn model_choice_lifecycle_reaffirm_parks_only_the_checked_generation() {
     let request = || RequestBody::ReaffirmModelChoice { id, revision };
     // A reaffirmation parks only the session generation it checked.
     let (reached, release) = sessions.close_pauses().observed.arm(id);
-    let reaffirm = rig.kernel.handle(&ctx, request());
+    let reaffirm = Box::pin(rig.kernel.handle(&ctx, request()));
     let replace = async {
         reached.await.unwrap();
         rig.kernel.handle(&ctx, request()).await.unwrap();

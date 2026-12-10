@@ -705,6 +705,7 @@ async fn exercise_harness(
         .create(
             &RequestCtx::internal(),
             CreateSession {
+                labels: fleet_core::session_labels::SessionLabels::default(),
                 speed: None,
                 mcp_servers: Some(vec![MCP_NAME.into()]),
                 harness,

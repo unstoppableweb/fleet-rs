@@ -114,6 +114,7 @@ impl ConnectOptions {
                 feature::SESSION_LIFECYCLE.into(),
                 feature::SESSION_ACCOUNTS.into(),
                 feature::SESSION_HANDOFF.into(),
+                feature::SESSION_LABELS.into(),
                 feature::WORKTREE_PULL_REQUEST.into(),
                 feature::SCHEDULED_SENDS.into(),
                 feature::WORKTREE_GROUPS.into(),

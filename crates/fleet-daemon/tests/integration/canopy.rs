@@ -4886,6 +4886,7 @@ async fn canopy_turn_signal_fake_sessions_send_only_published_human_turns_includ
         .subscribe(SubscriptionFilter::default(), None)
         .unwrap();
     let request = CreateSession {
+        labels: fleet_core::session_labels::SessionLabels::default(),
         harness: HarnessRef::new(HarnessKind::Fake),
         worktree: None,
         cwd: Some(temp.path().to_owned()),
@@ -5281,6 +5282,7 @@ async fn canopy_ingest_composed_turns_redact_content_and_branch_metadata() {
         .create(
             &RequestCtx::internal(),
             CreateSession {
+                labels: fleet_core::session_labels::SessionLabels::default(),
                 harness: HarnessRef::new(HarnessKind::Fake),
                 worktree: Some(worktree.id),
                 cwd: None,
@@ -5463,6 +5465,7 @@ async fn canopy_ingest_counts_a_broker_accepted_queued_child_in_its_parent_turn(
         .create(
             &RequestCtx::internal(),
             CreateSession {
+                labels: fleet_core::session_labels::SessionLabels::default(),
                 harness: HarnessRef::new(HarnessKind::Fake),
                 worktree: None,
                 cwd: Some(temp.path().to_owned()),

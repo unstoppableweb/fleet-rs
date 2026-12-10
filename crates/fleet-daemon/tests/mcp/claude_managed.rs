@@ -126,6 +126,7 @@ impl Rig {
             .create(
                 &RequestCtx::internal(),
                 CreateSession {
+                    labels: fleet_core::session_labels::SessionLabels::default(),
                     harness: HarnessRef::new(HarnessKind::Claude),
                     cwd: Some(cwd.clone()),
                     mcp_servers: Some(names.iter().map(|name| (*name).into()).collect()),

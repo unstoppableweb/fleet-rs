@@ -1437,6 +1437,7 @@ async fn open_session_inner(
             reply,
             ancestor: false,
             tree_stop: None,
+            guard: None,
         });
         if is_fork {
             let _ = tokio::time::timeout(Duration::from_secs(30), close).await;
@@ -1683,6 +1684,9 @@ async fn publish_starting(
         emitter.emit(EventKind::ItemUpserted {
             item: fleet_core::event::Item::session_created(session.id, session.created_at),
         });
+        if let Some(item) = fleet_core::event::Item::session_labels_on_create(session) {
+            emitter.emit(EventKind::ItemUpserted { item });
+        }
     }
     emitter
         .state(
@@ -1768,6 +1772,7 @@ mod origin_tests {
                 .create(
                     &RequestCtx::internal(),
                     CreateSession {
+                        labels: fleet_core::session_labels::SessionLabels::default(),
                         harness: HarnessRef::new(HarnessKind::Fake),
                         cwd: Some(home.path().to_path_buf()),
                         worktree: None,

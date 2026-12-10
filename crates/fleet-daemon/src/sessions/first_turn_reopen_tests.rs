@@ -57,6 +57,7 @@ impl Rig {
             .create(
                 &RequestCtx::internal(),
                 CreateSession {
+                    labels: fleet_core::session_labels::SessionLabels::default(),
                     harness: HarnessRef {
                         kind: HarnessKind::Fake,
                         agent: None,

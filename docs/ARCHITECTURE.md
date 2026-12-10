@@ -264,6 +264,15 @@ daemon restart without a persisted counter or deleted-child records.
   fleet-owned worktree a session started by directory (no `worktree_id`) was
   admitted under, recorded so a resume or fork can tell a checkout reused by
   a later task apart (section 6, "Worktree reuse").
+  The session row JSON stores `labels`. A missing map reads as empty. Session
+  JSON always includes the map. Create accepts the keys `task`, `role`, `phase`,
+  and `group`. Each value has 1 to 128 characters from `[A-Za-z0-9._:/#-]`.
+  The map has at most four keys and 512 value bytes.
+  Create stores a nonempty map with one timed `session_labels` item in the same
+  transaction. The daemon publishes the item and the session row. Empty creates
+  and retries of the same request do not add a label item. A client requires
+  `session.labels` to send a nonempty map. A client without this feature reads
+  each label item as a system message with the same ID and position.
   `last_active_at` moves with every state change and, during a running turn,
   with anything the harness reports (items, deltas, usage, notices), stamped
   at most once a second in memory only (no store write or row event; the
@@ -1385,7 +1394,7 @@ daemon restart without a persisted counter or deleted-child records.
     | Reservation write failed | The scheduler could not confirm the initial `sending` write. Leave the record queued and retry the reservation, without handing anything to an actor. | `pending` with no turn ID while queued for retry. |
     | Delivered | The harness accepted the turn or steer, even if recording the owned `Sent` verdict failed. On restart, a durable native end for the exact reserved session and turn also proves delivery. Commit the accepted turn row and receipt together. | `sent` with the accepted turn ID. |
     | Rejected before dispatch | A guard, predicate, attachment, capacity, reopen preflight, or first owned `Submit` claim refuses before submission; the actor never reads a queued command for a non-restartable close; an adapter cannot reserve a queue slot or exits before an acknowledgement required for native submission; the reopened harness exits before its first turn; or the harness proves refusal, including two refused attempts with claimed reports. | `failed` with the refusal code and message. |
-    | Restartable before dispatch | Settling the settings requires a new harness. Park, resume with those settings, and deliver the same scheduled turn. If `if_state` forbids that path, refuse before dispatch. | `sending` while reopening, then the actual delivery outcome. |
+    | Restartable before dispatch | Park the idle harness and resume with the new settings. Keep the same scheduled turn ID and the idle predicate for this park. | `sending` while reopening, then the actual delivery outcome. |
     | Idle or handoff park wins before dispatch | A park closes the actor's mailbox or leaves a queued start unread. Re-resolve after it closes, resume, and deliver with the same scheduled turn ID. Check `if_state` against the resolved state. | `sending` while resolving or resuming, then the actual delivery outcome; the park itself is not a failure. |
     | Actor closes before enqueue | The mailbox refuses the start command before it was queued. A known idle or handoff park uses the restartable park row, even once the mailbox has closed. A shutdown cancellation uses the shutdown row. | `failed` with the closing reason only for other closes. |
     | Unknown delivery | Dispatch may have happened and no definite verdict survives, including an interrupted `sending` record without acceptance evidence. Never replay. | `outcome_unknown`; check the session before scheduling a replacement. |
@@ -1432,7 +1441,8 @@ daemon restart without a persisted counter or deleted-child records.
     itself (`TurnPlan.wait_until`, `SCHEDULED_RACE_WAIT`, 10 s: on
     `slot_changed` while `Opening`, polling a busy actor every 250 ms; for a
     scheduled send the actor answers `Busy` before it checks `if_state`), so
-    `if_state` is always checked against the state it delivers in. A send
+    the daemon checks `if_state` against the state at delivery. A restart for
+    pending settings preserves the matched idle state across its own park. A send
     that does not steer and still meets `Busy` when that wait ends, or that
     the harness refuses as busy before it takes the input
     (`RetryAfterUnsentEnd`), gets `UnsentCause::Busy` and goes back to `pending` behind a 5 s look, if a
@@ -3460,6 +3470,9 @@ that harness is gone or at its usage limit and costs no model call.
   The live actor checks `if_state` and selects start versus steer before copying
   attachments or claiming broker notices. A cold session does the same under its
   exclusive index claim, before reopening. Accepted pending turns count as running.
+  If a send parks an idle session to apply new plugins or settings, its cold
+  retry checks the original idle state while that park is still current.
+  A separate park does not preserve the idle state.
   `StateMismatch` (`state_mismatch`) carries optional `actual_state` on `ProtoError`
   and has no delivery side effects. `running`/`awaiting_approval` predicates require
   `steer: true`. A steer returns the existing `TurnStarted { turn }` shape with
@@ -3474,8 +3487,8 @@ that harness is gone or at its usage limit and costs no model call.
   unsupported steering still has `steer_mid_turn` and CLI exit 5.
   MCP steer-and-wait snapshots blocking approvals on the returned turn before
   waiting for new events, so an existing approval returns promptly.
-  Conditional sends needing a settings/plugin reopen return `Conflict` rather
-  than parking themselves and changing the state being tested.
+  For a settings or plugin restart, a conditional send parks and resumes the
+  session and keeps the `idle` match only across its own park.
 - Scheduled sends (`feature::SCHEDULED_SENDS`, `scheduled_sends`):
   `schedule_send { session, input, options?, due_at }`,
   `list_scheduled_sends { session?, states?, page }` (soonest due first, keyset
@@ -5881,7 +5894,7 @@ locally ended predecessors. A local transcript end does not resolve identity.
   Replay only when independent evidence binds that ID. Apply proof and cleanup
   to that Fleet turn alone, without a second transcript end.
 - **History.** Keep up to eight unassigned native IDs per thread, with at
-  most 256 bytes per ID. Keep only the completion status, not the error text.
+  most 256 bytes per ID. Keep the completion status and fixed-size failure metadata, not error text.
   Evict the oldest unassigned entry when the buffer fills and report the
   retention limit. Keep the last eight ended native IDs, oldest first. A live
   or unresolved reservation keeps its identified native ID separately. Recheck retained
@@ -5905,7 +5918,7 @@ rules. Leave ambiguous evidence unassigned.
 | --- | --- | --- |
 | Active turn and unresolved predecessor records | The handle reserves one active turn. The engine tracks unconfirmed prompt owners by Fleet ID. Keep eight unresolved prompt owners total, including the active prompt. Refuse a new prompt before submission if no record is free. | A local end moves the same owner to predecessor state. A matching reply or echo binds that owner only. Its matching completion, definite start refusal, confirmed unload, or confirmed reap retires it. No deadline retires unresolved ownership. |
 | Pending `turn/start` entry and reply waiter | Submission registers one wire entry for the Fleet owner before the request can produce evidence. The actor takes that same registration; it does not create a second one. At most one waiter per unresolved prompt owner. | Reply, redundant binding evidence for an ended owner, matched completion, or teardown removes the entry and waiter together. The normal RPC deadline is at most 25 s from submission. Allow at most 2 s more for a late reply, also bounded by the archive drain. Final expiry removes both the wire entry and waiter, not unresolved ownership. Pickup discards a registration already released, including one released by an early echo. |
-| Unassigned starts, items and completions | The engine stages frames by thread and native ID, in arrival order: eight IDs, 256 bytes per ID, and at most 32 item or delta frames and 64 KiB of frame data total. Keep one completion status per ID and no error text. | Replay only after independent binding and only up to the first retained completion. An ended owner can consume a matching completion but not transcript items. Recheck a retained start for System ownership once no prompt can own it; adopt only if no completion is retained for it. Warn when dropping unassigned data at the limit; evict the oldest unassigned data first. Never evict an identified live owner. Drop the staging buffer at teardown. |
+| Unassigned starts, items and completions | The engine stages frames by thread and native ID, in arrival order: eight IDs, 256 bytes per ID, and at most 32 item or delta frames and 64 KiB of frame data total. Keep one completion per ID with status and fixed-size failure metadata, but no error text. | Replay only after independent binding and only up to the first retained completion. An ended owner can consume a matching completion but not transcript items. Recheck a retained start for System ownership once no prompt can own it; adopt only if no completion is retained for it. Warn when dropping unassigned data at the limit; evict the oldest unassigned data first. Never evict an identified live owner. Drop the staging buffer at teardown. |
 | Item owners and deltas | An accepted item frame with a proven native turn ID registers its item ID for that Fleet owner. Keep up to 256 IDs, at most 256 bytes each. | Stage native-tagged deltas with the other frames for an unbound owner. Route a frame without a native turn ID only through the proven owner map and only while that owner is active. Drop unknown or retired item IDs; never assign a delta to the current turn by default. Clear the owner's map at its end. |
 | Ended native ID history | The engine keeps eight ended native IDs, oldest first. Unresolved ownership lives in the reservation records, not in this history. | A local end records an identified ID, not proof. A matching completion resolves its owner. Completed IDs suppress replays while retained. Eviction discards history only; an unknown ID cannot bind by absence from history. Teardown drops the history. |
 | Unsolicited System turn | The engine adopts an in-progress start from the uninterrupted live stream of a new thread only while it has observed the stream from creation without losing or evicting identity evidence and no reservation can own that start. A history miss alone is not evidence of a fresh start. | Keep at most one unresolved System owner, active or locally ended, with its exact native ID, apart from the prompt records. Do not adopt another System owner while it is unresolved. A matching completion, confirmed unload, or confirmed reap retires it. No deadline or history eviction retires it. |
@@ -10151,8 +10164,10 @@ compatible selection, not just whether it selected any plugin.
 Pins and GC: a session's `PluginLease` pins the effective roots it uses
 (`session:<id>:<n>`), re-pins on a change (new roots first) and releases them,
 and removes its link farm, when its harness is gone (`Admitted::attach`).
-`PluginService::start_gc` collects unpinned roots older than
-`[daemon.plugins] gc_min_age` (1 h) every `gc_interval` (10 min). Never write
+`PluginService::start_gc` checks roots every `gc_interval` (10 min by default).
+Fleet keeps a root with no pins until its modification time is at least 24 hours old by default.
+The `[daemon.plugins] gc_min_age` setting controls this minimum age.
+A path in a prompt does not pin the root. Never write
 to `~/.claude` or `~/.codex`.
 
 ### Importing from another tool (`fleet-import`, `fleet-daemon::import`)

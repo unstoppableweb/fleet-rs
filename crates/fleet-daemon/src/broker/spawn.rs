@@ -1414,6 +1414,7 @@ impl Inner {
             }
         };
         let req = CreateSession {
+            labels: fleet_core::session_labels::SessionLabels::default(),
             mcp_servers: None,
             harness: plan.harness.clone(),
             worktree,

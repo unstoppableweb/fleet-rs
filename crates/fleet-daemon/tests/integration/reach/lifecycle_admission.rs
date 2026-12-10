@@ -681,6 +681,181 @@ async fn direct_entry_keeps_original_process() {
 }
 
 #[tokio::test]
+async fn restart_park_does_not_adopt_an_independent_park() {
+    use fleet_core::event::Provenance;
+    use fleet_protocol::{SessionStateKind, request::SendOptions};
+
+    let fixture = Fixture::new().await;
+    let sessions = &fixture.rig.kernel.sessions;
+    let ctx = RequestCtx::internal();
+    let mut outcomes = Vec::new();
+    for passive in [false, true] {
+        let target = fixture.acp(PermissionMode::Ask).await.id;
+        pending_restart(&fixture, target).await;
+        let (observed, proceed) = sessions.close_pauses().observed.arm(target);
+        let sending = async {
+            let input = TurnInput::text("do not resume this session");
+            if passive {
+                sessions
+                    .send_turn_as_guarded(
+                        &ctx,
+                        target,
+                        input,
+                        Provenance::Agent {
+                            from: SessionId::new(),
+                        },
+                        None,
+                    )
+                    .await
+            } else {
+                sessions
+                    .send_turn_with_options(
+                        &ctx,
+                        target,
+                        input,
+                        SendOptions {
+                            if_state: Some(vec![SessionStateKind::Idle]),
+                            steer: false,
+                        },
+                        None,
+                    )
+                    .await
+            }
+        };
+        tokio::pin!(sending);
+        tokio::select! {
+            result = &mut sending => panic!("send finished before the park: {result:?}"),
+            result = tokio::time::timeout(WAIT, observed) => result.unwrap().unwrap(),
+        }
+        fixture.probe.gate_acp.store(true, SeqCst);
+        let parking = tokio::spawn({
+            let kernel = Arc::clone(&fixture.rig.kernel);
+            async move { kernel.sessions.park(target).await }
+        });
+        tokio::time::timeout(WAIT, fixture.probe.close_gate.entered.notified())
+            .await
+            .unwrap();
+        proceed.send(()).unwrap();
+        assert!(futures::poll!(sending.as_mut()).is_pending());
+        fixture.probe.gate_acp.store(false, SeqCst);
+        fixture.probe.close_gate.release.notify_one();
+        tokio::time::timeout(WAIT, parking)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let sent = tokio::time::timeout(WAIT, sending).await.unwrap();
+        let state = sessions.get(target).await.unwrap().state;
+        outcomes.push((sent, state));
+    }
+    let [(conditional, conditional_state), (passive, passive_state)] = outcomes.as_slice() else {
+        panic!("two sends must finish");
+    };
+    assert!(
+        matches!(conditional, Err(error) if error.code == ErrorCode::StateMismatch),
+        "{outcomes:?}"
+    );
+    assert!(
+        matches!(passive, Err(error) if error.message.contains("waits for its person's next turn")),
+        "{outcomes:?}"
+    );
+    assert_eq!(*conditional_state, SessionState::Parked);
+    assert_eq!(*passive_state, SessionState::Parked);
+
+    let target = fixture.acp(PermissionMode::Ask).await.id;
+    pending_restart(&fixture, target).await;
+    let (released, finish) = sessions.slot_released_pause().arm(target);
+    let edit = async {
+        released.await.unwrap();
+        sessions
+            .update_settings(target, Change::Keep, Change::Set("high".into()), None, None)
+            .await
+            .unwrap();
+        finish.send(()).unwrap();
+    };
+    let send = sessions.send_turn_with_options(
+        &ctx,
+        target,
+        TurnInput::text("resume despite the cold edit"),
+        SendOptions {
+            if_state: Some(vec![SessionStateKind::Idle]),
+            steer: false,
+        },
+        None,
+    );
+    let (sent, ()) = Box::pin(tokio::time::timeout(WAIT, async {
+        tokio::join!(send, edit)
+    }))
+    .await
+    .unwrap();
+    assert!(sent.is_ok(), "{sent:?}");
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn restart_park_checks_reach_at_the_receiver() {
+    use fleet_protocol::request::{SendOptions, SendTurnIfBusy};
+
+    let fixture = Fixture::new().await;
+    let sender = fixture.rig.session(PermissionMode::FullAccess).await;
+    let mut agent = fixture.agent(&sender).await;
+    let target = fixture.acp(PermissionMode::FullAccess).await.id;
+    pending_restart(&fixture, target).await;
+    let sessions = &fixture.rig.kernel.sessions;
+    let (observed, proceed) = sessions.close_pauses().observed.arm(target);
+    send(
+        &mut agent.io,
+        RequestBody::SendTurn {
+            session: target,
+            input: TurnInput::text("do not park or dispatch"),
+            options: SendOptions::default(),
+            if_busy: SendTurnIfBusy::Queue,
+            source_label: None,
+        },
+    )
+    .await;
+    tokio::time::timeout(WAIT, observed).await.unwrap().unwrap();
+    fixture
+        .rig
+        .kernel
+        .deps
+        .credentials
+        .lower_floor(agent.identity, PermissionMode::Ask);
+    proceed.send(()).unwrap();
+
+    assert_refusal(
+        result(&mut agent.io).await.unwrap_err(),
+        target,
+        "ask",
+        "full_access",
+    );
+    assert_eq!(fixture.probe.closes.load(SeqCst), 0);
+    assert_eq!(
+        sessions.get(target).await.unwrap().state,
+        SessionState::Idle
+    );
+    fixture.finish().await;
+}
+
+async fn pending_restart(fixture: &Fixture, target: SessionId) {
+    let sessions = &fixture.rig.kernel.sessions;
+    sessions
+        .update_settings(
+            target,
+            Change::Set("fake-deep".into()),
+            Change::Keep,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        sessions.get(target).await.unwrap().state,
+        SessionState::Idle
+    );
+}
+
+#[tokio::test]
 async fn direct_close_keeps_main_order() {
     let fixture = Fixture::new().await;
     let higher = fixture.rig.session(PermissionMode::FullAccess).await;

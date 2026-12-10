@@ -186,6 +186,7 @@ async fn serve_inner(shared: Arc<Shared>, stream: UnixStream, id: u64, _guard: C
             labels: super::writer::account_labels_allowed(&accepted.hello, true)
                 .then(|| Arc::clone(&shared.kernel.deps.endpoints)),
             handoff: accepted.hello.understands(feature::SESSION_HANDOFF),
+            session_labels: accepted.hello.understands(feature::SESSION_LABELS),
             focused: accepted.hello.understands(feature::ITEM_FOCUSED_RESPONSE),
         },
     ));

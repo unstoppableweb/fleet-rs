@@ -382,6 +382,7 @@ pub(super) struct TurnPlan {
     /// for a turn on that tab. A peer message to a stopped session returns
     /// an error.
     pub(super) explicit: bool,
+    pub(super) restarted_idle: bool,
     /// The turn applies a pending harness handoff (set by the cold path).
     pub(super) hand_off: bool,
     /// This send already deferred a handoff at the live park check.
@@ -440,6 +441,7 @@ impl Env {
         let busy_until = restart_continuation.map_or(plan.wait_until, |_| Some(settling_deadline));
         let mut turn = plan.turn.unwrap_or_default();
         let mut attempts = 0;
+        let mut restart_park = None;
         while attempts < MAX_ATTEMPTS {
             if plan.scheduled && request.caller.is_cancelled() {
                 return Err(self.send_cancelled());
@@ -586,9 +588,9 @@ impl Env {
                         reopen @ (Err(CallError::Reopen) | Ok(StartTurnOutcome::Handoff(_)))
                             if restart == Some(DeliveryOutcome::Restartable) =>
                         {
-                            // A conditional call cannot park an idle session and then
-                            // satisfy a different state predicate on its own retry.
-                            if options.is_some_and(|o| o.if_state.is_some()) {
+                            if matches!(reopen, Ok(StartTurnOutcome::Handoff(_)))
+                                && options.is_some_and(|o| o.if_state.is_some())
+                            {
                                 return Err(CallError::Reopen.into_service(id).not_sent());
                             }
                             self.check_harness_launch(&live.row.lock().harness, request.origin)?;
@@ -596,48 +598,46 @@ impl Env {
                             // parks the old harness also with background work
                             // or no resume; any other reopen (a plugin or
                             // settings restart) parks only an idle one.
-                            let parked = match reopen {
-                                Ok(StartTurnOutcome::Handoff(pending)) => {
-                                    #[cfg(feature = "test-support")]
-                                    self.handoff_park_pause.pause(id).await;
-                                    // The send's checks again, in the actor's
-                                    // order at the park itself: the sender's
-                                    // reach, the same pending handoff, its
-                                    // target's attachment support, coverage.
-                                    match live
-                                        .call(|reply| {
-                                            Command::HandoffPark(Box::new(HandoffParkCmd {
-                                                pending,
-                                                attachments: !input.attachments.is_empty(),
-                                                guard: plan.guard.clone(),
-                                                reply,
-                                            }))
-                                        })
-                                        .await
-                                    {
-                                        // Gone: ended meanwhile; the retry
-                                        // re-resolves the slot.
-                                        Ok(()) | Err(CallError::Gone) => Ok(()),
-                                        Err(CallError::Reopen) => {
-                                            plan.handoff_deferred = true;
-                                            Ok(())
-                                        }
-                                        Err(CallError::Rejected(e)) => return Err(e.not_sent()),
-                                        Err(CallError::Busy(e)) => Err(e),
-                                    }
-                                }
-                                _ => {
-                                    self.close_session(
-                                        id,
-                                        CloseMode::Park,
-                                        ClosePolicy::RequestPark(request.origin),
-                                        false,
-                                        None,
-                                        None,
-                                        Some(&live.generation),
-                                    )
+                            let parked = if let Ok(StartTurnOutcome::Handoff(pending)) = reopen {
+                                #[cfg(feature = "test-support")]
+                                self.handoff_park_pause.pause(id).await;
+                                // The send's checks again, in the actor's
+                                // order at the park itself: the sender's
+                                // reach, the same pending handoff, its
+                                // target's attachment support, coverage.
+                                match live
+                                    .call(|reply| {
+                                        Command::HandoffPark(Box::new(HandoffParkCmd {
+                                            pending,
+                                            attachments: !input.attachments.is_empty(),
+                                            guard: plan.guard.clone(),
+                                            reply,
+                                        }))
+                                    })
                                     .await
+                                {
+                                    // Gone: ended meanwhile; the retry
+                                    // re-resolves the slot.
+                                    Ok(()) | Err(CallError::Gone) => Ok(()),
+                                    Err(CallError::Reopen) => {
+                                        plan.handoff_deferred = true;
+                                        Ok(())
+                                    }
+                                    Err(CallError::Rejected(e)) => return Err(e.not_sent()),
+                                    Err(CallError::Busy(e)) => Err(e),
                                 }
+                            } else {
+                                self.close_session(
+                                    id,
+                                    CloseMode::Park,
+                                    ClosePolicy::RequestPark(request.origin),
+                                    false,
+                                    None,
+                                    None,
+                                    Some((&live.generation, plan.guard.as_ref())),
+                                )
+                                .await
+                                .map(|parked| restart_park = parked)
                             };
                             match parked {
                                 Ok(()) => {}
@@ -666,7 +666,8 @@ impl Env {
                     }
                     // A scheduled send waits for the start to settle, then
                     // checks its predicate against the state it delivers in.
-                    if let Some(until) = plan.wait_until
+                    let restart_wait = restart_park.is_some().then_some(settling_deadline);
+                    if let Some(until) = plan.wait_until.or(restart_wait)
                         && Instant::now() < until
                     {
                         attempts -= 1;
@@ -692,6 +693,9 @@ impl Env {
                         ));
                     }
                     if let Ok(claim) = self.claim(id) {
+                        plan.restarted_idle = restart_park
+                            .as_ref()
+                            .is_some_and(|parked| self.index.was_last_live(id, parked));
                         // Boxed: the cold path (and a handoff's open) would
                         // otherwise size every send's future.
                         return Box::pin(self.resume_and_start(
@@ -873,8 +877,14 @@ impl Env {
         if let Some(guard) = plan.usage_stop {
             guard.check(&session)?;
         }
-        check_state(id, SessionStateKind::from(&session.state), options)
-            .map_err(ServiceError::not_sent)?;
+        let state = SessionStateKind::from(&session.state);
+        plan.restarted_idle &= state == SessionStateKind::Parked;
+        let send_state = if plan.restarted_idle {
+            SessionStateKind::Idle
+        } else {
+            state
+        };
+        check_state(id, send_state, options).map_err(ServiceError::not_sent)?;
         if session.hidden {
             return Err(hidden_conflict(id).not_sent());
         }
@@ -1030,6 +1040,7 @@ impl Env {
         // session wait for a turn.
         if session.parent.is_none()
             && !plan.explicit
+            && !plan.restarted_idle
             && matches!(
                 provenance,
                 Provenance::DelegateNotice { .. } | Provenance::Agent { .. }
@@ -1224,7 +1235,7 @@ impl Env {
                 false,
                 None,
                 None,
-                Some(generation),
+                Some((generation, None)),
             )
             .await
         {
@@ -2417,9 +2428,10 @@ impl Env {
             false,
             None,
             None,
-            expected,
+            expected.map(|generation| (generation, None)),
         )
         .await
+        .map(drop)
     }
 
     /// Stops a session from any state. Only this session: its children (if
@@ -2443,6 +2455,7 @@ impl Env {
             None,
         )
         .await
+        .map(drop)
     }
 
     /// Stops a session because an ancestor was stopped: it is told so with an
@@ -2459,6 +2472,7 @@ impl Env {
             None,
         )
         .await
+        .map(drop)
     }
 
     /// Reads a session row from the store.
