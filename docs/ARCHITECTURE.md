@@ -9018,7 +9018,10 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   - *Retry wait.* The daemon can retry a delegate turn after a short wait if a
     retryable failure includes a provider retry hint. It allows up to five
     retries. A new turn from the person in the delegate session ends the wait.
-    The wait holds no tree slot. `[daemon].delegate_retries` is on by default.
+    The wait holds no tree slot.
+
+    Automatic delegate retries are off by default. To enable them, set `[daemon].delegate_retries` to `true`. Fleet tracks the known limits of automatic delegate retries as follow-up work.
+
     When the option is off, the daemon reports the failure without a retry.
     Stopping only the parent ends its delegates' pending retry waits. Other
     delegate work continues. Reopening the parent does not restore a cancelled

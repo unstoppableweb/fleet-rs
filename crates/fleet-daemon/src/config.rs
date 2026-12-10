@@ -690,7 +690,7 @@ impl Default for DaemonConfig {
             idle_exit_after: None,
             fetch_interval: Duration::from_mins(10),
             delegation: true,
-            delegate_retries: true,
+            delegate_retries: false,
             antigravity_delegates: true,
             antigravity_auto_resume: true,
             agent_grants: crate::policy::AgentGrants::default(),
@@ -784,6 +784,7 @@ mod tests {
     fn delegation_defaults_and_ceilings() {
         let cfg = DaemonConfig::default();
         assert!(cfg.delegation);
+        assert!(!cfg.delegate_retries);
         let limits = cfg.limits.agent();
         assert_eq!(limits.max_delegation_depth, 10);
         assert_eq!(limits.max_tree_concurrency, 64);

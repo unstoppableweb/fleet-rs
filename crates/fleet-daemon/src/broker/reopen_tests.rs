@@ -15862,8 +15862,17 @@ async fn assert_retry_report(
 }
 
 #[tokio::test]
+async fn default_delegate_config_reports_failure_without_retry() {
+    assert_delegate_failure_without_retry(DaemonConfig::default().delegate_retries).await;
+}
+
+#[tokio::test]
 async fn disabled_delegate_retries_report_failure_at_once() {
-    let (rig, mut attempts) = retry_rig_with_option(1, false).await;
+    assert_delegate_failure_without_retry(false).await;
+}
+
+async fn assert_delegate_failure_without_retry(delegate_retries: bool) {
+    let (rig, mut attempts) = retry_rig_with_option(1, delegate_retries).await;
     let parent = rig.root().await;
     let child = retry_delegate(&rig, parent, &mut attempts, "!fail-retry 503", 0).await;
     assert_eq!(
@@ -15899,7 +15908,8 @@ async fn disabled_delegate_retries_report_failure_at_once() {
     advance_retry_step(1, child).await;
     drain_broker_events(rig.inner()).await;
     assert!(attempts.try_recv().is_err());
-    assert_eq!(rig.kernel.broker.tree_stats(parent).running, 0);
+    let stats = rig.kernel.broker.tree_stats(parent);
+    assert_eq!((stats.running, stats.queued), (0, 0));
     rig.kernel.shutdown().await;
 }
 
