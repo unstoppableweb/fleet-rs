@@ -189,7 +189,7 @@ fn ok_response(id: Value, result: Value) -> Value {
     Value::Object(m)
 }
 
-fn error_response(id: Option<Value>, code: i64, message: &str) -> Value {
+pub(crate) fn error_response(id: Option<Value>, code: i64, message: &str) -> Value {
     json!({
         "jsonrpc": "2.0",
         "id": id.unwrap_or(Value::Null),

@@ -72,7 +72,16 @@ pub fn checked_reference(
         .ok_or_else(|| io::ErrorKind::NotFound.into())
 }
 
+#[cfg_attr(
+    not(unix),
+    expect(
+        clippy::unnecessary_wraps,
+        reason = "matches the Unix signature while non-Unix mount checks are unimplemented"
+    )
+)]
 fn reference_mount(real: &Path) -> io::Result<()> {
+    #[cfg(not(unix))]
+    let _ = real;
     #[cfg(unix)]
     if ["/dev", "/proc", "/sys"]
         .iter()
@@ -360,7 +369,7 @@ fn missing_location(path: &Path, self_link: bool) -> io::Result<(PathBuf, PathBu
         }
         #[cfg(not(unix))]
         {
-            let _ = (first, self_link);
+            let _ = (base, first, self_link);
             return Err(protected());
         }
     }
@@ -595,7 +604,10 @@ impl PreparedAttachment {
             Ok((size, bytes))
         }
         #[cfg(not(unix))]
-        Err(io::ErrorKind::Unsupported.into())
+        {
+            let _ = limit;
+            Err(io::ErrorKind::Unsupported.into())
+        }
     }
 }
 

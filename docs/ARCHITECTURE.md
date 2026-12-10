@@ -1407,6 +1407,18 @@ daemon restart without a persisted counter or deleted-child records.
     | Antigravity unavailable at startup | A saved automatic usage-limit retry still matches its stop, but the harness is unavailable. Keep the session parked with the reason. Leave the retry out of the dispatch queue until the next start checks availability again. | `pending`, with no delivery attempt or turn ID. |
     | Antigravity launch refused | A scheduled send or retry needs to open Antigravity, but `delegates = false` requires a verified person to open the harness. | `failed` with `unauthorized` and the setting name; do not retry. |
 
+    A recurring client send keeps one `sch_` row and uses the same delivery checks
+    for each occurrence. `--every` and `every_s` set a fixed interval of 60 seconds
+    to 366 days. Clients require `scheduled_sends.recurring` before sending this
+    option. An absent interval keeps the one-shot behavior in the table.
+    Busy and known shutdown before dispatch keep the same occurrence pending.
+    A final outcome advances `due_at` to the first cadence instant after completion
+    or recovery. Missed intervals combine into one occurrence. The row keeps only
+    the latest occurrence outcome. A pending cancel stops future occurrences.
+    An accepted turn and the next pending revision commit in one transaction.
+    Recovery includes recurring `accepted_turn_pending` rows, which pruning keeps.
+    For an accepted send, Fleet retries the receipt write only. Fleet records the acceptance even if the turn is no longer recorded. Fleet skips replay when the outcome is unknown.
+
     The accepted-turn insert never overwrites an observed turn or recreates a
     retired turn, and supplies no native start or end proof. Acceptance-only rows
     are visible to receipt readers but do not count as history for cold resume
@@ -1453,9 +1465,12 @@ daemon restart without a persisted counter or deleted-child records.
     Only cancellation caused by daemon shutdown before dispatch (the next
     start sends it once) and that `Busy` put the record back to `pending`
     with no turn.
-    At most 100 open records per session, 10 000 in
-    all and 64 MiB of their text are held (`ResourceExhausted` beyond); the
-    whole records stay in memory, so that bound is the memory bound.
+    Fleet holds at most 100 open records per session and 10 000 in all.
+    The 64 MiB open-queue budget includes text, attachment paths, and creator trees.
+    A one-shot send frees capacity when it finishes. Cancelling a schedule also
+    frees capacity. A recurring schedule keeps its slot and its 1,056-byte
+    diagnostic reserve as part of the budget across occurrences until you cancel
+    it or remove its target.
     Shutdown waits (at most 10 s, `ScheduledSendService::drain`) for the
     sends being delivered or finalized to record their outcome before it flushes the
     store. A durable shutdown-before-dispatch verdict returns to `pending`;
@@ -2513,6 +2528,13 @@ changed between turns), `attachments` (files can be attached to a message),
 `system_prompt` (`SessionSpec::system_prompt_append` reaches the agent's
 system prompt: Claude, and an ACP agent that advertises a `_meta` append). Orchestration reads capabilities — **never** branches on the
 harness name.
+
+Fleet sends the Claude append in `initialize.appendSystemPrompt` over stdin.
+Fleet does not add this text to the argument list or environment.
+Fleet omits the replacement prompt and does not set the snapshot policy.
+With an append, Fleet discards stderr.
+
+During startup, the Claude CLI can include the appended instructions in a diagnostic. Fleet tracks this limit as follow-up work. Live validation that the Claude CLI applies the appended instructions is pending.
 
 ### Timestamped session history (`session.lifecycle`)
 
@@ -4133,6 +4155,10 @@ One SQLite database `$FLEET_HOME/fleet.db`, WAL mode, `synchronous=NORMAL`.
   owners stop, preserving or removing the old database’s WAL/SHM before replacing
   the main file. SQLite cannot reliably identify an unrelated leftover WAL as a
   restore error. A hardlinked snapshot must first be copied to a single-link file.
+- An older daemon refuses to open a store with a newer schema. The store does
+  not support an in-place downgrade. To return to an older daemon, restore a
+  compatible backup. Restoring it may discard all writes after the backup.
+  Do not change the store's schema version to bypass the check.
 - Backup ownership uses a trusted private namespace, `<db>.fleet-backup-state/`,
   verified as owned by the current user with mode 0700. On macOS, extended ACLs
   are also refused when validating private directories/files: their grants can
@@ -5593,8 +5619,7 @@ started it with `--detach`, or the one it shares otherwise (§4, "Callers").
 [--resume <id> | --session-id <uuid>]
 [--model …] [--permission-mode …] [--plugin-dir <root>]… [--setting-sources …]
 [--mcp-config <json> --strict-mcp-config]`. `initialize` control_request
-registers hooks + `sdkMcpServers`; fleet tools are served **in-band** via
-`mcp_message` control requests (no extra MCP processes). Permissions via
+registers hooks + `sdkMcpServers`. Fleet tools and admitted managed stdio servers use MCP messages on the SDK channel. Permissions via
 `can_use_tool` control requests. Byte-level `\n` framing (never split on
 U+2028), line cap 64 MiB, no reliance on JSON key order, unknown message
 types tolerated.
@@ -5815,10 +5840,10 @@ daemon to restore normal inheritance.
 | Configured account proxy `management_key` (`crates/fleet-daemon/src/endpoints.rs:234`, `crates/fleet-daemon/src/endpoints.rs:249`) | Yes under the same rule as `client_key`. | Proxy management operations only; no provider or per-server assignment. | D(n), then removal. | in 259 |
 | Saved proxy connection `key_ref`, including the client RPC `key` (`crates/fleet-protocol/src/routing.rs:319`, `crates/fleet-daemon/src/endpoints/account_proxy.rs:67`) | Yes for the valid client env reference; the saved format has no management-key field (`crates/fleet-daemon/src/endpoints/account_proxy.rs:668`). | Same client/route split as configured proxy. | D(n), then removal. | in 259 |
 | Account-proxy save preflight (`crates/fleet-daemon/src/endpoints/account_proxy.rs:654`, `crates/fleet-daemon/src/endpoints/account_proxy.rs:671`) | No at preflight. A successful save enrolls the reference later; a failed check does not enroll it. | Only the proxy check uses the candidate key. | D(n) unless another source has enrolled the name. | tracked: open follow-up |
-| Managed MCP `transport.stdio.env[destination]`: **slot source**, not destination (`crates/fleet-core/src/mcp_servers.rs:155`, `crates/fleet-daemon/src/mcp_servers.rs:370`) | No, even for `SecretSlot::Ref(env:n)`. The catalog enumerates this and the next three slot kinds at `crates/fleet-core/src/mcp_servers.rs:522`; resolving a slot does not register its source. The catalog accepts reserved env references (`crates/fleet-core/src/mcp_servers.rs:630`); reserved-name handling for existing and new entries is tracked with this policy. | Only the selected server spec gets the resolved value under its configured destination. **MCP delivery** below means Codex thread config (`crates/fleet-harness-codex/src/driver.rs:1209`), Claude generated launch variables referenced by server config (`crates/fleet-harness-claude/src/launch.rs:299`), or ACP session protocol when supported (`crates/fleet-harness-acp/src/session.rs:2743`). No server spec goes to help. | D(n) for the source; the destination name does not choose inheritance. | tracked: open follow-up |
 | Managed MCP `transport.http.headers[header]` slot (`crates/fleet-core/src/mcp_servers.rs:162`, `crates/fleet-daemon/src/mcp_servers.rs:393`) | No for an env source. The header name is not a daemon variable. | Selected server's HTTP headers via MCP delivery; for OAuth, upstream headers instead go to the daemon's route (`crates/fleet-daemon/src/mcp_servers.rs:432`). | D(n) for the source. | tracked: open follow-up |
 | Managed MCP `auth.bearer.secret` (`crates/fleet-core/src/mcp_servers.rs:193`, `crates/fleet-daemon/src/mcp_servers.rs:398`) | No for an env source. | Selected server's Authorization header via MCP delivery; not a provider-wide auth assignment. | D(n) for the source, independently of server selection. | tracked: open follow-up |
-| Managed MCP `auth.oauth.client_secret` (`crates/fleet-core/src/mcp_servers.rs:205`, `crates/fleet-daemon/src/mcp_servers/auth.rs:542`) | No for an env source. The public `client_id`, scopes and callback are not env references. | Only the daemon OAuth client resolves the configured client credential. The selected server gets a session route; its bearer is not the client secret (`crates/fleet-daemon/src/mcp_servers.rs:407`). | D(n) for the source, independently of server selection. | tracked: open follow-up |
+| Managed MCP `transport.stdio.env[destination]`: **slot source**, not destination (`crates/fleet-core/src/mcp_servers.rs:155`, `crates/fleet-daemon/src/mcp_servers.rs:370`) | No, even for `SecretSlot::Ref(env:n)`. The catalog enumerates this and the next three slot kinds at `crates/fleet-core/src/mcp_servers.rs:522`; resolving a slot does not register its source. The catalog accepts reserved env references (`crates/fleet-core/src/mcp_servers.rs:630`); reserved-name handling for existing and new entries is tracked with this policy. | Only the selected server spec gets the resolved value under its configured destination. **MCP delivery** below means Codex thread config (`crates/fleet-harness-codex/src/driver.rs:1209`), or ACP session protocol when supported (`crates/fleet-harness-acp/src/session.rs:2743`). No server spec goes to help. | D(n) applies to Codex and ACP in these four managed slot rows. For Claude, Fleet passes resolved managed stdio values only to the corresponding server process. Fleet omits environment variables referenced by selected managed servers from the Claude launch environment. | tracked: open follow-up |
+| Managed MCP `auth.oauth.client_secret` (`crates/fleet-core/src/mcp_servers.rs:205`, `crates/fleet-daemon/src/mcp_servers/auth.rs:542`) | No for an env source. The public `client_id`, scopes and callback are not env references. | Only the daemon OAuth client resolves the configured client credential. The selected server gets a session route for Codex or ACP; its bearer is not the client secret (`crates/fleet-daemon/src/mcp_servers.rs:407`). | D(n) for Codex and ACP, independently of server selection. | tracked: open follow-up |
 | MCP stdio `command` and `args` (`crates/fleet-core/src/mcp_servers.rs:459`, `crates/fleet-daemon/src/mcp_servers.rs:377`, `crates/fleet-harness-claude/src/launch.rs:326`) | No. These strings are not secret slots. | Fleet passes them to the selected server configuration. Expansion by Claude for inline `--mcp-config` is unverified. | D(n) for a name available in the child; no separate daemon lookup. | tracked: open follow-up |
 | `SecretRef` backend and managed `SecretSlot::{Stored,Unset}` (`crates/fleet-daemon/src/secrets.rs:103`, `crates/fleet-daemon/src/secrets.rs:275`, `crates/fleet-daemon/src/mcp_servers.rs:476`); vault seal key (`crates/fleet-daemon/src/secrets/sealed.rs:192`) | No by themselves. Only `env:` identifies a daemon variable. `file:` and `keychain:` identify external storage; a stored slot uses its derived vault key; unset supplies nothing. | Resolved value follows its owning field above. Vault seal keys, generated OAuth registration credentials and stored grants are not provider env assignments (`crates/fleet-daemon/src/mcp_servers/auth.rs:1403`). | D(n) only for `env:`; no ambient name for the other sources. | in 259 |
 | Imported MCP definitions: ordinary `env_vars`/headers and wrapper migration placeholders (`crates/fleet-import/src/canopy/mcp.rs:394`, `crates/fleet-import/src/canopy/mcp.rs:1049`, `crates/fleet-daemon/src/import/exec.rs:736`) | No independent registration. Ordinary import withholds values; accepted whole-value wrapper references become managed slots, as above. | No value at import; once configured, selected-server MCP delivery. | D(n) for a retained env reference; none for an unset slot. | tracked: open follow-up |
@@ -8490,7 +8515,7 @@ or fails to open, which revokes the route (404 afterwards). `GetSessionRoute`
 (`fleet session route`) returns the live route's stats; `SessionStats` carries
 `routes_registered/active/route_requests`.
 
-**Managed MCP OAuth route profile** (§10a): OAuth servers use the same gateway
+**Managed MCP OAuth route profile** (§10a): This route profile applies to harnesses that accept managed HTTP servers. OAuth servers use the same gateway
 with a separate MCP profile. A route is bound to the server's **exact
 configured URL string**; the configured path is part of the binding, so even a
 path-only edit signs out and invalidates the old binding. A route-root request
@@ -8995,6 +9020,22 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     root and the (at most `max_tree_concurrency`) turns it is running, not one
     session per waiting parent. A delegate holding its own background tasks
     still cannot be parked or evicted (§7); the background timeout bounds that hold.
+  - *Retry wait.* The daemon can retry a delegate turn after a short wait if a
+    retryable failure includes a provider retry hint. It allows up to five
+    retries. A new turn from the person in the delegate session ends the wait.
+    The wait holds no tree slot.
+
+    Automatic delegate retries are off by default. To enable them, set `[daemon].delegate_retries` to `true`. Fleet tracks the known limits of automatic delegate retries as follow-up work.
+
+    When the option is off, the daemon reports the failure without a retry.
+    Stopping only the parent ends its delegates' pending retry waits. Other
+    delegate work continues. Reopening the parent does not restore a cancelled
+    retry. If the daemon cannot tell whether a competing turn started, it keeps
+    that turn's owner and slot.
+    While a delegate waits to retry a failed turn, Fleet refuses new parent
+    follow-ups before queueing them. The parent can send a follow-up again after
+    the wait ends. If an accepted follow-up is still pending when the wait
+    begins, Fleet records the existing failure notice in the parent's transcript.
   - *Slots.* A slot is held from admission until the delegate's turn ends.
     Spawns, follow-ups to idle delegates, and the notice turns of delegate
     parents all take one, in the tree's single FIFO queue; the freed slot goes
@@ -9169,7 +9210,7 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     descendants of a tree stop `ancestor_stopped`; a client's plain stop
     `stopped`; an interrupted turn `interrupted`; work left running by a
     previous daemon, or a delegate cut off by the shutdown, `daemon_restarted`
-    (status `stopped`, never `completed` or `failed`); a child that could not
+    (status `stopped` for interrupted turns); a child that could not
     start `launch_failed: …`. The stopper's own parent is not sent a notice,
     unless it is a delegate waiting for its delegates (its turn over) and this
     was its last one: nothing else would ever wake it to end its run, so it
@@ -9182,16 +9223,17 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     a delegate that settles while the notice is sent is still counted. A zero
     count describes active work, not reports outside the batch.
   - *Daemon restarts.* A shutdown parks the delegate (resumable) and leaves its
-    delegation `running`; the next start settles it `stopped` /
-    `daemon_restarted` with `notified: false` (a crash lands in the same
-    place). The parent's next turn is prefixed with a notice that says so
+    delegation `running`. Recovery reports an interrupted turn as `stopped`
+    with reason `daemon_restarted` and `notified: false`. A crash uses the same
+    recovery. The parent's next turn is prefixed with a notice that says so
     ("The daemon restarted; N delegates were interrupted before they
     finished", or "N delegates reported (K interrupted because the daemon
     restarted)" when mixed) and that the delegate's session is kept: a
     `fleet_delegate_message` starts its next generation on the same
     conversation. A delegate that had to be stopped at shutdown (it could not
     resume) settles with the same reason. Before it closes the store, shutdown
-    drains queued session hooks and commits their settlements.
+    drains queued session hooks and commits their settlements. When recovery
+    settles a retry wait, it reports `failed` with reason `daemon_restarted`.
   - *Slot reservation identity.* A reservation ID names one grant of an
     existing tree slot. It does not name a child, generation, or turn.
 
@@ -10336,9 +10378,18 @@ concurrent edit is returned as a conflict and is not retried.
 the project defaults and per-session selection. `fleet project plugins` and
 `fleet session plugins` patch them with `--enable-mcp` and `--disable-mcp`;
 `fleet session new --mcp-server` supplies an independent session override, and
-without it the project default applies. The session actor appends resolved
-managed specs to plugin MCP specs at open and at the next-turn boundary, then
-settles changes with the same apply-or-restart flow as plugins. Stdio values
+without it the project default applies. Fleet configures Claude's managed servers separately from plugin MCP servers.
+At a Claude turn boundary, a change to the managed fingerprint revokes the entire managed admission until Fleet restarts the session.
+If Fleet cannot read the stored selection at a Claude turn boundary, it refuses the turn and returns a restart notice.
+Fleet starts each admitted managed stdio server with a minimal safe environment and that server's configured assignments.
+Fleet checks a 60-second deadline for managed stdio calls. Managed servers in a session share capacity for calls and cancellations. A stalled pipe write can delay completion in that session, including cancellation on another server, until the write times out and Fleet closes the connection. Other sessions are unaffected.
+The Claude help probe and sessions that do not select a server keep their existing environment inheritance.
+A process running as the same user may be able to read a server process's environment.
+A successful orderly close confirms that the managed server exited. Fleet returns an error if it cannot confirm exit.
+If the driver fails to open after managed servers start, Fleet does not record an unconfirmed exit.
+After the daemon restarts, Fleet does not remember an unconfirmed managed server exit.
+After a hard daemon crash, a server that ignores stdin EOF may survive; the orphan registry reports survivors and does not signal saved PIDs.
+For Codex and ACP, the actor appends managed specs to plugin MCP specs at open and at the next-turn boundary. Stdio values
 reach the child environment, while HTTP `none`, bearer and other static headers
 are sent directly to the configured URL. An unset or unreadable slot, or a
 removed catalog entry, is skipped with an `mcp_server_skipped` notice; the turn
@@ -10349,7 +10400,8 @@ project and session selection in the same store transaction. An empty managed
 server selection short-circuits before a catalog read, so unused sessions pay
 no per-session cost.
 
-**Injection (Phase 03).**
+**Injection (Phase 03).** Claude receives admitted stdio server names and MCP messages on the SDK channel.
+Claude sessions do not use managed HTTP MCP servers. The following delivery modes apply to Codex and ACP.
 
 | Server | What the harness receives |
 |---|---|
@@ -10362,13 +10414,13 @@ a textual URL change, including a path-only change, signs out and invalidates
 routes for the old target. The route details are in §8. A server that needs
 sign-in or has an unfilled value is skipped with a session notice.
 
-**OAuth ownership and challenge suppression (D4).** For a fleet-managed
-server, fleet owns sign-in for every harness. The harness receives only the
-loopback route and its route bearer, never the provider access or refresh
+**OAuth ownership and challenge suppression (D4).** Fleet owns sign-in for managed HTTP servers.
+Only harnesses that accept managed HTTP servers receive a session route.
+The harness receives only the loopback route and its route bearer, never the provider access or refresh
 token, a configured static header, or a credential in its environment/config.
 The route never forwards upstream `WWW-Authenticate`, on any status, and
 returns a fleet JSON sign-in message for upstream 401/403. It also refuses
-route-local `/.well-known/oauth-*` requests, so Claude, Codex and ACP cannot
+route-local `/.well-known/oauth-*` requests, so Codex and ACP cannot
 start their own OAuth flow against the proxy. A server is not authenticated a
 second time by a harness.
 
@@ -11744,8 +11796,10 @@ private configuration/build-guard internals. The agent test loop selects
 ## 13. Platforms
 
 macOS Apple Silicon first. Linux: daemon + CLI must build and pass tests
-(CI). Windows: transport (named pipe), process groups (Job Objects) and paths
-behind traits; not built initially.
+(CI). Windows: headless libraries and binaries compile for ARM64 and x64.
+Windows runtime support is outside this change, including named-pipe
+transport, process supervision, file vaults, and Windows-specific path
+handling.
 
 **Secure storage needs an OS keychain** (owner decision, 2026-11-10).
 - The vault's key-encryption key lives in the macOS login Keychain or the

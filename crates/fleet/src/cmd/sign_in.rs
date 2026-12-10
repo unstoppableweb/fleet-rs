@@ -134,11 +134,14 @@ fn read_callback_line() -> io::Result<Option<String>> {
 
 pub(crate) fn open_authorization_url(url: &str) {
     #[cfg(target_os = "macos")]
-    let opener = "/usr/bin/open";
+    let opener = Some("/usr/bin/open");
     #[cfg(target_os = "linux")]
-    let opener = "xdg-open";
+    let opener = Some("xdg-open");
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    let opener = {
+    let opener: Option<&str> = None;
+
+    let Some(opener) = opener else {
+        let _ = url;
         crate::out::note("no browser opener is configured for this platform; use the URL above");
         return;
     };

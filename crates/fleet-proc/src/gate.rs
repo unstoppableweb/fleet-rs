@@ -43,6 +43,7 @@ impl Gate {
 
     /// The leader has exited and is not reaped yet: SIGKILL what is left of
     /// its group, then close the gate. Call it right before the reap.
+    #[cfg(unix)]
     pub(crate) fn sweep_and_close(&self) {
         let mut leader = self.leader.lock();
         if let Err(error) = send(&mut leader, Sig::Kill) {
@@ -62,6 +63,7 @@ impl Gate {
     /// ours right then (running or an unreaped zombie). Only then may the
     /// caller also kill it through its own `std::process::Child` handle: after
     /// `ECHILD` or an unknown state the pid may name another process.
+    #[cfg(unix)]
     pub(crate) fn kill_and_close(&self) -> bool {
         self.kill_and_close_with(sys::child_state, sys::leads_own_group, |target| {
             if let Err(error) = deliver(target, Sig::Kill) {
@@ -73,6 +75,7 @@ impl Gate {
     /// [`Self::kill_and_close`] with its OS reads and its signal passed in:
     /// ONE state read (`probe`, `FnOnce`) decides both the signal and the
     /// ownership answer, all under the gate lock.
+    #[cfg(any(unix, test))]
     fn kill_and_close_with(
         &self,
         probe: impl FnOnce(u32) -> ChildState,

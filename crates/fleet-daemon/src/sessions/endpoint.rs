@@ -201,6 +201,7 @@ impl Env {
                     endpoint,
                     origin == crate::ctx::OpenOrigin::Person,
                 )?;
+                self.require_managed_stdio_exit(id)?;
                 if row.endpoint == endpoint {
                     // The same route: only the choice may be new.
                     let choice = Some(endpoint.is_none());

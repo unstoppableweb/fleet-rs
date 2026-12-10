@@ -58,6 +58,7 @@ const USAGE_RELEASE_SPACING: Duration = Duration::from_secs(15);
 struct EndpointRoutingFakeDriver {
     inner: FakeDriver,
     as_acp: bool,
+    oversized_resume_error: bool,
 }
 
 #[async_trait]
@@ -94,6 +95,9 @@ impl HarnessDriver for EndpointRoutingFakeDriver {
         spec: SessionSpec,
         sink: EventSink,
     ) -> Result<Arc<dyn HarnessSession>, HarnessError> {
+        if self.oversized_resume_error && spec.resume.is_some() {
+            return Err(HarnessError::Unavailable("€".repeat(3 * 1024 * 1024)));
+        }
         self.inner.open(spec, sink).await
     }
 }
@@ -245,6 +249,7 @@ async fn request_schedule(
                 input: TurnInput::text(text),
                 options: SendOptions::default(),
                 due_at,
+                every_s: None,
             },
         )
         .await
@@ -253,6 +258,308 @@ async fn request_schedule(
         ResponseBody::ScheduledSend(send) => *send,
         other => panic!("unexpected schedule response: {other:?}"),
     }
+}
+
+async fn recurring_request(
+    kernel: &Kernel,
+    ctx: &RequestCtx,
+    target: SessionId,
+    text: &str,
+    options: SendOptions,
+    every_s: u64,
+) -> Result<ResponseBody, fleet_daemon::error::ServiceError> {
+    let request = serde_json::from_value(serde_json::json!({
+        "method": "schedule_send",
+        "params": {
+            "session": target, "input": TurnInput::text(text), "options": options,
+            "due_at": T0.0 + 60_000, "every_s": every_s,
+        },
+    }))
+    .unwrap();
+    kernel.handle(ctx, request).await
+}
+
+async fn recurring(kernel: &Kernel, target: SessionId, text: &str) -> ScheduledSend {
+    match recurring_request(
+        kernel,
+        &RequestCtx::internal(),
+        target,
+        text,
+        SendOptions::default(),
+        60,
+    )
+    .await
+    .unwrap()
+    {
+        ResponseBody::ScheduledSend(send) => *send,
+        other => panic!("unexpected response: {other:?}"),
+    }
+}
+
+async fn occurrence(kernel: &Kernel, id: ScheduledSendId) -> (ScheduledSend, serde_json::Value) {
+    let send = wait_for("an occurrence outcome", || async {
+        let send = kernel.scheduled.get(id).await.unwrap();
+        (send.state.is_terminal()
+            || (send.state == ScheduledState::Pending && send.due_at.0 > T0.0 + 60_000))
+            .then_some(send)
+    })
+    .await;
+    assert_eq!(send.state, ScheduledState::Pending);
+    let saved = serde_json::to_value(&send).unwrap();
+    assert_eq!(saved["every_s"], 60);
+    (send, saved["last_occurrence"].clone())
+}
+
+#[tokio::test]
+async fn recurring_harness_error_keeps_the_next_record_on_the_list() {
+    let (home, cwd) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let clock = ManualClock::new(T0);
+    let drivers = DriverRegistry::new().with(Arc::new(EndpointRoutingFakeDriver {
+        oversized_resume_error: true,
+        ..EndpointRoutingFakeDriver::default()
+    }));
+    let kernel = open_with(home.path(), Arc::clone(&clock), drivers).await;
+    let target = session(&kernel, cwd.path()).await;
+    let ctx = RequestCtx::internal();
+    let input = TurnInput::text("start");
+    let sessions = &kernel.sessions;
+    let turn = sessions.send_turn(&ctx, target, input).await.unwrap();
+    crate::wait::turn_ended(&kernel, target, turn).await;
+    kernel.sessions.park(target).await.unwrap();
+    let send = recurring(&kernel, target, "first").await;
+    let due = Timestamp(T0.0 + 180_000);
+    let later = schedule(&kernel, target, "later", SendOptions::default(), due).await;
+    clock.advance(MINUTE);
+    occurrence(&kernel, send.id).await;
+    let rows = listed(&kernel, target).await;
+    assert_eq!(rows.len(), 2, "both schedules must fit on the first page");
+    assert_eq!([rows[0].id, rows[1].id], [send.id, later.id]);
+    let last = rows[0].last_occurrence.as_ref().unwrap();
+    assert_eq!(last.state, ScheduledState::Failed);
+    let error = last.error.as_ref().unwrap();
+    assert_eq!(error.code, "unavailable");
+    assert!(!error.message.is_empty() && error.message.len() <= 1024);
+    kernel.shutdown().await;
+}
+
+#[tokio::test]
+#[cfg(feature = "test-support")]
+async fn recurring_busy_coalesces_and_keeps_cadence() {
+    let home = TempDir::new().unwrap();
+    let clock = ManualClock::new(T0);
+    let kernel = open(home.path(), Arc::clone(&clock)).await;
+    let target = session(&kernel, home.path()).await;
+    let active = kernel
+        .sessions
+        .send_turn(&RequestCtx::internal(), target, TurnInput::text("!wait"))
+        .await
+        .unwrap();
+    let send = recurring(&kernel, target, "once after busy").await;
+    for _ in 0..5 {
+        let before = kernel.scheduled.timer_iterations();
+        clock.advance(MINUTE + Duration::from_secs(2));
+        wait_for("the scheduler to check the busy target", || async {
+            (kernel.scheduled.timer_iterations() > before).then_some(())
+        })
+        .await;
+    }
+    assert_eq!(
+        kernel.scheduled.get(send.id).await.unwrap().due_at,
+        send.due_at
+    );
+    kernel.sessions.interrupt(target).await.unwrap();
+    crate::wait::turn_ended(&kernel, target, active).await;
+    clock.advance(Duration::from_secs(6));
+    let (next, last) = occurrence(&kernel, send.id).await;
+    assert_eq!(next.due_at, Timestamp(T0.0 + 360_000));
+    assert_eq!(last["state"], "sent");
+    let turn = serde_json::from_value(last["turn"].clone()).unwrap();
+    crate::wait::turn_ended(&kernel, target, turn).await;
+    assert_eq!(turns_started(&kernel, target).await, [active, turn]);
+    clock.advance(Duration::from_millis(next.due_at.0.abs_diff(clock.now().0)));
+    let second = wait_for("the second scheduled occurrence", || async {
+        let row = kernel.scheduled.get(send.id).await.unwrap();
+        (row.state == ScheduledState::Pending && row.due_at > next.due_at).then_some(row)
+    })
+    .await;
+    assert_eq!(second.due_at, Timestamp(T0.0 + 420_000));
+    let outcome = second.last_occurrence.unwrap();
+    assert_eq!(outcome.due_at, next.due_at);
+    assert_eq!(outcome.state, ScheduledState::Sent);
+    let second_turn = outcome.turn.unwrap();
+    assert_ne!(second_turn, turn);
+    crate::wait::turn_ended(&kernel, target, second_turn).await;
+    assert_eq!(
+        turns_started(&kernel, target).await,
+        [active, turn, second_turn]
+    );
+    assert_eq!(
+        kernel.scheduled.cancel(send.id).await.unwrap().state,
+        ScheduledState::Cancelled
+    );
+    kernel.shutdown().await;
+}
+
+type ScheduledDeliveries = std::sync::Mutex<Vec<(TurnId, Vec<fleet_core::event::ContentBlock>)>>;
+
+struct RecordingScheduledDriver {
+    inner: FakeDriver,
+    target: SessionId,
+    deliveries: Arc<ScheduledDeliveries>,
+}
+
+#[async_trait]
+impl HarnessDriver for RecordingScheduledDriver {
+    fn kind(&self) -> HarnessKind {
+        self.inner.kind()
+    }
+
+    fn capabilities(&self, agent: Option<&str>) -> fleet_core::Capabilities {
+        self.inner.capabilities(agent)
+    }
+
+    async fn open(
+        &self,
+        spec: SessionSpec,
+        sink: EventSink,
+    ) -> Result<Arc<dyn HarnessSession>, HarnessError> {
+        let record = spec.session == self.target;
+        let inner = self.inner.open(spec, sink).await?;
+        if !record {
+            return Ok(inner);
+        }
+        Ok(Arc::new(RecordingScheduledSession {
+            inner,
+            deliveries: Arc::clone(&self.deliveries),
+        }))
+    }
+}
+
+#[derive(Debug)]
+struct RecordingScheduledSession {
+    inner: Arc<dyn HarnessSession>,
+    deliveries: Arc<ScheduledDeliveries>,
+}
+
+#[async_trait]
+impl HarnessSession for RecordingScheduledSession {
+    fn native_ref(&self) -> fleet_core::model::NativeRef {
+        self.inner.native_ref()
+    }
+
+    fn executes_in_process(&self) -> bool {
+        self.inner.executes_in_process()
+    }
+
+    async fn start_turn(&self, turn: TurnId, input: TurnInput) -> Result<(), HarnessError> {
+        let content = input.content.clone();
+        self.inner.start_turn(turn, input).await?;
+        self.deliveries.lock().unwrap().push((turn, content));
+        Ok(())
+    }
+
+    async fn interrupt(&self) -> Result<(), HarnessError> {
+        self.inner.interrupt().await
+    }
+
+    async fn respond(
+        &self,
+        request: fleet_core::RequestId,
+        decision: fleet_core::event::Decision,
+    ) -> Result<(), HarnessError> {
+        self.inner.respond(request, decision).await
+    }
+
+    async fn close(
+        &self,
+        mode: fleet_harness::CloseMode,
+    ) -> Result<fleet_core::model::NativeRef, HarnessError> {
+        self.inner.close(mode).await
+    }
+}
+
+#[tokio::test]
+async fn recurring_restart_never_replays_a_reserved_or_accepted_turn() {
+    let home = TempDir::new().unwrap();
+    let clock = ManualClock::new(T0);
+    let kernel = open_unstarted(home.path(), Arc::clone(&clock)).await;
+    let target = session(&kernel, home.path()).await;
+    let receipt_target = session(&kernel, home.path()).await;
+    let mut rows = Vec::new();
+    for accepted in [false, true] {
+        let session = if accepted { receipt_target } else { target };
+        let mut send = recurring(&kernel, session, "do not replay").await;
+        let turn = TurnId::new();
+        send.state = ScheduledState::Sending;
+        send.turn = Some(turn);
+        send.revision += 1;
+        send.error = accepted.then(|| ScheduledError {
+            code: "accepted_turn_pending".into(),
+            message: "acceptance is known".into(),
+        });
+        rows.push((send.id, turn, accepted));
+        kernel
+            .deps
+            .store
+            .write(WriteCmd::PutScheduledSend(Box::new(send)))
+            .await
+            .unwrap();
+    }
+    let pending = recurring(&kernel, target, "not dispatched before shutdown").await;
+    let control = request_schedule(
+        &kernel,
+        &RequestCtx::internal(),
+        receipt_target,
+        "overdue control",
+        Timestamp(T0.0 + 90_000),
+    )
+    .await;
+    kernel.shutdown().await;
+    drop(kernel);
+    clock.advance(31 * 24 * 60 * MINUTE + Duration::from_secs(9));
+    let deliveries = Arc::new(ScheduledDeliveries::default());
+    let kernel = Kernel::open_with_clock(
+        Paths::new(home.path()),
+        DaemonConfig::default(),
+        DriverRegistry::new().with(Arc::new(RecordingScheduledDriver {
+            inner: FakeDriver::default(),
+            target: receipt_target,
+            deliveries: Arc::clone(&deliveries),
+        })),
+        Supervisor::new(),
+        clock.clone(),
+    )
+    .await
+    .unwrap();
+    let next_due = Timestamp(clock.now().0 + 51_000);
+    let receipt_turn = rows[1].1;
+    for (id, turn, accepted) in rows {
+        let (next, last) = occurrence(&kernel, id).await;
+        assert_eq!(next.due_at, next_due);
+        assert_eq!(
+            last["state"],
+            if accepted { "sent" } else { "outcome_unknown" }
+        );
+        assert_eq!(last["turn"], serde_json::to_value(turn).unwrap());
+    }
+    kernel.start_scheduled_sends();
+    let (next, last) = occurrence(&kernel, pending.id).await;
+    assert_eq!(next.due_at, next_due);
+    let turn = serde_json::from_value(last["turn"].clone()).unwrap();
+    crate::wait::turn_ended(&kernel, target, turn).await;
+    assert_eq!(turns_started(&kernel, target).await, [turn]);
+    let control = final_record(&kernel, control.id).await;
+    let control_turn = control.turn.unwrap();
+    assert_eq!(control.state, ScheduledState::Sent);
+    crate::wait::turn_ended(&kernel, receipt_target, control_turn).await;
+    let turns = turns_started(&kernel, receipt_target).await;
+    assert_eq!(turns.len(), 2);
+    assert!(turns.contains(&receipt_turn) && turns.contains(&control_turn));
+    assert_eq!(
+        *deliveries.lock().unwrap(),
+        [(control_turn, TurnInput::text("overdue control").content)]
+    );
+    kernel.shutdown().await;
 }
 
 async fn listed(kernel: &Kernel, session: SessionId) -> Vec<ScheduledSend> {
@@ -288,6 +595,7 @@ async fn schedule(
             TurnInput::text(text),
             options,
             due,
+            None,
         )
         .await
         .expect("schedule")
@@ -886,6 +1194,8 @@ fn seeded_usage_send(
             steer: false,
         },
         due_at,
+        every_s: None,
+        last_occurrence: None,
         created_by: ScheduledBy::UsageLimit {
             attempt,
             resets_at: None,
@@ -912,6 +1222,8 @@ fn seeded_client_send(row: &fleet_core::model::Session, due_at: Timestamp) -> Sc
         input: TurnInput::text("scheduled filler"),
         options: SendOptions::default(),
         due_at,
+        every_s: None,
+        last_occurrence: None,
         created_by: ScheduledBy::Client {
             client: "test".into(),
         },
@@ -1029,6 +1341,7 @@ async fn fires_on_time_as(
             TurnInput::text("later"),
             SendOptions::default(),
             Timestamp(T0.0 + 60_000),
+            None,
         )
         .await
         .expect("schedule");
@@ -1331,6 +1644,7 @@ async fn a_stale_revision_or_a_past_time_is_refused() {
             TurnInput::text("x"),
             SendOptions::default(),
             T0,
+            None,
         )
         .await
         .unwrap_err();
@@ -1363,6 +1677,7 @@ async fn a_stale_revision_or_a_past_time_is_refused() {
             staged,
             SendOptions::default(),
             Timestamp(T0.0 + 60_000),
+            None,
         )
         .await
         .unwrap_err();
@@ -3842,6 +4157,7 @@ async fn check_antigravity_usage_retries(config: DaemonConfig, refusal: Option<&
         DriverRegistry::new().with(Arc::new(EndpointRoutingFakeDriver {
             inner: acp.clone(),
             as_acp: true,
+            oversized_resume_error: false,
         }))
     } else {
         DriverRegistry::new().with(Arc::new(FakeDriver::default()))
@@ -3895,6 +4211,7 @@ async fn check_antigravity_usage_retries(config: DaemonConfig, refusal: Option<&
             DriverRegistry::new().with(Arc::new(EndpointRoutingFakeDriver {
                 inner: acp,
                 as_acp: true,
+                oversized_resume_error: false,
             })),
         )
         .await;
@@ -5633,6 +5950,7 @@ async fn session_callers_can_schedule_only_within_their_creator_floor() {
                 input: TurnInput::text("must be refused"),
                 options: SendOptions::default(),
                 due_at,
+                every_s: None,
             },
         )
         .await
@@ -6485,26 +6803,23 @@ async fn a_failed_send_notifies_only_the_session_that_made_it() {
 // The session of a pending send is deleted: the scheduler drops that send
 // and goes on to the next one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_send_to_a_deleted_session_does_not_stop_later_sends() {
+async fn recurring_delete_does_not_stop_later_sends() {
     let (home, cwd) = (TempDir::new().unwrap(), TempDir::new().unwrap());
     let clock = ManualClock::new(T0);
     let kernel = open(home.path(), Arc::clone(&clock)).await;
     let deleted = session(&kernel, cwd.path()).await;
     let other = session(&kernel, cwd.path()).await;
-    let lost = schedule(
-        &kernel,
-        deleted,
-        "to a deleted session",
-        SendOptions::default(),
-        Timestamp(T0.0 + 60_000),
-    )
-    .await;
+    let lost = recurring(&kernel, deleted, "to a deleted session").await;
+    clock.advance(MINUTE);
+    let (_, last) = occurrence(&kernel, lost.id).await;
+    let turn = serde_json::from_value(last["turn"].clone()).unwrap();
+    crate::wait::turn_ended(&kernel, deleted, turn).await;
     let later = schedule(
         &kernel,
         other,
         "after it",
         SendOptions::default(),
-        Timestamp(T0.0 + 90_000),
+        Timestamp(T0.0 + 150_000),
     )
     .await;
     kernel.sessions.park(deleted).await.unwrap();
@@ -6793,6 +7108,8 @@ async fn creator_tree_memory_counts_against_the_scheduler_budget_after_restart()
         input: TurnInput::text("x".repeat(text_len)),
         options: SendOptions::default(),
         due_at: Timestamp(T0.0 + 60 * 60_000),
+        every_s: None,
+        last_occurrence: None,
         created_by: ScheduledBy::Client {
             client: "legacy-test".into(),
         },
@@ -6822,6 +7139,7 @@ async fn creator_tree_memory_counts_against_the_scheduler_budget_after_restart()
                 input: TurnInput::text("x"),
                 options: SendOptions::default(),
                 due_at: Timestamp(T0.0 + 2 * 60 * 60_000),
+                every_s: None,
             },
         )
         .await
@@ -6857,6 +7175,8 @@ fn event_bus_stats_include_scheduled_creator_tree_capacity() {
         input: TurnInput::text("same event payload"),
         options: SendOptions::default(),
         due_at: T0,
+        every_s: None,
+        last_occurrence: None,
         created_by: ScheduledBy::Client {
             client: "client".into(),
         },

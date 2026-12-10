@@ -75,6 +75,7 @@ pub struct TurnEnd {
     pub turn: TurnId,
     /// How it ended.
     pub outcome: TurnOutcome,
+    pub(crate) retry: bool,
     /// A local transcript end does not prove the provider stopped.
     pub source: TurnEndSource,
     pub(crate) owned: Option<OwnedEnd>,
@@ -371,6 +372,7 @@ pub trait SessionHooks: Send + Sync + 'static {
         _session: SessionId,
         _turn: fleet_core::TurnId,
         _owner: fleet_store::broker_delivery::InputOwner,
+        _person: bool,
     ) {
     }
 
@@ -388,6 +390,10 @@ pub trait SessionHooks: Send + Sync + 'static {
 
     /// A turn ended.
     fn turn_ended(&self, event: TurnEnd);
+
+    fn cancel_delegate_retry(&self, _session: SessionId, _turn: TurnId) {}
+
+    fn session_hidden(&self, _session: SessionId) {}
 
     /// A session ended.
     fn session_ended(&self, event: SessionEnd);

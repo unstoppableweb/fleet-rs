@@ -676,8 +676,14 @@ fn scheduled_bytes(send: &fleet_core::scheduled::ScheduledSend) -> usize {
         + creator
         + send
             .error
-            .as_ref()
-            .map_or(0, |e| e.code.len() + e.message.len())
+            .iter()
+            .chain(
+                send.last_occurrence
+                    .iter()
+                    .filter_map(|last| last.error.as_ref()),
+            )
+            .map(|error| error.code.len() + error.message.len())
+            .sum::<usize>()
 }
 
 /// Approximate size of an approval request: a fixed part, plus the

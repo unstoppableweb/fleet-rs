@@ -10586,9 +10586,18 @@ async fn base_branch_tools_bind_scope_and_require_explicit_clear() {
 // ---- usage limits ---------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_delegation_run_that_fails_on_a_usage_limit_gets_no_resume_of_its_own() {
-    let rig = rig(limits()).await;
-    for prompt in ["!limit 100\n!fail limit", "!fail-retry 429"] {
+async fn a_delegation_run_that_fails_on_a_usage_limit_gets_no_scheduled_resume() {
+    let rig = rig_with(DaemonConfig {
+        limits: limits().into(),
+        fetch_interval: Duration::from_hours(24),
+        delegate_retries: true,
+        ..DaemonConfig::default()
+    })
+    .await;
+    for (prompt, reason) in [
+        ("!limit 100\n!fail limit", "limit"),
+        ("!fail-retry 429", "429"),
+    ] {
         let root = rig.root("fake").await;
         rig.send(
             root.id,
@@ -10598,19 +10607,32 @@ async fn a_delegation_run_that_fails_on_a_usage_limit_gets_no_resume_of_its_own(
             ),
         )
         .await;
-        let failed = wait_for("the delegation failed", || async {
+        let child = wait_for("the delegation exists", || async {
             rig.delegations(root.id)
                 .await
                 .into_iter()
-                .find(|d| d.status == DelegationStatus::Failed)
+                .next()
+                .map(|record| record.child)
         })
         .await;
+        wait_for("the delegate's turn failed", || async {
+            let row = rig.kernel.sessions.get(child).await.ok()?;
+            matches!(row.last_turn?.outcome, TurnOutcome::Failed { message, .. } if message == reason)
+                .then_some(())
+        })
+        .await;
+        if reason == "limit" {
+            assert_eq!(
+                rig.reported(root.id, child).await.status,
+                DelegationStatus::Failed
+            );
+        }
         tokio::time::sleep(Duration::from_millis(300)).await;
         let resumes = rig
             .kernel
             .scheduled
             .list(
-                Some(failed.child),
+                Some(child),
                 Vec::new(),
                 fleet_protocol::PageRequest::default(),
             )

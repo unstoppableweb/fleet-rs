@@ -1465,6 +1465,7 @@ impl Inner {
         reservation: SlotReservationProof,
     ) {
         let ResumeJob {
+            retry,
             child,
             mut from,
             mut text,
@@ -1490,6 +1491,8 @@ impl Inner {
             self.publish_run_update(&mut st, child);
             (first, attempt)
         };
+        let undo =
+            |st: &mut State| self.launch(self.undo_wake_locked(st, child, attempt.reservation));
         let mut conflicts = 0;
         let mut retry_deadline = None;
         let sent = loop {
@@ -1507,7 +1510,10 @@ impl Inner {
                 return;
             }
             let ctx = RequestCtx {
-                cancel: self.deps.shutdown.child_token(),
+                cancel: retry.as_ref().map_or_else(
+                    || self.deps.shutdown.child_token(),
+                    |retry| retry.cancel.clone(),
+                ),
                 queue: Some(AdmissionQueue(Arc::new(RunWatch {
                     inner: Arc::downgrade(&self),
                     child,
@@ -1527,6 +1533,7 @@ impl Inner {
                 self.reserved_start_guard(child, reservation.clone(), authority_guard, false);
             let owner = Arc::downgrade(&self);
             let dispatch_fence = Some(Arc::new(FollowupDispatch {
+                retry_cancel: retry.as_ref().map(|retry| retry.cancel.clone()),
                 owner: owner.clone(),
                 attempt,
                 deadline: retry_deadline,
@@ -1548,9 +1555,17 @@ impl Inner {
                     inner.check_resume_owner(attempt)
                 })
             });
-            let continuation = match self.claim_continuation(attempt).await {
+            let continuation = match self.claim_continuation(attempt, retry.as_ref()).await {
                 Ok(claim) => claim.map(|(wake, ..)| wake),
-                Err(error) if error.not_sent => break Err(error),
+                Err(error) if error.not_sent => {
+                    if let Some(retry) = &retry {
+                        retry.cancel.cancel();
+                    } else {
+                        break Err(error);
+                    }
+                    undo(&mut self.state.lock());
+                    return;
+                }
                 Err(error) => {
                     tracing::warn!(session = %child, %error, "follow-up continuation charge is unresolved");
                     return;
@@ -1586,10 +1601,24 @@ impl Inner {
                     .map(|_| ())
             };
             let Err(e) = sent else { break Ok(()) };
+            let retry_wait = retry.is_some()
+                || continuation.as_ref().is_some_and(|wake| {
+                    wake.waiting.wait.get_version() == Some(uuid::Version::Custom)
+                });
+            if retry_wait && !e.not_sent {
+                return;
+            }
             if let Some(claim) = continuation.as_ref()
                 && let Err(error) = self.restore_continuation(claim, None).await
             {
                 tracing::warn!(session = %child, %error, "could not restore the exact follow-up wait");
+                return;
+            }
+            if retry_wait {
+                if let Some(retry) = &retry {
+                    retry.cancel.cancel();
+                }
+                undo(&mut self.state.lock());
                 return;
             }
             if restart.is_none() && e.acp_admission_deferred {
@@ -1730,7 +1759,7 @@ impl Inner {
         attempt: ResumeAttempt,
         deadline: Option<tokio::time::Instant>,
     ) -> ServiceResult<()> {
-        if deadline.is_some_and(|deadline| self.resume_retry_expired(attempt, deadline)) {
+        if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
             return Err(ServiceError::conflict("the follow-up retry deadline expired").not_sent());
         }
         self.check_resume_owner(attempt)

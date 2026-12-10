@@ -189,6 +189,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
+#[cfg(unix)]
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -202,13 +203,15 @@ use fleet_daemon::endpoints::{
 };
 use fleet_daemon::{DaemonConfig, DriverRegistry};
 use fleet_harness::{HarnessDriver as _, fake::FakeDriver};
+#[cfg(unix)]
+use fleet_harness_acp::ANTIGRAVITY_APP_DATA_DIR;
 use fleet_harness_acp::{
-    ANTIGRAVITY_APP_DATA_DIR, ANTIGRAVITY_ID, AcpAgentConfig, AcpDriver, AcpDriverConfig,
-    CLAUDE_ACP_ID, CODEX_ACP_ID,
+    ANTIGRAVITY_ID, AcpAgentConfig, AcpDriver, AcpDriverConfig, CLAUDE_ACP_ID, CODEX_ACP_ID,
 };
 use fleet_harness_claude::{ClaudeConfig, ClaudeDriver, SettingSource, SettingSources};
 use fleet_harness_codex::{CodexConfig, CodexDriver};
 use fleet_proc::Supervisor;
+#[cfg(unix)]
 use rustix::fs::{self, Access, Mode, OFlags};
 use serde::{Deserialize, Deserializer};
 
@@ -820,6 +823,7 @@ fn build_antigravity(section: &AntigravitySection, home: &Path) -> AcpAgentConfi
 /// following a symlink, so nothing is made outside `$FLEET_HOME`; a symlink,
 /// a file, or a path that is not UTF-8 (it is passed as an argument string)
 /// is refused. Returns the `--gemini-dir` folder.
+#[cfg(unix)]
 fn agy_home(home: &Path, routed: bool) -> anyhow::Result<String> {
     if home.to_str().is_none() {
         bail!("the agy home is not UTF-8");
@@ -851,6 +855,12 @@ fn agy_home(home: &Path, routed: bool) -> anyhow::Result<String> {
     Ok(path)
 }
 
+#[cfg(not(unix))]
+fn agy_home(_home: &Path, _routed: bool) -> anyhow::Result<String> {
+    bail!("preparing the Antigravity home is not implemented on this platform")
+}
+
+#[cfg(unix)]
 fn gemini_settings(dir: &rustix::fd::OwnedFd) -> anyhow::Result<()> {
     const MAX_SETTINGS_BYTES: usize = 64 * 1024;
     let name = "settings.json";
@@ -896,8 +906,14 @@ pub(crate) fn resolves(binary: &Path) -> bool {
     resolves_with(binary, is_executable)
 }
 
+#[cfg(unix)]
 fn is_executable(path: &Path) -> bool {
     path.is_file() && fs::access(path, Access::EXEC_OK).is_ok()
+}
+
+#[cfg(not(unix))]
+fn is_executable(path: &Path) -> bool {
+    path.is_file()
 }
 
 fn resolves_with(binary: &Path, accepts: impl Fn(&Path) -> bool) -> bool {
@@ -1106,6 +1122,7 @@ mod tests {
         assert!(driver.agents()[0].unavailable_reason.is_some());
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn default_antigravity_home_must_be_a_real_utf8_directory() {
         use fleet_core::model::HarnessKind;
@@ -1189,6 +1206,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn antigravity_spawn_with_the_real_build_guard_excludes_forbidden_environment() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -1266,6 +1284,7 @@ esac
         assert_eq!(actual, expected);
     }
 
+    #[cfg(unix)]
     #[test]
     fn antigravity_gemini_settings_are_only_in_the_routed_home() {
         let cfg = parse(
@@ -1297,6 +1316,7 @@ esac
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn antigravity_routed_settings_refuse_a_symlink() {
         let home = tempfile::tempdir().unwrap();
@@ -1611,6 +1631,7 @@ esac
         assert!(resolves(Path::new("/bin/sh")));
     }
 
+    #[cfg(unix)]
     #[test]
     fn bare_default_names_try_path_then_fixed_dirs_in_order_and_need_execute() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -1670,6 +1691,7 @@ esac
 
     /// Gate re-check item 5: the home is checked before anything below it
     /// is created: a group-writable home is refused and left untouched.
+    #[cfg(unix)]
     #[test]
     fn agy_home_refuses_a_group_writable_home_before_creating() {
         use std::os::unix::fs::PermissionsExt as _;

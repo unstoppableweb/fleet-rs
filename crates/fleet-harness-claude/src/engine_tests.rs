@@ -13,6 +13,7 @@ use fleet_core::event::{
 };
 use fleet_core::model::{NativeRef, PermissionMode, UsageLimitKind};
 use fleet_core::{SessionId, TurnId};
+use fleet_harness::managed_mcp::{MANAGED_STDIO_UNAVAILABLE, MAX_MANAGED_MCP_LINE, ManagedMcp};
 use fleet_harness::sink::{EventStream, channel};
 use fleet_harness::{
     CloseMode, HarnessError, HarnessEvent, HarnessSession, ToolDef, ToolHost, ToolOutput,
@@ -273,6 +274,7 @@ fn tags(events: &[HarnessEvent]) -> Vec<String> {
 
 struct RigOptions {
     tools: Option<Arc<dyn ToolHost>>,
+    managed: Option<Arc<ManagedMcp>>,
     limits: Limits,
     fresh: bool,
     native_extra: Value,
@@ -311,6 +313,7 @@ impl Default for RigOptions {
     fn default() -> Self {
         Self {
             tools: None,
+            managed: None,
             limits: Limits {
                 max_line_bytes: 64 * 1024 * 1024,
                 startup_timeout: Duration::from_secs(5),
@@ -364,6 +367,7 @@ fn rig(opts: RigOptions) -> Rig {
             shared: Arc::clone(&shared),
             sink,
             tools: opts.tools,
+            managed: opts.managed,
             proc: if opts.unreaped {
                 Arc::new(UnreapedProcess)
             } else {
@@ -389,6 +393,94 @@ fn rig(opts: RigOptions) -> Rig {
             wr: cw,
         },
     }
+}
+
+#[tokio::test]
+async fn managed_dispatch_replies_to_rejections_and_cancels_at_capacity() {
+    use tokio::sync::Notify;
+
+    #[derive(Default)]
+    struct HeldTool {
+        entered: Notify,
+        release: Notify,
+    }
+    #[async_trait]
+    impl ToolHost for HeldTool {
+        fn tools(&self) -> Vec<ToolDef> {
+            Vec::new()
+        }
+        async fn call(&self, _: fleet_harness::ToolCallCtx, _: &str, _: Value) -> ToolOutput {
+            self.entered.notify_one();
+            self.release.notified().await;
+            ToolOutput::ok("held")
+        }
+    }
+    let builtin = Arc::new(HeldTool::default());
+    let (sender, mut requests) = mpsc::channel(17);
+    let managed = Arc::new(ManagedMcp {
+        servers: vec![("managed".into(), sender)],
+        notifications: parking_lot::Mutex::new(None),
+        cancel: tokio_util::sync::CancellationToken::new(),
+    });
+    let mut rig = rig(RigOptions {
+        managed: Some(managed.clone()),
+        tools: Some(builtin.clone()),
+        ..RigOptions::default()
+    });
+    let (initialize, open) = begin_append_initialize(&mut rig).await;
+    assert_eq!(
+        initialize["request"]["sdkMcpServers"],
+        json!(["fleet", "managed"])
+    );
+    let cli = &mut rig.cli;
+    let frame = |id: &str, server: &str, message: Value| {
+        json!({
+            "type":"control_request","request_id":id,
+            "request":{"subtype":"mcp_message","server_name":server,"message":message}
+        })
+        .to_string()
+    };
+    let call = json!({"jsonrpc":"2.0","id":1,"method":"ping"});
+    let ask = |id: &str, message: Value| frame(id, "managed", message);
+    let oversized =
+        json!({"jsonrpc":"2.0","id":1,"method":"ping","params":"x".repeat(MAX_MANAGED_MCP_LINE)});
+    cli.send(&ask("oversized", oversized)).await;
+    for id in [0, 0].into_iter().chain(1..16) {
+        cli.send(&ask(&id.to_string(), call.clone())).await;
+    }
+    cli.send(&ask("extra", call.clone())).await;
+    let tool = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"held"}});
+    cli.send(&frame("builtin", "fleet", tool)).await;
+    tokio::time::timeout(T, builtin.entered.notified())
+        .await
+        .unwrap();
+    cli.send(&ask("builtin", call.clone())).await;
+    let cancel =
+        json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}});
+    cli.send(&ask("cancel", cancel.clone())).await;
+    cli.send(&frame("barrier", "unknown", call.clone())).await;
+    for id in ["oversized", "0", "extra", "builtin"] {
+        let response = cli.recv().await["response"].take();
+        assert_eq!(response["request_id"], id);
+        assert_eq!(response["error"], MANAGED_STDIO_UNAVAILABLE);
+    }
+    assert_eq!(cli.recv().await["response"]["request_id"], "barrier");
+    let _held: Vec<_> = (0..16).map(|_| requests.try_recv().unwrap()).collect();
+    let forwarded = requests.try_recv().unwrap();
+    assert_eq!(forwarded.message, cancel);
+    let ack = json!({"jsonrpc":"2.0","result":{}});
+    forwarded.reply.send(ack.clone()).unwrap();
+    let response = cli.recv().await["response"].take();
+    assert_eq!(response["response"]["mcp_response"], ack);
+    managed.cancel.cancel();
+    cli.send(&ask("closed", call)).await;
+    let closed = cli.recv().await;
+    assert_eq!(closed["response"]["request_id"], "closed");
+    assert_eq!(closed["response"]["error"], MANAGED_STDIO_UNAVAILABLE);
+    builtin.release.notify_one();
+    assert_eq!(cli.recv().await["response"]["request_id"], "builtin");
+    cli.ack(&initialize, json!({})).await;
+    open.await.unwrap().unwrap();
 }
 
 #[tokio::test]
@@ -469,24 +561,41 @@ impl ToolHost for EchoHost {
 
 #[tokio::test]
 async fn initialize_handshake_registers_the_fleet_server() {
-    let mut r = rig(RigOptions::default());
+    let mut r = rig(RigOptions {
+        tools: Some(Arc::new(EchoHost)),
+        ..RigOptions::default()
+    });
     let session = Arc::clone(&r.session);
-    let init = tokio::spawn(async move { session.link().initialize(true).await });
+    let init = tokio::spawn(async move {
+        session
+            .link()
+            .initialize(Some("-wire marker\nélan".into()))
+            .await
+    });
     let req = r.cli.recv().await;
     assert_eq!(req["type"], "control_request");
     assert_eq!(
         req["request"],
-        json!({"subtype": "initialize", "hooks": null, "sdkMcpServers": ["fleet"]})
+        json!({"subtype": "initialize", "hooks": null, "sdkMcpServers": ["fleet"],
+               "appendSystemPrompt": "-wire marker\nélan"})
     );
     r.cli.ack(&req, json!({"commands": []})).await;
     init.await.unwrap().unwrap();
+}
+
+async fn begin_append_initialize(
+    rig: &mut Rig,
+) -> (Value, tokio::task::JoinHandle<Result<(), HarnessError>>) {
+    let session = Arc::clone(&rig.session);
+    let open = tokio::spawn(async move { session.link().initialize(Some("append".into())).await });
+    (rig.cli.recv().await, open)
 }
 
 #[tokio::test]
 async fn initialize_without_tools_omits_the_server_list() {
     let mut r = rig(RigOptions::default());
     let session = Arc::clone(&r.session);
-    let init = tokio::spawn(async move { session.link().initialize(false).await });
+    let init = tokio::spawn(async move { session.link().initialize(None).await });
     let req = r.cli.recv().await;
     assert_eq!(
         req["request"],
@@ -500,7 +609,7 @@ async fn initialize_without_tools_omits_the_server_list() {
 async fn startup_failure_result_fails_initialize_with_the_cli_error() {
     let mut r = rig(RigOptions::default());
     let session = Arc::clone(&r.session);
-    let init = tokio::spawn(async move { session.link().initialize(false).await });
+    let init = tokio::spawn(async move { session.link().initialize(None).await });
     let _req = r.cli.recv().await;
     r.cli.send_fixture("resume_failure").await;
     let err = init.await.unwrap().unwrap_err();
@@ -771,7 +880,7 @@ async fn generated_text_is_flagged_without_being_rewritten_as_a_file() {
     use fleet_core::handoff::InputOrigin;
     let mut rig = rig(RigOptions::default());
     let session = Arc::clone(&rig.session);
-    let init = tokio::spawn(async move { session.link().initialize(false).await });
+    let init = tokio::spawn(async move { session.link().initialize(None).await });
     let request = rig.cli.recv().await;
     rig.cli
         .ack(&request, json!({"claude_code_version":"2.1.248"}))
@@ -794,7 +903,7 @@ async fn generated_parts_arrive_in_order_without_native_mentions_on_an_older_or_
     for version in [None, Some("2.1.247"), Some("2.1.248")] {
         let mut rig = rig(RigOptions::default());
         let session = Arc::clone(&rig.session);
-        let init = tokio::spawn(async move { session.link().initialize(false).await });
+        let init = tokio::spawn(async move { session.link().initialize(None).await });
         let request = rig.cli.recv().await;
         rig.cli
             .ack(
@@ -889,7 +998,7 @@ async fn an_attachment_with_an_at_token_is_never_silently_omitted() {
             .unwrap(),
         );
         let session = Arc::clone(&rig.session);
-        let init = tokio::spawn(async move { session.link().initialize(false).await });
+        let init = tokio::spawn(async move { session.link().initialize(None).await });
         let request = rig.cli.recv().await;
         let reply = version.map_or_else(
             || json!({}),
@@ -1886,6 +1995,25 @@ async fn limit_and_error_results_map_to_outcomes() {
         r.cli.send(result).await;
         let evs = r.events.until_turn_end().await;
         assert_eq!(turn_ends(&evs), [&expect]);
+        let failures: Vec<_> = kinds(&evs)
+            .into_iter()
+            .filter_map(|event| match event {
+                EventKind::Notice { notice } if notice.code.starts_with("claude_") => Some((
+                    notice.code.as_str(),
+                    notice.message.as_str(),
+                    notice.severity,
+                )),
+                _ => None,
+            })
+            .collect();
+        if matches!(expect, TurnOutcome::Failed { .. }) {
+            assert_eq!(
+                failures,
+                [("claude_http_5xx", "Claude turn failed.", Severity::Debug)]
+            );
+        } else {
+            assert_eq!(failures, [] as [(&str, &str, Severity); 0]);
+        }
     }
 }
 
@@ -2148,7 +2276,7 @@ async fn the_initialize_answer_feeds_the_model_cache() {
         "before any answer"
     );
     let session = Arc::clone(&r.session);
-    let init = tokio::spawn(async move { session.link().initialize(false).await });
+    let init = tokio::spawn(async move { session.link().initialize(Some("append".into())).await });
     let req = r.cli.recv().await;
     r.cli
         .ack(
@@ -2171,6 +2299,23 @@ async fn the_initialize_answer_feeds_the_model_cache() {
     assert!(models[0].is_default);
     assert_eq!(models[0].efforts, ["low", "high"]);
     assert!(models[1..].iter().all(|m| !m.is_default));
+}
+
+#[tokio::test]
+async fn the_first_prompt_reaches_the_transcript_before_native_init() {
+    let mut rig = rig(RigOptions::default());
+    let (request, open) = begin_append_initialize(&mut rig).await;
+    rig.cli.ack(&request, json!({})).await;
+    open.await.unwrap().unwrap();
+    let (turn, _) = rig.start("first prompt").await;
+    rig.send_handled(RESULT_OK).await;
+    let events = rig.events.until_turn_end().await;
+    assert_eq!(
+        user_message_turns(&events, "first prompt").len(),
+        1,
+        "{events:?}"
+    );
+    assert_eq!(user_message_turns(&events, "first prompt")[0].1, turn);
 }
 
 #[tokio::test]
@@ -3092,7 +3237,7 @@ fn entry<'a>(report: &'a CommandReport, name: &str) -> &'a fleet_core::commands:
 /// and returns once the open completed.
 async fn open_with(r: &mut Rig, response: Value) {
     let session = Arc::clone(&r.session);
-    let init = tokio::spawn(async move { session.link().initialize(false).await });
+    let init = tokio::spawn(async move { session.link().initialize(None).await });
     let req = r.cli.recv().await;
     r.cli.ack(&req, response).await;
     init.await.unwrap().unwrap();
@@ -3105,7 +3250,11 @@ fn fixture_value(name: &str) -> Value {
 #[tokio::test]
 async fn the_initialize_answer_reports_the_list_before_the_open_completes() {
     let mut r = rig(RigOptions::default());
-    open_with(&mut r, fixture_value("commands_initialize")).await;
+    let (request, open) = begin_append_initialize(&mut r).await;
+    r.cli
+        .ack(&request, fixture_value("commands_initialize"))
+        .await;
+    open.await.unwrap().unwrap();
     // It is the very first event, and it is already queued: the report went
     // out before the reply that completed the open.
     let ev = r.events.next().await;

@@ -20,8 +20,6 @@ use uuid::Uuid;
 use crate::catalog::EFFORT_LEVELS;
 use crate::config::ClaudeConfig;
 
-/// Longest `--append-system-prompt` value passed on the command line
-/// (Linux caps a single argument at 128 KiB).
 const MAX_ARG_BYTES: usize = 100 * 1024;
 
 /// Asks for readable thinking (see [`plan`]).
@@ -200,16 +198,6 @@ pub(crate) fn plan(cfg: &ClaudeConfig, spec: &SessionSpec) -> Result<Launch, Har
         push("--allow-dangerously-skip-permissions");
     }
 
-    if let Some(prompt) = &spec.system_prompt_append {
-        if prompt.len() > MAX_ARG_BYTES {
-            return Err(HarnessError::Protocol(format!(
-                "system prompt append is {} bytes; the command-line limit is {MAX_ARG_BYTES}",
-                prompt.len()
-            )));
-        }
-        push(&format!("--append-system-prompt={prompt}"));
-    }
-
     let resume = spec.resume.as_ref().and_then(|r| r.id.as_deref());
     let (session_id, fresh) = match (resume, &spec.resume_mode) {
         (None, ResumeMode::Continue) => {
@@ -275,9 +263,33 @@ pub(crate) fn plan(cfg: &ClaudeConfig, spec: &SessionSpec) -> Result<Launch, Har
     }
     args.extend(cfg.extra_args.iter().cloned());
 
+    let mut env = env_edits(cfg, spec, mcp_env);
+    let excluded = spec.managed_mcp_env_names.as_deref().ok_or_else(|| {
+        HarnessError::Unavailable("The managed stdio MCP server is unavailable.".into())
+    })?;
+    if env
+        .iter()
+        .any(|(name, value)| value.is_some() && excluded.contains(name))
+        || excluded.iter().any(|name| {
+            matches!(
+                name.as_str(),
+                "ANTHROPIC_API_KEY"
+                    | "ANTHROPIC_AUTH_TOKEN"
+                    | "CLAUDE_CODE_OAUTH_TOKEN"
+                    | "CLAUDE_CONFIG_DIR"
+                    | "PATH"
+                    | "HOME"
+            )
+        })
+    {
+        return Err(HarnessError::Unavailable(
+            "Choose a different environment reference for this managed MCP server.".into(),
+        ));
+    }
+    env.extend(excluded.iter().cloned().map(|name| (name, None)));
     Ok(Launch {
         args,
-        env: env_edits(cfg, spec, mcp_env),
+        env,
         session_id,
         fresh,
         allow_full_access,
@@ -773,7 +785,7 @@ mod tests {
         };
         let a = argv(&plan(&cfg, &s).unwrap());
         assert!(a.contains(&"--model=haiku".to_owned()));
-        assert!(a.contains(&"--append-system-prompt=-be terse".to_owned()));
+        assert!(!a.iter().any(|arg| arg.contains("-be terse")));
         let dirs: Vec<_> = a
             .windows(2)
             .filter(|w| w[0] == "--plugin-dir")
@@ -781,16 +793,6 @@ mod tests {
             .collect();
         assert_eq!(dirs, ["/plugins/a", "/plugins/b"]);
         assert_eq!(&a[a.len() - 2..], ["--effort", "low"]);
-    }
-
-    #[test]
-    fn oversize_prompt_is_rejected() {
-        let mut s = spec();
-        s.system_prompt_append = Some("x".repeat(MAX_ARG_BYTES + 1));
-        assert!(matches!(
-            plan(&ClaudeConfig::default(), &s),
-            Err(HarnessError::Protocol(_))
-        ));
     }
 
     #[test]

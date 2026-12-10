@@ -1,4 +1,8 @@
 //! Compile-only fail-closed implementation outside supported Unix targets.
+#![expect(
+    clippy::unused_self,
+    reason = "compile-only fail-closed stubs matching the Unix Namespace API"
+)]
 use super::{Boundary, Identity, LiveFiles, Registry};
 use crate::error::{Result, StoreError};
 use std::{
@@ -71,9 +75,17 @@ impl Namespace {
     ) -> Result<Identity> {
         unsupported()
     }
+    #[expect(
+        dead_code,
+        reason = "compile-only stub matching the Unix Namespace API"
+    )]
     pub(super) fn create(&self, _: &str, _: &LiveFiles) -> Result<(File, Identity)> {
         unsupported()
     }
+    #[expect(
+        dead_code,
+        reason = "compile-only stub matching the Unix Namespace API"
+    )]
     pub(super) fn rename(&self, _: &str, _: &str, _: Identity, _: &LiveFiles) -> Result<()> {
         unsupported()
     }

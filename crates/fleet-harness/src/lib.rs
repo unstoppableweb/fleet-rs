@@ -13,6 +13,7 @@ pub mod attachments;
 pub mod compaction;
 pub mod endpoint;
 pub mod fake;
+pub mod managed_mcp;
 pub mod sink;
 pub mod spi;
 pub mod tools;

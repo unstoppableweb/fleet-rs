@@ -519,6 +519,16 @@ fn the_code_scanner_flags_unknown_commands() {
 }
 
 #[test]
+fn schedule_skill_documents_every_flag() {
+    let skill = std::fs::read_to_string(repo_root().join(SKILL_DIR).join("SKILL.md"))
+        .expect("read the fleet CLI skill");
+    assert!(
+        flags_in(&skill).contains("every"),
+        "{SKILL_DIR}/SKILL.md must document `fleet session schedule --every`"
+    );
+}
+
+#[test]
 fn mcp_login_skill_documents_recoverable_invalid_callback() {
     let skill = std::fs::read_to_string(repo_root().join(SKILL_DIR).join("SKILL.md"))
         .expect("read fleet CLI skill");

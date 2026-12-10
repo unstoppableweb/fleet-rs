@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use fleet_core::SessionId;
@@ -22,6 +22,7 @@ type WakeClaim = (WakeReservation, (Uuid, SessionId, u64));
 pub struct WriterReopen {
     store: Store,
     shutdown: CancellationToken,
+    retry_broker: Weak<Inner>,
     session: SessionId,
     begun: OwnerSnapshot,
     pending: bool,
@@ -34,6 +35,7 @@ impl WriterReopen {
 
     pub(crate) fn finished(&mut self) {
         self.pending = false;
+        retry_reopened(&self.retry_broker, self.session, self.begun.wait);
     }
 
     pub(crate) async fn abort(&mut self) {
@@ -50,6 +52,7 @@ impl Drop for WriterReopen {
         }
         let store = self.store.clone();
         let shutdown = self.shutdown.clone();
+        let retry_broker = self.retry_broker.clone();
         let (session, begun) = (self.session, self.begun);
         tokio::spawn(async move {
             let mut delay = Duration::from_millis(50);
@@ -57,7 +60,10 @@ impl Drop for WriterReopen {
                 tokio::select! {
                     () = shutdown.cancelled() => return,
                     finished = abort_reopen(&store, session, begun) => {
-                        if finished { return; }
+                        if finished {
+                            retry_reopened(&retry_broker, session, begun.wait);
+                            return;
+                        }
                     }
                 }
                 tokio::select! {
@@ -68,6 +74,32 @@ impl Drop for WriterReopen {
             }
         });
     }
+}
+
+fn retry_reopened(broker: &Weak<Inner>, session: SessionId, wait: Option<Uuid>) {
+    let Some(inner) = broker.upgrade() else {
+        return;
+    };
+    let mut state = inner.state.lock();
+    let Some(run) = state.runs.get_mut(&session) else {
+        return;
+    };
+    let Some(retry) = run
+        .retry_wait
+        .as_mut()
+        .filter(|retry| Some(retry.id) == wait)
+    else {
+        return;
+    };
+    retry.reopening = false;
+    if retry.cancel.is_cancelled() {
+        inner.reconcile_retry(session);
+    }
+    let root = run.rec.root;
+    let launched = inner.pump(&mut state, root, inner.limits().tree_concurrency_cap());
+    inner.publish_waits(&mut state);
+    drop(state);
+    inner.launch(launched);
 }
 
 async fn abort_reopen(store: &Store, session: SessionId, begun: OwnerSnapshot) -> bool {
@@ -106,12 +138,33 @@ impl Inner {
         };
         let inner = Arc::clone(self);
         tokio::spawn(async move {
-            inner
+            let retry_broker = {
+                let mut state = inner.state.lock();
+                if expected.phase == OwnerPhase::Waiting
+                    && let Some(run) = state.runs.get_mut(&session)
+                    && let Some(retry) = run
+                        .retry_wait
+                        .as_mut()
+                        .filter(|retry| Some(retry.id) == expected.wait)
+                {
+                    if run.settling || retry.reopening || run.reservation.is_some() {
+                        return Err(stale());
+                    }
+                    retry.reopening = true;
+                    Arc::downgrade(&inner)
+                } else {
+                    Weak::new()
+                }
+            };
+            if let Err(error) = inner
                 .deps
                 .store
                 .write(reopen_command(session, expected, ReopenUpdate::Begin))
                 .await
-                .map_err(continuation_error)?;
+            {
+                retry_reopened(&retry_broker, session, begun.wait);
+                return Err(continuation_error(error));
+            }
             if let Some(run) = inner.state.lock().runs.get_mut(&session) {
                 run.reopen_revision = mirrored_revision;
                 if let Some(end) = run.owned_wait.as_mut()
@@ -123,6 +176,7 @@ impl Inner {
             Ok(WriterReopen {
                 store: inner.deps.store.clone(),
                 shutdown: inner.deps.shutdown.clone(),
+                retry_broker,
                 session,
                 begun,
                 pending: true,
@@ -146,7 +200,6 @@ impl Inner {
             fence.abort().await;
             return Err(continuation_error(error));
         }
-        fence.finished();
         let key = InputOwner {
             life: Some(begun.key.revision),
             ..begun.key
@@ -158,12 +211,14 @@ impl Inner {
         {
             end.key = key;
         }
+        fence.finished();
         Ok(Some(key))
     }
 
     pub(super) async fn claim_continuation(
         &self,
         attempt: ResumeAttempt,
+        retry: Option<&super::state::RetryWait>,
     ) -> ServiceResult<Option<WakeClaim>> {
         let child = attempt.key.child;
         let (proof, end, scope) = {
@@ -177,6 +232,12 @@ impl Inner {
             let scope = (run.turn_life, run.rec.root, run.background_epoch);
             (grant.proof(), run.owned_wait, scope)
         };
+        if retry.is_some_and(|retry| {
+            retry.cancel.is_cancelled()
+                || !end.is_some_and(|end| end.evidence == EndEvidence::Waiting(retry.id))
+        }) {
+            return Err(stale());
+        }
         let Some(end) = end else {
             return Ok(None);
         };
@@ -293,6 +354,13 @@ impl Inner {
                 revision,
                 ..owner
             };
+            if let Some(retry) = run
+                .retry_wait
+                .as_ref()
+                .filter(|retry| retry.id == wake.waiting.wait)
+            {
+                retry.cancel.cancel();
+            }
             if let Some(wait) = run.background_wait.as_mut()
                 && wait.epoch == run.background_epoch
                 && wait.proof == Some(previous)
@@ -317,6 +385,10 @@ impl Inner {
     }
 
     async fn write_continuation(&self, command: Write) -> ServiceResult<()> {
+        #[cfg(test)]
+        if let Write::UndoWake { wake, .. } = &command {
+            self.gates.before_wake_undo.pause(wake.receiver).await;
+        }
         #[cfg(all(test, feature = "test-support"))]
         if let Write::UndoWake { wake, .. } = &command
             && self.gates.wake_undo_unknown.take(wake.receiver)

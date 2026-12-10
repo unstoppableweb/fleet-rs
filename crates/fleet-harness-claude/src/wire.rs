@@ -648,7 +648,7 @@ pub(crate) struct ImageSource<'a> {
 }
 
 /// `{"type":"control_request",...}` line.
-#[derive(Debug, Serialize)]
+#[derive(Serialize)]
 pub(crate) struct ControlRequestLine<'a> {
     #[serde(rename = "type")]
     pub(crate) ty: &'static str,
@@ -657,7 +657,7 @@ pub(crate) struct ControlRequestLine<'a> {
 }
 
 /// Requests the SDK side sends.
-#[derive(Debug, Serialize)]
+#[derive(Serialize)]
 #[serde(tag = "subtype", rename_all = "snake_case")]
 pub(crate) enum OutRequest<'a> {
     Initialize {
@@ -665,6 +665,12 @@ pub(crate) enum OutRequest<'a> {
         hooks: Option<()>,
         #[serde(rename = "sdkMcpServers", skip_serializing_if = "Option::is_none")]
         sdk_mcp_servers: Option<&'a [&'a str]>,
+        #[serde(rename = "appendSystemPrompt", skip_serializing_if = "Option::is_none")]
+        append_system_prompt: Option<&'a str>,
+    },
+    McpMessage {
+        server_name: &'a str,
+        message: &'a serde_json::Value,
     },
     Interrupt {
         /// Also drops the messages still queued in the CLI (steering
@@ -877,6 +883,7 @@ mod tests {
             OutRequest::Initialize {
                 hooks: None,
                 sdk_mcp_servers: Some(&servers),
+                append_system_prompt: None,
             },
         );
         let v: Value = serde_json::from_slice(&line).unwrap();

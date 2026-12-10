@@ -17,6 +17,7 @@ use fleet_protocol::{
 };
 use futures::{SinkExt as _, StreamExt as _};
 use tokio::io::{AsyncRead, AsyncWrite};
+#[cfg(unix)]
 use tokio::net::UnixStream;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::codec::{Framed, FramedRead};
@@ -73,6 +74,14 @@ impl Connector {
 
     /// Connects to a running daemon. [`ClientError::NotRunning`] if there is
     /// none.
+    #[cfg_attr(
+        not(unix),
+        expect(
+            clippy::unused_async,
+            clippy::unused_async_trait_impl,
+            reason = "matches the Unix async signature while non-Unix transport is unimplemented"
+        )
+    )]
     pub async fn connect(&self) -> Result<Client> {
         let paths = &self.inner.paths;
         let Some(discovery) = paths.read_discovery()? else {
@@ -94,25 +103,39 @@ impl Connector {
             }
             Err(error) => return Err(error),
         };
-        let stream = match UnixStream::connect(&discovery.socket).await {
-            Ok(stream) => stream,
-            Err(e) if is_absent(&e) => {
-                return Err(ClientError::NotRunning(discovery.socket));
-            }
-            Err(e) => {
-                return Err(ClientError::io(
-                    format!("connect {}", discovery.socket.display()),
-                    e,
-                ));
-            }
-        };
-        Client::start(
-            stream,
-            token.as_deref(),
-            &self.inner.options,
-            Some(self.clone()),
-        )
-        .await
+        #[cfg(unix)]
+        {
+            let stream = match UnixStream::connect(&discovery.socket).await {
+                Ok(stream) => stream,
+                Err(e) if is_absent(&e) => {
+                    return Err(ClientError::NotRunning(discovery.socket));
+                }
+                Err(e) => {
+                    return Err(ClientError::io(
+                        format!("connect {}", discovery.socket.display()),
+                        e,
+                    ));
+                }
+            };
+            Client::start(
+                stream,
+                token.as_deref(),
+                &self.inner.options,
+                Some(self.clone()),
+            )
+            .await
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = token;
+            Err(ClientError::io(
+                format!("connect {}", discovery.socket.display()),
+                std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "daemon transport is not implemented on this platform",
+                ),
+            ))
+        }
     }
 
     /// Connects, starting `fleetd` first when none is running. See
@@ -123,6 +146,7 @@ impl Connector {
 }
 
 /// Whether a connect error means "nobody is listening there".
+#[cfg(unix)]
 fn is_absent(e: &std::io::Error) -> bool {
     matches!(
         e.kind(),
@@ -416,6 +440,20 @@ impl Client {
         {
             return Err(ClientError::Unsupported {
                 method: fleet_protocol::handshake::feature::SESSION_LABELS,
+            });
+        }
+        if matches!(
+            body,
+            RequestBody::ScheduleSend {
+                every_s: Some(_),
+                ..
+            }
+        ) && !self
+            .manifest()
+            .has_feature(feature::SCHEDULED_SENDS_RECURRING)
+        {
+            return Err(ClientError::Unsupported {
+                method: feature::SCHEDULED_SENDS_RECURRING,
             });
         }
         if matches!(

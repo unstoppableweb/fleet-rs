@@ -477,6 +477,13 @@ impl AcpAgentConfig {
         self
     }
 
+    #[cfg_attr(
+        not(any(test, feature = "test-support")),
+        expect(
+            clippy::unused_self,
+            reason = "uses self when cfg(test) or feature test-support enables shared-window testing"
+        )
+    )]
     pub(crate) fn effective_sessions_per_process(&self) -> u32 {
         #[cfg(any(test, feature = "test-support"))]
         {

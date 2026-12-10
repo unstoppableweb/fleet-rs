@@ -1,5 +1,12 @@
 //! Read-time labels for the local GUI. Socket writers only read cached maps;
 //! secret resolution and inventory I/O run in a single background refresh.
+#![cfg_attr(
+    all(not(unix), not(test)),
+    expect(
+        dead_code,
+        reason = "account labels are only invoked by the Unix socket writer"
+    )
+)]
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;

@@ -9084,6 +9084,7 @@ mod tests {
 
     /// Every send checks each plugin folder against the identity
     /// fleet built or checked it with; a swapped folder refuses the open.
+    #[cfg(unix)]
     #[test]
     fn sent_dirs_refuses_a_swapped_folder() {
         use std::os::unix::fs::MetadataExt as _;

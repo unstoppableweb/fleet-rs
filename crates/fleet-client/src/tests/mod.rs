@@ -10,6 +10,7 @@ mod commands;
 mod import;
 #[cfg(unix)]
 mod paths;
+#[cfg(unix)]
 mod resumable;
 
 use std::time::Duration;

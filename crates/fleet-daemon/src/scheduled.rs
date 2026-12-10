@@ -31,7 +31,7 @@ use fleet_core::model::{InterruptionCause, UsageLimitKind};
 use fleet_core::model::{SendOptions, SessionStateKind};
 use fleet_core::scheduled::{
     CreatorProcess, MAX_AHEAD_MS, ScheduledBy, ScheduledClient, ScheduledCreator, ScheduledError,
-    ScheduledSend, ScheduledState,
+    ScheduledOccurrence, ScheduledSend, ScheduledState,
 };
 use fleet_core::{EndpointId, ScheduledSendId, SessionId, Timestamp, TurnId};
 use fleet_protocol::event::EventBody;
@@ -61,6 +61,8 @@ const KEEP_FINAL: Duration = Duration::from_hours(30 * 24);
 /// Most record JSON one `list_scheduled_sends` page carries: half the 8 MiB
 /// frame, leaving room for the envelope and the codec's own expansion.
 const MAX_PAGE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_ERROR_BYTES: usize = 1024;
+const OCCURRENCE_ERROR_RESERVE: usize = MAX_ERROR_BYTES + 32;
 /// How long a due send waits, in line and without a delivery slot, for its
 /// session to finish resuming or another send to it (then it fires anyway,
 /// and a still-settling session refuses it `conflict`). A running turn holds
@@ -99,7 +101,7 @@ const USAGE_RESUME_MARGIN_MS: i64 = 60_000;
 const USAGE_RESUME_BACKOFF_MS: i64 = 5 * 60_000;
 /// The longest unknown-reset wait.
 const USAGE_RESUME_MAX_BACKOFF_MS: i64 = 60 * 60_000;
-const RETRY_TRIES: u32 = 5;
+pub(crate) const RETRY_TRIES: u32 = 5;
 pub(crate) const RETRY_EXHAUSTED_CODE: &str = "retry_exhausted";
 const RETRY_EXHAUSTED_TEXT: &str =
     "The provider kept refusing the turn; there are no more automatic tries.";
@@ -403,7 +405,7 @@ impl Open {
     fn room_for(&self, session: SessionId, new: bool, added: usize) -> ServiceResult<()> {
         let full = |what: &str| {
             Err(ServiceError::exhausted(
-                format!("{what}; cancel some or wait for them to be sent"),
+                format!("{what}. Cancel a pending schedule or wait for a one-shot send to finish."),
                 60_000,
             ))
         };
@@ -417,15 +419,14 @@ impl Open {
                 "fleet already has {MAX_OPEN} pending scheduled sends"
             ));
         }
-        if self.bytes + added > MAX_OPEN_BYTES {
+        if (new || added > 0) && self.bytes + added > MAX_OPEN_BYTES {
             return full("pending scheduled sends already use 64 MiB of memory");
         }
         Ok(())
     }
 }
 
-/// What an open record costs in memory, roughly: its text, paths and creator
-/// tree.
+/// Approximate cost of text, paths, creator tree, and reserved error space.
 fn weight(send: &ScheduledSend) -> usize {
     let text: usize = send
         .input
@@ -449,6 +450,11 @@ fn weight(send: &ScheduledSend) -> usize {
         .map(|a| a.path.as_os_str().len())
         .sum::<usize>()
         + tree
+        + if send.every_s.is_some() {
+            OCCURRENCE_ERROR_RESERVE
+        } else {
+            0
+        }
 }
 
 fn is_automatic_usage_retry(send: &ScheduledSend) -> bool {
@@ -611,7 +617,14 @@ impl ScheduledSendService {
                 let mut interrupted = Vec::new();
                 for send in scheduled::open(conn)? {
                     if send.state == ScheduledState::Sending {
-                        let native_end = if let Some(turn) = send.turn {
+                        let native_end = if send.every_s.is_some()
+                            && send
+                                .error
+                                .as_ref()
+                                .is_some_and(|error| error.code == ACCEPTED_TURN_PENDING)
+                        {
+                            true
+                        } else if let Some(turn) = send.turn {
                             fleet_store::turns::get(conn, send.session, turn)?.is_some_and(|row| {
                                 row.ended_at.is_some()
                                     && matches!(
@@ -668,9 +681,20 @@ impl ScheduledSendService {
                     "the daemon stopped while sending it; check the session before sending it again",
                 )),
             };
+            if send.every_s.is_some() {
+                send.error = None;
+            }
             Self::apply_delivery_outcome(&mut send, outcome, verdict);
             if let Some(error) = &mut send.error {
                 error.code = "interrupted".into();
+            }
+            if let Some(next) = service
+                .persist_occurrence(&send, service.clock.now())
+                .await?
+            {
+                service.open.lock().await.insert(next.clone());
+                service.announce(&next);
+                continue;
             }
             match service.persist(&mut send, now).await {
                 Ok(()) => {
@@ -1877,6 +1901,8 @@ impl ScheduledSendService {
                     steer: false,
                 },
                 due_at,
+                every_s: None,
+                last_occurrence: None,
                 created_by,
                 state: ScheduledState::Pending,
                 turn: None,
@@ -2483,6 +2509,12 @@ impl ScheduledSendService {
             }
             _ => unreachable!("non-terminal scheduled delivery outcome: {row:?}"),
         }
+        if let Some(error) = &mut send.error
+            && error.message.len() > MAX_ERROR_BYTES
+        {
+            error.message =
+                error.message[..error.message.floor_char_boundary(MAX_ERROR_BYTES)].to_owned();
+        }
     }
 
     /// Records the outcome, retrying only the write and not delivery.
@@ -2495,6 +2527,7 @@ impl ScheduledSendService {
         Self::apply_delivery_outcome(&mut send, row, outcome);
         let mut attempt = 0_u32;
         let mut pending_receipt_saved = false;
+        let completed_at = self.clock.now();
         loop {
             attempt = attempt.saturating_add(1);
             let mut open = self.open.lock().await;
@@ -2509,12 +2542,20 @@ impl ScheduledSendService {
             } else {
                 Ok(())
             };
+            let mut next = None;
             let (saved, receipt_row) = if let Err(error) = siblings {
                 let receipt = (send.state == ScheduledState::Sent)
                     .then(|| classify_scheduled_send(DeliveryEvidence::ReceiptPending));
                 (Err(error), receipt)
             } else {
-                let result = self.persist_write(&mut send, now).await;
+                let result = match self.persist_occurrence(&send, completed_at).await {
+                    Ok(Some(pending)) => {
+                        next = Some(pending);
+                        Ok(())
+                    }
+                    Ok(None) => self.persist_write(&mut send, now).await,
+                    Err(error) => Err(error),
+                };
                 let receipt = (send.state == ScheduledState::Sent && result.is_err()).then(|| {
                     classify_scheduled_send(
                         if matches!(result, Err(fleet_store::StoreError::GuardRefused)) {
@@ -2534,7 +2575,9 @@ impl ScheduledSendService {
                     {
                         open.take_usage_turn(send.session, turn);
                     }
-                    if send.state == ScheduledState::Pending {
+                    if let Some(next) = &next {
+                        open.insert(next.clone());
+                    } else if send.state == ScheduledState::Pending {
                         tracing::info!(id = %send.id, session = %send.session, ?row, "scheduled send put back: the daemon is stopping or the session is busy");
                         open.insert(send.clone());
                         if row == DeliveryOutcome::Busy {
@@ -2563,7 +2606,7 @@ impl ScheduledSendService {
                         }
                         tracing::info!(id = %send.id, session = %send.session, state = send.state.as_str(), "scheduled send fired");
                     }
-                    self.announce(&send);
+                    self.announce(next.as_ref().unwrap_or(&send));
                     drop(open);
                     self.wake.notify_one();
                     if send.state == ScheduledState::Failed {
@@ -2595,7 +2638,10 @@ impl ScheduledSendService {
                 let now = self.clock.now();
                 return self.end_gone(&mut *self.open.lock().await, send, now).await;
             }
-            if receipt_row == Some(DeliveryOutcome::ReceiptRetired) || attempt >= FINISH_ATTEMPTS {
+            if send.every_s.is_none()
+                && (receipt_row == Some(DeliveryOutcome::ReceiptRetired)
+                    || attempt >= FINISH_ATTEMPTS)
+            {
                 break;
             }
             tokio::select! {
@@ -2624,10 +2670,18 @@ impl ScheduledSendService {
         input: TurnInput,
         options: SendOptions,
         due_at: Timestamp,
+        every_s: Option<u64>,
     ) -> ServiceResult<ScheduledSend> {
         options.validate().map_err(ServiceError::invalid)?;
         let now = self.clock.now();
         check_due(due_at, now)?;
+        if every_s
+            .is_some_and(|seconds| !(60..=MAX_AHEAD_MS.unsigned_abs() / 1000).contains(&seconds))
+        {
+            return Err(ServiceError::invalid(
+                "every_s must be from 60 seconds to 366 days",
+            ));
+        }
         check_input(&input)?;
         self.check_attachments(&input).await?;
         let authority = self.reach.authority(&ctx.caller).await;
@@ -2646,6 +2700,8 @@ impl ScheduledSendService {
             input,
             options,
             due_at,
+            every_s,
+            last_occurrence: None,
             created_by: ScheduledBy::Client {
                 client: client_name(&ctx.client.name),
             },
@@ -2796,6 +2852,8 @@ impl ScheduledSendService {
                 steer: false,
             },
             due_at,
+            every_s: None,
+            last_occurrence: None,
             created_by: ScheduledBy::UsageLimit {
                 attempt: 1,
                 resets_at: limit.and_then(|limit| limit.resets_at),
@@ -3189,6 +3247,8 @@ impl ScheduledSendService {
                 steer: false,
             },
             due_at: now,
+            every_s: None,
+            last_occurrence: None,
             created_by: ScheduledBy::UsageLimit {
                 attempt: 1,
                 resets_at: None,
@@ -3449,10 +3509,65 @@ impl ScheduledSendService {
         send: &mut ScheduledSend,
         now: Timestamp,
     ) -> fleet_store::Result<()> {
+        let accepted = send.turn.filter(|_| send.state == ScheduledState::Sent);
+        self.persist_with_receipt(send, now, accepted).await
+    }
+
+    async fn persist_occurrence(
+        &self,
+        send: &ScheduledSend,
+        completed_at: Timestamp,
+    ) -> fleet_store::Result<Option<ScheduledSend>> {
+        let Some(seconds) = send
+            .every_s
+            .filter(|_| send.state != ScheduledState::Pending)
+        else {
+            return Ok(None);
+        };
+        let interval = (seconds * 1000).cast_signed();
+        let due = send.due_at.as_millis();
+        let elapsed = completed_at.as_millis().saturating_sub(due).max(0);
+        let mut next = send.clone();
+        next.due_at = Timestamp(
+            due.saturating_add(elapsed - elapsed % interval)
+                .saturating_add(interval),
+        );
+        next.state = ScheduledState::Pending;
+        next.turn = None;
+        next.error = None;
+        let mut occurrence = Box::new(ScheduledOccurrence {
+            due_at: send.due_at,
+            state: send.state,
+            turn: send.turn,
+            error: send.error.clone(),
+        });
+        let accepted = send.turn.filter(|_| send.state == ScheduledState::Sent);
+        next.last_occurrence = Some(occurrence.clone());
+        let now = self.clock.now();
+        if let Err(error) = self.persist_with_receipt(&mut next, now, accepted).await {
+            if !matches!(error, fleet_store::StoreError::GuardRefused) || accepted.is_none() {
+                return Err(error);
+            }
+            occurrence.error = Some(ScheduledError {
+                code: "receipt_retired".into(),
+                message: "the harness accepted the send, but the turn is no longer recorded".into(),
+            });
+            next.last_occurrence = Some(occurrence);
+            self.persist_with_receipt(&mut next, now, None).await?;
+        }
+        Ok(Some(next))
+    }
+
+    async fn persist_with_receipt(
+        &self,
+        send: &mut ScheduledSend,
+        now: Timestamp,
+        accepted: Option<TurnId>,
+    ) -> fleet_store::Result<()> {
         send.revision += 1;
         send.updated_at = now;
         let scheduled = WriteCmd::PutScheduledSend(Box::new(send.clone()));
-        let command = if let (ScheduledState::Sent, Some(turn)) = (send.state, send.turn) {
+        let command = if let Some(turn) = accepted {
             WriteCmd::Batch(vec![
                 WriteCmd::RecordAcceptedTurn(send.session, turn),
                 scheduled,
@@ -3777,6 +3892,43 @@ fn code_name(code: ErrorCode) -> CompactString {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn recurring_failure_keeps_its_admitted_weight() -> serde_json::Result<()> {
+        use super::{
+            MAX_ERROR_BYTES, MAX_OPEN_BYTES, Open, ScheduledError, ScheduledOccurrence,
+            ScheduledSend, ScheduledSendId, ScheduledState, SessionId, TurnInput, weight,
+        };
+
+        let session = SessionId::new();
+        let mut send: ScheduledSend = serde_json::from_value(serde_json::json!({
+            "id": ScheduledSendId::new(), "session": session, "input": TurnInput::text("test"),
+            "created_by": {"kind": "client", "client": "test"}, "state": "pending",
+            "every_s": 60, "due_at": 1, "created_at": 0, "updated_at": 0, "revision": 1,
+        }))?;
+        let admitted = weight(&send);
+        let mut open = Open {
+            bytes: MAX_OPEN_BYTES - admitted,
+            ..Open::default()
+        };
+        assert!(open.room_for(session, true, admitted).is_ok());
+        open.insert(send.clone());
+        send.last_occurrence = Some(Box::new(ScheduledOccurrence {
+            due_at: send.due_at,
+            state: ScheduledState::Failed,
+            turn: None,
+            error: Some(ScheduledError {
+                code: "state_mismatch".into(),
+                message: "x".repeat(MAX_ERROR_BYTES),
+            }),
+        }));
+        open.insert(send);
+        assert_eq!(open.bytes, MAX_OPEN_BYTES);
+        open.bytes += 1;
+        assert!(open.room_for(session, false, 0).is_ok());
+        assert!(open.room_for(session, false, 1).is_err());
+        Ok(())
+    }
+
     #[test]
     fn short_retry_delay_caps_and_staggers() {
         let id = super::SessionId::from_uuid(uuid::Uuid::from_u128(1));

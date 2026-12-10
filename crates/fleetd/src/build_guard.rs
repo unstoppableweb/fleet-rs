@@ -1,21 +1,33 @@
 //! The ferric build environment for fleet-run agents.
 
 use std::collections::BTreeSet;
+#[cfg(unix)]
 use std::ffi::OsStr;
+#[cfg(unix)]
 use std::io::Write as _;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::{Output, Stdio};
+#[cfg(unix)]
 use std::time::Duration;
 
+#[cfg(unix)]
 use anyhow::{Context as _, ensure};
-use fleet_daemon::config::{AgentBuild, FerricInstall};
-use fleet_daemon::endpoints::{RoutingConfig, startup_env_names};
-use fleet_harness::agent_build::{
-    OLD_SLOT_PREFIX, OLD_SLOT_VARS, STALE_VARS, retired_path_edit, valid_path_entry,
-};
+use fleet_daemon::config::AgentBuild;
+#[cfg(unix)]
+use fleet_daemon::config::FerricInstall;
+use fleet_daemon::endpoints::RoutingConfig;
+#[cfg(unix)]
+use fleet_daemon::endpoints::startup_env_names;
+use fleet_harness::agent_build::{OLD_SLOT_PREFIX, OLD_SLOT_VARS, retired_path_edit};
+#[cfg(unix)]
+use fleet_harness::agent_build::{STALE_VARS, valid_path_entry};
 use serde::Deserialize;
+#[cfg(unix)]
 use tokio::io::{AsyncRead, AsyncReadExt as _};
+#[cfg(unix)]
 use tokio::process::Command;
 
 #[derive(Debug, Default, Deserialize)]
@@ -34,6 +46,13 @@ pub(crate) struct BuildSection {
     slots: Option<u32>,
 }
 
+#[cfg_attr(
+    not(unix),
+    expect(
+        clippy::unused_async,
+        reason = "matches the Unix async signature while non-Unix ferric build guard is unimplemented"
+    )
+)]
 pub(crate) async fn prepare(
     paths: &fleet_daemon::Paths,
     cfg: &BuildSection,
@@ -55,14 +74,24 @@ pub(crate) async fn prepare(
         }))
         .collect();
     let (build, mut env) = if cfg.enabled {
-        let (blocked, policy_complete) = startup_env_names(paths.db.clone(), routing).await?;
-        match prepare_env(paths, cfg, &blocked, policy_complete, &retired_slots).await {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                let error = AgentBuild::refusal(&error.to_string());
-                tracing::error!(%error, "agent session opens are disabled");
-                (AgentBuild::Unavailable(error), Vec::new())
+        #[cfg(unix)]
+        {
+            let (blocked, policy_complete) = startup_env_names(paths.db.clone(), routing).await?;
+            match prepare_env(paths, cfg, &blocked, policy_complete, &retired_slots).await {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    let error = AgentBuild::refusal(&error.to_string());
+                    tracing::error!(%error, "agent session opens are disabled");
+                    (AgentBuild::Unavailable(error), Vec::new())
+                }
             }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (paths, routing, &cfg.ferric_home, cfg.incremental);
+            let error = AgentBuild::refusal("ferric build guard is not supported on this platform");
+            tracing::error!(%error, "agent session opens are disabled");
+            (AgentBuild::Unavailable(error), Vec::new())
         }
     } else {
         let mut env: Vec<_> = std::env::var_os("PATH")
@@ -84,6 +113,7 @@ pub(crate) async fn prepare(
     Ok((build, env))
 }
 
+#[cfg(unix)]
 async fn prepare_env(
     paths: &fleet_daemon::Paths,
     cfg: &BuildSection,
@@ -203,6 +233,7 @@ async fn prepare_env(
     Ok((AgentBuild::Ferric(install), env))
 }
 
+#[cfg(unix)]
 async fn invoke(
     home: &Path,
     path: &OsStr,
@@ -257,6 +288,7 @@ async fn invoke(
         .with_context(|| format!("ferric {} timed out", args.join(" ")))?
 }
 
+#[cfg(unix)]
 async fn read_probe(stream: impl AsyncRead + Unpin) -> anyhow::Result<Vec<u8>> {
     const LIMIT: usize = 64 * 1024;
     let mut bytes = Vec::new();
@@ -268,6 +300,7 @@ async fn read_probe(stream: impl AsyncRead + Unpin) -> anyhow::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+#[cfg(unix)]
 #[derive(Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum Health {
@@ -276,12 +309,14 @@ enum Health {
     Fail,
 }
 
+#[cfg(unix)]
 #[derive(Deserialize)]
 struct Check {
     name: String,
     status: Health,
 }
 
+#[cfg(unix)]
 fn check_doctor(stdout: &[u8]) -> anyhow::Result<()> {
     let checks: Vec<Check> = serde_json::from_slice(stdout)
         .map_err(|_| anyhow::anyhow!("ferric doctor did not return a valid report"))?;
@@ -300,12 +335,14 @@ fn check_doctor(stdout: &[u8]) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 struct Env {
     home: String,
     path: String,
     jobs: Option<u32>,
 }
 
+#[cfg(unix)]
 fn parse_env(text: &str) -> anyhow::Result<Env> {
     let mut home = None;
     let mut path = None;
@@ -350,6 +387,7 @@ fn parse_env(text: &str) -> anyhow::Result<Env> {
     })
 }
 
+#[cfg(unix)]
 fn write_claude_env(
     home: &Path,
     file: &Path,
