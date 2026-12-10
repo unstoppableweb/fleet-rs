@@ -419,6 +419,16 @@ impl HarnessDriver for CodexDriver {
         spec: SessionSpec,
         sink: EventSink,
     ) -> Result<Arc<dyn HarnessSession>, HarnessError> {
+        #[cfg(unix)]
+        let plan = if self.cfg.patch_bin.is_some() {
+            let (cfg, spec) = (Arc::clone(&self.cfg), spec.clone());
+            tokio::task::spawn_blocking(move || plan_open(&cfg, &spec))
+                .await
+                .map_err(|err| HarnessError::Unavailable(format!("Codex open: {err}")))??
+        } else {
+            plan_open(&self.cfg, &spec)?
+        };
+        #[cfg(not(unix))]
         let plan = plan_open(&self.cfg, &spec)?;
         // The thread must not load here while an earlier process may still
         // hold it (two writers of one rollout). Waited for before taking a
@@ -1272,11 +1282,11 @@ pub(crate) fn plan_open(cfg: &CodexConfig, spec: &SessionSpec) -> Result<OpenPla
             let path = profile.env().iter().find(|(name, _)| name == "PATH");
             let inherited = || env::var_os("PATH");
             let path = path.map_or_else(inherited, |(_, path)| path.as_ref().map(Into::into));
-            let path = path.unwrap_or_else(|| "/usr/bin:/bin".into());
+            let search_path = path.as_deref().unwrap_or(OsStr::new("/usr/bin:/bin"));
             let name = Path::new(profile.binary());
             let bare = name.file_name() == Some(name.as_os_str());
             let empty = OsStr::new("");
-            let search = if bare { path.as_os_str() } else { empty };
+            let search = if bare { search_path } else { empty };
             let display = name.display();
             let missing = || HarnessError::Unavailable(format!("cannot execute Codex: {display}"));
             let mut files = env::split_paths(search).map(|dir| dir.join(name));
@@ -1285,23 +1295,25 @@ pub(crate) fn plan_open(cfg: &CodexConfig, spec: &SessionSpec) -> Result<OpenPla
             let binary = std::path::absolute(file.ok_or_else(missing)?).map_err(|_| missing())?;
             let target = binary.to_str().ok_or_else(missing)?;
             let shim = publish_patch_shim(dir, target)?;
+            let policy = config.0.get("shell_environment_policy");
             let shell_path = config
                 .0
                 .get(PATH_KEY)
                 .or_else(|| config.0.get("shell_environment_policy.set")?.get("PATH"))
-                .or_else(|| {
-                    config
-                        .0
-                        .get("shell_environment_policy")?
-                        .pointer("/set/PATH")
-                })
+                .or_else(|| policy?.pointer("/set/PATH"))
                 .and_then(Value::as_str)
-                .map_or(path.as_os_str(), OsStr::new);
-            let entries = std::iter::once(shim).chain(env::split_paths(shell_path));
-            let Ok(Ok(shell_path)) = env::join_paths(entries).map(OsString::into_string) else {
-                return Err(HarnessError::Unavailable("invalid Codex shell PATH".into()));
-            };
-            config.set(PATH_KEY, shell_path);
+                .map(OsStr::new);
+            if let Some(base) = shell_path.or(path.as_deref()) {
+                let entries = std::iter::once(shim).chain(env::split_paths(base));
+                let Ok(Ok(joined)) = env::join_paths(entries).map(OsString::into_string) else {
+                    return Err(HarnessError::Unavailable("invalid Codex PATH".into()));
+                };
+                if shell_path.is_some() {
+                    config.set(PATH_KEY, joined);
+                } else {
+                    profile = profile.with_session_env(vec![("PATH".into(), Some(joined))]);
+                }
+            }
             profile.binary = binary.into_os_string();
         }
         profile
@@ -1332,12 +1344,20 @@ fn publish_patch_shim(root: &std::path::Path, target: &str) -> Result<PathBuf, H
     let quoted = target.replace('\'', "'\\''");
     let script = format!("#!/bin/sh\nexec '{quoted}' --codex-run-as-apply-patch \"$@\"\n");
     let dir = root.join(data_encoding::HEXLOWER.encode(&Sha256::digest(script.as_bytes())));
+    let destination = dir.join("apply_patch");
+    if fs::symlink_metadata(&destination)
+        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o7777 == 0o700)
+        && fs::read(&destination).is_ok_and(|bytes| bytes == script.as_bytes())
+    {
+        return Ok(dir);
+    }
     fs::create_dir_all(&dir)?;
     let mut file = shim_tempfile::NamedTempFile::new_in(&dir)?;
     file.write_all(script.as_bytes())?;
     file.as_file()
         .set_permissions(fs::Permissions::from_mode(0o700))?;
-    file.persist(dir.join("apply_patch"))
+    file.into_temp_path()
+        .persist(destination)
         .map_err(|err| err.error)?;
     Ok(dir)
 }

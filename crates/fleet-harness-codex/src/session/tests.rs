@@ -2861,7 +2861,9 @@ async fn patch_shim_preserves_configured_shell_path() {
         }
         let config = patch_shim_thread_config(cfg, session).await;
         let actual = config[PATH_KEY].as_str().unwrap();
-        let (head, tail) = actual.split_once(':').unwrap();
+        let (head, tail) = actual
+            .split_once(':')
+            .expect("prepend shim to configured shell PATH");
         assert!(std::path::Path::new(head).starts_with(temp.path()));
         assert_eq!(tail, expected, "preserve configured shell PATH");
         assert_eq!(
@@ -2898,6 +2900,7 @@ async fn patch_shim_uses_selected_binary_with_restricted_environment() {
         let cfg = CodexConfig {
             binary: binary.clone(),
             patch_bin: Some(shims.clone()),
+            extra_thread_config: vec![("shell_environment_policy.set.PATH".into(), json!("/bin"))],
             ..test_config()
         };
         let mut session = spec();
