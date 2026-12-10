@@ -411,8 +411,11 @@ Create and change things:
   on the operation identifier as a turn. Normal sends remain independent. Forks can be refused
   until Fleet persists the history through the original provider lease's close. Update an older
   MCP client if the daemon refuses the request because it cannot decode the receipt. The Antigravity ACP
-  preset requires the agent to advertise `/compact`. Queued compaction fails
-  without sending `/compact` if cancelled prompts outlast their cancel grace.
+  preset requires the agent to advertise `/compact`.
+  `queued: true` means the daemon queued the request. It does not mean
+  the ACP writer queue accepted the prompt. Writer acceptance does not
+  mean that compaction is complete. Queued compaction fails without
+  sending `/compact` if cancelled prompts outlast their cancel grace.
   Retry after those prompts receive their own replies or the agent process
   exits. This also applies after reattach. ACP compaction denies tool
   permissions and questions. It fails if the agent does not reply by the

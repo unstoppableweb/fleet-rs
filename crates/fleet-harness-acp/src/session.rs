@@ -12,8 +12,8 @@
 //!
 //! [`HarnessSession`] methods are bounded by [`HANDLE_CALL_BUDGET`] and are
 //! cancel-safe. The handle reserves inbox capacity before committing a prompt
-//! or interrupt synchronously. Steering and compaction wait for the actor's
-//! decision, not for the agent's response.
+//! or interrupt synchronously. Steering waits for the actor's decision.
+//! Compaction waits for writer acceptance, not for the agent's response.
 //! Protocol round trips (mode and model changes, `session/close`) run in
 //! spawned tasks or in the actor; their outcome is reported through the sink.
 //!
@@ -192,9 +192,8 @@ pub(crate) enum Cmd {
         reply: oneshot::Sender<Result<(), HarnessError>>,
     },
     Compact {
-        turn: TurnId,
-        epoch: Option<AuthorityEpoch>,
-        reply: oneshot::Sender<Result<(), HarnessError>>,
+        check: CheckedPrompt,
+        prompt: Vec<acp::ContentBlock>,
     },
     Interrupted {
         first_sequence: u64,
@@ -640,12 +639,6 @@ struct SessionOptions {
 }
 
 impl SessionOptions {
-    fn capture_turn(&mut self, turn: TurnId) -> (Option<CompactString>, Option<CompactString>) {
-        let attribution = self.attribution();
-        self.applied_turn_model = attribution.0.clone().map(|model| (turn, model));
-        attribution
-    }
-
     fn want(&mut self, what: Named) -> &mut Option<String> {
         match what {
             Named::Model => &mut self.want_model,
@@ -977,6 +970,7 @@ impl TurnState {
         self.active.is_some() || self.prompt.is_some()
     }
 
+    #[cfg(test)]
     fn begin(&mut self, compacting: bool) -> u64 {
         let sequence = self.next_sequence;
         self.next_sequence += 1;
@@ -1022,6 +1016,7 @@ pub(crate) struct CheckedPrompt {
 struct PendingPrompt {
     key: PromptKey,
     turn: TurnId,
+    compacting: bool,
     epoch: Option<AuthorityEpoch>,
     cancel: Option<LaunchCancellation>,
     held: Option<HeldSettings>,
@@ -1116,7 +1111,7 @@ impl CheckedPrompt {
                             return Err(HarnessError::Timeout("harness did not answer in time"));
                         }
                         enqueue()?;
-                        turns.activate(key.turn, false);
+                        turns.activate(key.turn, pending.compacting);
                         *generation = Some(key.turn);
                         if let Cmd::StartTurn { attribution, .. } = &pending.start {
                             options.applied_turn_model =
@@ -1168,15 +1163,12 @@ impl Shared {
         self.turn_reserved.store(false, Ordering::Release);
     }
 
-    fn stage_prompt(
+    fn register_prompt(
         self: &Arc<Self>,
-        turns: &mut TurnState,
-        pending: PendingPrompt,
         check: CheckedPrompt,
-        receipt: PromptReceipt,
         prompt: Vec<acp::ContentBlock>,
     ) -> Result<(), HarnessError> {
-        let key = pending.key;
+        let key = check.key;
         let bridge = self
             .conn
             .publications
@@ -1197,11 +1189,8 @@ impl Shared {
         .is_err()
         {
             bridge.take_checked(&id);
-            self.discard_prompt(key);
             return Err(HarnessError::Closed.not_dispatched());
         }
-        self.turn_reserved.store(true, Ordering::Release);
-        turns.prompt = Some((pending, receipt));
         Ok(())
     }
 
@@ -1739,13 +1728,6 @@ impl Shared {
 
     fn seal_permission_scope(&self) {
         self.conn.permission_claims.seal_route(
-            self.acp_id.0.as_ref(),
-            self.route_token.load(Ordering::Acquire),
-        );
-    }
-
-    fn reopen_permission_scope(&self) {
-        self.conn.permission_claims.open_route(
             self.acp_id.0.as_ref(),
             self.route_token.load(Ordering::Acquire),
         );
@@ -5334,23 +5316,33 @@ impl AcpSession {
         epoch: Option<AuthorityEpoch>,
         model_hook: Option<&TurnModelHook<'_>>,
         cancel: Option<&LaunchCancellation>,
+        compacting: bool,
     ) -> Result<(), HarnessError> {
         let shared = &self.shared;
-        let _work = shared
+        let work = shared
             .conn
             .router
             .work_until(Instant::now() + ENQUEUE_BUDGET)
             .await?;
-        self.preflight_turn(&input)?;
+        if !compacting {
+            self.preflight_turn(&input)?;
+        }
         let (prompt, echo) = self.prepare_prompt(&input).await?;
+        let compact = if compacting {
+            Some(reserve_dispatch(&self.tx).await?)
+        } else {
+            None
+        };
         let permit = reserve_dispatch(&self.tx).await?;
         // The confirmation's budget starts once the queue has room.
         let deadline = Instant::now() + CONFIRM_BUDGET;
         // A guarded session's model and effort are applied and confirmed under
         // the config lock, held until the prompt is sent.
-        let config = self.guard_prompt(deadline, Some(turn)).await?;
+        let config = self
+            .guard_prompt(deadline, (!compacting).then_some(turn))
+            .await?;
         #[cfg(feature = "test-support")]
-        if let Some(gate) = &shared.agent.prompt_confirmed_gate {
+        if !compacting && let Some(gate) = &shared.agent.prompt_confirmed_gate {
             gate();
         }
         check_admission(shared.build_check.as_ref()).map_err(HarnessError::not_dispatched)?;
@@ -5395,6 +5387,7 @@ impl AcpSession {
             let pending = PendingPrompt {
                 key,
                 turn,
+                compacting,
                 epoch,
                 cancel: cancel.cloned(),
                 held: input.meta.held_settings().cloned(),
@@ -5407,9 +5400,17 @@ impl AcpSession {
                 verdict: Arc::clone(&verdict),
                 wake,
             };
-            if let Err(error) =
-                shared.stage_prompt(&mut turns, pending, check.clone(), receipt, prompt)
-            {
+            shared.turn_reserved.store(true, Ordering::Release);
+            turns.prompt = Some((pending, receipt));
+            if let Some(permit) = compact {
+                drop(work);
+                permit.send(Inbound::Cmd(Cmd::Compact {
+                    check: check.clone(),
+                    prompt,
+                }));
+            } else if let Err(error) = shared.register_prompt(check.clone(), prompt) {
+                turns.prompt.take();
+                shared.discard_prompt(key);
                 if let Some(observe) = model_hook {
                     observe(TurnModelEvent::DispatchFailed);
                 }
@@ -5521,7 +5522,8 @@ impl HarnessSession for AcpSession {
         input: TurnInput,
         epoch: Option<AuthorityEpoch>,
     ) -> Result<(), HarnessError> {
-        self.dispatch_prompt(turn, input, epoch, None, None).await
+        self.dispatch_prompt(turn, input, epoch, None, None, false)
+            .await
     }
 
     async fn start_turn_with_model(
@@ -5531,7 +5533,7 @@ impl HarnessSession for AcpSession {
         epoch: Option<AuthorityEpoch>,
         model_hook: Option<&TurnModelHook<'_>>,
     ) -> Result<(), HarnessError> {
-        self.dispatch_prompt(turn, input, epoch, model_hook, None)
+        self.dispatch_prompt(turn, input, epoch, model_hook, None, false)
             .await
     }
 
@@ -5543,7 +5545,7 @@ impl HarnessSession for AcpSession {
         model_hook: Option<&TurnModelHook<'_>>,
         cancel: &LaunchCancellation,
     ) -> Result<(), HarnessError> {
-        self.dispatch_prompt(turn, input, epoch, model_hook, Some(cancel))
+        self.dispatch_prompt(turn, input, epoch, model_hook, Some(cancel), false)
             .await
     }
 
@@ -5614,16 +5616,8 @@ impl HarnessSession for AcpSession {
             return Err(HarnessError::Unsupported("compact instructions"));
         }
         self.shared.check_open()?;
-        // `/compact` is a prompt the model answers: guarded like a turn.
-        let _config = self
-            .guard_prompt(Instant::now() + CONFIRM_BUDGET, None)
-            .await?;
-        self.actor_decision("ACP compaction acceptance", |reply| Cmd::Compact {
-            turn,
-            epoch,
-            reply,
-        })
-        .await
+        self.dispatch_prompt(turn, TurnInput::text("/compact"), epoch, None, None, true)
+            .await
     }
 
     async fn interrupt(&self) -> Result<(), HarnessError> {
@@ -6756,7 +6750,10 @@ impl Actor {
                 self.on_steer(first_sequence, prompt, content, echo, epoch.as_ref(), reply);
                 self.then_flush().await
             }
-            Cmd::Compact { turn, epoch, reply } => self.compact(turn, epoch.as_ref(), reply).await,
+            Cmd::Compact { check, prompt } => {
+                self.compact(check, prompt);
+                Flow::Continue
+            }
             Cmd::Interrupted {
                 first_sequence,
                 deadline,
@@ -6968,61 +6965,36 @@ impl Actor {
         Flow::Continue
     }
 
-    async fn compact(
-        &mut self,
-        turn: TurnId,
-        epoch: Option<&AuthorityEpoch>,
-        reply: oneshot::Sender<Result<(), HarnessError>>,
-    ) -> Flow {
-        let echo = String::from("/compact");
-        let input = TurnInput::text(echo.as_str());
-        let prompt = vec![acp::ContentBlock::from(echo.as_str())];
-        let attribution = {
-            let mut turns = self.shared.turns.lock();
-            let mut options = self.shared.options.lock();
-            let accepted = self.shared.check_open().and_then(|()| {
-                check_admission(self.shared.build_check.as_ref())?;
-                if turns.busy() {
-                    Err(HarnessError::Busy)
-                } else if !self.compact_available {
-                    Err(HarnessError::Unsupported("compact"))
-                } else if self.shared.guard.as_ref().is_some_and(|guard| {
-                    guard.pending(self.shared.acp_id.0.as_ref())
-                }) {
-                    Err(HarnessError::Unavailable(
-                        "ACP compaction waits for cancelled prompts to settle; retry after the agent replies or its process exits".into(),
-                    ))
-                } else {
-                    AuthorityEpoch::check(epoch)
-                }
-            });
-            if let Err(error) = accepted {
-                drop(options);
-                drop(turns);
-                let _ = reply.send(Err(error));
-                return Flow::Continue;
-            }
-            self.shared.turn_reserved.store(true, Ordering::Release);
-            if reply.send(Ok(())).is_err() {
-                self.shared.turn_reserved.store(false, Ordering::Release);
-                return Flow::Continue;
-            }
-            let sequence = turns.begin(true);
-            self.shared.reopen_permission_scope();
-            self.refused.start_turn(sequence, || {});
-            self.shared.resume_forms();
-            self.compact_deadline = Some(Instant::now() + self.tuning.compact_timeout);
-            self.shared.publish_prompt(sequence, sequence, prompt);
-            options.capture_turn(turn)
+    fn compact(&self, check: CheckedPrompt, prompt: Vec<acp::ContentBlock>) {
+        let shared = &self.shared;
+        let mut turns = shared.turns.lock();
+        let Some((pending, _)) = turns
+            .prompt
+            .as_ref()
+            .filter(|(pending, _)| pending.key == check.key)
+        else {
+            return;
         };
-        self.start_turn(
-            turn,
-            (input.meta.echo(), input.content),
-            echo,
-            attribution,
-            None,
-        )
-        .await
+        let accepted = shared.check_open().and_then(|()| {
+            check_admission(shared.build_check.as_ref())?;
+            if !self.compact_available {
+                Err(HarnessError::Unsupported("compact"))
+            } else if shared.guard.as_ref().is_some_and(|guard| guard.pending(&shared.acp_id.0)) {
+                Err(HarnessError::Unavailable(
+                    "ACP compaction waits for cancelled prompts to settle; retry after the agent replies or its process exits".into(),
+                ))
+            } else {
+                AuthorityEpoch::check(pending.epoch.as_ref())
+            }
+        });
+        if let Err(error) = accepted.and_then(|()| shared.register_prompt(check, prompt))
+            && let Some((pending, receipt)) = turns.prompt.take()
+        {
+            shared.discard_prompt(pending.key);
+            *receipt.verdict.lock() = Some(Err(error));
+            drop(turns);
+            let _ = receipt.wake.send(());
+        }
     }
 
     async fn start_turn(
@@ -7054,8 +7026,11 @@ impl Actor {
             .lock()
             .active
             .as_ref()
-            .map(|active| active.first_sequence);
-        if let Some(first) = first {
+            .map(|active| (active.first_sequence, active.compacting));
+        if let Some((first, compacting)) = first {
+            if compacting {
+                self.compact_deadline = Some(Instant::now() + self.tuning.compact_timeout);
+            }
             self.await_response(first, content.0);
         }
         self.record_prompt(turn, content);

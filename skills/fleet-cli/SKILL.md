@@ -1224,6 +1224,9 @@ fleet session deny <ses> <req>                       # keep planning, send nothi
   and exits nonzero on timeout. "Compaction observed; trigger unknown" does not identify the request
   as the trigger. Without `--wait`, it exits 0 only for acknowledged submission.
   The Antigravity ACP preset requires the agent to advertise `/compact`.
+  `queued: true` means the daemon queued the request. It does not mean
+  the ACP writer queue accepted the prompt. Writer acceptance does not
+  mean that compaction is complete.
   If cancelled ACP prompts outlast the cancel grace, queued compaction fails
   without sending `/compact`. Retry after those prompts receive their own
   replies or the agent process exits. This also applies after reattach.
