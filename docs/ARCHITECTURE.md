@@ -8472,13 +8472,13 @@ key structure is Canopy's daemon-native vault's (ADR 7), as record format
   a sealed record as a credential. A value it signs in or sets again is
   written in plaintext (`mcp-oauth/` or `mcp/`), and the next upgrade seals or
   moves it again.
-- *Windows* (specified, not built; §13). The slot will be a
-  Credential Manager generic credential (`CredReadW`/`CredWriteW`/
-  `CredDeleteW`, `CRED_TYPE_GENERIC`, `CRED_PERSIST_LOCAL_MACHINE`, scoped to
-  the user) with target `fleet Safe Storage/vault-<vault id>`, through
-  `windows-sys` (`Win32_Security_Credentials`) behind `cfg(windows)`, as
-  Canopy's `credential_slots_win32.c:61-94`. Until fleet builds for Windows,
-  `OsKeychain` answers "no OS keychain on this platform" there.
+- *Windows* (§13). The slot is a Windows Credential Manager generic credential
+  (`CredReadW`/`CredWriteW`/`CredDeleteW`/`CredFree`, `CRED_TYPE_GENERIC`,
+  `CRED_PERSIST_LOCAL_MACHINE`, scoped to the user) with target
+  `fleet Safe Storage/<account>` (`fleet Safe Storage/vault-key-<hash>`),
+  through `windows-sys` (`Win32_Security_Credentials`) behind `cfg(windows)`.
+  `keychain:SERVICE/ACCOUNT` user secret references remain macOS-only
+  (`SecretError::Unsupported`).
 - *Tests.* Tests never use the real keychain. Daemon tests get an in-memory
   key store: `MemoryKeyStore`, which the test-support kernel openers force.
   Real daemons started by tests get `FLEET_VAULT_KEYS=ephemeral`, whose sealed
@@ -11776,9 +11776,10 @@ transport, process supervision, file vaults, and Windows-specific path
 handling.
 
 **Secure storage needs an OS keychain** (owner decision, 2026-11-10).
-- The vault's key-encryption key lives in the macOS login Keychain or the
-  Linux Secret Service (§8, "Sealed vault records"), and every vault entry is
-  sealed: MCP sign-ins and stored MCP values alike.
+- The vault's key-encryption key lives in the macOS login Keychain, the Linux
+  Secret Service, or the Windows Credential Manager (§8, "Sealed vault
+  records"), and every vault entry is sealed: MCP sign-ins and stored MCP
+  values alike.
 - A host without a usable one (a Mac over SSH with no GUI session, Linux
   without an unlocked Secret Service) refuses every sealed secret, and never
   falls back to plaintext. That is a supported configuration with fewer
@@ -11786,5 +11787,6 @@ handling.
 - Every feature that stores a secret names that reason in its status output,
   and is listed in the README's "Secure storage and the OS keychain". That
   section is the user-facing record of this limitation.
-- Windows gets a Credential Manager backend with the Windows port, specified
-  in §8 ("Sealed vault records", *Windows*) and not built yet.
+- Windows uses Credential Manager for the sealed-vault slot (`OsKeychain`,
+  specified in §8 "Sealed vault records", *Windows*); user
+  `keychain:SERVICE/ACCOUNT` secret references remain macOS-only.
