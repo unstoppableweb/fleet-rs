@@ -591,7 +591,6 @@ impl AcpAgentConfig {
                 bearer: Some("RI_OPENAI_BEARER_TOKEN".into()),
                 api_key: None,
             });
-        agent.known.resume = true;
         agent.ri_fleet_home = Some(fleet_home.to_path_buf());
         agent.unavailable_reason = (!agent.command.is_absolute())
             .then(|| "ri executable not found; install ri and restart fleetd".into());

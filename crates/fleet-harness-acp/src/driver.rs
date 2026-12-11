@@ -525,6 +525,9 @@ impl HarnessDriver for AcpDriver {
             return Err(HarnessError::Unavailable(BINDING_CONFLICT.into()));
         }
         let agent = routed.unwrap_or(configured);
+        if agent.ri_fleet_home.is_some() && spec.permission_mode != PermissionMode::FullAccess {
+            return Err(HarnessError::Unsupported("ri requires Full Access"));
+        }
         let launch = agent.ri_launch(&mut spec.cwd).await?.map(Arc::new);
         let agent = launch.as_ref().unwrap_or(agent);
         let journal = spec
@@ -991,6 +994,33 @@ mod close_retry_tests {
     };
     use serde_json::{Value, json};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    #[tokio::test]
+    async fn ri_refuses_an_ask_mode_cold_close_retry() {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let agent = AcpAgentConfig::ri(home.path().join("ri"), home.path());
+        let driver = AcpDriver::new(AcpDriverConfig::new().agent(agent));
+        let mut spec =
+            SessionSpec::new(SessionId::new(), HarnessKind::Acp, workspace.path().into());
+        spec.permission_mode = PermissionMode::Ask;
+        let key = NativeKey {
+            namespace: Namespace {
+                agent: "ri".into(),
+                store: NativeStore::Primary,
+            },
+            native_id: "synthetic-close-retry".into(),
+        };
+        let error = driver
+            .retry_acp_close(spec, key, OperationId::new())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, HarnessError::Unsupported("ri requires Full Access")),
+            "{error}"
+        );
+        assert!(!home.path().join("acp").exists());
+    }
 
     struct RetryJournal {
         store: Store,

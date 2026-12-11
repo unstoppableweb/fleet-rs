@@ -322,6 +322,11 @@ impl HarnessDriver for Recorder {
         mut spec: SessionSpec,
         sink: EventSink,
     ) -> Result<Arc<dyn HarnessSession>, HarnessError> {
+        if spec.harness.agent.as_deref() == Some("ri")
+            && spec.permission_mode != PermissionMode::FullAccess
+        {
+            return Err(HarnessError::Unsupported("ri requires Full Access"));
+        }
         if let Some(probe) = &self.bearer_probe {
             let policy = self.gateway_env.get().unwrap();
             let Some(endpoint) = spec.endpoint.as_ref() else {
@@ -1486,6 +1491,18 @@ async fn ri_defaults_to_full_access_and_replays_before_checking_the_floor() {
         .unwrap_err();
     assert_eq!(error.code, ErrorCode::Unauthorized);
     assert_eq!(rig.opened.lock().len(), 2);
+    authority.floor = None;
+    ctx.meta.idempotency_key = Some("ri-correct-mode".into());
+    let error = sessions
+        .create_with_authority(&ctx, request(Some(PermissionMode::Ask)), &authority)
+        .await
+        .unwrap_err();
+    assert!(error.message.contains("requires Full Access"), "{error}");
+    let corrected = sessions
+        .create_with_authority(&ctx, request(Some(PermissionMode::FullAccess)), &authority)
+        .await
+        .unwrap();
+    assert_eq!(corrected.permission_mode, PermissionMode::FullAccess);
     rig.kernel.shutdown().await;
 }
 
@@ -1526,7 +1543,7 @@ async fn ri_refuses_an_ask_child_before_launch() {
     assert!(error.message.contains("ri requires Full Access"), "{error}");
     request.permission_mode = Some(PermissionMode::AcceptEdits);
     let error = sessions.create(&ctx, request).await.unwrap_err();
-    assert!(error.message.contains("ri requires Full Access"));
+    assert!(error.message.contains("ACP agent requires Full Access"));
     kernel.shutdown().await;
 }
 

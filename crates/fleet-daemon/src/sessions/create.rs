@@ -258,15 +258,20 @@ impl Env {
     ) -> ServiceResult<Arc<dyn HarnessDriver>> {
         let driver = self.driver_for(req.harness.kind)?;
         endpoint::resolve_agent(&mut req.harness, &*driver);
-        if req.harness.kind == HarnessKind::Acp && req.permission_mode.is_none() {
+        let mode = &mut req.permission_mode;
+        let full_access_only = req.harness.kind == HarnessKind::Acp && {
             let caps = driver.capabilities(req.harness.agent.as_deref());
-            if caps.permission_modes.as_slice() == [PermissionMode::FullAccess] {
-                req.permission_mode = Some(PermissionMode::FullAccess);
-            }
+            caps.permission_modes.as_slice() == [PermissionMode::FullAccess]
+        };
+        if full_access_only {
+            mode.get_or_insert(PermissionMode::FullAccess);
         }
         if let Some(authority) = authority {
-            let mode = *req.permission_mode.get_or_insert(PermissionMode::Ask);
+            let mode = *mode.get_or_insert(PermissionMode::Ask);
             Reach::check_mode(authority, mode, "create a session")?;
+        }
+        if full_access_only && *mode != Some(PermissionMode::FullAccess) {
+            return Err(ServiceError::invalid("ACP agent requires Full Access"));
         }
         crate::endpoints::check_agent_launch(
             &self.deps.config,

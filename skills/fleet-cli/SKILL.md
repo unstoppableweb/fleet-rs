@@ -180,10 +180,13 @@ project   a repository fleet knows (it keeps its own bare mirror)
   later, already-running descendants keep their route until they end or the
   user stops them.
 
-  Use `--harness acp --agent ri` after enabling `"ri"` in `[acp].agents` and
-  restarting `fleetd`. The ri preset defaults to Full Access. To set the mode
-  explicitly, use `--mode full-access`. For routed sessions, select an OpenAI
-  Chat endpoint.
+  To enable the ri preset, set `[ri].binary` to the absolute path of the ri
+  executable and restart `fleetd`. Fleet launches the preset from that path and
+  passes endpoint credentials only to the configured executable. Select ri
+  with `--harness acp --agent ri`. The preset defaults to Full Access. To set
+  the mode explicitly, use `--mode full-access`. For routed sessions, select an
+  OpenAI Chat endpoint. ri requires a gateway route for OpenAI Chat endpoints
+  with static headers.
 - Modes (`--mode`): `ask` (default), `accept-edits`, `plan`, `full-access`. fleet
   never raises a session above the mode it was created with.
 

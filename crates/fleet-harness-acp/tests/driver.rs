@@ -4270,6 +4270,7 @@ async fn ri_uses_typed_endpoint_env_without_setting_mode() {
         driver.capabilities(Some("ri")).permission_modes,
         [PermissionMode::FullAccess]
     );
+    assert!(!driver.capabilities(Some("ri")).resume);
     let mut request = spec("ri");
     request.cwd = cwd.clone();
     request.permission_mode = PermissionMode::FullAccess;
