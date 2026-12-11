@@ -1,4 +1,4 @@
-//! Serves the fleet MCP tools on stdin/stdout, the way `fleet mcp` will.
+//! Serves the fleet MCP tools on stdin/stdout, like `fleet serve mcp`.
 //!
 //! ```text
 //! FLEET_HOME=/tmp/fleet cargo run -p fleet-mcp --example serve_stdio

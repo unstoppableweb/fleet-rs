@@ -132,7 +132,7 @@ impl EnvScope {
 /// may be credentials.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct SpawnProfile {
-    binary: OsString,
+    pub(crate) binary: OsString,
     mode: PermissionMode,
     config_overrides: Vec<(String, String)>,
     env: Vec<(String, Option<String>)>,
