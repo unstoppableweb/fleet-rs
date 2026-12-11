@@ -39,7 +39,9 @@ Nothing else exists.
   the daemon's reason), with a dismiss icon and, where one click follows
   naturally, one `Secondary` action in `trailing`. A dialog that is still
   open shows a failure itself, once.
-- Notices sit between the page header and the facts, in the page column.
+- On detail pages, notices sit between the page header and the facts. In a
+  session, notices share the scroll area below the transcript with banners and
+  scheduled messages.
 
 ```rust
 // Correct

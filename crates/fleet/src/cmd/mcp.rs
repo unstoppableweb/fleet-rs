@@ -1,4 +1,4 @@
-//! `fleet mcp`: the fleet tools as an MCP server.
+//! `fleet serve mcp`: the fleet tools as an MCP server.
 
 use std::fmt::Write as _;
 #[cfg(unix)]
@@ -99,7 +99,7 @@ async fn http(ctx: &Ctx, args: &McpArgs, spawn: SpawnOptions) -> Result<ExitCode
 }
 
 /// The token file of this instance: named after the process, so two
-/// `fleet mcp --http` servers (and the daemon's own `mcp.token`) never
+/// `fleet serve mcp --http` servers (and the daemon's own `mcp.token`) never
 /// overwrite each other's token.
 fn default_token_file(ctx: &Ctx) -> std::path::PathBuf {
     ctx.paths
