@@ -27,7 +27,7 @@ const SKILL_DIR: &str = "skills/fleet-cli";
 
 /// Long flags the skill may show that belong to other programs (for example
 /// `claude mcp add --transport http ...`), so they are not fleet's to check.
-const EXTERNAL_FLAGS: &[&str] = &["transport"];
+const EXTERNAL_FLAGS: &[&str] = &["codex-run-as-apply-patch", "transport"];
 
 #[derive(Debug)]
 struct Cmd {
