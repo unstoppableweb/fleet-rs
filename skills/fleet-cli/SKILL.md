@@ -473,7 +473,7 @@ is invalid. A pending accepted turn counts as running even before its first even
 Steering is opt-in. Plain send still refuses an active turn (`Conflict`, exit 1).
 `fleet session steer <ses> <text|-> [--attach PATH] [--json]` injects guidance into
 that turn and reports `status: "steered"` when accepted. Claude and Codex support steering.
-For Antigravity ACP, a raw `/compact` prompt or steer is refused with
+For Antigravity ACP, a raw `/compact` prompt is refused with
 `Unsupported` after earlier session, capability, attachment (when present),
 and compaction checks pass. A locally refused prompt sends nothing and does
 not apply a deferred permission-mode restart. The CLI returns exit 1 for this
@@ -925,11 +925,8 @@ fleet session new --harness claude --worktree app/fix-x \
 `fleet session send <ses> "text"` starts a turn on an idle or parked session (parked
 resumes, and so does a **stopped** one that can resume: the prompt runs as its turn, with any
 delegate reports it missed in front, marked `[delegate update]`; one that cannot resume is
-refused with the reason). On a **running**
-session it normally fails with a Conflict, with a hint to use
-`fleet session steer <ses> -` or `fleet session send <ses> - --steer`.
-Claude, Codex and ACP agents with steering can steer (not the Antigravity
-preset: its model guard refuses a steer). For the others, interrupt or wait.
+refused with the reason).
+Claude and Codex support `fleet session steer <ses> -` and `fleet session send <ses> - --steer` during a running turn. Direct steering of a running ACP turn returns `Unsupported` (exit 5), even when the agent advertises steering. Wait for the ACP turn to end or interrupt it, then send the message. Separately, the broker can queue eligible peer messages for delivery after the turn ends.
 
 Without `--wait`, a held send to a top-level Antigravity session prints an acceptance message, or `status: "held"` and the turn ID in JSON.
 Fleet sends a held message when its turn can start. If the turn cannot start,

@@ -479,11 +479,11 @@ impl AcpAgentConfig {
 
     pub(crate) fn legacy_steer(&self) -> bool {
         self.steer_by_prompt && {
-            #[cfg(any(test, feature = "test-support"))]
+            #[cfg(all(debug_assertions, any(test, feature = "test-support")))]
             {
                 self.test_request_window.is_some()
             }
-            #[cfg(not(any(test, feature = "test-support")))]
+            #[cfg(not(all(debug_assertions, any(test, feature = "test-support"))))]
             false
         }
     }

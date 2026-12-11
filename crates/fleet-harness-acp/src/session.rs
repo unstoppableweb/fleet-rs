@@ -5744,11 +5744,11 @@ impl HarnessSession for AcpSession {
         if self.shared.caps.steer {
             return self.dispatch_steer(input, epoch).await;
         }
-        if self.shared.agent.require_model {
-            self.refuse_steer()?;
-        }
         if !self.shared.agent.legacy_steer() {
             return Err(HarnessError::Unsupported("steer"));
+        }
+        if self.shared.agent.require_model {
+            self.refuse_steer()?;
         }
         self.shared
             .check_open()
