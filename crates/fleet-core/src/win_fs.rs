@@ -8,7 +8,7 @@
 use std::ffi::{OsStr, OsString, c_void};
 use std::fs::File;
 use std::io::{self, ErrorKind};
-use std::mem::{MaybeUninit, offset_of, size_of, size_of_val};
+use std::mem::{MaybeUninit, offset_of, size_of};
 use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
 use std::os::windows::fs::FileExt as _;
 use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
@@ -30,6 +30,8 @@ pub const FILE_GENERIC_READ: u32 = 0x0012_0089;
 pub const DIR_READ_ACCESS: u32 =
     FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE;
 pub const SHARE_READ: u32 = 0x0001;
+pub const SHARE_WRITE: u32 = 0x0002;
+pub const SHARE_NO_DELETE: u32 = SHARE_READ | SHARE_WRITE;
 pub const SHARE_ALL: u32 = 0x0007;
 pub const FILE_OPEN: u32 = 1;
 pub const FILE_CREATE: u32 = 2;
@@ -38,7 +40,6 @@ pub const FILE_DIRECTORY_FILE: u32 = 0x0000_0001;
 pub const FILE_NON_DIRECTORY_FILE: u32 = 0x0000_0040;
 const INVALID_H: *mut c_void = (-1isize) as *mut c_void;
 
-type Ft = [u32; 2];
 type H = *mut c_void;
 type Iosb = [usize; 2];
 
@@ -88,13 +89,10 @@ unsafe extern "system" {
         f: u32,
         t: H,
     ) -> H;
-    fn GetCurrentProcess() -> H;
     fn GetFileInformationByHandle(f: H, i: *mut [u32; 13]) -> i32;
     fn GetFileInformationByHandleEx(f: H, class: i32, buf: H, len: u32) -> i32;
     fn GetFinalPathNameByHandleW(f: H, s: *mut u16, cap: u32, flags: u32) -> u32;
     fn GetNamedPipeServerProcessId(p: H, pid: *mut u32) -> i32;
-    fn GetProcessTimes(p: H, c: *mut Ft, e: *mut Ft, k: *mut Ft, u: *mut Ft) -> i32;
-    fn LocalFree(m: H) -> H;
     fn OpenProcess(a: u32, inh: i32, pid: u32) -> H;
     fn QueryFullProcessImageNameW(p: H, f: u32, s: *mut u16, n: *mut u32) -> i32;
     fn ReOpenFile(h: H, a: u32, s: u32, f: u32) -> H;
@@ -117,12 +115,6 @@ unsafe extern "system" {
     ) -> i32;
     fn NtSetInformationFile(h: H, io: *mut Iosb, info: H, len: u32, cls: u32) -> i32;
     fn RtlNtStatusToDosError(status: i32) -> u32;
-}
-#[link(name = "advapi32")]
-unsafe extern "system" {
-    fn OpenProcessToken(p: H, a: u32, o: *mut H) -> i32;
-    fn GetTokenInformation(t: H, c: u32, b: H, l: u32, r: *mut u32) -> i32;
-    fn ConvertSidToStringSidW(s: H, o: *mut *mut u16) -> i32;
 }
 #[link(name = "bcrypt")]
 unsafe extern "system" {
@@ -284,15 +276,24 @@ unsafe fn open_child_raw(
     }
     // SAFETY: `NtCreateFile` succeeded and returned an owned handle.
     let file = unsafe { File::from_raw_handle(h) };
-    let id = file_identity(&file)?;
-    if id.is_reparse_point() {
-        return Err(err_k(ErrorKind::PermissionDenied, "reparse point"));
-    }
-    if (opts & FILE_DIRECTORY_FILE) != 0 && !id.is_dir() {
-        return Err(io::Error::from(ErrorKind::NotADirectory));
-    }
-    if (opts & FILE_NON_DIRECTORY_FILE) != 0 && id.is_dir() {
-        return Err(io::Error::from(ErrorKind::IsADirectory));
+    let validate = || -> io::Result<()> {
+        let id = file_identity(&file)?;
+        if id.is_reparse_point() {
+            return Err(err_k(ErrorKind::PermissionDenied, "reparse point"));
+        }
+        if (opts & FILE_DIRECTORY_FILE) != 0 && !id.is_dir() {
+            return Err(io::Error::from(ErrorKind::NotADirectory));
+        }
+        if (opts & FILE_NON_DIRECTORY_FILE) != 0 && id.is_dir() {
+            return Err(io::Error::from(ErrorKind::IsADirectory));
+        }
+        Ok(())
+    };
+    if let Err(err) = validate() {
+        if disp == FILE_CREATE && (access & DELETE) != 0 {
+            let _ = delete_handle(&file);
+        }
+        return Err(err);
     }
     Ok(file)
 }
@@ -442,6 +443,7 @@ fn walk_dirs(
     root_w: &[u16],
     dirs: &[OsString],
     leaf_acc: u32,
+    leaf_share: u32,
     disp: u32,
     oa: u32,
 ) -> io::Result<File> {
@@ -449,8 +451,12 @@ fn walk_dirs(
     let mut cur = open_root_no_follow(root_w, if dirs.is_empty() { leaf_acc } else { mid })?;
     let last = dirs.len().saturating_sub(1);
     for (i, comp) in dirs.iter().enumerate() {
-        let acc = if i == last { leaf_acc } else { mid };
-        let spec = (acc, SHARE_ALL, disp, FILE_DIRECTORY_FILE, oa);
+        let (acc, share) = if i == last {
+            (leaf_acc, leaf_share)
+        } else {
+            (mid, SHARE_ALL)
+        };
+        let spec = (acc, share, disp, FILE_DIRECTORY_FILE, oa);
         // SAFETY: Null security descriptor is always valid for `open_child_raw`.
         cur = unsafe { open_child_raw(&cur, comp, spec, null_mut()) }?;
     }
@@ -467,6 +473,7 @@ pub fn open_dir_walk_no_follow(path: &Path) -> io::Result<File> {
         &root_w,
         &parts,
         DIR_READ_ACCESS,
+        SHARE_ALL,
         FILE_OPEN,
         OBJ_CASE_INSENSITIVE,
     )
@@ -486,6 +493,7 @@ pub fn open_parent_and_leaf_no_follow(path: &Path) -> io::Result<(File, OsString
             &root_w,
             &parts,
             DIR_READ_ACCESS,
+            SHARE_ALL,
             FILE_OPEN,
             OBJ_CASE_INSENSITIVE,
         )?,
@@ -565,9 +573,18 @@ pub fn handle_final_path(file: &File) -> io::Result<PathBuf> {
     Err(io::Error::other("final handle path grew"))
 }
 
-/// Reports whether `target` resides inside `root` by verifying volume serials, reconnecting
-/// `target`'s ancestor at `root`'s depth to `root`, walking the remaining suffix relative to
-/// `root` without following reparse points, and re-checking handle identity and final paths.
+type SameAuthorityParts = (Vec<u16>, Vec<OsString>, Vec<OsString>);
+
+fn parse_same_authority(tp: &Path, rp: &Path) -> io::Result<Option<SameAuthorityParts>> {
+    let (t_root, t_parts) = parse_walk_path(tp)?;
+    let (r_root, r_parts) = parse_walk_path(rp)?;
+    Ok(eq_wide_ci(&t_root, &r_root).then_some((t_root, t_parts, r_parts)))
+}
+
+/// Reports whether `target` resides inside `root` by verifying volume serials and root authority,
+/// reconnecting `target`'s ancestor at `root`'s depth to `root`, walking the remaining suffix
+/// relative to `root` without following reparse points while excluding concurrent renames
+/// (`SHARE_NO_DELETE`), and re-checking handle identity and final paths.
 ///
 /// # Errors
 /// Fails if either handle lacks a valid `StableFileId`, `root` is not a directory, or path query fails.
@@ -577,18 +594,21 @@ pub fn is_within_dir_handle(target: &File, root: &File) -> io::Result<bool> {
         return Err(err_k(ErrorKind::PermissionDenied, "root not a directory"));
     }
     let (tid, rid) = (tinfo.stable_id()?, rinfo.stable_id()?);
-    if tinfo.is_reparse_point() {
+    if tinfo.is_reparse_point() || tid.0 != rid.0 {
         return Ok(false);
     }
+    let tp = match handle_final_path(target) {
+        Ok(p) => p,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    let rp = handle_final_path(root)?;
+    let Some((t_root, t_parts, r_parts)) = parse_same_authority(&tp, &rp)? else {
+        return Ok(false);
+    };
     if tid == rid {
         return Ok(true);
     }
-    if tid.0 != rid.0 {
-        return Ok(false);
-    }
-    let (tp, rp) = (handle_final_path(target)?, handle_final_path(root)?);
-    let (t_root, t_parts) = parse_walk_path(&tp)?;
-    let (_, r_parts) = parse_walk_path(&rp)?;
     if t_parts.len() <= r_parts.len() {
         return Ok(false);
     }
@@ -596,14 +616,16 @@ pub fn is_within_dir_handle(target: &File, root: &File) -> io::Result<bool> {
         matches!(
             e.kind(),
             ErrorKind::NotFound | ErrorKind::PermissionDenied | ErrorKind::NotADirectory
-        )
+        ) || e.raw_os_error() == Some(32)
     };
     // Walk `target`'s kernel-normalized final path to `root`'s depth with exact-case lookups
-    // (`obj_attrs = 0`) so case-sensitive sibling directories are never conflated.
+    // (`obj_attrs = 0`) and `SHARE_NO_DELETE` on `boundary` so case-sensitive sibling directories
+    // are never conflated and concurrent renames are excluded while pinned.
     let boundary = match walk_dirs(
         &t_root,
         &t_parts[..r_parts.len()],
         DIR_READ_ACCESS,
+        SHARE_NO_DELETE,
         FILE_OPEN,
         0,
     ) {
@@ -619,7 +641,7 @@ pub fn is_within_dir_handle(target: &File, root: &File) -> io::Result<bool> {
     let mut held = Vec::with_capacity(suffix.len());
     held.push(boundary);
     for comp in &suffix[..suffix.len() - 1] {
-        let spec = (mid, SHARE_ALL, FILE_OPEN, FILE_DIRECTORY_FILE, 0);
+        let spec = (mid, SHARE_NO_DELETE, FILE_OPEN, FILE_DIRECTORY_FILE, 0);
         // SAFETY: Null security descriptor is always valid for `open_child_raw`.
         let next =
             match unsafe { open_child_raw(held.last().unwrap_or(root), comp, spec, null_mut()) } {
@@ -630,7 +652,15 @@ pub fn is_within_dir_handle(target: &File, root: &File) -> io::Result<bool> {
         held.push(next);
     }
     let leaf = &suffix[suffix.len() - 1];
-    let leaf_spec = (FILE_READ_ATTRIBUTES, SHARE_ALL, FILE_OPEN, 0, 0);
+    // `FILE_LIST_DIRECTORY` (`0x0001` == `FILE_READ_DATA`) ensures NT enforces `SHARE_NO_DELETE`
+    // in `IoCheckShareAccess` (metadata-only `FILE_READ_ATTRIBUTES` opens bypass share checks).
+    let leaf_spec = (
+        FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
+        SHARE_NO_DELETE,
+        FILE_OPEN,
+        0,
+        0,
+    );
     // SAFETY: Null security descriptor is always valid for `open_child_raw`.
     let reached =
         match unsafe { open_child_raw(held.last().unwrap_or(root), leaf, leaf_spec, null_mut()) } {
@@ -641,7 +671,11 @@ pub fn is_within_dir_handle(target: &File, root: &File) -> io::Result<bool> {
     if file_identity(&reached)?.stable_id()? != tid {
         return Ok(false);
     }
-    let stable = handle_final_path(target)? == tp && handle_final_path(root)? == rp;
+    let stable = match handle_final_path(target) {
+        Ok(tp2) => tp2 == tp && handle_final_path(root)? == rp,
+        Err(e) if e.kind() == ErrorKind::NotFound => false,
+        Err(e) => return Err(e),
+    };
     drop(reached);
     drop(held);
     Ok(stable)
@@ -798,11 +832,15 @@ fn norm_sep_wide(path: &Path) -> Vec<u16> {
 }
 
 fn trim_norm_wide(s: &[u16]) -> &[u16] {
+    let sep = u16::from(b'\\');
     let mut end = s.len();
-    while end > 0 && s[end - 1] == u16::from(b'\\') {
+    while end > 0 && s[end - 1] == sep {
         end -= 1;
     }
     let t = &s[..end];
+    if t.is_empty() && s.first() == Some(&sep) {
+        return &s[..1];
+    }
     let drv = t.len() == 2
         && u8::try_from(t[0]).is_ok_and(|c| c.is_ascii_alphabetic())
         && t[1] == u16::from(b':');
@@ -819,13 +857,17 @@ pub fn path_eq_ci(a: &Path, b: &Path) -> bool {
 /// Case-insensitive, component-boundary prefix check preserving the suffix's native UTF-16 units.
 #[must_use]
 pub fn strip_prefix_ci(path: &Path, root: &Path) -> Option<PathBuf> {
+    let sep = u16::from(b'\\');
     let (p_raw, r_raw) = (norm_sep_wide(path), norm_sep_wide(root));
     let (p, r) = (trim_norm_wide(&p_raw), trim_norm_wide(&r_raw));
     if r.is_empty() || p.len() < r.len() || !eq_wide_ci(&p[..r.len()], r) {
         return None;
     }
+    if r == [sep] && p.starts_with(&[sep, sep]) {
+        return None;
+    }
     let trim_lead = |mut s: &[u16]| {
-        while let Some(rest) = s.strip_prefix(&[u16::from(b'\\')]) {
+        while let Some(rest) = s.strip_prefix(&[sep]) {
             s = rest;
         }
         PathBuf::from(OsString::from_wide(s))
@@ -833,12 +875,12 @@ pub fn strip_prefix_ci(path: &Path, root: &Path) -> Option<PathBuf> {
     let tail = &p[r.len()..];
     if tail.is_empty() {
         Some(PathBuf::new())
-    } else if r.last() == Some(&u16::from(b'\\')) {
+    } else if r.last() == Some(&sep) {
         Some(trim_lead(tail))
     } else if r.last() == Some(&u16::from(b':')) {
         None
     } else {
-        tail.strip_prefix(&[u16::from(b'\\')]).map(trim_lead)
+        tail.strip_prefix(&[sep]).map(trim_lead)
     }
 }
 
@@ -884,21 +926,6 @@ fn open_proc_query(pid: u32) -> io::Result<OwnedHandle> {
     }
     // SAFETY: `raw` is a fresh non-null process handle.
     Ok(unsafe { OwnedHandle::from_raw_handle(raw) })
-}
-
-/// Returns the creation `FILETIME` for process `pid`.
-///
-/// # Errors
-/// Returns an OS error if `pid` cannot be opened or `GetProcessTimes` fails.
-pub fn process_creation_time(pid: u32) -> io::Result<u64> {
-    let proc = open_proc_query(pid)?;
-    let mut ft: [Ft; 4] = [[0; 2]; 4];
-    let p = ft.as_mut_ptr();
-    // SAFETY: `proc` has query access and `ft` holds 4 `Ft` values.
-    if unsafe { GetProcessTimes(proc.as_raw_handle(), p, p.add(1), p.add(2), p.add(3)) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok((u64::from(ft[0][1]) << 32) | u64::from(ft[0][0]))
 }
 
 /// Returns the full Win32 executable image path for process `pid`.
@@ -985,30 +1012,7 @@ pub fn normalize_pipe_home(home: &Path) -> String {
 /// Computes the deterministic daemon named-pipe path for `home` under the current user SID.
 #[must_use]
 pub fn home_pipe_path(home: &Path) -> Option<PathBuf> {
-    const W: usize = 128usize.div_ceil(size_of::<usize>());
-    let (mut raw, mut buf, mut need, mut wide) = (null_mut(), [0usize; W], 0u32, null_mut::<u16>());
-    let cap = u32::try_from(size_of_val(&buf)).unwrap_or(0);
-    // SAFETY: `GetCurrentProcess` is valid; `buf` (`cap` bytes >= 128) holds `TOKEN_USER` + SID.
-    let sid = unsafe {
-        if OpenProcessToken(GetCurrentProcess(), 0x0008, &raw mut raw) == 0 {
-            return None;
-        }
-        let tok = OwnedHandle::from_raw_handle(raw);
-        let (th, bp) = (tok.as_raw_handle(), buf.as_mut_ptr().cast());
-        let ok = GetTokenInformation(th, 1, bp, cap, &raw mut need);
-        let min_token_user = size_of::<usize>() * 2;
-        let bad = ok == 0 || usize::try_from(need).unwrap_or(0) < min_token_user || buf[0] == 0;
-        if bad || ConvertSidToStringSidW(buf[0] as H, &raw mut wide) == 0 || wide.is_null() {
-            return None;
-        }
-        let mut n = 0;
-        while *wide.add(n) != 0 {
-            n += 1;
-        }
-        let s = String::from_utf16_lossy(std::slice::from_raw_parts(wide, n));
-        LocalFree(wide.cast());
-        s
-    };
+    let sid = crate::win_ipc_acl::current_user_sid_string().ok()?;
     let norm = normalize_pipe_home(home);
     let data = [sid.as_bytes(), &[0], norm.as_bytes()].concat();
     let (mut alg, sha, mut out) = (null_mut(), [83u16, 72, 65, 50, 53, 54, 0], [0u8; 32]);
@@ -1240,6 +1244,54 @@ mod tests {
             strip_prefix_ci(Path::new(r"\\srv\sh2"), Path::new(r"\\srv\sh")),
             None
         );
+        assert!(!path_eq_ci(Path::new(r"\"), Path::new("")));
+        assert!(path_eq_ci(Path::new(r"\"), Path::new(r"\")));
+        assert!(path_starts_with_ci(Path::new(r"\work\a"), Path::new(r"\")));
+        assert_eq!(
+            strip_prefix_ci(Path::new(r"\work\a"), Path::new(r"\")),
+            Some(PathBuf::from(r"work\a"))
+        );
+        assert_eq!(
+            strip_prefix_ci(Path::new(r"\"), Path::new(r"\")),
+            Some(PathBuf::new())
+        );
+        assert_eq!(
+            strip_prefix_ci(Path::new(r"C:\work"), Path::new(r"\")),
+            None
+        );
+        assert_eq!(
+            strip_prefix_ci(Path::new(r"\\srv\sh"), Path::new(r"\")),
+            None
+        );
+        assert!(
+            parse_same_authority(
+                Path::new(r"\\server-a\share\dir\f.txt"),
+                Path::new(r"\\server-b\share\dir")
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(
+            parse_same_authority(
+                Path::new(r"\\server-a\share1\f.txt"),
+                Path::new(r"\\server-a\share2\f.txt")
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(
+            parse_same_authority(
+                Path::new(r"\\?\UNC\SERVER-A\Share\f.txt"),
+                Path::new(r"\\server-a\share")
+            )
+            .unwrap()
+            .is_some()
+        );
+        assert!(
+            parse_same_authority(Path::new(r"C:\a\b"), Path::new(r"D:\a"))
+                .unwrap()
+                .is_none()
+        );
         assert!(path_eq_ci(
             Path::new(r"C:\Équipe\ÜBER"),
             Path::new(r"c:\équipe\über")
@@ -1331,8 +1383,131 @@ mod tests {
             assert!(!is_reserved_device_name(ok), "{ok}");
         }
         let pid = std::process::id();
-        assert!(process_creation_time(pid).unwrap() > 0);
         assert!(process_image_path(pid).unwrap().is_absolute());
+    }
+
+    #[test]
+    fn is_within_dir_handle_excludes_concurrent_rename_and_fails_closed_on_delete_handle() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let (root, outside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let sub = root.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let file_in = sub.join("item.txt");
+        let dir_in = sub.join("nested");
+        std::fs::write(&file_in, b"data").unwrap();
+        std::fs::create_dir(&dir_in).unwrap();
+
+        let root_h = open_dir_walk_no_follow(root.path()).unwrap();
+        let file_ro = open_file_walk_no_follow(&file_in, FILE_GENERIC_READ, SHARE_ALL).unwrap();
+        let dir_ro = open_dir_walk_no_follow(&dir_in).unwrap();
+        assert!(is_within_dir_handle(&file_ro, &root_h).unwrap());
+        assert!(is_within_dir_handle(&dir_ro, &root_h).unwrap());
+
+        // Holding a `DELETE` handle on the target or an intermediate dir fails closed.
+        let del_h = open_file_walk_no_follow(&file_in, DELETE, SHARE_ALL).unwrap();
+        assert!(!is_within_dir_handle(&file_ro, &root_h).unwrap());
+        drop(del_h);
+        let sub_del = open_child_no_follow(
+            &root_h,
+            OsStr::new("sub"),
+            DELETE,
+            SHARE_ALL,
+            FILE_OPEN,
+            FILE_DIRECTORY_FILE,
+        )
+        .unwrap();
+        assert!(!is_within_dir_handle(&file_ro, &root_h).unwrap());
+        drop(sub_del);
+        assert!(is_within_dir_handle(&file_ro, &root_h).unwrap());
+
+        // Concurrent mover thread toggles both a file and a subdirectory out of `root` and back.
+        let file_out = outside.path().join("item.txt");
+        let dir_out = outside.path().join("nested");
+        let stop = Arc::new(AtomicBool::new(false));
+        let phase = Arc::new(AtomicUsize::new(0)); // %4 == 0: inside, %4 == 2: outside
+        let (stop_m, phase_m) = (Arc::clone(&stop), Arc::clone(&phase));
+        let (fi_m, fo_m, di_m, do_m) = (
+            file_in.clone(),
+            file_out.clone(),
+            dir_in.clone(),
+            dir_out.clone(),
+        );
+        let mover = std::thread::spawn(move || {
+            let mut saw_sharing_violation = 0usize;
+            for iter in 0..80usize {
+                if stop_m.load(Ordering::Relaxed) {
+                    break;
+                }
+                let base = iter * 4;
+                phase_m.store(base + 1, Ordering::Release); // transitioning out
+                let moved_f = match std::fs::rename(&fi_m, &fo_m) {
+                    Ok(()) => true,
+                    Err(e) if matches!(e.raw_os_error(), Some(5 | 32)) => {
+                        saw_sharing_violation += 1;
+                        false
+                    }
+                    Err(e) => panic!("unexpected move-out file error: {e}"),
+                };
+                let moved_d = match std::fs::rename(&di_m, &do_m) {
+                    Ok(()) => true,
+                    Err(e) if matches!(e.raw_os_error(), Some(5 | 32)) => {
+                        saw_sharing_violation += 1;
+                        false
+                    }
+                    Err(e) => panic!("unexpected move-out dir error: {e}"),
+                };
+                if moved_f && moved_d {
+                    phase_m.store(base + 2, Ordering::Release); // settled strictly outside
+                    std::thread::yield_now();
+                }
+                phase_m.store(base + 3, Ordering::Release); // transitioning back
+                if moved_f {
+                    while let Err(e) = std::fs::rename(&fo_m, &fi_m) {
+                        assert!(
+                            matches!(e.raw_os_error(), Some(5 | 32)),
+                            "move-back file error: {e}"
+                        );
+                        std::thread::yield_now();
+                    }
+                }
+                if moved_d {
+                    while let Err(e) = std::fs::rename(&do_m, &di_m) {
+                        assert!(
+                            matches!(e.raw_os_error(), Some(5 | 32)),
+                            "move-back dir error: {e}"
+                        );
+                        std::thread::yield_now();
+                    }
+                }
+                phase_m.store(base + 4, Ordering::Release); // settled strictly inside
+            }
+            saw_sharing_violation
+        });
+
+        let mut checks = 0usize;
+        while checks < 200 {
+            let before = phase.load(Ordering::Acquire);
+            let f_in = is_within_dir_handle(&file_ro, &root_h).unwrap();
+            let d_in = is_within_dir_handle(&dir_ro, &root_h).unwrap();
+            let after = phase.load(Ordering::Acquire);
+            if before == after {
+                if before % 4 == 2 {
+                    assert!(!f_in && !d_in, "false positive containment while outside");
+                } else if before.is_multiple_of(4) {
+                    assert!(f_in && d_in, "false negative containment while inside");
+                }
+            }
+            checks += 1;
+            if mover.is_finished() {
+                break;
+            }
+        }
+        stop.store(true, Ordering::Release);
+        let _ = mover.join().unwrap();
+        assert!(is_within_dir_handle(&file_ro, &root_h).unwrap());
+        assert!(is_within_dir_handle(&dir_ro, &root_h).unwrap());
     }
 
     #[test]

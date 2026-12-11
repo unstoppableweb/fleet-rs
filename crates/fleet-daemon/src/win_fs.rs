@@ -13,11 +13,12 @@ use std::ptr::null_mut;
 
 use fleet_core::win_fs::{
     DELETE, DIR_READ_ACCESS, FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN,
-    FILE_READ_ATTRIBUTES, READ_CONTROL, SHARE_ALL, SYNCHRONIZE, StableFileId, delete_handle,
-    file_identity, open_child_no_follow, open_child_no_follow_sd, open_dir_walk_no_follow,
-    open_parent_and_leaf_no_follow, rename_handle_to, walk_existing_prefix_no_follow,
+    FILE_READ_ATTRIBUTES, READ_CONTROL, SHARE_ALL, SHARE_NO_DELETE, SYNCHRONIZE, StableFileId,
+    delete_handle, file_identity, open_child_no_follow, open_child_no_follow_sd,
+    open_dir_walk_no_follow, open_parent_and_leaf_no_follow, rename_handle_to,
+    walk_existing_prefix_no_follow,
 };
-use fleet_core::win_ipc_acl::encode_wide_nul;
+use fleet_core::win_ipc_acl::OwnerOnlySd;
 use windows_sys::Win32::Foundation as wf;
 use windows_sys::Win32::Security as ws;
 use windows_sys::Win32::Security::Authorization as wsa;
@@ -55,33 +56,6 @@ impl Drop for LocalMem {
             unsafe { wf::LocalFree(self.0) };
             self.0 = null_mut();
         }
-    }
-}
-
-/// Owned self-relative Win32 security descriptor (`O:{sid}D:P(...)`).
-pub(crate) struct OwnerOnlySd(LocalMem);
-
-impl OwnerOnlySd {
-    pub(crate) fn from_sddl(sddl: &str) -> io::Result<Self> {
-        let wide = encode_wide_nul(OsStr::new(sddl))?;
-        let mut raw: ws::PSECURITY_DESCRIPTOR = null_mut();
-        // SAFETY: `wide` is NUL-terminated UTF-16; `raw` is freed by `LocalMem`.
-        let ok = unsafe {
-            wsa::ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                wide.as_ptr(),
-                wsa::SDDL_REVISION_1,
-                &raw mut raw,
-                null_mut(),
-            )
-        };
-        if ok == 0 || raw.is_null() {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(Self(LocalMem(raw)))
-    }
-
-    pub(crate) fn raw(&self) -> ws::PSECURITY_DESCRIPTOR {
-        self.0.0
     }
 }
 
@@ -128,26 +102,6 @@ impl UserSid {
         // SAFETY: `self.0` holds a validated `TOKEN_USER` or `TOKEN_OWNER` (`PSID` at offset 0).
         unsafe { (*self.0.as_ptr().cast::<ws::TOKEN_USER>()).User.Sid }
     }
-
-    fn to_sid_string(&self) -> io::Result<String> {
-        let mut wide: *mut u16 = null_mut();
-        // SAFETY: `self.psid()` is valid; Windows allocates `wide` via `LocalAlloc`.
-        if unsafe { wsa::ConvertSidToStringSidW(self.psid(), &raw mut wide) } == 0 || wide.is_null()
-        {
-            return Err(io::Error::last_os_error());
-        }
-        let _guard = LocalMem(wide.cast());
-        let mut n = 0usize;
-        // SAFETY: `ConvertSidToStringSidW` returns a NUL-terminated UTF-16 string.
-        unsafe {
-            while *wide.add(n) != 0 {
-                n += 1;
-            }
-            Ok(String::from_utf16_lossy(std::slice::from_raw_parts(
-                wide, n,
-            )))
-        }
-    }
 }
 
 fn current_user_sid() -> io::Result<UserSid> {
@@ -166,22 +120,22 @@ fn current_owner_sid() -> io::Result<UserSid> {
 /// # Errors
 /// Returns an OS error if the current user SID or SDDL conversion fails.
 pub(crate) fn owner_only_sd(is_dir: bool) -> io::Result<OwnerOnlySd> {
-    let sid = current_user_sid()?.to_sid_string()?;
-    let ace = if is_dir { "OICI" } else { "" };
-    OwnerOnlySd::from_sddl(&format!("O:{sid}D:P(A;{ace};FA;;;{sid})"))
+    OwnerOnlySd::for_user_ace(if is_dir { "A;OICI;FA" } else { "A;;FA" })
 }
 
-fn dacl_ptr(sd: &OwnerOnlySd) -> io::Result<*mut ws::ACL> {
+fn dacl_ptr(sd: ws::PSECURITY_DESCRIPTOR) -> io::Result<*mut ws::ACL> {
     let (mut p, mut d, mut acl) = (0i32, 0i32, null_mut::<ws::ACL>());
-    // SAFETY: `sd.raw()` is a valid self-relative security descriptor.
-    let ok =
-        unsafe { ws::GetSecurityDescriptorDacl(sd.raw(), &raw mut p, &raw mut acl, &raw mut d) };
+    // SAFETY: `sd` is a valid self-relative security descriptor.
+    let ok = unsafe { ws::GetSecurityDescriptorDacl(sd, &raw mut p, &raw mut acl, &raw mut d) };
     (ok != 0 && p != 0 && !acl.is_null())
         .then_some(acl)
         .ok_or_else(|| io::Error::other("missing DACL"))
 }
 
-fn apply_protected_dacl(handle: BorrowedHandle<'_>, sd: &OwnerOnlySd) -> io::Result<()> {
+fn apply_protected_dacl(
+    handle: BorrowedHandle<'_>,
+    sd: ws::PSECURITY_DESCRIPTOR,
+) -> io::Result<()> {
     let (acl, h) = (dacl_ptr(sd)?, handle.as_raw_handle().cast());
     let info = ws::DACL_SECURITY_INFORMATION | ws::PROTECTED_DACL_SECURITY_INFORMATION;
     // SAFETY: `h` has `WRITE_DAC` and `acl` stays alive inside `sd`.
@@ -231,7 +185,7 @@ fn verify_owner_sid(
     user: ws::PSID,
     tok_owner: ws::PSID,
     strict: bool,
-) -> io::Result<()> {
+) -> io::Result<ws::PSID> {
     if owner.is_null() {
         return Err(denied("missing owner SID"));
     }
@@ -242,7 +196,7 @@ fn verify_owner_sid(
                 && ws::EqualSid(tok_owner, user) == 0
                 && ws::EqualSid(owner, tok_owner) != 0)
     };
-    ok.then_some(())
+    ok.then_some(owner)
         .ok_or_else(|| denied("owned by another principal"))
 }
 
@@ -337,7 +291,7 @@ fn verify_private_sd(
     is_dir: bool,
     strict: bool,
 ) -> io::Result<()> {
-    verify_owner_sid(owner, user, tok_owner, strict)?;
+    let verified_owner = verify_owner_sid(owner, user, tok_owner, strict)?;
     if sd.is_null() || dacl.is_null() {
         return Err(denied("missing security descriptor or null DACL"));
     }
@@ -354,15 +308,23 @@ fn verify_private_sd(
         let Some((flags, mask, sid)) = read_allowed_ace(dacl, i, !strict)? else {
             continue;
         };
-        // SAFETY: `sid` is validated within ACE bounds and `user` is valid.
-        if unsafe { ws::EqualSid(sid, user) != 0 } {
+        // SAFETY: `sid` is validated within ACE bounds; `user` and `verified_owner` are valid.
+        let (is_user, is_owner) = unsafe {
+            let u = ws::EqualSid(sid, user) != 0;
+            (u, u || (!strict && ws::EqualSid(sid, verified_owner) != 0))
+        };
+        if is_owner {
             let fl = u32::from(flags);
             let full = (mask & wfs::FILE_ALL_ACCESS) == wfs::FILE_ALL_ACCESS
                 || (mask & wf::GENERIC_ALL) != 0;
             if (fl & ws::INHERIT_ONLY_ACE) == 0 && (!strict || full) {
                 has_owner = true;
             }
-            if full && (fl & OICI_FLAGS) == OICI_FLAGS && (fl & ws::NO_PROPAGATE_INHERIT_ACE) == 0 {
+            if is_user
+                && full
+                && (fl & OICI_FLAGS) == OICI_FLAGS
+                && (fl & ws::NO_PROPAGATE_INHERIT_ACE) == 0
+            {
                 has_oici = true;
             }
         } else if strict || !is_system_or_admin_sid(sid) {
@@ -373,6 +335,23 @@ fn verify_private_sd(
         return Err(denied("missing required owner full-control ACE"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+fn verify_private_sd_for(
+    sd: ws::PSECURITY_DESCRIPTOR,
+    is_dir: bool,
+    strict: bool,
+    user: ws::PSID,
+    tok_owner: ws::PSID,
+) -> io::Result<()> {
+    let (mut owner, mut def) = (null_mut::<c_void>(), 0i32);
+    // SAFETY: `sd` is a valid self-relative security descriptor.
+    if unsafe { ws::GetSecurityDescriptorOwner(sd, &raw mut owner, &raw mut def) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let dacl = dacl_ptr(sd)?;
+    verify_private_sd(sd, owner, dacl, user, tok_owner, is_dir, strict)
 }
 
 /// Verifies an open handle is non-reparse, matches `is_dir`, has a valid `StableFileId`, and is private.
@@ -411,22 +390,46 @@ pub fn open_existing_private_child_dir(parent: &File, name: &OsStr) -> io::Resul
     Ok(dir)
 }
 
-/// Creates a private child directory relative to `parent`, or verifies/tightens an existing one.
-///
-/// # Errors
-/// Fails on reparse points, foreign ownership, identity change during ACL update, or OS errors.
-pub fn create_private_child_dir(parent: &File, name: &OsStr) -> io::Result<File> {
+fn create_private_child_dir_checked(
+    parent: &File,
+    name: &OsStr,
+    verify_new: impl FnOnce(&File) -> io::Result<()>,
+) -> io::Result<File> {
     let (sd, a, s, d) = (
         owner_only_sd(true)?,
         DIR_READ_ACCESS,
         SHARE_ALL,
         FILE_DIRECTORY_FILE,
     );
-    // SAFETY: `sd.raw()` is a valid Win32 security descriptor alive for the call.
-    match unsafe { open_child_no_follow_sd(parent, name, a, s, FILE_CREATE, d, sd.raw()) } {
+    // SAFETY: `sd.raw_descriptor()` is a valid Win32 security descriptor alive for the call.
+    match unsafe {
+        open_child_no_follow_sd(
+            parent,
+            name,
+            a | DELETE,
+            SHARE_NO_DELETE,
+            FILE_CREATE,
+            d,
+            sd.raw_descriptor(),
+        )
+    } {
         Ok(dir) => {
-            verify_private_handle(&dir, true, true)?;
-            return Ok(dir);
+            let checked = (|| {
+                let initial = file_identity(&dir)?.stable_id()?;
+                verify_new(&dir)?;
+                let ro = open_existing_private_child_dir(parent, name)?;
+                if file_identity(&ro)?.stable_id()? != initial {
+                    return Err(denied("directory changed after creation"));
+                }
+                Ok(ro)
+            })();
+            return match checked {
+                Ok(ro) => Ok(ro),
+                Err(err) => {
+                    let _ = delete_handle(&dir);
+                    Err(err)
+                }
+            };
         }
         Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
         Err(err) => return Err(err),
@@ -438,7 +441,7 @@ pub fn create_private_child_dir(parent: &File, name: &OsStr) -> io::Result<File>
     }
     let user = current_user_sid()?;
     let (_, ro_owner, ro_dacl, _g1) = query_security(&ro)?;
-    verify_owner_sid(ro_owner, user.psid(), user.psid(), true)?;
+    let _ = verify_owner_sid(ro_owner, user.psid(), user.psid(), true)?;
     verify_safe_to_tighten(ro_dacl, user.psid())?;
 
     let rw = open_child_no_follow(parent, name, wfs::WRITE_DAC | a, s, FILE_OPEN, d)?;
@@ -446,9 +449,9 @@ pub fn create_private_child_dir(parent: &File, name: &OsStr) -> io::Result<File>
         return Err(denied("directory changed before ACL update"));
     }
     let (_, rw_owner, rw_dacl, _g2) = query_security(&rw)?;
-    verify_owner_sid(rw_owner, user.psid(), user.psid(), true)?;
+    let _ = verify_owner_sid(rw_owner, user.psid(), user.psid(), true)?;
     verify_safe_to_tighten(rw_dacl, user.psid())?;
-    apply_protected_dacl(rw.as_handle(), &sd)?;
+    apply_protected_dacl(rw.as_handle(), sd.raw_descriptor())?;
     verify_private_handle(&rw, true, true)?;
     drop(rw);
     let final_ro = open_existing_private_child_dir(parent, name)?;
@@ -456,6 +459,14 @@ pub fn create_private_child_dir(parent: &File, name: &OsStr) -> io::Result<File>
         return Err(denied("directory changed after ACL update"));
     }
     Ok(final_ro)
+}
+
+/// Creates a private child directory relative to `parent`, or verifies/tightens an existing one.
+///
+/// # Errors
+/// Fails on reparse points, foreign ownership, identity change during ACL update, or OS errors.
+pub fn create_private_child_dir(parent: &File, name: &OsStr) -> io::Result<File> {
+    create_private_child_dir_checked(parent, name, |d| verify_private_handle(d, true, true))
 }
 
 /// Walks existing ancestors without following reparse points and creates each missing
@@ -471,21 +482,33 @@ pub fn create_private_dir(path: &Path) -> io::Result<File> {
     Ok(cur)
 }
 
-/// Creates a brand-new private regular file inside `dir` with `DELETE` and verified owner-only DACL.
-///
-/// # Errors
-/// Fails if already exists, invalid name, privacy verification fails, or on OS error.
-pub fn create_private_file_new_in(dir: &File, name: &OsStr) -> io::Result<File> {
+fn create_private_file_new_in_checked(
+    dir: &File,
+    name: &OsStr,
+    verify: impl FnOnce(&File) -> io::Result<()>,
+) -> io::Result<File> {
     let (sd, a, s, f) = (
         owner_only_sd(false)?,
         PRIVATE_FILE_ACCESS,
         SHARE_ALL,
         FILE_NON_DIRECTORY_FILE,
     );
-    // SAFETY: `sd.raw()` is a valid Win32 security descriptor alive for the call.
-    let file = unsafe { open_child_no_follow_sd(dir, name, a, s, FILE_CREATE, f, sd.raw()) }?;
-    verify_private_handle(&file, false, true)?;
+    // SAFETY: `sd.raw_descriptor()` is a valid Win32 security descriptor alive for the call.
+    let file =
+        unsafe { open_child_no_follow_sd(dir, name, a, s, FILE_CREATE, f, sd.raw_descriptor()) }?;
+    if let Err(err) = verify(&file) {
+        let _ = delete_handle(&file);
+        return Err(err);
+    }
     Ok(file)
+}
+
+/// Creates a brand-new private regular file inside `dir` with `DELETE` and verified owner-only DACL.
+///
+/// # Errors
+/// Fails if already exists, invalid name, privacy verification fails, or on OS error.
+pub fn create_private_file_new_in(dir: &File, name: &OsStr) -> io::Result<File> {
+    create_private_file_new_in_checked(dir, name, |f| verify_private_handle(f, false, true))
 }
 
 /// Walks parents without following reparse points and creates a brand-new private regular file.
@@ -528,7 +551,7 @@ pub fn unlink_child_verified(
         FILE_NON_DIRECTORY_FILE
     };
     let acc = DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
-    let h = open_child_no_follow(dir, name, acc, SHARE_ALL, FILE_OPEN, opts)?;
+    let h = open_child_no_follow(dir, name, acc, SHARE_NO_DELETE, FILE_OPEN, opts)?;
     let id = file_identity(&h)?;
     if id.is_reparse_point() || id.is_dir() != is_dir {
         return Err(denied("entry type changed before unlink"));
@@ -546,12 +569,32 @@ pub fn unlink_child_verified(
 mod tests {
     use std::io::Write as _;
 
+    use fleet_core::win_ipc_acl::{current_user_sid_string, encode_wide_nul};
+
     use super::*;
 
-    fn sd_owner(sd: &OwnerOnlySd) -> ws::PSID {
+    fn sd_from_sddl(sddl: &str) -> io::Result<LocalMem> {
+        let wide = encode_wide_nul(OsStr::new(sddl))?;
+        let mut raw: ws::PSECURITY_DESCRIPTOR = null_mut();
+        // SAFETY: `wide` is NUL-terminated UTF-16; `raw` is freed by `LocalMem`.
+        let ok = unsafe {
+            wsa::ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                wide.as_ptr(),
+                wsa::SDDL_REVISION_1,
+                &raw mut raw,
+                null_mut(),
+            )
+        };
+        if ok == 0 || raw.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(LocalMem(raw))
+    }
+
+    fn sd_owner(sd: ws::PSECURITY_DESCRIPTOR) -> ws::PSID {
         let (mut owner, mut def) = (null_mut::<c_void>(), 0i32);
-        // SAFETY: `sd.raw()` is a valid self-relative security descriptor.
-        let ok = unsafe { ws::GetSecurityDescriptorOwner(sd.raw(), &raw mut owner, &raw mut def) };
+        // SAFETY: `sd` is a valid self-relative security descriptor.
+        let ok = unsafe { ws::GetSecurityDescriptorOwner(sd, &raw mut owner, &raw mut def) };
         assert_ne!(ok, 0);
         owner
     }
@@ -563,22 +606,23 @@ mod tests {
     #[test]
     fn protected_dacl_and_inheritable_ace_matrix() {
         let user = current_user_sid().unwrap();
-        let us = user.to_sid_string().unwrap();
+        let us = current_user_sid_string().unwrap();
         for is_dir in [true, false] {
             let sd = owner_only_sd(is_dir).unwrap();
             // SAFETY: Both SID pointers remain valid across `EqualSid`.
-            assert_ne!(unsafe { ws::EqualSid(sd_owner(&sd), user.psid()) }, 0);
+            let eq = unsafe { ws::EqualSid(sd_owner(sd.raw_descriptor()), user.psid()) };
+            assert_ne!(eq, 0);
         }
 
-        let ba_sd = OwnerOnlySd::from_sddl("O:BAD:P(A;;FA;;;BA)").unwrap();
-        let ba_owner = sd_owner(&ba_sd);
+        let ba_sd = sd_from_sddl("O:BAD:P(A;;FA;;;BA)").unwrap();
+        let ba_owner = sd_owner(ba_sd.0);
         let mk = |b: &str| format!("O:{us}D:{b}");
         let chk = |sddl: String, elev: bool, dir: bool, strict: bool, exp: bool| {
-            let sd = OwnerOnlySd::from_sddl(&sddl).unwrap();
-            let (o, d, u) = (sd_owner(&sd), dacl_ptr(&sd).unwrap(), user.psid());
+            let sd = sd_from_sddl(&sddl).unwrap();
+            let u = user.psid();
             let tok = if elev { ba_owner } else { u };
             assert_eq!(
-                verify_private_sd(sd.raw(), o, d, u, tok, dir, strict).is_ok(),
+                verify_private_sd_for(sd.0, dir, strict, u, tok).is_ok(),
                 exp,
                 "{sddl} dir={dir} strict={strict}"
             );
@@ -586,6 +630,7 @@ mod tests {
         let fa_dir = format!("(A;OICI;FA;;;{us})");
         let fa_file = format!("(A;;FA;;;{us})");
         let ba_base = format!("O:BAD:P{fa_file}(A;;FA;;;SY)(A;;FA;;;BA)");
+        let ba_only = "O:BAD:(A;;FA;;;BA)(A;;FA;;;SY)";
         chk(mk(&format!("P{fa_dir}")), false, true, true, true);
         chk(mk(&fa_dir), false, true, true, false);
         chk(
@@ -619,6 +664,10 @@ mod tests {
         );
         chk(format!("O:BAD:P{fa_dir}"), true, true, true, false);
         chk(format!("O:BAD:P{fa_file}"), true, false, true, false);
+        chk(ba_only.to_owned(), true, false, false, true);
+        chk(ba_only.to_owned(), true, false, true, false);
+        chk(ba_only.to_owned(), false, false, false, false);
+        chk(format!("{ba_only}(A;;FR;;;WD)"), true, false, false, false);
         chk(ba_base.clone(), true, false, false, true);
         chk(format!("{ba_base}(A;;FW;;;WD)"), true, false, false, false);
         chk(
@@ -658,8 +707,8 @@ mod tests {
             let (p, l) = open_parent_and_leaf_no_follow(path).unwrap();
             let rw = open_child_no_follow(&p, &l, acc, SHARE_ALL, FILE_OPEN, FILE_DIRECTORY_FILE)
                 .unwrap();
-            let sd = OwnerOnlySd::from_sddl(&mk(body)).unwrap();
-            apply_protected_dacl(rw.as_handle(), &sd).unwrap();
+            let sd = sd_from_sddl(&mk(body)).unwrap();
+            apply_protected_dacl(rw.as_handle(), sd.0).unwrap();
         };
 
         let nested_a = root.path().join("a");
@@ -751,7 +800,55 @@ mod tests {
         let err = unlink_child_verified(&dir, live, false, id1).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ResourceBusy);
         assert!(live_p.exists());
+
+        // Holding a `DELETE` handle blocks `unlink_child_verified` (`SHARE_NO_DELETE`).
+        let del_acc = DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+        let held_del = open_child_no_follow(
+            &dir,
+            live,
+            del_acc,
+            SHARE_NO_DELETE,
+            FILE_OPEN,
+            FILE_NON_DIRECTORY_FILE,
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::rename(&live_p, dp.join("moved.bin"))
+                .unwrap_err()
+                .raw_os_error(),
+            Some(32)
+        );
+        assert_eq!(
+            unlink_child_verified(&dir, live, false, id2)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(32)
+        );
+        drop(held_del);
+
         unlink_child_verified(&dir, live, false, id2).unwrap();
         assert!(!live_p.exists());
+
+        // Post-create verification failure deletes the newly created file/dir through its handle.
+        let retry_file = OsStr::new("retry.bin");
+        let err = create_private_file_new_in_checked(&dir, retry_file, |_| {
+            Err(denied("forced verify fail"))
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+        assert!(!dp.join("retry.bin").exists());
+        let ok_file = create_private_file_new_in(&dir, retry_file).unwrap();
+        drop(ok_file);
+        assert!(dp.join("retry.bin").exists());
+
+        let retry_dir = OsStr::new("retry-dir");
+        let err = create_private_child_dir_checked(&dir, retry_dir, |_| {
+            Err(denied("forced dir verify fail"))
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+        assert!(!dp.join("retry-dir").exists());
+        let ok_dir = create_private_child_dir(&dir, retry_dir).unwrap();
+        verify_private_handle(&ok_dir, true, true).unwrap();
     }
 }
