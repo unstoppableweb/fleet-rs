@@ -46,7 +46,7 @@ use std::process::ExitCode;
 
 use anyhow::Result;
 
-use crate::cli::{Cli, Command};
+use crate::cli::{Cli, Command, ServeCommand};
 use crate::ctx::Ctx;
 
 pub(crate) async fn run(cli: Cli) -> Result<ExitCode> {
@@ -81,7 +81,9 @@ pub(crate) async fn run(cli: Cli) -> Result<ExitCode> {
         Command::Scheduled { command } => scheduled::run(&ctx, command).await,
         Command::Watch(args) => watch::run(&ctx, args).await,
         Command::Harnesses { command } => harnesses::run(&ctx, command).await,
-        Command::Mcp(args) => mcp::run(&ctx, args).await,
+        Command::Serve { command } => match command {
+            ServeCommand::Mcp(args) => mcp::run(&ctx, args).await,
+        },
         Command::Bench(args) => bench::run(&ctx, args).await,
     }
 }

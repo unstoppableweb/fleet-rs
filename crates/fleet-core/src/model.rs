@@ -279,7 +279,7 @@ pub enum CreatedVia {
     Gui,
     /// The `fleet` command line (by hand, or from a lead or launcher script).
     Cli,
-    /// The management MCP (`fleet mcp`, stdio or HTTP).
+    /// The management MCP (`fleet serve mcp`, stdio or HTTP).
     Mcp,
     /// An agent's `fleet_delegate` tool (`worktree: "new"`);
     /// [`WorktreeCreation::session`] names the delegating session.

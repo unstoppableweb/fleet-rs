@@ -133,7 +133,7 @@ impl Actor {
         self.held_input = (!queue.entries.is_empty()).then_some(queue);
         self.held_start = Some((entry.charge, entry.applied));
         let usage = self.env.usage_mark(self.id);
-        let _ = self
+        let result = self
             .send_turn(
                 turn,
                 entry.input,
@@ -150,8 +150,10 @@ impl Actor {
             .await;
         if self.held_start.take().is_some() {
             self.finish_held_input(false, Some(turn)).await;
-        } else {
+        } else if result.is_ok() || self.accepted_start == Some((turn, true)) {
             self.env.supersede_usage_resume(self.id, usage).await;
+        } else {
+            self.finish_held_input(false, None).await;
         }
     }
 
@@ -161,25 +163,26 @@ impl Actor {
             return;
         }
         let rest = queue.into_iter().flat_map(|queue| queue.entries);
+        let message = if canceled {
+            "Fleet canceled the message before the next turn started."
+        } else {
+            "The next turn did not start. Fleet did not send the message."
+        };
         for turn in first.into_iter().chain(rest.map(|entry| entry.turn)) {
-            self.held_input_notice(turn, canceled).await;
+            self.held_input_notice(turn, "held_turn_not_sent", message)
+                .await;
         }
         self.flush_items().await;
     }
 
-    async fn held_input_notice(&mut self, turn: TurnId, canceled: bool) {
+    pub(super) async fn held_input_notice(&mut self, turn: TurnId, code: &str, message: &str) {
         self.on_item(Item {
             id: ItemId::from_uuid(turn.as_uuid()),
             turn: Some(turn),
             body: ItemBody::Notice(Notice {
                 severity: Severity::Warning,
-                code: "held_turn_not_sent".into(),
-                message: if canceled {
-                    "Fleet canceled the message before the next turn started."
-                } else {
-                    "The next turn did not start. Fleet did not send the message."
-                }
-                .into(),
+                code: code.into(),
+                message: message.into(),
                 limit: None,
                 compaction: None,
             }),

@@ -646,6 +646,11 @@ pub(crate) fn build_drivers(
 
     if cfg.codex.enabled {
         let codex = codex_config(&cfg.codex, home, swept, HARNESS_FALLBACK_DIRS);
+        #[cfg(unix)]
+        let codex = CodexConfig {
+            patch_bin: Some(std::path::absolute(home.join("run/codex-bin"))?),
+            ..codex
+        };
         let driver = CodexDriver::with_supervisor(codex, supervisor.clone()).with_discovery_env(
             &daemon.agent_env,
             &daemon.agent_build.env_inherit(),
@@ -1604,7 +1609,8 @@ esac
     #[tokio::test]
     async fn bad_acp_config_is_an_error() {
         let sup = Supervisor::new();
-        let home = Path::new("/tmp/fleet-home");
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
         let preset = parse("[acp]\nagents = [\"nope\"]").unwrap();
         assert!(
             build_drivers(

@@ -1,4 +1,4 @@
-# Management tool reference (`fleet mcp`)
+# Management tool reference (`fleet serve mcp`)
 
 Arguments of the management tools. `*` = required. Everything else is optional.
 Mutating tools list `idempotency_key` where supported. Ids are the full
@@ -104,7 +104,7 @@ Check the session state and request the reopen again if needed.
 
 ### Session tools: model and effort arguments
 
-The delegation tools are injected into sessions, not served by `fleet mcp`; their full
+The delegation tools are injected into sessions, not served by `fleet serve mcp`; their full
 arguments are in [delegation.md](delegation.md). The ones that choose a model or thinking
 effort (checked like `fleet_session_create` and `fleet_session_set`: a level the agent or
 model refuses is `invalid_request`, naming the accepted levels):
