@@ -816,6 +816,10 @@ It copies no attachments and resumes/restarts nothing. States are `starting`,
 still requires the normal lifecycle preconditions; empty or unknown sets fail.
 An accepted turn awaiting its first event counts as running.
 
+For a new ACP turn, a successful start confirms only that the writer queue accepted the
+prompt. A confirmed refusal before enqueue leaves the prompt unsent. An error can also
+occur when delivery is unknown.
+
 A fork can reserve the next send for an interactive person. A priority conflict
 is `isError: true` with a JSON text block containing `code: "conflict"`,
 `message`, `holder: "person"`, and `retry_after_ms`. No input was sent. The
@@ -876,7 +880,9 @@ tries the same scheduled turn. The park itself does not fail the send. `sending`
 the receipt without sending again. For one-shot sends, this status can remain after the
 retry limit or a restart. For recurring sends, restart recovery records the known outcome
 and advances the schedule. Do not schedule a replacement for an accepted send.
-`failed` means delivery did not happen. A scheduled message does not answer
+`failed` means Fleet did not send the message. `outcome_unknown` means Fleet cannot confirm
+whether it sent the message. Schedule a replacement only after you confirm that Fleet did
+not send the original. A scheduled message does not answer
 the agent's open questions or plan. Attachments must be absolute paths of files (no folders).
 Fleet allows at most 100 open sends per session and 10 000 in all. Fleet refuses a send
 that would exceed either limit or the 64 MiB open-queue budget with

@@ -7524,12 +7524,12 @@ A process-free daemon config test checks that omitting `telemetry` adds
     to the gateway route the live harness uses. The ACP adapter calls the
     hook after the model guard confirms the model. The hook commits the
     `TurnId`, model key, and monotonic registration time synchronously, under
-    the config lock, before the adapter publishes `session/prompt`. Keep
-    the final authority check after registration and before publication,
-    with no await between these steps. Pin the harness route generation
-    when registering. Do not register on a replacement route the harness
-    does not use. A failed model check or a compaction does not register a
-    turn.
+    the config lock, before the adapter publishes `session/prompt`. ACP
+    registers the model before it waits for writer capacity. ACP checks
+    authority again before the prompt enters the writer queue. Pin the
+    harness route generation when registering. Do not register on a
+    replacement route the harness does not use. A failed model check or a
+    compaction does not register a turn.
   - Map the model selector ID from the ACP confirmation reply, not a
     requested or cached value, to the model key the gateway extracts from
     the Gemini generation URL. Remove an optional `models/` prefix and
@@ -8820,10 +8820,7 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   deadline the handle closes the answer, so the task can no longer accept
   the steer, and reports a steer accepted just before as sent. A request
   whose wait is dropped is removed from the connection's pending table.
-  ACP: the handle checks, then
-  queues the turn to its actor and sends the prompt itself, so no event
-  flush comes between them (and the handle still never waits for the event
-  consumer). The fake checks before it marks itself busy. A refusal,
+  The fake checks before it marks itself busy. A refusal,
   `HarnessError::AuthorityChanged`, means that nothing was sent: the actor
   undoes the dispatch state and runs the last checks again and dispatches
   again, within the same recheck budget, so an unrelated lowering only
@@ -8834,12 +8831,13 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   reruns, so at most 4 guard runs per steer.
   **The commit point is the adapter's outbound byte queue.** An input is
   committed when the adapter puts its bytes on the queue to its agent's
-  writer: Claude's writer queue, or the Codex connection writer. For ACP
-  the commit point is the hand-off to the SDK's `send_request` (fleet does
-  not patch the SDK): the check comes right before that call, with no await
-  between them, and the SDK's outgoing and transport actors then queue the
-  request with no epoch. Writers never drop queued bytes. The residual:
-  bytes queued (or handed to the ACP SDK) before a lowering are still
+  writer: Claude's writer queue, or the Codex connection writer.
+  ACP checks authority and cancellation before adding a new turn prompt to the writer queue.
+  A successful enqueue confirms that the writer queue accepted the prompt.
+  A timeout alone leaves queue acceptance unknown.
+  For an ACP steer, the commit point is the handoff to the SDK's `send_request`. ACP checks authority before that handoff. The writer-queue check described above applies to new turn prompts.
+  Writers never drop queued bytes. The residual:
+  bytes queued before a lowering are still
   written when the writer is back-pressured (the agent does not read), so
   a floor lowered after the commit does not recall them. The epoch closes
   the window up to the commit only. A queued mail that is finally refused
