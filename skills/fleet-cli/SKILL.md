@@ -1302,7 +1302,12 @@ fleet session deny <ses> <req>                       # keep planning, send nothi
   other as superseded. The `queued` list names these sessions. Each send later uses normal
   scheduled-send dispatch with `System` provenance and the idle-or-parked check. With
   `--no-continue`, fleet clears a usage-limit record and cancels its retry without reopening the
-  session. Restart causes keep their existing resume behavior.
+  session.
+
+  During recovery from a daemon shutdown or crash, Fleet opens the harness for an eligible
+  idle Antigravity delegate. Fleet sends no continuation to that idle delegate, regardless
+  of the continuation setting.
+
   Usage-limit sessions are not resumed at daemon start. Fleet retries them itself: shortly after
   the reset time when it is known, else on a probe ladder of 5, 10, 20 and 40 minutes, then every
   60 minutes (each with a small per-session offset). The pending retry is cancelled when the

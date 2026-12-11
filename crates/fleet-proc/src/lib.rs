@@ -87,7 +87,10 @@ pub use identity::{
 };
 pub use orphan::{Incomplete, OrphanRecord, OrphanRegistry, RunningProcess, SweepReport};
 pub use reaper::ReaperKind;
-pub use spec::{EnvPolicy, Priority, SAFE_ENV_ALLOWLIST, SpawnSpec, StdioMode};
+pub use spec::{
+    EnvPolicy, HARNESS_FALLBACK_DIRS, Priority, SAFE_ENV_ALLOWLIST, SpawnSpec, StdioMode,
+    harness_path,
+};
 pub use supervisor::{
     ChildInfo, DEFAULT_STDERR_TAIL_BYTES, ShutdownAllReport, Supervisor, SupervisorConfig,
 };

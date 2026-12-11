@@ -55,7 +55,36 @@ mod patch_shim {
 
     #[test]
     fn patch_shim_fallback_changes_only_process_path() {
+        const FIXTURE: &str = "FLEET_CODEX_SHIM_PATH_FIXTURE";
+        if env::var_os(FIXTURE).is_none() {
+            let output = std::process::Command::new(env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "driver::tests::patch_shim::patch_shim_fallback_changes_only_process_path",
+                ])
+                .env_clear()
+                .env(FIXTURE, "1")
+                .env("PATH", "/fixture/bin")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
         let temp = tempfile::tempdir().unwrap();
+        let plan = plan_open(&config(temp.path()), &spec()).unwrap();
+        let paths = process_path(&plan.profile);
+        assert!(paths[0].starts_with(temp.path()) && paths[0].join("apply_patch").is_file());
+        assert_eq!(
+            paths[1..],
+            ["/fixture/bin", "/opt/homebrew/bin", "/usr/local/bin"].map(Path::new),
+            "inherited process PATH must keep the fixed fallback directories"
+        );
+        assert!(!plan.config.0.contains_key(PATH_KEY));
         for policy in [json!({"inherit": "none"}), json!({"exclude": ["PATH"]})] {
             let mut cfg = config(temp.path());
             cfg.extra_thread_config
