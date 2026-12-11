@@ -2,7 +2,7 @@
 name: fleet-mcp
 description: >-
   Use when you can call fleet-rs through MCP tools such as `fleet_session_send` or
-  `fleet_delegate`: to connect an MCP host to fleet (`fleet mcp` over stdio or HTTP),
+  `fleet_delegate`: to connect an MCP host to fleet (`fleet serve mcp` over stdio or HTTP),
   to run and steer coding-agent sessions in git worktrees (`fleet_session_create`,
   `fleet_session_send`, ...), to hand work to other agents with the delegation tools
   (`fleet_delegate`, `fleet_delegate_output`, ...), or to import from Canopy
@@ -18,12 +18,12 @@ surfaces**. Know which one you have:
 
 | Surface | Who gets it | What it is for | Tools |
 |---|---|---|---|
-| **Management server** (`fleet mcp`) | any MCP host you register it with | projects, worktrees, sessions, turns, approvals, questions, import | 46 tools, below |
+| **Management server** (`fleet serve mcp`) | any MCP host you register it with | projects, worktrees, sessions, turns, approvals, questions, import | 46 tools, below |
 | **Session tools** (injected by the daemon) | every session fleet itself runs | delegating to other agents, messaging peers, tracking the worktree base, focused responses | 11 tools, [references/delegation.md](references/delegation.md) |
 
 Inside a fleet-run session the session tools appear automatically (Claude shows them
 as `mcp__fleet__fleet_delegate`). The management tools exist only if the host was
-configured with `fleet mcp`. **`fleet_sessions` is the one name on both surfaces, with
+configured with `fleet serve mcp`. **`fleet_sessions` is the one name on both surfaces, with
 different arguments**: the management one filters by project/worktree/harness/state,
 the session one takes `scope` (`project`, `tree`, `children`). Both accept optional
 `interrupted: true` to list only sessions interrupted by a daemon shutdown, a crash or a usage
@@ -147,11 +147,11 @@ when an override is tracked.
 stdio (the host launches it; the daemon is started on demand):
 
 ```bash
-claude mcp add fleet -- fleet mcp                 # Claude Code
-# Codex, ~/.codex/config.toml:  [mcp_servers.fleet]  command = "fleet"  args = ["mcp"]
+claude mcp add fleet -- fleet serve mcp           # Claude Code
+# Codex, ~/.codex/config.toml:  [mcp_servers.fleet]  command = "fleet"  args = ["serve", "mcp"]
 ```
 
-A non-default data root: `fleet --home DIR mcp` in the args, or `FLEET_HOME` in the
+A non-default data root: `fleet --home DIR serve mcp` in the args, or `FLEET_HOME` in the
 server environment. `fleetd` is found next to `fleet`, on `PATH`, or at `$FLEETD_BIN`.
 In stdio mode stdout carries only the protocol; diagnostics go to stderr.
 Tools that bind an account, change credentials or traffic routing, load code into the
@@ -175,7 +175,7 @@ Otherwise fleetd refuses with `Unauthorized`: ask the person. An agent can updat
 (`fleet_scheduled_update`) only the sends it scheduled itself, from the same agent process,
 and cancel (`fleet_scheduled_cancel`) those its session tree scheduled.
 
-Inside a fleet agent session (`FLEET_SESSION_CREDENTIAL` is set), `fleet mcp`
+Inside a fleet agent session (`FLEET_SESSION_CREDENTIAL` is set), `fleet serve mcp`
 never starts the daemon of the data root that session came from. If that
 daemon is down, the server fails to connect, saying the person must start
 fleet: ask them, and do not start it yourself. The daemon knows which session
@@ -184,7 +184,7 @@ a stdio server runs for from its process tree and the credential, whatever its
 
 HTTP (loopback only, bearer token). Either the daemon serves it permanently
 (`[daemon.mcp_http] enabled = true` in `$FLEET_HOME/config.toml`; URL in `fleet status`,
-token in `$FLEET_HOME/run/mcp.token`), or run `fleet mcp --http` (`--addr`, `--token-file`),
+token in `$FLEET_HOME/run/mcp.token`), or run `fleet serve mcp --http` (`--addr`, `--token-file`),
 which prints the URL (`http://127.0.0.1:PORT/mcp`) and the token file and runs until
 interrupted:
 
@@ -193,7 +193,7 @@ claude mcp add --transport http fleet URL --header "Authorization: Bearer $(cat 
 ```
 
 Requests need `Authorization: Bearer <token>`; non-loopback `Host`/`Origin` are refused.
-`fleet mcp --help` has the snippets for each host.
+Run `fleet serve mcp --help` for examples for each host.
 
 ## Management tools
 
