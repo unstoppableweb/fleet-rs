@@ -663,7 +663,7 @@ impl Credentials {
         &self,
         caller: &Caller,
         generation: Option<u64>,
-    ) -> Option<SessionId> {
+    ) -> Option<(SessionId, u64)> {
         let Caller::Session(SessionCaller {
             session: Some(session),
             harness: Some(root),
@@ -679,7 +679,7 @@ impl Credentials {
         (issued.generation == generation
             && bound.iter().any(|(id, _)| id == session)
             && (self.probe)(*root) == Liveness::Current)
-            .then_some(*session)
+            .then_some((*session, generation))
     }
 
     fn revoke(&self, session: &SessionId, generation: u64) {
@@ -751,7 +751,7 @@ impl Credentials {
 pub struct CredentialGuard {
     registry: Weak<Credentials>,
     session: SessionId,
-    generation: u64,
+    pub(crate) generation: u64,
 }
 
 impl Drop for CredentialGuard {

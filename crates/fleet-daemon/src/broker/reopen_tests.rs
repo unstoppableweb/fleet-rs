@@ -53,10 +53,9 @@ const LONG: &str = "fake:chunks=200,interval_ms=100";
 const WAIT: Duration = Duration::from_secs(30);
 
 async fn run_tool_refusal(case: &str) {
-    use crate::credentials::ProofCheck;
     use crate::ctx::{Caller, Evidence, ProcessIdentity, SessionCaller};
     use fleet_core::model::PermissionMode::Ask;
-    use fleet_protocol::{ErrorCode, Nonce, Proof, SessionProof};
+    use fleet_protocol::ErrorCode;
 
     let rig = Rig::new().await;
     let session = rig.root().await;
@@ -65,15 +64,7 @@ async fn run_tool_refusal(case: &str) {
     let start_time = fleet_proc::process_start_time(pid).unwrap();
     let identity = ProcessIdentity { pid, start_time };
     let binding = credentials.bind_process(pid, start_time, session, Ask);
-    let (credential, _guard) = credentials.issue(session);
-    let nonce = Nonce::random();
-    let proof = SessionProof {
-        session,
-        proof: Proof::compute(credential.secret(), &nonce),
-    };
-    let ProofCheck::Valid(_, generation) = credentials.check(&proof, &nonce) else {
-        unreachable!()
-    };
+    let generation = rig.kernel.sessions.run_tool_generation(session).unwrap();
     let ctx = |evidence, session| RequestCtx {
         tool_credential_generation: (evidence != Evidence::Tree).then_some(generation),
         caller: Caller::Session(SessionCaller {
@@ -91,13 +82,10 @@ async fn run_tool_refusal(case: &str) {
         };
         rig.kernel.handle(ctx, request).await
     };
-    assert!(matches!(
-        call(&both, "fleet_sessions").await.unwrap(),
-        ResponseBody::ToolResult {
-            is_error: false,
-            ..
-        }
-    ));
+    match call(&both, "fleet_sessions").await.unwrap() {
+        ResponseBody::ToolResult { is_error, .. } => assert!(!is_error),
+        _ => panic!("expected tool result"),
+    }
     let refuse = async |ctx: &RequestCtx| {
         let error = call(ctx, "fleet_sessions").await.unwrap_err();
         assert_eq!(error.code, ErrorCode::Unauthorized);
@@ -116,6 +104,17 @@ async fn run_tool_refusal(case: &str) {
         "stale" => {
             let _reopened = credentials.issue(session);
             refuse(&both).await;
+        }
+        "reopen" => {
+            let (reached, release) = rig.inner().gates.run_tool_admission.arm(session);
+            let (result, ()) = tokio::join!(call(&both, "fleet_sessions"), async {
+                tokio::time::timeout(WAIT, reached).await.unwrap().unwrap();
+                rig.kernel.sessions.park(session).await.unwrap();
+                rig.resume(session).await;
+                assert_eq!(rig.kernel.sessions.fleet_tools(session), Some(true));
+                release.send(()).unwrap();
+            });
+            assert_eq!(result.unwrap_err().code, ErrorCode::Unauthorized);
         }
         "single" => {
             for evidence in [Evidence::Tree, Evidence::Credential] {
@@ -160,6 +159,11 @@ async fn run_tool_refuses_tree_only_and_credential_only() {
 #[tokio::test]
 async fn run_tool_refuses_stale_authority_after_reopen() {
     run_tool_refusal("stale").await;
+}
+
+#[tokio::test]
+async fn run_tool_refuses_reopen_before_broker_admission() {
+    run_tool_refusal("reopen").await;
 }
 
 #[tokio::test]

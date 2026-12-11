@@ -721,6 +721,11 @@ impl SessionManager {
         self.env.index.live(id).map(|live| live.fleet_tools)
     }
 
+    pub(crate) fn run_tool_generation(&self, id: SessionId) -> Option<u64> {
+        let live = self.env.index.live(id)?;
+        live.credential_generation.filter(|_| live.fleet_tools)
+    }
+
     /// Writes the agent's focused response `text` into `id`'s transcript, in
     /// its current turn, through the session's item path; the item's id.
     /// `Unsupported` when `id` has no live agent to answer for.

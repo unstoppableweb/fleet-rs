@@ -650,6 +650,7 @@ async fn open_session_inner(
     // A credential for this open only: revoked with the admission (open
     // failure, park, stop, failure, shutdown), like the tool-route bearer.
     let (credential, credential_guard) = env.deps.credentials.issue(session.id);
+    let credential_generation = credential_guard.generation;
     admitted.attach(credential_guard);
     // Every harness but Claude may share one process between sessions.
     let process_bindings = ProcessBindings::new(
@@ -1300,6 +1301,7 @@ async fn open_session_inner(
     );
     live.writer_life = actor_owner.and_then(|owner| Some((owner.incarnation, owner.life?)));
     live.fleet_tools = fleet_tools;
+    live.credential_generation = Some(credential_generation);
     // Cwd-only sessions protect their checkout without changing their row.
     live.worktree = admitted.worktree_id();
     // Until the commit, reads show the stored row (the old harness).

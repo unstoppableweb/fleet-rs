@@ -3120,7 +3120,7 @@ that harness is gone or at its usage limit and costs no model call.
   - `fleet run tool` uses one socket request for the read-only Fleet tools.
     The daemon requires a live local session with Fleet tools enabled.
     The peer's process tree and session credential must identify the same session.
-    The daemon checks the process binding and credential generation again before it calls the broker.
+    The daemon checks the process binding and the credential generation again when the broker admits the call.
     The request cannot select a caller. Native MCP delivery does not change.
   - *Daemons started inside a session* (an agent's test daemon in another
     `FLEET_HOME`) keep the credential they inherited. `FLEET_SESSION_HOME` is

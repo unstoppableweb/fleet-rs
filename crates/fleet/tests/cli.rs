@@ -57,6 +57,20 @@ fn run_tool_does_not_start_daemon() {
     assert!(fleet.daemon_pid().is_none());
 }
 
+#[test]
+fn run_tool_rejects_oversized_stdin_before_connect() {
+    let fleet = Fleet::new();
+    let mut input = vec![b' '; fleet_protocol::MAX_FRAME_LEN];
+    input[..2].copy_from_slice(b"{}");
+    for message in ["daemon is not running", "stdin exceeds the limit"] {
+        let output = fleet.output_with_stdin(&["run", "tool", "fleet_sessions", "-"], &input);
+        assert_eq!(output.status.code(), Some(1));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(message), "{stderr}");
+        input.push(b' ');
+    }
+}
+
 #[tokio::test]
 async fn run_tool_on_old_daemon_does_not_fall_back() {
     let mut manifest = fleet_protocol::Manifest::current();

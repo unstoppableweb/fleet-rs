@@ -185,13 +185,15 @@ project   a repository fleet knows (it keeps its own bare mirror)
 ## Run a Fleet tool
 
 Use `fleet run tool <tool-name> [<arguments>]` from a live local session with Fleet tools.
+The call needs the session credential in the environment of the process that runs it. Claude and Codex sessions get it. ACP agent sessions do not, so `fleet run tool` fails there. Fleet prints `Unauthorized: run tool requires a live local session with a matching credential and process tree` to stderr and returns exit `1`, also with `--json`. If the agent lists the Fleet MCP tools, use those tools instead.
 Pass one JSON object, or pass `-` to read the object from stdin.
 If you omit the arguments, Fleet uses `{}`.
 The read tools are `fleet_sessions`, `fleet_delegates`, `fleet_delegate_output`,
 `fleet_session_usage`, and `fleet_get_base_branch`.
 Fleet refuses all other tools. It does not start the daemon or fall back to MCP.
-Fleet prints a successful result as JSON to stdout. With `--json`, Fleet also prints tool error results as JSON to stdout.
-Fleet returns exit `0` on success, `1` on failure, and `2` for invalid CLI syntax.
+A successful result is printed to stdout as JSON.
+A tool error without `--json` is printed to stderr as the error message, with exit `1`. With `--json`, the tool error result is printed to stdout as JSON, with exit `1`.
+Invalid CLI syntax returns exit `2`. A failure before the call (for example the daemon is not running, or the input is larger than the limit) prints a message to stderr and returns exit `1`.
 
 ## Tracked worktree base
 

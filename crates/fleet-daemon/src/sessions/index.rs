@@ -241,6 +241,7 @@ pub(super) struct Live {
     pub(super) worktree: Option<WorktreeId>,
     /// Its harness was given the fleet tools at the open (`OpenGrant::tools`).
     pub(super) fleet_tools: bool,
+    pub(super) credential_generation: Option<u64>,
     tx: mpsc::Sender<Command>,
     pub(super) handle: Arc<dyn HarnessSession>,
     /// Process identities served by this open and the current floor callbacks
@@ -480,6 +481,7 @@ impl Live {
             writer_life: None,
             worktree: session.worktree_id,
             fleet_tools: false,
+            credential_generation: None,
             tx,
             handle,
             process_bindings,

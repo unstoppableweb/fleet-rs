@@ -1589,12 +1589,16 @@ impl Kernel {
                 Ok(S::Ok)
             }
             R::RunTool { name, args } => {
-                let caller = self.deps.credentials
-                    .run_tool_session(&ctx.caller, ctx.tool_credential_generation)
-                    .filter(|id| self.sessions.fleet_tools(*id) == Some(true))
-                    .ok_or_else(|| ServiceError::new(fleet_protocol::ErrorCode::Unauthorized,
-                        "run tool requires a live local session with a matching credential and process tree"))?;
+                let credentials = &self.deps.credentials;
+                let caller =
+                    credentials.run_tool_session(&ctx.caller, ctx.tool_credential_generation);
                 let result = self.broker.run_read_tool(caller, &name, args).await;
+                let result = result.ok_or_else(|| {
+                    ServiceError::new(
+                        fleet_protocol::ErrorCode::Unauthorized,
+                        "run tool requires a live local session with a matching credential and process tree",
+                    )
+                })?;
                 Ok(S::ToolResult {
                     text: result.text,
                     is_error: result.is_error,
