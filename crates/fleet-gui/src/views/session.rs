@@ -2967,8 +2967,8 @@ impl Render for SessionView {
                     .flex()
                     .flex_col()
                     .gap(px(space::INLINE))
-                    .children(banners)
                     .children(scheduled)
+                    .children(banners)
                     .children(notices)
             });
         let subagents = self.subagents(snap.id, cx);
