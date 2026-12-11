@@ -199,10 +199,11 @@ fn cached_current_sid_string() -> Option<&'static str> {
 /// `\\.\pipe\fleetd-<16-hex-sha256(user_sid || 0x00 || canonical_home)>`.
 pub(crate) fn pipe_path_for_home(home: &Path) -> PathBuf {
     let sid = cached_current_sid_string().unwrap_or("unknown");
+    let normalized = fleet_core::win_fs::normalize_pipe_home(home);
     let mut hasher = Sha256::new();
     hasher.update(sid.as_bytes());
     hasher.update([0u8]);
-    hasher.update(normalize_home_path(home).as_bytes());
+    hasher.update(normalized.as_bytes());
     let digest = hasher.finalize();
     let mut prefix = [0u8; 8];
     prefix.copy_from_slice(&digest[..8]);
@@ -210,33 +211,6 @@ pub(crate) fn pipe_path_for_home(home: &Path) -> PathBuf {
         r"\\.\pipe\fleetd-{:016x}",
         u64::from_be_bytes(prefix)
     ))
-}
-
-fn normalize_home_path(path: &Path) -> String {
-    let resolved = canonicalize_best_effort(path);
-    let text = resolved.to_string_lossy();
-    let stripped = text.strip_prefix(r"\\?\UNC\").map_or_else(
-        || text.strip_prefix(r"\\?\").unwrap_or(&text).to_owned(),
-        |rest| format!(r"\\{rest}"),
-    );
-    stripped.to_ascii_lowercase()
-}
-
-fn canonicalize_best_effort(path: &Path) -> PathBuf {
-    let (mut tail, mut cur) = (Vec::new(), path);
-    loop {
-        if !cur.as_os_str().is_empty()
-            && let Ok(mut base) = std::fs::canonicalize(cur)
-        {
-            tail.into_iter().rev().for_each(|p| base.push(p));
-            return base;
-        }
-        let (Some(name), Some(parent)) = (cur.file_name(), cur.parent()) else {
-            return path.to_path_buf();
-        };
-        tail.push(name.to_os_string());
-        cur = parent;
-    }
 }
 
 /// Owned self-relative Win32 security descriptor (`D:P(...)`).
@@ -698,6 +672,15 @@ mod tests {
         let a2 = pipe_path_for_home(&PathBuf::from(format!(r"\\?\{}", dir_a.path().display())));
         assert_eq!(a1, a2);
         assert_ne!(a1, pipe_path_for_home(dir_b.path()));
+        assert_eq!(
+            Some(a1.clone()),
+            fleet_core::win_fs::home_pipe_path(dir_a.path())
+        );
+        let missing = dir_a.path().join("missing-leaf");
+        assert_eq!(
+            Some(pipe_path_for_home(&missing)),
+            fleet_core::win_fs::home_pipe_path(&missing)
+        );
         let text = a1.to_string_lossy();
         assert!(
             text.starts_with(r"\\.\pipe\fleetd-") && text.len() == r"\\.\pipe\fleetd-".len() + 16

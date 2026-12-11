@@ -4059,6 +4059,11 @@ that harness is gone or at its usage limit and costs no model call.
   the default, off). `daemon_status.counters` gains `canopy.signals_*` and
   `canopy.ingest_*` (§12), omitted at zero.
 - `$FLEET_HOME` and every directory the daemon creates under it are mode 0700.
+  On Windows, strict mode for Fleet-managed private directories and files
+  requires the current `TokenUser` owner and a protected owner-only DACL;
+  non-strict mode for user-created external secret files permits an elevated
+  `TokenOwner` while rejecting any extra writer or access outside the owner,
+  `SYSTEM`, and `Administrators`.
 
 ## 5. Persistence (`fleet-store`)
 
