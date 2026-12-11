@@ -40,6 +40,8 @@ pub mod speed;
 pub mod time;
 pub mod usage;
 pub mod watch;
+#[cfg(windows)]
+pub mod win_fs;
 
 pub use canopy::{CanopyAccountChange, CanopyChangeKind, CanopyIdentity};
 pub use capabilities::{AccountPlan, Capabilities};

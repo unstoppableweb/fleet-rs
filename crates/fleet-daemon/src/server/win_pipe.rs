@@ -24,8 +24,8 @@ use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows_sys::Win32::Security::{
-    EqualSid, GetTokenInformation, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, TOKEN_QUERY,
-    TOKEN_USER, TokenUser,
+    EqualSid, GetTokenInformation, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
+    TOKEN_INFORMATION_CLASS, TOKEN_OWNER, TOKEN_QUERY, TOKEN_USER, TokenOwner, TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
@@ -38,19 +38,31 @@ use windows_sys::Win32::System::Threading::{
     PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 
-/// Owned buffer storing a Win32 `TOKEN_USER` structure and its trailing SID.
-pub(super) struct UserSid {
+/// Owned buffer storing a Win32 `TOKEN_USER` or `TOKEN_OWNER` structure and its trailing SID.
+pub(crate) struct UserSid {
     buf: Vec<usize>,
 }
 
 impl UserSid {
     fn from_token(token: BorrowedHandle<'_>) -> io::Result<Self> {
+        let buf = Self::token_info(token, TokenUser, size_of::<TOKEN_USER>())?;
+        if buf.first().copied().unwrap_or(0) == 0 {
+            return Err(io::Error::other("missing TOKEN_USER SID"));
+        }
+        Ok(Self { buf })
+    }
+
+    pub(crate) fn token_info(
+        token: BorrowedHandle<'_>,
+        class: TOKEN_INFORMATION_CLASS,
+        min_size: usize,
+    ) -> io::Result<Vec<usize>> {
         let mut needed: u32 = 0;
         // SAFETY: Querying the required byte count with a null buffer.
         let ok = unsafe {
             GetTokenInformation(
                 token.as_raw_handle().cast(),
-                TokenUser,
+                class,
                 ptr::null_mut(),
                 0,
                 &raw mut needed,
@@ -67,7 +79,7 @@ impl UserSid {
         }
         let needed_usize =
             usize::try_from(needed).map_err(|_| io::Error::other("token user size overflow"))?;
-        if needed_usize < size_of::<TOKEN_USER>() {
+        if needed_usize < min_size {
             return Err(io::Error::other("token user buffer too small"));
         }
         let words = needed_usize.div_ceil(size_of::<usize>());
@@ -80,7 +92,7 @@ impl UserSid {
         let ok = unsafe {
             GetTokenInformation(
                 token.as_raw_handle().cast(),
-                TokenUser,
+                class,
                 buf.as_mut_ptr().cast(),
                 buf_len,
                 &raw mut actual,
@@ -89,15 +101,15 @@ impl UserSid {
         if ok == 0 {
             return Err(io::Error::last_os_error());
         }
-        if usize::try_from(actual).unwrap_or(0) < size_of::<TOKEN_USER>() {
+        if usize::try_from(actual).unwrap_or(0) < min_size {
             return Err(io::Error::other("short TOKEN_USER response"));
         }
-        Ok(Self { buf })
+        Ok(buf)
     }
 
-    fn psid(&self) -> PSID {
+    pub(crate) fn psid(&self) -> PSID {
         // SAFETY: `self.buf` is aligned to `align_of::<usize>()` and holds an
-        // initialized `TOKEN_USER` whose `User.Sid` points inside `self.buf`.
+        // initialized `TOKEN_USER` or `TOKEN_OWNER` (`#[repr(C)]`, `PSID` at offset 0).
         let user = unsafe { &*self.buf.as_ptr().cast::<TOKEN_USER>() };
         user.User.Sid
     }
@@ -107,7 +119,7 @@ impl UserSid {
         unsafe { EqualSid(self.psid(), other.psid()) != 0 }
     }
 
-    pub(super) fn to_sid_string(&self) -> io::Result<String> {
+    pub(crate) fn to_sid_string(&self) -> io::Result<String> {
         let mut wide_ptr: *mut u16 = ptr::null_mut();
         // SAFETY: `self.psid()` is a valid SID; Windows allocates `wide_ptr`
         // via `LocalAlloc` which we free with `LocalMem`.
@@ -128,7 +140,7 @@ impl UserSid {
 }
 
 /// RAII wrapper for memory allocated by Win32 `LocalAlloc` (freed with `LocalFree`).
-struct LocalMem(HLOCAL);
+pub(crate) struct LocalMem(pub(crate) HLOCAL);
 
 impl Drop for LocalMem {
     fn drop(&mut self) {
@@ -140,8 +152,16 @@ impl Drop for LocalMem {
     }
 }
 
-/// Returns the `TokenUser` SID of the current process.
-pub(super) fn current_user_sid() -> io::Result<UserSid> {
+/// Queries a Win32 token information class into an aligned buffer.
+pub(crate) fn token_info(
+    token: BorrowedHandle<'_>,
+    class: TOKEN_INFORMATION_CLASS,
+    min_size: usize,
+) -> io::Result<Vec<usize>> {
+    UserSid::token_info(token, class, min_size)
+}
+
+fn current_process_token() -> io::Result<OwnedHandle> {
     let mut raw_token: HANDLE = ptr::null_mut();
     // SAFETY: `GetCurrentProcess` returns the pseudo-handle for this process;
     // `raw_token` is a valid local receiving an owned token handle.
@@ -150,8 +170,22 @@ pub(super) fn current_user_sid() -> io::Result<UserSid> {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: `OpenProcessToken` succeeded and returned a fresh owned handle.
-    let token = unsafe { OwnedHandle::from_raw_handle(raw_token.cast()) };
-    UserSid::from_token(token.as_handle())
+    Ok(unsafe { OwnedHandle::from_raw_handle(raw_token.cast()) })
+}
+
+/// Returns the `TokenUser` SID of the current process.
+pub(crate) fn current_user_sid() -> io::Result<UserSid> {
+    UserSid::from_token(current_process_token()?.as_handle())
+}
+
+/// Returns the `TokenOwner` SID of the current process.
+pub(crate) fn current_owner_sid() -> io::Result<UserSid> {
+    let min = size_of::<TOKEN_OWNER>().max(size_of::<usize>());
+    let buf = token_info(current_process_token()?.as_handle(), TokenOwner, min)?;
+    if buf.first().copied().unwrap_or(0) == 0 {
+        return Err(io::Error::other("missing TOKEN_OWNER SID"));
+    }
+    Ok(UserSid { buf })
 }
 
 fn process_user_sid(process: BorrowedHandle<'_>) -> io::Result<UserSid> {
@@ -233,7 +267,7 @@ fn canonicalize_best_effort(path: &Path) -> PathBuf {
 
 /// Owned self-relative Win32 security descriptor granting access strictly to
 /// the current user SID (`D:P(A;;GA;;;<USER_SID>)`).
-pub(super) struct OwnerOnlySd {
+pub(crate) struct OwnerOnlySd {
     raw: PSECURITY_DESCRIPTOR,
 }
 
@@ -256,12 +290,8 @@ impl OwnerOnlySd {
         Self::for_sid_string(&sid)
     }
 
-    pub(super) fn for_sid_string(sid: &str) -> io::Result<Self> {
-        // Protected DACL (`P`) blocking inherited ACEs, granting full pipe
-        // access exclusively to the current user's SID (needed for creating
-        // additional server instances and client read/write under that SID).
-        let sddl = format!("D:P(A;;GA;;;{sid})");
-        let wide = encode_wide_nul_os(OsStr::new(&sddl))?;
+    pub(crate) fn from_sddl(sddl: &str) -> io::Result<Self> {
+        let wide = encode_wide_nul_os(OsStr::new(sddl))?;
         let mut raw: PSECURITY_DESCRIPTOR = ptr::null_mut();
         // SAFETY: `wide` is a NUL-terminated UTF-16 SDDL string; on success
         // Windows allocates a self-relative security descriptor freed by
@@ -278,6 +308,14 @@ impl OwnerOnlySd {
             return Err(io::Error::last_os_error());
         }
         Ok(Self { raw })
+    }
+
+    pub(super) fn for_sid_string(sid: &str) -> io::Result<Self> {
+        Self::from_sddl(&format!("D:P(A;;GA;;;{sid})"))
+    }
+
+    pub(crate) fn raw(&self) -> PSECURITY_DESCRIPTOR {
+        self.raw
     }
 
     fn security_attributes(&self) -> SECURITY_ATTRIBUTES {
