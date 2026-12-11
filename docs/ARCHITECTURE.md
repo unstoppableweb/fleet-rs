@@ -569,8 +569,9 @@ daemon restart without a persisted counter or deleted-child records.
     check, and the `stop_at` guard. The first accepted turn clears the record,
     and the other send is cancelled as `superseded`. With
     `continue_turns: false`, the request clears a usage-limit record and
-    cancels its retry without reopening the session. Restart causes keep their
-    existing behavior.
+    cancels its retry without reopening the session. During shutdown or crash
+    recovery with `continue_turns: false`, Fleet can open an eligible idle
+    Antigravity delegate’s harness without sending a continuation.
     Clients check `sessions.usage_limited` before they send `cause` or
     `interrupted_cause`.
 
@@ -582,7 +583,8 @@ daemon restart without a persisted counter or deleted-child records.
     ordinary admission, `max_starting` and worktree leases. It bounds
     outstanding reopens and shutdown cancels its waits. Manual mode starts
     nothing. Interrupted delegates reopen as parked rows unless they need a
-    continuation; person-stopped descendants are never selected.
+    continuation or are idle Antigravity delegates; person-stopped descendants
+    are never selected.
     Startup recovery checks the Antigravity automatic-resume guard before
     reopening a session or sending a continuation. With `[antigravity]
     auto_resume = false`, it leaves the session parked and
@@ -590,10 +592,12 @@ daemon restart without a persisted counter or deleted-child records.
     An interrupted Antigravity session counts as resumed only after recovery
     opens or finds a live harness. If the driver or agent is missing, the
     agent is unavailable, or the reopen only restores a parked row, recovery
-    keeps the interruption and records the reason. This includes idle delegates
-    and roots that wait for a saved model choice. Usage-limit retries check
-    availability before recovery schedules or dispatches them. Only acceptance
-    by a live harness clears the interruption on a retry.
+    keeps the interruption and records the reason. Recovery opens the harness
+    for idle Antigravity delegates when the guard permits it, unless an
+    ancestor is stopped or missing. Roots that wait for a saved model choice
+    stay parked and keep the interruption. Usage-limit retries check
+    availability before recovery schedules or dispatches them.
+    Only acceptance by a live harness clears the interruption on a retry.
     Both automatic and manual restart recovery wait for the worktree index
     before reopening shutdown or crash sessions. Usage-limit requests do
     not need that wait because they do not reopen sessions.
@@ -1569,8 +1573,7 @@ daemon restart without a persisted counter or deleted-child records.
         is untouched. The first accepted turn clears the record and the other
         send is superseded.
       - An interrupted usage-limit resume without a continuation clears the
-        record and cancels its retry without reopening the session. An
-        interrupted resume for a restart cause keeps its existing behavior.
+        record and cancels its retry without reopening the session.
       - A dismiss, a stop (for a tree stop, its descendants too), a hide (stop
         first, then clear) and worktree removal
         (`clear_removed_worktree_usage`). Each clears the record too.

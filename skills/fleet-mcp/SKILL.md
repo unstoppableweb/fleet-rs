@@ -365,9 +365,14 @@ Create and change things:
   `sessions.usage_limited`. The request checks reach and permission for each row. Shutdown and
   crash resumes wait for the worktree index if the daemon is still loading it. Requests that
   select only usage-limit sessions do not wait for the index. The request returns `resumed`,
-  `continued`, `queued` and `failed` (id and reason). With
-  `continue: true`, shutdown and crash rows resume as before. Each mid-turn shutdown or crash
-  row gets one continuation. The request reopens no usage-limit session and starts no harness.
+  `continued`, `queued` and `failed` (id and reason). With `continue: true`, the request asks
+  Fleet to continue selected sessions that a shutdown or crash interrupted mid-turn.
+
+  During recovery from a daemon shutdown or crash, Fleet opens the harness for an eligible
+  idle Antigravity delegate. Fleet sends no continuation to that idle delegate, regardless
+  of the continuation setting.
+
+  For a usage-limit row with `continue: true`, the request reopens no session and starts no harness.
   Fleet schedules a separate send with fixed continuation text and the same stop guard. The caller
   owns this send. The first send is due now. Each next send is due 10 seconds after the previous
   one. The automatic retry stays unchanged. Fleet reuses a pending send only when the same caller
@@ -375,9 +380,8 @@ Create and change things:
   the fixed continuation text. The first of the automatic retry and separate send to run clears the
   stop. Fleet cancels the other as superseded. `queued` lists these rows. Each send later uses
   normal scheduled-send dispatch with `System` provenance and the idle-or-parked check. With
-  `continue: false`, shutdown and crash rows keep their existing behavior. Fleet clears a
-  usage-limit record and cancels its retry without reopening the session. See the note on usage
-  limits above.
+  `continue: false`, Fleet clears a usage-limit record and cancels its retry without reopening
+  the session. See the note on usage limits above.
 - `fleet_session_fork` - start a new session from a settled session's history, beside
   it in the same worktree; it ends idle, titled `<title> (fork)`. Refused, with the
   reason, mid-turn, with no history yet, or when the harness cannot fork.
