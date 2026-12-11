@@ -6681,6 +6681,13 @@ Compaction never grants permissions, even in FullAccess.
 Compaction refuses question forms. For guarded agents, an ordinary form and
 its answer must belong to the same sole active prompt.
 
+For Antigravity, a turn with an active `run_command` times out after 60 minutes
+without turn progress. The timer counts only time outside approval waits.
+Fleet requests cancellation, fails the turn, and marks the unfinished tool
+call failed. Fleet retires the adapter when its lease is released and preserves
+the existing process-exit checks. Running the command again requires a new
+request.
+
 A `/compact` prompt has 120 seconds to reply by default. The actor checks
 its queued replies before enforcing the deadline. If there is no reply,
 the actor sends `session/cancel` and releases the turn slot even if the
