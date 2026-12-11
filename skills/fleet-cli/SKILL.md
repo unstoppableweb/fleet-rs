@@ -470,6 +470,9 @@ stopped. `--if-state` takes a comma-separated list: `starting`, `idle`, `parked`
 operation; it does not make a starting or failed session sendable. An empty list
 is invalid. A pending accepted turn counts as running even before its first event.
 
+For a guarded Antigravity root, use `--if-state idle,parked` and omit `--steer`.
+Adding `running` requires `--steer`. The Antigravity model guard refuses live steering.
+
 Steering is opt-in. Plain send still refuses an active turn (`Conflict`, exit 1).
 `fleet session steer <ses> <text|-> [--attach PATH] [--json]` injects guidance into
 that turn and reports `status: "steered"` when accepted. Claude, Codex and
@@ -925,6 +928,9 @@ session it normally fails with a Conflict, with a hint to use
 `fleet session steer <ses> -` or `fleet session send <ses> - --steer`.
 Claude, Codex and ACP agents with steering can steer (not the Antigravity
 preset: its model guard refuses a steer). For the others, interrupt or wait.
+
+If a provider-side timer keeps an Antigravity root's turn open, its queued peer messages wait until that turn ends.
+For checkpoints, use `fleet session schedule` and let the current turn end.
 
 Without `--wait`, a held send to a top-level Antigravity session prints an acceptance message, or `status: "held"` and the turn ID in JSON.
 Fleet sends a held message when its turn can start. If the turn cannot start,
