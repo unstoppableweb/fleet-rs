@@ -1810,9 +1810,10 @@ daemon restart without a persisted counter or deleted-child records.
   refuses (busy, hidden, cannot resume) undoes its copies and puts uploads
   back. **Lifetime:** as long as the transcript can show them, per session
   where Canopy keeps them per worktree. Unsent uploads go when the session is
-  stopped and after a day; a session's folder goes when the session row or
-  its worktree is gone (a sweep after `remove_worktree`, `detach_worktree`,
-  `remove_project`, and at start). The blob store is not used: its collector
+  stopped and after a day. The person can remove the unsent uploads of one
+  session with `discard_staged_uploads`. A session's folder goes when the
+  session row or its worktree is gone (a sweep after `remove_worktree`,
+  `detach_worktree`, `remove_project`, and at start). The blob store is not used: its collector
   removes any blob no item column points at within an hour, and agents need a
   named file with its extension.
 
@@ -3463,9 +3464,10 @@ that harness is gone or at its usage limit and costs no model call.
   nothing existing moved.
 - **Not events** (each a deliberate exception to the rule above):
   `test_endpoint` (a probe: it stores nothing, its result goes to the caller),
-  `stage_attachment` (an upload is private to the composer that sent it until
-  its turn, which is announced; nobody else can show it), `daemon_status` and
-  `get_session_route` (live counters that change continuously: a gauge is
+  `stage_attachment` and `discard_staged_uploads` (an upload is private to the
+  composer that sent it until its turn, which is announced; nobody else can
+  show it, so adding or removing an unsent upload is not announced),
+  `daemon_status` and `get_session_route` (live counters that change continuously: a gauge is
   polled, an event per increment would be the cost the mandate forbids),
   `list_plugin_usage` (derived from project defaults, session selections and
   liveness, each of which has its event: `project_plugins`, `session_plugins`,
@@ -4162,7 +4164,7 @@ One SQLite database `$FLEET_HOME/fleet.db`, WAL mode, `synchronous=NORMAL`.
   not support an in-place downgrade. To return to an older daemon, restore a
   compatible backup. Restoring it may discard all writes after the backup.
   Do not change the store's schema version to bypass the check.
-  A database backup does not restore the staged-upload folder, so a downgrade can leave staged files that the older build counts against its limit, and the person can remove them with `fleet session discard-staged-uploads <session>`.
+  A database backup does not restore the staged-upload folder, so a downgrade can leave staged files that the older build counts against its limit. Before the person switches to an older build that lacks `discard_staged_uploads`, they run `fleet session discard-staged-uploads <session>` while a daemon that supports the request still runs.
 - Backup ownership uses a trusted private namespace, `<db>.fleet-backup-state/`,
   verified as owned by the current user with mode 0700. On macOS, extended ACLs
   are also refused when validating private directories/files: their grants can
