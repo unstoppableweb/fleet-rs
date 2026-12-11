@@ -2488,6 +2488,46 @@ async fn interrupted_resume_opens_an_idle_antigravity_delegate_but_not_codex() {
 }
 
 #[tokio::test]
+async fn interrupted_resume_without_continuation_keeps_mid_turn_antigravity_delegate_parked() {
+    let config = DaemonConfig::default();
+    let registry = || drivers().with(Arc::new(AsKind(FakeDriver::default(), HarnessKind::Acp)));
+    let rig = rig_with_drivers(config.clone(), registry()).await;
+    let root = rig.root(FAST).await;
+    let prompt = held_prompt("work interrupted by restart");
+    let (_, child) = rig
+        .delegate_row(
+            root.id,
+            json!({"harness": "acp", "agent": "antigravity", "prompt": prompt}),
+        )
+        .await;
+    rig.held_question(child.id).await;
+    rig.kernel.shutdown().await;
+    drop(rig.kernel);
+
+    let paths = Paths::new(&rig.home);
+    let kernel = fleet_daemon::test_support::open(paths, config, registry(), Supervisor::new())
+        .await
+        .unwrap();
+    let sessions = &kernel.sessions;
+    let saved = sessions.get(child.id).await.unwrap().interrupted.unwrap();
+    assert!(saved.mid_turn);
+    let ctx = RequestCtx::internal();
+    let outcome = sessions
+        .resume_interrupted(&ctx, &kernel.broker, vec![child.id], false, false, false)
+        .await
+        .unwrap();
+    assert!(!sessions.is_live(child.id));
+    assert!(outcome.continued.is_empty());
+    assert_eq!(outcome.failed[0].session, child.id);
+    let parked = sessions.get(child.id).await.unwrap();
+    assert_eq!(parked.state, SessionState::Parked);
+    let retained = parked.interrupted.unwrap();
+    assert!(retained.mid_turn);
+    assert_eq!(retained.at, saved.at);
+    kernel.shutdown().await;
+}
+
+#[tokio::test]
 async fn restart_recovery_keeps_idle_antigravity_delegate_parked_when_parent_is_stopped() {
     let config = DaemonConfig::default();
     let registry = || drivers().with(Arc::new(AsKind(FakeDriver::default(), HarnessKind::Acp)));

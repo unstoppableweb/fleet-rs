@@ -1055,7 +1055,7 @@ impl SessionManager {
                                     .reopen_interrupted(
                                         id,
                                         at,
-                                        row.parent.is_some() && !antigravity,
+                                        row.parent.is_some() && (!antigravity || record.mid_turn),
                                         (&context, origin),
                                         guard.as_ref(),
                                     )
