@@ -7,8 +7,8 @@
 //! through the session's queue into the RPC peer, which holds it until the
 //! request's handler finishes.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// The largest total a control session can have after an increase that uses the guard.
 const CONTROL_FLOOR_BYTES: usize = 16 << 20;
@@ -22,39 +22,39 @@ const MANAGER_GUARD_MIN_TOTAL_BYTES: usize = 192 << 20;
 pub struct MemoryBudget {
     used: AtomicUsize,
     limit: usize,
-    floor: usize,
+    floor_lock: Option<Mutex<()>>,
     guard: usize,
 }
 
 impl Default for MemoryBudget {
     /// An unlimited budget.
     fn default() -> Self {
-        Self::with_limits(usize::MAX, 0, 0)
+        Self::with_limits(usize::MAX, None, 0)
     }
 }
 
 impl MemoryBudget {
     /// A budget of `limit` bytes, none used.
     pub fn new(limit: usize) -> Arc<Self> {
-        Arc::new(Self::with_limits(limit, 0, 0))
+        Arc::new(Self::with_limits(limit, None, 0))
     }
 
     /// A manager budget with a shared guard if its limit is at least 192 MiB.
     pub(crate) fn guarded(limit: usize) -> Arc<Self> {
         let guard = usize::from(limit >= MANAGER_GUARD_MIN_TOTAL_BYTES) * MANAGER_GUARD_BYTES;
-        Arc::new(Self::with_limits(limit, 0, guard))
+        Arc::new(Self::with_limits(limit, None, guard))
     }
 
     /// A session budget with a floor for access to the guard.
     pub(crate) fn with_floor(limit: usize) -> Arc<Self> {
-        Arc::new(Self::with_limits(limit, CONTROL_FLOOR_BYTES, 0))
+        Arc::new(Self::with_limits(limit, Some(Mutex::default()), 0))
     }
 
-    fn with_limits(limit: usize, floor: usize, guard: usize) -> Self {
+    fn with_limits(limit: usize, floor_lock: Option<Mutex<()>>, guard: usize) -> Self {
         Self {
             used: AtomicUsize::new(0),
             limit,
-            floor,
+            floor_lock,
             guard,
         }
     }
@@ -120,11 +120,14 @@ impl Charge {
             manager.sub(self.bytes - bytes);
         } else {
             let more = bytes - self.bytes;
+            let lock = session.floor_lock.as_ref().filter(|_| manager.guard != 0);
+            // Lock order: session, then manager. Never hold the mutex across an await.
+            let _reservation = lock.map(|lock| lock.lock().unwrap_or_else(PoisonError::into_inner));
             let Ok(session_before) = session.try_add(more, session.limit) else {
                 return false;
             };
-            // A session can use the guard only if its total after the increase stays within its floor.
-            let guard = usize::from(session_before + more > session.floor) * manager.guard;
+            let within_floor = lock.is_some() && session_before + more <= CONTROL_FLOOR_BYTES;
+            let guard = usize::from(!within_floor) * manager.guard;
             if manager.try_add(more, manager.limit - guard).is_err() {
                 session.sub(more);
                 return false;
@@ -213,18 +216,14 @@ mod tests {
     #[test]
     fn concurrent_growth_respects_the_guard_and_hard_limits() {
         // Check the guard and both hard limits when concurrent requests grow one session.
+        let near_limit = [144 * MIB, 16 * MIB, 16 * MIB, 1];
         for (limit, pads, held, pair, admitted) in [
             (192 * MIB - 1, [0; 4], 144 * MIB - 1, false, 2),
             (192 * MIB, [0; 4], 144 * MIB - 1, false, 1),
             (512 * MIB, [232 * MIB, 0, 0, 0], 232 * MIB - 1, false, 1),
             (512 * MIB, [232 * MIB, 232 * MIB - 1, 0, 0], 0, true, 1),
-            (
-                192 * MIB,
-                [144 * MIB, 16 * MIB, 16 * MIB, 1],
-                16 * MIB - 2,
-                false,
-                1,
-            ),
+            (192 * MIB, near_limit, 16 * MIB - 2, false, 1),
+            (192 * MIB, [128 * MIB, 0, 0, 0], 16 * MIB - 1, false, 1),
             (512 * MIB, [0; 4], 256 * MIB - 1, false, 1),
             (512 * MIB, [0; 4], MIB - 1, true, 1),
         ] {
