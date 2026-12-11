@@ -1532,6 +1532,7 @@ async fn guarded_peer_progresses_during_handed_off_refusal_reply() {
                     turn: 0,
                     sequence: 0,
                 },
+                None,
             )
             .unwrap();
             let prompt = peer.message().await;

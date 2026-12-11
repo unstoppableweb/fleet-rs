@@ -2821,6 +2821,142 @@ async fn native_resume_explicitly_selects_the_effective_provider() {
     }
 }
 
+#[cfg(unix)]
+async fn patch_shim_thread_config(cfg: CodexConfig, spec: SessionSpec) -> Value {
+    let mut rig = rig(cfg);
+    let (sink, _events) = channel(16);
+    let open = tokio::spawn(async move { rig.driver.open(spec, sink).await });
+    let mut server = rig.servers.recv().await.unwrap();
+    let request = server.expect("thread/start").await;
+    server
+        .reply(&request, json!({"thread": {"id": "patch"}}))
+        .await;
+    open.await.unwrap().unwrap();
+    request["params"]["config"].clone()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn patch_shim_preserves_configured_shell_path() {
+    const PATH_KEY: &str = "shell_environment_policy.set.PATH";
+    let temp = tempfile::tempdir().unwrap();
+    for (ferric, expected) in [(false, "/thread/bin"), (true, "/ferric/bin:/bin")] {
+        let cfg = CodexConfig {
+            binary: "sh".into(),
+            patch_bin: Some(temp.path().to_owned()),
+            extra_thread_config: vec![(PATH_KEY.into(), json!("/thread/bin"))],
+            ..test_config()
+        };
+        let mut session = spec();
+        let process_path = if ferric {
+            "/ferric/bin:/bin"
+        } else {
+            "/process/bin:/bin"
+        };
+        session.env.push(("PATH".into(), Some(process_path.into())));
+        if ferric {
+            session
+                .env
+                .push(("FERRIC_HOME".into(), Some("/ferric".into())));
+        }
+        let config = patch_shim_thread_config(cfg, session).await;
+        let actual = config[PATH_KEY].as_str().unwrap();
+        let (head, tail) = actual
+            .split_once(':')
+            .expect("prepend shim to configured shell PATH");
+        assert!(std::path::Path::new(head).starts_with(temp.path()));
+        assert_eq!(tail, expected, "preserve configured shell PATH");
+        assert_eq!(
+            config["allow_login_shell"].as_bool(),
+            ferric.then_some(false)
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn patch_shim_uses_selected_binary_with_restricted_environment() {
+    use std::{
+        fs,
+        io::Write as _,
+        os::unix::fs::PermissionsExt as _,
+        process::{Command, Stdio},
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let shims = temp.path().join("shim");
+    fs::create_dir(&shims).unwrap();
+    let legacy = shims.join("apply_patch");
+    fs::write(&legacy, b"#!/bin/sh\nexec \"${FLEET_CODEX_PATCH_BINARY:?Codex binary is not set}\" --codex-run-as-apply-patch \"$@\"\n").unwrap();
+    fs::set_permissions(&legacy, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut targets = Vec::new();
+    for (name, marker) in [("Codex 'one'", "first"), ("Codex $two", "second")] {
+        let binary = temp.path().join(name);
+        fs::write(
+            &binary,
+            format!("#!/bin/sh\nIFS= read -r input\nprintf '%s\\n' '{marker}' \"$@\" \"$input\"\nexit 23\n"),
+        ).unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+        let cfg = CodexConfig {
+            binary: binary.clone(),
+            patch_bin: Some(shims.clone()),
+            extra_thread_config: vec![("shell_environment_policy.set.PATH".into(), json!("/bin"))],
+            ..test_config()
+        };
+        let mut session = spec();
+        session.env.push(("PATH".into(), Some("/bin".into())));
+        let config = patch_shim_thread_config(cfg, session).await;
+        let path = config["shell_environment_policy.set.PATH"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        targets.push((binary, marker, path));
+    }
+    let run = |path: &str| {
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "exec apply_patch 'patch text'"])
+            .env_clear()
+            .env("PATH", path)
+            .env("HOME", temp.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let _ = child.stdin.take().unwrap().write_all(b"stdin text\n");
+        child.wait_with_output().unwrap()
+    };
+    for (_, marker, path) in &targets {
+        let result = run(path);
+        assert_eq!(
+            result.status.code(),
+            Some(23),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(
+            result.stdout,
+            format!("{marker}\n--codex-run-as-apply-patch\npatch text\nstdin text\n").as_bytes()
+        );
+        let shim = std::env::split_paths(path)
+            .next()
+            .unwrap()
+            .join("apply_patch");
+        assert_eq!(shim.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+    }
+    assert_ne!(targets[0].2, targets[1].2);
+    let (missing, _, path) = &targets[0];
+    fs::rename(missing, temp.path().join("moved-codex")).unwrap();
+    let result = run(path);
+    assert!(!result.status.success());
+    let error = String::from_utf8_lossy(&result.stderr);
+    assert!(error.contains(missing.to_str().unwrap()), "{error}");
+    assert!(
+        error.contains("not found") || error.contains("No such file"),
+        "{error}"
+    );
+}
+
 #[tokio::test]
 async fn native_resume_refuses_to_guess_when_provider_lookup_fails() {
     let mut rig = rig(test_config());

@@ -3752,7 +3752,7 @@ async fn stopped_delegate_sends_no_prompt_after_async_model_confirmation() {
     let result = send.await;
     driver.shutdown().await;
     assert!(
-        matches!(result, Err(HarnessError::LaunchCancelled)),
+        matches!(&result, Err(HarnessError::NotDispatched(cause)) if matches!(**cause, HarnessError::LaunchCancelled)),
         "{result:?}"
     );
     assert!(!log_text(&log).contains("prompt"));

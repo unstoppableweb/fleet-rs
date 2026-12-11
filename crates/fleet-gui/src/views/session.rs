@@ -3,11 +3,12 @@
 //! ```text
 //! header        status glyph, title (rename in place), the info toggle and
 //!               the `…` menu of actions (`session_menu`)
-//! banners       a failed action, a failed or lost session
 //! subagents     a one-line summary of delegated sessions (opens to a list)
 //! transcript    a virtualized `list`, tail-following, older pages on scroll-up
+//! banners       session notices and scheduled messages, in a capped scroll area
 //! approvals     the card for the request the agent is waiting on (a plan
 //!               the agent proposes is one: implement it, or keep planning)
+//! background    a summary of background work, outside the banner scroll area
 //! composer      multi-line input with send, steer and interrupt
 //! ```
 //!
@@ -71,6 +72,7 @@ const NEAR_TOP: usize = 3;
 const SKELETON_AFTER: Duration = Duration::from_millis(200);
 /// Subagents listed before the summary starts closed.
 const OPEN_SUBAGENTS: usize = 3;
+const BANNER_MAX_HEIGHT: f32 = 144.0;
 /// The tallest the plan grows on the plan card before it scrolls in place,
 /// so a long plan cannot push the transcript off the page.
 const PLAN_MAX_HEIGHT: f32 = 240.0;
@@ -2955,6 +2957,20 @@ impl Render for SessionView {
             .into_iter()
             .map(Self::column)
             .collect();
+        let banners =
+            (!banners.is_empty() || !scheduled.is_empty() || !notices.is_empty()).then(|| {
+                div()
+                    .id(("session-banners", hash_of(&snap.id)))
+                    .w_full()
+                    .max_h(px(BANNER_MAX_HEIGHT))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap(px(space::INLINE))
+                    .children(scheduled)
+                    .children(banners)
+                    .children(notices)
+            });
         let subagents = self.subagents(snap.id, cx);
         let background = self.background(snap.id, cx);
         let transcript = self.transcript(&snap.phase, snap.rows, window, cx);
@@ -2971,7 +2987,7 @@ impl Render for SessionView {
             .flex_col()
             .bg(t.bg_base)
             // The header block: the title row and everything that stays put
-            // above the conversation (details, banners, the Subagents box),
+            // above the conversation (details and the Subagents box),
             // closed off from the scrolling history by one hairline.
             .child(
                 div()
@@ -2984,7 +3000,6 @@ impl Render for SessionView {
                     .border_color(t.line_base)
                     .child(header)
                     .children(details)
-                    .children(banners)
                     .children(subagents),
             )
             .child(transcript)
@@ -2996,8 +3011,7 @@ impl Render for SessionView {
                     .flex_col()
                     .gap(px(space::INLINE))
                     .pt(px(space::INLINE))
-                    .children(scheduled)
-                    .children(notices)
+                    .children(banners)
                     .children(approval)
                     .children(background)
                     .children(question)
