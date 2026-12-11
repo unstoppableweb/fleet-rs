@@ -1440,7 +1440,7 @@ fn create_req(cwd: &Path) -> CreateSession {
 }
 
 #[tokio::test]
-async fn ri_defaults_to_full_access_and_refuses_unsupported_modes() {
+async fn ri_defaults_to_full_access_and_replays_before_checking_the_floor() {
     let rig = rig_with_recorder(
         RoutingConfig::default(),
         Recorder {
@@ -1449,7 +1449,7 @@ async fn ri_defaults_to_full_access_and_refuses_unsupported_modes() {
         },
     )
     .await;
-    let ctx = RequestCtx::internal();
+    let mut ctx = RequestCtx::internal();
     let request = |permission_mode| CreateSession {
         harness: HarnessRef {
             kind: HarnessKind::Acp,
@@ -1467,19 +1467,19 @@ async fn ri_defaults_to_full_access_and_refuses_unsupported_modes() {
         process: None,
         own: OwnSessions::default(),
     };
+    ctx.meta.idempotency_key = Some("ri-create".into());
     let session = sessions
         .create_with_authority(&ctx, request(None), &authority)
         .await
         .unwrap();
     assert_eq!(session.permission_mode, PermissionMode::FullAccess);
-    for mode in [PermissionMode::Ask, PermissionMode::AcceptEdits] {
-        let error = sessions
-            .create(&ctx, request(Some(mode)))
-            .await
-            .unwrap_err();
-        assert_eq!(error.code, ErrorCode::InvalidRequest);
-    }
     authority.floor = Some(PermissionMode::Ask);
+    let replay = sessions
+        .create_with_authority(&ctx, request(None), &authority)
+        .await
+        .unwrap();
+    assert_eq!(replay.id, session.id);
+    ctx.meta.idempotency_key = Some("ri-create-new".into());
     let error = sessions
         .create_with_authority(&ctx, request(None), &authority)
         .await
@@ -1487,6 +1487,47 @@ async fn ri_defaults_to_full_access_and_refuses_unsupported_modes() {
     assert_eq!(error.code, ErrorCode::Unauthorized);
     assert_eq!(rig.opened.lock().len(), 2);
     rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn ri_refuses_an_ask_child_before_launch() {
+    let home = TempDir::new().unwrap();
+    let cwd = TempDir::new().unwrap();
+    let binary = home.path().join("ri");
+    std::fs::write(&binary, "#!/bin/sh\n: > \"$0.launched\"\n").unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let acp = fleet_harness_acp::AcpDriver::new(
+        fleet_harness_acp::AcpDriverConfig::new().agent(AcpAgentConfig::ri(&binary, home.path())),
+    );
+    let kernel = Box::pin(Kernel::open_with(
+        Paths::new(home.path()),
+        DaemonConfig::default(),
+        DriverRegistry::new()
+            .with(Arc::new(FakeDriver::default()))
+            .with(Arc::new(acp)),
+        Supervisor::new(),
+        RoutingConfig::default(),
+    ))
+    .await
+    .unwrap();
+    let ctx = RequestCtx::internal();
+    let sessions = &kernel.sessions;
+    let parent = sessions.create(&ctx, create_req(cwd.path())).await.unwrap();
+    assert_eq!(parent.permission_mode, PermissionMode::Ask);
+    let mut request = create_req(cwd.path());
+    request.harness = HarnessRef::new(HarnessKind::Acp);
+    request.harness.agent = Some("ri".into());
+    request.permission_mode = Some(PermissionMode::Ask);
+    let child = sessions
+        .create_child(&ctx, parent.id, request.clone())
+        .await;
+    assert!(!binary.with_extension("launched").exists(), "ri launched");
+    let error = child.unwrap_err();
+    assert!(error.message.contains("ri requires Full Access"), "{error}");
+    request.permission_mode = Some(PermissionMode::AcceptEdits);
+    let error = sessions.create(&ctx, request).await.unwrap_err();
+    assert!(error.message.contains("ri requires Full Access"));
+    kernel.shutdown().await;
 }
 
 impl Rig {

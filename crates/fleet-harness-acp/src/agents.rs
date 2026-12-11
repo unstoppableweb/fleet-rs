@@ -259,7 +259,7 @@ pub struct AcpAgentConfig {
     /// How a routed endpoint reaches this agent (`None` = not routable).
     pub env_from_endpoint: Option<EndpointEnvMapping>,
     pub(crate) routed: Option<Arc<Self>>,
-    ri_fleet_home: Option<PathBuf>,
+    pub(crate) ri_fleet_home: Option<PathBuf>,
     /// Sessions multiplexed on one process before spilling to another.
     pub max_sessions_per_process: u32,
     pub(crate) peer_request_window_configured: bool,

@@ -340,6 +340,7 @@ To enable the ri preset, install `ri`, add `"ri"` to `[acp].agents`, and restart
 `--harness acp --agent ri`. The preset supports Full Access only. Fleet stores
 ri state separately for each workspace under the Fleet home. For routed
 sessions, use an OpenAI Chat endpoint.
+ri requires a gateway route for OpenAI Chat endpoints with static headers.
 
 The daemon registers Antigravity by default but does not select it. An
 explicit `[acp].agents` list replaces that default. To disable only the

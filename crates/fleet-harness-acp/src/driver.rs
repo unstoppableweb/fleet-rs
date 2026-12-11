@@ -10,7 +10,7 @@ use compact_str::CompactString;
 use fleet_core::acp_lifecycle::{BINDING_CONFLICT, Namespace, NativeKey, NativeStore};
 use fleet_core::capabilities::{ModelInfo, UsageReporting};
 use fleet_core::endpoint::EndpointApi;
-use fleet_core::model::HarnessKind;
+use fleet_core::model::{HarnessKind, PermissionMode};
 use fleet_core::{Capabilities, EndpointId, OperationId, Timestamp};
 use fleet_harness::acp::{AcpFailure, ForkDiscard};
 use fleet_harness::agent_build::{retired_path_edit, valid_path_entry};
@@ -446,6 +446,11 @@ pub(crate) fn launch_env(
     let mut env = Vec::new();
     let gemini = agent.env_from_endpoint == Some(EndpointEnvMapping::Gemini);
     if !gemini && let Some(endpoint) = endpoint {
+        if agent.ri_fleet_home.is_some() && !endpoint.headers.is_empty() {
+            return Err(HarnessError::Unsupported(
+                "ri requires a gateway route for OpenAI Chat endpoints with static headers.",
+            ));
+        }
         // Starting an unrouted process for a session that asked for routing
         // would silently use the wrong account.
         let mapping = agent
@@ -768,6 +773,9 @@ impl HarnessDriver for AcpDriver {
         let configured = self.resolve(spec.harness.agent.as_deref())?;
         let routed = spec.endpoint.as_ref().and(configured.routed.as_ref());
         let agent = routed.unwrap_or(configured);
+        if agent.ri_fleet_home.is_some() && spec.permission_mode != PermissionMode::FullAccess {
+            return Err(HarnessError::Unsupported("ri requires Full Access"));
+        }
         let launch = agent.ri_launch(&mut spec.cwd).await?.map(Arc::new);
         let agent = launch.as_ref().unwrap_or(agent);
         let namespace = Namespace {

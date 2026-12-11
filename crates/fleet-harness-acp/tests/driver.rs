@@ -4221,6 +4221,38 @@ fn log_text(log: &tempfile::NamedTempFile) -> String {
 }
 
 #[tokio::test]
+async fn ri_refuses_static_headers_on_a_direct_endpoint_before_launch() {
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let agent = AcpAgentConfig::ri(MOCK, home.path())
+        .env("MOCK_LOG", log.path().display().to_string())
+        .env("MOCK_RI_ENDPOINT", "1")
+        .env("MOCK_MODES", "1")
+        .env("MOCK_START_MODE", "fullAccess")
+        .env("MOCK_MODE_IDS", "fullAccess");
+    let (driver, _) = driver(vec![agent]);
+    let mut request = spec("ri");
+    request.cwd = workspace.path().to_owned();
+    request.permission_mode = PermissionMode::FullAccess;
+    request.endpoint = Some(ResolvedEndpoint {
+        api: EndpointApi::OpenAiChat,
+        auth: ResolvedAuth::Bearer(Secret::new("synthetic-ri-bearer")),
+        headers: BTreeMap::from([("X-Test".into(), "synthetic".into())]),
+        ..endpoint("http://127.0.0.1:1/v1")
+    });
+    let result = open_spec(&driver, request).await;
+    driver.shutdown().await;
+    assert!(log_text(&log).is_empty(), "ri launched");
+    assert!(matches!(
+        result,
+        Err(HarnessError::Unsupported(
+            "ri requires a gateway route for OpenAI Chat endpoints with static headers."
+        ))
+    ));
+}
+
+#[tokio::test]
 async fn ri_uses_typed_endpoint_env_without_setting_mode() {
     let log = tempfile::NamedTempFile::new().unwrap();
     let home = tempfile::tempdir().unwrap();

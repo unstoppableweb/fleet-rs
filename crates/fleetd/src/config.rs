@@ -724,12 +724,14 @@ fn build_acp(
                 },
             ),
             "ri" => {
-                let path = std::env::var_os("PATH").unwrap_or_default();
-                let command = std::env::split_paths(&path)
+                let path = std::env::var_os("PATH");
+                let command = path
+                    .iter()
+                    .flat_map(std::env::split_paths)
+                    .filter(|dir| dir.is_absolute())
                     .chain(bin_dirs().into_iter().map(|(_, dir)| dir))
                     .map(|dir| dir.join("ri"))
-                    .filter(|candidate| is_executable(candidate))
-                    .find_map(|candidate| std::path::absolute(candidate).ok());
+                    .find(|candidate| is_executable(candidate));
                 AcpAgentConfig::ri(command.unwrap_or_else(|| PathBuf::from("ri")), home)
             }
             other => bail!(

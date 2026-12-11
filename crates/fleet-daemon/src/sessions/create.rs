@@ -222,29 +222,10 @@ impl Env {
             .idempotency_key
             .as_ref()
             .and_then(|_| create_binding(&ctx.caller, method, &req));
-        if req.harness.kind == HarnessKind::Acp
-            && let Some(driver) = self.drivers.get(HarnessKind::Acp)
-        {
-            endpoint::resolve_agent(&mut req.harness, &**driver);
-            let capabilities = driver.capabilities(req.harness.agent.as_deref());
-            let modes = capabilities.permission_modes;
-            if modes.as_slice() == [PermissionMode::FullAccess] {
-                let mode = *req
-                    .permission_mode
-                    .get_or_insert(PermissionMode::FullAccess);
-                if let Some(problem) = super::settings::mode_problem(&modes, None, mode) {
-                    return Err(ServiceError::invalid(problem));
-                }
-            }
-        }
-        if let Some(authority) = authority {
-            let mode = *req.permission_mode.get_or_insert(PermissionMode::Ask);
-            Reach::check_mode(authority, mode, "create a session")?;
-        }
         self.check_open()?;
         match ctx.meta.idempotency_key.as_deref() {
             None => {
-                let driver = self.standalone_driver(ctx, &mut req)?;
+                let driver = self.standalone_driver(ctx, &mut req, authority)?;
                 self.create_standalone_attempt(
                     ctx,
                     req,
@@ -263,7 +244,8 @@ impl Env {
                         "a keyed session create requires a verified caller and request",
                     )
                 })?;
-                self.create_idempotent(ctx, key, req, &binding).await
+                self.create_idempotent(ctx, key, req, &binding, authority)
+                    .await
             }
         }
     }
@@ -272,9 +254,20 @@ impl Env {
         &self,
         ctx: &RequestCtx,
         req: &mut CreateSession,
+        authority: Option<&CallerAuthority>,
     ) -> ServiceResult<Arc<dyn HarnessDriver>> {
         let driver = self.driver_for(req.harness.kind)?;
         endpoint::resolve_agent(&mut req.harness, &*driver);
+        if req.harness.kind == HarnessKind::Acp && req.permission_mode.is_none() {
+            let caps = driver.capabilities(req.harness.agent.as_deref());
+            if caps.permission_modes.as_slice() == [PermissionMode::FullAccess] {
+                req.permission_mode = Some(PermissionMode::FullAccess);
+            }
+        }
+        if let Some(authority) = authority {
+            let mode = *req.permission_mode.get_or_insert(PermissionMode::Ask);
+            Reach::check_mode(authority, mode, "create a session")?;
+        }
         crate::endpoints::check_agent_launch(
             &self.deps.config,
             &req.harness,
@@ -374,6 +367,7 @@ impl Env {
         key: &str,
         mut req: CreateSession,
         binding: &str,
+        authority: Option<&CallerAuthority>,
     ) -> ServiceResult<SessionCreateReceipt> {
         let ledger_key = format!("session.create:{key}");
         let running_data = || {
@@ -446,7 +440,7 @@ impl Env {
                         return Err(indeterminate_create());
                     }
                 }
-                let driver = self.standalone_driver(ctx, &mut req)?;
+                let driver = self.standalone_driver(ctx, &mut req, authority)?;
                 let op = Operation {
                     state: OperationState::Running,
                     data: running_data(),
@@ -458,7 +452,7 @@ impl Env {
                     .await?;
                 break (op, guard, driver);
             }
-            let driver = self.standalone_driver(ctx, &mut req)?;
+            let driver = self.standalone_driver(ctx, &mut req, authority)?;
             let id = OperationId::new();
             let Some(guard) = InflightGuard::new(self, id) else {
                 continue;
