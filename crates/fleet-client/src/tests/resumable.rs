@@ -59,23 +59,19 @@ impl FakeDaemon {
         let (pipe_name, next, socket_path) = {
             static COUNTER: AtomicU64 = AtomicU64::new(0);
             let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let pipe_name = PathBuf::from(format!(
+            let pipe = PathBuf::from(format!(
                 r"\\.\pipe\fleet-client-test-{}-{n}",
                 std::process::id()
             ));
             let first = ServerOptions::new()
                 .first_pipe_instance(true)
                 .reject_remote_clients(true)
-                .create(&pipe_name)
+                .create(&pipe)
                 .unwrap();
-            (
-                pipe_name.clone(),
-                tokio::sync::Mutex::new(Some(first)),
-                pipe_name,
-            )
+            (pipe.clone(), tokio::sync::Mutex::new(Some(first)), pipe)
         };
         let discovery = Discovery {
-            pid: 1,
+            pid: std::process::id(),
             started_at: Timestamp(0),
             version: "fake".into(),
             protocol: ProtocolRange::CURRENT,
@@ -107,23 +103,18 @@ impl FakeDaemon {
         #[cfg(windows)]
         let stream = {
             let mut guard = self.next.lock().await;
-            let server = match guard.take() {
-                Some(server) => server,
-                None => ServerOptions::new()
+            let mk = || {
+                ServerOptions::new()
                     .reject_remote_clients(true)
                     .create(&self.pipe_name)
-                    .unwrap(),
+                    .unwrap()
             };
+            let server = guard.take().unwrap_or_else(mk);
             tokio::time::timeout(Duration::from_secs(5), server.connect())
                 .await
                 .expect("timed out waiting for the client to connect")
                 .unwrap();
-            *guard = Some(
-                ServerOptions::new()
-                    .reject_remote_clients(true)
-                    .create(&self.pipe_name)
-                    .unwrap(),
-            );
+            *guard = Some(mk());
             server
         };
         Fake::accept(stream, &Script::default())
@@ -316,13 +307,10 @@ async fn connector_rejects_remote_unc_pipe_paths() {
     let dir = tempfile::tempdir().unwrap();
     let paths = Paths::new(dir.path());
     std::fs::create_dir_all(&paths.run_dir).unwrap();
-    std::fs::write(
-        &paths.token,
-        format!("{}\n", String::from_utf8_lossy(TOKEN)),
-    )
-    .unwrap();
+    let tok = format!("{}\n", String::from_utf8_lossy(TOKEN));
+    std::fs::write(&paths.token, tok).unwrap();
     for bad in [r"\\server\pipe\test", r"\\.\pipe\", r"C:\Temp\not-a-pipe"] {
-        let discovery = Discovery {
+        let d = Discovery {
             pid: 1,
             started_at: Timestamp(0),
             version: "fake".into(),
@@ -330,28 +318,27 @@ async fn connector_rejects_remote_unc_pipe_paths() {
             socket: PathBuf::from(bad),
             mcp_http: None,
         };
-        std::fs::write(&paths.discovery, serde_json::to_vec(&discovery).unwrap()).unwrap();
-        let connector = Connector::new(paths.clone(), ConnectOptions::default());
-        let err = connector.connect().await.unwrap_err();
-        assert!(
-            matches!(
-                err,
-                ClientError::Io { ref source, .. }
-                    if source.kind() == std::io::ErrorKind::InvalidInput
-            ),
-            "expected InvalidInput for {bad:?}, got {err:?}"
-        );
+        std::fs::write(&paths.discovery, serde_json::to_vec(&d).unwrap()).unwrap();
+        let err = Connector::new(paths.clone(), ConnectOptions::default())
+            .connect()
+            .await
+            .unwrap_err();
+        let is_invalid = matches!(err, ClientError::Io { ref source, .. } if source.kind() == std::io::ErrorKind::InvalidInput);
+        assert!(is_invalid, "{bad:?}: {err:?}");
     }
-    assert!(
-        crate::client::validate_local_pipe_path(std::path::Path::new(
-            r"\\.\pipe\fleetd-0123456789abcdef"
-        ))
-        .is_ok()
-    );
-    assert!(
-        crate::client::validate_local_pipe_path(std::path::Path::new(
-            r"\\.\PIPE\fleetd-0123456789abcdef"
-        ))
-        .is_ok()
-    );
+    for ok in [
+        r"\\.\pipe\fleetd-0123456789abcdef",
+        r"\\.\PIPE\fleetd-0123456789abcdef",
+    ] {
+        assert!(crate::client::validate_local_pipe_path(std::path::Path::new(ok)).is_ok());
+    }
+    // Discovery PID mismatch fails closed with PermissionDenied on connect.
+    let daemon = FakeDaemon::start();
+    let raw = std::fs::read(&daemon.paths.discovery).unwrap();
+    let mut d: Discovery = serde_json::from_slice(&raw).unwrap();
+    d.pid = std::process::id().wrapping_add(4);
+    std::fs::write(&daemon.paths.discovery, serde_json::to_vec(&d).unwrap()).unwrap();
+    let err = daemon.connector().connect().await.unwrap_err();
+    let is_denied = matches!(err, ClientError::Io { ref source, .. } if source.kind() == std::io::ErrorKind::PermissionDenied);
+    assert!(is_denied, "{err:?}");
 }

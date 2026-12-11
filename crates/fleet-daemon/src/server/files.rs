@@ -45,7 +45,7 @@ pub(super) fn ensure_run_dir(dir: &Path) -> Result<(), ServerError> {
     }
     #[cfg(windows)]
     {
-        super::win_pipe::ensure_private_dir(dir).map_err(io)
+        fleet_core::win_ipc_acl::ensure_private_dir(dir).map_err(io)
     }
 }
 
@@ -185,7 +185,7 @@ pub(super) fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), S
             )]
             let private = (mode & 0o077) == 0;
             let mut file = if private {
-                super::win_pipe::create_private_file_new(&tmp)?
+                fleet_core::win_ipc_acl::create_private_file_new(&tmp)?
             } else {
                 OpenOptions::new().write(true).create_new(true).open(&tmp)?
             };
@@ -281,25 +281,17 @@ mod tests {
         assert_eq!(fs::read(&path).expect("read first"), b"first");
         write_atomic(&path, b"second", 0o600).expect("write second");
         assert_eq!(fs::read(&path).expect("read second"), b"second");
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn windows_run_dir_and_private_files_enforce_protected_owner_dacls() {
-        let dir = crate::test_tempdir::tempdir().unwrap();
-        let run_dir = dir.path().join("run");
-        ensure_run_dir(&run_dir).unwrap();
-        ensure_run_dir(&run_dir).unwrap();
-        let token = run_dir.join("token");
-        write_atomic(&token, b"secret", 0o600).unwrap();
-        let handle = File::open(&token).unwrap();
-        crate::server::win_pipe::verify_private_handle(&handle, false).unwrap();
-        let unhardened = dir.path().join("unhardened");
-        fs::create_dir(&unhardened).unwrap();
-        let err = ensure_run_dir(&unhardened).unwrap_err();
-        assert!(matches!(
-            err,
-            ServerError::Io { ref source, .. } if source.kind() == io::ErrorKind::PermissionDenied
-        ));
+        #[cfg(windows)]
+        {
+            fleet_core::win_ipc_acl::verify_private_handle(&File::open(&path).unwrap(), false)
+                .unwrap();
+            let unhardened = dir.path().join("unhardened");
+            fs::create_dir(&unhardened).unwrap();
+            let err = ensure_run_dir(&unhardened).unwrap_err();
+            assert!(matches!(
+                err,
+                ServerError::Io { ref source, .. } if source.kind() == io::ErrorKind::PermissionDenied
+            ));
+        }
     }
 }
