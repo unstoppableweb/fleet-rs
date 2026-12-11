@@ -11776,10 +11776,11 @@ private configuration/build-guard internals. The agent test loop selects
 ## 13. Platforms
 
 macOS Apple Silicon first. Linux: daemon + CLI must build and pass tests
-(CI). Windows: headless libraries and binaries compile for ARM64 and x64.
-Windows runtime support is outside this change, including named-pipe
-transport, process supervision, file vaults, and Windows-specific path
-handling.
+(CI). Windows: headless libraries and binaries compile for ARM64 and x64 with
+Windows runtime support for Job Object process supervision, named-pipe
+transport, handle-based no-reparse filesystem and ACL safety, file vaults,
+attachments, and path/URI handling; the Windows Credential Manager vault key
+backend lands as a follow-up.
 
 **Secure storage needs an OS keychain** (owner decision, 2026-11-10).
 - The vault's key-encryption key lives in the macOS login Keychain or the

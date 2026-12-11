@@ -103,6 +103,19 @@ impl Default for ReadDirOptions {
 pub fn read_dir(root: &Path, options: &ReadDirOptions) -> Result<FileMap, FileMapError> {
     let mut files = FileMap::new();
     let mut total: u64 = 0;
+    #[cfg(windows)]
+    {
+        let abs = std::path::absolute(root).map_err(io_err("open", root))?;
+        let dir_handle = fleet_core::win_fs::open_dir_walk_no_follow(&abs).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::PermissionDenied {
+                FileMapError::NotRegular(root.to_path_buf())
+            } else {
+                io_err("read directory", root)(e)
+            }
+        })?;
+        walk_windows(&dir_handle, root, "", options, &mut files, &mut total)?;
+    }
+    #[cfg(not(windows))]
     walk(root, "", options, &mut files, &mut total)?;
     Ok(files)
 }
@@ -112,6 +125,7 @@ fn io_err(op: &'static str, path: &Path) -> impl FnOnce(std::io::Error) -> FileM
     move |source| FileMapError::Io { op, path, source }
 }
 
+#[cfg(not(windows))]
 fn walk(
     dir: &Path,
     prefix: &str,
@@ -223,18 +237,111 @@ fn read_capped(path: &Path, cap: u64) -> Result<Vec<u8>, FileMapError> {
 }
 
 #[cfg(windows)]
-fn read_capped(path: &Path, cap: u64) -> Result<Vec<u8>, FileMapError> {
+fn walk_windows(
+    dir_handle: &fs::File,
+    dir: &Path,
+    prefix: &str,
+    options: &ReadDirOptions,
+    files: &mut FileMap,
+    total: &mut u64,
+) -> Result<(), FileMapError> {
+    use fleet_core::win_fs as wfs;
     use std::io::Read as _;
-    use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
-    let f = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(0x0020_0000)
-        .open(path)
-        .map_err(io_err("open", path))?;
-    let m = f.metadata().map_err(io_err("stat", path))?;
-    if (m.file_attributes() & 0x0400) != 0 || !m.is_file() {
-        return Err(FileMapError::NotRegular(path.to_path_buf()));
+    let fd = wfs::handle_final_path(dir_handle).map_err(io_err("read directory", dir))?;
+    let mut entries = fs::read_dir(&fd)
+        .and_then(Iterator::collect::<Result<Vec<_>, _>>)
+        .map_err(io_err("read directory", dir))?;
+    entries.sort_by_key(fs::DirEntry::file_name);
+    let lim = options.limits;
+    for entry in entries {
+        let os_name = entry.file_name();
+        let path = dir.join(&os_name);
+        let Ok(name) = os_name.clone().into_string() else {
+            return Err(FileMapError::NonUtf8Name(path));
+        };
+        if options.exclude_names.contains(&name) {
+            continue;
+        }
+        let rel = if prefix.is_empty() {
+            name
+        } else {
+            format!("{prefix}/{name}")
+        };
+        let acc = wfs::FILE_GENERIC_READ | wfs::FILE_TRAVERSE;
+        let child =
+            wfs::open_child_no_follow(dir_handle, &os_name, acc, wfs::SHARE_ALL, wfs::FILE_OPEN, 0)
+                .map_err(|e| map_win_open(&path, e))?;
+        let id = wfs::file_identity(&child).map_err(io_err("stat", &path))?;
+        if id.is_reparse_point() {
+            return Err(FileMapError::NotRegular(path));
+        }
+        if id.is_dir() {
+            walk_windows(&child, &path, &rel, options, files, total)?;
+            continue;
+        }
+        if files.len() >= lim.max_files {
+            return Err(FileMapError::TooManyFiles {
+                count: files.len() + 1,
+                limit: lim.max_files,
+            });
+        }
+        check_win_size(&rel, id.size, *total, lim)?;
+        let cap = lim
+            .max_file_bytes
+            .min(lim.max_total_bytes.saturating_sub(*total));
+        let mut bytes = Vec::new();
+        child
+            .take(cap.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(io_err("read", &path))?;
+        let read = bytes.len() as u64;
+        check_win_size(&rel, read, *total, lim)?;
+        *total = total.saturating_add(read);
+        files.insert(RelPath::new(rel)?, Bytes::from(bytes));
     }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn map_win_open(path: &Path, e: std::io::Error) -> FileMapError {
+    use std::io::ErrorKind::{IsADirectory, PermissionDenied};
+    if matches!(e.kind(), PermissionDenied | IsADirectory) {
+        FileMapError::NotRegular(path.to_path_buf())
+    } else {
+        io_err("open", path)(e)
+    }
+}
+
+#[cfg(windows)]
+fn check_win_size(
+    rel: &str,
+    size: u64,
+    total: u64,
+    lim: FileMapLimits,
+) -> Result<(), FileMapError> {
+    if size > lim.max_file_bytes {
+        Err(FileMapError::FileTooLarge {
+            path: rel.into(),
+            size,
+            limit: lim.max_file_bytes,
+        })
+    } else if total.saturating_add(size) > lim.max_total_bytes {
+        Err(FileMapError::PluginTooLarge {
+            size: total.saturating_add(size),
+            limit: lim.max_total_bytes,
+        })
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(all(windows, test))]
+fn read_capped(path: &Path, cap: u64) -> Result<Vec<u8>, FileMapError> {
+    use fleet_core::win_fs as wfs;
+    use std::io::Read as _;
+    let abs = std::path::absolute(path).map_err(io_err("open", path))?;
+    let f = wfs::open_file_walk_no_follow(&abs, wfs::FILE_GENERIC_READ, wfs::SHARE_ALL)
+        .map_err(|e| map_win_open(path, e))?;
     let mut bytes = Vec::new();
     f.take(cap.saturating_add(1))
         .read_to_end(&mut bytes)
@@ -482,5 +589,19 @@ mod tests {
             read_capped(&fifo, 64),
             Err(FileMapError::NotRegular(_))
         ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_ntfs_junction_is_rejected_by_read_dir() {
+        let (root, outside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        fs::write(outside.path().join("secret.md"), "outside").unwrap();
+        let junc = root.path().join("linked");
+        tempfile::create_ntfs_junction(&junc, outside.path()).unwrap();
+        let err = read_dir(root.path(), &ReadDirOptions::default()).unwrap_err();
+        assert!(matches!(err, FileMapError::NotRegular(_)), "{err:?}");
+        let err2 = read_dir(&junc, &ReadDirOptions::default()).unwrap_err();
+        assert!(matches!(err2, FileMapError::NotRegular(_)), "{err2:?}");
+        fs::remove_dir(&junc).unwrap();
     }
 }

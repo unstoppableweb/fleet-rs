@@ -15,7 +15,6 @@
 //! carry the layout the harness reads) but starts nothing.
 
 use std::ffi::OsString;
-use std::fmt::Write as _;
 use std::path::Path;
 
 use serde::Serialize;
@@ -180,7 +179,7 @@ impl InjectionPlan {
                         environment_id: "local".into(),
                         path: match style {
                             CodexPathStyle::Absolute => text.to_owned(),
-                            CodexPathStyle::FileUrl => file_url(path, text),
+                            CodexPathStyle::FileUrl => file_url(path)?,
                         },
                     },
                 })
@@ -287,48 +286,11 @@ fn resolve(
         .collect()
 }
 
-fn file_url(path: &Path, text: &str) -> String {
-    let clean = if text
-        .get(..8)
-        .is_some_and(|p| p.eq_ignore_ascii_case(r"\\?\UNC\"))
-    {
-        format!(r"\\{}", &text[8..])
-    } else {
-        text.strip_prefix(r"\\?\").unwrap_or(text).to_owned()
-    };
-    let b = clean.as_bytes();
-    let drv =
-        b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/');
-    debug_assert!(path.is_absolute() || text.starts_with('/') || drv || clean.starts_with(r"\\"));
-    let mut url = String::from("file://");
-    let (rest, bs) = if drv {
-        url.push('/');
-        url.push_str(&clean[..2]);
-        (&b[2..], true)
-    } else if let Some(unc) = clean.strip_prefix(r"\\") {
-        match unc.find(['/', '\\']) {
-            Some(sep) => {
-                url.push_str(&unc[..sep]);
-                url.push('/');
-                (&unc.as_bytes()[sep + 1..], true)
-            }
-            None => (unc.as_bytes(), true),
-        }
-    } else {
-        (b, false)
-    };
-    for &c in rest {
-        match c {
-            b'\\' if bs => url.push('/'),
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
-                url.push(char::from(c));
-            }
-            other => {
-                let _ = write!(url, "%{other:02X}");
-            }
-        }
-    }
-    url
+fn file_url(path: &Path) -> Result<String, PlanError> {
+    fleet_core::file_uri::path_to_encoded_uri(path).ok_or(PlanError::Unsupported {
+        harness: "codex",
+        reason: "the store path cannot be encoded as a file URL",
+    })
 }
 
 #[cfg(test)]
@@ -423,7 +385,7 @@ mod tests {
             (r"\\?\C:\a b\c#d", "file:///C:/a%20b/c%23d"),
             (r"C:\plain\p", "file:///C:/plain/p"),
         ] {
-            assert_eq!(file_url(Path::new(raw), raw), want, "{raw}");
+            assert_eq!(file_url(Path::new(raw)).unwrap(), want, "{raw}");
         }
     }
 

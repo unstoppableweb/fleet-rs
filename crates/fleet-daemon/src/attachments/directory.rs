@@ -12,21 +12,27 @@ use std::sync::Arc;
 use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, mkdirat, openat, statat, unlinkat};
 
 #[cfg(unix)]
-pub(super) fn file_ino(file: &File) -> Option<u64> {
+pub(super) type EntryId = u64;
+#[cfg(windows)]
+pub(super) type EntryId = fleet_core::win_fs::StableFileId;
+#[cfg(not(any(unix, windows)))]
+pub(super) type EntryId = u64;
+
+#[cfg(unix)]
+pub(super) fn file_ino(file: &File) -> Option<EntryId> {
     use std::os::unix::fs::MetadataExt as _;
     file.metadata().ok().map(|meta| meta.ino())
 }
 
 #[cfg(windows)]
-pub(super) fn file_ino(file: &File) -> Option<u64> {
+pub(super) fn file_ino(file: &File) -> Option<EntryId> {
     fleet_core::win_fs::file_identity(file)
         .ok()
         .and_then(|id| id.stable_id().ok())
-        .map(|(_, ino)| ino)
 }
 
 #[cfg(not(any(unix, windows)))]
-pub(super) fn file_ino(_file: &File) -> Option<u64> {
+pub(super) fn file_ino(_file: &File) -> Option<EntryId> {
     None
 }
 
@@ -246,6 +252,10 @@ impl Directory {
             claim_hook: None,
         }
     }
+    fn open_rel(&self, name: &OsStr, acc: u32, opts: u32) -> io::Result<File> {
+        use fleet_core::win_fs as wfs;
+        wfs::open_child_no_follow(&self.fd, name, acc, wfs::SHARE_ALL, wfs::FILE_OPEN, opts)
+    }
     pub(super) fn session(home: &Path, owner: fleet_core::SessionId) -> io::Result<Self> {
         Self::prepare_root(home)?.child(&owner.to_string())
     }
@@ -256,66 +266,87 @@ impl Directory {
     }
     pub(super) fn home(home: &Path) -> io::Result<Self> {
         let p = home.canonicalize()?;
-        let fd = crate::win_fs::open_dir_metadata_no_follow(&p)?;
+        let fd = fleet_core::win_fs::open_dir_walk_no_follow(&p)?;
         Ok(Self::from_open(p, fd))
     }
-    fn live_join(&self, name: &OsStr) -> io::Result<PathBuf> {
-        Ok(crate::win_fs::handle_path(&self.fd)?.join(name))
-    }
     pub(super) fn child(&self, name: &str) -> io::Result<Self> {
-        crate::win_fs::create_private_dir_strict(&self.live_join(name.as_ref())?)?;
-        self.existing(name.as_ref())
-    }
-    pub(super) fn existing(&self, name: &OsStr) -> io::Result<Self> {
-        let fd = crate::win_fs::open_dir_metadata_no_follow(&self.live_join(name)?)?;
+        let n = OsStr::new(name);
+        let fd = match crate::win_fs::open_existing_private_child_dir(&self.fd, n) {
+            Ok(fd) => fd,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                crate::win_fs::create_private_child_dir(&self.fd, n)?
+            }
+            Err(e) => return Err(e),
+        };
         Ok(Self::from_open(self.path.join(name), fd))
     }
-    pub(super) fn entries(&self) -> io::Result<Vec<(OsString, u64)>> {
-        use crate::win_fs::open_dir_metadata_no_follow as od;
-        use fleet_core::win_fs::{file_identity as fid, open_file_no_follow as of};
+    pub(super) fn existing(&self, name: &OsStr) -> io::Result<Self> {
+        let fd = crate::win_fs::open_existing_private_child_dir(&self.fd, name)?;
+        Ok(Self::from_open(self.path.join(name), fd))
+    }
+    pub(super) fn entries(&self) -> io::Result<Vec<(OsString, EntryId)>> {
+        use fleet_core::win_fs as wfs;
         let mut out = Vec::new();
-        for e in std::fs::read_dir(crate::win_fs::handle_path(&self.fd)?)? {
-            let e = e?;
-            let p = e.path();
-            let f = match od(&p).or_else(|_| of(&p)) {
-                Ok(f) => f,
-                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+        for e in std::fs::read_dir(wfs::handle_final_path(&self.fd)?)? {
+            let name = e?.file_name();
+            match self.open_rel(&name, wfs::FILE_READ_ATTRIBUTES, 0) {
+                Ok(f) => out.push((name, wfs::file_identity(&f)?.stable_id()?)),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
                 Err(err) => return Err(err),
-            };
-            out.push((e.file_name(), fid(&f)?.stable_id()?.1));
+            }
         }
         Ok(out)
     }
     pub(super) fn verify_child(&self, name: &OsStr, child: &Self) -> io::Result<()> {
-        use fleet_core::win_fs::file_identity as fid;
-        let nf = crate::win_fs::open_dir_metadata_no_follow(&self.live_join(name)?)?;
-        let nid = fid(&nf)?.stable_id()?;
-        let ok = nid == fid(&child.fd)?.stable_id()? && nid.0 == fid(&self.fd)?.stable_id()?.0;
-        if ok {
-            Ok(())
-        } else {
-            Err(io::Error::other("attachment dir changed"))
-        }
+        use fleet_core::win_fs as wfs;
+        let nf = self.open_rel(name, wfs::DIR_READ_ACCESS, wfs::FILE_DIRECTORY_FILE)?;
+        let nid = wfs::file_identity(&nf)?.stable_id()?;
+        let ok = nid == wfs::file_identity(&child.fd)?.stable_id()?
+            && nid.0 == wfs::file_identity(&self.fd)?.stable_id()?.0;
+        ok.then_some(())
+            .ok_or_else(|| io::Error::other("attachment dir changed"))
     }
     pub(super) fn count(&self) -> io::Result<usize> {
-        std::fs::read_dir(crate::win_fs::handle_path(&self.fd)?)?
+        std::fs::read_dir(fleet_core::win_fs::handle_final_path(&self.fd)?)?
             .try_fold(0, |n, e| e.map(|_| n + 1))
     }
     pub(super) fn entry(&self, name: &OsStr) -> io::Result<File> {
-        let f = fleet_core::win_fs::open_file_no_follow(&self.live_join(name)?)?;
-        let id = fleet_core::win_fs::file_identity(&f)?;
+        use fleet_core::win_fs as wfs;
+        let acc = wfs::FILE_GENERIC_READ | wfs::READ_CONTROL;
+        let f = self.open_rel(name, acc, wfs::FILE_NON_DIRECTORY_FILE)?;
+        let id = wfs::file_identity(&f)?;
         id.stable_id()?;
-        if !id.is_dir() && !id.is_reparse_point() && id.links == 1 {
-            Ok(f)
-        } else {
-            Err(io::Error::other("not a stored attachment"))
-        }
+        (!id.is_dir() && !id.is_reparse_point() && id.links == 1)
+            .then_some(f)
+            .ok_or_else(|| io::Error::other("not a stored attachment"))
     }
     pub(super) fn create(&self, name: &str) -> io::Result<File> {
-        crate::win_fs::create_private_file_new(&self.live_join(name.as_ref())?)
+        crate::win_fs::create_private_file_new_in(&self.fd, name.as_ref())
     }
-    fn move_to(&self, name: &OsStr, to: &Self, new_name: &OsStr) -> io::Result<()> {
-        crate::win_fs::move_no_replace(&self.live_join(name)?, &to.live_join(new_name)?)
+    fn move_child_verified(
+        &self,
+        name: &OsStr,
+        is_dir: bool,
+        expected: EntryId,
+        to: &Self,
+        new_name: &OsStr,
+    ) -> io::Result<()> {
+        use fleet_core::win_fs as wfs;
+        let opts = if is_dir {
+            wfs::FILE_DIRECTORY_FILE
+        } else {
+            wfs::FILE_NON_DIRECTORY_FILE
+        };
+        let h = self.open_rel(
+            name,
+            wfs::DELETE | wfs::FILE_READ_ATTRIBUTES | wfs::SYNCHRONIZE,
+            opts,
+        )?;
+        let id = wfs::file_identity(&h)?;
+        if id.is_reparse_point() || id.is_dir() != is_dir || id.stable_id()? != expected {
+            return Err(io::Error::from(io::ErrorKind::ResourceBusy));
+        }
+        crate::win_fs::replace_handle_into(&h, &to.fd, new_name, false)
     }
     pub(super) fn with_claim<T>(
         &self,
@@ -338,43 +369,44 @@ impl Directory {
         action: impl FnOnce(&Claim) -> io::Result<T>,
     ) -> io::Result<T> {
         use fleet_core::win_fs::file_identity as fid;
-        let busy = |m| io::Error::new(io::ErrorKind::ResourceBusy, m);
         let opened = fid(expected)?;
         let expected_id = opened.stable_id()?;
         private.require_private()?;
-        let claim = Claim::with_identity(private, expected_id, opened.is_dir());
+        let claim = Claim {
+            private,
+            key: format!(".claim-{}", uuid::Uuid::now_v7()),
+            expected_id,
+            is_dir: opened.is_dir(),
+        };
         #[cfg(feature = "test-support")]
         if let Some(hook) = self.claim_hook {
             hook(&self.path.join(name), false);
         }
-        self.move_to(name, &claim.private, claim.key.as_ref())?;
+        let key = claim.key.as_ref();
+        self.move_child_verified(name, opened.is_dir(), expected_id, &claim.private, key)?;
         #[cfg(feature = "test-support")]
         if let Some(hook) = self.claim_hook {
             hook(&self.path.join(name), true);
         }
-        let key = claim.key.as_ref();
-        let entry = if opened.is_dir() {
+        let fd = if opened.is_dir() {
             claim.private.existing(key).map(|d| d.fd)
         } else {
             claim.private.entry(key).map(Arc::new)
         };
-        let ok = entry.is_ok_and(|fd| {
-            fid(&fd).is_ok_and(|e| {
+        let ok = fd.is_ok_and(|f| {
+            fid(&f).is_ok_and(|e| {
                 e.stable_id().ok() == Some(expected_id) && (e.is_dir() || e.links == 1)
             })
         });
         let result = if ok {
             action(&claim)
         } else {
-            Err(busy("attachment entry changed"))
+            Err(io::Error::from(io::ErrorKind::ResourceBusy))
         };
         if result.is_err() {
-            let r = if ok {
-                claim.move_to(self, name)
-            } else {
-                claim.private.move_to(key, self, name)
-            };
-            r.map_err(|_| busy("attachment entry retained after a conflict"))?;
+            claim
+                .move_to(self, name)
+                .map_err(|_| io::Error::from(io::ErrorKind::ResourceBusy))?;
         }
         result
     }
@@ -504,13 +536,32 @@ pub(super) struct Claim {
     #[cfg(any(unix, windows))]
     key: String,
     #[cfg(windows)]
-    expected_id: (u64, u64),
+    expected_id: EntryId,
     #[cfg(windows)]
     is_dir: bool,
 }
 
 #[cfg(any(unix, windows))]
 impl Claim {
+    pub(super) fn create(session: &Directory) -> io::Result<(Self, File)> {
+        let private = session.child(".operations")?;
+        private.require_private()?;
+        let key = format!(".claim-{}", uuid::Uuid::now_v7());
+        let file = private.create(&key)?;
+        #[cfg(windows)]
+        let expected_id = fleet_core::win_fs::file_identity(&file)?.stable_id()?;
+        Ok((
+            Self {
+                private,
+                key,
+                #[cfg(windows)]
+                expected_id,
+                #[cfg(windows)]
+                is_dir: false,
+            },
+            file,
+        ))
+    }
     #[cfg(unix)]
     fn new(private: Directory) -> Self {
         Self {
@@ -518,71 +569,27 @@ impl Claim {
             key: format!(".claim-{}", uuid::Uuid::now_v7()),
         }
     }
-    #[cfg(windows)]
-    fn with_identity(private: Directory, expected_id: (u64, u64), is_dir: bool) -> Self {
-        Self {
-            private,
-            key: format!(".claim-{}", uuid::Uuid::now_v7()),
-            expected_id,
-            is_dir,
-        }
-    }
-    #[cfg(windows)]
-    fn verify_bound_entry(&self) -> io::Result<()> {
-        let p = self.private.live_join(self.key.as_ref())?;
-        let f = if self.is_dir {
-            crate::win_fs::open_dir_metadata_no_follow(&p)?
-        } else {
-            fleet_core::win_fs::open_file_no_follow(&p)?
-        };
-        let id = fleet_core::win_fs::file_identity(&f)?;
-        (!id.is_reparse_point()
-            && id.is_dir() == self.is_dir
-            && id.stable_id()? == self.expected_id)
-            .then_some(())
-            .ok_or_else(|| io::Error::new(io::ErrorKind::ResourceBusy, "claimed id changed"))
-    }
-    pub(super) fn create(session: &Directory) -> io::Result<(Self, File)> {
-        let private = session.child(".operations")?;
-        private.require_private()?;
-        #[cfg(unix)]
-        {
-            let entry = Self::new(private);
-            let file = entry.private.create(&entry.key)?;
-            Ok((entry, file))
-        }
-        #[cfg(windows)]
-        {
-            let key = format!(".claim-{}", uuid::Uuid::now_v7());
-            let file = private.create(&key)?;
-            let expected_id = fleet_core::win_fs::file_identity(&file)?.stable_id()?;
-            Ok((
-                Self {
-                    private,
-                    key,
-                    expected_id,
-                    is_dir: false,
-                },
-                file,
-            ))
-        }
-    }
     pub(super) fn into_workspace(self) -> Directory {
         self.private
     }
     pub(super) fn move_to(&self, to: &Directory, name: &OsStr) -> io::Result<()> {
-        #[cfg(windows)]
-        self.verify_bound_entry()?;
-        self.private.move_to(self.key.as_ref(), to, name)
-    }
-    pub(super) fn discard(&self) -> io::Result<()> {
+        let k = self.key.as_ref();
         #[cfg(windows)]
         {
-            let p = self.private.live_join(self.key.as_ref())?;
-            crate::win_fs::unlink_no_follow(&p, self.is_dir, Some(self.expected_id))
+            self.private
+                .move_child_verified(k, self.is_dir, self.expected_id, to, name)
         }
         #[cfg(unix)]
-        self.private.discard(self.key.as_ref())
+        self.private.move_to(k, to, name)
+    }
+    pub(super) fn discard(&self) -> io::Result<()> {
+        let k = self.key.as_ref();
+        #[cfg(windows)]
+        {
+            crate::win_fs::unlink_child_verified(&self.private.fd, k, self.is_dir, self.expected_id)
+        }
+        #[cfg(unix)]
+        self.private.discard(k)
     }
     pub(super) fn dispose(&self, expected: &File) -> io::Result<()> {
         #[cfg(unix)]
@@ -593,12 +600,9 @@ impl Claim {
         };
         #[cfg(windows)]
         {
-            let meta = fleet_core::win_fs::file_identity(expected)?;
-            if meta.stable_id()? != self.expected_id || meta.is_dir() != self.is_dir {
-                return Err(io::Error::new(
-                    io::ErrorKind::ResourceBusy,
-                    "claimed id changed",
-                ));
+            let m = fleet_core::win_fs::file_identity(expected)?;
+            if m.stable_id()? != self.expected_id || m.is_dir() != self.is_dir {
+                return Err(io::Error::from(io::ErrorKind::ResourceBusy));
             }
         }
         let private = self.private.existing(".operations".as_ref())?;
@@ -607,19 +611,19 @@ impl Claim {
             hook(&self.private.path.join(&self.key), true);
         }
         self.private
-            .claim_in(self.key.as_ref(), expected, private, |isolated| {
+            .claim_in(self.key.as_ref(), expected, private, |iso| {
                 #[cfg(unix)]
                 {
-                    Ok(unlinkat(
-                        &*isolated.private.fd,
-                        isolated.key.as_str(),
-                        flags,
-                    )?)
+                    Ok(unlinkat(&*iso.private.fd, iso.key.as_str(), flags)?)
                 }
                 #[cfg(windows)]
                 {
-                    let p = isolated.private.live_join(isolated.key.as_ref())?;
-                    crate::win_fs::unlink_no_follow(&p, self.is_dir, Some(self.expected_id))
+                    crate::win_fs::unlink_child_verified(
+                        &iso.private.fd,
+                        iso.key.as_ref(),
+                        self.is_dir,
+                        self.expected_id,
+                    )
                 }
             })
     }
@@ -666,15 +670,15 @@ mod win_tests {
 
     #[test]
     fn claim_enforces_identity_on_move_discard_and_dispose() {
-        let root = tempfile::tempdir().unwrap();
+        let (root, busy) = (tempfile::tempdir().unwrap(), io::ErrorKind::ResourceBusy);
         let sess = Directory::session(root.path(), fleet_core::SessionId::new()).unwrap();
         let (claim, f) = Claim::create(&sess).unwrap();
         let staged = claim.private.path.join(&claim.key);
         drop(f);
         std::fs::remove_file(&staged).unwrap();
         std::fs::write(&staged, b"replacement").unwrap();
-        let other = fleet_core::win_fs::open_file_no_follow(&staged).unwrap();
-        let busy = io::ErrorKind::ResourceBusy;
+        let acc = fleet_core::win_fs::FILE_GENERIC_READ;
+        let other = fleet_core::win_fs::open_file_walk_no_follow(&staged, acc, 7).unwrap();
         assert_eq!(
             claim.move_to(&sess, "out".as_ref()).unwrap_err().kind(),
             busy
@@ -682,20 +686,26 @@ mod win_tests {
         assert_eq!(claim.discard().unwrap_err().kind(), busy);
         assert_eq!(claim.dispose(&other).unwrap_err().kind(), busy);
         assert!(staged.exists());
-        let src = sess.create("live.bin").unwrap();
-        let ops = sess.child(".operations").unwrap();
-        let err = sess
-            .claim_in("live.bin".as_ref(), &src, ops, |c| {
-                let (p, sv) = (c.private.path.join(&c.key), c.private.path.join("orig"));
-                std::fs::rename(&p, &sv).unwrap();
-                std::fs::write(&p, b"swapped").unwrap();
-                assert_eq!(c.discard().unwrap_err().kind(), busy);
-                assert_eq!(c.move_to(&sess, "x".as_ref()).unwrap_err().kind(), busy);
-                std::fs::remove_file(&p).unwrap();
-                std::fs::rename(&sv, &p).unwrap();
-                Err::<(), _>(io::Error::other("abort"))
-            })
-            .unwrap_err();
-        assert!(err.kind() == io::ErrorKind::Other && sess.path.join("live.bin").exists());
+        let (src, ops) = (
+            sess.create("live.bin").unwrap(),
+            sess.child(".operations").unwrap(),
+        );
+        let err = sess.claim_in("live.bin".as_ref(), &src, ops, |c| {
+            let (p, sv) = (c.private.path.join(&c.key), c.private.path.join("orig"));
+            std::fs::rename(&p, &sv).unwrap();
+            std::fs::write(&p, b"swapped").unwrap();
+            assert_eq!(c.discard().unwrap_err().kind(), busy);
+            assert_eq!(c.move_to(&sess, "x".as_ref()).unwrap_err().kind(), busy);
+            std::fs::remove_file(&p).unwrap();
+            std::fs::rename(&sv, &p).unwrap();
+            Err::<(), _>(io::Error::other("abort"))
+        });
+        assert!(
+            err.unwrap_err().kind() == io::ErrorKind::Other && sess.path.join("live.bin").exists()
+        );
+        let bad = tempfile::tempdir().unwrap();
+        std::fs::create_dir(bad.path().join("attachments")).unwrap();
+        assert!(Directory::prepare_root(bad.path()).is_err());
+        assert!(crate::win_fs::open_existing_private_dir(&bad.path().join("attachments")).is_err());
     }
 }

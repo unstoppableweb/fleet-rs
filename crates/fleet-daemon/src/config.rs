@@ -152,7 +152,7 @@ fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     }
     #[cfg(windows)]
     {
-        crate::win_fs::create_private_dir(dir)
+        crate::win_fs::create_private_dir(&std::path::absolute(dir)?).map(|_| ())
     }
     #[cfg(not(any(unix, windows)))]
     {

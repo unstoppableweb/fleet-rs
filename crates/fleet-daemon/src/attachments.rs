@@ -483,13 +483,19 @@ impl Attachments {
             }
             let real = location.attachment(&home, session).map_err(read_failure)?;
             let leaf = real.file_name();
-            let staging = (real.parent() == Some(staged.as_path()))
+            #[cfg(windows)]
+            let same = fleet_core::win_fs::path_eq_ci;
+            #[cfg(not(windows))]
+            let same = |a: &Path, b: &Path| a == b;
+            let parent = real.parent();
+            let staging = parent
+                .is_some_and(|p| same(p, &staged))
                 .then(|| dir.child(STAGED))
                 .transpose()
                 .map_err(read_failure)?;
             let owned = staging
                 .as_ref()
-                .or_else(|| (real.parent() == Some(&dir.path)).then_some(&dir));
+                .or_else(|| parent.is_some_and(|p| same(p, &dir.path)).then_some(&dir));
             let source = match owned {
                 Some(parent) => parent.entry(leaf.ok_or_else(refused_reference)?),
                 None => fleet_core::attachment::paths::open_regular(&real),

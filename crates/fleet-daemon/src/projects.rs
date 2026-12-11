@@ -1849,7 +1849,7 @@ struct Prepared {
 async fn canonicalize_path(path: &Path) -> std::io::Result<PathBuf> {
     let canon = tokio::fs::canonicalize(path).await?;
     #[cfg(windows)]
-    let canon = fleet_core::win_fs::strip_verbatim_prefix(&canon);
+    let canon = PathBuf::from(fleet_core::win_fs::strip_verbatim(&canon.to_string_lossy()));
     Ok(canon)
 }
 

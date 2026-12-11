@@ -135,7 +135,7 @@ fn alive(pid: u32) -> bool {
 
 #[cfg(windows)]
 fn alive(pid: u32) -> bool {
-    fleet_core::win_fs::process_is_alive(pid)
+    daemon_guard::process_is_alive(pid)
 }
 
 fn git(dir: &Path, args: &[&str]) {
@@ -247,30 +247,30 @@ async fn connect_or_spawn_starts_a_daemon_and_serves_requests() {
     // agent (ARCHITECTURE §4, "Callers"). Which caller this test is depends on
     // where it runs, so it asserts the rule for the caller it actually is.
     #[cfg(unix)]
-    {
-        let in_agent_session = [
-            fleet_core::session_credential::SESSION_CREDENTIAL_ENV,
-            fleet_core::session_credential::SESSION_HOME_ENV,
-        ]
-        .iter()
-        .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()));
-        let daemon_group = rustix::process::getpgid(rustix::process::Pid::from_raw(
-            i32::try_from(client.daemon().pid).unwrap(),
-        ))
-        .unwrap();
-        if in_agent_session {
-            assert_eq!(
-                daemon_group,
-                rustix::process::getpgrp(),
-                "an agent's daemon must not detach"
-            );
-        } else {
-            assert_ne!(
-                daemon_group,
-                rustix::process::getpgrp(),
-                "a person's daemon detaches"
-            );
-        }
+    let in_agent_session = [
+        fleet_core::session_credential::SESSION_CREDENTIAL_ENV,
+        fleet_core::session_credential::SESSION_HOME_ENV,
+    ]
+    .iter()
+    .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()));
+    #[cfg(unix)]
+    let daemon_group = rustix::process::getpgid(rustix::process::Pid::from_raw(
+        i32::try_from(client.daemon().pid).unwrap(),
+    ))
+    .unwrap();
+    #[cfg(unix)]
+    if in_agent_session {
+        assert_eq!(
+            daemon_group,
+            rustix::process::getpgrp(),
+            "an agent's daemon must not detach"
+        );
+    } else {
+        assert_ne!(
+            daemon_group,
+            rustix::process::getpgrp(),
+            "a person's daemon detaches"
+        );
     }
 }
 

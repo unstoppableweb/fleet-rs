@@ -937,8 +937,9 @@ mod win_tests {
 
     use super::{
         DaemonSession, PeerClass, SHARED_SESSION_FILE, Sessions, classify_windows_blocking,
-        classify_with_snapshot, limit_for_earlier_run, resolve_windows_daemon_session,
-        resolve_windows_shared_ancestor, sessions_at_start, shared_record_stays,
+        classify_with_snapshot, collect_external_console_pids, limit_for_earlier_run,
+        resolve_windows_daemon_session, resolve_windows_shared_ancestor, sessions_at_start,
+        shared_record_stays,
     };
     use crate::ctx::ProcessIdentity;
     use crate::server::win_pipe::verify_peer_and_job;

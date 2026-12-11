@@ -150,6 +150,8 @@ impl<'a> SourceLocation<'a> {
                 "the path must be absolute",
             ));
         }
+        #[cfg(windows)]
+        reject_reserved_windows_path(path)?;
         let (real, missing) = match path.canonicalize() {
             Ok(real) => (real, None),
             Err(error) if unresolved(&error) => {
@@ -284,30 +286,24 @@ fn source_policy(
         PathBuf::from("/System/Library/Keychains"),
     ]);
     #[cfg(windows)]
-    let roots = roots.chain(
+    let roots = roots.chain(std::iter::once(home.join("_netrc"))).chain(
         [
             (
                 "APPDATA",
                 r"AppData\Roaming",
-                [
-                    r"Microsoft\Credentials",
-                    r"Microsoft\Protect",
-                    "GitHub CLI",
-                    "gcloud",
-                ]
-                .as_slice(),
+                r"Microsoft\Credentials|Microsoft\Protect|GitHub CLI|gcloud|gnupg",
             ),
             (
                 "LOCALAPPDATA",
                 r"AppData\Local",
-                [r"Microsoft\Credentials", r"Microsoft\Vault", "agy"].as_slice(),
+                r"Microsoft\Credentials|Microsoft\Vault|agy",
             ),
         ]
         .into_iter()
         .flat_map(|(env, rel, subs)| {
             std::iter::once(home.join(rel))
                 .chain(configured(env))
-                .flat_map(move |dir| subs.iter().map(move |sub| dir.join(sub)))
+                .flat_map(move |dir| subs.split('|').map(move |sub| dir.join(sub)))
         }),
     );
     check_against(
@@ -401,12 +397,27 @@ fn missing_location(path: &Path, self_link: bool) -> io::Result<(PathBuf, PathBu
         }
         #[cfg(windows)]
         {
+            use crate::win_fs as wfs;
             let _ = self_link;
-            match crate::win_fs::open_dir_metadata_no_follow(&base) {
-                Ok(_) if fs::symlink_metadata(base.join(first)).is_err_and(|e| absent(&e)) => {}
-                Err(e) if e.kind() == io::ErrorKind::NotADirectory => {
-                    crate::win_fs::open_file_no_follow(&base).map_err(|_| protected())?;
-                }
+            match wfs::open_dir_walk_no_follow(&base) {
+                Ok(p)
+                    if wfs::open_child_no_follow(
+                        &p,
+                        first,
+                        wfs::FILE_READ_ATTRIBUTES,
+                        wfs::SHARE_ALL,
+                        wfs::FILE_OPEN,
+                        0,
+                    )
+                    .is_err_and(|e| absent(&e)) => {}
+                Err(e)
+                    if e.kind() == io::ErrorKind::NotADirectory
+                        && wfs::open_file_walk_no_follow(
+                            &base,
+                            wfs::FILE_READ_ATTRIBUTES,
+                            wfs::SHARE_ALL,
+                        )
+                        .is_ok() => {}
                 _ => return Err(protected()),
             }
             return Ok((base.clone(), base.join(suffix)));
@@ -421,44 +432,64 @@ fn missing_location(path: &Path, self_link: bool) -> io::Result<(PathBuf, PathBu
 }
 
 #[cfg(windows)]
-fn windows_path_identity(path: &Path) -> io::Result<(u64, u64)> {
-    let file = crate::win_fs::open_dir_metadata_no_follow(path)
-        .or_else(|_| crate::win_fs::open_file_no_follow(path))?;
-    crate::win_fs::file_identity(&file)?.stable_id()
+fn reject_reserved_windows_path(path: &Path) -> io::Result<()> {
+    for part in path.components() {
+        if let std::path::Component::Normal(n) = part
+            && crate::win_fs::is_reserved_device_name(&n.to_string_lossy())
+        {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn windows_path_identity(path: &Path) -> io::Result<crate::win_fs::StableFileId> {
+    use crate::win_fs as wfs;
+    let f = wfs::open_dir_walk_no_follow(path).or_else(|_| {
+        wfs::open_file_walk_no_follow(path, wfs::FILE_READ_ATTRIBUTES, wfs::SHARE_ALL)
+    })?;
+    wfs::file_identity(&f)?.stable_id()
+}
+
+#[cfg(windows)]
+fn windows_leaf_id(path: &Path, opts: u32) -> io::Result<crate::win_fs::FileIdentity> {
+    use crate::win_fs as wfs;
+    let (p, l) = wfs::open_parent_and_leaf_no_follow(path)?;
+    let e = wfs::open_child_no_follow(
+        &p,
+        &l,
+        wfs::FILE_READ_ATTRIBUTES,
+        wfs::SHARE_ALL,
+        wfs::FILE_OPEN,
+        opts,
+    )?;
+    wfs::file_identity(&e)
 }
 
 #[cfg(windows)]
 fn verify_pinned_regular(path: &Path, pinned: &fs::File) -> io::Result<u64> {
     use crate::win_fs as wfs;
-    let _parent =
-        wfs::open_dir_pinned_no_follow(path.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
-    let entry = wfs::open_file_no_follow(path)?;
-    let (entry_id, pinned_id) = (wfs::file_identity(&entry)?, wfs::file_identity(pinned)?);
-    if pinned_id.is_dir()
-        || pinned_id.is_reparse_point()
-        || pinned_id.links != 1
-        || entry_id.stable_id()? != pinned_id.stable_id()?
+    let (eid, pid) = (
+        windows_leaf_id(path, wfs::FILE_NON_DIRECTORY_FILE)?,
+        wfs::file_identity(pinned)?,
+    );
+    if pid.is_dir()
+        || pid.is_reparse_point()
+        || pid.links != 1
+        || eid.stable_id()? != pid.stable_id()?
     {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "a file source must have one link",
-        ));
+        return Err(io::Error::from(io::ErrorKind::PermissionDenied));
     }
-    Ok(pinned_id.size)
+    Ok(pid.size)
 }
 
 #[cfg(windows)]
 fn check_windows_link_count(path: &Path) -> io::Result<()> {
-    if fs::symlink_metadata(path)?.is_dir() {
-        return Ok(());
-    }
-    let id = crate::win_fs::file_identity(&crate::win_fs::open_file_no_follow(path)?)?;
-    (id.links == 1).then_some(()).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "a file source must have one link",
-        )
-    })
+    let id = windows_leaf_id(path, 0)?;
+    (id.is_dir() || id.links == 1)
+        .then_some(())
+        .ok_or_else(|| io::Error::from(io::ErrorKind::PermissionDenied))
 }
 
 #[cfg(windows)]
@@ -608,14 +639,8 @@ pub fn open_directory(path: &Path) -> io::Result<fs::File> {
 /// Refuses a missing directory, reparse point, or non-canonical component.
 #[cfg(windows)]
 pub fn open_directory(path: &Path) -> io::Result<fs::File> {
-    if !path.is_absolute()
-        || path
-            .components()
-            .any(|part| matches!(part, std::path::Component::ParentDir))
-    {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
-    crate::win_fs::open_dir_metadata_no_follow(path)
+    reject_reserved_windows_path(path)?;
+    crate::win_fs::open_dir_walk_no_follow(path)
 }
 
 /// An open sent file, held from daemon preparation through adapter delivery.
@@ -819,13 +844,13 @@ pub fn open_regular(path: &Path) -> io::Result<fs::File> {
     if !path.is_absolute() {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    let expected = fs::symlink_metadata(path)?;
-    if !expected.is_dir() && !expected.is_file() {
-        return Err(protected());
-    }
     #[cfg(unix)]
     {
         use rustix::fs::OFlags;
+        let expected = fs::symlink_metadata(path)?;
+        if !expected.is_dir() && !expected.is_file() {
+            return Err(protected());
+        }
         let file = open_without_links(path, OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY)?;
         let opened = file.metadata()?;
         check_link_count(&opened)?;
@@ -844,7 +869,9 @@ pub fn open_regular(path: &Path) -> io::Result<fs::File> {
     }
     #[cfg(windows)]
     {
-        let file = crate::win_fs::open_file_no_follow(path)?;
+        use crate::win_fs as wfs;
+        reject_reserved_windows_path(path)?;
+        let file = wfs::open_file_walk_no_follow(path, wfs::FILE_GENERIC_READ, wfs::SHARE_ALL)?;
         verify_pinned_regular(path, &file)?;
         Ok(file)
     }
@@ -1237,23 +1264,20 @@ mod tests {
             "aws-config",
             "web-token",
         ];
-        let extra: &[&str] = if cfg!(windows) {
-            &[
-                "appdata/Microsoft/Credentials/c",
-                "appdata/Microsoft/Protect/k",
-                "appdata/GitHub CLI/h",
-                "appdata/gcloud/c",
-                "localappdata/Microsoft/Credentials/c",
-                "localappdata/Microsoft/Vault/v",
-                "localappdata/agy/c",
-            ]
+        let extra = if cfg!(windows) {
+            "_netrc|appdata/Microsoft/Credentials/c|appdata/Microsoft/Protect/k|appdata/GitHub CLI/h|appdata/gcloud/c|appdata/gnupg/secring.gpg|localappdata/Microsoft/Credentials/c|localappdata/Microsoft/Vault/v|localappdata/agy/c"
         } else {
-            &[]
+            ""
+        };
+        let all = || {
+            files
+                .into_iter()
+                .chain(extra.split('|').filter(|s| !s.is_empty()))
         };
         if let Some(root) = std::env::var_os(CASE) {
             let root = PathBuf::from(root);
             let fleet = root.join("fleet");
-            for name in files.iter().chain(extra).copied() {
+            for name in all() {
                 let file = root.join(name);
                 assert!(
                     checked_path(&file, &fleet)
@@ -1272,7 +1296,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let root = dir.path().canonicalize()?;
         fs::create_dir(root.join("fleet"))?;
-        for name in files.iter().chain(extra).copied().chain(["xdg/ordinary"]) {
+        for name in all().chain(["xdg/ordinary"]) {
             let file = root.join(name);
             fs::create_dir_all(file.parent().unwrap())?;
             fs::write(file, b"fixture")?;
@@ -1310,13 +1334,12 @@ mod tests {
     fn prepared_attachment_separates_native_identity_from_transport_uri() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
         let (home, sid) = (dir.path().canonicalize()?, crate::SessionId::new());
-        let stored_dir = home.join("attachments").join(sid.to_string());
-        fs::create_dir_all(&stored_dir)?;
-        let stored = stored_dir.join("note.txt");
+        let stored = home.join("attachments").join(sid.to_string()).join("n.txt");
+        fs::create_dir_all(stored.parent().unwrap())?;
         fs::write(&stored, b"hello")?;
         let copy = PreparedAttachment::bind(&home, sid, &stored, open_regular(&stored)?)?;
         let meta = crate::attachment::Attachment {
-            name: "note.txt".into(),
+            name: "n.txt".into(),
             kind: crate::attachment::AttachmentKind::File,
             mime: "text/plain".into(),
             size: 5,
@@ -1330,53 +1353,46 @@ mod tests {
         assert!(!copy.matches(crate::SessionId::new(), Path::new(dec.as_ref())));
         #[cfg(windows)]
         {
-            let stripped = crate::win_fs::strip_verbatim_prefix(&stored);
-            let alt = PathBuf::from(
-                stripped
-                    .to_string_lossy()
-                    .to_ascii_uppercase()
-                    .replace('\\', "/"),
-            );
-            assert!(copy.matches(sid, &stripped) && copy.matches(sid, &alt));
-            let unc = crate::event::ContentBlock::attached(
-                r"\\?\UNC\s\sh\attachments\s\a.png",
-                dm.clone(),
-            );
+            let st = crate::win_fs::strip_verbatim(&stored.to_string_lossy());
+            let alt = st.to_ascii_uppercase().replace('\\', "/");
+            assert!(copy.matches(sid, Path::new(&st)) && copy.matches(sid, Path::new(&alt)));
+            let u = crate::event::ContentBlock::attached(r"\\?\UNC\s\sh\a.png", dm.clone());
             assert_eq!(
-                unc.as_attachment().map(|(p, _)| p.into_owned()).as_deref(),
-                Some(r"\\s\sh\attachments\s\a.png")
-            );
-            let unc_copy = PreparedAttachment {
-                session: sid,
-                path: PathBuf::from(r"\\SERVER\Share\a.png"),
-                uri: "file://SERVER/Share/a.png".into(),
-                file: Arc::clone(&copy.file),
-                #[cfg(feature = "test-support")]
-                before_read: None,
-            };
-            for u in [
-                "file://server/share/a.png",
-                "FILE://SERVER/Share/a.png",
-                "file://Server/Share/a.png",
-            ] {
-                assert!(unc_copy.matches_uri(sid, u), "{u}");
-            }
-            assert!(
-                !unc_copy.matches_uri(sid, "file:///tmp/a.png")
-                    && !unc_copy.matches_uri(crate::SessionId::new(), "file://server/share/a.png")
+                u.as_attachment().map(|(p, _)| p.into_owned()).as_deref(),
+                Some(r"\\s\sh\a.png")
             );
             let miss = dir.path().join("absent").join("leaf.txt");
             assert!(check_against(&miss, &miss, None, std::iter::empty()).is_err());
         }
-        #[cfg(not(windows))]
         let _ = dm;
         let settings = dir.path().join(".claude.json");
         fs::create_dir(dir.path().join("fleet"))?;
-        fs::write(&settings, b"synthetic")?;
-        assert!(
+        fs::write(&settings, b"x")?;
+        assert_eq!(
             check_in_home(&settings, &home.join("fleet"), dir.path(), None)
-                .is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
         );
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_redirected_parent_junction_and_reserved_names_are_rejected() -> io::Result<()> {
+        let (dir, outside) = (tempfile::tempdir()?, tempfile::tempdir()?);
+        let (pd, ii) = (io::ErrorKind::PermissionDenied, io::ErrorKind::InvalidInput);
+        fs::write(outside.path().join("note.txt"), b"outside")?;
+        let junc = dir.path().join("redirect");
+        tempfile::create_ntfs_junction(&junc, outside.path())?;
+        assert_eq!(open_regular(&junc.join("note.txt")).unwrap_err().kind(), pd);
+        assert_eq!(open_directory(&junc).unwrap_err().kind(), pd);
+        fs::remove_dir(&junc)?;
+        for bad in [r"C:\tmp\CON", r"C:\tmp\NUL.txt", r"C:\tmp\aux "] {
+            let p = Path::new(bad);
+            assert_eq!(SourceLocation::resolve(p).unwrap_err().kind(), ii);
+            assert_eq!(open_regular(p).unwrap_err().kind(), ii);
+        }
         Ok(())
     }
 }

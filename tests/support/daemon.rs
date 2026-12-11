@@ -131,7 +131,7 @@ impl HomeGuard {
         Self {
             home: home.to_owned(),
             #[cfg(windows)]
-            created_at: fleet_core::win_fs::current_filetime(),
+            created_at: win_guard::current_filetime(),
         }
     }
 }
@@ -205,33 +205,163 @@ impl Drop for HomeGuard {
 }
 
 #[cfg(windows)]
-impl Drop for HomeGuard {
-    fn drop(&mut self) {
-        let mut pids = Vec::new();
-        for name in ["daemon.json", "starting.json"] {
-            let Ok(text) = std::fs::read_to_string(self.home.join("run").join(name)) else {
-                continue;
-            };
-            let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
-                continue;
-            };
-            pids.extend(v["pid"].as_u64().and_then(|n| u32::try_from(n).ok()));
-            pids.extend(
-                v["socket"]
-                    .as_str()
-                    .and_then(|s| fleet_core::win_fs::named_pipe_server_pid(Path::new(s))),
-            );
+pub(crate) use win_guard::process_is_alive;
+
+#[cfg(windows)]
+#[expect(
+    unsafe_code,
+    reason = "test teardown verifies Windows process identity and same-user SID before terminating"
+)]
+mod win_guard {
+    use std::ffi::{OsStr, OsString, c_void};
+    use std::mem::{size_of, size_of_val};
+    use std::os::windows::ffi::OsStringExt as _;
+    use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
+    use std::path::{Path, PathBuf};
+    use std::ptr::null_mut;
+
+    type H = *mut c_void;
+    type Ft = [u32; 2];
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> H;
+        fn GetLastError() -> u32;
+        fn GetProcessTimes(p: H, c: *mut Ft, e: *mut Ft, k: *mut Ft, u: *mut Ft) -> i32;
+        fn GetSystemTimeAsFileTime(ft: *mut Ft);
+        fn OpenProcess(a: u32, inh: i32, pid: u32) -> H;
+        fn QueryFullProcessImageNameW(p: H, fl: u32, buf: *mut u16, sz: *mut u32) -> i32;
+        fn TerminateProcess(p: H, code: u32) -> i32;
+        fn WaitForSingleObject(h: H, ms: u32) -> u32;
+    }
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn OpenProcessToken(p: H, a: u32, o: *mut H) -> i32;
+        fn GetTokenInformation(t: H, c: u32, b: H, l: u32, r: *mut u32) -> i32;
+        fn EqualSid(a: H, b: H) -> i32;
+    }
+
+    const fn ft_u64([lo, hi]: Ft) -> u64 {
+        ((hi as u64) << 32) | (lo as u64)
+    }
+
+    pub(crate) fn current_filetime() -> u64 {
+        let mut ft: Ft = [0; 2];
+        // SAFETY: `ft` is writable storage for `GetSystemTimeAsFileTime`.
+        unsafe { GetSystemTimeAsFileTime(&raw mut ft) };
+        ft_u64(ft)
+    }
+
+    pub(crate) fn process_is_alive(pid: u32) -> bool {
+        if pid == 0 {
+            return false;
         }
-        pids.extend(fleet_core::win_fs::home_pipe_server_pid(&self.home));
+        // SAFETY: `OpenProcess` returns null or an owned handle; `WaitForSingleObject` checks exit.
+        unsafe {
+            let raw = OpenProcess(0x0010_1000, 0, pid);
+            if raw.is_null() {
+                return GetLastError() != 87;
+            }
+            let h = OwnedHandle::from_raw_handle(raw);
+            WaitForSingleObject(h.as_raw_handle(), 0) != 0
+        }
+    }
+
+    fn same_user_sid(proc_handle: H) -> bool {
+        const W: usize = 128usize.div_ceil(size_of::<usize>());
+        let user_buf = |p: H| -> Option<[usize; W]> {
+            let (mut raw, mut buf, mut need) = (null_mut(), [0usize; W], 0u32);
+            let cap = u32::try_from(size_of_val(&buf)).unwrap_or(0);
+            // SAFETY: `p` is a valid process handle; `buf` holds `TOKEN_USER` + trailing SID.
+            unsafe {
+                if OpenProcessToken(p, 0x0008, &raw mut raw) == 0 {
+                    return None;
+                }
+                let t = OwnedHandle::from_raw_handle(raw);
+                let bp = buf.as_mut_ptr().cast();
+                let ok = GetTokenInformation(t.as_raw_handle(), 1, bp, cap, &raw mut need);
+                let valid = ok != 0
+                    && usize::try_from(need).unwrap_or(0) >= size_of::<usize>()
+                    && buf[0] != 0;
+                valid.then_some(buf)
+            }
+        };
+        // SAFETY: `GetCurrentProcess` returns the current process pseudo-handle.
+        let (Some(a), Some(b)) = (
+            user_buf(unsafe { GetCurrentProcess() }),
+            user_buf(proc_handle),
+        ) else {
+            return false;
+        };
+        // SAFETY: Both `buf[0]` pointers stay valid inside `a`/`b` across `EqualSid`.
+        unsafe { EqualSid(a[0] as H, b[0] as H) != 0 }
+    }
+
+    fn is_fleetd_handle(h: H) -> bool {
+        for cap in [512usize, 32_768] {
+            let (mut buf, mut len) = (vec![0u16; cap], u32::try_from(cap).unwrap_or(u32::MAX));
+            // SAFETY: `h` has `PROCESS_QUERY_LIMITED_INFORMATION`; `buf` holds `len` UTF-16 units.
+            if unsafe { QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &raw mut len) } != 0 {
+                let n = usize::try_from(len).unwrap_or(0).min(buf.len());
+                let p = PathBuf::from(OsString::from_wide(&buf[..n]));
+                return p
+                    .file_name()
+                    .and_then(OsStr::to_str)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("fleetd.exe"));
+            }
+            // SAFETY: Reads thread-local Win32 error from the failed call above.
+            if unsafe { GetLastError() } != 122 {
+                break;
+            }
+        }
+        false
+    }
+
+    pub(crate) fn drop_home(home: &Path, created_at: u64) {
+        use fleet_core::win_fs as wfs;
+        let exp = wfs::home_pipe_path(home);
+        let mut pids: Vec<u32> = wfs::home_pipe_server_pid(home).into_iter().collect();
+        for name in ["daemon.json", "starting.json"] {
+            if let Ok(text) = std::fs::read_to_string(home.join("run").join(name))
+                && let Ok(v) = serde_json::from_str::<serde_json::Value>(&text)
+                && exp.as_deref().is_some_and(|e| {
+                    v["socket"]
+                        .as_str()
+                        .is_some_and(|s| wfs::path_eq_ci(Path::new(s), e))
+                })
+            {
+                pids.extend(v["pid"].as_u64().and_then(|n| u32::try_from(n).ok()));
+            }
+        }
         pids.sort_unstable();
         pids.dedup();
+        let min_ft = created_at.saturating_sub(1_000_000);
         for pid in pids {
-            let _ = fleet_core::win_fs::terminate_matching_process_and_wait(
-                pid,
-                "fleetd.exe",
-                self.created_at,
-                Duration::from_secs(5),
-            );
+            // SAFETY: Verifies image basename, creation time, and same-user SID on one pinned handle.
+            unsafe {
+                let raw = OpenProcess(0x0010_1001, 0, pid);
+                if raw.is_null() {
+                    continue;
+                }
+                let h = OwnedHandle::from_raw_handle(raw);
+                let mut ft: [Ft; 4] = [[0; 2]; 4];
+                let p = ft.as_mut_ptr();
+                if is_fleetd_handle(h.as_raw_handle())
+                    && GetProcessTimes(h.as_raw_handle(), p, p.add(1), p.add(2), p.add(3)) != 0
+                    && ft_u64(ft[0]) >= min_ft
+                    && same_user_sid(h.as_raw_handle())
+                {
+                    let _ = TerminateProcess(h.as_raw_handle(), 1);
+                    let _ = WaitForSingleObject(h.as_raw_handle(), 5_000);
+                }
+            }
         }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for HomeGuard {
+    fn drop(&mut self) {
+        win_guard::drop_home(&self.home, self.created_at);
     }
 }

@@ -2334,7 +2334,12 @@ fn marketplace_json(dir: &Path) -> Option<String> {
 #[cfg(windows)]
 fn marketplace_json(dir: &Path) -> Option<String> {
     let folder = real_subdir(dir, Path::new(".claude-plugin")).ok()?;
-    let file = fleet_core::win_fs::open_file_no_follow(&folder.join("marketplace.json")).ok()?;
+    let file = fleet_core::win_fs::open_file_walk_no_follow(
+        &folder.join("marketplace.json"),
+        fleet_core::win_fs::FILE_GENERIC_READ,
+        fleet_core::win_fs::SHARE_ALL,
+    )
+    .ok()?;
     read_marketplace_json(file)
 }
 

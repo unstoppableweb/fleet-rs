@@ -44,7 +44,10 @@ pub(super) fn ensure_run_dir(dir: &Path) -> Result<(), ServerError> {
     }
     #[cfg(windows)]
     {
-        fs::create_dir_all(dir).map_err(io)
+        let abs = std::path::absolute(dir).map_err(io)?;
+        crate::win_fs::create_private_dir(&abs)
+            .map(|_| ())
+            .map_err(io)
     }
 }
 
@@ -148,50 +151,62 @@ pub(super) fn remove_socket_file(path: &Path) -> Result<(), ServerError> {
 
 /// Writes `bytes` to `path` atomically (temp file in the same directory,
 /// created with `mode` on Unix, then renamed/replaced over the target).
+#[cfg(unix)]
 pub(super) fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), ServerError> {
     let io = |source| ServerError::io("write file", path, source);
     let mut tmp = path.as_os_str().to_owned();
-    #[cfg(unix)]
     tmp.push(format!(".{}.tmp", std::process::id()));
-    #[cfg(windows)]
-    {
-        static SEQ: AtomicU64 = AtomicU64::new(1);
-        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        tmp.push(format!(".{}.{seq}.tmp", std::process::id()));
-    }
     let tmp = PathBuf::from(tmp);
     // A leftover from a crashed run with the same pid.
     let _ = fs::remove_file(&tmp);
     let result = (|| {
-        #[cfg(unix)]
-        {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(mode)
-                .open(&tmp)?;
-            file.write_all(bytes)?;
-            file.sync_all()?;
-            fs::rename(&tmp, path)
-        }
-        #[cfg(windows)]
-        {
-            let mut file = if mode.trailing_zeros() >= 6 {
-                crate::win_fs::create_private_file_new(&tmp)?
-            } else {
-                OpenOptions::new().write(true).create_new(true).open(&tmp)?
-            };
-            file.write_all(bytes)?;
-            file.sync_all()?;
-            // Close the handle before `MoveFileExW`.
-            drop(file);
-            super::win_pipe::atomic_replace_file(&tmp, path)
-        }
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .open(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        fs::rename(&tmp, path)
     })();
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
     }
     result.map_err(io)
+}
+
+#[cfg(windows)]
+pub(super) fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), ServerError> {
+    use fleet_core::win_fs as wfs;
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let io = |source| ServerError::io("write file", path, source);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let (parent, leaf) =
+        wfs::open_parent_and_leaf_no_follow(&std::path::absolute(path).map_err(io)?).map_err(io)?;
+    let mut tmp = leaf.clone();
+    tmp.push(format!(".{}.{seq}.tmp", std::process::id()));
+    let mut file = if mode.trailing_zeros() >= 6 {
+        crate::win_fs::create_private_file_new_in(&parent, &tmp)
+    } else {
+        let acc = 0xC000_0000 | wfs::DELETE | wfs::SYNCHRONIZE;
+        wfs::open_child_no_follow(
+            &parent,
+            &tmp,
+            acc,
+            wfs::SHARE_ALL,
+            wfs::FILE_CREATE,
+            wfs::FILE_NON_DIRECTORY_FILE,
+        )
+    }
+    .map_err(io)?;
+    let res = file
+        .write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .and_then(|()| crate::win_fs::replace_handle_into(&file, &parent, &leaf, true));
+    if res.is_err() {
+        let _ = wfs::delete_handle(&file);
+    }
+    res.map_err(io)
 }
 
 /// A fresh 256-bit token as 64 lowercase hex characters.
