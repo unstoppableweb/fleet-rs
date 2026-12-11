@@ -584,6 +584,21 @@ async fn acp_steer_advertisement_does_not_enable_dispatch() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn acp_unsupported_steer_skips_the_model_guard() {
+    let mut agent = AcpAgentConfig::new("synthetic-agent", "unused");
+    agent.require_model = true;
+    let (conn, _peer) = connect_prompt_peer(Connection::in_memory_with_config(STALL, agent)).await;
+    let up = conn.wait_ready().await.unwrap();
+    let (session, _events) = attach(up.cx.clone(), conn, false);
+    let result = session.steer_checked(TurnInput::text("steer"), None).await;
+    assert!(
+        matches!(result, Err(HarnessError::Unsupported("steer"))),
+        "{result:?}"
+    );
+    assert!(session.shared.urgent.lock().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
 async fn acp_steer_unknown_delivery_does_not_retry() {
     use HarnessError::{Closed, Timeout};
     for eof in [false, true] {
