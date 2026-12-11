@@ -773,7 +773,24 @@ impl Inner {
     /// `AttachWorktree`): its mirrors and trash would be offered for
     /// attaching and `git worktree list` run inside them.
     async fn refuse_fleet_dirs(&self, canon: &Path) -> ServiceResult<()> {
-        refuse_within_dirs(canon, [&self.deps.paths.home, &self.deps.paths.run_dir]).await
+        Self::refuse_dirs(canon, [&self.deps.paths.home, &self.deps.paths.run_dir]).await
+    }
+
+    async fn refuse_dirs(canon: &Path, dirs: [&PathBuf; 2]) -> ServiceResult<()> {
+        for dir in dirs {
+            let dir = canonicalize_path(dir).await.unwrap_or_else(|_| dir.clone());
+            #[cfg(windows)]
+            let inside = fleet_core::win_fs::path_starts_with_ci(canon, &dir);
+            #[cfg(not(windows))]
+            let inside = canon.starts_with(&dir);
+            if inside {
+                return Err(ServiceError::invalid(format!(
+                    "{} is inside fleet's own data directory; only your own repository can be used",
+                    canon.display()
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Builds the mirror from `seed`, or says why not (the caller clones from
@@ -1378,11 +1395,12 @@ impl Inner {
         if let Some((scheme, _)) = url.split_once("://")
             && scheme.eq_ignore_ascii_case("file")
         {
-            // Local file URLs only; percent encoding is intentionally refused
-            // rather than letting git decode a different, unvetted path.
+            // Local file URLs only (absolute path, or Windows drive/UNC);
+            // percent encoding is intentionally refused rather than letting
+            // git decode a different, unvetted path.
             let Some(path) = fleet_core::file_uri::parse_unencoded_local_file_url(url) else {
                 return Err(ServiceError::invalid(
-                    "use an absolute file:// URL without percent encoding",
+                    "use an absolute local file:// URL without percent encoding",
                 ));
             };
             let canon = canonicalize_path(&path)
@@ -1826,29 +1844,6 @@ struct Prepared {
     /// Whether that clone becomes the project's `local_repo` (see
     /// [`AddRequest::adopt_seed`]).
     adopt_seed: bool,
-}
-
-async fn refuse_within_dirs(canon: &Path, dirs: [&PathBuf; 2]) -> ServiceResult<()> {
-    for dir in dirs {
-        let dir = canonicalize_path(dir).await.unwrap_or_else(|_| {
-            #[cfg(windows)]
-            let d = fleet_core::win_fs::strip_verbatim_prefix(dir);
-            #[cfg(not(windows))]
-            let d = dir.clone();
-            d
-        });
-        #[cfg(windows)]
-        let inside = fleet_core::win_fs::path_starts_with_ci(canon, &dir);
-        #[cfg(not(windows))]
-        let inside = canon.starts_with(&dir);
-        if inside {
-            return Err(ServiceError::invalid(format!(
-                "{} is inside fleet's own data directory; only your own repository can be used",
-                canon.display()
-            )));
-        }
-    }
-    Ok(())
 }
 
 async fn canonicalize_path(path: &Path) -> std::io::Result<PathBuf> {
@@ -2300,21 +2295,15 @@ mod tests {
     #[tokio::test]
     async fn refuse_fleet_dirs_is_case_insensitive_and_handles_missing_home() {
         let tmp = crate::test_tempdir::tempdir().unwrap();
-        let (home, run) = (
-            tmp.path().join("FleetHome"),
-            tmp.path().join("FleetHome\\RunDir"),
-        );
+        let home = tmp.path().join("FleetHome");
+        let run = tmp.path().join(r"FleetHome\RunDir");
         std::fs::create_dir_all(&home).unwrap();
-        let upper =
-            PathBuf::from(home.to_string_lossy().to_ascii_uppercase()).join("MIRRORS\\repo");
-        assert!(refuse_within_dirs(&upper, [&home, &run]).await.is_err());
-        let missing = tmp.path().join("MissingFleetHome");
-        let lower = PathBuf::from(missing.to_string_lossy().to_ascii_lowercase()).join("sub");
-        assert!(refuse_within_dirs(&lower, [&missing, &run]).await.is_err());
-        assert!(
-            refuse_within_dirs(&tmp.path().join("FleetHomeOther\\repo"), [&home, &run])
-                .await
-                .is_ok()
-        );
+        let up = PathBuf::from(home.to_string_lossy().to_ascii_uppercase()).join(r"MIRRORS\repo");
+        assert!(Inner::refuse_dirs(&up, [&home, &run]).await.is_err());
+        let miss = tmp.path().join("MissingFleetHome");
+        let lo = PathBuf::from(miss.to_string_lossy().to_ascii_lowercase()).join("sub");
+        assert!(Inner::refuse_dirs(&lo, [&miss, &run]).await.is_err());
+        let other = tmp.path().join(r"FleetHomeOther\repo");
+        assert!(Inner::refuse_dirs(&other, [&home, &run]).await.is_ok());
     }
 }

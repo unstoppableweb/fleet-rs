@@ -92,25 +92,24 @@ pub(crate) fn daemon_session(me: u32) -> DaemonSession {
         return DaemonSession::Leads(me);
     }
     // Ignore descendant helpers spawned by `fleetd` that inherit its hidden console.
-    let mut external_console = Vec::new();
-    let mut snapshot = None;
+    let (mut external_console, mut snapshot) = (Vec::new(), None);
     for _ in 0..3 {
         let Some(snap) = fleet_proc::ProcessSnapshot::capture() else {
             return DaemonSession::Unknown;
         };
-        let (mut external, mut unseen) = (Vec::new(), false);
-        for pid in super::win_pipe::console_process_ids() {
-            if pid == me {
-                continue;
-            }
-            let chain = snap.parent_chain(pid, MAX_WALK);
-            if chain.contains(&me) {
-                continue;
-            }
-            unseen |= chain.is_empty();
-            external.push(pid);
-        }
-        (external_console, snapshot) = (external, Some(snap));
+        let mut unseen = false;
+        external_console = super::win_pipe::console_process_ids()
+            .into_iter()
+            .filter(|&pid| {
+                if pid == me {
+                    return false;
+                }
+                let chain = snap.parent_chain(pid, MAX_WALK);
+                unseen |= chain.is_empty();
+                !chain.contains(&me)
+            })
+            .collect();
+        snapshot = Some(snap);
         if external_console.is_empty() || !unseen {
             break;
         }

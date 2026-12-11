@@ -938,7 +938,7 @@ fn parse_reference(reference: &str, server: &McpServerName, slot: &str) -> Resul
     let valid = if let Some(key) = reference.strip_prefix("env:") {
         valid_env_key(key)
     } else if let Some(path) = reference.strip_prefix("file:") {
-        path.starts_with('/') || path.starts_with("~/")
+        fleet_core::file_uri::is_host_secret_file_path(path)
     } else if let Some(rest) = reference.strip_prefix("keychain:") {
         rest.split_once('/')
             .is_some_and(|(service, account)| !service.is_empty() && !account.is_empty())
@@ -1252,5 +1252,20 @@ mod tests {
         assert!(matches!(slots[0].1, SecretSlot::Unset));
         assert!(matches!(slots[1].1, SecretSlot::Ref(_)));
         assert!(parse_slots(&["TOKEN=plain-value".to_owned()], &name, "--env").is_err());
+        assert!(parse_reference("file:~/sub/tok", &name, "TOKEN").is_ok());
+        #[cfg(windows)]
+        {
+            assert!(parse_reference(r"file:C:\secrets\tok", &name, "TOKEN").is_ok());
+            assert!(parse_reference(r"file:~\sub\tok", &name, "TOKEN").is_ok());
+            assert!(parse_reference("file:/etc/tok", &name, "TOKEN").is_err());
+        }
+        #[cfg(not(windows))]
+        {
+            assert!(parse_reference("file:/etc/tok", &name, "TOKEN").is_ok());
+            assert!(parse_reference(r"file:C:\secrets\tok", &name, "TOKEN").is_err());
+        }
+        for bad in ["file:~/", "file:~/../x", r"file:C:\a\..\b", "file:C:rel"] {
+            assert!(parse_reference(bad, &name, "TOKEN").is_err(), "{bad}");
+        }
     }
 }

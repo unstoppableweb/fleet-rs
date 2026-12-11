@@ -28,25 +28,20 @@ pub fn set_fleet_home(home: &Path) {
 #[must_use]
 pub fn hide(text: &str) -> String {
     let homes = FLEET_HOME.read().map(|h| h.clone()).unwrap_or_default();
+    let env = |k| std::env::var(k).ok().filter(|v| !v.is_empty());
     #[cfg(windows)]
     {
-        let userprofile = std::env::var("USERPROFILE").ok().filter(|v| !v.is_empty());
-        let home = std::env::var("HOME").ok().filter(|v| !v.is_empty());
-        let mut out = hide_with(text, &homes, userprofile.as_deref());
-        if let Some(home) = home.as_deref()
-            && userprofile
-                .as_deref()
-                .is_none_or(|up| !up.eq_ignore_ascii_case(home))
-        {
-            out = hide_with(&out, &[], Some(home));
+        let (up, home) = (env("USERPROFILE"), env("HOME"));
+        let out = hide_with(text, &homes, up.as_deref());
+        match home.as_deref() {
+            Some(h) if up.as_deref().is_none_or(|u| !u.eq_ignore_ascii_case(h)) => {
+                hide_with(&out, &[], Some(h))
+            }
+            _ => out,
         }
-        out
     }
     #[cfg(not(windows))]
-    {
-        let user = std::env::var("HOME").ok().filter(|v| !v.is_empty());
-        hide_with(text, &homes, user.as_deref())
-    }
+    hide_with(text, &homes, env("HOME").as_deref())
 }
 
 fn is_redactable_home(path: &str) -> bool {
@@ -71,18 +66,29 @@ fn win_variants(
     };
     for home in homes {
         let t = home.as_ref().trim_end_matches(['/', '\\']);
-        let c = crate::file_uri::strip_verbatim(t);
-        let c = c.trim_end_matches(['/', '\\']);
+        let c_own = crate::file_uri::strip_verbatim(t);
+        let c = c_own.trim_end_matches(['/', '\\']);
+        let enc = crate::file_uri::path_to_encoded_uri(Path::new(c));
         if let Some(u) = c.strip_prefix(r"\\") {
             let s = u.replace('\\', "/");
-            add(format!(r"\\?\UNC\{u}"), native);
-            add(format!("file://{s}"), uri);
-            add(c.to_owned(), native);
-            add(format!("//{s}"), native);
+            for (n, w) in [
+                (format!(r"\\?\UNC\{u}"), native),
+                (format!("file://{s}"), uri),
+                (c.to_owned(), native),
+                (format!("//{s}"), native),
+            ] {
+                add(n, w);
+            }
+            if let Some(e) = enc {
+                add(e, uri);
+            }
         } else {
-            add(t.to_owned(), native);
-            add(c.to_owned(), native);
-            add(c.replace('\\', "/"), native);
+            for n in [t.to_owned(), c.to_owned(), c.replace('\\', "/")] {
+                add(n, native);
+            }
+            if let Some(d) = enc.as_deref().and_then(|e| e.strip_prefix("file:///")) {
+                add(d.to_owned(), native);
+            }
         }
     }
     out.sort_by_key(|(h, _)| std::cmp::Reverse(h.len()));
@@ -92,34 +98,45 @@ fn win_variants(
 /// [`hide`] with explicit homes.
 #[must_use]
 pub fn hide_with(text: &str, fleet_homes: &[String], user_home: Option<&str>) -> String {
-    let (mut unix_homes, mut raw_win) = (Vec::new(), Vec::new());
+    let enc_ux = |p: &str| {
+        crate::file_uri::path_to_encoded_uri(Path::new(p)).and_then(|e| {
+            e.strip_prefix("file://")
+                .filter(|&x| x != p)
+                .map(str::to_owned)
+        })
+    };
+    let (mut ux, mut raw_win) = (Vec::new(), Vec::new());
     for h in fleet_homes
         .iter()
         .map(|h| h.trim_end_matches(['/', '\\']))
         .filter(|h| is_redactable_home(h))
     {
         if h.starts_with('/') {
-            unix_homes.push(h);
+            ux.push(h.to_owned());
+            ux.extend(enc_ux(h));
         } else {
             raw_win.push(h);
         }
     }
-    unix_homes.sort_by_key(|h| std::cmp::Reverse(h.len()));
-    let mut out = unix_homes
+    ux.sort_by_key(|h| std::cmp::Reverse(h.len()));
+    let mut out = ux
         .into_iter()
-        .fold(text.to_owned(), |a, h| a.replace(h, "$FLEET_HOME"));
+        .fold(text.to_owned(), |a, h| a.replace(&h, "$FLEET_HOME"));
     for (n, w) in win_variants(raw_win, "$FLEET_HOME", "file://$FLEET_HOME") {
-        out = replace_ascii_ci(&out, &n, w);
+        out = replace_str(&out, &n, w, false, true);
     }
     if let Some(u) = user_home
         .map(|u| u.trim_end_matches(['/', '\\']))
         .filter(|u| is_redactable_home(u))
     {
         if u.starts_with('/') {
-            out = replace_bounded(&out, u, "~", false);
+            if let Some(ep) = enc_ux(u) {
+                out = replace_str(&out, &ep, "~", true, false);
+            }
+            out = replace_str(&out, u, "~", true, false);
         } else {
             for (n, w) in win_variants([u], "~", "file://~") {
-                out = replace_bounded(&out, &n, w, true);
+                out = replace_str(&out, &n, w, true, true);
             }
         }
     }
@@ -130,52 +147,31 @@ fn find_match(haystack: &str, needle: &str, ascii_ci: bool) -> Option<usize> {
     if !ascii_ci {
         return haystack.find(needle);
     }
-    let h = haystack.as_bytes();
-    let n = needle.as_bytes();
+    let (h, n) = (haystack.as_bytes(), needle.as_bytes());
     if n.is_empty() || n.len() > h.len() {
         return None;
     }
-    for i in 0..=h.len() - n.len() {
-        if haystack.is_char_boundary(i)
+    (0..=h.len() - n.len()).find(|&i| {
+        haystack.is_char_boundary(i)
             && haystack.is_char_boundary(i + n.len())
             && h[i..i + n.len()].eq_ignore_ascii_case(n)
-        {
-            return Some(i);
-        }
-    }
-    None
+    })
 }
 
-fn replace_ascii_ci(text: &str, needle: &str, with: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(i) = find_match(rest, needle, true) {
-        out.push_str(&rest[..i]);
-        out.push_str(with);
-        rest = &rest[i + needle.len()..];
-    }
-    out.push_str(rest);
-    out
-}
-
-/// `text` with every `needle` followed by the end of the text, `/` or `\`,
-/// whitespace or a quote (`"` `'` `` ` ``) replaced by `with`; `/u/me` in
-/// `/u/meter` or `/u/me+work` stays.
-fn replace_bounded(text: &str, needle: &str, with: &str, ascii_ci: bool) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
+fn replace_str(text: &str, needle: &str, with: &str, bounded: bool, ascii_ci: bool) -> String {
+    let (mut out, mut rest) = (String::with_capacity(text.len()), text);
     while let Some(i) = find_match(rest, needle, ascii_ci) {
         let after = &rest[i + needle.len()..];
-        let bounded = after
-            .chars()
-            .next()
-            .is_none_or(|c| matches!(c, '/' | '\\' | '"' | '\'' | '`') || c.is_whitespace());
+        let ok = !bounded
+            || after
+                .chars()
+                .next()
+                .is_none_or(|c| matches!(c, '/' | '\\' | '"' | '\'' | '`') || c.is_whitespace())
+            || after
+                .get(..3)
+                .is_some_and(|p| p.eq_ignore_ascii_case("%2f") || p.eq_ignore_ascii_case("%5c"));
         out.push_str(&rest[..i]);
-        out.push_str(if bounded {
-            with
-        } else {
-            &rest[i..i + needle.len()]
-        });
+        out.push_str(if ok { with } else { &rest[i..i + needle.len()] });
         rest = after;
     }
     out.push_str(rest);
@@ -217,43 +213,61 @@ mod tests {
 
     #[test]
     fn windows_homes_are_hidden_across_casing_and_separators() {
-        let fleet = vec![
-            r"C:\Users\Alice\.fleet".to_owned(),
-            r"\\?\C:\Users\Alice\.fleet".to_owned(),
+        let fl = [
+            r"C:\Users\Alice\.fleet".into(),
+            r"\\?\C:\Users\Alice\.fleet".into(),
         ];
-        let u = Some(r"C:\Users\Alice");
-        assert_eq!(
-            hide_with(
-                r"\\?\C:\Users\Alice\.fleet\r c:\users\alice\.fleet\d C:\Users\Alice\p",
-                &fleet,
-                u
-            ),
-            r"$FLEET_HOME\r $FLEET_HOME\d ~\p"
+        let unc = [r"\\s\sh\.fleet".to_owned()];
+        let (u, al, ms, ux) = (
+            Some(r"C:\Users\Alice"),
+            Some(r"C:\Users\Alice Smith"),
+            Some(r"\\s\my share"),
+            Some("/u/Alice Smith"),
         );
-        assert_eq!(
-            hide_with(r"C:\Users\Alice2\p C:\Users\Alice", &[], u),
-            r"C:\Users\Alice2\p ~"
+        let c = |i: &str, f: &[String], usr: Option<&str>, w: &str| {
+            assert_eq!(hide_with(i, f, usr), w, "{i}");
+        };
+        c(
+            r"\\?\C:\Users\Alice\.fleet\r c:\users\alice\.fleet\d C:\Users\Alice\p",
+            &fl,
+            u,
+            r"$FLEET_HOME\r $FLEET_HOME\d ~\p",
         );
-        assert_eq!(
-            hide_with("file:///C:/Users/Alice/repo", &[], u),
-            "file:///~/repo"
+        c(
+            r"C:\Users\Alice2\p C:\Users\Alice file:///C:/Users/Alice/repo",
+            &[],
+            u,
+            r"C:\Users\Alice2\p ~ file:///~/repo",
         );
-        let unc = vec![r"\\s\sh\.fleet".to_owned()];
-        assert_eq!(
-            hide_with(
-                r"\\?\UNC\s\sh\.fleet\r \\S\sh\.fleet\d file://s/sh/.fleet/l",
-                &unc,
-                None
-            ),
-            r"$FLEET_HOME\r $FLEET_HOME\d file://$FLEET_HOME/l"
+        c(
+            r"\\?\UNC\s\sh\.fleet\r \\S\sh\.fleet\d file://s/sh/.fleet/l",
+            &unc,
+            None,
+            r"$FLEET_HOME\r $FLEET_HOME\d file://$FLEET_HOME/l",
         );
-        assert_eq!(
-            hide_with(
-                r"\\?\UNC\s\sh\Al\r \\s\sh\Al\a file://s/sh/Al/b file://s/sh/Al2/c",
-                &[],
-                Some(r"\\?\UNC\s\sh\Al")
-            ),
-            r"~\r ~\a file://~/b file://s/sh/Al2/c"
+        c(
+            r"\\?\UNC\s\sh\Al\r \\s\sh\Al\a file://s/sh/Al/b file://s/sh/Al2/c",
+            &[],
+            Some(r"\\?\UNC\s\sh\Al"),
+            r"~\r ~\a file://~/b file://s/sh/Al2/c",
+        );
+        c(
+            "file:///C:/Users/Alice%20Smith/r file:///C:/Users/Alice%20Smith%2Fr file:///C:/Users/Alice%20Smith%5Cr file:///C:/Users/Alice%20Smith2/r",
+            &[],
+            al,
+            "file:///~/r file:///~%2Fr file:///~%5Cr file:///C:/Users/Alice%20Smith2/r",
+        );
+        c(
+            "file://s/my%20share/x file://s/my%20share%2Fx file://s/my%20share2/x",
+            &[],
+            ms,
+            "file://~/x file://~%2Fx file://s/my%20share2/x",
+        );
+        c(
+            "file:///u/Alice%20Smith/a file:///u/Alice%20Smith%2fa file:///u/Alice%20Smith2/a",
+            &[],
+            ux,
+            "file://~/a file://~%2fa file:///u/Alice%20Smith2/a",
         );
     }
 }

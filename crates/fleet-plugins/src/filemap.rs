@@ -226,21 +226,17 @@ fn read_capped(path: &Path, cap: u64) -> Result<Vec<u8>, FileMapError> {
 fn read_capped(path: &Path, cap: u64) -> Result<Vec<u8>, FileMapError> {
     use std::io::Read as _;
     use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
-
-    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-
-    let file = fs::OpenOptions::new()
+    let f = fs::OpenOptions::new()
         .read(true)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .custom_flags(0x0020_0000)
         .open(path)
         .map_err(io_err("open", path))?;
-    let meta = file.metadata().map_err(io_err("stat", path))?;
-    if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 || !meta.is_file() {
+    let m = f.metadata().map_err(io_err("stat", path))?;
+    if (m.file_attributes() & 0x0400) != 0 || !m.is_file() {
         return Err(FileMapError::NotRegular(path.to_path_buf()));
     }
     let mut bytes = Vec::new();
-    file.take(cap.saturating_add(1))
+    f.take(cap.saturating_add(1))
         .read_to_end(&mut bytes)
         .map_err(io_err("read", path))?;
     Ok(bytes)

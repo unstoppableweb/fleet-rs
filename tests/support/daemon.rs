@@ -74,6 +74,7 @@ impl Drop for AsyncChildGuard {
     }
 }
 
+#[cfg(unix)]
 impl Drop for ChildGuard {
     fn drop(&mut self) {
         // Retain the handle until wait returns; taking it before a timed wait
@@ -83,29 +84,36 @@ impl Drop for ChildGuard {
         }
         // A failed drill can still have agents alive. Let fleetd reap them
         // before escalating, rather than orphaning them with an immediate kill.
-        #[cfg(unix)]
+        if let Some(pid) = i32::try_from(self.0.id())
+            .ok()
+            .and_then(rustix::process::Pid::from_raw)
         {
-            if let Some(pid) = i32::try_from(self.0.id())
-                .ok()
-                .and_then(rustix::process::Pid::from_raw)
-            {
-                let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
+            let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match self.0.try_wait() {
+                Ok(Some(_)) => return,
+                Err(_) => break,
+                Ok(None) => {}
             }
-            let deadline = Instant::now() + Duration::from_secs(5);
-            loop {
-                match self.0.try_wait() {
-                    Ok(Some(_)) => return,
-                    Err(_) => break,
-                    Ok(None) => {}
-                }
-                if Instant::now() >= deadline {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(5));
+            if Instant::now() >= deadline {
+                break;
             }
+            std::thread::sleep(Duration::from_millis(5));
         }
         let _ = self.0.kill();
         let _ = self.0.wait();
+    }
+}
+
+#[cfg(not(unix))]
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if !matches!(self.0.try_wait(), Ok(Some(_))) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
     }
 }
 
@@ -199,29 +207,31 @@ impl Drop for HomeGuard {
 #[cfg(windows)]
 impl Drop for HomeGuard {
     fn drop(&mut self) {
-        let run_dir = self.home.join("run");
-        let mut seen = Vec::new();
+        let mut pids = Vec::new();
         for name in ["daemon.json", "starting.json"] {
-            if let Ok(text) = std::fs::read_to_string(run_dir.join(name))
-                && let Some(tail) = text.split("\"pid\"").nth(1)
-                && let Some((_, rest)) = tail.split_once(':')
-                && let Ok(pid) = rest
-                    .trim_start()
-                    .chars()
-                    .take_while(char::is_ascii_digit)
-                    .collect::<String>()
-                    .parse::<u32>()
-                && pid > 0
-                && !seen.contains(&pid)
-            {
-                seen.push(pid);
-                let _ = fleet_core::win_fs::terminate_matching_process_and_wait(
-                    pid,
-                    "fleetd.exe",
-                    self.created_at,
-                    Duration::from_secs(5),
-                );
-            }
+            let Ok(text) = std::fs::read_to_string(self.home.join("run").join(name)) else {
+                continue;
+            };
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+                continue;
+            };
+            pids.extend(v["pid"].as_u64().and_then(|n| u32::try_from(n).ok()));
+            pids.extend(
+                v["socket"]
+                    .as_str()
+                    .and_then(|s| fleet_core::win_fs::named_pipe_server_pid(Path::new(s))),
+            );
+        }
+        pids.extend(fleet_core::win_fs::home_pipe_server_pid(&self.home));
+        pids.sort_unstable();
+        pids.dedup();
+        for pid in pids {
+            let _ = fleet_core::win_fs::terminate_matching_process_and_wait(
+                pid,
+                "fleetd.exe",
+                self.created_at,
+                Duration::from_secs(5),
+            );
         }
     }
 }

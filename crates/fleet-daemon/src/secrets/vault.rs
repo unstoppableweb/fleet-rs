@@ -177,33 +177,26 @@ impl FileVault {
 
     #[cfg(windows)]
     fn remove_temporaries(&self) -> Result<(), SecretError> {
-        let _exclusive = LOCK.write();
-        let (_dir, dir_path) = self.directory()?;
-        for name in Self::windows_files(&dir_path, |n| n.starts_with(".tmp-"))? {
-            opt_not_found(crate::win_fs::unlink_no_follow(
-                &dir_path.join(name),
-                false,
-                None,
-            ))?;
+        let (_exclusive, (_dir, p)) = (LOCK.write(), self.directory()?);
+        for n in Self::windows_files(&p, |n| n.starts_with(".tmp-"))? {
+            opt_not_found(crate::win_fs::unlink_no_follow(&p.join(n), false, None))?;
         }
         Ok(())
     }
 
     #[cfg(windows)]
-    fn windows_files(
-        dir_path: &Path,
-        keep: impl Fn(&str) -> bool,
-    ) -> Result<Vec<String>, SecretError> {
+    fn windows_files(dir: &Path, keep: impl Fn(&str) -> bool) -> Result<Vec<String>, SecretError> {
+        let u = |_| unavailable();
         let mut names = Vec::new();
-        for entry in std::fs::read_dir(dir_path).map_err(|_| unavailable())? {
-            let entry = entry.map_err(|_| unavailable())?;
-            let ft = entry.file_type().map_err(|_| unavailable())?;
+        for e in std::fs::read_dir(dir).map_err(u)? {
+            let e = e.map_err(u)?;
+            let ft = e.file_type().map_err(u)?;
             if ft.is_file()
                 && !ft.is_symlink()
-                && let Ok(name) = entry.file_name().into_string()
-                && keep(&name)
+                && let Ok(n) = e.file_name().into_string()
+                && keep(&n)
             {
-                names.push(name);
+                names.push(n);
             }
         }
         Ok(names)
@@ -211,9 +204,10 @@ impl FileVault {
 
     #[cfg(windows)]
     fn directory(&self) -> Result<(File, PathBuf), SecretError> {
-        let dir = crate::win_fs::open_dir_pinned_no_follow(&self.dir).map_err(|_| unavailable())?;
-        crate::win_fs::verify_private_handle(&dir, true, true).map_err(|_| unavailable())?;
-        let path = crate::win_fs::handle_path(&dir).map_err(|_| unavailable())?;
+        let u = |_| unavailable();
+        let dir = crate::win_fs::open_dir_pinned_no_follow(&self.dir).map_err(u)?;
+        crate::win_fs::verify_private_handle(&dir, true, true).map_err(u)?;
+        let path = crate::win_fs::handle_path(&dir).map_err(u)?;
         Ok((dir, path))
     }
 
@@ -365,17 +359,15 @@ impl Vault for FileVault {
                 "vault value must contain 1 to {lim} bytes"
             )));
         }
-        let u = |_| unavailable();
-        let _exclusive = LOCK.write();
-        let (_dir, dir_path) = self.directory()?;
-        let tmp = dir_path.join(format!(".tmp-{:032x}", rand::random::<u128>()));
-        let dst = dir_path.join(Self::filename(id));
+        let (u, _ex) = (|_| unavailable(), LOCK.write());
+        let (_dir, dp) = self.directory()?;
+        let tmp = dp.join(format!(".tmp-{:032x}", rand::random::<u128>()));
         let mut f = crate::win_fs::create_private_file_new(&tmp).map_err(u)?;
         let res = (|| {
             f.write_all(value.expose().as_bytes()).map_err(u)?;
             f.sync_all().map_err(u)?;
             drop(f);
-            crate::win_fs::atomic_replace_file(&tmp, &dst).map_err(u)
+            crate::win_fs::atomic_replace_file(&tmp, &dp.join(Self::filename(id))).map_err(u)
         })();
         if res.is_err() {
             let _ = crate::win_fs::unlink_no_follow(&tmp, false, None);
@@ -384,15 +376,18 @@ impl Vault for FileVault {
     }
 
     fn get(&self, id: &str) -> Result<Option<Secret>, SecretError> {
-        use fleet_core::win_fs::{file_identity, open_file_no_follow};
         let (u, lim) = (|_| unavailable(), entry_limit(id));
-        let (_dir, dir_path) = self.directory()?;
-        let Some(f) = opt_not_found(open_file_no_follow(&dir_path.join(Self::filename(id))))?
+        let (_dir, dp) = self.directory()?;
+        let Some(f) = opt_not_found(fleet_core::win_fs::open_file_no_follow(
+            &dp.join(Self::filename(id)),
+        ))?
         else {
             return Ok(None);
         };
         crate::win_fs::verify_private_handle(&f, false, true).map_err(u)?;
-        if file_identity(&f).map_err(u)?.size > lim as u64 {
+        let info = fleet_core::win_fs::file_identity(&f).map_err(u)?;
+        info.stable_id().map_err(u)?;
+        if info.size > lim as u64 {
             return Err(unavailable());
         }
         let mut bytes = Vec::new();
@@ -400,21 +395,24 @@ impl Vault for FileVault {
         if bytes.is_empty() || bytes.len() > lim {
             return Err(unavailable());
         }
-        let s = String::from_utf8(bytes).map_err(|_| unavailable())?;
-        Ok(Some(Secret::new(s)))
+        Ok(Some(Secret::new(
+            String::from_utf8(bytes).map_err(|_| unavailable())?,
+        )))
     }
 
     fn delete(&self, id: &str) -> Result<(), SecretError> {
-        let _exclusive = LOCK.write();
-        let (_dir, dir_path) = self.directory()?;
-        let p = dir_path.join(Self::filename(id));
-        opt_not_found(crate::win_fs::unlink_no_follow(&p, false, None))?;
+        let (_ex, (_dir, dp)) = (LOCK.write(), self.directory()?);
+        opt_not_found(crate::win_fs::unlink_no_follow(
+            &dp.join(Self::filename(id)),
+            false,
+            None,
+        ))?;
         Ok(())
     }
 
     fn lost_headers(&self) -> Result<Vec<Secret>, SecretError> {
-        let (_dir, dir_path) = self.directory()?;
-        Self::windows_files(&dir_path, |n| {
+        let (_dir, dp) = self.directory()?;
+        Self::windows_files(&dp, |n| {
             n.starts_with(super::sealed::LOST_HEADER_PREFIX) && super::sealed::is_header_id(n)
         })?
         .iter()
@@ -423,14 +421,13 @@ impl Vault for FileVault {
     }
 
     fn unsealed_entries(&self) -> Result<usize, SecretError> {
-        let (_dir, dir_path) = self.directory()?;
-        let entries = Self::windows_files(&dir_path, |n| {
-            !n.starts_with(".tmp-") && !super::sealed::is_header_id(n)
-        })?;
+        let (_dir, dp) = self.directory()?;
         let prefix = super::sealed::SEALED_PREFIX.as_bytes();
         let mut unsealed = 0;
-        for name in &entries {
-            let Ok(mut f) = fleet_core::win_fs::open_file_no_follow(&dir_path.join(name)) else {
+        for name in Self::windows_files(&dp, |n| {
+            !n.starts_with(".tmp-") && !super::sealed::is_header_id(n)
+        })? {
+            let Ok(mut f) = fleet_core::win_fs::open_file_no_follow(&dp.join(name)) else {
                 continue;
             };
             let mut head = vec![0; prefix.len()];
@@ -486,26 +483,26 @@ pub(super) fn refuse_opened(dev: u64, ino: u64, vault: &Path) -> Result<(), Secr
 
 #[cfg(windows)]
 pub(super) fn refuse_opened(dev: u64, ino: u64, vault: &Path) -> Result<(), SecretError> {
-    use fleet_core::win_fs::{file_identity, open_file_no_follow};
     use std::io::ErrorKind::{IsADirectory, NotFound};
     let u = |_| unavailable();
     let Some(dir) = opt_not_found(crate::win_fs::open_dir_pinned_no_follow(vault))? else {
         return Ok(());
     };
-    let vpath = crate::win_fs::handle_path(&dir).map_err(u)?;
-    let Some(entries) = opt_not_found(std::fs::read_dir(&vpath))? else {
+    let vp = crate::win_fs::handle_path(&dir).map_err(u)?;
+    let Some(entries) = opt_not_found(std::fs::read_dir(&vp))? else {
         return Ok(());
     };
-    for entry in entries {
-        let Some(entry) = opt_not_found(entry)? else {
-            continue;
-        };
-        let file = match open_file_no_follow(&vpath.join(entry.file_name())) {
+    for e in entries {
+        let Some(e) = opt_not_found(e)? else { continue };
+        let f = match fleet_core::win_fs::open_file_no_follow(&vp.join(e.file_name())) {
             Ok(f) => f,
             Err(e) if matches!(e.kind(), NotFound | IsADirectory) => continue,
             Err(_) => return Err(unavailable()),
         };
-        if file_identity(&file).map_err(u)?.id() == (dev, ino) {
+        let id = fleet_core::win_fs::file_identity(&f)
+            .and_then(|i| i.stable_id())
+            .map_err(u)?;
+        if id == (dev, ino) {
             return Err(SecretError::Invalid(
                 "file references cannot read fleet's secret vault".into(),
             ));
@@ -514,63 +511,10 @@ pub(super) fn refuse_opened(dev: u64, ino: u64, vault: &Path) -> Result<(), Secr
     Ok(())
 }
 
-#[cfg(all(test, windows))]
-mod win_tests {
-    use super::*;
-
-    #[test]
-    fn vault_roundtrip_lock_temp_sweep_and_acl_enforcement() {
-        let root = tempfile::tempdir().unwrap();
-        let dir = root.path().join("secrets");
-        let vault = std::sync::Arc::new(FileVault::open(&dir).unwrap());
-        for id in ["mcp/server/env/X", "../escape", "/absolute", "a\0b"] {
-            vault.put(id, &Secret::new("secret\nall lines")).unwrap();
-            assert_eq!(
-                vault.get(id).unwrap().unwrap().expose(),
-                "secret\nall lines"
-            );
-            let name = FileVault::filename(id);
-            assert!(name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit()));
-            vault.delete(id).unwrap();
-            assert!(vault.get(id).unwrap().is_none());
-        }
-        let shared = LOCK.read();
-        let (tx, rx) = std::sync::mpsc::channel();
-        let v = std::sync::Arc::clone(&vault);
-        let w = std::thread::spawn(move || {
-            v.put("entry", &Secret::new("value")).unwrap();
-            tx.send(()).unwrap();
-        });
-        assert!(
-            rx.recv_timeout(std::time::Duration::from_millis(200))
-                .is_err()
-        );
-        drop(shared);
-        rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
-        w.join().unwrap();
-        assert_eq!(vault.get("entry").unwrap().unwrap().expose(), "value");
-
-        let leftover = dir.join(".tmp-deadbeef");
-        std::fs::write(&leftover, b"stale").unwrap();
-        let vault = FileVault::open(&dir).unwrap();
-        assert!(!leftover.exists());
-
-        vault.put("one", &Secret::new("value")).unwrap();
-        let f = dir.join(FileVault::filename("one"));
-        crate::win_fs::grant_everyone_read_for_test(&f, false).unwrap();
-        assert!(vault.get("one").is_err());
-        crate::win_fs::grant_everyone_read_for_test(&dir, true).unwrap();
-        assert!(
-            vault.put("two", &Secret::new("value")).is_err()
-                && vault.get("one").is_err()
-                && vault.delete("one").is_err()
-        );
-    }
-}
-
-#[cfg(all(test, unix))]
+#[cfg(all(test, any(unix, windows)))]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::{PermissionsExt as _, symlink};
 
     #[test]
@@ -587,6 +531,7 @@ mod tests {
             let name = FileVault::filename(id);
             assert_eq!(name.len(), 64);
             assert!(name.bytes().all(|b| b.is_ascii_hexdigit()));
+            #[cfg(unix)]
             assert_eq!(
                 std::fs::metadata(dir.join(name))
                     .unwrap()
@@ -598,10 +543,25 @@ mod tests {
             vault.delete(id).unwrap();
             assert!(vault.get(id).unwrap().is_none());
         }
+        #[cfg(unix)]
         assert_eq!(
             std::fs::metadata(dir).unwrap().permissions().mode() & 0o777,
             0o700
         );
+        #[cfg(windows)]
+        {
+            let tmp = dir.join(".tmp-deadbeef");
+            std::fs::write(&tmp, b"stale").unwrap();
+            let v = FileVault::open(&dir).unwrap();
+            assert!(!tmp.exists());
+            v.put("one", &Secret::new("value")).unwrap();
+            let p = dir.join(FileVault::filename("one"));
+            crate::win_fs::grant_everyone_read_for_test(&p, false).unwrap();
+            assert!(v.get("one").is_err());
+            crate::win_fs::grant_everyone_read_for_test(&dir, true).unwrap();
+            assert!(v.put("two", &Secret::new("value")).is_err());
+            assert!(v.get("one").is_err() && v.delete("one").is_err());
+        }
     }
 
     #[test]
@@ -631,6 +591,7 @@ mod tests {
         assert_eq!(vault.get("entry").unwrap().unwrap().expose(), "value");
     }
 
+    #[cfg(unix)]
     #[test]
     fn vault_refuses_symlinked_directories_and_insecure_entries_on_every_use() {
         let root = tempfile::tempdir().unwrap();

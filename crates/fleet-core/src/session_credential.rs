@@ -61,12 +61,16 @@ pub fn same_dir(a: &std::path::Path, b: &std::path::Path) -> bool {
         #[cfg(windows)]
         (Ok(_), Ok(_)) => {
             if let (Ok(fa), Ok(fb)) = (
-                crate::win_fs::open_dir_no_follow(a).and_then(|f| crate::win_fs::file_identity(&f)),
-                crate::win_fs::open_dir_no_follow(b).and_then(|f| crate::win_fs::file_identity(&f)),
+                crate::win_fs::open_dir_metadata_no_follow(a)
+                    .and_then(|f| crate::win_fs::file_identity(&f)?.stable_id()),
+                crate::win_fs::open_dir_metadata_no_follow(b)
+                    .and_then(|f| crate::win_fs::file_identity(&f)?.stable_id()),
             ) {
-                fa.id() == fb.id()
+                fa == fb
+            } else if let (Ok(ca), Ok(cb)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+                crate::win_fs::path_eq_ci(&ca, &cb)
             } else {
-                std::fs::canonicalize(a).ok() == std::fs::canonicalize(b).ok()
+                false
             }
         }
         #[cfg(not(any(unix, windows)))]

@@ -1168,4 +1168,16 @@ async fn proposed_plans_reach_new_clients_whole_and_older_ones_as_a_question() {
     assert_eq!(detail.pending_approvals, vec![]);
 }
 
+#[cfg(windows)]
+#[tokio::test]
+async fn home_guard_teardown_probes_pipe_without_discovery_file() {
+    let env = Env::new();
+    let client = env.client().await;
+    let pid = client.daemon().pid;
+    drop(client);
+    std::fs::remove_file(&env.paths.discovery).unwrap();
+    drop(env);
+    assert!(!alive(pid), "HomeGuard must stop daemon via pipe probe");
+}
+
 use ::tempfile as test_tempdir;

@@ -156,7 +156,6 @@ pub(super) fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), S
     #[cfg(windows)]
     {
         static SEQ: AtomicU64 = AtomicU64::new(1);
-        let _ = mode;
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
         tmp.push(format!(".{}.{seq}.tmp", std::process::id()));
     }
@@ -177,7 +176,11 @@ pub(super) fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), S
         }
         #[cfg(windows)]
         {
-            let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+            let mut file = if mode.trailing_zeros() >= 6 {
+                crate::win_fs::create_private_file_new(&tmp)?
+            } else {
+                OpenOptions::new().write(true).create_new(true).open(&tmp)?
+            };
             file.write_all(bytes)?;
             file.sync_all()?;
             // Close the handle before `MoveFileExW`.

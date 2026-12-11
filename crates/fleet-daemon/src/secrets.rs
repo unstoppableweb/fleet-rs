@@ -377,17 +377,32 @@ impl SecretStore {
     }
 }
 
-fn expand(path: &str) -> PathBuf {
-    #[cfg(windows)]
-    let rest = path.strip_prefix("~/").or_else(|| path.strip_prefix(r"~\"));
-    #[cfg(not(windows))]
-    let rest = path.strip_prefix("~/");
-    match rest {
-        Some(rest) => directories::BaseDirs::new()
-            .map_or_else(|| PathBuf::from("."), |d| d.home_dir().to_path_buf())
-            .join(rest),
-        None => PathBuf::from(path),
+fn expand(path: &str) -> Result<PathBuf, SecretError> {
+    let bad = || SecretError::Invalid("`file:` needs an absolute path on this host".to_owned());
+    if !fleet_core::file_uri::is_host_secret_file_path(path) {
+        return Err(bad());
     }
+    let rest = path
+        .strip_prefix("~/")
+        .or_else(|| cfg!(windows).then(|| path.strip_prefix(r"~\")).flatten());
+    let resolved = if let Some(rest) = rest {
+        let home = directories::BaseDirs::new()
+            .ok_or_else(bad)?
+            .home_dir()
+            .to_path_buf();
+        let joined = home.join(rest);
+        #[cfg(windows)]
+        let ok = fleet_core::win_fs::path_starts_with_ci(&joined, &home);
+        #[cfg(not(windows))]
+        let ok = joined.starts_with(&home);
+        if !ok {
+            return Err(bad());
+        }
+        joined
+    } else {
+        PathBuf::from(path)
+    };
+    resolved.is_absolute().then_some(resolved).ok_or_else(bad)
 }
 
 async fn read_file(
@@ -395,12 +410,7 @@ async fn read_file(
     path: &str,
     vault_dir: &std::path::Path,
 ) -> Result<Secret, SecretError> {
-    let path = expand(path);
-    if !path.is_absolute() {
-        return Err(SecretError::Invalid(
-            "`file:` needs an absolute path on this host".to_owned(),
-        ));
-    }
+    let path = expand(path)?;
     let what = source.describe();
     let vault_dir = vault_dir.to_owned();
     // Blocking `open`/`read`; the caller's timeout abandons a hung mount.
@@ -493,35 +503,28 @@ fn read_secret_file(
     vault_dir: &std::path::Path,
 ) -> Result<Secret, SecretError> {
     use std::io::Read as _;
-
-    let unavailable = |why: String| SecretError::Unavailable(format!("{what}: {why}"));
-    let mut file = fleet_core::win_fs::open_file_no_follow(path).map_err(|e| match e.kind() {
+    let unavail = |why: String| SecretError::Unavailable(format!("{what}: {why}"));
+    let mut f = fleet_core::win_fs::open_file_no_follow(path).map_err(|e| match e.kind() {
         std::io::ErrorKind::IsADirectory => {
             SecretError::Unavailable(format!("{what} is not a file"))
         }
-        std::io::ErrorKind::PermissionDenied => unavailable(
-            "is a reparse point or symbolic link; point the reference at the file itself"
-                .to_owned(),
-        ),
-        _ => unavailable(io_kind(&e)),
+        std::io::ErrorKind::PermissionDenied => unavail("is a reparse point or symlink".to_owned()),
+        _ => unavail(io_kind(&e)),
     })?;
-    crate::win_fs::verify_private_handle(&file, false, false).map_err(|e| {
-        SecretError::Unavailable(format!(
-            "{what} is not private to the current user ({})",
-            io_kind(&e)
-        ))
+    crate::win_fs::verify_private_handle(&f, false, false).map_err(|e| {
+        SecretError::Unavailable(format!("{what} is not private ({})", io_kind(&e)))
     })?;
-    let id = fleet_core::win_fs::file_identity(&file).map_err(|e| unavailable(io_kind(&e)))?;
+    let id = fleet_core::win_fs::file_identity(&f).map_err(|e| unavail(io_kind(&e)))?;
     if id.size > MAX_SECRET_BYTES as u64 {
         return Err(SecretError::Unavailable(format!("{what} is too large")));
     }
-    let (dev, ino) = id.id();
+    let (dev, ino) = id.stable_id().map_err(|e| unavail(io_kind(&e)))?;
     vault::refuse_opened(dev, ino, vault_dir)?;
     let mut bytes = Vec::new();
-    (&mut file)
+    (&mut f)
         .take(MAX_SECRET_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
-        .map_err(|e| unavailable(io_kind(&e)))?;
+        .map_err(|e| unavail(io_kind(&e)))?;
     first_line(&bytes, what)
 }
 
@@ -1085,11 +1088,11 @@ mod tests {
             .unwrap()
             .put("api-key", &Secret::new("vault-secret"))
             .unwrap();
-        let mk = |name: &str, data: &[u8]| {
-            let p = dir.path().join(name);
+        let mk = |n: &str, d: &[u8]| {
+            let p = dir.path().join(n);
             crate::win_fs::create_private_file_new(&p)
                 .unwrap()
-                .write_all(data)
+                .write_all(d)
                 .unwrap();
             p
         };

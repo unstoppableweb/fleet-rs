@@ -1756,7 +1756,7 @@ daemon restart without a persisted counter or deleted-child records.
   appears in the refusal, without the file path.
   External files and local file references exclude Fleet and board data,
   provider stores (including `~/.claude.json`), OS keychains, SSH, AWS, GitHub
-  CLI, netrc, Docker credentials and Kubernetes configuration. The list also covers GPG, Git credentials, Google Cloud, Azure, Cargo and npm credentials, including configured store locations, plus Windows credential and DPAPI stores (`%APPDATA%\Microsoft\Credentials`, `%APPDATA%\Microsoft\Protect`, `%LOCALAPPDATA%\Microsoft\Credentials`, `%LOCALAPPDATA%\Microsoft\Vault`, `%APPDATA%\GitHub CLI`, `%APPDATA%\gcloud`, `%LOCALAPPDATA%\agy`). Fleet refuses protected sources before reporting file details. Cleanup warnings report the error kind, not the path. File attachments and references require a single link for regular files. On Windows, Fleet opens attachments and session directories without following reparse points, checks handle identity (`volume_serial`, `file_index`) before reading or unlinking, uses owner-only protected DACLs for private folders, and keeps canonical native paths separate from `file://` URIs (supporting drive and UNC paths). An external attachment cannot come from another registered checkout. A local file
+  CLI, netrc, Docker credentials and Kubernetes configuration. The list also covers GPG, Git credentials, Google Cloud, Azure, Cargo and npm credentials, including configured store locations, plus Windows credential and DPAPI stores (`%APPDATA%\Microsoft\Credentials`, `%APPDATA%\Microsoft\Protect`, `%LOCALAPPDATA%\Microsoft\Credentials`, `%LOCALAPPDATA%\Microsoft\Vault`, `%APPDATA%\GitHub CLI`, `%APPDATA%\gcloud`, `%LOCALAPPDATA%\agy`). Fleet refuses protected sources before reporting file details. Cleanup warnings report the error kind, not the path. File attachments and references require a single link for regular files. On Windows, Fleet opens attachments and session directories without following reparse points, requires non-zero handle identity (`volume_serial`, `file_index`) before reading, moving, or unlinking, pins explicit owner-only protected DACLs (`O:<user_sid>D:P(...)`) for private folders and atomic private files, and keeps canonical native paths separate from `file://` URIs parsed through one host-aware URI contract (supporting drive, `localhost`, and UNC paths). An external attachment cannot come from another registered checkout. A local file
   reference may name the receiving session’s checkout, but not another registered
   checkout or Fleet-private state. Fleet checks the spelling the selected adapter
   forwards, including Claude text parts that become references. It excludes system
@@ -8297,13 +8297,14 @@ cannot safely implement parking for authentication changes.
 
 **Secrets** (`fleet-daemon::secrets`): `SecretRef` strings only name a source.
 `env:NAME` reads the daemon's environment live; `file:PATH` requires a
-host-native absolute path (or `~/…`, and `~\…` on Windows), no group/other
+host-native absolute path (or `~/…`, and `~\…` on Windows, with no `..`
+traversal or home-boundary escape), no group/other
 access (mode 0600 on Unix; on Windows, a non-null DACL restricted to the
 current user plus `LocalSystem`/`Administrators` and owned by the current
 user, or the token's default owner to support elevated tokens whose default
 owner is Administrators), is a regular file (not a symlink or reparse point),
 is opened once without following links and judged on the open descriptor or
-handle (no check-then-open race), is read through a 16 KiB cap and uses the
+handle with non-zero identity (no check-then-open race), is read through a 16 KiB cap and uses the
 first line; `keychain:SERVICE/ACCOUNT` runs `/usr/bin/security
 find-generic-password -w` (macOS). File and keychain results are cached for
 5 s **including failures** (a broken keychain costs one `security` spawn per

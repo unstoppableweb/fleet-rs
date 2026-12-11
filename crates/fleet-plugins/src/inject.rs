@@ -288,34 +288,40 @@ fn resolve(
 }
 
 fn file_url(path: &Path, text: &str) -> String {
-    debug_assert!(
-        path.is_absolute(),
-        "store paths are absolute when the store base is"
-    );
-    let clean = text.strip_prefix(r"\\?\UNC\").map_or_else(
-        || text.strip_prefix(r"\\?\").unwrap_or(text).to_owned(),
-        |r| format!(r"\\{r}"),
-    );
-    let bytes = clean.as_bytes();
-    let is_win_drive = bytes.len() >= 3
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && matches!(bytes[2], b'\\' | b'/');
+    let clean = if text
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case(r"\\?\UNC\"))
+    {
+        format!(r"\\{}", &text[8..])
+    } else {
+        text.strip_prefix(r"\\?\").unwrap_or(text).to_owned()
+    };
+    let b = clean.as_bytes();
+    let drv =
+        b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/');
+    debug_assert!(path.is_absolute() || text.starts_with('/') || drv || clean.starts_with(r"\\"));
     let mut url = String::from("file://");
-    let (rest, convert_backslash) = if is_win_drive {
+    let (rest, bs) = if drv {
         url.push('/');
         url.push_str(&clean[..2]);
-        (&bytes[2..], true)
+        (&b[2..], true)
     } else if let Some(unc) = clean.strip_prefix(r"\\") {
-        (unc.as_bytes(), true)
+        match unc.find(['/', '\\']) {
+            Some(sep) => {
+                url.push_str(&unc[..sep]);
+                url.push('/');
+                (&unc.as_bytes()[sep + 1..], true)
+            }
+            None => (unc.as_bytes(), true),
+        }
     } else {
-        (bytes, false)
+        (b, false)
     };
-    for &b in rest {
-        match b {
-            b'\\' if convert_backslash => url.push('/'),
+    for &c in rest {
+        match c {
+            b'\\' if bs => url.push('/'),
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
-                url.push(char::from(b));
+                url.push(char::from(c));
             }
             other => {
                 let _ = write!(url, "%{other:02X}");
@@ -408,10 +414,17 @@ mod tests {
 
     #[test]
     fn file_urls_escape_special_characters() {
-        assert_eq!(
-            file_url(Path::new("/a b/c#d"), "/a b/c#d"),
-            "file:///a%20b/c%23d"
-        );
+        for (raw, want) in [
+            ("/a b/c#d", "file:///a%20b/c%23d"),
+            (
+                r"\\?\unc\srv\my share\dir a",
+                "file://srv/my%20share/dir%20a",
+            ),
+            (r"\\?\C:\a b\c#d", "file:///C:/a%20b/c%23d"),
+            (r"C:\plain\p", "file:///C:/plain/p"),
+        ] {
+            assert_eq!(file_url(Path::new(raw), raw), want, "{raw}");
+        }
     }
 
     #[test]

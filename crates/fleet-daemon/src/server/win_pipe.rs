@@ -97,7 +97,7 @@ impl UserSid {
 
     pub(crate) fn psid(&self) -> PSID {
         // SAFETY: `self.buf` is aligned to `align_of::<usize>()` and holds an
-        // initialized `TOKEN_USER` whose `User.Sid` points inside `self.buf`.
+        // initialized `TOKEN_USER` or `TOKEN_OWNER` (`#[repr(C)]`, `PSID` at offset 0).
         let user = unsafe { &*self.buf.as_ptr().cast::<TOKEN_USER>() };
         user.User.Sid
     }
@@ -154,61 +154,28 @@ pub(crate) fn current_user_sid() -> io::Result<UserSid> {
     UserSid::from_token(token.as_handle())
 }
 
-/// Owned buffer storing a Win32 `TOKEN_OWNER` structure and its trailing SID.
-pub(crate) struct OwnerSid(Vec<usize>);
-
-impl OwnerSid {
-    pub(crate) fn psid(&self) -> PSID {
-        // SAFETY: `self.0` holds an initialized `TOKEN_OWNER` with a non-null `Owner`.
-        unsafe { (*self.0.as_ptr().cast::<TOKEN_OWNER>()).Owner }
-    }
-}
-
-/// Returns the `TokenOwner` SID of the current process (filesystem checks only;
-/// named-pipe peer authentication remains `TokenUser`-only).
-pub(crate) fn current_owner_sid() -> io::Result<OwnerSid> {
-    let mut raw: HANDLE = ptr::null_mut();
-    // SAFETY: `GetCurrentProcess` returns the pseudo-handle for this process.
-    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut raw) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: `OpenProcessToken` succeeded and returned an owned handle.
-    let tok = unsafe { OwnedHandle::from_raw_handle(raw.cast()) };
-    let (h, mut need) = (tok.as_raw_handle().cast(), 0u32);
-    // SAFETY: Querying required byte length with a null buffer.
-    if unsafe { GetTokenInformation(h, TokenOwner, ptr::null_mut(), 0, &raw mut need) } == 0 {
-        // SAFETY: Reads thread-local Win32 error set by `GetTokenInformation`.
-        let err = unsafe { GetLastError() };
-        if err != ERROR_INSUFFICIENT_BUFFER {
-            return Err(io::Error::from_raw_os_error(
-                i32::try_from(err).unwrap_or(0),
-            ));
+/// Returns the `TokenOwner` SID of the current process (filesystem checks only).
+pub(crate) fn current_owner_sid() -> io::Result<UserSid> {
+    let (mut raw, mut got) = (ptr::null_mut(), 0u32);
+    let mut buf = vec![0usize; 128usize.div_ceil(size_of::<usize>())];
+    let cap = u32::try_from(std::mem::size_of_val(buf.as_slice())).unwrap_or(0);
+    // SAFETY: `GetCurrentProcess` is valid; `buf` (`cap` bytes >= 128) holds `TOKEN_OWNER` + SID.
+    let ok = unsafe {
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut raw) == 0 {
+            return Err(io::Error::last_os_error());
         }
-    }
-    let min = size_of::<TOKEN_OWNER>();
-    let n = usize::try_from(need).map_err(|_| io::Error::other("token owner overflow"))?;
-    if n < min {
-        return Err(io::Error::other("token owner buffer too small"));
-    }
-    let mut buf = vec![0usize; n.div_ceil(size_of::<usize>())];
-    let len =
-        u32::try_from(buf.len() * size_of::<usize>()).map_err(|_| io::Error::other("overflow"))?;
-    let mut got = 0u32;
-    // SAFETY: `buf` is aligned for `TOKEN_OWNER` and writable for `len` bytes.
-    if unsafe { GetTokenInformation(h, TokenOwner, buf.as_mut_ptr().cast(), len, &raw mut got) }
-        == 0
-    {
+        let tok = OwnedHandle::from_raw_handle(raw.cast());
+        let (th, bp) = (tok.as_raw_handle().cast(), buf.as_mut_ptr().cast());
+        GetTokenInformation(th, TokenOwner, bp, cap, &raw mut got)
+    };
+    if ok == 0 {
         return Err(io::Error::last_os_error());
     }
-    if usize::try_from(got).unwrap_or(0) < min {
-        return Err(io::Error::other("short TOKEN_OWNER response"));
+    let min = size_of::<TOKEN_OWNER>().max(size_of::<usize>());
+    if usize::try_from(got).unwrap_or(0) < min || buf[0] == 0 {
+        return Err(io::Error::other("invalid TOKEN_OWNER"));
     }
-    // SAFETY: `got >= size_of::<TOKEN_OWNER>()` and `buf` is aligned for `TOKEN_OWNER`.
-    let owner = unsafe { (*buf.as_ptr().cast::<TOKEN_OWNER>()).Owner };
-    if owner.is_null() {
-        return Err(io::Error::other("null TOKEN_OWNER SID"));
-    }
-    Ok(OwnerSid(buf))
+    Ok(UserSid { buf })
 }
 
 fn process_user_sid(process: BorrowedHandle<'_>) -> io::Result<UserSid> {

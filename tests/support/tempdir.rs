@@ -110,52 +110,40 @@ impl AsRef<Path> for TempDir {
 #[cfg(windows)]
 impl Drop for TempDir {
     fn drop(&mut self) {
-        if let Err(err) = remove_windows_dir(&self.path) {
-            eprintln!(
-                "cannot remove test directory {}: {err}",
-                self.path.display()
-            );
+        fn clear(p: &Path) {
+            use std::os::windows::fs::MetadataExt as _;
+            let Ok(m) = std::fs::symlink_metadata(p) else {
+                return;
+            };
+            let mut perm = m.permissions();
+            if perm.readonly() {
+                #[expect(clippy::permissions_set_readonly_false, reason = "clears readonly")]
+                perm.set_readonly(false);
+                let _ = std::fs::set_permissions(p, perm);
+            }
+            if (m.file_attributes() & 0x0400) == 0
+                && m.is_dir()
+                && let Ok(es) = std::fs::read_dir(p)
+            {
+                es.flatten().for_each(|e| clear(&e.path()));
+            }
+        }
+        for i in 0..10 {
+            clear(&self.path);
+            match std::fs::remove_dir_all(&self.path) {
+                Ok(()) => return,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return,
+                Err(_) if i < 9 => std::thread::sleep(std::time::Duration::from_millis(20)),
+                Err(err) => {
+                    eprintln!(
+                        "cannot remove test directory {}: {err}",
+                        self.path.display()
+                    );
+                    return;
+                }
+            }
         }
     }
-}
-
-#[cfg(windows)]
-fn clear_readonly_tree(path: &Path) {
-    use std::os::windows::fs::MetadataExt as _;
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
-        return;
-    };
-    let mut perms = meta.permissions();
-    if perms.readonly() {
-        #[expect(
-            clippy::permissions_set_readonly_false,
-            reason = "Windows test-tree cleanup clears FILE_ATTRIBUTE_READONLY without modifying NTFS DACLs"
-        )]
-        perms.set_readonly(false);
-        let _ = std::fs::set_permissions(path, perms);
-    }
-    if (meta.file_attributes() & 0x0400) == 0
-        && meta.is_dir()
-        && let Ok(entries) = std::fs::read_dir(path)
-    {
-        for entry in entries.flatten() {
-            clear_readonly_tree(&entry.path());
-        }
-    }
-}
-
-#[cfg(windows)]
-fn remove_windows_dir(path: &Path) -> io::Result<()> {
-    for attempt in 0..10 {
-        clear_readonly_tree(path);
-        match std::fs::remove_dir_all(path) {
-            Ok(()) => return Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(_) if attempt < 9 => std::thread::sleep(std::time::Duration::from_millis(20)),
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(())
 }
 
 #[cfg(unix)]
