@@ -205,6 +205,7 @@ async fn serve_inner(shared: Arc<Shared>, stream: UnixStream, id: u64, _guard: C
         requests: 0,
         caller: accepted.caller.clone(),
         lifecycle_caller: accepted.lifecycle_caller,
+        tool_credential_generation: accepted.tool_credential_generation,
         local_repair: matches!(accepted.caller, crate::ctx::Caller::Person)
             .then(|| Arc::new(crate::ctx::LocalRepair::new(uid))),
         earlier_run_hint,
@@ -308,6 +309,7 @@ struct Conn {
     /// Who the peer is, fixed at accept (never promoted later).
     caller: crate::ctx::Caller,
     lifecycle_caller: crate::ctx::Caller,
+    tool_credential_generation: Option<u64>,
     local_repair: Option<Arc<crate::ctx::LocalRepair>>,
     /// Set when the earlier-run limit made this peer unverified (it would
     /// otherwise have been a would-be person): what its refusals add, the
@@ -485,6 +487,7 @@ impl Conn {
             cancel: self.cancel.child_token(),
             queue: None,
             caller: self.caller.clone(),
+            tool_credential_generation: self.tool_credential_generation,
             local_repair: self.local_repair.clone(),
         };
         let task = run_request(

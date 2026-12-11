@@ -1113,6 +1113,10 @@ pub(crate) fn all_requests() -> Vec<RequestBody> {
             after: None,
             retry: None,
         },
+        RequestBody::RunTool {
+            name: "fleet_sessions".into(),
+            args: serde_json::json!({"scope": "tree"}),
+        },
     ]
 }
 
@@ -1828,6 +1832,10 @@ pub(crate) fn all_responses() -> Vec<ResponseBody> {
                 epoch: Epoch(3),
                 seq: 17,
             },
+        },
+        ResponseBody::ToolResult {
+            text: r#"{"ok":true,"sessions":[],"next_cursor":null}"#.into(),
+            is_error: false,
         },
     ]
 }

@@ -206,6 +206,7 @@ pub fn authority(body: &RequestBody) -> Authority {
         | R::RefreshWorktreeStatus { .. }
         | R::DiscoverWorktrees { .. }
         | R::ListSessions { .. }
+        | R::RunTool { .. }
         | R::GetSession { .. }
         | R::GetSessionUsage { .. }
         | R::GetTranscript { .. }

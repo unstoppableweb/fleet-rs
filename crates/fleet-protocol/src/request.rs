@@ -615,6 +615,11 @@ pub enum RequestBody {
     },
 
     // -- sessions ----------------------------------------------------------
+    /// Call an available Fleet tool as the authenticated local session.
+    RunTool {
+        name: String,
+        args: serde_json::Value,
+    },
     /// Answered with `Sessions`.
     ListSessions {
         /// Server-side filter.
@@ -1922,6 +1927,7 @@ impl RequestBody {
         "get_dispatch_repair_outcome",
         "repair_acp_binding",
         "acp_fences",
+        "run_tool",
     ];
 
     /// Whether `method` names a request this build knows.
@@ -1955,6 +1961,7 @@ impl RequestBody {
             Self::AttachWorktree { .. } => "attach_worktree",
             Self::AttachWorktrees { .. } => "attach_worktrees",
             Self::DetachWorktree { .. } => "detach_worktree",
+            Self::RunTool { .. } => "run_tool",
             Self::ListSessions { .. } => "list_sessions",
             Self::GetSession { .. } => "get_session",
             Self::GetSessionUsage { .. } => "get_session_usage",

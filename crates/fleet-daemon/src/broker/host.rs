@@ -43,6 +43,28 @@ impl ToolHost for FleetToolHost {
     }
 }
 
+impl super::Broker {
+    pub(crate) async fn run_read_tool(
+        &self,
+        caller: SessionId,
+        name: &str,
+        args: Value,
+    ) -> ToolOutput {
+        use catalog::{DELEGATE_OUTPUT, DELEGATES, GET_BASE_BRANCH, SESSION_USAGE, SESSIONS};
+        let name = catalog::normalize_name(name);
+        if !matches!(
+            name,
+            SESSIONS | DELEGATES | DELEGATE_OUTPUT | SESSION_USAGE | GET_BASE_BRANCH
+        ) {
+            return ToolError::invalid("this tool is not available through run tool yet")
+                .into_output();
+        }
+        self.tool_host(caller)
+            .call(ToolCallCtx::default(), name, args)
+            .await
+    }
+}
+
 impl Inner {
     /// Runs one tool call of `caller`.
     pub(super) async fn call_tool(

@@ -849,6 +849,8 @@ pub enum ResponseBody {
     DispatchRepairOutcome(DispatchRepairOutcome),
     /// Durable session totals and a bounded page of turn usage.
     SessionUsage(SessionUsage),
+    /// The broker's JSON result, including any tool error.
+    ToolResult { text: String, is_error: bool },
     /// Answer to `list_harnesses`.
     Harnesses(Vec<HarnessInfo>),
     /// Answer to `list_endpoints`.
