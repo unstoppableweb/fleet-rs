@@ -40,7 +40,7 @@ use tokio::{
     time::Instant,
 };
 
-use crate::mirror::lock;
+use crate::mirror::{StaleView, lock};
 
 const QUEUED_MESSAGES: usize = 128;
 // At most four served answers may be built or await transmission host-wide.
@@ -76,6 +76,7 @@ struct Write {
     message: Value,
     cost: Cost,
     push: bool,
+    stale_view: Option<StaleView>,
     // A prepared answer: the transport encodes it off the async workers.
     large: bool,
     _answer: Option<OwnedSemaphorePermit>,
@@ -283,14 +284,18 @@ impl Outbound {
                             // again when the relay admits them, after the
                             // encode.
                             let check = admission(&write);
-                            let sent = if write.large {
+                            let sent = if let Some(view) = &write.stale_view {
+                                view.send_if_current(|| {
+                                    send_gated(&write.session, &write.message, check.as_ref())
+                                })
+                            } else if write.large {
                                 send_blocking(&write.session, &mut write.message, check).await
                             } else {
                                 send_gated(&write.session, &write.message, check.as_ref())
                             };
                             match sent {
-                                // Access ended during the encode: a push is
-                                // dropped, a snapshot becomes a refusal.
+                                // Drop a push that lost its view or access.
+                                // A snapshot that lost access becomes a refusal.
                                 Ok(false) if write.push => break,
                                 Ok(false) => {}
                                 Ok(true) => {
@@ -416,10 +421,12 @@ impl QueuedTransport {
             session: Arc::clone(&self.session),
         })
     }
-}
 
-impl Transport for QueuedTransport {
-    fn send(&self, message: &Value) -> Result<(), SendError> {
+    pub(crate) fn send_stale(&self, message: &Value, view: StaleView) -> Result<(), SendError> {
+        self.enqueue(message, Some(view))
+    }
+
+    fn enqueue(&self, message: &Value, stale_view: Option<StaleView>) -> Result<(), SendError> {
         let mut state = lock(&self.session.state);
         if state.closing.is_some() {
             return Err(SendError::Closed);
@@ -484,6 +491,7 @@ impl Transport for QueuedTransport {
             message,
             cost,
             push,
+            stale_view,
             large,
             _answer: slot.1,
             request: None,
@@ -495,6 +503,12 @@ impl Transport for QueuedTransport {
             self.session.refused.send_replace(true);
         }
         Ok(())
+    }
+}
+
+impl Transport for QueuedTransport {
+    fn send(&self, message: &Value) -> Result<(), SendError> {
+        self.enqueue(message, None)
     }
 
     fn start_request(&self, id: u64, message: Value) -> Result<Admission, SendError> {
@@ -521,6 +535,7 @@ impl Transport for QueuedTransport {
             message,
             cost,
             push: false,
+            stale_view: None,
             large: false,
             _answer: None,
             request: Some(RequestWrite { id, abort, ack }),
@@ -948,6 +963,7 @@ mod tests {
                 frames: 2000,
             },
             push: false,
+            stale_view: None,
             large: false,
             _answer: None,
             request: None,
