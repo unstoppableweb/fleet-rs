@@ -10186,7 +10186,7 @@ turn starts, the session actor materializes the stored selection and brings the
 harness up to date (`sessions/plugins.rs`): `HarnessSession::apply_plugins`, or,
 when the harness answers `Unsupported`, park + resume with the new set in the
 `SessionSpec` (restart + resume).
-Claude requires a restart when the plugin MCP server set changes or Fleet must exclude an additional environment variable at launch. If Fleet cannot restart Claude, it refuses the send and asks the caller to restart the session before sending again. For other harnesses, if a plugin change needs a restart and the session cannot restart, Fleet keeps the current plugins and emits `plugins_deferred`.
+For a Claude session, Fleet restarts the session before a send when a pending change needs a restart and the restart is safe. Fleet applies the new MCP configuration at that restart. If the restart is blocked, Fleet defers the change, keeps the running configuration, and emits one `plugins_deferred` notice for each change. Fleet refuses the send in only four cases. The change removes a plugin MCP server that the running process still keeps. The change alters the HTTP launch configuration of a plugin MCP server that the process keeps. Fleet cannot read the managed MCP selection. Fleet cannot confirm that it stopped a removed server that holds a credential. A repeated save of an identical selection changes nothing. For other harnesses, if a plugin change needs a restart and the session cannot restart, Fleet keeps the current plugins and emits `plugins_deferred`.
 The one thing that does *not* wait for the boundary is the list of skills and
 commands the composer offers (§7): it follows the stored selection at once, so
 a skill switched off disappears from the `/` menu when it is clicked, not when
@@ -10382,9 +10382,7 @@ At a Claude turn boundary, a change to the managed fingerprint revokes the entir
 A Claude session can accept sends with revoked managed MCP routes unavailable.
 Fleet applies the pending managed MCP selection at the next session restart.
 Fleet applies compatible skill changes to the running process.
-If a change removes a plugin MCP server or requires Fleet to exclude an additional environment variable from the launch environment, Fleet restarts the session before sending when it can.
-If it cannot restart the session at that point, it refuses the send.
-If Fleet cannot determine the managed MCP selection at a Claude turn boundary, it refuses the turn and reports that error.
+If a pending change needs a restart, Fleet restarts the Claude session before the send when the restart is safe. If the restart is blocked, Fleet defers the change and keeps the running configuration. Fleet refuses the send if the change removes a plugin MCP server that the running process still keeps, or alters the HTTP launch configuration of one that it keeps. Fleet also refuses the turn and reports the error if it cannot read the managed MCP selection at a Claude turn boundary. It also refuses if it cannot confirm that it stopped a removed server that holds a credential.
 Fleet starts each admitted managed stdio server with a minimal safe environment and that server's configured assignments.
 Fleet checks a 60-second deadline for managed stdio calls. Managed servers in a session share capacity for calls and cancellations. A stalled pipe write can delay completion in that session, including cancellation on another server, until the write times out and Fleet closes the connection. Other sessions are unaffected.
 The Claude help probe and sessions that do not select a server keep their existing environment inheritance.

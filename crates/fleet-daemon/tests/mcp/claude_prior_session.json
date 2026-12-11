@@ -1,0 +1,48 @@
+{
+  "prior": "40c2e0d778df1f859f2675cd8aadc5178fc710ca",
+  "session": {
+    "id": "ses_06h6c38hn9o4p9sb6h9unf0kbs",
+    "root": "ses_06h6c38hn9o4p9sb6h9unf0kbs",
+    "depth": 0,
+    "cwd": "/fixture/cwd",
+    "harness": {
+      "kind": "claude"
+    },
+    "speed": "normal",
+    "permission_mode": "ask",
+    "title": "previous-build-fixture",
+    "labels": {},
+    "state": {
+      "state": "parked"
+    },
+    "native": {
+      "id": "60f0762f-5fac-4570-8d51-f24017995079"
+    },
+    "created_at": 1797008462267,
+    "last_active_at": 1797008462646,
+    "tab_order": 1797008462267,
+    "last_turn": {
+      "turn": "turn_06h6c38j4hoch8g7oanh9p6978",
+      "ended_at": 1797008462634,
+      "outcome": {
+        "outcome": "completed"
+      }
+    },
+    "interrupted": {
+      "at": 1797008462645,
+      "cause": "shutdown"
+    },
+    "native_sign_in": true
+  },
+  "state": "parked",
+  "selection": {
+    "selection": {
+      "mcp_servers": [
+        "managed-test"
+      ],
+      "enabled": [],
+      "disabled_skills": []
+    },
+    "generation": 0
+  }
+}

@@ -642,8 +642,7 @@ async fn open_session_inner(
     };
     // The session's stored plugin selection, materialized for this harness.
     // Never fails the open: problems become notices and a pending selection.
-    let plugins = env.plugins_for_open(&session, &caps).await;
-    notices.extend(plugins.notices);
+    let mut plugins = env.plugins_for_open(&session, &caps).await;
     admitted.replace_mcp_routes(plugins.route_guards);
     admitted.attach(Arc::clone(&plugins.state.lease));
     let plugin_state = plugins.state;
@@ -870,7 +869,7 @@ async fn open_session_inner(
             plugins.managed_stdio,
             spec.managed_mcp_env_names.as_deref().unwrap_or_default(),
             &sink,
-            &mut notices,
+            &mut plugins.notices,
         );
     }
     let reopen_marker = (!is_new
@@ -1324,6 +1323,7 @@ async fn open_session_inner(
         focus_originals,
         startup: Startup {
             notices,
+            plugin_notices: plugins.notices,
             first_turn,
             ready: ready_tx,
             history_checkpoint: reopen_checkpoint,

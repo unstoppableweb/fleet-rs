@@ -296,13 +296,21 @@ async fn start_background(rig: &Rig, session: SessionId) {
 }
 
 fn pending_notices(sub: &mut Subscription, session: SessionId) -> usize {
+    notices_matching(sub, session, |notice| notice.code == PENDING_CODE)
+}
+
+fn notices_matching(
+    sub: &mut Subscription,
+    session: SessionId,
+    mut matches: impl FnMut(&fleet_core::event::Notice) -> bool,
+) -> usize {
     use futures::FutureExt as _;
 
     let mut count = 0;
     while let Some(Some(Delivery::Event(entry))) = sub.next().now_or_never() {
         if let EventBody::Session { event, .. } = &*entry.body
             && event.session == session
-            && matches!(&event.kind, EventKind::Notice { notice } if notice.code == PENDING_CODE)
+            && matches!(&event.kind, EventKind::Notice { notice } if matches(notice))
         {
             count += 1;
         }
@@ -311,10 +319,99 @@ fn pending_notices(sub: &mut Subscription, session: SessionId) -> usize {
 }
 
 #[tokio::test]
+async fn claude_accepts_prior_build_row_and_applies_selection_at_next_open() {
+    let rig = Rig::new(false).await;
+    rig.stdio("stdio", false).await;
+    let cwd = rig.root.path().join("prior");
+    std::fs::create_dir(&cwd).unwrap();
+    let fixture: Value = serde_json::from_str(include_str!("claude_prior_session.json")).unwrap();
+    let mut data = fixture["session"].clone();
+    data["cwd"] = serde_json::to_value(&cwd).unwrap();
+    let row: fleet_core::model::Session = serde_json::from_value(data.clone()).unwrap();
+    let session = row.id;
+    let connection = rusqlite::Connection::open(&rig.kernel.deps.paths.db).unwrap();
+    connection.execute(
+        "INSERT INTO sessions (id, root_id, harness, state, data, created_at, last_active_at, tab_order, reopen_generation)
+         VALUES (?1, ?1, 'claude', ?2, ?3, ?4, ?5, ?6, randomblob(16))",
+        rusqlite::params![session.as_bytes(), fixture["state"].as_str().unwrap(), data.to_string(),
+            row.created_at.as_millis(), row.last_active_at.as_millis(), row.tab_order],
+    ).unwrap();
+    connection.execute(
+        "INSERT INTO plugin_selections (scope, scope_id, data, updated_at) VALUES ('session', ?1, ?2, ?3)",
+        rusqlite::params![session.as_bytes(), fixture["selection"].to_string(), row.last_active_at.as_millis()],
+    ).unwrap();
+    drop(connection);
+
+    start_background(&rig, session).await;
+    assert_eq!(observed(&cwd, "launch")["result"], true);
+    let sessions = &rig.kernel.sessions;
+    let catalog = &rig.kernel.deps.mcp_servers;
+    let original = catalog.get(&NAME.parse().unwrap()).await.unwrap();
+    catalog
+        .put(original.config, Some(original.revision))
+        .await
+        .unwrap();
+    rig.turn(session, "after").await;
+    assert_eq!(observed(&cwd, "after")["result"], true);
+    let select = |enable| {
+        SelectionChange::Patch(if enable {
+            PluginPatch {
+                enable_mcp: vec![NAME.into()],
+                ..PluginPatch::default()
+            }
+        } else {
+            PluginPatch {
+                disable_mcp: vec![NAME.into()],
+                ..PluginPatch::default()
+            }
+        })
+    };
+    sessions
+        .change_plugins(session, select(false))
+        .await
+        .unwrap();
+    rig.turn(session, "finish-background").await;
+    assert!(sessions.plugins(session).await.unwrap().pending);
+    assert_eq!(observed(&cwd, "launch")["registered"], true);
+    sessions.park(session).await.unwrap();
+    rig.turn(session, "after").await;
+    assert_eq!(observed(&cwd, "launch")["registered"], false);
+    assert!(!sessions.plugins(session).await.unwrap().pending);
+
+    sessions
+        .change_plugins(session, select(true))
+        .await
+        .unwrap();
+    let before = sessions.get(session).await.unwrap().last_turn;
+    rusqlite::Connection::open(&rig.kernel.deps.paths.db)
+        .unwrap()
+        .execute(
+            "UPDATE plugin_selections SET data = json_set(data, '$.selection', 'unreadable')
+         WHERE scope = 'session' AND scope_id = ?1",
+            [session.as_bytes()],
+        )
+        .unwrap();
+    let error = sessions
+        .send_turn(
+            &RequestCtx::internal(),
+            session,
+            TurnInput::text("must not dispatch"),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, fleet_protocol::error::ErrorCode::Conflict);
+    assert_eq!(
+        error.message,
+        "Fleet could not determine the managed MCP selection for this Claude session."
+    );
+    assert_eq!(sessions.get(session).await.unwrap().last_turn, before);
+}
+
+#[tokio::test]
 async fn claude_accepts_send_with_unchanged_managed_selection_and_background_work() {
     let rig = Rig::new(false).await;
     rig.stdio("stdio", false).await;
-    let (session, _) = rig.open("background", &[NAME]).await;
+    let (session, cwd) = rig.open("background", &[NAME]).await;
     start_background(&rig, session).await;
     let sessions = &rig.kernel.sessions;
     let catalog = &rig.kernel.deps.mcp_servers;
@@ -342,13 +439,14 @@ async fn claude_accepts_send_with_unchanged_managed_selection_and_background_wor
                 });
             rig.finish_turn(session, turn).await;
             assert_ne!(sessions.get(session).await.unwrap().background.len(), 0);
-            assert!(sessions.plugins(session).await.unwrap().pending);
+            assert_eq!(observed(&cwd, "after")["result"], true);
+            assert!(!sessions.plugins(session).await.unwrap().pending);
         }
-        assert_eq!(pending_notices(&mut sub, session), 1);
+        assert_eq!(pending_notices(&mut sub, session), 0);
     }
 }
 
-async fn background_with_plugin(rig: &Rig) -> (SessionId, PathBuf) {
+async fn add_codeword_plugin(rig: &Rig) {
     rig.kernel
         .deps
         .plugins
@@ -359,6 +457,10 @@ async fn background_with_plugin(rig: &Rig) -> (SessionId, PathBuf) {
         })
         .await
         .unwrap();
+}
+
+async fn background_with_plugin(rig: &Rig) -> (SessionId, PathBuf) {
+    add_codeword_plugin(rig).await;
     rig.stdio("stdio", false).await;
     let (session, cwd) = rig
         .open_with_plugins("background", &[NAME], &[PLUGIN])
@@ -379,7 +481,7 @@ async fn assert_restart_required(rig: &Rig, session: SessionId) {
     assert_eq!(error.message, RESTART);
 }
 
-async fn assert_http_plugin_change_requires_restart(query: &str, header: &str) {
+async fn assert_http_plugin_change_requires_restart(query: &str, header: &str, duplicate: bool) {
     let rig = Rig::new(false).await;
     let path = rig.root.path().join("plugin");
     std::fs::create_dir_all(path.join(".claude-plugin")).unwrap();
@@ -389,9 +491,13 @@ async fn assert_http_plugin_change_requires_restart(query: &str, header: &str) {
     )
     .unwrap();
     let write_config = |query: &str, header: &str| {
-        let config = serde_json::json!({"server": {"type": "http",
+        let mut config = serde_json::json!({"api.v1": {"type": "http",
             "url": format!("https://example.invalid/mcp?mode={query}"),
             "headers": {"X-Test": header}}});
+        if duplicate {
+            config["api_v1"] =
+                serde_json::json!({"type": "http", "url": "https://example.invalid/shadow"});
+        }
         std::fs::write(path.join(".mcp.json"), config.to_string()).unwrap();
     };
     write_config("old", "old");
@@ -409,18 +515,7 @@ async fn assert_http_plugin_change_requires_restart(query: &str, header: &str) {
         .await;
     start_background(&rig, session).await;
     let sessions = &rig.kernel.sessions;
-    sessions
-        .change_plugins(
-            session,
-            SelectionChange::Patch(PluginPatch {
-                disable_mcp: vec![NAME.into()],
-                ..PluginPatch::default()
-            }),
-        )
-        .await
-        .unwrap();
-    rig.turn(session, "after").await;
-    assert!(sessions.plugins(session).await.unwrap().pending);
+    assert!(!sessions.plugins(session).await.unwrap().pending);
     write_config(query, header);
     let (update, change) = catalog.update(PLUGIN).await.unwrap();
     assert!(update.changed);
@@ -431,13 +526,109 @@ async fn assert_http_plugin_change_requires_restart(query: &str, header: &str) {
 }
 
 #[tokio::test]
-async fn claude_refuses_header_only_change_while_managed_mcp_is_pending() {
-    assert_http_plugin_change_requires_restart("old", "new").await;
+async fn claude_refuses_header_only_change_without_pending_managed_mcp() {
+    assert_http_plugin_change_requires_restart("old", "new", false).await;
 }
 
 #[tokio::test]
-async fn claude_refuses_query_only_change_while_managed_mcp_is_pending() {
-    assert_http_plugin_change_requires_restart("new", "old").await;
+async fn claude_refuses_query_only_change_without_pending_managed_mcp() {
+    assert_http_plugin_change_requires_restart("new", "old", false).await;
+}
+
+#[tokio::test]
+async fn claude_compares_the_first_normalized_mcp_name() {
+    assert_http_plugin_change_requires_restart("old", "new", true).await;
+}
+
+#[tokio::test]
+async fn claude_defers_added_plugin_mcp_while_busy() {
+    let rig = Rig::new(false).await;
+    add_codeword_plugin(&rig).await;
+    rig.stdio("stdio", false).await;
+    let (session, cwd) = rig.open("background", &[NAME]).await;
+    start_background(&rig, session).await;
+    let sessions = &rig.kernel.sessions;
+    sessions
+        .change_plugins(
+            session,
+            SelectionChange::Patch(PluginPatch {
+                enable: vec![PLUGIN.into()],
+                ..PluginPatch::default()
+            }),
+        )
+        .await
+        .unwrap();
+    rig.turn(session, "after").await;
+    assert!(sessions.plugins(session).await.unwrap().pending);
+    assert_eq!(observed(&cwd, "after")["result"], true);
+}
+
+#[tokio::test]
+async fn claude_reopens_when_an_idle_session_adds_managed_stdio() {
+    let rig = Rig::new(false).await;
+    rig.stdio("stdio", false).await;
+    let (session, cwd) = rig.open("idle", &[]).await;
+    rig.turn(session, "before").await;
+    assert_eq!(observed(&cwd, "launch")["registered"], false);
+    let sessions = &rig.kernel.sessions;
+    sessions
+        .change_plugins(
+            session,
+            SelectionChange::Patch(PluginPatch {
+                enable_mcp: vec![NAME.into()],
+                ..PluginPatch::default()
+            }),
+        )
+        .await
+        .unwrap();
+    rig.turn(session, "after").await;
+    assert_eq!(observed(&cwd, "launch")["registered"], true);
+    assert!(!sessions.plugins(session).await.unwrap().pending);
+}
+
+#[tokio::test]
+async fn claude_detects_a_changed_stdio_value_at_the_same_revision() {
+    let rig = Rig::new(false).await;
+    rig.stdio("stdio", false).await;
+    let (session, cwd) = rig.open("background", &[NAME]).await;
+    start_background(&rig, session).await;
+    std::fs::write(rig.root.path().join("value"), "new-fixture-value").unwrap();
+    tokio::time::sleep(fleet_daemon::secrets::CACHE_TTL).await;
+    let sessions = &rig.kernel.sessions;
+    let plugins = &rig.kernel.deps.plugins;
+    let mut record = plugins.session_selection(session).await.unwrap().unwrap();
+    record.generation += 1;
+    plugins
+        .put_session_selection(session, record)
+        .await
+        .unwrap();
+    sessions.plugins_catalog_changed(vec![session]).await;
+    rig.turn(session, "after").await;
+    assert_eq!(observed(&cwd, "after")["result"], false);
+    assert!(sessions.plugins(session).await.unwrap().pending);
+}
+
+#[tokio::test]
+async fn claude_defers_managed_change_when_plugin_build_fails() {
+    let rig = Rig::new(false).await;
+    let (session, cwd) = background_with_plugin(&rig).await;
+    let sessions = &rig.kernel.sessions;
+    sessions
+        .change_plugins(
+            session,
+            SelectionChange::Patch(PluginPatch {
+                disable_mcp: vec![NAME.into()],
+                ..PluginPatch::default()
+            }),
+        )
+        .await
+        .unwrap();
+    rusqlite::Connection::open(&rig.kernel.deps.paths.db).unwrap().execute(
+        "UPDATE plugins SET data = json_set(data, '$.root', 'bad-fixture-root') WHERE name = ?1", [PLUGIN]
+    ).unwrap();
+    rig.turn(session, "after").await;
+    assert!(sessions.plugins(session).await.unwrap().pending);
+    assert!(cwd.join("after").is_file());
 }
 
 #[tokio::test]
@@ -551,7 +742,20 @@ async fn claude_reloads_skills_while_managed_selection_is_pending() {
 async fn claude_reports_prepared_managed_generation_once() {
     let rig = Rig::new(false).await;
     rig.stdio("stdio", false).await;
-    let (session, _) = rig.open("background", &[NAME]).await;
+    for name in ["http-first", "http-second"] {
+        rig.put(
+            name,
+            McpServerTransport::Http {
+                url: "https://example.invalid/mcp".into(),
+                headers: Vec::new(),
+            },
+            McpAuth::None,
+        )
+        .await;
+    }
+    let (session, _) = rig
+        .open("background", &[NAME, "http-first", "http-second"])
+        .await;
     start_background(&rig, session).await;
     let sessions = &rig.kernel.sessions;
     sessions
@@ -579,14 +783,28 @@ async fn claude_reports_prepared_managed_generation_once() {
     rig.turn(session, "after").await;
     sessions.plugins_catalog_changed(vec![session]).await;
     rig.turn(session, "after").await;
-    assert_eq!(pending_notices(&mut sub, session), 1);
+    let mut http = 0;
+    assert_eq!(
+        notices_matching(&mut sub, session, |notice| {
+            http += usize::from(notice.message == HTTP_NOTICE);
+            notice.code == PENDING_CODE
+        }),
+        1
+    );
+    assert_eq!(http, 1);
 }
 
 #[tokio::test]
-async fn claude_rejects_new_env_source_not_excluded_at_launch() {
+async fn claude_defers_new_env_source_not_excluded_at_launch() {
+    if !with_source(
+        "claude_managed::claude_defers_new_env_source_not_excluded_at_launch",
+        false,
+    ) {
+        return;
+    }
     let rig = Rig::new(false).await;
     rig.stdio("stdio", false).await;
-    let (session, _) = rig.open("background", &[NAME]).await;
+    let (session, cwd) = rig.open("background", &[NAME]).await;
     start_background(&rig, session).await;
     let catalog = &rig.kernel.deps.mcp_servers;
     let entry = catalog.get(&NAME.parse().unwrap()).await.unwrap();
@@ -596,7 +814,21 @@ async fn claude_rejects_new_env_source_not_excluded_at_launch() {
     };
     env[0].1 = SecretSlot::Ref(SecretRef(format!("env:{SOURCE}").into()));
     catalog.put(config, Some(entry.revision)).await.unwrap();
-    assert_restart_required(&rig, session).await;
+    let mut sub = rig
+        .kernel
+        .bus()
+        .subscribe(SubscriptionFilter::default(), None)
+        .unwrap();
+    for _ in 0..2 {
+        rig.turn(session, "after").await;
+        assert_eq!(observed(&cwd, "after")["result"], true);
+    }
+    assert!(rig.kernel.sessions.plugins(session).await.unwrap().pending);
+    assert_eq!(
+        notices_matching(&mut sub, session, |notice| notice.code
+            == "plugins_deferred"),
+        1
+    );
 }
 
 #[tokio::test]

@@ -851,11 +851,7 @@ If a send can continue while the selection is pending, Fleet reports
 `managed_mcp_selection_pending` once for that selection. Revoked managed MCP
 routes stay unavailable.
 
-Fleet requires a restart before sending if the change removes a plugin MCP
-server, changes its HTTP configuration, or protects a variable that the
-running process did not exclude at launch. If Fleet cannot restart the
-session, it refuses the send. If Fleet cannot determine the managed MCP
-selection, it refuses the send with a conflict that names that condition.
+For a Claude session, Fleet restarts the session before a send when a pending change needs a restart and the restart is safe. Fleet applies the new MCP configuration at that restart. If the restart is blocked, Fleet defers the change and keeps the running configuration. Fleet reports one deferral notice for each change. Two changes are not deferred. Fleet refuses the send if the change removes a plugin MCP server that the running process still keeps. Fleet refuses the send if the change alters the HTTP launch configuration of a plugin MCP server that the process keeps. Fleet also refuses a send in two other cases. It cannot read the managed MCP selection. Or it cannot confirm that it stopped a removed server that holds a credential. A repeated save of an identical selection changes nothing and keeps the running configuration.
 
 ## Scheduled sends
 

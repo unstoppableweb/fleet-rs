@@ -289,7 +289,7 @@ impl McpServerService {
     /// revision inputs. An empty selection returns before reading either the
     /// catalog or the vault.
     pub async fn specs_for(&self, names: &[CompactString]) -> ServiceResult<ManagedMcpSpecs> {
-        self.specs_for_inner(names, None, false, false).await
+        self.specs_for_inner(names, None, false).await
     }
 
     /// Resolves selected entries for one session, registering OAuth routes on
@@ -301,13 +301,11 @@ impl McpServerService {
         endpoints: &EndpointService,
         current_routes: &[McpSessionRoute],
         harness: HarnessKind,
-        opening: bool,
     ) -> ServiceResult<ManagedMcpSpecs> {
         self.specs_for_inner(
             names,
             Some((session, endpoints, current_routes)),
             harness == HarnessKind::Claude,
-            opening,
         )
         .await
     }
@@ -317,7 +315,6 @@ impl McpServerService {
         names: &[CompactString],
         route: Option<(SessionId, &EndpointService, &[McpSessionRoute])>,
         claude: bool,
-        opening: bool,
     ) -> ServiceResult<ManagedMcpSpecs> {
         if names.is_empty() {
             return Ok(ManagedMcpSpecs::default());
@@ -379,9 +376,6 @@ impl McpServerService {
                         "Claude sessions do not use managed HTTP MCP servers."
                     }
                     McpServerTransport::Stdio { .. } => {
-                        if !opening {
-                            continue;
-                        }
                         if name.as_str() != fleet_harness::tools::FLEET_MCP_SERVER_NAME
                             && let Ok(spec) = self.spec_for(&entry, None, &mut Vec::new()).await
                         {
