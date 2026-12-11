@@ -103,6 +103,7 @@ def peer():
     servers = registration.get("sdkMcpServers", [])
     native = next((arg.split("=", 1)[1] for arg in sys.argv[1:] if arg.startswith("--mcp-config=")), "{}")
     config = json.loads(native)
+    plugin_roots = [Path(sys.argv[index + 1]) for index, arg in enumerate(sys.argv) if arg == "--plugin-dir"]
     references = re.findall(r"\$\{([^}]+)\}", json.dumps(config)) + ["FLEET_MCP_0_E0"]
     assigned = any(os.environ.get(key) == VALUE for key in references)
     ambient = subprocess.run(["bash", "-c", 'test "${' + SOURCE + '+present}" = present'], check=False).returncode == 0
@@ -114,6 +115,7 @@ def peer():
     signal.signal(signal.SIGTERM, close_peer)
     positive = False
     initialized_ack = False
+    reloads = 0
     if NAME in servers:
         ask("initialize", "initialize", protocolVersion="2025-11-25", capabilities={}, clientInfo={"name": NAME, "version": "1"})
         if reply("initialize", "initialize")[0].get("serverInfo", {}).get("name") == NAME:
@@ -133,6 +135,11 @@ def peer():
                 inner = (response.get("response") or {}).get("mcp_response") or {}
                 save(f"reply-{request_id}", error=(inner.get("error") or {}).get("message") or response.get("error"))
         if frame["type"] == "control_request":
+            if frame["request"]["subtype"] == "reload_plugins":
+                reloads += 1
+                Path("plugin-reloads").write_text(str(reloads))
+                if plugin_roots and not any((root / "skills/codeword-alpha/SKILL.md").is_file() for root in plugin_roots):
+                    Path("skill-disabled").touch()
             send(type="control_response", response=dict(subtype="success", request_id=frame["request_id"], response={}))
         if frame["type"] != "user":
             continue
@@ -141,6 +148,8 @@ def peer():
         if NAME in servers and '"background"' in content:
             send(type="system", subtype="background_tasks_changed", tasks=[dict(task_id="test", task_type="local_bash")])
             threading.Thread(target=background_probes, daemon=True).start()
+        elif '"finish-background"' in content:
+            send(type="system", subtype="background_tasks_changed", tasks=[])
         elif NAME in servers and '"cancel"' in content:
             ask("tools/call", "hold", name="check", arguments={"probe": "hold"})
             deadline = time.monotonic() + 10

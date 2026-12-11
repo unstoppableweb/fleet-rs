@@ -860,6 +860,7 @@ pub(super) struct FirstTurn {
 pub(super) struct Startup {
     /// Notices to emit before anything else.
     pub(super) notices: Vec<Notice>,
+    pub(super) plugin_notices: Vec<Notice>,
     pub(super) first_turn: Option<FirstTurn>,
     /// Receives the result of starting `first_turn` (`Ok` if there is none).
     pub(super) ready: oneshot::Sender<Result<(), FirstTurnFailed>>,
@@ -1492,6 +1493,7 @@ pub(super) struct Actor {
     /// published for, so a change that cannot be applied is said once, not
     /// before every turn (see `settings_restart`).
     settings_deferred: Option<super::settings::Applied>,
+    plugin_notices: (u64, HashSet<String>),
     model_check_pending: bool,
     open_model_reconciled: bool,
     model_choice_retry: Option<Box<ModelChoiceRetry>>,
@@ -1678,6 +1680,7 @@ impl Actor {
             .filter(|record| record.cause == InterruptionCause::UsageLimit)
             .map(|record| record.at);
         let flush_interval = env.deps.config.limits.tuning().item_flush_interval;
+        let opening_plugin_generation = live.plugins.desired.load(Ordering::Acquire);
         Self {
             reg: Registration {
                 env: Arc::clone(&env),
@@ -1745,6 +1748,7 @@ impl Actor {
             shutdown_interruption: None,
             interruption_binding: Change::Keep,
             settings_deferred: None,
+            plugin_notices: (opening_plugin_generation, HashSet::new()),
             model_check_pending: false,
             open_model_reconciled: false,
             model_choice_retry: None,
@@ -2056,6 +2060,7 @@ impl Actor {
         for notice in startup.notices {
             self.emitter.emit(EventKind::Notice { notice });
         }
+        self.emit_plugin_notices(self.plugin_notices.0, startup.plugin_notices);
         {
             let rolled_back = startup.handoff.is_none();
             let mut row = self.live.row.lock();
@@ -4945,11 +4950,11 @@ impl Actor {
 
     /// Brings the harness up to date with the stored plugin selection, right
     /// before a turn starts (see `sessions::plugins`). `Err(Reopen)` asks the
-    /// caller to park and resume the session; every other problem is reported
-    /// as a notice and the turn goes ahead with what the harness has.
+    /// caller to park and resume the session. Claude refuses the turn when
+    /// Fleet cannot determine which managed servers to exclude.
     async fn settle_plugins(&mut self) -> Result<(), CallError> {
-        const MANAGED_RESTART: &str =
-            "Restart the Claude session to apply this managed MCP selection.";
+        const MCP_RESTART: &str =
+            "Restart this Claude session to apply the configuration change before sending again.";
         let desired = self.live.plugins.desired.load(Ordering::Acquire);
         if desired == self.live.plugins.applied.load(Ordering::Acquire) {
             return Ok(());
@@ -4957,7 +4962,7 @@ impl Actor {
         let prepared =
             super::plugins::prepare(&self.env, &self.live, &self.caps, self.admitted.as_ref())
                 .await;
-        let (generation, set, notices, route_guards, auth_changed) = match prepared {
+        let (generation, set, notices, route_guards, auth_changed, claude) = match prepared {
             super::plugins::Prepared::Current { generation } => {
                 let fingerprint = self.live.plugins.fingerprint.lock().clone();
                 super::plugins::mark_applied(&self.live, generation, fingerprint);
@@ -4969,9 +4974,7 @@ impl Actor {
                 mark_applied,
                 notices,
             } => {
-                for notice in notices {
-                    self.emitter.emit(EventKind::Notice { notice });
-                }
+                self.emit_plugin_notices(generation, notices);
                 if mark_applied {
                     let fingerprint = self.live.plugins.fingerprint.lock().clone();
                     super::plugins::mark_applied(&self.live, generation, fingerprint);
@@ -4979,16 +4982,16 @@ impl Actor {
                 }
                 return Ok(());
             }
-            super::plugins::Prepared::ManagedRestart { known, notices } => {
-                let reaped = self.reap_managed_stdio().await;
-                for notice in notices {
-                    self.emitter.emit(EventKind::Notice { notice });
-                }
-                return if known && reaped && self.can_restart_for_plugins() {
-                    Err(CallError::Reopen)
-                } else {
-                    Err(ServiceError::conflict(MANAGED_RESTART).into())
-                };
+            super::plugins::Prepared::Unreadable {
+                generation,
+                notices,
+            } => {
+                self.emit_plugin_notices(generation, notices);
+                self.reap_managed_stdio().await;
+                return Err(ServiceError::conflict(
+                    "Fleet could not determine the managed MCP selection for this Claude session.",
+                )
+                .into());
             }
             super::plugins::Prepared::Switch {
                 generation,
@@ -4996,11 +4999,37 @@ impl Actor {
                 notices,
                 route_guards,
                 auth_changed,
-            } => (generation, set, notices, route_guards, auth_changed),
+                claude,
+            } => (generation, set, notices, route_guards, auth_changed, claude),
         };
-        for notice in notices {
-            self.emitter.emit(EventKind::Notice { notice });
+        self.emit_plugin_notices(generation, notices);
+        let pending = claude.needs_restart();
+        if pending {
+            let restart = self.can_restart_for_plugins();
+            if (claude.managed || restart) && !self.reap_managed_stdio().await {
+                return Err(super::env::managed_stdio_exit_error().into());
+            }
+            if restart {
+                return Err(CallError::Reopen);
+            }
+            if claude.refuse_busy {
+                return Err(ServiceError::conflict(MCP_RESTART).into());
+            }
+            if claude.plugin_mcp || claude.exclusions {
+                self.defer_plugins(generation);
+            }
+            if claude.managed {
+                self.emit_plugin_notices(generation, [super::plugins::notice(
+                    Severity::Info,
+                    "managed_mcp_selection_pending",
+                    "This Claude session can continue with access to revoked managed MCP servers removed. \
+                     Your new managed MCP selection takes effect when this session restarts.",
+                )]);
+            }
         }
+        let Some(set) = set else {
+            return Ok(());
+        };
         let fingerprint = set.fingerprint.clone();
         let roots = set.roots.len();
         let handle = Arc::clone(&self.live.handle);
@@ -5017,50 +5046,66 @@ impl Actor {
         };
         match applied {
             Ok(()) => {
-                if let Some(admitted) = &mut self.admitted {
-                    admitted.replace_mcp_routes(route_guards);
-                }
-                super::plugins::mark_applied(&self.live, generation, Some(fingerprint));
                 self.live
                     .plugins
                     .loads_plugins
                     .store(roots > 0, Ordering::Release);
-                self.emitter.emit(EventKind::Notice {
-                    notice: super::plugins::applied_notice(roots),
-                });
-                self.announce_plugins();
+                if pending {
+                    *self.live.plugins.fingerprint.lock() = Some(fingerprint);
+                } else {
+                    if let Some(admitted) = &mut self.admitted {
+                        admitted.replace_mcp_routes(route_guards);
+                    }
+                    super::plugins::mark_applied(&self.live, generation, Some(fingerprint));
+                    self.emit_plugin_notices(generation, [super::plugins::applied_notice(roots)]);
+                    self.announce_plugins();
+                }
                 Ok(())
             }
             Err(HarnessError::Closed) => Err(CallError::Gone),
             Err(HarnessError::Unsupported(_)) => {
                 // Restart + resume with the new set, if that loses nothing.
                 if self.can_restart_for_plugins() {
+                    let is_claude = self.live.row.lock().harness.kind == HarnessKind::Claude;
+                    if is_claude && !self.reap_managed_stdio().await {
+                        return Err(super::env::managed_stdio_exit_error().into());
+                    }
                     Err(CallError::Reopen)
                 } else {
-                    self.emitter.emit(EventKind::Notice {
-                        notice: Notice {
-                            severity: Severity::Warning,
-                            code: "plugins_deferred".into(),
-                            message: "the plugin selection needs a restart of the agent, which is busy with background work; it applies when the session next restarts".into(),
-                            limit: None,
-                            compaction: None,
-                        },
-                    });
+                    self.defer_plugins(generation);
                     Ok(())
                 }
             }
             Err(e) => {
                 tracing::warn!(session = %self.id, error = %e, "switching plugins failed");
-                self.emitter.emit(EventKind::Notice {
-                    notice: Notice {
-                        severity: Severity::Warning,
-                        code: "plugins_failed".into(),
-                        message: format!("the plugin selection could not be applied: {e}"),
-                        limit: None,
-                        compaction: None,
-                    },
-                });
+                self.emit_plugin_notices(
+                    generation,
+                    [super::plugins::notice(
+                        Severity::Warning,
+                        "plugins_failed",
+                        format!("the plugin selection could not be applied: {e}"),
+                    )],
+                );
                 Ok(())
+            }
+        }
+    }
+
+    fn defer_plugins(&mut self, generation: u64) {
+        self.emit_plugin_notices(generation, [super::plugins::notice(
+            Severity::Warning,
+            "plugins_deferred",
+            "the plugin selection needs a restart of the agent, which is busy with background work; it applies when the session next restarts",
+        )]);
+    }
+
+    fn emit_plugin_notices(&mut self, generation: u64, notices: impl IntoIterator<Item = Notice>) {
+        if self.plugin_notices.0 != generation {
+            self.plugin_notices = (generation, HashSet::new());
+        }
+        for notice in notices {
+            if self.plugin_notices.1.insert(notice.message.clone()) {
+                self.emitter.emit(EventKind::Notice { notice });
             }
         }
     }

@@ -507,6 +507,13 @@ Claude and ACP sessions read the image bytes that Fleet checked.
 A Codex session gets an image by file path, so an image that is swapped after the check can be read.
 When a pending plugin, model, or effort change requires a restart, Fleet parks and resumes the idle session before sending. A send that matched `idle` keeps that match across the park it starts.
 
+A Claude managed MCP selection can stay pending until the session restarts.
+If a send can continue while the selection is pending, Fleet reports
+`managed_mcp_selection_pending` once for that selection. Revoked managed MCP
+routes stay unavailable.
+
+For a Claude session, Fleet restarts the session before a send when a pending change needs a restart and the restart is safe. Fleet applies the new MCP configuration at that restart. If the restart is blocked, Fleet defers the change and keeps the running configuration. Fleet reports one deferral notice for each change. Two changes are not deferred. Fleet refuses the send if the change removes a plugin MCP server that the running process still keeps. Fleet refuses the send if the change alters the HTTP launch configuration of a plugin MCP server that the process keeps. Fleet also refuses a send in two other cases. It cannot read the managed MCP selection. Or it cannot confirm that it stopped a removed server that holds a credential. A repeated save of an identical selection changes nothing and keeps the running configuration.
+
 If a fork holds the source, an interactive person's send can reserve the next
 send. A priority conflict exits `1` without sending anything. In text, stderr
 names the holder and says when to retry in milliseconds. With `--json`, stderr
@@ -1444,9 +1451,10 @@ fleet session deny <ses> <req>                       # keep planning, send nothi
   reports them once it has started.
 - `fleet session plugins <ses> [--enable P] [--disable P] [--enable-skill P:S]
   [--disable-skill P:S] [--enable-mcp NAME] [--disable-mcp NAME]
-  [--none | --only P1,P2]` shows (no flags) or changes the selection. A change
-  applies at the next turn and never interrupts a running one. Human and JSON
-  output include enabled managed MCP servers and whether the session is pending.
+  [--none | --only P1,P2]` shows (no flags) or changes the selection. Fleet checks
+  for selection changes at the next turn boundary. A Claude managed MCP selection
+  can stay pending until the session restarts. Human and JSON output show the
+  enabled managed MCP servers and whether the selection is pending.
 - `fleet session new --mcp-server NAME` repeats to override the project's
   managed MCP defaults for that session; without it, the project defaults apply.
 
@@ -1704,7 +1712,8 @@ short version:
 
 - `fleet plugin add <dir-or-git-url>` / `fleet plugin add-marketplace <src> [--preview | --only NAME]`
   put plugins in the catalog; `fleet project plugins <p> --enable X` makes them a
-  project default; `fleet session plugins` is per session; changes apply next turn.
+  project default.
+  `fleet session plugins` changes the selection for one session. Fleet checks for changes at the next turn boundary. For a Claude session, a change that needs a blocked restart stays pending with one `plugins_deferred` notice, and the running configuration stays. The send section lists the few cases where Fleet refuses the send.
   Both plugin-selection commands accept repeatable `--enable-mcp NAME` and
   `--disable-mcp NAME` flags for managed servers. Plugin-only `--none` and
   `--only` replacements keep the managed-server selection.

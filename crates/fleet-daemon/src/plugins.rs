@@ -29,6 +29,7 @@
 mod builtin;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::hash::{BuildHasher as _, RandomState};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -2220,9 +2221,41 @@ fn mcp_spec(
     }
 }
 
+pub(crate) type ClaudeMcpIdentity = BTreeMap<CompactString, (bool, u64)>;
+
+pub(crate) fn claude_mcp_identity(servers: &[McpServerSpec]) -> ClaudeMcpIdentity {
+    static KEY: std::sync::OnceLock<RandomState> = std::sync::OnceLock::new();
+    let key = KEY.get_or_init(RandomState::new);
+    let mut identity = BTreeMap::new();
+    for server in servers {
+        if server.name.as_str() == fleet_harness::tools::FLEET_MCP_SERVER_NAME {
+            continue;
+        }
+        identity
+            .entry(server.name.clone())
+            .or_insert_with(|| match &server.transport {
+                SpecTransport::Stdio { command, args, env } => {
+                    let env = env
+                        .iter()
+                        .map(|(name, value)| (name, value))
+                        .collect::<BTreeMap<_, _>>();
+                    (false, key.hash_one((command, args, env)))
+                }
+                SpecTransport::Http { url, headers } => {
+                    let headers = headers
+                        .iter()
+                        .map(|(name, value)| (name, value))
+                        .collect::<BTreeMap<_, _>>();
+                    (true, key.hash_one((url, headers)))
+                }
+            });
+    }
+    identity
+}
+
 /// Identity of a materialized selection: harness shape, the roots, and the
-/// MCP servers by name and non-secret shape (command line or URL without
-/// query; never env values or headers).
+/// MCP servers by name and shape. For linked roots, the full HTTP configuration
+/// contributes a process-keyed hash instead of the URL or header values.
 fn fingerprint<'a>(
     target: Target,
     roots: impl Iterator<Item = (&'a str, RootId)>,
@@ -2235,6 +2268,14 @@ fn fingerprint<'a>(
         hasher.update(name.as_bytes());
         hasher.update([0]);
         hasher.update(id.as_bytes());
+    }
+    if target.links {
+        for (name, (http, digest)) in claude_mcp_identity(mcp) {
+            hasher.update(name.as_bytes());
+            hasher.update([0, u8::from(http)]);
+            hasher.update(digest.to_le_bytes());
+        }
+        return HEXLOWER.encode(&hasher.finalize());
     }
     let mut keyed: BTreeMap<&str, String> = BTreeMap::new();
     for server in mcp {
@@ -2403,7 +2444,7 @@ mod tests {
     }
 
     #[test]
-    fn fingerprints_ignore_secrets_but_see_commands() {
+    fn linked_fingerprints_include_stdio_values_and_commands() {
         let target = Target::for_kind(HarnessKind::Claude);
         let id = fleet_plugins::PluginRef::for_files(&fleet_plugins::FileMap::new()).id();
         let spec = |token: &str, command: &str| McpServerSpec {
@@ -2417,7 +2458,7 @@ mod tests {
         let f = |s: &McpServerSpec| {
             fingerprint(target, [("p", id)].into_iter(), std::slice::from_ref(s))
         };
-        assert_eq!(f(&spec("one", "run")), f(&spec("two", "run")));
+        assert_ne!(f(&spec("one", "run")), f(&spec("two", "run")));
         assert_ne!(f(&spec("one", "run")), f(&spec("one", "other")));
         assert_ne!(
             fingerprint(target, [("p", id)].into_iter(), &[]),

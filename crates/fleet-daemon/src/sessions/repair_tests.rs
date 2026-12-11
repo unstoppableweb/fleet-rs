@@ -22,7 +22,7 @@ use tokio::sync::oneshot;
 const WAIT: Duration = Duration::from_secs(10);
 
 #[tokio::test]
-async fn managed_reap_failure_blocks_auth_switch_and_close_retry() {
+async fn managed_reap_failure_blocks_send_auth_switch_and_close_retry() {
     use crate::ctx::OpenOrigin;
     use crate::mcp_servers::stdio::StdioAdmission;
     use crate::sessions::admission::Wait;
@@ -42,7 +42,7 @@ async fn managed_reap_failure_blocks_auth_switch_and_close_retry() {
             "The managed stdio MCP server did not confirm exit."
         );
     };
-    for switch in [true, false] {
+    for (switch, send) in [(true, false), (false, false), (false, true)] {
         let id = SessionId::new();
         let caller = CancellationToken::new();
         let wait = Wait::Until(Instant::now() + WAIT);
@@ -52,6 +52,7 @@ async fn managed_reap_failure_blocks_auth_switch_and_close_retry() {
             .unwrap();
         let cancel = CancellationToken::new();
         let revoked = cancel.clone();
+        let cancel_for_send = cancel.clone();
         let (release, reap) = oneshot::channel();
         let (entered, reaping) = oneshot::channel();
         let worker = tokio::spawn(async move {
@@ -69,6 +70,11 @@ async fn managed_reap_failure_blocks_auth_switch_and_close_retry() {
                     id,
                     root: id,
                     native: NativeRef::default(),
+                    harness: HarnessRef::new(if send {
+                        HarnessKind::Claude
+                    } else {
+                        HarnessKind::Fake
+                    }),
                     ..source.clone()
                 },
                 is_new: true,
@@ -96,6 +102,29 @@ async fn managed_reap_failure_blocks_auth_switch_and_close_retry() {
         )
         .await
         .unwrap();
+        if send {
+            opened.live.plugins.desired.store(1, Ordering::Release);
+            opened.live.background.store(true, Ordering::Release);
+            cancel_for_send.cancel();
+            let kernel = Arc::clone(&rig.kernel);
+            let request = tokio::spawn(async move {
+                kernel
+                    .sessions
+                    .send_turn(
+                        &RequestCtx::internal(),
+                        id,
+                        TurnInput::text("must not dispatch"),
+                    )
+                    .await
+            });
+            timeout(WAIT, reaping).await.unwrap().unwrap();
+            release.send(false).unwrap();
+            expect_unconfirmed(timeout(WAIT, request).await.unwrap().unwrap().map(|_| ()));
+            let row = env.load(id).await.unwrap();
+            assert_eq!(row.state, SessionState::Idle);
+            assert!(row.last_turn.is_none());
+            continue;
+        }
         let old_endpoint = switch.then(fleet_core::EndpointId::new);
         let mut row = env.load(id).await.unwrap();
         row.endpoint = old_endpoint;

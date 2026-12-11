@@ -85,14 +85,15 @@ the managed MCP servers are kept. `P:S` names a skill, command or agent of plugi
 creation, independently of `--plugin`.
 
 - A project default only affects **new** sessions; existing sessions are untouched.
-- A session change is stored at once and applied **at the next turn**; a running turn is
-  never interrupted. `fleet session plugins` shows `pending: applies at the next turn`
-  until the harness has caught up. The composer's command list
-  (`fleet session commands <ses>`) follows the stored selection immediately and
-  overlays only plugins that the harness can load.
+- Fleet saves session changes immediately and checks them at the next turn
+  boundary. `fleet session plugins` shows whether the change is pending.
+  A Claude managed MCP selection can stay pending until restart. If a send
+  can continue, Fleet reports `managed_mcp_selection_pending` once for that
+  selection. Revoked managed MCP routes stay unavailable. The composer's
+  command list (`fleet session commands <ses>`) follows the stored selection
+  immediately and includes only plugins the harness can load.
 - Disabling a skill does not disable separately selected skills nested under it.
-- Some harness/plugin combinations restart the agent process (and resume it) to apply a
-  change; a busy session keeps its old plugins and says so in a notice.
+- For a Claude session, Fleet restarts the session before a send when a pending change needs a restart and the restart is safe. Fleet applies the new MCP configuration at that restart. If the restart is blocked, Fleet defers the change and keeps the running configuration. Fleet reports one deferral notice for each change. Two changes are not deferred. Fleet refuses the send if the change removes a plugin MCP server that the running process still keeps. Fleet refuses the send if the change alters the HTTP launch configuration of a plugin MCP server that the process keeps. Fleet also refuses a send in two other cases. It cannot read the managed MCP selection. Or it cannot confirm that it stopped a removed server that holds a credential. A repeated save of an identical selection changes nothing and keeps the running configuration.
 
 ## The account proxy (`fleet proxy`)
 
