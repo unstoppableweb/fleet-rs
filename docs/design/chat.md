@@ -10,11 +10,12 @@ Back to [DESIGN.md](../../DESIGN.md). Look reference: Canopy's clean chat
 
 ## The session page
 
-The tab body of a session is not a facts page. Top to bottom: the **header
-block**, the transcript, the approval card and notices, the composer. The
+The fixed header sits above the transcript. Below the transcript, session
+banners, scheduled messages and notices share a scroll area capped at 144 px.
+Taller stacks scroll inside that area. The approval card and background work
+drawer sit below it when present, with the composer at the bottom. The
 header block is the page header (status glyph, title, state, the details
-toggle and the `…` menu), the details when open, banners (a failed action or
-session, a lost connection) and the **Subagents** summary row (opens to a list
+toggle and the `…` menu), the details when open and the **Subagents** summary row (opens to a list
 of children; clicking one navigates). It ends in one full-width `line_base`
 hairline, 8px under its last row, whether Subagents is open, closed or absent:
 the line is what parts the fixed header from the scrolling history. The old
@@ -24,9 +25,10 @@ the transcript list scrolls the full pane width.
 
 ### Scheduled messages
 
-Above the notices, one `Neutral` `Notice` per message scheduled for this
-session that is still to be sent (`pending` or being sent), soonest first: the
-title is **Sends at** and the due time in local time with its offset, the body
+In the scroll area, each scheduled message that is pending or being sent has
+one `Neutral` `Notice`. Scheduled messages appear in due-time order, soonest
+first, above the other notices. The title is **Sends at** and the due time in
+local time with its offset, the body
 the message's first line (cut at 120 characters, an ellipsis when there is
 more), and `trailing` holds **Edit** and **Cancel** (`Secondary`, compact).
 **Edit** opens the edit dialog (a time field: a local `HH:MM`, an RFC 3339
@@ -45,8 +47,8 @@ starts `After a usage limit ·`.
 ## Background work drawer
 
 While the agent has background work (shell jobs, background subagents) or a
-delegate is working, a **work drawer** sits between the transcript and the
-composer (`ui/work_drawer.rs`, built in `SessionView::background`). Closed it is
+delegate is working, a **work drawer** sits below the banner scroll area and
+above the composer (`ui/work_drawer.rs`, built in `SessionView::background`). Closed it is
 one 36px line: the `Waiting` glyph (`NeedsYou` when a delegate waits on a
 decision), "3 running in the background" (plus "· 1 needs input"), and a
 disclosure chevron; clicking anywhere on it opens the list above it. The list is

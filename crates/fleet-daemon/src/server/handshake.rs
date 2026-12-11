@@ -363,7 +363,7 @@ mod tests {
             caller_of(PeerClass::InProcess, None, ClientKind::McpHttp, served(&[])),
             UNVERIFIED_OTHER
         );
-        // A `fleet mcp --http` bridge the person started serves anyone with
+        // A `fleet serve mcp --http` bridge the person started serves anyone with
         // its bearer file.
         assert_eq!(
             caller_of(PeerClass::Outside, None, ClientKind::McpHttp, served(&[])),

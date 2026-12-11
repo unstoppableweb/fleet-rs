@@ -218,6 +218,9 @@ impl From<HarnessError> for CallError {
         match e {
             HarnessError::Closed => Self::Gone,
             HarnessError::Busy => Self::Busy(ServiceError::from(HarnessError::Busy)),
+            HarnessError::NotDispatched(ref cause) if matches!(**cause, HarnessError::Busy) => {
+                Self::Busy(e.into())
+            }
             other => Self::Rejected(other.into()),
         }
     }
@@ -4732,6 +4735,7 @@ impl Actor {
             };
             let pending = matches!(&self.pending_turn, Some((t, _)) if *t == turn);
             let held = self.held_start.is_some();
+            let held_acp = held && self.live.row.lock().harness.kind == HarnessKind::Acp;
             let outcome = match error {
                 HarnessError::Busy
                 | HarnessError::Unsupported(_)
@@ -4741,10 +4745,11 @@ impl Actor {
                 | HarnessError::Unavailable(_)
                 | HarnessError::LaunchCancelled
                 | HarnessError::AuthorityChanged => StartOutcome::Refused,
-                _ if held => StartOutcome::Refused,
+                _ if held && !held_acp => StartOutcome::Refused,
                 _ => StartOutcome::Ambiguous,
             };
-            let uncharged_unknown = !held
+            let held_unknown = held_acp && outcome == StartOutcome::Ambiguous;
+            let uncharged_unknown = (!held || held_unknown)
                 && pending
                 && owner.map_or(!delegated, |owner| owner.key.reservation.is_none())
                 && matches!(dispatch, Dispatch::Turn { .. })
@@ -4757,8 +4762,13 @@ impl Actor {
             } else {
                 broker_delivery::DispatchVerdict::Unknown
             };
+            if held_unknown {
+                self.held_input_notice(turn, "delivery_unknown", "The previous turn's delivery is unknown. It will not be sent again automatically.").await;
+                self.flush_items().await;
+                self.held_start.take();
+            }
             self.record_owned_dispatch(turn, verdict).await?;
-            if uncharged_unknown {
+            if uncharged_unknown || held_unknown {
                 self.emitter.emit(EventKind::Notice {
                     notice: Notice {
                         severity: Severity::Warning,
@@ -4768,7 +4778,9 @@ impl Actor {
                         compaction: None,
                     },
                 });
-                self.restore_failed_start();
+                if uncharged_unknown {
+                    self.restore_failed_start();
+                }
                 return Err(StartFailed {
                     error: error.into(),
                     outcome,
@@ -4881,7 +4893,7 @@ impl Actor {
             }
             return Err(StartFailed {
                 error: if matches!(error, HarnessError::AuthorityChanged) {
-                    CallError::Rejected(authority_unsettled())
+                    CallError::Rejected(authority_unsettled().not_sent())
                 } else {
                     error.into()
                 },
@@ -12245,6 +12257,14 @@ fn handoff_unreadable() -> ServiceError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn not_dispatched_busy_remains_retryable_and_unsent() {
+        let refusal = CallError::from(HarnessError::Busy.not_dispatched());
+        assert!(matches!(refusal, CallError::Busy(error) if error.not_sent));
+        let timeout = CallError::from(HarnessError::Timeout("unconfirmed enqueue"));
+        assert!(matches!(timeout, CallError::Rejected(error) if !error.not_sent));
+    }
 
     /// `input` as the broker sends it with a held report in front.
     fn behind_a_report(input: TurnInput) -> TurnInput {

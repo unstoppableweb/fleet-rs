@@ -10,6 +10,7 @@ use agent_client_protocol::{
     Error, JsonRpcNotification, RawJsonRpcId, RawJsonRpcMessage, RawJsonRpcNotification,
     RawJsonRpcParams, RawJsonRpcResponse, TransportFrame,
 };
+use fleet_harness::HarnessError;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -378,6 +379,17 @@ struct Provisional {
     replies: Option<Vec<PreparedReply>>,
 }
 
+impl Live {
+    fn route(&mut self, session: &str, token: u64) -> Option<&mut RouteAdmission> {
+        if self.sealed || self.lost {
+            return None;
+        }
+        self.routes.get_mut(session).filter(|route| {
+            route.token == token && route.attached && !route.state.is_strictly_sealed()
+        })
+    }
+}
+
 pub(crate) struct Claims {
     live: Mutex<Live>,
     placement_changed: Notify,
@@ -729,13 +741,28 @@ impl Claims {
         token: u64,
         run: impl FnOnce() -> T,
     ) -> Option<T> {
-        let live = self.live.lock();
-        (!live.sealed
-            && !live.lost
-            && live.routes.get(session).is_some_and(|route| {
-                route.token == token && route.attached && !route.state.is_strictly_sealed()
-            }))
-        .then(run)
+        self.live.lock().route(session, token).map(|_| run())
+    }
+
+    pub(crate) fn commit_prompt(
+        &self,
+        id: &RawJsonRpcId,
+        session: &str,
+        token: u64,
+        run: impl FnOnce() -> Result<(), HarnessError>,
+    ) -> Result<(), HarnessError> {
+        let mut live = self.live.lock();
+        if !live.outbound_requests.get(id).is_some_and(|request| {
+            request.state == OutboundState::Queued && request.route == Some(token)
+        }) {
+            return Err(HarnessError::Closed);
+        }
+        let route = live.route(session, token).ok_or(HarnessError::Closed)?;
+        run()?;
+        if route.state == RouteState::Interrupted {
+            route.state = RouteState::Open;
+        }
+        Ok(())
     }
 
     pub(crate) fn open_route(&self, session: &str, token: u64) {

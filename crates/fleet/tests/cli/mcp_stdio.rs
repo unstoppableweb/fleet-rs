@@ -1,4 +1,4 @@
-//! The real stdio transport: `fleet mcp` as a child process
+//! The real stdio transport: `fleet serve mcp` as a child process
 //! speaking newline-delimited JSON-RPC over its pipes, against a real `fleetd`.
 
 #![expect(
@@ -349,7 +349,7 @@ async fn agy_startup_effort_refusal_reaches_cli_and_mcp() {
 
     let mcp = Fleet::new();
     let mcp_log = effort_test_agent(&mcp);
-    let mut child = Command::from(mcp.cmd(&["mcp"]))
+    let mut child = Command::from(mcp.cmd(&["serve", "mcp"]))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .kill_on_drop(true)
@@ -402,7 +402,7 @@ async fn agy_startup_effort_refusal_reaches_cli_and_mcp() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_stdio_server_speaks_mcp_over_pipes() {
     let fleet = Fleet::new();
-    let mut child = Command::from(fleet.cmd(&["mcp"]))
+    let mut child = Command::from(fleet.cmd(&["serve", "mcp"]))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
@@ -495,7 +495,7 @@ async fn next_response(
 async fn a_panicking_stdio_test_reaps_its_server_without_runtime_assistance() {
     use futures::FutureExt as _;
     let fleet = Fleet::new();
-    let mut child = Command::from(fleet.cmd(&["mcp"]))
+    let mut child = Command::from(fleet.cmd(&["serve", "mcp"]))
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

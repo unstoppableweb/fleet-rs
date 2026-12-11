@@ -16,7 +16,7 @@ coding agents (Claude Code, Codex, ACP agents) across many git worktrees. The
 `fleet` command, the desktop app and the MCP server are all thin clients of that
 one daemon, so anything you start from the CLI shows up in the app and the other
 way round. If you are an agent that wants tools instead of a shell, use the
-`fleet-mcp` skill (`fleet mcp`).
+`fleet-mcp` skill (`fleet serve mcp`).
 
 ## Built-in fleet skills
 
@@ -325,7 +325,7 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
   fleetd sees your connection (`connected as:`).
 - **Autonomy (reach).** An agent session, or a caller fleetd cannot verify, is held to its
   floor: the least permission mode its process tree is sure to have. The person (their own
-  terminal, the app, a `fleet mcp` they run) is unlimited. An agent may `fleet session send`
+  terminal, the app, or `fleet serve mcp` they run) is unlimited. An agent may `fleet session send`
   or `steer` to, `fleet session schedule` a send for, or change with `fleet session set`
   (settings, `--endpoint`) or `fleet session plugins` another session only if that session
   runs with no more autonomy than the agent (`plan` < `ask` < `accept-edits` <
@@ -457,7 +457,7 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
 | Canopy turn-signal preference | `fleet canopy telemetry [show|on|off] [--json]` |
 | Canopy per-turn metadata ingest preference | `fleet canopy ingest [show|on|off] [--json]` |
 | Import from Canopy | `fleet import canopy` (plan), then `--all` or `--skills --mcp` ... |
-| Serve MCP | `fleet mcp` (stdio), `fleet mcp --http` |
+| Serve MCP | `fleet serve mcp` (stdio), `fleet serve mcp --http` |
 
 ## Conditional sends and steering
 
@@ -896,6 +896,13 @@ fleet session new --harness claude --worktree app/fix-x \
   ready. A parked session started by `--cwd` refuses to resume once a later task reused or
   recreated its checkout: start a new session there instead.
   `--speed normal|fast|ultrafast` selects Codex inference speed (default normal).
+  In a Unix Codex session, use `apply_patch "$patch"`.
+  When the shell relies on PATH inheritance, `inherit = "none"` or a PATH filter can leave `apply_patch` unavailable.
+  A login profile that replaces PATH can also hide the command.
+  If `apply_patch` is unavailable, run `"/absolute/path/to/selected/codex" --codex-run-as-apply-patch "$patch"`.
+  Replace the example path with the absolute path of the Codex executable Fleet selected for the session.
+  An npm-installed Codex launcher requires `node` on the session shell's PATH.
+  If that PATH omits `node`, use the absolute path of the native Codex executable when available.
   `--model`, `--effort` default to the harness's own; `fleet harnesses` lists valid values.
   With `--harness acp --agent antigravity`, standalone creation accepts `--effort`
   for the built-in preset before Fleet learns the route's model levels.
@@ -930,6 +937,13 @@ Fleet sends a held message when its turn can start. If the turn cannot start,
 Fleet posts a notice.
 If Fleet refuses the oldest held message, it refuses all messages held behind it
 and posts one notice for each message. To send a refused message, send it again.
+
+The `delivery_unknown` notice means Fleet cannot confirm whether it sent the held message. A resend requires a new request.
+If Fleet reports `delivery_unknown` for the oldest held message, it removes the later held messages and posts a `held_turn_not_sent` notice for each one.
+A held receipt confirms only that Fleet accepted the message for a later send,
+and `fleet session transcript <ses>` shows a `delivery_unknown` notice if Fleet
+later records that outcome.
+
 A key, `--attach`, `--if-state`, `--if-busy reject`, non-text input, a deadline,
 an agent caller, or MCP prevents holding.
 
@@ -1747,7 +1761,7 @@ short version:
 ## Managed MCP servers
 
 `fleet mcp-server` manages the daemon's first-class server catalog. It is
-separate from `fleet mcp`, which serves fleet's own tools, and from the plugin
+separate from `fleet serve mcp`, which serves fleet's own tools, and from the plugin
 catalog. Every command accepts `--json`.
 
 Use `list` to see managed entries plus plugin-declared MCP servers. Managed
@@ -1979,9 +1993,9 @@ Remote Control needs a valid Canopy sign-in and access to the OS keychain for it
 
 ## MCP and benchmarks
 
-- `fleet mcp` serves fleet's tools over stdio (the host starts it); `fleet mcp --http`
-  serves loopback HTTP and prints the URL and a bearer-token file path. Registration
-  snippets: `fleet mcp --help`. Tool details: the `fleet-mcp` skill.
+- `fleet serve mcp` serves fleet's tools over stdio. The host starts it.
+  `fleet serve mcp --http` serves loopback HTTP and prints the URL and bearer-token file path.
+  Run `fleet serve mcp --help` for registration examples. See the `fleet-mcp` skill for tool details.
 - `fleet bench sessions`, `fleet bench subscribers`, `fleet bench delegation`,
   `fleet bench worktrees`, `fleet bench idle` and `fleet bench procs` are maintainer
   scale benchmarks. They start a private daemon in a temporary data root and generate

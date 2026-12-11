@@ -160,9 +160,11 @@ pub(crate) enum Command {
         #[command(subcommand)]
         command: Option<HarnessesCommand>,
     },
-    /// Serve the fleet tools as an MCP server (stdio, or HTTP with --http).
-    #[command(after_long_help = MCP_HELP)]
-    Mcp(McpArgs),
+    /// Start a fleet server.
+    Serve {
+        #[command(subcommand)]
+        command: ServeCommand,
+    },
     /// Scale benchmarks: drive a real `fleetd` (in a temporary data root)
     /// with the fake harness and report latency, throughput and resource use
     /// against the SLO targets in docs/ARCHITECTURE.md section 12.
@@ -2368,27 +2370,34 @@ pub(crate) struct WatchArgs {
     pub(crate) deltas: bool,
 }
 
-/// How to register `fleet mcp` with MCP hosts (shown by `fleet mcp --help`).
+#[derive(Debug, Subcommand)]
+pub(crate) enum ServeCommand {
+    /// Serve the fleet tools as an MCP server (stdio, or HTTP with --http).
+    #[command(after_long_help = MCP_HELP)]
+    Mcp(McpArgs),
+}
+
+/// How to register `fleet serve mcp` with MCP hosts (shown by `fleet serve mcp --help`).
 const MCP_HELP: &str = "\
 REGISTERING WITH AN MCP HOST
 
-stdio (the host starts `fleet mcp` itself; the daemon is started on demand):
+stdio (the host starts `fleet serve mcp`; the daemon starts on demand):
 
-  Claude Code:     claude mcp add fleet -- fleet mcp
+  Claude Code:     claude mcp add fleet -- fleet serve mcp
   Claude Desktop:  claude_desktop_config.json
-                     { \"mcpServers\": { \"fleet\": { \"command\": \"fleet\", \"args\": [\"mcp\"] } } }
+                     { \"mcpServers\": { \"fleet\": { \"command\": \"fleet\", \"args\": [\"serve\", \"mcp\"] } } }
   Codex:           ~/.codex/config.toml
                      [mcp_servers.fleet]
                      command = \"fleet\"
-                     args = [\"mcp\"]
+                     args = [\"serve\", \"mcp\"]
 
-A non-default data root: add `--home DIR` before `mcp` in the args (or set
+A non-default data root: add `--home DIR` before `serve` in the args (or set
 FLEET_HOME in the host's server environment).
 
 HTTP (loopback only, bearer token). Either let the daemon serve it — set
 `[daemon.mcp_http] enabled = true` in $FLEET_HOME/config.toml; the URL is shown
 by `fleet status` and the token is $FLEET_HOME/run/mcp.token — or run it
-standalone with `fleet mcp --http`, which prints the URL and the token file:
+standalone with `fleet serve mcp --http`, which prints the URL and the token file:
 
   Claude Code:     claude mcp add --transport http fleet URL \\
                      --header \"Authorization: Bearer $(cat TOKEN_FILE)\"
