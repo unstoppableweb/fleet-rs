@@ -347,7 +347,7 @@ pub fn spawn<A: Authorizer + 'static>(
     options: ManagerOptions,
 ) -> (ManagerHandle, mpsc::Receiver<IncomingSession>) {
     let router = Arc::new(Mutex::new(ManagerState {
-        memory: MemoryBudget::new(options.total_memory),
+        memory: MemoryBudget::guarded(options.total_memory),
         handshake_timeout: options.handshake_timeout,
         ..ManagerState::default()
     }));
@@ -1027,10 +1027,10 @@ impl SecureSession {
         options: ManagerOptions,
         generation: u64,
     ) -> Result<(IncomingSession, Self), ChannelError> {
-        let memory = MemoryBudget::new(match established.purpose {
-            Purpose::Pair => options.pair_session_memory,
-            Purpose::Control => options.session_memory,
-        });
+        let memory = match established.purpose {
+            Purpose::Pair => MemoryBudget::new(options.pair_session_memory),
+            Purpose::Control => MemoryBudget::with_floor(options.session_memory),
+        };
         let manager_memory = Arc::clone(&lock(router).memory);
         // Unbounded in count: every queued message is charged to the budget.
         let (decoder, decode_rx) = mpsc::unbounded_channel();
