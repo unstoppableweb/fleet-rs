@@ -155,6 +155,9 @@ project   a repository fleet knows (it keeps its own bare mirror)
   `routed_catalogs` when endpoint routing is available. The unqualified model
   list is for native sign-in. Claude agents read no `CLAUDE.md` or project skills unless
   `fleet harnesses show claude` says so (see "What Claude agents read from your files").
+  In `fleet harnesses --json`, an ACP agent or endpoint route can include `select_options`.
+  Each option lists its choices and can include a default.
+  Fleet omits `select_options` when the list is empty.
   **Native Antigravity terms.** Section 6 of Google's
   [Antigravity terms](https://antigravity.google/terms) permits running
   unmodified `agy` through ACP. `agy` signs in directly; Fleet never handles

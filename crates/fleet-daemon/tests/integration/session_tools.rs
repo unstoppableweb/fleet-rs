@@ -56,6 +56,7 @@ type Seen = Arc<Mutex<Vec<(SessionId, Option<McpHttpRoute>, bool)>>>;
 struct AcpLike {
     inner: FakeDriver,
     seen: Seen,
+    select_catalog: Mutex<Vec<fleet_core::capabilities::SelectOptionInfo>>,
 }
 
 #[async_trait]
@@ -93,6 +94,14 @@ impl HarnessDriver for AcpLike {
         Some("alpha".into())
     }
 
+    fn select_options_for_route(
+        &self,
+        _agent: Option<&str>,
+        _endpoint: Option<fleet_core::EndpointId>,
+    ) -> Vec<fleet_core::capabilities::SelectOptionInfo> {
+        self.select_catalog.lock().clone()
+    }
+
     async fn open(
         &self,
         spec: SessionSpec,
@@ -121,12 +130,17 @@ struct Rig {
 }
 
 async fn rig() -> Rig {
+    rig_with_selects(Vec::new()).await
+}
+
+async fn rig_with_selects(selects: Vec<fleet_core::capabilities::SelectOptionInfo>) -> Rig {
     let home = TempDir::new().unwrap();
     let cwd = TempDir::new().unwrap();
     let seen = Seen::default();
     let drivers = DriverRegistry::new().with(Arc::new(AcpLike {
         inner: FakeDriver::default(),
         seen: Arc::clone(&seen),
+        select_catalog: Mutex::new(selects),
     }));
     let kernel = fleet_daemon::test_support::open(
         Paths::new(home.path()),
@@ -693,4 +707,28 @@ async fn list_harnesses_reports_drivers_agents_and_static_capabilities() {
     assert_eq!(agents, [("alpha", "Alpha Agent"), ("beta", "Beta Agent")]);
     assert!(fake.capabilities.mcp_http);
     assert!(fake.agents.iter().all(|a| a.capabilities.mcp_http));
+}
+
+#[tokio::test]
+async fn oversized_selects_do_not_break_list_harnesses() {
+    let selects = serde_json::from_value(json!([
+        {"id": "oversize", "name": "Oversize", "values": [{"id": "x".repeat(fleet_protocol::MAX_FRAME_LEN), "name": "Large"}]},
+        {"id": "small", "name": "Small", "values": [{"id": "ok", "name": "OK"}]}
+    ])).unwrap();
+    let rig = rig_with_selects(selects).await;
+    let body = rig
+        .kernel
+        .handle(&RequestCtx::internal(), RequestBody::ListHarnesses)
+        .await
+        .unwrap();
+    assert!(serde_json::to_vec(&body).unwrap().len() < fleet_protocol::MAX_FRAME_LEN);
+    let ResponseBody::Harnesses(harnesses) = body else {
+        panic!("expected harnesses")
+    };
+    let ids: Vec<_> = harnesses[0].agents[0]
+        .select_options
+        .iter()
+        .map(|option| option.id.as_str())
+        .collect();
+    assert_eq!(ids, ["small"]);
 }

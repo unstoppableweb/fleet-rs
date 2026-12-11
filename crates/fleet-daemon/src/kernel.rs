@@ -9,6 +9,7 @@ use std::fmt;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
+use fleet_core::capabilities::SelectOptionInfo;
 use fleet_core::event::TurnInput;
 use fleet_core::model::{HarnessKind, HarnessRef, WorktreeState};
 use fleet_core::plugins::PluginSelection;
@@ -436,6 +437,49 @@ fn bounded_text(text: &str) -> String {
         out.push(c);
     }
     out
+}
+
+fn harness_select_lists(
+    harnesses: &mut [HarnessInfo],
+) -> impl Iterator<Item = &mut Vec<SelectOptionInfo>> {
+    harnesses
+        .iter_mut()
+        .flat_map(|harness| &mut harness.agents)
+        .flat_map(|agent| {
+            std::iter::once(&mut agent.select_options).chain(
+                agent
+                    .routed_catalogs
+                    .iter_mut()
+                    .flat_map(|catalog| &mut catalog.routes)
+                    .map(|route| &mut route.select_options),
+            )
+        })
+}
+
+fn bound_harness_selects(harnesses: &mut [HarnessInfo]) {
+    use fleet_protocol::{Codec, Frame, MAX_FRAME_LEN};
+    const SELECT_BUDGET: usize = MAX_FRAME_LEN / 8;
+    let mut remaining = SELECT_BUDGET;
+    for selects in harness_select_lists(harnesses) {
+        let mut route_remaining = 128 * 1024;
+        selects.retain(|option| {
+            let cost = serde_json::to_vec(option).map_or(usize::MAX, |encoded| encoded.len() + 32);
+            if cost > route_remaining.min(remaining) {
+                return false;
+            }
+            route_remaining -= cost;
+            remaining -= cost;
+            true
+        });
+    }
+    if remaining != SELECT_BUDGET
+        && [Codec::Json, Codec::MessagePack].into_iter().any(|codec| {
+            Frame::encode_message(codec, &harnesses)
+                .map_or(true, |frame| frame.payload.len() >= MAX_FRAME_LEN - 128)
+        })
+    {
+        harness_select_lists(harnesses).for_each(Vec::clear);
+    }
 }
 
 impl Kernel {
@@ -1114,6 +1158,8 @@ impl Kernel {
                             let mut routes = Vec::with_capacity(ids.len());
                             for endpoint in ids {
                                 routes.push(RoutedCatalog {
+                                    select_options: driver
+                                        .select_options_for_route(Some(&agent.id), Some(endpoint)),
                                     endpoint,
                                     models: driver
                                         .models_for_route(Some(&agent.id), Some(endpoint))
@@ -1133,6 +1179,7 @@ impl Kernel {
                         let mut capabilities = driver.capabilities(Some(&agent.id));
                         capabilities.reasoning_effort |= agent.antigravity_preset.is_some();
                         HarnessAgentInfo {
+                            select_options: driver.select_options_for_route(Some(&agent.id), None),
                             capabilities,
                             models: driver.models(Some(&agent.id)).await,
                             effort_levels: effort_levels(driver.effort_levels(Some(&agent.id))),
@@ -1177,6 +1224,7 @@ impl Kernel {
             HarnessKind::Acp => 2,
             HarnessKind::Fake => 3,
         });
+        bound_harness_selects(&mut out);
         out
     }
 

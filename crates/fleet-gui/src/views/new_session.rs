@@ -873,6 +873,7 @@ mod route_contract {
                 vec![HarnessInfo {
                     kind: HarnessKind::Acp,
                     agents: vec![HarnessAgentInfo {
+                        select_options: Vec::new(),
                         unavailable_reason: None,
                         antigravity_preset: Some(fleet_core::endpoint::AntigravityPreset::Explicit),
                         id: "antigravity".into(),
@@ -886,6 +887,7 @@ mod route_contract {
                         routed_catalogs: Some(RoutedCatalogs {
                             default_endpoint,
                             routes: vec![RoutedCatalog {
+                                select_options: Vec::new(),
                                 endpoint,
                                 models: vec![ModelInfo::new("routed-only", "Routed")],
                                 reasoning_effort: false,
