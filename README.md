@@ -360,6 +360,7 @@ settings:
 |---|---|
 | `[claude]`, `[codex]` | `enabled`, `binary`, `extra_args`, `account_proxy` or `endpoint` |
 | `[acp]` | ACP presets, custom agents, the Node.js binary |
+| `[freehand]` | Absolute path to the FreeHand binary; `enabled = false` disables the preset |
 | `[[account_proxy]]` | CLIProxyAPI connections |
 | `[[endpoints]]` | other gateways (Anthropic or OpenAI wire APIs) |
 | `[daemon]` | concurrency budgets; `[daemon.mcp_http]` for the HTTP MCP server |

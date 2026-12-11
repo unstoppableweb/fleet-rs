@@ -7351,6 +7351,15 @@ restart, ordered idle-neighbor updates, all three staging caps at cutover,
 and one-session process isolation. Check visible recovery guidance, binding
 repair and that dispatch-block repair cannot clear the native fence.
 
+**FreeHand preset (`freehand`).** Set `[freehand].binary` to an absolute path
+to register FreeHand. Set `[freehand].enabled = false` to disable the built-in
+preset. Fleet checks for version `0.1.5+fleet.2` at startup. If the version
+differs, Fleet lists the preset as unavailable. Fleet sets `FREEHAND_HOME`
+to `$FLEET_HOME/acp/freehand`. On Unix, Fleet creates a missing directory with
+mode `0700`. FreeHand requires Full Access to create or reopen a session. Fleet
+uses Full Access when a create request omits the mode, subject to the caller's
+permission floor. Fleet-managed routing and keys are follow-up work.
+
 **Antigravity preset (`antigravity`).** The daemon registers the
 preset by default. An explicit `[acp].agents` list replaces the default list.
 Set `[antigravity] enabled = false` to disable the built-in preset, even if

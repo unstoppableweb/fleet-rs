@@ -12,7 +12,8 @@ use std::time::Duration;
 use fleet_core::endpoint::EndpointApi;
 use fleet_core::event::{EventKind, Notice};
 use fleet_core::model::{
-    HarnessKind, HarnessRef, ModelChoiceAttempt, ModelChoicePhase, NativeRef, Session, SessionState,
+    HarnessKind, HarnessRef, ModelChoiceAttempt, ModelChoicePhase, NativeRef, PermissionMode,
+    Session, SessionState,
 };
 use fleet_core::{Capabilities, OperationId, Timestamp};
 use fleet_harness::agent_build::reserved_var;
@@ -283,6 +284,11 @@ async fn open_session_inner(
     env.check_harness_launch(&session.harness, origin)
         .map_err(ServiceError::not_sent)?;
     if !is_new {
+        if session.reopen_mode() != PermissionMode::FullAccess
+            && caps.permission_modes == [PermissionMode::FullAccess]
+        {
+            return Err(ServiceError::invalid("This agent requires FullAccess").not_sent());
+        }
         env.require_managed_stdio_exit(session.id)
             .map_err(ServiceError::not_sent)?;
     }
