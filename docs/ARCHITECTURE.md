@@ -6648,15 +6648,19 @@ interrupts and ends the turn as `Interrupted` even if the agent never answers
 the prompt.
 Agents without the capability keep their text fallback.
 
-ACP agents can opt in to steering with a concurrent `session/prompt`
-(`steer_by_prompt`). Fleet accepts up to eight prompts per turn, including
-the original. The actor admits steers in inbox order and refuses them after
-it handles the final prompt reply. The latest submitted prompt supplies the
-outcome and cumulative usage, regardless of reply order. Steers do not split
-an open assistant message. The adapter consumes prompt echoes in send order.
+Fleet records whether the ACP peer advertises the JSON boolean `true`
+at `agentCapabilities._meta.fleet.steer` in its `initialize` result.
+Fleet refuses live ACP steering before reserving or sending a steer.
+The broker can queue messages for later delivery.
+
+Only tests send a marked `session/prompt` with `_meta.fleet.steer: true`
+and read its receipt. The tests cover acceptance, explicit refusal, and
+unknown delivery without replay. The legacy unmarked prompt overlap is
+also limited to tests.
+
 An accepted interrupt immediately revokes pending approvals and sends one
-`session/cancel`. The actor ends a steered turn as interrupted when the
-replies arrive or the cancel grace expires. On grace expiry, the session
+`session/cancel`. In the legacy prompt-overlap tests, the actor ends a steered turn as interrupted
+when the replies arrive or the cancel grace expires. On grace expiry, the session
 releases the turn slot. Late replies cannot end a newer turn.
 The prompt-bound driver test waits for the mock to register the first prompt
 before steering. The mock shares that prompt's cancellation token with later
@@ -8851,7 +8855,6 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   ACP checks authority and cancellation before adding a new turn prompt to the writer queue.
   A successful enqueue confirms that the writer queue accepted the prompt.
   A timeout alone leaves queue acceptance unknown.
-  For an ACP steer, the commit point is the handoff to the SDK's `send_request`. ACP checks authority before that handoff. The writer-queue check described above applies to new turn prompts.
   Writers never drop queued bytes. The residual:
   bytes queued before a lowering are still
   written when the writer is back-pressured (the agent does not read), so

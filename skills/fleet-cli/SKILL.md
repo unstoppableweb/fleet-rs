@@ -472,18 +472,18 @@ is invalid. A pending accepted turn counts as running even before its first even
 
 Steering is opt-in. Plain send still refuses an active turn (`Conflict`, exit 1).
 `fleet session steer <ses> <text|-> [--attach PATH] [--json]` injects guidance into
-that turn and reports `status: "steered"` when accepted. Claude, Codex and
-ACP agents with steering support it. The Antigravity preset's model guard
-refuses it: send the message again when the turn ends.
-ACP agents without steering return `Unsupported` (exit 5).
+that turn and reports `status: "steered"` when accepted. Claude and Codex support steering.
 For Antigravity ACP, a raw `/compact` prompt or steer is refused with
 `Unsupported` after earlier session, capability, attachment (when present),
 and compaction checks pass. A locally refused prompt sends nothing and does
 not apply a deferred permission-mode restart. The CLI returns exit 1 for this
 refusal. Earlier errors keep their existing exit codes, including exit 5 for
 unsupported steering.
-An ACP agent that steers by prompt sends another prompt within the same fleet turn. It accepts up to
-eight prompts per turn, including the original. Claude writes the message
+
+Fleet refuses live ACP steering even when the agent advertises support.
+A direct steer returns `Unsupported` (exit 5).
+
+Claude writes the message
 into its running CLI input: it folds into the next tool boundary or
 becomes the next turn if no boundary remains. Acceptance does not mean the model
 has consumed it yet.

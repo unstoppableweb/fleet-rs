@@ -1023,8 +1023,7 @@ struct PendingPrompt {
     held: Option<HeldSettings>,
     deadline: Instant,
     compact_deadline: Option<oneshot::Sender<Instant>>,
-    start: Cmd,
-    permit: mpsc::OwnedPermit<Inbound>,
+    start: Option<(Cmd, mpsc::OwnedPermit<Inbound>)>,
     refused: Arc<Refused>,
 }
 
@@ -1089,6 +1088,19 @@ impl CheckedPrompt {
             if Instant::now() >= pending.deadline {
                 return Err(HarnessError::Timeout("harness did not answer in time"));
             }
+            let claims = &shared.conn.permission_claims;
+            let session = &shared.acp_id.0;
+            let key = self.key;
+            let Some((start, permit)) = pending.start else {
+                #[cfg(test)]
+                return claims.commit_prompt(id, session, key.route, || {
+                    enqueue()?;
+                    published.send_replace(true);
+                    Ok(())
+                });
+                #[cfg(not(test))]
+                return Err(HarnessError::Unsupported("steer"));
+            };
             let mut options = shared.options.lock();
             let modes = pending.held.as_ref().map(|_| shared.modes.lock());
             if let (Some(held), Some(modes)) = (&pending.held, &modes)
@@ -1100,9 +1112,6 @@ impl CheckedPrompt {
             {
                 return Err(HarnessError::AuthorityChanged);
             }
-            let claims = &shared.conn.permission_claims;
-            let session = &shared.acp_id.0;
-            let key = self.key;
             shared.sink.enqueue_turn(pending.turn, || {
                 pending.refused.with_generation(|generation| {
                     claims.commit_prompt(id, session, key.route, || {
@@ -1116,13 +1125,13 @@ impl CheckedPrompt {
                         let accepted = pending.compact_deadline.as_ref().map(|_| Instant::now());
                         turns.activate(key.turn, pending.compacting);
                         *generation = Some(key.turn);
-                        if let Cmd::StartTurn { attribution, .. } = &pending.start {
+                        if let Cmd::StartTurn { attribution, .. } = &start {
                             options.applied_turn_model =
                                 attribution.0.clone().map(|model| (pending.turn, model));
                         }
                         shared.resume_forms();
                         published.send_replace(true);
-                        pending.permit.send(Inbound::Cmd(pending.start));
+                        permit.send(Inbound::Cmd(start));
                         if let Some((reply, accepted)) = pending.compact_deadline.zip(accepted) {
                             let _ = reply.send(accepted + shared.tuning.compact_timeout);
                         }
@@ -1166,7 +1175,9 @@ impl Shared {
         self.prompt_tickets
             .lock()
             .retain(|ticket| ticket.key != key);
-        self.turn_reserved.store(false, Ordering::Release);
+        if key.turn == key.sequence {
+            self.turn_reserved.store(false, Ordering::Release);
+        }
     }
 
     fn register_prompt(
@@ -1542,9 +1553,17 @@ impl Shared {
         prompt: Vec<acp::ContentBlock>,
         check: Option<CheckedPrompt>,
     ) -> Option<PreparedRequest<acp::PromptResponse, V1>> {
-        let request = self
-            .cx
-            .prepare_request(PromptRequest::new(self.acp_id.clone(), prompt));
+        let request = PromptRequest::new(self.acp_id.clone(), prompt);
+        #[cfg(test)]
+        let request = if check.is_some() && key.sequence != key.turn {
+            request.meta(serde_json::Map::from_iter([(
+                "fleet".into(),
+                serde_json::json!({"steer":true}),
+            )]))
+        } else {
+            request
+        };
+        let request = self.cx.prepare_request(request);
         if let Some(bridge) = &self.conn.publications {
             let ticket = bridge.track(request.raw_id(), key, check)?;
             let mut tickets = self.prompt_tickets.lock();
@@ -5401,8 +5420,7 @@ impl AcpSession {
                 held: input.meta.held_settings().cloned(),
                 deadline,
                 compact_deadline,
-                start,
-                permit,
+                start: Some((start, permit)),
                 refused: Arc::clone(&self.refused),
             };
             let receipt = PromptReceipt {
@@ -5442,6 +5460,104 @@ impl AcpSession {
             _ = tokio::time::timeout_at(deadline, accepted) => HarnessError::Timeout("harness did not answer in time"),
         };
         wait.settle(error).unwrap_or(Err(HarnessError::Closed))
+    }
+
+    #[cfg(test)]
+    async fn dispatch_steer(&self, input: TurnInput, turn: TurnId) -> Result<(), HarnessError> {
+        if !self.shared.caps.steer {
+            return Err(HarnessError::Unsupported("steer"));
+        }
+        let deadline = Instant::now() + HANDLE_CALL_BUDGET;
+        self.refuse_steer()?;
+        refuse_compact_prompt(&input)?;
+        let text = input
+            .content
+            .iter()
+            .map(|block| match block {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Option<String>>()
+            .filter(|text| !text.is_empty() && input.attachments.is_empty())
+            .ok_or(HarnessError::Unsupported("ACP steer requires text only"))?;
+        let shared = &self.shared;
+        let (wake, writer) = oneshot::channel();
+        let (reply, peer) = oneshot::channel();
+        let wait = {
+            let mut turns = shared.turns.lock();
+            shared.check_open().map_err(HarnessError::not_dispatched)?;
+            let active = turns
+                .active
+                .as_ref()
+                .filter(|_| turns.prompt.is_none())
+                .ok_or_else(|| HarnessError::Busy.not_dispatched())?;
+            let key = PromptKey {
+                route: shared.route_token.load(Ordering::Acquire),
+                turn: active.first_sequence,
+                sequence: turns.next_sequence,
+            };
+            turns.next_sequence += 1;
+            let weak = Arc::downgrade(shared);
+            let check = CheckedPrompt {
+                shared: Arc::new(move || weak.upgrade()),
+                key,
+            };
+            let bridge = shared
+                .conn
+                .publications
+                .as_ref()
+                .ok_or_else(|| HarnessError::Closed.not_dispatched())?;
+            let prepared = shared
+                .prepare_prompt(key, vec![text.as_str().into()], Some(check.clone()))
+                .ok_or_else(|| HarnessError::Busy.not_dispatched())?;
+            let id = prepared.raw_id().clone();
+            let published = shared.prompt_ack(Some(key));
+            if prepared
+                .on_receiving_result(move |result| async move {
+                    if published.is_some_and(|published| *published.borrow()) {
+                        let _ = reply.send(steer_receipt(&result));
+                    }
+                    Ok(())
+                })
+                .is_err()
+            {
+                bridge.take_checked(&id);
+                shared.discard_prompt(key);
+                return Err(HarnessError::Closed.not_dispatched());
+            }
+            let pending = PendingPrompt {
+                key,
+                turn,
+                epoch: None,
+                deadline,
+                compacting: false,
+                cancel: None,
+                held: None,
+                compact_deadline: None,
+                start: None,
+                refused: Arc::clone(&self.refused),
+            };
+            let verdict = PromptVerdict::default();
+            turns.prompt = Some((
+                pending,
+                PromptReceipt {
+                    verdict: Arc::clone(&verdict),
+                    wake,
+                },
+            ));
+            PromptWait {
+                check,
+                verdict,
+                hook: None,
+            }
+        };
+        let _ = tokio::time::timeout_at(deadline, writer).await;
+        wait.settle(HarnessError::Timeout("ACP steer writer"))
+            .unwrap_or_else(|| Err(HarnessError::Closed.not_dispatched()))?;
+        tokio::time::timeout_at(deadline, peer)
+            .await
+            .map_err(|_| HarnessError::Timeout("ACP steer receipt; delivery unknown"))?
+            .unwrap_or(Err(HarnessError::Closed))
     }
 }
 
@@ -5571,7 +5687,13 @@ impl HarnessSession for AcpSession {
         input: TurnInput,
         epoch: Option<AuthorityEpoch>,
     ) -> Result<(), HarnessError> {
-        if !self.shared.agent.steer_by_prompt {
+        if self.shared.caps.steer {
+            return Err(HarnessError::Unsupported("steer"));
+        }
+        if self.shared.agent.require_model {
+            self.refuse_steer()?;
+        }
+        if !self.shared.agent.legacy_steer() {
             return Err(HarnessError::Unsupported("steer"));
         }
         self.shared
@@ -6216,6 +6338,46 @@ fn prompt_transport_lost(result: &PromptResult) -> bool {
         agent_client_protocol::is_connection_terminated(error)
             || agent_client_protocol::is_incoming_transport_closed(error)
     })
+}
+
+#[cfg(test)]
+fn steer_receipt(result: &PromptResult) -> Result<(), HarnessError> {
+    match result {
+        Ok(response)
+            if response
+                .meta
+                .as_ref()
+                .and_then(|meta| meta.get("fleet"))
+                .is_some_and(|fleet| fleet["steerAccepted"] == true) =>
+        {
+            return Ok(());
+        }
+        Err(error)
+            if i32::from(error.code) == -32000
+                && let Some(fleet) = error
+                    .data
+                    .as_ref()
+                    .and_then(|data| data.pointer("/_meta/fleet"))
+                && fleet["steerRefused"] == true =>
+        {
+            let message = match fleet["reason"].as_str() {
+                Some("late") => {
+                    "The turn ended before the steer could enter another model request."
+                }
+                Some("not_started") => "The turn had not started when the steer arrived.",
+                Some("cancelled") => "The turn was cancelled.",
+                Some("full") => "The steer queue was full.",
+                _ => return Err(HarnessError::Protocol("ACP steer delivery unknown".into())),
+            };
+            return Err(HarnessError::Unavailable(message.into()));
+        }
+        _ => {}
+    }
+    if prompt_transport_lost(result) {
+        Err(HarnessError::Closed)
+    } else {
+        Err(HarnessError::Protocol("ACP steer delivery unknown".into()))
+    }
 }
 
 pub(crate) fn send_tracked_prompt(
@@ -7107,6 +7269,10 @@ impl Actor {
         epoch: Option<&AuthorityEpoch>,
         reply: oneshot::Sender<Result<(), HarnessError>>,
     ) {
+        if self.shared.caps.steer || !self.shared.agent.legacy_steer() {
+            let _ = reply.send(Err(HarnessError::Unsupported("steer")));
+            return;
+        }
         let turn = {
             let mut turns = self.shared.turns.lock();
             let sequence = turns.next_sequence;

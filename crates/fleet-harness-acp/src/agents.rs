@@ -477,6 +477,17 @@ impl AcpAgentConfig {
         self
     }
 
+    pub(crate) fn legacy_steer(&self) -> bool {
+        self.steer_by_prompt && {
+            #[cfg(any(test, feature = "test-support"))]
+            {
+                self.test_request_window.is_some()
+            }
+            #[cfg(not(any(test, feature = "test-support")))]
+            false
+        }
+    }
+
     #[cfg_attr(
         not(any(test, feature = "test-support")),
         expect(

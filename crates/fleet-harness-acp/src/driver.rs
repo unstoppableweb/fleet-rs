@@ -412,7 +412,7 @@ pub(crate) fn capabilities_for(
 ) -> Capabilities {
     Capabilities {
         interrupt: true,
-        steer_mid_turn: config.steer_by_prompt,
+        steer_mid_turn: !config.require_model && config.legacy_steer(),
         compact: config.compact_by_command,
         resume: learned.map_or(config.known.resume, AgentCaps::can_resume),
         fork: learned.is_some_and(|c| c.fork),

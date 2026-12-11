@@ -452,7 +452,11 @@ fn target() -> Value {
 /// `cancelled`, settles it as not taken.
 #[tokio::test(start_paused = true)]
 async fn only_the_agents_response_to_its_prompt_settles_an_input() {
-    run(async |peer| {
+    let mut agent =
+        AcpAgentConfig::new("synthetic-agent", "unused").with_test_request_window(16, 64 * 1024);
+    agent.steer_by_prompt = true;
+    let conn = Connection::in_memory_with_config(WAIT, agent);
+    let test = async |peer: &mut Peer| {
         let mut sent = Vec::new();
         for text in ["taken", "refused", "cancelled"] {
             let echo = fleet_core::ItemId::new();
@@ -525,8 +529,8 @@ async fn only_the_agents_response_to_its_prompt_settles_an_input() {
             ]
         );
         peer.queue_finish().await;
-    })
-    .await;
+    };
+    run_on(conn, PermissionMode::FullAccess, test).await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -1340,9 +1344,11 @@ async fn permission_stays_manual_when_the_prompt_was_not_admitted_to_the_writer(
 
 #[tokio::test(start_paused = true)]
 async fn acknowledged_prompt_cannot_authorize_an_unpublished_steer() {
-    let mut conn = Connection::in_memory(WAIT / 4);
+    let mut agent =
+        AcpAgentConfig::new("synthetic-agent", "unused").with_test_request_window(16, 64 * 1024);
+    agent.steer_by_prompt = true;
+    let mut conn = Connection::in_memory_with_config(WAIT / 4, agent);
     let connection = Arc::get_mut(&mut conn).unwrap();
-    Arc::get_mut(&mut connection.agent).unwrap().steer_by_prompt = true;
     let prompts = ProcessPrompts::new(true);
     connection.prompts = Arc::clone(&prompts);
     let bridge = Arc::default();
