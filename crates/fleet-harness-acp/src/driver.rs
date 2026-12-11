@@ -507,7 +507,7 @@ impl HarnessDriver for AcpDriver {
 
     async fn retry_acp_close(
         &self,
-        spec: SessionSpec,
+        mut spec: SessionSpec,
         key: NativeKey,
         previous: OperationId,
     ) -> Result<(), HarnessError> {
@@ -520,6 +520,8 @@ impl HarnessDriver for AcpDriver {
             return Err(HarnessError::Unavailable(BINDING_CONFLICT.into()));
         }
         let agent = routed.unwrap_or(configured);
+        let launch = agent.ri_launch(&mut spec.cwd).await?.map(Arc::new);
+        let agent = launch.as_ref().unwrap_or(agent);
         let journal = spec
             .acp_journal
             .as_ref()
@@ -760,12 +762,14 @@ impl HarnessDriver for AcpDriver {
 
     async fn open(
         &self,
-        spec: SessionSpec,
+        mut spec: SessionSpec,
         sink: EventSink,
     ) -> Result<Arc<dyn HarnessSession>, HarnessError> {
         let configured = self.resolve(spec.harness.agent.as_deref())?;
         let routed = spec.endpoint.as_ref().and(configured.routed.as_ref());
         let agent = routed.unwrap_or(configured);
+        let launch = agent.ri_launch(&mut spec.cwd).await?.map(Arc::new);
+        let agent = launch.as_ref().unwrap_or(agent);
         let namespace = Namespace {
             agent: configured.id.to_string(),
             store: NativeStore::for_route(&configured.id, routed.is_some()),

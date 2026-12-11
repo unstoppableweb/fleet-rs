@@ -212,28 +212,35 @@ impl Env {
     async fn create_session_inner(
         self: &Arc<Self>,
         ctx: &RequestCtx,
-        req: CreateSession,
+        mut req: CreateSession,
         authority: Option<&CallerAuthority>,
         create_id: Option<SessionId>,
         method: &'static str,
     ) -> ServiceResult<SessionCreateReceipt> {
-        // A missing mode resolves to Ask. Check it before the idempotency
-        // ledger, worktree leases, admission, plugins or the session row.
         let binding = ctx
             .meta
             .idempotency_key
             .as_ref()
             .and_then(|_| create_binding(&ctx.caller, method, &req));
-        let mut req = if let Some(authority) = authority {
-            let permission_mode = req.permission_mode.unwrap_or(PermissionMode::Ask);
-            Reach::check_mode(authority, permission_mode, "create a session")?;
-            CreateSession {
-                permission_mode: Some(permission_mode),
-                ..req
+        if req.harness.kind == HarnessKind::Acp
+            && let Some(driver) = self.drivers.get(HarnessKind::Acp)
+        {
+            endpoint::resolve_agent(&mut req.harness, &**driver);
+            let capabilities = driver.capabilities(req.harness.agent.as_deref());
+            let modes = capabilities.permission_modes;
+            if modes.as_slice() == [PermissionMode::FullAccess] {
+                let mode = *req
+                    .permission_mode
+                    .get_or_insert(PermissionMode::FullAccess);
+                if let Some(problem) = super::settings::mode_problem(&modes, None, mode) {
+                    return Err(ServiceError::invalid(problem));
+                }
             }
-        } else {
-            req
-        };
+        }
+        if let Some(authority) = authority {
+            let mode = *req.permission_mode.get_or_insert(PermissionMode::Ask);
+            Reach::check_mode(authority, mode, "create a session")?;
+        }
         self.check_open()?;
         match ctx.meta.idempotency_key.as_deref() {
             None => {

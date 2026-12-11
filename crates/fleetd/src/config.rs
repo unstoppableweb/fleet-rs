@@ -699,7 +699,7 @@ fn build_acp(
         if preset == ANTIGRAVITY_ID && !antigravity.enabled {
             continue;
         }
-        let known = [CLAUDE_ACP_ID, CODEX_ACP_ID, ANTIGRAVITY_ID].contains(&preset.as_str());
+        let known = [CLAUDE_ACP_ID, CODEX_ACP_ID, ANTIGRAVITY_ID, "ri"].contains(&preset.as_str());
         if known && custom_ids.contains(preset.as_str()) {
             tracing::warn!(
                 agent = %preset,
@@ -723,9 +723,18 @@ fn build_acp(
                     AntigravityPreset::Explicit
                 },
             ),
+            "ri" => {
+                let path = std::env::var_os("PATH").unwrap_or_default();
+                let command = std::env::split_paths(&path)
+                    .chain(bin_dirs().into_iter().map(|(_, dir)| dir))
+                    .map(|dir| dir.join("ri"))
+                    .filter(|candidate| is_executable(candidate))
+                    .find_map(|candidate| std::path::absolute(candidate).ok());
+                AcpAgentConfig::ri(command.unwrap_or_else(|| PathBuf::from("ri")), home)
+            }
             other => bail!(
                 "unknown ACP preset `{other}` in [acp].agents (known: {CLAUDE_ACP_ID}, {CODEX_ACP_ID}, \
-                 {ANTIGRAVITY_ID}; use [[acp.custom]] for others)"
+                 {ANTIGRAVITY_ID}, ri; use [[acp.custom]] for others)"
             ),
         });
     }

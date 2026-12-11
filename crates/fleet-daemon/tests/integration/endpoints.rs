@@ -29,8 +29,8 @@ use fleet_core::endpoint::{
 };
 use fleet_core::event::{ContentBlock, EventKind, ItemBody, Role, TurnInput, TurnOutcome};
 use fleet_core::model::{
-    Delegation, DelegationStatus, HarnessKind, HarnessRef, InterruptionCause, Session,
-    SessionState, UsageLimitKind,
+    Delegation, DelegationStatus, HarnessKind, HarnessRef, InterruptionCause, PermissionMode,
+    Session, SessionState, UsageLimitKind,
 };
 use fleet_core::scheduled::{ScheduledBy, ScheduledSend, ScheduledState};
 use fleet_core::session_credential::{SESSION_CREDENTIAL_ENV, SESSION_HOME_ENV};
@@ -41,6 +41,7 @@ use fleet_daemon::ctx::{Caller, Evidence, RequestCtx, SessionCaller};
 use fleet_daemon::endpoints::{
     AccountProxyConfig, EndpointConfig, EndpointDefaults, RoutingConfig,
 };
+use fleet_daemon::reach::{CallerAuthority, OwnSessions};
 use fleet_daemon::scheduled::Clock;
 use fleet_daemon::sessions::ChildSpec;
 use fleet_daemon::test_support::ManualClock;
@@ -285,10 +286,14 @@ impl HarnessDriver for Recorder {
     }
 
     fn capabilities(&self, agent: Option<&str>) -> fleet_core::Capabilities {
-        fleet_core::Capabilities {
+        let mut capabilities = fleet_core::Capabilities {
             endpoint_routing: true,
             ..self.inner.capabilities(agent)
+        };
+        if agent == Some("ri") {
+            capabilities.permission_modes = vec![PermissionMode::FullAccess];
         }
+        capabilities
     }
 
     async fn models_for_route(
@@ -1432,6 +1437,56 @@ fn create_req(cwd: &Path) -> CreateSession {
         disabled_skills: Vec::new(),
         initial_prompt: None,
     }
+}
+
+#[tokio::test]
+async fn ri_defaults_to_full_access_and_refuses_unsupported_modes() {
+    let rig = rig_with_recorder(
+        RoutingConfig::default(),
+        Recorder {
+            kind: Some(HarnessKind::Acp),
+            ..Recorder::default()
+        },
+    )
+    .await;
+    let ctx = RequestCtx::internal();
+    let request = |permission_mode| CreateSession {
+        harness: HarnessRef {
+            kind: HarnessKind::Acp,
+            agent: Some("ri".into()),
+        },
+        permission_mode,
+        ..create_req(rig.cwd.path())
+    };
+    let sessions = &rig.kernel.sessions;
+    let session = sessions.create(&ctx, request(None)).await.unwrap();
+    assert_eq!(session.permission_mode, PermissionMode::FullAccess);
+    let mut authority = CallerAuthority {
+        floor: None,
+        tree: Vec::new(),
+        process: None,
+        own: OwnSessions::default(),
+    };
+    let session = sessions
+        .create_with_authority(&ctx, request(None), &authority)
+        .await
+        .unwrap();
+    assert_eq!(session.permission_mode, PermissionMode::FullAccess);
+    for mode in [PermissionMode::Ask, PermissionMode::AcceptEdits] {
+        let error = sessions
+            .create(&ctx, request(Some(mode)))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidRequest);
+    }
+    authority.floor = Some(PermissionMode::Ask);
+    let error = sessions
+        .create_with_authority(&ctx, request(None), &authority)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::Unauthorized);
+    assert_eq!(rig.opened.lock().len(), 2);
+    rig.kernel.shutdown().await;
 }
 
 impl Rig {

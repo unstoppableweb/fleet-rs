@@ -3087,6 +3087,7 @@ fn wanted_apis(harness: &HarnessRef) -> Option<&'static [EndpointApi]> {
             Some("claude-acp") => Some(&[EndpointApi::Anthropic]),
             Some("codex-acp") => Some(&[EndpointApi::OpenAiResponses, EndpointApi::OpenAiChat]),
             Some("antigravity") => Some(&[EndpointApi::Gemini]),
+            Some("ri") => Some(&[EndpointApi::OpenAiChat]),
             _ => None,
         },
         HarnessKind::Fake => None,

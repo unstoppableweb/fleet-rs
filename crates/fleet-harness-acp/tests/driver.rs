@@ -4220,6 +4220,62 @@ fn log_text(log: &tempfile::NamedTempFile) -> String {
     std::fs::read_to_string(log.path()).unwrap()
 }
 
+#[tokio::test]
+async fn ri_uses_typed_endpoint_env_without_setting_mode() {
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let cwd = workspace.path().join("a workspace");
+    std::fs::create_dir(&cwd).unwrap();
+    let agent = AcpAgentConfig::ri(MOCK, home.path())
+        .env("MOCK_LOG", log.path().display().to_string())
+        .env("MOCK_RI_ENDPOINT", "1")
+        .env("MOCK_MODES", "1")
+        .env("MOCK_START_MODE", "fullAccess")
+        .env("MOCK_MODE_IDS", "fullAccess");
+    let (driver, _) = driver(vec![agent]);
+    assert_eq!(
+        driver.capabilities(Some("ri")).permission_modes,
+        [PermissionMode::FullAccess]
+    );
+    let mut request = spec("ri");
+    request.cwd = cwd.clone();
+    request.permission_mode = PermissionMode::FullAccess;
+    request.endpoint = Some(ResolvedEndpoint {
+        api: EndpointApi::OpenAiChat,
+        auth: ResolvedAuth::Bearer(Secret::new("synthetic-ri-bearer")),
+        ..endpoint("http://127.0.0.1:1/v1")
+    });
+    let _routed = open_spec(&driver, request).await.unwrap();
+    let mut native = spec("ri");
+    native.cwd = cwd;
+    native.permission_mode = PermissionMode::FullAccess;
+    let _native = open_spec(&driver, native).await.unwrap();
+    driver.shutdown().await;
+    let trace = log_text(&log);
+    assert!(trace.lines().any(|line| line == "ri typed endpoint"));
+    assert!(trace.lines().any(|line| line == "ri no endpoint"));
+    assert_eq!(
+        trace
+            .lines()
+            .filter(|line| *line == "ri launch paths")
+            .count(),
+        2
+    );
+    assert!(!trace.contains("set_mode"));
+    let mut states = std::fs::read_dir(home.path().join("acp/ri")).unwrap();
+    let state = states.next().unwrap().unwrap();
+    assert!(states.next().is_none());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(
+            state.metadata().unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+    }
+}
+
 async fn wait_for_log(log: &tempfile::NamedTempFile, needle: &str) {
     tokio::time::timeout(WAIT, async {
         while !log_text(log).contains(needle) {

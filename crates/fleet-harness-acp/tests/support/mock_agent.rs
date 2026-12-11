@@ -324,6 +324,38 @@ fn config_change(
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    if flag("MOCK_RI_ENDPOINT") {
+        let args: Vec<_> = std::env::args_os().skip(1).collect();
+        let base = std::env::var_os("RI_OPENAI_BASE_URL");
+        let bearer = std::env::var_os("RI_OPENAI_BEARER_TOKEN");
+        if args
+            .iter()
+            .any(|arg| arg.to_string_lossy().contains("synthetic-ri-bearer"))
+        {
+            log("ri endpoint in argv");
+        } else if base.as_deref() == Some("http://127.0.0.1:1/v1".as_ref())
+            && bearer.as_deref() == Some("synthetic-ri-bearer".as_ref())
+        {
+            log("ri typed endpoint");
+        } else if base.is_none() && bearer.is_none() {
+            log("ri no endpoint");
+        }
+        if let [command, workspace_flag, workspace, state_flag, state] = args.as_slice() {
+            let workspace = std::path::Path::new(workspace);
+            let state = std::path::Path::new(state);
+            if command == "acp"
+                && workspace_flag == "--workspace"
+                && state_flag == "--state-dir"
+                && workspace.is_absolute()
+                && workspace.ends_with("a workspace")
+                && state.is_absolute()
+                && state.is_dir()
+                && !state.starts_with(workspace)
+            {
+                log("ri launch paths");
+            }
+        }
+    }
     if let Some(path) = std::env::var_os("MOCK_REPLAY") {
         replay(std::path::Path::new(&path));
     }
