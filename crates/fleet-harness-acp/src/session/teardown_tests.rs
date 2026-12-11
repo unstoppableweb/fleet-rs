@@ -1372,51 +1372,84 @@ async fn silent_agy_run_command_fails_turn_and_retires_route() {
         ("run_command", true),
         ("run_command", false),
     ] {
-        let (client, mut agent) = Channel::duplex();
-        let exercise = Client.v1().connect_with(client, async move |cx| {
-            let conn = Connection::in_memory_with_config(STALL, AcpAgentConfig::new(ANTIGRAVITY_ID, "unused"));
-            let (session, mut events) = attach(cx, Arc::clone(&conn), false);
+        let exercise = async {
+            let config = AcpAgentConfig::new(ANTIGRAVITY_ID, "unused");
+            let (conn, mut peer) =
+                connect_prompt_peer(Connection::in_memory_with_config(STALL, config)).await;
+            let up = conn.wait_ready().await.unwrap();
+            let (session, mut events) = attach(up.cx.clone(), Arc::clone(&conn), false);
             session.shared.ready.store(true, Ordering::Release);
-            session.start_turn(TurnId::new(), TurnInput::text("ping")).await.unwrap();
-            peer_message(&mut agent, "session/prompt").await;
-            let tool = |output| conn.router.route_update("synthetic-session", json!({
-                "sessionUpdate":"tool_call", "toolCallId":"call", "title":"shell",
-                "name":name, "status":"in_progress", "rawOutput":output
-            }));
+            session
+                .start_turn(TurnId::new(), TurnInput::text("ping"))
+                .await
+                .unwrap();
+            let prompt = peer.recv().await;
+            assert_eq!(prompt["method"], "session/prompt");
+            assert_eq!(prompt["params"]["sessionId"], "synthetic-session");
+            let tool = |output| {
+                conn.router.route_update(
+                    "synthetic-session",
+                    json!({
+                        "sessionUpdate":"tool_call", "toolCallId":"call", "title":"shell",
+                        "name":name, "status":"in_progress", "rawOutput":output
+                    }),
+                )
+            };
             tool("started").await;
             while !matches!(events.recv().await.unwrap(), HarnessEvent::Event(EventKind::ItemUpserted { item })
-                if matches!(&item.body, ItemBody::ToolCall(call) if call.status == ToolStatus::Running)) {}
+                if matches!(&item.body, ItemBody::ToolCall(call) if call.status == ToolStatus::Running))
+            {
+            }
             if progress {
                 tokio::time::advance(limit / 2).await;
                 tool("working").await;
-                assert!(matches!(events.recv().await, Some(HarnessEvent::Event(EventKind::ItemUpserted { .. }))));
+                assert!(matches!(
+                    events.recv().await,
+                    Some(HarnessEvent::Event(EventKind::ItemUpserted { .. }))
+                ));
             } else if name == "run_command" {
                 tokio::time::advance(Duration::from_mins(59)).await;
-                conn.router.route_update("synthetic-session", json!({"sessionUpdate":"available_commands_update","availableCommands":[]})).await;
-                assert!(matches!(events.recv().await, Some(HarnessEvent::Commands(_))));
+                conn.router
+                    .route_update(
+                        "synthetic-session",
+                        json!({"sessionUpdate":"available_commands_update","availableCommands":[]}),
+                    )
+                    .await;
+                assert!(matches!(
+                    events.recv().await,
+                    Some(HarnessEvent::Commands(_))
+                ));
                 tokio::time::advance(Duration::from_secs(60)).await;
             }
             if progress || name != "run_command" {
                 tokio::time::advance(if progress { limit / 2 } else { limit }).await;
                 assert!(tokio::time::timeout(STALL, events.recv()).await.is_err());
                 assert!(!conn.is_draining());
-                return Ok(agent);
+                return;
             }
-            tokio::time::timeout(STALL, peer_message(&mut agent, "session/cancel"))
-                .await.expect("silent run_command must be cancelled");
-            assert!(matches!(events.recv().await, Some(HarnessEvent::Event(EventKind::ItemUpserted { item }))
-                if matches!(&item.body, ItemBody::ToolCall(call) if call.status == ToolStatus::Failed)));
-            assert!(matches!(events.recv().await, Some(HarnessEvent::LocalTurnEnd {
+            let cancel = tokio::time::timeout(STALL / 2, peer.recv())
+                .await
+                .expect("silent run_command must be cancelled");
+            assert_eq!(cancel["method"], "session/cancel");
+            assert_eq!(cancel["params"]["sessionId"], "synthetic-session");
+            assert!(
+                matches!(events.recv().await, Some(HarnessEvent::Event(EventKind::ItemUpserted { item }))
+                if matches!(&item.body, ItemBody::ToolCall(call) if call.status == ToolStatus::Failed))
+            );
+            assert!(
+                matches!(events.recv().await, Some(HarnessEvent::LocalTurnEnd {
                 outcome: TurnOutcome::Failed { message, retryable: false }, ..
-            }) if message == "Fleet detected 60 minutes without turn progress while run_command was active. Fleet ended the turn and requested cancellation."));
-            assert!(matches!(events.recv().await, Some(HarnessEvent::UnconfirmedExit { .. })));
+            }) if message == "Fleet detected 60 minutes without turn progress while run_command was active. Fleet ended the turn and requested cancellation.")
+            );
+            assert!(matches!(
+                events.recv().await,
+                Some(HarnessEvent::UnconfirmedExit { .. })
+            ));
             assert!(conn.is_draining());
-            assert!(tokio::time::timeout(STALL, agent.rx.next()).await.is_err());
-            Ok(agent)
-        });
+            assert!(tokio::time::timeout(STALL / 2, peer.recv()).await.is_err());
+        };
         tokio::time::timeout(limit + STALL * 4, exercise)
             .await
-            .unwrap()
             .unwrap();
     }
 }
