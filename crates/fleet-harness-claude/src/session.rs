@@ -60,6 +60,7 @@ pub(crate) struct LoadedPlugins {
     /// Plugin MCP servers passed with `--mcp-config` at launch (they cannot
     /// change in place).
     pub(crate) mcp: Vec<McpServerSpec>,
+    pub(crate) fingerprint: String,
 }
 
 impl ClaudeSession {
@@ -473,6 +474,9 @@ impl HarnessSession for ClaudeSession {
                     "plugin MCP servers cannot change without restarting claude",
                 ));
             }
+            if loaded.fingerprint == set.fingerprint {
+                return Ok(());
+            }
             set.roots
                 .iter()
                 .filter(|root| !loaded.dirs.contains(*root))
@@ -488,10 +492,9 @@ impl HarnessSession for ClaudeSession {
         });
         match tokio::time::timeout_at(deadline, answer).await {
             Ok(Ok(Ok(_errors))) => {
-                self.plugins
-                    .lock()
-                    .dirs
-                    .extend(add.into_iter().map(PathBuf::from));
+                let mut loaded = self.plugins.lock();
+                loaded.dirs.extend(add.into_iter().map(PathBuf::from));
+                loaded.fingerprint = set.fingerprint;
                 Ok(())
             }
             Ok(Ok(Err(e))) => Err(e),

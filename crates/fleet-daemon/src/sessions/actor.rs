@@ -5021,21 +5021,17 @@ impl Actor {
         let fingerprint = set.fingerprint.clone();
         let roots = set.roots.len();
         let handle = Arc::clone(&self.live.handle);
-        let current = &self.live.plugins.fingerprint;
-        let applied =
-            if managed_pending && current.lock().as_deref().unwrap_or_default() == fingerprint {
-                Ok(())
-            } else if auth_changed {
-                // A new OAuth sign-in can represent a different account and may
-                // invalidate the upstream MCP session-id. Rebuild the harness
-                // process even when it supports live plugin changes.
-                Err(HarnessError::Unsupported(
-                    "MCP OAuth sign-in identity changed",
-                ))
-            } else {
-                self.drive(async move { handle.apply_plugins(set).await }, CALL_TIMEOUT)
-                    .await
-            };
+        let applied = if auth_changed {
+            // A new OAuth sign-in can represent a different account and may
+            // invalidate the upstream MCP session-id. Rebuild the harness
+            // process even when it supports live plugin changes.
+            Err(HarnessError::Unsupported(
+                "MCP OAuth sign-in identity changed",
+            ))
+        } else {
+            self.drive(async move { handle.apply_plugins(set).await }, CALL_TIMEOUT)
+                .await
+        };
         let result = match applied {
             Ok(()) => {
                 self.live

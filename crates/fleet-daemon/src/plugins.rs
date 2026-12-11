@@ -29,6 +29,7 @@
 mod builtin;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::hash::{BuildHasher as _, RandomState};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -2221,13 +2222,14 @@ fn mcp_spec(
 }
 
 /// Identity of a materialized selection: harness shape, the roots, and the
-/// MCP servers by name and non-secret shape (command line or URL without
-/// query; never env values or headers).
+/// MCP servers by name and shape. For linked roots, the full HTTP configuration
+/// contributes a process-keyed hash instead of the URL or header values.
 fn fingerprint<'a>(
     target: Target,
     roots: impl Iterator<Item = (&'a str, RootId)>,
     mcp: &[McpServerSpec],
 ) -> String {
+    static HTTP_KEY: std::sync::OnceLock<RandomState> = std::sync::OnceLock::new();
     let mut hasher = Sha256::new();
     hasher.update(b"fleet-plugin-snapshot\0");
     hasher.update([target.layout as u8, u8::from(target.links)]);
@@ -2241,6 +2243,10 @@ fn fingerprint<'a>(
         let shape = match &server.transport {
             SpecTransport::Stdio { command, args, env } => {
                 format!("stdio\0{command}\0{}\0{}", args.join("\u{1}"), env.len())
+            }
+            SpecTransport::Http { url, headers } if target.links => {
+                let key = HTTP_KEY.get_or_init(RandomState::new);
+                format!("http\0{:016x}", key.hash_one((url, headers)))
             }
             SpecTransport::Http { url, headers } => format!(
                 "http\0{}\0{}",

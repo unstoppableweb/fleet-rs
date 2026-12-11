@@ -379,6 +379,67 @@ async fn assert_restart_required(rig: &Rig, session: SessionId) {
     assert_eq!(error.message, RESTART);
 }
 
+async fn assert_http_plugin_change_requires_restart(query: &str, header: &str) {
+    let rig = Rig::new(false).await;
+    let path = rig.root.path().join("plugin");
+    std::fs::create_dir_all(path.join(".claude-plugin")).unwrap();
+    std::fs::write(
+        path.join(".claude-plugin/plugin.json"),
+        serde_json::json!({"name": PLUGIN}).to_string(),
+    )
+    .unwrap();
+    let write_config = |query: &str, header: &str| {
+        let config = serde_json::json!({"server": {"type": "http",
+            "url": format!("https://example.invalid/mcp?mode={query}"),
+            "headers": {"X-Test": header}}});
+        std::fs::write(path.join(".mcp.json"), config.to_string()).unwrap();
+    };
+    write_config("old", "old");
+    let catalog = &rig.kernel.deps.plugins;
+    catalog
+        .add(PluginSource::Path {
+            path: path.clone(),
+            root: None,
+        })
+        .await
+        .unwrap();
+    rig.stdio("stdio", false).await;
+    let (session, _) = rig
+        .open_with_plugins("background", &[NAME], &[PLUGIN])
+        .await;
+    start_background(&rig, session).await;
+    let sessions = &rig.kernel.sessions;
+    sessions
+        .change_plugins(
+            session,
+            SelectionChange::Patch(PluginPatch {
+                disable_mcp: vec![NAME.into()],
+                ..PluginPatch::default()
+            }),
+        )
+        .await
+        .unwrap();
+    rig.turn(session, "after").await;
+    assert!(sessions.plugins(session).await.unwrap().pending);
+    write_config(query, header);
+    let (update, change) = catalog.update(PLUGIN).await.unwrap();
+    assert!(update.changed);
+    sessions
+        .plugins_catalog_changed(change.affected_sessions)
+        .await;
+    assert_restart_required(&rig, session).await;
+}
+
+#[tokio::test]
+async fn claude_refuses_header_only_change_while_managed_mcp_is_pending() {
+    assert_http_plugin_change_requires_restart("old", "new").await;
+}
+
+#[tokio::test]
+async fn claude_refuses_query_only_change_while_managed_mcp_is_pending() {
+    assert_http_plugin_change_requires_restart("new", "old").await;
+}
+
 #[tokio::test]
 async fn claude_refuses_send_with_removed_plugin_mcp_when_restart_is_blocked() {
     let rig = Rig::new(false).await;

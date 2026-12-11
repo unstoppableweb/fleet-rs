@@ -137,7 +137,7 @@ fn materialized_fingerprint(set: &mut PluginSet) -> Option<String> {
 }
 
 /// Combines the plugin snapshot with managed server identity and revisions.
-/// Secret values never contribute to a session fingerprint.
+/// Managed secret values never contribute to the fingerprint.
 fn combined_fingerprint(
     plugin: Option<String>,
     names: &[compact_str::CompactString],
@@ -354,8 +354,12 @@ impl Env {
             None => crate::mcp_servers::ManagedMcpSpecs::default(),
         };
         let mcp_fingerprint = combined_fingerprint(
-            plugin_fingerprint.clone(),
-            &record.selection.mcp_servers,
+            plugin_fingerprint,
+            if claude {
+                &[]
+            } else {
+                &record.selection.mcp_servers
+            },
             &managed.revisions,
             &managed.auth_states,
             managed.auth_sign_in_ids.as_deref(),
@@ -369,11 +373,7 @@ impl Env {
             }
         }
         out.fingerprint.clone_from(&mcp_fingerprint);
-        *out.state.fingerprint.lock() = if claude {
-            plugin_fingerprint
-        } else {
-            mcp_fingerprint
-        };
+        *out.state.fingerprint.lock() = mcp_fingerprint;
         out.state
             .auth_sign_in_ids
             .lock()
