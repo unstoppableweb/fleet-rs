@@ -5822,6 +5822,7 @@ enum Flow {
         reply: oneshot::Sender<()>,
     },
     Lost(Lost),
+    ShellTimeout,
     /// The session's route was dropped because its inbox stayed full.
     Stalled,
     /// The handle was dropped without `close`.
@@ -6083,12 +6084,16 @@ impl Actor {
         };
         let refused = Arc::clone(&self.refused);
         let shared = Arc::clone(&self.shared);
+        let watch_shell = shared.agent.id == ANTIGRAVITY_ID;
+        let mut shell_deadline = None;
         while matches!(flow, Flow::Continue) {
             let deadline = self.cancel_deadline;
             let idle_flush = self.idle_flush;
+            let mut progress = false;
             flow = tokio::select! {
                 biased;
                 Some(request) = self.form_cancel_rx.recv() => {
+                    progress = true;
                     self.note_agent_form_cancelled(request);
                     self.then_flush().await
                 }
@@ -6099,18 +6104,42 @@ impl Actor {
                     if self.flush().await { flow } else { Flow::SinkGone }
                 },
                 msg = rx.recv() => match msg {
-                    Some(msg) => self.on_inbound(msg).await,
+                    Some(msg) => {
+                        progress = matches!(msg, Inbound::Update(_) | Inbound::Permission(..)
+                            | Inbound::PermissionRefused(_) | Inbound::Form(..) | Inbound::PromptDone { .. }
+                            | Inbound::Cmd(Cmd::StartTurn { .. } | Cmd::Steer { .. } | Cmd::Respond { .. }));
+                        self.on_inbound(msg).await
+                    }
                     None => Flow::Detached,
                 },
                 // The router refused a request for this session: report it.
-                () = refused.wake.notified() => self.then_flush().await,
+                () = refused.wake.notified() => {
+                    progress = true;
+                    self.then_flush().await
+                },
                 () = sleep_until_opt(deadline) => self.on_cancel_timeout().await,
+                () = sleep_until_opt(shell_deadline) => {
+                    shell_deadline = None;
+                    if self.norm.has_running_tool("run_command")
+                        && shared.turns.lock().active.as_ref().is_some_and(|turn| !turn.cancelled && !turn.compacting)
+                        && shared.pending.lock().is_empty()
+                        && shared.held.get().is_none_or(|held| !held.permission_queued() && !held.form_queued())
+                    {
+                        Flow::ShellTimeout
+                    } else {
+                        Flow::Continue
+                    }
+                },
                 () = sleep_until_opt(idle_flush) => {
                     self.idle_flush = None;
                     self.norm.flush_text(&mut self.out);
                     self.then_flush().await
                 }
             };
+            if watch_shell && progress {
+                shell_deadline = (self.norm.turn().is_some() && shared.pending.lock().is_empty())
+                    .then(|| Instant::now() + Duration::from_hours(1));
+            }
             if matches!(flow, Flow::Continue)
                 && let Some(deadline) = self.compact_deadline
             {
@@ -7925,6 +7954,7 @@ impl Actor {
     async fn finish(mut self, flow: Flow, rx: &mut mpsc::Receiver<Inbound>) {
         let parked = matches!(flow, Flow::Close(CloseMode::Park));
         let stalled = matches!(flow, Flow::Stalled);
+        let timed_out = matches!(flow, Flow::ShellTimeout);
         // Settle first, whatever ends the session: nothing more is queued,
         // closing is set under the turn lock (no start or answer can follow
         // it), and every open approval (permission request or form) is
@@ -7952,6 +7982,9 @@ impl Actor {
                 }
             })
         };
+        if timed_out && let Some(slot) = self.shared.slot.lock().as_ref() {
+            slot.retire_when_idle();
+        }
         let release_before_drain = stalled && !self.shared.caps.close;
         if release_before_drain {
             self.shared.release();
@@ -7994,6 +8027,7 @@ impl Actor {
             }
             Flow::Continue
             | Flow::Close(_)
+            | Flow::ShellTimeout
             | Flow::SinkGone
             | Flow::Detached
             | Flow::Lost(Lost::Shutdown) => {}
@@ -8040,7 +8074,7 @@ impl Actor {
         let mut emit = !silent && !sink_gone && !self.sink.is_closed();
         // A stalled session's queue is discarded, not replayed into the
         // consumer that stopped reading.
-        let process = emit && !stalled;
+        let process = emit && !stalled && !timed_out;
         let deadline = self.shared.conn.control_deadline(
             (Instant::now() + local_limit).min(started + STORE_TIMEOUT + local_limit),
         );
@@ -8076,10 +8110,14 @@ impl Actor {
         }
         if let Some(turn) = turn {
             // Tell the agent to stop working on a turn nobody will read.
-            if alive {
+            if alive || timed_out {
                 self.shared.cancel_turn();
             }
             let outcome = match &error {
+                _ if timed_out => TurnOutcome::Failed {
+                    message: "Fleet detected 60 minutes without turn progress while run_command was active. Fleet ended the turn and requested cancellation.".into(),
+                    retryable: false,
+                },
                 Some(message) => TurnOutcome::Failed {
                     message: message.clone(),
                     retryable: true,
@@ -8184,7 +8222,7 @@ impl Actor {
                 "; retry Stop after the adapter proves the earlier close has settled"
             });
         }
-        if parked && alive {
+        if (parked && alive) || timed_out {
             let cancel = self
                 .shared
                 .turns

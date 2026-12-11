@@ -336,6 +336,15 @@ impl Normalizer {
             .map(|tool| tool.item)
     }
 
+    pub(crate) fn has_running_tool(&self, name: &str) -> bool {
+        self.turn.is_some()
+            && self.tools.values().any(|tool| {
+                tool.started_in == self.turn
+                    && tool.call.status == ToolStatus::Running
+                    && tool.call.name == name
+            })
+    }
+
     pub(crate) fn permission_is_routed(&self, update: &ToolCallUpdate) -> bool {
         let current = self.tools.get(update.tool_call_id.0.as_ref());
         let incoming = update.fields.name.as_deref();

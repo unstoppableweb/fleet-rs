@@ -815,6 +815,60 @@ async fn accepted_stop_waits_for_a_durable_intent_and_retires_after_publication(
 }
 
 #[tokio::test(start_paused = true)]
+async fn silent_agy_run_command_fails_turn_and_retires_route() {
+    use fleet_core::event::ToolStatus;
+
+    let limit = Duration::from_hours(1);
+    for (name, progress) in [
+        ("other_tool", false),
+        ("run_command", true),
+        ("run_command", false),
+    ] {
+        let (client, mut agent) = Channel::duplex();
+        let exercise = Client.v1().connect_with(client, async move |cx| {
+            let conn = Connection::in_memory_with_config(STALL, AcpAgentConfig::new(ANTIGRAVITY_ID, "unused"));
+            let (session, mut events) = attach(cx, Arc::clone(&conn), false);
+            session.shared.ready.store(true, Ordering::Release);
+            session.start_turn(TurnId::new(), TurnInput::text("ping")).await.unwrap();
+            peer_message(&mut agent, "session/prompt").await;
+            let tool = |output| conn.router.route_update("synthetic-session", json!({
+                "sessionUpdate":"tool_call", "toolCallId":"call", "title":"shell",
+                "name":name, "status":"in_progress", "rawOutput":output
+            }));
+            tool("started").await;
+            while !matches!(events.recv().await.unwrap(), HarnessEvent::Event(EventKind::ItemUpserted { item })
+                if matches!(&item.body, ItemBody::ToolCall(call) if call.status == ToolStatus::Running)) {}
+            if progress {
+                tokio::time::advance(limit / 2).await;
+                tool("working").await;
+                assert!(matches!(events.recv().await, Some(HarnessEvent::Event(EventKind::ItemUpserted { .. }))));
+            }
+            tokio::time::advance(if progress { limit / 2 } else { limit }).await;
+            if progress || name != "run_command" {
+                assert!(tokio::time::timeout(STALL, events.recv()).await.is_err());
+                assert!(!conn.is_draining());
+                return Ok(agent);
+            }
+            tokio::time::timeout(STALL, peer_message(&mut agent, "session/cancel"))
+                .await.expect("silent run_command must be cancelled");
+            assert!(matches!(events.recv().await, Some(HarnessEvent::Event(EventKind::ItemUpserted { item }))
+                if matches!(&item.body, ItemBody::ToolCall(call) if call.status == ToolStatus::Failed)));
+            assert!(matches!(events.recv().await, Some(HarnessEvent::LocalTurnEnd {
+                outcome: TurnOutcome::Failed { message, retryable: false }, ..
+            }) if message == "Fleet detected 60 minutes without turn progress while run_command was active. Fleet ended the turn and requested cancellation."));
+            assert!(matches!(events.recv().await, Some(HarnessEvent::UnconfirmedExit { .. })));
+            assert!(conn.is_draining());
+            assert!(tokio::time::timeout(STALL, agent.rx.next()).await.is_err());
+            Ok(agent)
+        });
+        tokio::time::timeout(limit + STALL * 4, exercise)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn stop_waits_for_the_native_close_reply_before_exit() {
     let (client, mut agent) = Channel::duplex();
     let connected = Client.v1().connect_with(client, async move |cx| {
