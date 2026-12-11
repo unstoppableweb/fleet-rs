@@ -2658,7 +2658,7 @@ pub(crate) async fn open(
     // A new session shows the agent's own defaults; a loaded or forked one
     // shows the selection it carries over.
     let defaults_known = matches!(origin, Origin::New);
-    let (session, close_remote, variants, plan) = match origin {
+    let (session, close_remote, variants, plan, selects_known) = match origin {
         Origin::New | Origin::Fork(_) => {
             // No id until the response: early updates are staged and handed
             // over at registration.
@@ -2939,10 +2939,11 @@ pub(crate) async fn open(
                 },
             )?;
             ingress = Some(guard);
+            let selects_known = opened.config_options.is_some();
             session
                 .shared
                 .set_surface(opened.modes.as_ref(), opened.config_options);
-            (session, true, opened.variants, opened.plan)
+            (session, true, opened.variants, opened.plan, selects_known)
         }
         Origin::Continue(id) => {
             if chosen {
@@ -3067,12 +3068,13 @@ pub(crate) async fn open(
                     return Err(HarnessError::RestoreRefused(Box::new(error)));
                 }
             }
-            let (variants, plan) = match restored {
+            let (variants, plan, selects_known) = match restored {
                 Ok(opened) if session.with_live_restore_route(|| ()).is_some() => {
+                    let selects_known = opened.config_options.is_some();
                     session
                         .shared
                         .set_surface(opened.modes.as_ref(), opened.config_options);
-                    (opened.variants, opened.plan)
+                    (opened.variants, opened.plan, selects_known)
                 }
                 result => {
                     let error = result.err().unwrap_or_else(restore_route_error);
@@ -3080,16 +3082,20 @@ pub(crate) async fn open(
                     return Err(restore_attach_error(&session, error));
                 }
             };
-            (session, false, variants, plan)
+            (session, false, variants, plan, selects_known)
         }
     };
 
     // Settings. Failing here ends the session before anyone saw it.
-    let _ = session.shared.opened.set(Advertised::of(
+    let mut advertised = Advertised::of(
         &session.shared.options.lock().values,
         &variants,
         defaults_known,
-    ));
+    );
+    if !selects_known {
+        advertised.selects = None;
+    }
+    let _ = session.shared.opened.set(advertised);
     let native = session.native_ref();
     events.insert(0, HarnessEvent::NativeRef(native));
     let mut live_caps = capabilities_for(&launch.agent, Some(&launch.caps));
@@ -4222,21 +4228,22 @@ fn find_effort(options: &[SessionConfigOption], effort: &str) -> Option<ModelCho
 
 /// The `(value id, display name)` choices of a select option.
 fn select_choices(select: &acp::SessionConfigSelect) -> Vec<(String, String)> {
-    match &select.options {
-        SessionConfigSelectOptions::Ungrouped(list) => list
-            .iter()
-            .map(|o| (o.value.to_string(), o.name.clone()))
-            .collect(),
-        SessionConfigSelectOptions::Grouped(groups) => groups
-            .iter()
-            .flat_map(|g| {
-                g.options
-                    .iter()
-                    .map(|o| (o.value.to_string(), o.name.clone()))
-            })
-            .collect(),
-        _ => Vec::new(),
-    }
+    select_entries(select)
+        .map(|entry| (entry.value.to_string(), entry.name.clone()))
+        .collect()
+}
+
+fn select_entries(
+    select: &acp::SessionConfigSelect,
+) -> impl Iterator<Item = &acp::SessionConfigSelectOption> {
+    let (values, groups) = match &select.options {
+        SessionConfigSelectOptions::Ungrouped(list) => (list.as_slice(), &[][..]),
+        SessionConfigSelectOptions::Grouped(groups) => (&[][..], groups.as_slice()),
+        _ => (&[][..], &[][..]),
+    };
+    values
+        .iter()
+        .chain(groups.iter().flat_map(|group| &group.options))
 }
 
 /// Finds the select option of `category` and the value id matching `wanted`
@@ -4345,7 +4352,7 @@ pub(crate) fn catalog_of(
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Advertised {
     pub(crate) models: Vec<fleet_core::capabilities::ModelInfo>,
-    pub(crate) selects: Vec<fleet_core::capabilities::SelectOptionInfo>,
+    pub(crate) selects: Option<Vec<fleet_core::capabilities::SelectOptionInfo>>,
     /// The agent has a reasoning-effort selector.
     pub(crate) effort: bool,
     /// The marks name the agent's defaults, which only a new session shows:
@@ -4370,7 +4377,7 @@ impl Advertised {
         }
         Self {
             models,
-            selects: advertised_selects(options, defaults_known),
+            selects: Some(advertised_selects(options, defaults_known)),
             effort: offers_effort(options),
             defaults_known,
         }
@@ -4382,11 +4389,14 @@ fn advertised_selects(
     defaults_known: bool,
 ) -> Vec<fleet_core::capabilities::SelectOptionInfo> {
     use fleet_core::capabilities::{SelectOptionInfo, SelectValueInfo};
+    const MAX_OPTIONS: usize = 8;
+    const MAX_CHOICES: usize = 32;
+    const MAX_TEXT_BYTES: usize = 256;
 
     options
         .iter()
         .filter_map(|option| {
-            let id = option.id.to_string();
+            let id = option.id.0.as_ref();
             if matches!(
                 option.category.as_ref(),
                 Some(
@@ -4395,7 +4405,7 @@ fn advertised_selects(
                         | SessionConfigOptionCategory::Mode
                 )
             ) || matches!(
-                id.as_str(),
+                id,
                 "model" | "effort" | "thought_level" | "mode" | "permission_mode"
             ) {
                 return None;
@@ -4403,20 +4413,30 @@ fn advertised_selects(
             let SessionConfigKind::Select(select) = &option.kind else {
                 return None;
             };
-            let values: Vec<_> = select_choices(select)
-                .into_iter()
-                .map(|(id, name)| SelectValueInfo { id, name })
-                .collect();
-            let current = select.current_value.to_string();
+            if id.len() > MAX_TEXT_BYTES || option.name.len() > MAX_TEXT_BYTES {
+                return None;
+            }
+            let values: Vec<_> = select_entries(select)
+                .take(MAX_CHOICES + 1)
+                .map(|entry| {
+                    (entry.value.0.len() <= MAX_TEXT_BYTES && entry.name.len() <= MAX_TEXT_BYTES)
+                        .then(|| SelectValueInfo {
+                            id: entry.value.to_string(),
+                            name: entry.name.clone(),
+                        })
+                })
+                .collect::<Option<_>>()?;
+            let current = select.current_value.0.as_ref();
             let default_value = (defaults_known && values.iter().any(|value| value.id == current))
-                .then_some(current);
-            (!values.is_empty()).then_some(SelectOptionInfo {
-                id,
+                .then(|| current.to_owned());
+            (!values.is_empty() && values.len() <= MAX_CHOICES).then(|| SelectOptionInfo {
+                id: id.to_owned(),
                 name: option.name.clone(),
                 values,
                 default_value,
             })
         })
+        .take(MAX_OPTIONS)
         .collect()
 }
 

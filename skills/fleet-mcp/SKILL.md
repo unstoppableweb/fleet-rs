@@ -207,6 +207,9 @@ Read-only (safe to call freely):
   An agent with `unavailable_reason` cannot start. The field is absent when the daemon
   does not report a problem. A missing `agy` or unsafe Antigravity home affects only that preset.
   An Antigravity agent with endpoint routing reports separate `routed_catalogs`.
+  In `fleet_harnesses`, an ACP agent or endpoint route can include `select_options`.
+  Each option lists its choices and can include a default.
+  Fleet omits `select_options` when the list is empty.
   The built-in Antigravity preset reports `reasoning_effort: true` before Fleet learns
   the model levels. The model rows list levels only after Fleet learns them.
   Call it before choosing `model` / `effort`. Note: by default fleet-run Claude agents

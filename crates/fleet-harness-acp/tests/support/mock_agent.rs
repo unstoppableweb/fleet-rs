@@ -252,7 +252,7 @@ fn config_options(model: &str, effort: &str, mode: &str) -> Vec<SessionConfigOpt
         options.push(SessionConfigOption::select(
             "compaction_model",
             "Compaction model",
-            "unavailable",
+            std::env::var("MOCK_SELECT_CURRENT").unwrap_or_else(|_| "unavailable".into()),
             vec![SessionConfigSelectOption::new(value, "Compact")],
         ));
     }

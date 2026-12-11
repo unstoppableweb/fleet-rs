@@ -4051,6 +4051,77 @@ async fn select_catalog_does_not_fall_back_to_native() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn non_gemini_route_exposes_its_own_selects() {
+    let agent = mock("mock")
+        .env("MOCK_MODELS", "1")
+        .endpoint_mapping(EndpointEnvMapping::Vars {
+            base_url: Some("MOCK_BASE_URL".into()),
+            bearer: Some("MOCK_TOKEN".into()),
+            api_key: None,
+        });
+    let (driver, _supervisor) = driver(vec![agent]);
+    let route = fleet_core::EndpointId::new();
+    let mut request = spec("mock");
+    request.endpoint_id = Some(route);
+    request.endpoint = Some(endpoint("http://127.0.0.1:9/synthetic"));
+    request
+        .env
+        .push(("MOCK_SELECT_VALUE".into(), Some("routed".into())));
+    let (_session, _stream) = open_spec(&driver, request).await.unwrap();
+    assert_eq!(driver.catalog_routes("mock"), Some(vec![route]));
+    assert_eq!(
+        driver.select_options_for_route(Some("mock"), Some(route))[0].values[0].id,
+        "routed"
+    );
+    assert_eq!(
+        driver
+            .select_options_for_route(Some("mock"), None)
+            .as_slice(),
+        &[]
+    );
+    driver.shutdown().await;
+}
+
+#[tokio::test]
+async fn resume_and_fork_preserve_listed_defaults() {
+    let agent = mock("mock")
+        .env("MOCK_MODELS", "1")
+        .env("MOCK_SELECT_VALUE", "learned")
+        .env("MOCK_SELECT_CURRENT", "learned")
+        .env("MOCK_RESUME", "1")
+        .env("MOCK_FORK", "1")
+        .env("MOCK_FORK_MODELS", "1");
+    let (driver, _supervisor) = driver(vec![agent]);
+    let (_fresh, _stream) = open(&driver, "mock").await;
+    let defaults = || {
+        driver
+            .select_options_for_route(Some("mock"), None)
+            .first()
+            .and_then(|option| option.default_value.clone())
+    };
+    assert_eq!(defaults().as_deref(), Some("learned"));
+    let mut fork = resuming("mock", "source");
+    fork.resume_mode = ResumeMode::Fork { at: None };
+    fork.env
+        .push(("MOCK_SELECT_CURRENT".into(), Some("restored".into())));
+    let (_forked, _stream) = open_spec(&driver, fork).await.unwrap();
+    assert_eq!(
+        defaults().as_deref(),
+        Some("learned"),
+        "fork must keep the learned default"
+    );
+    let (_resumed, _stream) = open_spec(&driver, resuming("mock", "source"))
+        .await
+        .unwrap();
+    assert_eq!(
+        defaults().as_deref(),
+        Some("learned"),
+        "omitted options must not change the cache"
+    );
+    driver.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn endpoint_routing_is_part_of_the_process_key() {
     let mapping = EndpointEnvMapping::Vars {
         base_url: Some("MOCK_BASE_URL".into()),

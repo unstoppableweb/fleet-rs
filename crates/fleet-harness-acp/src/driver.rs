@@ -232,35 +232,38 @@ impl AcpDriver {
         } = advertised;
         let key = offer_key(agent, endpoint);
         let mut offers = self.offers.lock();
-        let selects_match_route = key.1 == endpoint;
-        if models.is_empty()
-            && !effort
-            && (!selects_match_route || selects.is_empty())
-            && !offers.contains_key(&key)
+        let mut changed = false;
+        if !models.is_empty() || effort {
+            let current = offers.entry(key).or_default();
+            if !models.is_empty() && (defaults_known || current.models.is_empty()) {
+                changed = current.models != models || current.effort != effort;
+                current.models = models;
+                current.effort = effort;
+            } else if effort && !current.effort {
+                current.effort = true;
+                changed = true;
+            }
+        }
+        let key = (agent.id.clone(), endpoint);
+        if let Some(mut selects) = selects
+            && (!selects.is_empty() || offers.contains_key(&key))
         {
-            return false;
-        }
-        let current = offers.entry(key).or_default();
-        let selects = if selects_match_route {
-            selects
-        } else {
-            current.selects.clone()
-        };
-        if !models.is_empty() && (defaults_known || current.models.is_empty()) {
-            let next = Offers {
-                models,
-                effort,
-                selects,
-            };
-            let changed = *current != next;
-            *current = next;
-            changed
-        } else {
-            let changed = (effort && !current.effort) || current.selects != selects;
-            current.effort |= effort;
+            let current = offers.entry(key).or_default();
+            if !defaults_known {
+                for option in &mut selects {
+                    option.default_value = current
+                        .selects
+                        .iter()
+                        .find(|old| old.id == option.id)
+                        .and_then(|old| old.default_value.as_ref())
+                        .filter(|default| option.values.iter().any(|value| &value.id == *default))
+                        .cloned();
+                }
+            }
+            changed |= current.selects != selects;
             current.selects = selects;
-            changed
         }
+        changed
     }
 
     /// Creates a driver. Must be called within a Tokio runtime only when
@@ -742,9 +745,6 @@ impl HarnessDriver for AcpDriver {
 
     fn catalog_routes(&self, agent: &str) -> Option<Vec<EndpointId>> {
         let config = self.agents.get(agent)?;
-        if config.env_from_endpoint != Some(EndpointEnvMapping::Gemini) {
-            return None;
-        }
         let mut routes: Vec<_> = self
             .offers
             .lock()
@@ -753,7 +753,8 @@ impl HarnessDriver for AcpDriver {
             .filter_map(|(_, endpoint)| *endpoint)
             .collect();
         routes.sort_unstable();
-        Some(routes)
+        (config.env_from_endpoint == Some(EndpointEnvMapping::Gemini) || !routes.is_empty())
+            .then_some(routes)
     }
 
     /// `session/load` restores the conversation under the agent's saved
