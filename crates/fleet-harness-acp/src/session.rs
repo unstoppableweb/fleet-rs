@@ -1694,6 +1694,10 @@ impl Shared {
         } else {
             self.close_ready.notify_one();
         }
+        self.finish_prompt(turns, None, |_, pending| {
+            let cancelled = pending.cancel.filter(LaunchCancellation::is_cancelled);
+            Err(cancelled.map_or(HarnessError::Closed, |_| HarnessError::LaunchCancelled))
+        });
     }
 
     async fn close_request(&self) -> CloseMode {

@@ -629,6 +629,46 @@ async fn connection_loss_settles_a_staged_checked_start_before_drain() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn local_close_settles_a_staged_checked_start_before_drain() {
+    for (mode, cancelled) in [(CloseMode::Stop, false), (CloseMode::Park, true)] {
+        let (session, mut events, mut peer) = prompt_fixture().await;
+        let (entered, release) = hold_prompt(&session, false);
+        let cancel = LaunchCancellation::new(CancellationToken::new());
+        let mut start = Box::pin(session.start_launch_turn(
+            TurnId::new(),
+            TurnInput::text("unused"),
+            None,
+            None,
+            &cancel,
+        ));
+        assert!(futures::poll!(&mut start).is_pending());
+        tokio::time::timeout(STALL, entered).await.unwrap().unwrap();
+        if cancelled {
+            cancel.cancel();
+        }
+        session.close(mode).await.unwrap();
+        let exit = tokio::time::timeout(STALL / 2, events.recv()).await;
+        assert!(
+            matches!(
+                exit,
+                Ok(Some(
+                    HarnessEvent::Exited { error: None }
+                        | HarnessEvent::UnconfirmedExit { error: None }
+                ))
+            ),
+            "{exit:?}"
+        );
+        let result = futures::poll!(&mut start);
+        assert!(
+            matches!(&result, Poll::Ready(Err(HarnessError::NotDispatched(cause))) if matches!((cause.as_ref(), cancelled), (HarnessError::Closed, false) | (HarnessError::LaunchCancelled, true))),
+            "{result:?}"
+        );
+        release.send(()).unwrap();
+        assert_eq!(peer.drain(&session).await, [] as [Value; 0]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn checked_start_reports_cancellation_at_writer_commit_for_closed_session() {
     let (session, _, mut peer) = prompt_fixture().await;
     let (entered, release) = hold_prompt(&session, false);

@@ -927,7 +927,9 @@ and posts one notice for each message. To send a refused message, send it again.
 
 The `delivery_unknown` notice means Fleet cannot confirm whether it sent the held message. A resend requires a new request.
 If Fleet reports `delivery_unknown` for the oldest held message, it removes the later held messages and posts a `held_turn_not_sent` notice for each one.
-After the send command exits, run `fleet session transcript <ses>` to read the `delivery_unknown` notice for the held message.
+A held receipt confirms only that Fleet accepted the message for a later send,
+and `fleet session transcript <ses>` shows a `delivery_unknown` notice if Fleet
+later records that outcome.
 
 A key, `--attach`, `--if-state`, `--if-busy reject`, non-text input, a deadline,
 an agent caller, or MCP prevents holding.

@@ -218,6 +218,9 @@ impl From<HarnessError> for CallError {
         match e {
             HarnessError::Closed => Self::Gone,
             HarnessError::Busy => Self::Busy(ServiceError::from(HarnessError::Busy)),
+            HarnessError::NotDispatched(ref cause) if matches!(**cause, HarnessError::Busy) => {
+                Self::Busy(e.into())
+            }
             other => Self::Rejected(other.into()),
         }
     }
@@ -12210,6 +12213,14 @@ fn handoff_unreadable() -> ServiceError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn not_dispatched_busy_remains_retryable_and_unsent() {
+        let refusal = CallError::from(HarnessError::Busy.not_dispatched());
+        assert!(matches!(refusal, CallError::Busy(error) if error.not_sent));
+        let timeout = CallError::from(HarnessError::Timeout("unconfirmed enqueue"));
+        assert!(matches!(timeout, CallError::Rejected(error) if !error.not_sent));
+    }
 
     /// `input` as the broker sends it with a held report in front.
     fn behind_a_report(input: TurnInput) -> TurnInput {
