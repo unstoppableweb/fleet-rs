@@ -29,7 +29,10 @@ tracing.workspace = true
 uuid.workspace = true
 
 [target.'cfg(unix)'.dependencies]
+data-encoding.workspace = true
 rustix.workspace = true
+sha2.workspace = true
+shim-tempfile = { package = "tempfile", version = "3.27" }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

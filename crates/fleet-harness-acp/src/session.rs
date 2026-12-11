@@ -5409,12 +5409,15 @@ impl AcpSession {
                     prompt,
                 }));
             } else if let Err(error) = shared.register_prompt(check.clone(), prompt) {
+                let busy = matches!(&error, HarnessError::NotDispatched(cause) if matches!(**cause, HarnessError::Busy));
+                let cancelled = busy && cancel.is_some_and(LaunchCancellation::is_cancelled);
+                let cancelled = cancelled.then(|| HarnessError::LaunchCancelled.not_dispatched());
                 turns.prompt.take();
                 shared.discard_prompt(key);
                 if let Some(observe) = model_hook {
                     observe(TurnModelEvent::DispatchFailed);
                 }
-                return Err(error);
+                return Err(cancelled.unwrap_or(error));
             }
             check
         };
