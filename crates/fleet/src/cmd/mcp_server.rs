@@ -1256,15 +1256,17 @@ mod tests {
         #[cfg(windows)]
         {
             assert!(parse_reference(r"file:C:\secrets\tok", &name, "TOKEN").is_ok());
+            assert!(parse_reference(r"file:C:\a\..\b", &name, "TOKEN").is_ok());
             assert!(parse_reference(r"file:~\sub\tok", &name, "TOKEN").is_ok());
             assert!(parse_reference("file:/etc/tok", &name, "TOKEN").is_err());
         }
         #[cfg(not(windows))]
         {
             assert!(parse_reference("file:/etc/tok", &name, "TOKEN").is_ok());
+            assert!(parse_reference("file:/a/../b", &name, "TOKEN").is_ok());
             assert!(parse_reference(r"file:C:\secrets\tok", &name, "TOKEN").is_err());
         }
-        for bad in ["file:~/", "file:~/../x", r"file:C:\a\..\b", "file:C:rel"] {
+        for bad in ["file:~/", "file:~/../x", r"file:~\..\x", "file:C:rel"] {
             assert!(parse_reference(bad, &name, "TOKEN").is_err(), "{bad}");
         }
     }

@@ -1106,17 +1106,15 @@ mod tests {
         crate::win_fs::grant_everyone_read_for_test(&ok_file, false).unwrap();
         assert!(get(&ok_file).await.is_err() && get(dir.path()).await.is_err());
         let big = mk("big.txt", &vec![b'x'; MAX_SECRET_BYTES + 1]);
-        assert!(
-            get(&big)
-                .await
-                .unwrap_err()
-                .to_string()
-                .contains("too large")
-        );
-        let entry = vdir.join(FileVault::filename("api-key"));
-        let alias = dir.path().join("alias.txt");
+        let err = get(&big).await.unwrap_err().to_string();
+        assert!(err.contains("too large"));
+        let vn = FileVault::filename("api-key");
+        let (entry, alias) = (vdir.join(&vn), dir.path().join("alias.txt"));
+        let dotdot = dir.path().join("other/../secrets").join(&vn);
+        std::fs::create_dir(dir.path().join("other")).unwrap();
         std::fs::hard_link(&entry, &alias).unwrap();
-        assert!(matches!(get(&entry).await, Err(SecretError::Invalid(_))));
-        assert!(matches!(get(&alias).await, Err(SecretError::Invalid(_))));
+        for p in [&entry, &alias, &dotdot] {
+            assert!(matches!(get(p).await, Err(SecretError::Invalid(_))));
+        }
     }
 }

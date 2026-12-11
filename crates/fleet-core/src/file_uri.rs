@@ -47,10 +47,9 @@ fn is_secret_file_path_for(p: &str, win: bool) -> bool {
         return !t.is_empty() && !t.starts_with(['/', '\\']) && !drv && !has_dotdot(t, true);
     }
     if win {
-        let abs = p.strip_prefix(r"\\?\").unwrap_or(p);
-        is_windows_drive_path(abs) && !has_dotdot(&abs[3..], true)
+        is_windows_drive_path(p.strip_prefix(r"\\?\").unwrap_or(p))
     } else {
-        p.starts_with('/') && !has_dotdot(p, false)
+        p.starts_with('/')
     }
 }
 fn bad_chars(s: &str) -> bool {
@@ -239,7 +238,7 @@ mod tests {
             let (p, e) = r.split_once('=').unwrap();
             assert_eq!(path_to_encoded_uri(Path::new(p)).as_deref(), Some(e));
         }
-        for r in r"/etc/k,1,0|~/sub/tok,1,1|~\sub\tok,0,1|C:\a\k,0,1|C:/a/k,0,1|\\?\C:\a\k,0,1|~/,0,0|~\,0,0|~/../x,0,0|~\..\x,0,0|~/C:\x,0,0|~//x,0,0|~\a\..\b,0,0|C:\a\..\b,0,0|/a/../b,0,0|C:rel,0,0|rel/k,0,0".split('|') {
+        for r in r"/etc/k,1,0|~/sub/tok,1,1|~\sub\tok,0,1|C:\a\k,0,1|C:/a/k,0,1|\\?\C:\a\k,0,1|~/,0,0|~\,0,0|~/../x,0,0|~\..\x,0,0|~/C:\x,0,0|~//x,0,0|~\a\..\b,0,0|C:\a\..\b,0,1|/a/../b,1,0|C:rel,0,0|rel/k,0,0".split('|') {
             let p: Vec<_> = r.split(',').collect();
             let got = (is_secret_file_path_for(p[0], false), is_secret_file_path_for(p[0], true));
             assert_eq!(got, (p[1] == "1", p[2] == "1"), "{}", p[0]);
