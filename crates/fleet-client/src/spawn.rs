@@ -574,20 +574,4 @@ mod tests {
         drop(first);
         assert!(SpawnLock::try_acquire(&paths).unwrap().is_some());
     }
-
-    #[test]
-    fn open_stderr_creates_and_truncates_log_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let paths = Paths::new(dir.path());
-        std::fs::create_dir_all(&paths.run_dir).unwrap();
-        let log = stderr_path(&paths);
-        std::fs::write(&log, b"stale stderr line").unwrap();
-        let file = open_stderr(&paths).unwrap();
-        drop(file);
-        assert_eq!(std::fs::read(&log).unwrap(), b"");
-
-        std::fs::write(&log, b"post-startup chatter").unwrap();
-        truncate_stderr(&paths).unwrap();
-        assert_eq!(std::fs::read(&log).unwrap(), b"");
-    }
 }

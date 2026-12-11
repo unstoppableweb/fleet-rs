@@ -161,39 +161,137 @@ impl Connector {
 #[cfg(windows)]
 pub(crate) fn validate_local_pipe_path(path: &std::path::Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt as _;
-
     const PREFIX: &[u8] = br"\\.\pipe\";
-
+    let invalid = |m| std::io::Error::new(std::io::ErrorKind::InvalidInput, m);
     let units: Vec<u16> = path.as_os_str().encode_wide().collect();
     if units.contains(&0) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "named pipe path contains embedded NUL",
-        ));
+        return Err(invalid("named pipe path contains embedded NUL"));
     }
-    if units.len() <= PREFIX.len() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "expected local named pipe path under \\\\.\\pipe\\",
-        ));
+    let ok = units.len() > PREFIX.len()
+        && units[..PREFIX.len()]
+            .iter()
+            .zip(PREFIX)
+            .all(|(&a, &e)| u8::try_from(a).is_ok_and(|b| b.to_ascii_lowercase() == e));
+    ok.then_some(())
+        .ok_or_else(|| invalid(r"expected local named pipe path under \\.\pipe\"))
+}
+
+#[cfg(windows)]
+mod win_pipe_auth {
+    #![expect(
+        unsafe_code,
+        reason = "isolated kernel32/advapi32 FFI to verify named-pipe server owner SID"
+    )]
+
+    use std::ffi::c_void;
+    use std::io;
+    use std::mem::size_of;
+    use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
+    use std::ptr;
+
+    #[repr(C)]
+    struct TokenUser {
+        sid: *mut c_void,
+        _attributes: u32,
     }
-    let prefix_matches = units[..PREFIX.len()]
-        .iter()
-        .zip(PREFIX)
-        .all(|(&actual, &expected)| {
-            u8::try_from(actual).is_ok_and(|b| b.to_ascii_lowercase() == expected)
-        });
-    if !prefix_matches {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "expected local named pipe path under \\\\.\\pipe\\",
-        ));
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn GetLastError() -> u32;
+        fn GetNamedPipeServerProcessId(pipe: *mut c_void, pid: *mut u32) -> i32;
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
     }
-    Ok(())
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn OpenProcessToken(proc_h: *mut c_void, access: u32, tok: *mut *mut c_void) -> i32;
+        fn GetTokenInformation(
+            tok: *mut c_void,
+            class: u32,
+            info: *mut c_void,
+            len: u32,
+            ret: *mut u32,
+        ) -> i32;
+        fn EqualSid(a: *mut c_void, b: *mut c_void) -> i32;
+    }
+
+    fn process_user_sid(proc_h: *mut c_void) -> io::Result<Vec<usize>> {
+        let mut raw_tok = ptr::null_mut();
+        // SAFETY: `proc_h` is a valid process handle and `raw_tok` receives an owned token.
+        if unsafe { OpenProcessToken(proc_h, 0x0008, &raw mut raw_tok) } == 0 || raw_tok.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `OpenProcessToken` succeeded and returned an owned handle.
+        let tok = unsafe { OwnedHandle::from_raw_handle(raw_tok) };
+        let (h, mut need) = (tok.as_raw_handle(), 0u32);
+        // SAFETY: Querying required `TokenUser` (class 1) byte length with a null buffer.
+        if unsafe { GetTokenInformation(h, 1, ptr::null_mut(), 0, &raw mut need) } == 0 {
+            // SAFETY: Reads thread-local error set by `GetTokenInformation`.
+            let err = unsafe { GetLastError() };
+            if err != 122 {
+                return Err(io::Error::from_raw_os_error(
+                    i32::try_from(err).unwrap_or(0),
+                ));
+            }
+        }
+        let n = usize::try_from(need).map_err(|_| io::Error::other("token size overflow"))?;
+        let mut buf = vec![0usize; n.max(size_of::<TokenUser>()).div_ceil(size_of::<usize>())];
+        let len = u32::try_from(buf.len() * size_of::<usize>())
+            .map_err(|_| io::Error::other("token len overflow"))?;
+        let mut got = 0u32;
+        // SAFETY: `buf` is word-aligned for `TokenUser` and writable for `len` bytes.
+        if unsafe { GetTokenInformation(h, 1, buf.as_mut_ptr().cast(), len, &raw mut got) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut ok = usize::try_from(got).unwrap_or(0) >= size_of::<TokenUser>();
+        if ok {
+            // SAFETY: `got >= size_of::<TokenUser>()` in word-aligned `buf`.
+            ok = !unsafe { (*buf.as_ptr().cast::<TokenUser>()).sid }.is_null();
+        }
+        ok.then_some(buf)
+            .ok_or_else(|| io::Error::other("invalid TOKEN_USER response"))
+    }
+
+    pub(super) fn verify_server_same_user(
+        pipe: &tokio::net::windows::named_pipe::NamedPipeClient,
+    ) -> io::Result<()> {
+        let denied = |m: &'static str| io::Error::new(io::ErrorKind::PermissionDenied, m);
+        let mut pid = 0u32;
+        // SAFETY: `pipe` owns an open named-pipe client handle and `pid` is writable.
+        if unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &raw mut pid) } == 0
+            || pid == 0
+        {
+            return Err(denied("could not determine named pipe server PID"));
+        }
+        // SAFETY: `OpenProcess` (`PROCESS_QUERY_LIMITED_INFORMATION` = 0x1000) returns null or an owned handle.
+        let raw = unsafe { OpenProcess(0x1000, 0, pid) };
+        if raw.is_null() {
+            return Err(denied("named pipe server belongs to another user"));
+        }
+        // SAFETY: `OpenProcess` succeeded and returned an owned process handle.
+        let proc_h = unsafe { OwnedHandle::from_raw_handle(raw) };
+        let srv = process_user_sid(proc_h.as_raw_handle())
+            .map_err(|_| denied("could not verify named pipe server owner"))?;
+        // SAFETY: `GetCurrentProcess` returns the pseudo-handle for this process.
+        let own = process_user_sid(unsafe { GetCurrentProcess() })
+            .map_err(|_| denied("could not query current user SID"))?;
+        // SAFETY: Both buffers hold validated `TokenUser` structs with non-null SIDs.
+        let eq = unsafe {
+            EqualSid(
+                (*srv.as_ptr().cast::<TokenUser>()).sid,
+                (*own.as_ptr().cast::<TokenUser>()).sid,
+            )
+        };
+        (eq != 0)
+            .then_some(())
+            .ok_or_else(|| denied("named pipe server belongs to another user"))
+    }
 }
 
 /// Connects to a local Windows named pipe. It retries for a bounded time on
-/// `ERROR_PIPE_BUSY` and uses identification-level security quality of service.
+/// `ERROR_PIPE_BUSY`, uses identification-level security quality of service,
+/// and verifies that the server process belongs to the current user SID.
 #[cfg(windows)]
 async fn connect_named_pipe(
     path: &std::path::Path,
@@ -215,7 +313,12 @@ async fn connect_named_pipe(
         let mut opts = ClientOptions::new();
         opts.security_qos_flags(SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION);
         match opts.open(path) {
-            Ok(client) => return Ok(client),
+            Ok(client) => {
+                win_pipe_auth::verify_server_same_user(&client).map_err(|error| {
+                    ClientError::io(format!("verify {}", path.display()), error)
+                })?;
+                return Ok(client);
+            }
             Err(error) if error.raw_os_error().map(i32::cast_unsigned) == Some(ERROR_PIPE_BUSY) => {
                 if tokio::time::Instant::now() >= deadline {
                     return Err(ClientError::io(
