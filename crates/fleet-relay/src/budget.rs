@@ -115,19 +115,26 @@ impl Charge {
             self.bytes = bytes;
             return true;
         };
+        let _reservation;
         if bytes <= self.bytes {
             session.sub(self.bytes - bytes);
             manager.sub(self.bytes - bytes);
         } else {
             let more = bytes - self.bytes;
             let lock = session.floor_lock.as_ref().filter(|_| manager.guard != 0);
-            // Lock order: session, then manager. Never hold the mutex across an await.
-            let _reservation = lock.map(|lock| lock.lock().unwrap_or_else(PoisonError::into_inner));
+            // Take the session state mutex first if needed. This section takes no other lock.
+            // The manager budget has no mutex. Never hold this mutex across an await.
+            _reservation = lock.map(|lock| lock.lock().unwrap_or_else(PoisonError::into_inner));
             let Ok(session_before) = session.try_add(more, session.limit) else {
                 return false;
             };
             let within_floor = lock.is_some() && session_before + more <= CONTROL_FLOOR_BYTES;
             let guard = usize::from(!within_floor) * manager.guard;
+            #[cfg(test)]
+            if let Some(barrier) = tests::PAUSE_ADMISSION.take() {
+                barrier.wait();
+                barrier.wait();
+            }
             if manager.try_add(more, manager.limit - guard).is_err() {
                 session.sub(more);
                 return false;
@@ -162,7 +169,14 @@ impl PartialEq for Charge {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+    use std::sync::Barrier;
+
     use super::*;
+
+    std::thread_local! {
+        pub(super) static PAUSE_ADMISSION: Cell<Option<Arc<Barrier>>> = const { Cell::new(None) };
+    }
 
     #[test]
     fn charges_respect_both_budgets_and_release_on_drop() {
@@ -237,7 +251,20 @@ mod tests {
             let [mut first, mut second] = [(); 2].map(|()| Charge::new(&session, &manager));
             assert!(first.resize(held));
             std::thread::scope(|scope| {
-                scope.spawn(|| first.resize(held + 1));
+                let barrier = (pads[0] == 128 * MIB).then(|| Arc::new(Barrier::new(2)));
+                let pause = barrier.clone();
+                let first = &mut first;
+                scope.spawn(move || {
+                    PAUSE_ADMISSION.set(pause);
+                    first.resize(held + 1)
+                });
+                if let Some(barrier) = barrier {
+                    barrier.wait();
+                    if session.floor_lock.as_ref().unwrap().try_lock().is_ok() {
+                        second.resize(1);
+                    }
+                    barrier.wait();
+                }
                 second.resize(1);
             });
             let sum = first.bytes() + second.bytes();
