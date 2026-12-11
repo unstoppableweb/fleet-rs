@@ -82,9 +82,6 @@ impl EnvPolicy {
     /// Add the fixed Unix search directories before applying later launch edits.
     #[must_use]
     pub fn with_harness_path(self) -> Self {
-        if !cfg!(unix) {
-            return self;
-        }
         let path = match self.ops.iter().rev().find(|op| match op {
             EnvOp::Set(name, _) | EnvOp::Remove(name) => name == "PATH",
         }) {
@@ -92,24 +89,13 @@ impl EnvPolicy {
             Some(EnvOp::Remove(_)) => return self,
             None => match &self.base {
                 EnvBase::Clean => None,
-                EnvBase::Allowlist(names) if !names.iter().any(|name| name == "PATH") => {
-                    return self;
-                }
+                EnvBase::Allowlist(names) if !names.iter().any(|name| name == "PATH") => None,
                 _ => std::env::var_os("PATH"),
             },
         };
-        let Some(path) = path.filter(|path| !path.is_empty()) else {
-            return self;
-        };
-        let mut entries: Vec<_> = std::env::split_paths(&path).collect();
-        for dir in HARNESS_FALLBACK_DIRS.map(PathBuf::from) {
-            if !entries.contains(&dir) {
-                entries.push(dir);
-            }
-        }
-        match std::env::join_paths(entries) {
-            Ok(path) => self.set("PATH", path),
-            Err(_) => self,
+        match path.as_deref().and_then(harness_path) {
+            Some(path) => self.set("PATH", path),
+            None => self,
         }
     }
 
@@ -157,6 +143,20 @@ impl EnvPolicy {
             }
         }
     }
+}
+
+/// Append fixed Unix fallback directories to a nonempty PATH.
+pub fn harness_path(path: &OsStr) -> Option<OsString> {
+    if !cfg!(unix) || path.is_empty() {
+        return None;
+    }
+    let mut entries: Vec<_> = std::env::split_paths(path).collect();
+    for dir in HARNESS_FALLBACK_DIRS.map(PathBuf::from) {
+        if !entries.contains(&dir) {
+            entries.push(dir);
+        }
+    }
+    std::env::join_paths(entries).ok()
 }
 
 impl fmt::Debug for EnvPolicy {

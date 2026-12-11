@@ -415,6 +415,7 @@ pub(crate) struct CustomAgent {
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct CodexSection {
     pub(crate) enabled: bool,
+    /// Keep a configured bare name for PATH lookup at launch.
     pub(crate) binary: Option<PathBuf>,
     /// Default `[[endpoints]]` profile for Codex sessions.
     pub(crate) endpoint: Option<compact_str::CompactString>,
@@ -571,15 +572,17 @@ fn codex_config(
         let dirs = fallback_dirs.map(PathBuf::from);
         let fallback = cfg!(unix) && path.as_ref().is_some_and(|path| !path.is_empty());
         let dirs = if fallback { dirs.as_slice() } else { &[] };
-        codex.binary = locate_bare(binary.clone(), path.as_deref(), dirs);
+        let candidate = locate_bare(binary.clone(), path.as_deref(), dirs);
+        warn_if_unresolvable("codex", &candidate, false);
+        codex.binary.clone_from(binary);
     } else {
         codex.binary = default_binary("codex");
+        warn_if_unresolvable("codex", &codex.binary, true);
     }
     codex.connection.initialize_timeout = codex_initialize_timeout(
         codex.connection.initialize_timeout,
         std::env::var(CODEX_INITIALIZE_TIMEOUT_ENV).ok().as_deref(),
     );
-    warn_if_unresolvable("codex", &codex.binary, section.binary.is_none());
     // Kept beside the child registry: a restart sweeps the old app-server,
     // and this keeps its unconfirmed threads refused until it is gone.
     codex.quarantine_log = Some(
@@ -1671,14 +1674,25 @@ esac
         std::fs::write(&binary, "#!/bin/sh\n").unwrap();
         std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
         let section = parse("[codex]\nbinary = 'fixture-codex'").unwrap().codex;
-        let config = codex_config(
-            &section,
-            root.path(),
-            &fleet_proc::SweepReport::default(),
-            [root.path().to_str().unwrap(), "/fixture/other"],
+        let warnings = root.path().join("warnings.log");
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(std::fs::File::create(&warnings).unwrap())
+            .finish();
+        let config = tracing::subscriber::with_default(subscriber, || {
+            codex_config(
+                &section,
+                root.path(),
+                &fleet_proc::SweepReport::default(),
+                [root.path().to_str().unwrap(), "/fixture/other"],
+            )
+        });
+        assert_eq!(
+            config.binary,
+            Path::new("fixture-codex"),
+            "keep the bare name"
         );
-        assert_eq!(config.binary, binary);
-        assert!(resolves(&config.binary));
+        assert!(!resolves(&config.binary));
+        assert_eq!(std::fs::metadata(&warnings).unwrap().len(), 0);
     }
 
     #[cfg(unix)]
