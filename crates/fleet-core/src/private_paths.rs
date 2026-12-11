@@ -52,7 +52,6 @@ struct WinHome {
     bounded: bool,
     len: usize,
 }
-
 fn parse_win_home(raw: &str, native: &'static str, uri: &'static str, b: bool) -> Option<WinHome> {
     let owned = crate::file_uri::strip_verbatim(raw.trim_end_matches(['/', '\\']));
     let c = owned.trim_end_matches(['/', '\\']);
@@ -77,7 +76,6 @@ fn parse_win_home(raw: &str, native: &'static str, uri: &'static str, b: bool) -
         len: c.len(),
     })
 }
-
 fn match_win_sep(s: &str) -> Option<usize> {
     if matches!(s.as_bytes().first(), Some(b'\\' | b'/')) {
         return Some(1);
@@ -85,15 +83,12 @@ fn match_win_sep(s: &str) -> Option<usize> {
     let p = s.get(..3)?;
     (p.eq_ignore_ascii_case("%2f") || p.eq_ignore_ascii_case("%5c")).then_some(3)
 }
-
 fn match_seg_ci_pct(s: &str, seg: &str) -> Option<usize> {
     let (hb, mut pos) = (s.as_bytes(), 0);
     for &want in seg.as_bytes() {
         let (got, step) = if hb.get(pos) == Some(&b'%') && pos + 2 < hb.len() {
-            (
-                u8::from_str_radix(std::str::from_utf8(&hb[pos + 1..pos + 3]).ok()?, 16).ok()?,
-                3,
-            )
+            let hx = std::str::from_utf8(&hb[pos + 1..pos + 3]).ok()?;
+            (u8::from_str_radix(hx, 16).ok()?, 3)
         } else {
             (*hb.get(pos)?, 1)
         };
@@ -104,30 +99,29 @@ fn match_seg_ci_pct(s: &str, seg: &str) -> Option<usize> {
     }
     s.is_char_boundary(pos).then_some(pos)
 }
-
 fn is_win_boundary(after: &str) -> bool {
-    let ok_ch = |c: char| matches!(c, '/' | '\\' | '"' | '\'' | '`') || c.is_whitespace();
-    after.chars().next().is_none_or(ok_ch) || match_win_sep(after).is_some()
+    after
+        .chars()
+        .next()
+        .is_none_or(|c| matches!(c, '/' | '\\' | '"' | '\'' | '`') || c.is_whitespace())
+        || match_win_sep(after).is_some()
 }
-
 fn match_win_home_at(s: &str, h: &WinHome) -> Option<(usize, &'static str)> {
     let (mut pos, repl, rest) = if let Some(drv) = h.drv {
-        let p = usize::from(s.starts_with(r"\\?\")) * 4;
-        let b = s.as_bytes();
+        let (p, b) = (usize::from(s.starts_with(r"\\?\")) * 4, s.as_bytes());
         if !(b.get(p).is_some_and(|c| c.eq_ignore_ascii_case(&drv)) && b.get(p + 1) == Some(&b':'))
         {
             return None;
         }
         (p + 2, h.native, &h.parts[..])
     } else {
-        let (p, repl) = [
+        let pfx = [
             (r"\\?\UNC\", h.native),
             ("file://", h.uri),
             (r"\\", h.native),
             ("//", h.native),
-        ]
-        .into_iter()
-        .find_map(|(k, r)| {
+        ];
+        let (p, repl) = pfx.into_iter().find_map(|(k, r)| {
             s.get(..k.len())
                 .is_some_and(|x| x.eq_ignore_ascii_case(k))
                 .then_some((k.len(), r))
@@ -144,7 +138,6 @@ fn match_win_home_at(s: &str, h: &WinHome) -> Option<(usize, &'static str)> {
     }
     (!h.bounded || is_win_boundary(&s[pos..])).then_some((pos, repl))
 }
-
 fn replace_win_homes(text: &str, homes: &[WinHome]) -> String {
     if homes.is_empty() {
         return text.to_owned();
@@ -250,16 +243,15 @@ mod tests {
     fn windows_homes_are_hidden_across_casing_and_separators() {
         let fl = [r"C:\U\A\.fleet".into(), r"\\?\C:\U\A\.fleet".into()];
         let unc = [r"\\s\sh\.fleet".to_owned()];
-        let (u, al, ms) = (Some(r"C:\U\A"), Some(r"C:\U\A B"), Some(r"\\s\a b"));
-        let rows: &[(&[String], Option<&str>, &str)] = &[
+        let cases: &[(&[String], Option<&str>, &str)] = &[
             (
                 &fl,
-                u,
+                Some(r"C:\U\A"),
                 r"\\?\C:\U\A\.fleet\r c:\u\a\.fleet\d C:\U\A\p|$FLEET_HOME\r $FLEET_HOME\d ~\p",
             ),
             (
                 &[],
-                u,
+                Some(r"C:\U\A"),
                 r"C:\U\A2\p C:\U\A file:///C:/U/A/r|C:\U\A2\p ~ file:///~/r",
             ),
             (
@@ -274,12 +266,12 @@ mod tests {
             ),
             (
                 &[],
-                al,
+                Some(r"C:\U\A B"),
                 "file:///C:/U/A%20B/r file:///C:/U/A%20B%2Fr file:///C:/U/A%20B%5Cr file:///C:/U/A%20B2/r|file:///~/r file:///~%2Fr file:///~%5Cr file:///C:/U/A%20B2/r",
             ),
             (
                 &[],
-                ms,
+                Some(r"\\s\a b"),
                 "file://s/a%20b/x file://s/a%20b%2Fx file://s/a%20b2/x|file://~/x file://~%2Fx file://s/a%20b2/x",
             ),
             (
@@ -289,11 +281,11 @@ mod tests {
             ),
             (
                 &[],
-                al,
+                Some(r"C:\U\A B"),
                 r"C:\U/A%20B\r file:///c:/U%5CA%20B/r C:/U%2FA%20B2/r|~\r file:///~/r C:/U%2FA%20B2/r",
             ),
         ];
-        for &(f, usr, pair) in rows {
+        for &(f, usr, pair) in cases {
             let (inp, want) = pair.split_once('|').unwrap();
             assert_eq!(hide_with(inp, f, usr), want, "{inp}");
         }

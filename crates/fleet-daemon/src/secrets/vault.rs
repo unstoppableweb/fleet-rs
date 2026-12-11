@@ -88,11 +88,14 @@ impl FileVault {
         }
         #[cfg(windows)]
         {
-            let abs = std::path::absolute(&this.dir).map_err(|_| unavailable())?;
+            let (u, abs) = (
+                |_| unavailable(),
+                std::path::absolute(&this.dir).map_err(|_| unavailable())?,
+            );
             match crate::win_fs::open_existing_private_dir(&abs) {
                 Ok(_) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    crate::win_fs::create_private_dir(&abs).map_err(|_| unavailable())?;
+                    let _ = crate::win_fs::create_private_dir(&abs).map_err(u)?;
                 }
                 Err(_) => return Err(unavailable()),
             }
@@ -186,16 +189,9 @@ impl FileVault {
 
     #[cfg(windows)]
     fn remove_temporaries(&self) -> Result<(), SecretError> {
-        use fleet_core::win_fs as wfs;
         let (_ex, (dir, p)) = (LOCK.write(), self.directory()?);
-        let acc = wfs::DELETE | wfs::FILE_READ_ATTRIBUTES | wfs::SYNCHRONIZE;
         for n in Self::windows_files(&p, |n| n.starts_with(".tmp-"))? {
-            if let Some(f) = opt_not_found(open_win_child(&dir, n.as_ref(), acc))? {
-                wfs::file_identity(&f)
-                    .and_then(|i| i.stable_id())
-                    .map_err(|_| unavailable())?;
-                wfs::delete_handle(&f).map_err(|_| unavailable())?;
-            }
+            unlink_win_child(&dir, n.as_ref())?;
         }
         Ok(())
     }
@@ -219,9 +215,10 @@ impl FileVault {
 
     #[cfg(windows)]
     fn directory(&self) -> Result<(File, PathBuf), SecretError> {
-        let abs = std::path::absolute(&self.dir).map_err(|_| unavailable())?;
-        let dir = crate::win_fs::open_existing_private_dir(&abs).map_err(|_| unavailable())?;
-        let path = fleet_core::win_fs::handle_final_path(&dir).map_err(|_| unavailable())?;
+        let u = |_| unavailable();
+        let abs = std::path::absolute(&self.dir).map_err(u)?;
+        let dir = crate::win_fs::open_existing_private_dir(&abs).map_err(u)?;
+        let path = fleet_core::win_fs::handle_final_path(&dir).map_err(u)?;
         Ok((dir, path))
     }
 
@@ -357,17 +354,16 @@ impl Vault for FileVault {
 
 #[cfg(windows)]
 fn open_win_child(dir: &File, name: &std::ffi::OsStr, acc: u32) -> std::io::Result<File> {
-    use fleet_core::win_fs as wfs;
-    wfs::open_child_no_follow(
+    use fleet_core::win_fs as w;
+    w::open_child_no_follow(
         dir,
         name,
         acc,
-        wfs::SHARE_ALL,
-        wfs::FILE_OPEN,
-        wfs::FILE_NON_DIRECTORY_FILE,
+        w::SHARE_ALL,
+        w::FILE_OPEN,
+        w::FILE_NON_DIRECTORY_FILE,
     )
 }
-
 #[cfg(windows)]
 fn opt_not_found<T>(res: std::io::Result<T>) -> Result<Option<T>, SecretError> {
     match res {
@@ -376,47 +372,59 @@ fn opt_not_found<T>(res: std::io::Result<T>) -> Result<Option<T>, SecretError> {
         Err(_) => Err(unavailable()),
     }
 }
+#[cfg(windows)]
+fn unlink_win_child(dir: &File, name: &std::ffi::OsStr) -> Result<(), SecretError> {
+    use fleet_core::win_fs as w;
+    let acc = w::DELETE | w::FILE_READ_ATTRIBUTES | w::SYNCHRONIZE;
+    if let Some(f) = opt_not_found(open_win_child(dir, name, acc))? {
+        let f_id = w::file_identity(&f).and_then(|i| i.stable_id());
+        f_id.and_then(|_| w::delete_handle(&f))
+            .map_err(|_| unavailable())?;
+    }
+    Ok(())
+}
 
 #[cfg(windows)]
 impl Vault for FileVault {
     fn put(&self, id: &str, value: &Secret) -> Result<(), SecretError> {
-        let lim = entry_limit(id);
-        if value.expose().is_empty() || value.expose().len() > lim {
+        let (lim, raw) = (entry_limit(id), value.expose());
+        if raw.is_empty() || raw.len() > lim {
             return Err(SecretError::Invalid(format!(
                 "vault value must contain 1 to {lim} bytes"
             )));
         }
-        let (u, _ex, (dir, _)) = (|_| unavailable(), LOCK.write(), self.directory()?);
+        let (_ex, (dir, _)) = (LOCK.write(), self.directory()?);
         let tmp = format!(".tmp-{:032x}", rand::random::<u128>());
-        let mut f = crate::win_fs::create_private_file_new_in(&dir, tmp.as_ref()).map_err(u)?;
+        let mut f = crate::win_fs::create_private_file_new_in(&dir, tmp.as_ref())
+            .map_err(|_| unavailable())?;
+        let dst = Self::filename(id);
         let res = f
-            .write_all(value.expose().as_bytes())
+            .write_all(raw.as_bytes())
             .and_then(|()| f.sync_all())
-            .and_then(|()| {
-                crate::win_fs::replace_handle_into(&f, &dir, Self::filename(id).as_ref(), true)
-            })
-            .map_err(u);
+            .and_then(|()| crate::win_fs::replace_handle_into(&f, &dir, dst.as_ref(), true))
+            .map_err(|_| unavailable());
         if res.is_err() {
             let _ = fleet_core::win_fs::delete_handle(&f);
         }
         res
     }
-
     fn get(&self, id: &str) -> Result<Option<Secret>, SecretError> {
-        use fleet_core::win_fs as wfs;
-        let (u, lim, (dir, _)) = (|_| unavailable(), entry_limit(id), self.directory()?);
-        let acc = wfs::FILE_GENERIC_READ | wfs::READ_CONTROL;
+        use fleet_core::win_fs as w;
+        let (lim, (dir, _)) = (entry_limit(id), self.directory()?);
+        let acc = w::FILE_GENERIC_READ | w::READ_CONTROL;
         let Some(f) = opt_not_found(open_win_child(&dir, Self::filename(id).as_ref(), acc))? else {
             return Ok(None);
         };
-        crate::win_fs::verify_private_handle(&f, false, true).map_err(u)?;
-        let info = wfs::file_identity(&f).map_err(u)?;
-        info.stable_id().map_err(u)?;
+        crate::win_fs::verify_private_handle(&f, false, true).map_err(|_| unavailable())?;
+        let info = w::file_identity(&f).map_err(|_| unavailable())?;
+        info.stable_id().map_err(|_| unavailable())?;
+        let mut bytes = Vec::new();
         if info.size > lim as u64 {
             return Err(unavailable());
         }
-        let mut bytes = Vec::new();
-        f.take(lim as u64 + 1).read_to_end(&mut bytes).map_err(u)?;
+        f.take(lim as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| unavailable())?;
         if bytes.is_empty() || bytes.len() > lim {
             return Err(unavailable());
         }
@@ -424,48 +432,37 @@ impl Vault for FileVault {
             String::from_utf8(bytes).map_err(|_| unavailable())?,
         )))
     }
-
     fn delete(&self, id: &str) -> Result<(), SecretError> {
-        use fleet_core::win_fs as wfs;
         let (_ex, (dir, _)) = (LOCK.write(), self.directory()?);
-        let acc = wfs::DELETE | wfs::FILE_READ_ATTRIBUTES | wfs::SYNCHRONIZE;
-        if let Some(f) = opt_not_found(open_win_child(&dir, Self::filename(id).as_ref(), acc))? {
-            wfs::file_identity(&f)
-                .and_then(|i| i.stable_id())
-                .map_err(|_| unavailable())?;
-            wfs::delete_handle(&f).map_err(|_| unavailable())?;
-        }
-        Ok(())
+        unlink_win_child(&dir, Self::filename(id).as_ref())
     }
-
     fn lost_headers(&self) -> Result<Vec<Secret>, SecretError> {
         let (_, dp) = self.directory()?;
-        Self::windows_files(&dp, |n| {
+        let is_lost = |n: &str| {
             n.starts_with(super::sealed::LOST_HEADER_PREFIX) && super::sealed::is_header_id(n)
-        })?
-        .iter()
-        .filter_map(|n| self.get(n).transpose())
-        .collect()
+        };
+        Self::windows_files(&dp, is_lost)?
+            .iter()
+            .filter_map(|n| self.get(n).transpose())
+            .collect()
     }
-
     fn unsealed_entries(&self) -> Result<usize, SecretError> {
-        let (dir, dp) = self.directory()?;
-        let pfx = super::sealed::SEALED_PREFIX.as_bytes();
-        let mut unsealed = 0;
-        for name in Self::windows_files(&dp, |n| {
-            !n.starts_with(".tmp-") && !super::sealed::is_header_id(n)
-        })? {
+        let ((dir, dp), pfx, mut n) = (
+            self.directory()?,
+            super::sealed::SEALED_PREFIX.as_bytes(),
+            0,
+        );
+        let keep = |s: &str| !s.starts_with(".tmp-") && !super::sealed::is_header_id(s);
+        for name in Self::windows_files(&dp, keep)? {
             if let Ok(mut f) =
                 open_win_child(&dir, name.as_ref(), fleet_core::win_fs::FILE_GENERIC_READ)
             {
                 let mut head = vec![0; pfx.len()];
-                let n = f.read(&mut head).unwrap_or(0);
-                if head.get(..n) != Some(pfx) {
-                    unsealed += 1;
-                }
+                let r = f.read(&mut head).unwrap_or(0);
+                n += usize::from(head.get(..r) != Some(pfx));
             }
         }
-        Ok(unsealed)
+        Ok(n)
     }
 }
 
@@ -515,25 +512,27 @@ pub(super) fn refuse_opened(
     expected: fleet_core::win_fs::StableFileId,
     vault: &Path,
 ) -> Result<(), SecretError> {
-    use fleet_core::win_fs as wfs;
+    use fleet_core::win_fs as w;
     use std::io::ErrorKind::{IsADirectory, NotFound};
     let u = |_| unavailable();
-    let abs = std::path::absolute(vault).map_err(u)?;
-    let Some(dir) = opt_not_found(wfs::open_dir_walk_no_follow(&abs))? else {
+    let Some(dir) = opt_not_found(w::open_dir_walk_no_follow(
+        &std::path::absolute(vault).map_err(u)?,
+    ))?
+    else {
         return Ok(());
     };
-    let vp = wfs::handle_final_path(&dir).map_err(u)?;
-    let Some(entries) = opt_not_found(std::fs::read_dir(vp))? else {
+    let Some(entries) = opt_not_found(std::fs::read_dir(w::handle_final_path(&dir).map_err(u)?))?
+    else {
         return Ok(());
     };
     for e in entries {
         let Some(e) = opt_not_found(e)? else { continue };
-        let f = match open_win_child(&dir, &e.file_name(), wfs::FILE_READ_ATTRIBUTES) {
+        let f = match open_win_child(&dir, &e.file_name(), w::FILE_READ_ATTRIBUTES) {
             Ok(f) => f,
             Err(err) if matches!(err.kind(), NotFound | IsADirectory) => continue,
             Err(_) => return Err(unavailable()),
         };
-        if wfs::file_identity(&f).map_err(u)?.stable_id().map_err(u)? == expected {
+        if w::file_identity(&f).map_err(u)?.stable_id().map_err(u)? == expected {
             return Err(SecretError::Invalid(
                 "file references cannot read fleet's secret vault".into(),
             ));
@@ -545,19 +544,20 @@ pub(super) fn refuse_opened(
 #[cfg(all(test, windows))]
 pub(crate) fn grant_everyone_for_test(path: &Path, is_dir: bool) -> std::io::Result<()> {
     use crate::server::win_pipe::{OwnerOnlySd, current_user_sid};
-    use fleet_core::win_fs as wfs;
+    use fleet_core::win_fs as w;
     use std::os::windows::io::AsRawHandle as _;
     use std::ptr::null_mut as n0;
-    use windows_sys::Win32::{Security as ws, Security::Authorization as wsa, Storage::FileSystem};
-    let (p, l) = wfs::open_parent_and_leaf_no_follow(&std::path::absolute(path)?)?;
-    let opt = if is_dir {
-        wfs::FILE_DIRECTORY_FILE
-    } else {
-        wfs::FILE_NON_DIRECTORY_FILE
+    use windows_sys::Win32::{
+        Security as ws, Security::Authorization as wsa, Storage::FileSystem as fs,
     };
-    let acc =
-        FileSystem::WRITE_DAC | wfs::READ_CONTROL | wfs::FILE_READ_ATTRIBUTES | wfs::SYNCHRONIZE;
-    let h = wfs::open_child_no_follow(&p, &l, acc, wfs::SHARE_ALL, wfs::FILE_OPEN, opt)?;
+    let (p, l) = w::open_parent_and_leaf_no_follow(&std::path::absolute(path)?)?;
+    let opt = if is_dir {
+        w::FILE_DIRECTORY_FILE
+    } else {
+        w::FILE_NON_DIRECTORY_FILE
+    };
+    let acc = fs::WRITE_DAC | w::READ_CONTROL | w::FILE_READ_ATTRIBUTES | w::SYNCHRONIZE;
+    let h = w::open_child_no_follow(&p, &l, acc, w::SHARE_ALL, w::FILE_OPEN, opt)?;
     let (sid, ace) = (
         current_user_sid()?.to_sid_string()?,
         if is_dir { "OICI" } else { "" },
@@ -567,21 +567,12 @@ pub(crate) fn grant_everyone_for_test(path: &Path, is_dir: bool) -> std::io::Res
     let info = ws::DACL_SECURITY_INFORMATION | ws::PROTECTED_DACL_SECURITY_INFORMATION;
     // SAFETY: `sd.raw()` is a valid security descriptor; `h` has `WRITE_DAC`.
     let st = unsafe {
-        if ws::GetSecurityDescriptorDacl(sd.raw(), &raw mut pr, &raw mut acl, &raw mut df) == 0
-            || pr == 0
-            || acl.is_null()
-        {
+        let ok = ws::GetSecurityDescriptorDacl(sd.raw(), &raw mut pr, &raw mut acl, &raw mut df);
+        if ok == 0 || pr == 0 || acl.is_null() {
             return Err(std::io::Error::other("missing test DACL"));
         }
-        wsa::SetSecurityInfo(
-            h.as_raw_handle().cast(),
-            wsa::SE_FILE_OBJECT,
-            info,
-            n0(),
-            n0(),
-            acl,
-            n0(),
-        )
+        let rh = h.as_raw_handle().cast();
+        wsa::SetSecurityInfo(rh, wsa::SE_FILE_OBJECT, info, n0(), n0(), acl, n0())
     };
     (st == 0)
         .then_some(())

@@ -2295,15 +2295,20 @@ mod tests {
     #[tokio::test]
     async fn refuse_fleet_dirs_is_case_insensitive_and_handles_missing_home() {
         let tmp = crate::test_tempdir::tempdir().unwrap();
-        let home = tmp.path().join("FleetHome");
-        let run = tmp.path().join(r"FleetHome\RunDir");
+        let (home, run) = (
+            tmp.path().join("FleetHome"),
+            tmp.path().join(r"FleetHome\RunDir"),
+        );
         std::fs::create_dir_all(&home).unwrap();
         let up = PathBuf::from(home.to_string_lossy().to_ascii_uppercase()).join(r"MIRRORS\repo");
-        assert!(Inner::refuse_dirs(&up, [&home, &run]).await.is_err());
         let miss = tmp.path().join("MissingFleetHome");
         let lo = PathBuf::from(miss.to_string_lossy().to_ascii_lowercase()).join("sub");
+        assert!(Inner::refuse_dirs(&up, [&home, &run]).await.is_err());
         assert!(Inner::refuse_dirs(&lo, [&miss, &run]).await.is_err());
-        let other = tmp.path().join(r"FleetHomeOther\repo");
-        assert!(Inner::refuse_dirs(&other, [&home, &run]).await.is_ok());
+        assert!(
+            Inner::refuse_dirs(&tmp.path().join(r"FleetHomeOther\repo"), [&home, &run])
+                .await
+                .is_ok()
+        );
     }
 }

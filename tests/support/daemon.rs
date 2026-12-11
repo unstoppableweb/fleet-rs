@@ -214,15 +214,12 @@ pub(crate) use win_guard::process_is_alive;
 )]
 mod win_guard {
     use std::ffi::{OsStr, OsString, c_void};
-    use std::mem::{size_of, size_of_val};
     use std::os::windows::ffi::OsStringExt as _;
     use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
     use std::path::{Path, PathBuf};
-    use std::ptr::null_mut;
-
+    use std::{mem::size_of, ptr::null_mut};
     type H = *mut c_void;
     type Ft = [u32; 2];
-
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetCurrentProcess() -> H;
@@ -240,83 +237,50 @@ mod win_guard {
         fn GetTokenInformation(t: H, c: u32, b: H, l: u32, r: *mut u32) -> i32;
         fn EqualSid(a: H, b: H) -> i32;
     }
-
-    const fn ft_u64([lo, hi]: Ft) -> u64 {
-        ((hi as u64) << 32) | (lo as u64)
-    }
-
     pub(crate) fn current_filetime() -> u64 {
         let mut ft: Ft = [0; 2];
         // SAFETY: `ft` is writable storage for `GetSystemTimeAsFileTime`.
         unsafe { GetSystemTimeAsFileTime(&raw mut ft) };
-        ft_u64(ft)
+        (u64::from(ft[1]) << 32) | u64::from(ft[0])
     }
-
     pub(crate) fn process_is_alive(pid: u32) -> bool {
-        if pid == 0 {
-            return false;
-        }
         // SAFETY: `OpenProcess` returns null or an owned handle; `WaitForSingleObject` checks exit.
-        unsafe {
-            let raw = OpenProcess(0x0010_1000, 0, pid);
-            if raw.is_null() {
-                return GetLastError() != 87;
+        pid != 0
+            && unsafe {
+                let raw = OpenProcess(0x0010_1000, 0, pid);
+                if raw.is_null() {
+                    GetLastError() != 87
+                } else {
+                    let h = OwnedHandle::from_raw_handle(raw);
+                    WaitForSingleObject(h.as_raw_handle(), 0) != 0
+                }
             }
-            let h = OwnedHandle::from_raw_handle(raw);
-            WaitForSingleObject(h.as_raw_handle(), 0) != 0
-        }
     }
-
     fn same_user_sid(proc_handle: H) -> bool {
         const W: usize = 128usize.div_ceil(size_of::<usize>());
-        let user_buf = |p: H| -> Option<[usize; W]> {
+        let sid_buf = |p: H| -> Option<[usize; W]> {
             let (mut raw, mut buf, mut need) = (null_mut(), [0usize; W], 0u32);
-            let cap = u32::try_from(size_of_val(&buf)).unwrap_or(0);
+            let cap = u32::try_from(std::mem::size_of_val(&buf)).unwrap_or(0);
             // SAFETY: `p` is a valid process handle; `buf` holds `TOKEN_USER` + trailing SID.
             unsafe {
                 if OpenProcessToken(p, 0x0008, &raw mut raw) == 0 {
                     return None;
                 }
                 let t = OwnedHandle::from_raw_handle(raw);
-                let bp = buf.as_mut_ptr().cast();
-                let ok = GetTokenInformation(t.as_raw_handle(), 1, bp, cap, &raw mut need);
-                let valid = ok != 0
-                    && usize::try_from(need).unwrap_or(0) >= size_of::<usize>()
-                    && buf[0] != 0;
-                valid.then_some(buf)
+                let (th, bp) = (t.as_raw_handle(), buf.as_mut_ptr().cast());
+                let ok = GetTokenInformation(th, 1, bp, cap, &raw mut need);
+                (ok != 0 && usize::try_from(need).unwrap_or(0) >= size_of::<usize>() && buf[0] != 0)
+                    .then_some(buf)
             }
         };
-        // SAFETY: `GetCurrentProcess` returns the current process pseudo-handle.
-        let (Some(a), Some(b)) = (
-            user_buf(unsafe { GetCurrentProcess() }),
-            user_buf(proc_handle),
-        ) else {
-            return false;
-        };
-        // SAFETY: Both `buf[0]` pointers stay valid inside `a`/`b` across `EqualSid`.
-        unsafe { EqualSid(a[0] as H, b[0] as H) != 0 }
-    }
-
-    fn is_fleetd_handle(h: H) -> bool {
-        for cap in [512usize, 32_768] {
-            let (mut buf, mut len) = (vec![0u16; cap], u32::try_from(cap).unwrap_or(u32::MAX));
-            // SAFETY: `h` has `PROCESS_QUERY_LIMITED_INFORMATION`; `buf` holds `len` UTF-16 units.
-            if unsafe { QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &raw mut len) } != 0 {
-                let n = usize::try_from(len).unwrap_or(0).min(buf.len());
-                let p = PathBuf::from(OsString::from_wide(&buf[..n]));
-                return p
-                    .file_name()
-                    .and_then(OsStr::to_str)
-                    .is_some_and(|s| s.eq_ignore_ascii_case("fleetd.exe"));
-            }
-            // SAFETY: Reads thread-local Win32 error from the failed call above.
-            if unsafe { GetLastError() } != 122 {
-                break;
-            }
+        // SAFETY: `GetCurrentProcess` is valid; both `buf[0]` pointers live inside `a`/`b`.
+        unsafe {
+            let (Some(a), Some(b)) = (sid_buf(GetCurrentProcess()), sid_buf(proc_handle)) else {
+                return false;
+            };
+            EqualSid(a[0] as H, b[0] as H) != 0
         }
-        false
     }
-
     pub(crate) fn drop_home(home: &Path, created_at: u64) {
         use fleet_core::win_fs as wfs;
         let exp = wfs::home_pipe_path(home);
@@ -344,15 +308,22 @@ mod win_guard {
                     continue;
                 }
                 let h = OwnedHandle::from_raw_handle(raw);
-                let mut ft: [Ft; 4] = [[0; 2]; 4];
-                let p = ft.as_mut_ptr();
-                if is_fleetd_handle(h.as_raw_handle())
-                    && GetProcessTimes(h.as_raw_handle(), p, p.add(1), p.add(2), p.add(3)) != 0
-                    && ft_u64(ft[0]) >= min_ft
-                    && same_user_sid(h.as_raw_handle())
+                let (mut ft, mut buf, mut len) = ([[0u32; 2]; 4], [0u16; 1024], 1024u32);
+                let (rh, p) = (h.as_raw_handle(), ft.as_mut_ptr());
+                let ok_img = QueryFullProcessImageNameW(rh, 0, buf.as_mut_ptr(), &raw mut len) != 0
+                    && PathBuf::from(OsString::from_wide(
+                        &buf[..usize::try_from(len).unwrap_or(0).min(1024)],
+                    ))
+                    .file_name()
+                    .and_then(OsStr::to_str)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("fleetd.exe"));
+                if ok_img
+                    && GetProcessTimes(rh, p, p.add(1), p.add(2), p.add(3)) != 0
+                    && ((u64::from(ft[0][1]) << 32) | u64::from(ft[0][0])) >= min_ft
+                    && same_user_sid(rh)
                 {
-                    let _ = TerminateProcess(h.as_raw_handle(), 1);
-                    let _ = WaitForSingleObject(h.as_raw_handle(), 5_000);
+                    let _ = TerminateProcess(rh, 1);
+                    let _ = WaitForSingleObject(rh, 5_000);
                 }
             }
         }

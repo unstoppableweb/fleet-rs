@@ -301,9 +301,10 @@ fn source_policy(
         ]
         .into_iter()
         .flat_map(|(env, rel, subs)| {
-            std::iter::once(home.join(rel))
-                .chain(configured(env))
-                .flat_map(move |dir| subs.split('|').map(move |sub| dir.join(sub)))
+            [Some(home.join(rel)), configured(env)]
+                .into_iter()
+                .flatten()
+                .flat_map(move |d| subs.split('|').map(move |s| d.join(s)))
         }),
     );
     check_against(
@@ -397,28 +398,20 @@ fn missing_location(path: &Path, self_link: bool) -> io::Result<(PathBuf, PathBu
         }
         #[cfg(windows)]
         {
-            use crate::win_fs as wfs;
+            use crate::win_fs as w;
             let _ = self_link;
-            match wfs::open_dir_walk_no_follow(&base) {
-                Ok(p)
-                    if wfs::open_child_no_follow(
-                        &p,
-                        first,
-                        wfs::FILE_READ_ATTRIBUTES,
-                        wfs::SHARE_ALL,
-                        wfs::FILE_OPEN,
-                        0,
-                    )
-                    .is_err_and(|e| absent(&e)) => {}
-                Err(e)
-                    if e.kind() == io::ErrorKind::NotADirectory
-                        && wfs::open_file_walk_no_follow(
-                            &base,
-                            wfs::FILE_READ_ATTRIBUTES,
-                            wfs::SHARE_ALL,
-                        )
-                        .is_ok() => {}
-                _ => return Err(protected()),
+            let (ra, sh, op) = (w::FILE_READ_ATTRIBUTES, w::SHARE_ALL, w::FILE_OPEN);
+            let ok = match w::open_dir_walk_no_follow(&base) {
+                Ok(p) => {
+                    w::open_child_no_follow(&p, first, ra, sh, op, 0).is_err_and(|e| absent(&e))
+                }
+                Err(e) => {
+                    e.kind() == io::ErrorKind::NotADirectory
+                        && w::open_file_walk_no_follow(&base, ra, sh).is_ok()
+                }
+            };
+            if !ok {
+                return Err(protected());
             }
             return Ok((base.clone(), base.join(suffix)));
         }
@@ -445,34 +438,33 @@ fn reject_reserved_windows_path(path: &Path) -> io::Result<()> {
 
 #[cfg(windows)]
 fn windows_path_identity(path: &Path) -> io::Result<crate::win_fs::StableFileId> {
-    use crate::win_fs as wfs;
-    let f = wfs::open_dir_walk_no_follow(path).or_else(|_| {
-        wfs::open_file_walk_no_follow(path, wfs::FILE_READ_ATTRIBUTES, wfs::SHARE_ALL)
-    })?;
-    wfs::file_identity(&f)?.stable_id()
+    use crate::win_fs as w;
+    let f = w::open_dir_walk_no_follow(path)
+        .or_else(|_| w::open_file_walk_no_follow(path, w::FILE_READ_ATTRIBUTES, w::SHARE_ALL))?;
+    w::file_identity(&f)?.stable_id()
 }
 
 #[cfg(windows)]
 fn windows_leaf_id(path: &Path, opts: u32) -> io::Result<crate::win_fs::FileIdentity> {
-    use crate::win_fs as wfs;
-    let (p, l) = wfs::open_parent_and_leaf_no_follow(path)?;
-    let e = wfs::open_child_no_follow(
+    use crate::win_fs as w;
+    let (p, l) = w::open_parent_and_leaf_no_follow(path)?;
+    let e = w::open_child_no_follow(
         &p,
         &l,
-        wfs::FILE_READ_ATTRIBUTES,
-        wfs::SHARE_ALL,
-        wfs::FILE_OPEN,
+        w::FILE_READ_ATTRIBUTES,
+        w::SHARE_ALL,
+        w::FILE_OPEN,
         opts,
     )?;
-    wfs::file_identity(&e)
+    w::file_identity(&e)
 }
 
 #[cfg(windows)]
 fn verify_pinned_regular(path: &Path, pinned: &fs::File) -> io::Result<u64> {
-    use crate::win_fs as wfs;
+    use crate::win_fs as w;
     let (eid, pid) = (
-        windows_leaf_id(path, wfs::FILE_NON_DIRECTORY_FILE)?,
-        wfs::file_identity(pinned)?,
+        windows_leaf_id(path, w::FILE_NON_DIRECTORY_FILE)?,
+        w::file_identity(pinned)?,
     );
     if pid.is_dir()
         || pid.is_reparse_point()
@@ -804,10 +796,9 @@ impl PreparedAttachment {
                 hook(&self.path)?;
             }
             crate::win_fs::read_exact_at(&self.file, &mut bytes, 0)?;
-            if crate::win_fs::file_identity(&self.file)?.size != size {
-                return Err(invalid_copy());
-            }
-            Ok((size, bytes))
+            (crate::win_fs::file_identity(&self.file)?.size == size)
+                .then_some((size, bytes))
+                .ok_or_else(invalid_copy)
         }
         #[cfg(not(any(unix, windows)))]
         {
@@ -1301,32 +1292,35 @@ mod tests {
             fs::create_dir_all(file.parent().unwrap())?;
             fs::write(file, b"fixture")?;
         }
+        let kube = std::env::join_paths([root.join("kube-one"), root.join("kube-two")]).unwrap();
         let mut cmd = std::process::Command::new(std::env::current_exe()?);
         cmd.args([
             "--exact",
             "attachment::paths::tests::credential_stores_are_not_attachment_or_reference_sources",
         ])
-        .env(CASE, &root)
-        .env("HOME", &root)
-        .env("USERPROFILE", &root)
-        .env("APPDATA", root.join("appdata"))
-        .env("LOCALAPPDATA", root.join("localappdata"))
-        .env("XDG_CONFIG_HOME", root.join("xdg"))
-        .env("DOCKER_CONFIG", root.join("docker"))
-        .env(
-            "KUBECONFIG",
-            std::env::join_paths([root.join("kube-one"), root.join("kube-two")]).unwrap(),
-        )
-        .env("AWS_SHARED_CREDENTIALS_FILE", root.join("aws-credentials"))
-        .env("AWS_CONFIG_FILE", root.join("aws-config"))
-        .env("AWS_WEB_IDENTITY_TOKEN_FILE", root.join("web-token"));
+        .envs([
+            (CASE, root.as_os_str()),
+            ("HOME", root.as_os_str()),
+            ("USERPROFILE", root.as_os_str()),
+            ("KUBECONFIG", &kube),
+        ]);
+        for (k, v) in [
+            ("APPDATA", "appdata"),
+            ("LOCALAPPDATA", "localappdata"),
+            ("XDG_CONFIG_HOME", "xdg"),
+            ("DOCKER_CONFIG", "docker"),
+            ("AWS_SHARED_CREDENTIALS_FILE", "aws-credentials"),
+            ("AWS_CONFIG_FILE", "aws-config"),
+            ("AWS_WEB_IDENTITY_TOKEN_FILE", "web-token"),
+        ] {
+            cmd.env(k, root.join(v));
+        }
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt as _;
             cmd.creation_flags(0x0800_0000);
         }
-        let status = cmd.status()?;
-        assert!(status.success());
+        assert!(cmd.status()?.success());
         Ok(())
     }
 
@@ -1363,36 +1357,25 @@ mod tests {
             );
             let miss = dir.path().join("absent").join("leaf.txt");
             assert!(check_against(&miss, &miss, None, std::iter::empty()).is_err());
+            let (outside, junc) = (tempfile::tempdir()?, dir.path().join("redirect"));
+            let (pd, ii) = (io::ErrorKind::PermissionDenied, io::ErrorKind::InvalidInput);
+            fs::write(outside.path().join("note.txt"), b"outside")?;
+            tempfile::create_ntfs_junction(&junc, outside.path())?;
+            assert_eq!(open_regular(&junc.join("note.txt")).unwrap_err().kind(), pd);
+            assert_eq!(open_directory(&junc).unwrap_err().kind(), pd);
+            fs::remove_dir(&junc)?;
+            for bad in [r"C:\tmp\CON", r"C:\tmp\NUL.txt", r"C:\tmp\aux "] {
+                let p = Path::new(bad);
+                assert_eq!(SourceLocation::resolve(p).unwrap_err().kind(), ii);
+                assert_eq!(open_regular(p).unwrap_err().kind(), ii);
+            }
         }
         let _ = dm;
         let settings = dir.path().join(".claude.json");
         fs::create_dir(dir.path().join("fleet"))?;
         fs::write(&settings, b"x")?;
-        assert_eq!(
-            check_in_home(&settings, &home.join("fleet"), dir.path(), None)
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::PermissionDenied
-        );
-        Ok(())
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn windows_redirected_parent_junction_and_reserved_names_are_rejected() -> io::Result<()> {
-        let (dir, outside) = (tempfile::tempdir()?, tempfile::tempdir()?);
-        let (pd, ii) = (io::ErrorKind::PermissionDenied, io::ErrorKind::InvalidInput);
-        fs::write(outside.path().join("note.txt"), b"outside")?;
-        let junc = dir.path().join("redirect");
-        tempfile::create_ntfs_junction(&junc, outside.path())?;
-        assert_eq!(open_regular(&junc.join("note.txt")).unwrap_err().kind(), pd);
-        assert_eq!(open_directory(&junc).unwrap_err().kind(), pd);
-        fs::remove_dir(&junc)?;
-        for bad in [r"C:\tmp\CON", r"C:\tmp\NUL.txt", r"C:\tmp\aux "] {
-            let p = Path::new(bad);
-            assert_eq!(SourceLocation::resolve(p).unwrap_err().kind(), ii);
-            assert_eq!(open_regular(p).unwrap_err().kind(), ii);
-        }
+        let err = check_in_home(&settings, &home.join("fleet"), dir.path(), None).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
         Ok(())
     }
 }

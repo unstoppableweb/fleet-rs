@@ -43,11 +43,7 @@ use tempfile::TempDir;
 const WAIT: Duration = Duration::from_secs(30);
 
 fn fleetd_bin() -> PathBuf {
-    let bin_name = if cfg!(windows) {
-        "fleetd.exe"
-    } else {
-        "fleetd"
-    };
+    let bin_name = ["fleetd", "fleetd.exe"][usize::from(cfg!(windows))];
     if let Some(bin) = std::env::var_os("FLEETD_BIN").filter(|v| !v.is_empty()) {
         return PathBuf::from(bin);
     }

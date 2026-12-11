@@ -524,7 +524,7 @@ fn read_secret_file_windows(
     what: &str,
     vault_dir: &std::path::Path,
 ) -> Result<Secret, SecretError> {
-    use fleet_core::win_fs as wfs;
+    use fleet_core::win_fs as w;
     use std::io::Read as _;
     let unavail = |e: std::io::Error| SecretError::Unavailable(format!("{what}: {}", io_kind(&e)));
     let map_open = |e: std::io::Error| match e.kind() {
@@ -536,42 +536,40 @@ fn read_secret_file_windows(
         }
         _ => unavail(e),
     };
-    let acc = wfs::FILE_GENERIC_READ | wfs::READ_CONTROL;
+    let acc = w::FILE_GENERIC_READ | w::READ_CONTROL;
     let mut f = if let Some(home) = home {
-        let home_fd = wfs::open_dir_walk_no_follow(home).map_err(map_open)?;
-        let segs: Vec<_> = path
-            .components()
-            .filter_map(|c| match c {
-                std::path::Component::Normal(s) => Some(s),
-                _ => None,
-            })
-            .collect();
-        let (leaf, parents) = segs.split_last().ok_or_else(|| {
+        let home_fd = w::open_dir_walk_no_follow(home).map_err(map_open)?;
+        let mut segs = path.components().filter_map(|c| match c {
+            std::path::Component::Normal(s) => Some(s),
+            _ => None,
+        });
+        let mut cur = home_fd.try_clone().map_err(unavail)?;
+        let mut prev = segs.next().ok_or_else(|| {
             SecretError::Invalid("`file:` needs an absolute path on this host".into())
         })?;
-        let mid = wfs::FILE_TRAVERSE | wfs::FILE_READ_ATTRIBUTES | wfs::SYNCHRONIZE;
-        let mut cur = None;
-        for seg in parents {
-            let d = cur.as_ref().unwrap_or(&home_fd);
-            cur = Some(
-                wfs::open_child_no_follow(
-                    d,
-                    seg,
-                    mid,
-                    wfs::SHARE_ALL,
-                    wfs::FILE_OPEN,
-                    wfs::FILE_DIRECTORY_FILE,
-                )
-                .map_err(map_open)?,
-            );
-        }
-        let d = cur.as_ref().unwrap_or(&home_fd);
-        let f = wfs::open_child_no_follow(d, leaf, acc, wfs::SHARE_ALL, wfs::FILE_OPEN, 0)
+        let mid = w::FILE_TRAVERSE | w::FILE_READ_ATTRIBUTES | w::SYNCHRONIZE;
+        for next in segs {
+            cur = w::open_child_no_follow(
+                &cur,
+                prev,
+                mid,
+                w::SHARE_ALL,
+                w::FILE_OPEN,
+                w::FILE_DIRECTORY_FILE,
+            )
             .map_err(map_open)?;
-        if wfs::file_identity(&f).map_err(unavail)?.is_dir() {
-            return Err(SecretError::Unavailable(format!("{what} is not a file")));
+            prev = next;
         }
-        if !wfs::is_within_dir_handle(&f, &home_fd).map_err(unavail)? {
+        let f = w::open_child_no_follow(
+            &cur,
+            prev,
+            acc,
+            w::SHARE_ALL,
+            w::FILE_OPEN,
+            w::FILE_NON_DIRECTORY_FILE,
+        )
+        .map_err(map_open)?;
+        if !w::is_within_dir_handle(&f, &home_fd).map_err(unavail)? {
             return Err(SecretError::Invalid(
                 "`file:` home reference resolves outside home".into(),
             ));
@@ -579,12 +577,12 @@ fn read_secret_file_windows(
         f
     } else {
         let abs = std::path::absolute(path).map_err(unavail)?;
-        wfs::open_file_walk_no_follow(&abs, acc, wfs::SHARE_ALL).map_err(map_open)?
+        w::open_file_walk_no_follow(&abs, acc, w::SHARE_ALL).map_err(map_open)?
     };
     crate::win_fs::verify_private_handle(&f, false, false).map_err(|e| {
         SecretError::Unavailable(format!("{what} is not private ({})", io_kind(&e)))
     })?;
-    let id = wfs::file_identity(&f).map_err(unavail)?;
+    let id = w::file_identity(&f).map_err(unavail)?;
     if id.size > MAX_SECRET_BYTES as u64 {
         return Err(SecretError::Unavailable(format!("{what} is too large")));
     }
@@ -1151,14 +1149,13 @@ mod tests {
         use crate::secrets::vault::{FileVault, Vault as _};
         use std::io::Write as _;
 
-        let dir = tempfile::tempdir().unwrap();
+        let (dir, outside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let vdir = dir.path().join("secrets");
         FileVault::open(&vdir)
             .unwrap()
             .put("api-key", &Secret::new("vault-secret"))
             .unwrap();
-        let mk = |n: &str, d: &[u8]| {
-            let p = dir.path().join(n);
+        let mk = |p: std::path::PathBuf, d: &[u8]| {
             crate::win_fs::create_private_file_new(&p)
                 .unwrap()
                 .write_all(d)
@@ -1170,11 +1167,14 @@ mod tests {
             let rf = r(&format!("file:{}", p.display()));
             async move { s.resolve(&rf).await }
         };
-        let ok_file = mk("tok.txt", b"my-token\nsecond\n");
+        let ok_file = mk(dir.path().join("tok.txt"), b"my-token\nsecond\n");
         assert_eq!(get(&ok_file).await.unwrap().expose(), "my-token");
         crate::secrets::vault::grant_everyone_for_test(&ok_file, false).unwrap();
         assert!(get(&ok_file).await.is_err() && get(dir.path()).await.is_err());
-        let big = mk("big.txt", &vec![b'x'; MAX_SECRET_BYTES + 1]);
+        let big = mk(
+            dir.path().join("big.txt"),
+            &vec![b'x'; MAX_SECRET_BYTES + 1],
+        );
         assert!(
             get(&big)
                 .await
@@ -1190,13 +1190,9 @@ mod tests {
         for p in [&entry, &alias, &dotdot] {
             assert!(matches!(get(p).await, Err(SecretError::Invalid(_))));
         }
-        let (home_dir, outside) = (dir.path().join("home"), tempfile::tempdir().unwrap());
+        let home_dir = dir.path().join("home");
         std::fs::create_dir(&home_dir).unwrap();
-        let out_sec = outside.path().join("tok.txt");
-        crate::win_fs::create_private_file_new(&out_sec)
-            .unwrap()
-            .write_all(b"out\n")
-            .unwrap();
+        let _ = mk(outside.path().join("tok.txt"), b"out\n");
         let junc = home_dir.join("escape");
         tempfile::create_ntfs_junction(&junc, outside.path()).unwrap();
         let rel = std::path::Path::new("escape/tok.txt");

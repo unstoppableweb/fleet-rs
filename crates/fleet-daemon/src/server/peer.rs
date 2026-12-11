@@ -89,28 +89,28 @@ pub(crate) fn daemon_session(me: u32) -> DaemonSession {
     ]
     .iter()
     .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()));
-    let Some(initial_console) = super::win_pipe::console_process_ids() else {
+    let Some(init) = super::win_pipe::console_process_ids() else {
         return DaemonSession::Unknown;
     };
-    if detach && !in_agent_session && initial_console.iter().all(|&pid| pid == me) {
+    if detach && !in_agent_session && init.iter().all(|&pid| pid == me) {
         return DaemonSession::Leads(me);
     }
     let mut last_snap = None;
     let external = collect_external_console_pids(me, || {
-        let snap = fleet_proc::ProcessSnapshot::capture()?;
-        let console = super::win_pipe::console_process_ids()?;
-        let ref_snap = last_snap.insert(snap);
-        let chains: Vec<(u32, Vec<u32>)> = console
+        let (snap, console) = (
+            fleet_proc::ProcessSnapshot::capture()?,
+            super::win_pipe::console_process_ids()?,
+        );
+        let s = last_snap.insert(snap);
+        let chains = console
             .iter()
-            .filter(|&&pid| pid != me)
-            .map(|&pid| (pid, ref_snap.parent_chain(pid, MAX_WALK)))
+            .filter(|&&p| p != me)
+            .map(|&p| (p, s.parent_chain(p, MAX_WALK)))
             .collect();
         Some((console, chains))
     });
     resolve_windows_daemon_session(me, detach, in_agent_session, external.as_deref(), || {
-        last_snap
-            .as_ref()
-            .map(|snap| snap.parent_chain(me, MAX_WALK))
+        last_snap.as_ref().map(|s| s.parent_chain(me, MAX_WALK))
     })
 }
 
@@ -121,28 +121,19 @@ fn collect_external_console_pids(
 ) -> Option<Vec<u32>> {
     for _ in 0..3 {
         let (console, chains) = probe()?;
-        if console.iter().all(|&pid| pid == me) {
-            return Some(Vec::new());
-        }
-        let mut unseen = false;
-        let mut external = Vec::new();
-        for pid in console {
-            if pid == me {
-                continue;
-            }
+        let (mut unseen, mut ext) = (false, Vec::new());
+        for pid in console.into_iter().filter(|&p| p != me) {
             let chain = chains
                 .iter()
                 .find(|(p, _)| *p == pid)
-                .map_or(&[][..], |(_, c)| c.as_slice());
-            if chain.is_empty() {
-                unseen = true;
-            }
+                .map_or(&[][..], |(_, c)| c);
+            unseen |= chain.is_empty();
             if !chain.contains(&me) {
-                external.push(pid);
+                ext.push(pid);
             }
         }
-        if external.is_empty() || !unseen {
-            return Some(external);
+        if ext.is_empty() || !unseen {
+            return Some(ext);
         }
     }
     None
@@ -1072,22 +1063,26 @@ mod win_tests {
             resolve_windows_daemon_session(me, false, false, Some(&[me, 300]), || None),
             DaemonSession::Unknown
         );
-        // Unresolved console peer (`unseen` across all 3 attempts) or `None` probe fails closed.
-        let chain = || Some(vec![200, 300, 400]);
+        // Unresolved console peer or `None` probe fails closed; descendant peer is excluded.
+        let ch = || Some(vec![200, 300, 400]);
         let unseen =
             collect_external_console_pids(me, || Some((vec![me, 999], vec![(999, vec![])])));
-        assert_eq!(unseen, None);
-        assert_eq!(
-            resolve_windows_daemon_session(me, true, false, unseen.as_deref(), chain),
-            DaemonSession::Unknown
-        );
-        assert_eq!(collect_external_console_pids(me, || None), None);
-        // Descendant console peer is excluded so detached daemon still leads.
         let desc =
             collect_external_console_pids(me, || Some((vec![me, 500], vec![(500, vec![me])])));
-        assert_eq!(desc, Some(Vec::new()));
         assert_eq!(
-            resolve_windows_daemon_session(me, true, false, desc.as_deref(), chain),
+            (
+                unseen.as_ref(),
+                collect_external_console_pids(me, || None),
+                desc.as_deref()
+            ),
+            (None, None, Some(&[][..]))
+        );
+        assert_eq!(
+            resolve_windows_daemon_session(me, true, false, unseen.as_deref(), ch),
+            DaemonSession::Unknown
+        );
+        assert_eq!(
+            resolve_windows_daemon_session(me, true, false, desc.as_deref(), ch),
             DaemonSession::Leads(me)
         );
     }

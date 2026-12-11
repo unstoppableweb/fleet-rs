@@ -238,28 +238,28 @@ fn read_capped(path: &Path, cap: u64) -> Result<Vec<u8>, FileMapError> {
 
 #[cfg(windows)]
 fn walk_windows(
-    dir_handle: &fs::File,
+    dir_h: &fs::File,
     dir: &Path,
     prefix: &str,
-    options: &ReadDirOptions,
+    opts: &ReadDirOptions,
     files: &mut FileMap,
     total: &mut u64,
 ) -> Result<(), FileMapError> {
-    use fleet_core::win_fs as wfs;
+    use fleet_core::win_fs as w;
     use std::io::Read as _;
-    let fd = wfs::handle_final_path(dir_handle).map_err(io_err("read directory", dir))?;
-    let mut entries = fs::read_dir(&fd)
+    let rd = |p| io_err("read directory", p);
+    let mut entries = fs::read_dir(w::handle_final_path(dir_h).map_err(rd(dir))?)
         .and_then(Iterator::collect::<Result<Vec<_>, _>>)
-        .map_err(io_err("read directory", dir))?;
+        .map_err(rd(dir))?;
     entries.sort_by_key(fs::DirEntry::file_name);
-    let lim = options.limits;
+    let (lim, acc) = (opts.limits, w::FILE_GENERIC_READ | w::FILE_TRAVERSE);
     for entry in entries {
         let os_name = entry.file_name();
         let path = dir.join(&os_name);
         let Ok(name) = os_name.clone().into_string() else {
             return Err(FileMapError::NonUtf8Name(path));
         };
-        if options.exclude_names.contains(&name) {
+        if opts.exclude_names.contains(&name) {
             continue;
         }
         let rel = if prefix.is_empty() {
@@ -267,16 +267,14 @@ fn walk_windows(
         } else {
             format!("{prefix}/{name}")
         };
-        let acc = wfs::FILE_GENERIC_READ | wfs::FILE_TRAVERSE;
-        let child =
-            wfs::open_child_no_follow(dir_handle, &os_name, acc, wfs::SHARE_ALL, wfs::FILE_OPEN, 0)
-                .map_err(|e| map_win_open(&path, e))?;
-        let id = wfs::file_identity(&child).map_err(io_err("stat", &path))?;
+        let child = w::open_child_no_follow(dir_h, &os_name, acc, w::SHARE_ALL, w::FILE_OPEN, 0)
+            .map_err(|e| map_win_open(&path, e))?;
+        let id = w::file_identity(&child).map_err(io_err("stat", &path))?;
         if id.is_reparse_point() {
             return Err(FileMapError::NotRegular(path));
         }
         if id.is_dir() {
-            walk_windows(&child, &path, &rel, options, files, total)?;
+            walk_windows(&child, &path, &rel, opts, files, total)?;
             continue;
         }
         if files.len() >= lim.max_files {
@@ -285,7 +283,23 @@ fn walk_windows(
                 limit: lim.max_files,
             });
         }
-        check_win_size(&rel, id.size, *total, lim)?;
+        let chk = |sz: u64| {
+            if sz > lim.max_file_bytes {
+                Err(FileMapError::FileTooLarge {
+                    path: rel.clone(),
+                    size: sz,
+                    limit: lim.max_file_bytes,
+                })
+            } else if total.saturating_add(sz) > lim.max_total_bytes {
+                Err(FileMapError::PluginTooLarge {
+                    size: total.saturating_add(sz),
+                    limit: lim.max_total_bytes,
+                })
+            } else {
+                Ok(())
+            }
+        };
+        chk(id.size)?;
         let cap = lim
             .max_file_bytes
             .min(lim.max_total_bytes.saturating_sub(*total));
@@ -295,7 +309,7 @@ fn walk_windows(
             .read_to_end(&mut bytes)
             .map_err(io_err("read", &path))?;
         let read = bytes.len() as u64;
-        check_win_size(&rel, read, *total, lim)?;
+        chk(read)?;
         *total = total.saturating_add(read);
         files.insert(RelPath::new(rel)?, Bytes::from(bytes));
     }
@@ -312,35 +326,12 @@ fn map_win_open(path: &Path, e: std::io::Error) -> FileMapError {
     }
 }
 
-#[cfg(windows)]
-fn check_win_size(
-    rel: &str,
-    size: u64,
-    total: u64,
-    lim: FileMapLimits,
-) -> Result<(), FileMapError> {
-    if size > lim.max_file_bytes {
-        Err(FileMapError::FileTooLarge {
-            path: rel.into(),
-            size,
-            limit: lim.max_file_bytes,
-        })
-    } else if total.saturating_add(size) > lim.max_total_bytes {
-        Err(FileMapError::PluginTooLarge {
-            size: total.saturating_add(size),
-            limit: lim.max_total_bytes,
-        })
-    } else {
-        Ok(())
-    }
-}
-
 #[cfg(all(windows, test))]
 fn read_capped(path: &Path, cap: u64) -> Result<Vec<u8>, FileMapError> {
-    use fleet_core::win_fs as wfs;
+    use fleet_core::win_fs as w;
     use std::io::Read as _;
     let abs = std::path::absolute(path).map_err(io_err("open", path))?;
-    let f = wfs::open_file_walk_no_follow(&abs, wfs::FILE_GENERIC_READ, wfs::SHARE_ALL)
+    let f = w::open_file_walk_no_follow(&abs, w::FILE_GENERIC_READ, w::SHARE_ALL)
         .map_err(|e| map_win_open(path, e))?;
     let mut bytes = Vec::new();
     f.take(cap.saturating_add(1))
