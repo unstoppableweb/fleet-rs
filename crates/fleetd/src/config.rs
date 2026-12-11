@@ -563,10 +563,15 @@ fn codex_config(
     section: &CodexSection,
     home: &Path,
     swept: &fleet_proc::SweepReport,
+    fallback_dirs: [&str; 2],
 ) -> CodexConfig {
     let mut codex = CodexConfig::default();
     if let Some(binary) = &section.binary {
-        codex.binary.clone_from(binary);
+        let path = std::env::var_os("PATH");
+        let dirs = fallback_dirs.map(PathBuf::from);
+        let fallback = cfg!(unix) && path.as_ref().is_some_and(|path| !path.is_empty());
+        let dirs = if fallback { dirs.as_slice() } else { &[] };
+        codex.binary = locate_bare(binary.clone(), path.as_deref(), dirs);
     } else {
         codex.binary = default_binary("codex");
     }
@@ -640,7 +645,7 @@ pub(crate) fn build_drivers(
     }
 
     if cfg.codex.enabled {
-        let codex = codex_config(&cfg.codex, home, swept);
+        let codex = codex_config(&cfg.codex, home, swept, HARNESS_FALLBACK_DIRS);
         let driver = CodexDriver::with_supervisor(codex, supervisor.clone()).with_discovery_env(
             &daemon.agent_env,
             &daemon.agent_build.env_inherit(),
@@ -1586,12 +1591,14 @@ esac
             registry_problem: Some("it cannot be parsed".into()),
             ..fleet_proc::SweepReport::default()
         };
-        assert!(codex_config(&section, home, &damaged).swept_unknown);
+        let config = |report| codex_config(&section, home, report, HARNESS_FALLBACK_DIRS);
+        assert!(config(&damaged).swept_unknown);
         let app_server = unknown(fleet_harness_codex::APP_SERVER_LABEL);
-        assert!(codex_config(&section, home, &app_server).swept_unknown);
-        assert!(!codex_config(&section, home, &unknown("claude")).swept_unknown);
+        assert!(config(&app_server).swept_unknown);
+        let claude = unknown("claude");
+        assert!(!config(&claude).swept_unknown);
         let clear = fleet_proc::SweepReport::default();
-        assert!(!codex_config(&section, home, &clear).swept_unknown);
+        assert!(!config(&clear).swept_unknown);
     }
 
     #[tokio::test]
@@ -1627,6 +1634,45 @@ esac
         assert!(!resolves(Path::new("definitely-not-a-real-binary-xyz")));
         assert!(!resolves(Path::new("/definitely/not/here")));
         assert!(resolves(Path::new("/bin/sh")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn configured_bare_codex_uses_startup_fallback() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        const FIXTURE: &str = "FLEET_CODEX_LOOKUP_FIXTURE";
+        if std::env::var_os(FIXTURE).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "config::tests::configured_bare_codex_uses_startup_fallback",
+                ])
+                .env_clear()
+                .env(FIXTURE, "1")
+                .env("PATH", "/fixture/bin")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let binary = root.path().join("fixture-codex");
+        std::fs::write(&binary, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let section = parse("[codex]\nbinary = 'fixture-codex'").unwrap().codex;
+        let config = codex_config(
+            &section,
+            root.path(),
+            &fleet_proc::SweepReport::default(),
+            [root.path().to_str().unwrap(), "/fixture/other"],
+        );
+        assert_eq!(config.binary, binary);
+        assert!(resolves(&config.binary));
     }
 
     #[cfg(unix)]

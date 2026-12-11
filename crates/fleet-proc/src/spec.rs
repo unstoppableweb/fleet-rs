@@ -131,7 +131,7 @@ impl EnvPolicy {
     }
 
     /// Apply the policy to a command.
-    pub(crate) fn apply(&self, cmd: &mut tokio::process::Command) {
+    pub fn apply(&self, cmd: &mut tokio::process::Command) {
         match &self.base {
             EnvBase::Inherit => {}
             EnvBase::Clean => {
