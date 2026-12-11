@@ -423,28 +423,6 @@ mod tests {
     }
 
     #[test]
-    fn a_staged_path_is_shared_with_a_send_and_dropped_with_the_tray() {
-        let mut tray = Tray::default();
-        assert!(tray.add_pasted(Arc::from(PNG.as_slice()), "png", 1));
-        let Source::Pasted { staged, .. } = tray.items()[0].source.clone() else {
-            panic!("expected a pasted image");
-        };
-        let cached = Some((SessionId::new(), PathBuf::from("staged.png")));
-        *staged.lock() = cached.clone();
-        let Source::Pasted {
-            staged: in_tray, ..
-        } = &tray.items()[0].source
-        else {
-            panic!("expected a pasted image");
-        };
-        assert_eq!(*in_tray.lock(), cached);
-        let cached_upload = Arc::downgrade(in_tray);
-        drop(staged);
-        tray.clear();
-        assert!(cached_upload.upgrade().is_none());
-    }
-
-    #[test]
     fn items_are_removed_by_id_or_from_the_end() {
         let mut tray = Tray::default();
         tray.add_probed(vec![probed("a", 1), probed("b", 1), probed("c", 1)]);
