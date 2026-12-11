@@ -179,6 +179,11 @@ project   a repository fleet knows (it keeps its own bare mirror)
   out of the default route. If the user records an opt-out on an ancestor
   later, already-running descendants keep their route until they end or the
   user stops them.
+
+  Use `--harness acp --agent ri` after enabling `"ri"` in `[acp].agents` and
+  restarting `fleetd`. The ri preset defaults to Full Access. To set the mode
+  explicitly, use `--mode full-access`. For routed sessions, select an OpenAI
+  Chat endpoint.
 - Modes (`--mode`): `ask` (default), `accept-edits`, `plan`, `full-access`. fleet
   never raises a session above the mode it was created with.
 

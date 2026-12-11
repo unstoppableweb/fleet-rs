@@ -335,6 +335,12 @@ args = ["--acp"]
 
 `fleet harnesses` lists what the daemon can run.
 
+To enable the ri preset, install `ri`, add `"ri"` to `[acp].agents`, and restart
+`fleetd`. Keep the other presets you want in the list. Select ri with
+`--harness acp --agent ri`. The preset supports Full Access only. Fleet stores
+ri state separately for each workspace under the Fleet home. For routed
+sessions, use an OpenAI Chat endpoint.
+
 The daemon registers Antigravity by default but does not select it. An
 explicit `[acp].agents` list replaces that default. To disable only the
 built-in preset, set `enabled = false` in `[antigravity]` and restart `fleetd`.
