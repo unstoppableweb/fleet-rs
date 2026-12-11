@@ -265,10 +265,14 @@ fn looks_like_a_command(word: &str) -> bool {
 /// offending path when a word that reads like a subcommand is not one.
 fn unknown_command(commands: &[Cmd], words: &[&str]) -> Option<String> {
     let mut path: Vec<String> = Vec::new();
-    for word in words {
+    let mut words = words.iter();
+    while let Some(word) = words.next() {
         let word = word.trim_end_matches([',', '.', ';', ')']);
         if word == "fleet" || word == "#" {
             return None;
+        }
+        if word == "--home" {
+            words.next();
         }
         if word.starts_with('-') {
             continue;
@@ -352,6 +356,8 @@ fn problems(
 
 #[test]
 fn skill_and_cli_agree() {
+    let mcp_skill = include_str!("../../../../skills/fleet-mcp/SKILL.md");
+    assert!(mcp_skill.contains("`fleet --home DIR serve mcp`"));
     let (commands, flags) = walk();
     assert!(
         commands.len() > 30 && commands.iter().any(|c| c.path == ["session", "approve"]),
@@ -503,6 +509,7 @@ fn the_code_scanner_flags_unknown_commands() {
     );
     assert_eq!(check("serve mcp --http"), None);
     assert_eq!(check("--home DIR serve mcp"), None);
+    assert_eq!(check("--home DIR mcp").as_deref(), Some("fleet mcp"));
     assert_eq!(check("mcp --http"), Some("fleet mcp".to_owned()));
     assert_eq!(
         check("session stop <ses>"),
