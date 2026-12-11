@@ -87,46 +87,93 @@ pub(crate) fn daemon_session(me: u32) -> DaemonSession {
     ]
     .iter()
     .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()));
-    let console = super::win_pipe::console_process_ids();
-    if detach && !in_agent_session && console.iter().all(|&pid| pid == me) {
-        return DaemonSession::Leads(me);
-    }
-    // Ignore descendant helpers spawned by `fleetd` that inherit its hidden console.
-    let (mut external_console, mut snapshot) = (Vec::new(), None);
-    for _ in 0..3 {
-        let Some(snap) = fleet_proc::ProcessSnapshot::capture() else {
-            return DaemonSession::Unknown;
-        };
-        let mut unseen = false;
-        external_console = super::win_pipe::console_process_ids()
-            .into_iter()
-            .filter(|&pid| {
-                if pid == me {
-                    return false;
-                }
-                let chain = snap.parent_chain(pid, MAX_WALK);
-                unseen |= chain.is_empty();
-                !chain.contains(&me)
-            })
-            .collect();
-        snapshot = Some(snap);
-        if external_console.is_empty() || !unseen {
-            break;
-        }
-    }
-    if detach && !in_agent_session && external_console.is_empty() {
-        return DaemonSession::Leads(me);
-    }
-    let Some(snapshot) = snapshot else {
+    let Some(initial_console) = super::win_pipe::console_process_ids() else {
         return DaemonSession::Unknown;
     };
-    let chain = snapshot.parent_chain(me, MAX_WALK);
-    resolve_windows_shared_ancestor(
-        &chain,
-        &external_console,
+    if detach && !in_agent_session && initial_console.iter().all(|&pid| pid == me) {
+        return DaemonSession::Leads(me);
+    }
+    let mut last_snap = None;
+    let external = collect_external_console_pids(me, || {
+        let snap = fleet_proc::ProcessSnapshot::capture()?;
+        let console = super::win_pipe::console_process_ids()?;
+        let ref_snap = last_snap.insert(snap);
+        let chains: Vec<(u32, Vec<u32>)> = console
+            .iter()
+            .filter(|&&pid| pid != me)
+            .map(|&pid| (pid, ref_snap.parent_chain(pid, MAX_WALK)))
+            .collect();
+        Some((console, chains))
+    });
+    resolve_windows_daemon_session(
+        me,
+        detach,
+        in_agent_session,
+        external.as_deref(),
+        || {
+            last_snap
+                .as_ref()
+                .map(|snap| snap.parent_chain(me, MAX_WALK))
+        },
         super::win_pipe::process_image_basename,
     )
-    .map_or(DaemonSession::Unknown, DaemonSession::Shares)
+}
+
+#[cfg(windows)]
+fn collect_external_console_pids(
+    me: u32,
+    mut probe: impl FnMut() -> Option<(Vec<u32>, Vec<(u32, Vec<u32>)>)>,
+) -> Option<Vec<u32>> {
+    for _ in 0..3 {
+        let (console, chains) = probe()?;
+        if console.iter().all(|&pid| pid == me) {
+            return Some(Vec::new());
+        }
+        let mut unseen = false;
+        let mut external = Vec::new();
+        for pid in console {
+            if pid == me {
+                continue;
+            }
+            let chain = chains
+                .iter()
+                .find(|(p, _)| *p == pid)
+                .map_or(&[][..], |(_, c)| c.as_slice());
+            if chain.is_empty() {
+                unseen = true;
+            }
+            if !chain.contains(&me) {
+                external.push(pid);
+            }
+        }
+        if external.is_empty() || !unseen {
+            return Some(external);
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn resolve_windows_daemon_session(
+    me: u32,
+    detach: bool,
+    in_agent_session: bool,
+    console: Option<&[u32]>,
+    parent_chain: impl FnOnce() -> Option<Vec<u32>>,
+    image_basename: impl Fn(u32) -> Option<String>,
+) -> DaemonSession {
+    let Some(console) = console else {
+        return DaemonSession::Unknown;
+    };
+    let shares_console = console.iter().any(|&pid| pid != me);
+    if detach && !in_agent_session && !shares_console {
+        return DaemonSession::Leads(me);
+    }
+    let Some(chain) = parent_chain() else {
+        return DaemonSession::Unknown;
+    };
+    resolve_windows_shared_ancestor(&chain, console, image_basename)
+        .map_or(DaemonSession::Unknown, DaemonSession::Shares)
 }
 
 /// Selects the shared shell/console ancestor for a non-detached Windows
@@ -890,8 +937,8 @@ mod win_tests {
 
     use super::{
         DaemonSession, PeerClass, SHARED_SESSION_FILE, Sessions, classify_windows_blocking,
-        classify_with_snapshot, limit_for_earlier_run, resolve_windows_shared_ancestor,
-        sessions_at_start, shared_record_stays,
+        classify_with_snapshot, limit_for_earlier_run, resolve_windows_daemon_session,
+        resolve_windows_shared_ancestor, sessions_at_start, shared_record_stays,
     };
     use crate::ctx::ProcessIdentity;
     use crate::server::win_pipe::verify_peer_and_job;
@@ -983,6 +1030,66 @@ mod win_tests {
                 (pid == 200).then(|| "pwsh.exe".to_owned())
             }),
             Some(200)
+        );
+    }
+
+    #[test]
+    fn daemon_session_fails_closed_on_indeterminate_console_evidence() {
+        let me = 100;
+        let chain = || Some(vec![200, 300, 400]);
+        let launcher = |pid| (pid == 200).then(|| "fleet.exe".to_owned());
+
+        // Indeterminate console membership (`None`) must fail closed to `Unknown`
+        // even when `--detach` is set outside an agent session.
+        assert_eq!(
+            resolve_windows_daemon_session(me, true, false, None, chain, launcher),
+            DaemonSession::Unknown
+        );
+        assert_eq!(
+            resolve_windows_daemon_session(me, false, false, None, chain, launcher),
+            DaemonSession::Unknown
+        );
+        // Solo hidden console (`Some(&[me])`) or verified headless (`Some(&[])`)
+        // detached outside an agent session leads its own session.
+        assert_eq!(
+            resolve_windows_daemon_session(me, true, false, Some(&[me]), chain, launcher),
+            DaemonSession::Leads(me)
+        );
+        assert_eq!(
+            resolve_windows_daemon_session(me, true, false, Some(&[]), chain, launcher),
+            DaemonSession::Leads(me)
+        );
+        // Shared console does not lead even with `--detach`.
+        assert_eq!(
+            resolve_windows_daemon_session(me, true, false, Some(&[me, 300]), chain, launcher),
+            DaemonSession::Shares(300)
+        );
+        // Inside an agent session never leads, even with a solo console.
+        assert_eq!(
+            resolve_windows_daemon_session(me, true, true, Some(&[me]), chain, launcher),
+            DaemonSession::Shares(300)
+        );
+        // Snapshot failure fails closed to `Unknown`.
+        assert_eq!(
+            resolve_windows_daemon_session(me, false, false, Some(&[me]), || None, launcher),
+            DaemonSession::Unknown
+        );
+        // Unresolved console peer (`unseen` across all 3 attempts) or `None` probe fails closed.
+        let unseen =
+            collect_external_console_pids(me, || Some((vec![me, 999], vec![(999, vec![])])));
+        assert_eq!(unseen, None);
+        assert_eq!(
+            resolve_windows_daemon_session(me, true, false, unseen.as_deref(), chain, launcher),
+            DaemonSession::Unknown
+        );
+        assert_eq!(collect_external_console_pids(me, || None), None);
+        // Descendant console peer is excluded so detached daemon still leads.
+        let desc =
+            collect_external_console_pids(me, || Some((vec![me, 500], vec![(500, vec![me])])));
+        assert_eq!(desc, Some(Vec::new()));
+        assert_eq!(
+            resolve_windows_daemon_session(me, true, false, desc.as_deref(), chain, launcher),
+            DaemonSession::Leads(me)
         );
     }
 

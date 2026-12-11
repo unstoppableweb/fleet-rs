@@ -17,20 +17,20 @@ use sha2::{Digest, Sha256};
 use tokio::net::windows::named_pipe::ClientOptions;
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 use windows_sys::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_SHARING_VIOLATION,
-    GetLastError, HANDLE, HLOCAL, LocalFree,
+    ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_HANDLE,
+    ERROR_SHARING_VIOLATION, GetLastError, HANDLE, HLOCAL, LocalFree, SetLastError,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows_sys::Win32::Security::{
-    EqualSid, GetTokenInformation, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, TOKEN_OWNER,
-    TOKEN_QUERY, TOKEN_USER, TokenOwner, TokenUser,
+    EqualSid, GetTokenInformation, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
+    TOKEN_INFORMATION_CLASS, TOKEN_OWNER, TOKEN_QUERY, TOKEN_USER, TokenOwner, TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
 };
-use windows_sys::Win32::System::Console::GetConsoleProcessList;
+use windows_sys::Win32::System::Console::{GetConsoleProcessList, GetConsoleWindow};
 use windows_sys::Win32::System::JobObjects::IsProcessInJob;
 use windows_sys::Win32::System::Pipes::{GetNamedPipeClientProcessId, WaitNamedPipeW};
 use windows_sys::Win32::System::Threading::{
@@ -38,19 +38,31 @@ use windows_sys::Win32::System::Threading::{
     PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 
-/// Owned buffer storing a Win32 `TOKEN_USER` structure and its trailing SID.
+/// Owned buffer storing a Win32 `TOKEN_USER` or `TOKEN_OWNER` structure and its trailing SID.
 pub(crate) struct UserSid {
     buf: Vec<usize>,
 }
 
 impl UserSid {
     fn from_token(token: BorrowedHandle<'_>) -> io::Result<Self> {
+        let buf = Self::token_info(token, TokenUser, size_of::<TOKEN_USER>())?;
+        if buf.first().copied().unwrap_or(0) == 0 {
+            return Err(io::Error::other("missing TOKEN_USER SID"));
+        }
+        Ok(Self { buf })
+    }
+
+    pub(crate) fn token_info(
+        token: BorrowedHandle<'_>,
+        class: TOKEN_INFORMATION_CLASS,
+        min_size: usize,
+    ) -> io::Result<Vec<usize>> {
         let mut needed: u32 = 0;
         // SAFETY: Querying the required byte count with a null buffer.
         let ok = unsafe {
             GetTokenInformation(
                 token.as_raw_handle().cast(),
-                TokenUser,
+                class,
                 ptr::null_mut(),
                 0,
                 &raw mut needed,
@@ -67,7 +79,7 @@ impl UserSid {
         }
         let needed_usize =
             usize::try_from(needed).map_err(|_| io::Error::other("token user size overflow"))?;
-        if needed_usize < size_of::<TOKEN_USER>() {
+        if needed_usize < min_size {
             return Err(io::Error::other("token user buffer too small"));
         }
         let words = needed_usize.div_ceil(size_of::<usize>());
@@ -80,7 +92,7 @@ impl UserSid {
         let ok = unsafe {
             GetTokenInformation(
                 token.as_raw_handle().cast(),
-                TokenUser,
+                class,
                 buf.as_mut_ptr().cast(),
                 buf_len,
                 &raw mut actual,
@@ -89,10 +101,10 @@ impl UserSid {
         if ok == 0 {
             return Err(io::Error::last_os_error());
         }
-        if usize::try_from(actual).unwrap_or(0) < size_of::<TOKEN_USER>() {
+        if usize::try_from(actual).unwrap_or(0) < min_size {
             return Err(io::Error::other("short TOKEN_USER response"));
         }
-        Ok(Self { buf })
+        Ok(buf)
     }
 
     pub(crate) fn psid(&self) -> PSID {
@@ -140,8 +152,16 @@ impl Drop for LocalMem {
     }
 }
 
-/// Returns the `TokenUser` SID of the current process.
-pub(crate) fn current_user_sid() -> io::Result<UserSid> {
+/// Queries a Win32 token information class into an aligned buffer.
+pub(crate) fn token_info(
+    token: BorrowedHandle<'_>,
+    class: TOKEN_INFORMATION_CLASS,
+    min_size: usize,
+) -> io::Result<Vec<usize>> {
+    UserSid::token_info(token, class, min_size)
+}
+
+fn current_process_token() -> io::Result<OwnedHandle> {
     let mut raw_token: HANDLE = ptr::null_mut();
     // SAFETY: `GetCurrentProcess` returns the pseudo-handle for this process;
     // `raw_token` is a valid local receiving an owned token handle.
@@ -150,30 +170,20 @@ pub(crate) fn current_user_sid() -> io::Result<UserSid> {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: `OpenProcessToken` succeeded and returned a fresh owned handle.
-    let token = unsafe { OwnedHandle::from_raw_handle(raw_token.cast()) };
-    UserSid::from_token(token.as_handle())
+    Ok(unsafe { OwnedHandle::from_raw_handle(raw_token.cast()) })
 }
 
-/// Returns the `TokenOwner` SID of the current process (filesystem checks only).
+/// Returns the `TokenUser` SID of the current process.
+pub(crate) fn current_user_sid() -> io::Result<UserSid> {
+    UserSid::from_token(current_process_token()?.as_handle())
+}
+
+/// Returns the `TokenOwner` SID of the current process.
 pub(crate) fn current_owner_sid() -> io::Result<UserSid> {
-    let (mut raw, mut got) = (ptr::null_mut(), 0u32);
-    let mut buf = vec![0usize; 128usize.div_ceil(size_of::<usize>())];
-    let cap = u32::try_from(std::mem::size_of_val(buf.as_slice())).unwrap_or(0);
-    // SAFETY: `GetCurrentProcess` is valid; `buf` (`cap` bytes >= 128) holds `TOKEN_OWNER` + SID.
-    let ok = unsafe {
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut raw) == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let tok = OwnedHandle::from_raw_handle(raw.cast());
-        let (th, bp) = (tok.as_raw_handle().cast(), buf.as_mut_ptr().cast());
-        GetTokenInformation(th, TokenOwner, bp, cap, &raw mut got)
-    };
-    if ok == 0 {
-        return Err(io::Error::last_os_error());
-    }
     let min = size_of::<TOKEN_OWNER>().max(size_of::<usize>());
-    if usize::try_from(got).unwrap_or(0) < min || buf[0] == 0 {
-        return Err(io::Error::other("invalid TOKEN_OWNER"));
+    let buf = token_info(current_process_token()?.as_handle(), TokenOwner, min)?;
+    if buf.first().copied().unwrap_or(0) == 0 {
+        return Err(io::Error::other("missing TOKEN_OWNER SID"));
     }
     Ok(UserSid { buf })
 }
@@ -301,9 +311,6 @@ impl OwnerOnlySd {
     }
 
     pub(super) fn for_sid_string(sid: &str) -> io::Result<Self> {
-        // Protected DACL (`P`) blocking inherited ACEs, granting full pipe
-        // access exclusively to the current user's SID (needed for creating
-        // additional server instances and client read/write under that SID).
         Self::from_sddl(&format!("D:P(A;;GA;;;{sid})"))
     }
 
@@ -311,7 +318,7 @@ impl OwnerOnlySd {
         self.raw
     }
 
-    pub(crate) fn security_attributes(&self) -> SECURITY_ATTRIBUTES {
+    fn security_attributes(&self) -> SECURITY_ATTRIBUTES {
         SECURITY_ATTRIBUTES {
             nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).unwrap_or(0),
             lpSecurityDescriptor: self.raw,
@@ -463,25 +470,35 @@ pub(super) fn verify_peer_and_job(
     Ok((in_job != 0, proc_handle))
 }
 
-/// Returns the PIDs attached to the current process's console (empty when
-/// running headless with `CREATE_NO_WINDOW`).
-pub(super) fn console_process_ids() -> Vec<u32> {
+/// Returns the PIDs attached to the current process's console:
+/// - `Some(pids)` when membership was queried (`pids` is empty only when the
+///   process is verified to have no console attached).
+/// - `None` when console membership is indeterminate (unexpected API error or
+///   buffer resize retries exhausted).
+pub(super) fn console_process_ids() -> Option<Vec<u32>> {
     let mut buf = vec![0u32; 32];
     for _ in 0..4 {
         let cap = u32::try_from(buf.len()).unwrap_or(u32::MAX);
+        // SAFETY: Clears thread-local last error before querying the console.
+        unsafe { SetLastError(0) };
         // SAFETY: `buf` is writable for `cap` `u32` entries.
         let count = unsafe { GetConsoleProcessList(buf.as_mut_ptr(), cap) };
         if count == 0 {
-            return Vec::new();
+            // SAFETY: Reads thread-local Win32 error set by `GetConsoleProcessList`.
+            let err = unsafe { GetLastError() };
+            // SAFETY: `GetConsoleWindow` takes no arguments and returns null when
+            // no console window is associated with this process.
+            let hwnd = unsafe { GetConsoleWindow() };
+            return (err == ERROR_INVALID_HANDLE && hwnd.is_null()).then(Vec::new);
         }
-        let count_usize = usize::try_from(count).unwrap_or(0);
+        let count_usize = usize::try_from(count).ok()?;
         if count_usize <= buf.len() {
             buf.truncate(count_usize);
-            return buf;
+            return Some(buf);
         }
         buf.resize(count_usize.saturating_add(8), 0);
     }
-    Vec::new()
+    None
 }
 
 /// Returns the lowercase executable filename (e.g. `"fleet.exe"`) of `pid`,
@@ -538,7 +555,7 @@ pub(super) fn probe_pipe_is_live(path: &Path) -> bool {
 
 /// Atomically replaces `dst` with `src` using `MoveFileExW` with bounded retry
 /// on transient Windows sharing violations.
-pub(crate) fn atomic_replace_file(src: &Path, dst: &Path) -> io::Result<()> {
+pub(super) fn atomic_replace_file(src: &Path, dst: &Path) -> io::Result<()> {
     let src_wide = encode_wide_nul_os(src.as_os_str())?;
     let dst_wide = encode_wide_nul_os(dst.as_os_str())?;
     let flags = MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH;
@@ -559,7 +576,7 @@ pub(crate) fn atomic_replace_file(src: &Path, dst: &Path) -> io::Result<()> {
     Err(io::Error::other("atomic replace retries exhausted"))
 }
 
-pub(crate) fn encode_wide_nul_os(s: &OsStr) -> io::Result<Vec<u16>> {
+fn encode_wide_nul_os(s: &OsStr) -> io::Result<Vec<u16>> {
     let mut out = Vec::with_capacity(s.len() + 1);
     for unit in s.encode_wide() {
         if unit == 0 {
@@ -751,5 +768,14 @@ mod tests {
         c2.read_exact(&mut reply).await.expect("recv");
         assert_eq!(&accept_task.await.expect("join accept"), b"ping");
         assert_eq!(&reply, b"pong");
+    }
+
+    #[test]
+    fn console_process_ids_reports_determinate_membership() {
+        let pids = console_process_ids().expect("console membership should be determinate");
+        assert!(
+            pids.is_empty() || pids.contains(&std::process::id()),
+            "attached console list must include current process: {pids:?}"
+        );
     }
 }
