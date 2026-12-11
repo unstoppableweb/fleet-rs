@@ -686,6 +686,17 @@ impl Env {
             }
             _ => None,
         };
+        if row.native_sign_in == Some(false)
+            && row.endpoint.is_some()
+            && target.endpoint.is_none()
+            && target.harness.kind == fleet_core::model::HarnessKind::Acp
+            && target.harness.agent.as_deref() == Some("ri")
+        {
+            return Err((
+                ServiceError::invalid("ri handoff requires a replacement endpoint"),
+                HandoffFailure::SignIn,
+            ));
+        }
         let mut state = row.handoff.as_deref().cloned().unwrap_or_default();
         let archived_acp = if driver.uses_acp_journal()
             && let Some(earlier) = state

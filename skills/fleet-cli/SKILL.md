@@ -189,11 +189,14 @@ project   a repository fleet knows (it keeps its own bare mirror)
   with static headers.
 
   Setting `[ri].binary` adds ri to the configured ACP agents. If a request
-  omits its agent, Fleet uses a valid `[acp].default_agent`. Without a valid
-  explicit default, Fleet uses the sole configured agent, excluding the
-  automatically registered Antigravity preset. When adding ri creates multiple
-  choices, name the agent in the request or set `[acp].default_agent` to keep
-  your previous default.
+  omits its agent, Fleet uses `[acp].default_agent`. If `[acp].agents` or
+  custom ACP agents are configured and `[acp].default_agent` names an unknown
+  agent, `fleetd` refuses to start. Fleet ignores a default that names the
+  automatically registered Antigravity preset; list Antigravity in `[acp].agents`
+  to make it the default. Without an explicit default, Fleet uses the sole
+  configured agent, excluding the automatically registered Antigravity preset.
+  When adding ri creates multiple choices, name the agent
+  in the request or set `[acp].default_agent` to keep your previous default.
 - Modes (`--mode`): `ask` (default), `accept-edits`, `plan`, `full-access`. fleet
   never raises a session above the mode it was created with.
 

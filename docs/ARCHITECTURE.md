@@ -7356,9 +7356,13 @@ repair and that dispatch-block repair cannot clear the native fence.
 
 **ri preset (`ri`).** Setting `[ri].binary` registers the built-in ri
 preset unless a custom agent already uses the `ri` ID. When an ACP request
-omits the agent, Fleet uses a valid `[acp].default_agent`. Without a valid
-explicit default, Fleet uses the sole configured agent, excluding the
-automatically registered Antigravity preset. If multiple agents count
+omits the agent, Fleet uses `[acp].default_agent`. If `[acp].agents` or
+custom ACP agents are configured and `[acp].default_agent` names an unknown
+agent, `fleetd` refuses to start. Fleet ignores a default that names the
+automatically registered Antigravity preset; list Antigravity in `[acp].agents`
+to make it the default. Without an explicit default, Fleet uses the sole
+configured agent, excluding the automatically registered Antigravity preset.
+If multiple agents count
 toward the implicit default, the request must name an agent. Set
 `[acp].default_agent` to keep an existing default when adding ri.
 

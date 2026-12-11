@@ -8741,6 +8741,78 @@ async fn a_native_lineage_handed_off_to_antigravity_stays_native() {
     kernel.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ri_handoff_without_replacement_route_is_not_sent() {
+    let mut direct = config_profile(
+        "direct-chat",
+        "https://chat.example.test/v1",
+        EndpointAuth::None,
+        EndpointVia::Direct,
+    );
+    direct.api = EndpointApi::OpenAiChat;
+    direct.headers.insert("x-test".into(), "fixture".into());
+    let endpoint = fleet_daemon::endpoints::config_profile_id(&direct.name);
+    let rig = rig_for(
+        RoutingConfig {
+            endpoints: vec![direct],
+            ..RoutingConfig::default()
+        },
+        HarnessKind::Acp,
+    )
+    .await;
+    let request = || CreateSession {
+        harness: HarnessRef {
+            kind: HarnessKind::Acp,
+            agent: Some("codex-acp".into()),
+        },
+        permission_mode: Some(PermissionMode::FullAccess),
+        endpoint: Some(endpoint),
+        ..create_req(rig.cwd.path())
+    };
+    let sessions = &rig.kernel.sessions;
+    let ctx = RequestCtx::internal();
+    let parent = sessions.create(&ctx, request()).await.unwrap();
+    let child = sessions
+        .create_child(&ctx, parent.id, request())
+        .await
+        .unwrap();
+    assert_eq!(child.endpoint, Some(endpoint));
+    assert_eq!(child.native_sign_in, Some(false));
+    sessions
+        .queue_handoff(
+            true,
+            child.id,
+            fleet_protocol::HandoffChange::Queue {
+                harness: HarnessRef {
+                    kind: HarnessKind::Acp,
+                    agent: Some("ri".into()),
+                },
+                force: false,
+                covers: None,
+            },
+            fleet_core::Change::Keep,
+            fleet_core::Change::Keep,
+        )
+        .await
+        .unwrap();
+    rig.opened.lock().clear();
+    let sent = sessions
+        .send_turn(&ctx, child.id, TurnInput::text("go"))
+        .await;
+    let launches = rig
+        .opened
+        .lock()
+        .iter()
+        .filter(|open| open.session == child.id)
+        .count();
+    assert_eq!(launches, 0, "handoff must not launch a child");
+    assert!(sent.unwrap_err().not_sent);
+    let saved = sessions.get(child.id).await.unwrap();
+    assert_eq!(saved.harness, child.harness);
+    assert_eq!(saved.endpoint, Some(endpoint));
+    rig.kernel.shutdown().await;
+}
+
 /// An ancestor that opts into native sign-in after the handoff's first
 /// lineage check: the route check under the permit refuses the routed
 /// open, and the stored row stays the old one (the target is never stored
