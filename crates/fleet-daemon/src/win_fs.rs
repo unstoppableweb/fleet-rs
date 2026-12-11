@@ -12,8 +12,8 @@ use std::ptr::null_mut;
 use fleet_core::win_fs::{
     DELETE, DIR_READ_ACCESS, FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN,
     FILE_READ_ATTRIBUTES, READ_CONTROL, SHARE_ALL, SYNCHRONIZE, StableFileId, delete_handle,
-    ensure_parent_and_leaf_no_follow, file_identity, open_child_no_follow, open_child_no_follow_sd,
-    open_dir_walk_no_follow, open_parent_and_leaf_no_follow, rename_handle_to,
+    file_identity, open_child_no_follow, open_child_no_follow_sd, open_dir_walk_no_follow,
+    open_parent_and_leaf_no_follow, rename_handle_to, walk_existing_prefix_no_follow,
 };
 use windows_sys::Win32::Foundation as wf;
 use windows_sys::Win32::Security as ws;
@@ -142,7 +142,11 @@ fn acl_ace_count(dacl: *mut ws::ACL) -> io::Result<u32> {
     }
 }
 
-fn read_allowed_ace(dacl: *mut ws::ACL, index: u32) -> io::Result<Option<(u8, u32, ws::PSID)>> {
+fn read_allowed_ace(
+    dacl: *mut ws::ACL,
+    index: u32,
+    allow_deny: bool,
+) -> io::Result<Option<(u8, u32, ws::PSID)>> {
     let mut ace: *mut c_void = null_mut();
     // SAFETY: `index < AceCount`, `dacl` is valid, and every ACE begins with `ACE_HEADER`.
     let h = unsafe {
@@ -152,7 +156,8 @@ fn read_allowed_ace(dacl: *mut ws::ACL, index: u32) -> io::Result<Option<(u8, u3
         *ace.cast::<ws::ACE_HEADER>()
     };
     match h.AceType {
-        1 | 6 => Ok(None),
+        1 | 6 if allow_deny => Ok(None),
+        1 | 6 => Err(denied("deny ACE not permitted in strict DACL")),
         0 => {
             let off = offset_of!(ws::ACCESS_ALLOWED_ACE, SidStart);
             let sz = usize::from(h.AceSize);
@@ -192,7 +197,7 @@ fn verify_safe_to_tighten(dacl: *mut ws::ACL, user: ws::PSID) -> io::Result<()> 
         return Err(denied("null DACL grants untrusted access"));
     }
     for i in 0..acl_ace_count(dacl)? {
-        let Some((_, mask, sid)) = read_allowed_ace(dacl, i)? else {
+        let Some((_, mask, sid)) = read_allowed_ace(dacl, i, true)? else {
             continue;
         };
         // SAFETY: `sid` is validated within ACE bounds and `user` is valid.
@@ -229,7 +234,7 @@ fn verify_private_sd(
     }
     let (mut has_owner, mut has_oici) = (false, false);
     for i in 0..acl_ace_count(dacl)? {
-        let Some((flags, mask, sid)) = read_allowed_ace(dacl, i)? else {
+        let Some((flags, mask, sid)) = read_allowed_ace(dacl, i, !strict)? else {
             continue;
         };
         // SAFETY: `sid` is validated within ACE bounds and `user` is valid.
@@ -336,13 +341,17 @@ pub fn create_private_child_dir(parent: &File, name: &OsStr) -> io::Result<File>
     Ok(final_ro)
 }
 
-/// Walks/creates parent directories without following reparse points and creates/tightens `path`.
+/// Walks existing ancestors without following reparse points and creates each missing
+/// intermediate directory and the leaf with a verified protected owner-only DACL.
 ///
 /// # Errors
 /// Fails on reparse points, foreign ownership, invalid paths, or OS errors.
 pub fn create_private_dir(path: &Path) -> io::Result<File> {
-    let (parent, leaf) = ensure_parent_and_leaf_no_follow(path)?;
-    create_private_child_dir(&parent, &leaf)
+    let (mut cur, tail) = walk_existing_prefix_no_follow(path)?;
+    for comp in tail {
+        cur = create_private_child_dir(&cur, &comp)?;
+    }
+    Ok(cur)
 }
 
 /// Creates a brand-new private regular file inside `dir` with `DELETE` and verified owner-only DACL.
@@ -371,12 +380,18 @@ pub fn create_private_file_new(path: &Path) -> io::Result<File> {
     create_private_file_new_in(&parent, &leaf)
 }
 
-/// Verifies `src_file`'s 128-bit `StableFileId` and renames it into `dst_dir` under `dst_name`.
+/// Verifies `src_file` and `dst_dir` identities and renames `src_file` into `dst_dir`.
 ///
 /// # Errors
-/// Fails if `src_file` has no valid `StableFileId`, `dst_name` is invalid, or rename fails.
+/// Fails if `src_file` has no valid `StableFileId`, `dst_dir` is not a non-reparse directory
+/// with a valid `StableFileId`, `dst_name` is invalid, or rename fails.
 pub fn replace_handle_into(src: &File, dst: &File, name: &OsStr, replace: bool) -> io::Result<()> {
     let _ = file_identity(src)?.stable_id()?;
+    let dst_id = file_identity(dst)?;
+    if dst_id.is_reparse_point() || !dst_id.is_dir() {
+        return Err(denied("destination is not a directory"));
+    }
+    let _ = dst_id.stable_id()?;
     rename_handle_to(src, dst, name, replace)
 }
 
@@ -498,6 +513,27 @@ mod tests {
         );
         chk(mk(&format!("P{fa_file}")), false, false, true, true);
         chk(mk(&fa_file), false, false, true, false);
+        chk(
+            mk(&format!("P(D;;FW;;;{us}){fa_dir}")),
+            false,
+            true,
+            true,
+            false,
+        );
+        chk(
+            mk(&format!("P(D;;FW;;;{us}){fa_file}")),
+            false,
+            false,
+            true,
+            false,
+        );
+        chk(
+            mk(&format!("P(D;;FW;;;WD){fa_file}")),
+            false,
+            false,
+            false,
+            true,
+        );
 
         let root = tempfile::tempdir().unwrap();
         let acc = wfs::WRITE_DAC | READ_CONTROL | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
@@ -508,6 +544,15 @@ mod tests {
             let sd = OwnerOnlySd::from_sddl(&mk(body)).unwrap();
             apply_protected_dacl(rw.as_handle(), &sd).unwrap();
         };
+
+        let nested_a = root.path().join("a");
+        let nested_b = nested_a.join("b");
+        let nested_c = nested_b.join("c");
+        let _ = create_private_dir(&nested_c).unwrap();
+        open_existing_private_dir(&nested_a).unwrap();
+        open_existing_private_dir(&nested_b).unwrap();
+        open_existing_private_dir(&nested_c).unwrap();
+        assert!(open_existing_private_dir(root.path()).is_err());
 
         let priv_dir = root.path().join("priv");
         let id1 = sid_of(&create_private_dir(&priv_dir).unwrap());
@@ -520,6 +565,19 @@ mod tests {
         verify_private_handle(&tightened, true, true).unwrap();
         drop(tightened);
         open_existing_private_dir(&priv_dir).unwrap();
+
+        let deny_dir = root.path().join("deny-owner");
+        let _ = create_private_dir(&deny_dir).unwrap();
+        // Deny write bits without denying `SYNCHRONIZE`/`READ_CONTROL` so the handle opens and
+        // `open_existing_private_dir` rejects it specifically in DACL verification.
+        set_dacl(&deny_dir, &format!("P(D;;0x00000116;;;{us}){fa_dir}"));
+        open_dir_walk_no_follow(&deny_dir).unwrap();
+        assert_eq!(
+            open_existing_private_dir(&deny_dir).unwrap_err().kind(),
+            ErrorKind::PermissionDenied
+        );
+        let _ = create_private_dir(&deny_dir).unwrap();
+        open_existing_private_dir(&deny_dir).unwrap();
 
         for (tag, extra) in [("wdac", "(A;OICI;WD;;;WD)"), ("gall", "(A;OICI;GA;;;WD)")] {
             let unsafe_dir = root.path().join(format!("unsafe-{tag}"));
@@ -554,6 +612,12 @@ mod tests {
         f1.write_all(b"payload-a").unwrap();
         let id1 = sid_of(&f1);
         verify_private_handle(&f1, false, true).unwrap();
+        assert_eq!(
+            replace_handle_into(&f1, &f1, live, false)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::PermissionDenied
+        );
         replace_handle_into(&f1, &dir, live, false).unwrap();
         drop(f1);
         assert!(!dp.join("tmp-a").exists() && std::fs::read(&live_p).unwrap() == b"payload-a");
