@@ -45,6 +45,7 @@ Session rows include the `labels` map. The map is `{}` when the session has no l
    `collab_wait` (it waits only for Codex sub-agents, never for fleet delegates): then the
    notice is steered into your turn, headed `[delegate update]`. Prefer ending your turn
    over `collab_wait` to wait for fleet delegates.
+   If your session cannot accept steering, end your turn after launching delegates so Fleet can deliver their completion notices.
    Each notice ends with how many of your delegates are still running. If the count is
    zero, you can use `fleet_delegates` and `fleet_delegate_output` to inspect any results
    outside the notice instead of waiting for active delegates.
