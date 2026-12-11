@@ -188,6 +188,7 @@ pub fn authority(body: &RequestBody) -> Authority {
         | R::ApplyImport { .. }
         | R::SetClaudeSettingSources { .. } => Authority::Person(PersonOnly::Code),
         R::Shutdown
+        | R::DiscardStagedUploads { .. }
         | R::RepairCompactionMarker { .. }
         | R::SetOnRestart { .. }
         | R::SetUsageResume { .. }

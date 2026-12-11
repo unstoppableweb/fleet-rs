@@ -67,6 +67,7 @@ pub(crate) struct PersonSend {
     pub(super) generation: GenerationId,
     pub(super) bytes: usize,
     input: TurnInput,
+    _uploads: Option<Arc<std::fs::File>>,
     options: SendOptions,
     origin: OpenOrigin,
     receipt: Arc<PersonSendReceipt>,
@@ -146,6 +147,9 @@ impl Broker {
         let (receipt, position) = if let Some(probe) = probe {
             probe
         } else {
+            let store = inner.sessions.attachment_store();
+            let files = Some(input.attachments.clone());
+            let uploads = store.staged_uploads(child, files).await?;
             let (receipt, launched, position) = {
                 let mut state = inner.state.lock();
                 let (receipt, launched) =
@@ -210,6 +214,7 @@ impl Broker {
                                 generation,
                                 bytes,
                                 input: input.clone(),
+                                _uploads: uploads,
                                 options: options.clone(),
                                 origin: ctx.caller.open_origin(),
                                 receipt: Arc::clone(&receipt),

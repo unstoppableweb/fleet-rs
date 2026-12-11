@@ -1286,6 +1286,7 @@ const PERSON_ONLY: &[(&str, fleet_daemon::policy::PersonOnly)] = {
         ("set_on_restart", Lifecycle),
         ("set_usage_resume", Lifecycle),
         ("reaffirm_model_choice", Lifecycle),
+        ("discard_staged_uploads", Lifecycle),
         ("repair_compaction_marker", Lifecycle),
         ("repair_acp_binding", NativeBinding),
         ("acp_fences", NativeBinding),

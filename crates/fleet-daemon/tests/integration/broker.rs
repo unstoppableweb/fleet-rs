@@ -8052,13 +8052,22 @@ async fn a_follow_up_that_meets_a_busy_delegate_continues_after_its_turn_instead
     let mut ctx = RequestCtx::internal();
     ctx.meta = RequestMeta::idempotent("person-before-follow-up");
     ctx.queued_turn_replies = true;
+    let staged = rig
+        .kernel
+        .attachments
+        .stage(d, "waiting.txt".into(), vec![b'x'])
+        .await
+        .unwrap()
+        .path;
     let queued = rig
         .kernel
         .handle(
             &ctx,
             RequestBody::SendTurn {
                 session: d,
-                input: TurnInput::text(held_prompt("a human talks to D")),
+                input: TurnInput::text(held_prompt("a human talks to D")).with_attachments(vec![
+                    fleet_core::attachment::AttachmentRequest::new(&staged),
+                ]),
                 options: SendOptions::default(),
                 if_busy: SendTurnIfBusy::Queue,
                 source_label: None,
@@ -8073,6 +8082,10 @@ async fn a_follow_up_that_meets_a_busy_delegate_continues_after_its_turn_instead
     else {
         panic!("the person is first in the queue: {queued:?}");
     };
+    let discard = RequestBody::DiscardStagedUploads { session: d };
+    let error = rig.kernel.handle(&ctx, discard).await.unwrap_err();
+    assert_eq!(error.code, fleet_protocol::ErrorCode::Conflict);
+    assert!(staged.is_file());
     let (m, failed) = rig
         .host_call(
             root.id,

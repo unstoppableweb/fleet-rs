@@ -1732,6 +1732,11 @@ impl Kernel {
                     .await
                     .map(S::AttachmentStaged)
             }
+            R::DiscardStagedUploads { session } => {
+                self.sessions.get(session).await?;
+                self.attachments.staged_uploads(session, None).await?;
+                Ok(S::Ok)
+            }
             R::Interrupt { session, scope } => self
                 .sessions
                 .interrupt_from_request(session, scope, admission)

@@ -4162,6 +4162,7 @@ One SQLite database `$FLEET_HOME/fleet.db`, WAL mode, `synchronous=NORMAL`.
   not support an in-place downgrade. To return to an older daemon, restore a
   compatible backup. Restoring it may discard all writes after the backup.
   Do not change the store's schema version to bypass the check.
+  A database backup does not restore the staged-upload folder, so a downgrade can leave staged files that the older build counts against its limit, and the person can remove them with `fleet session discard-staged-uploads <session>`.
 - Backup ownership uses a trusted private namespace, `<db>.fleet-backup-state/`,
   verified as owned by the current user with mode 0700. On macOS, extended ACLs
   are also refused when validating private directories/files: their grants can

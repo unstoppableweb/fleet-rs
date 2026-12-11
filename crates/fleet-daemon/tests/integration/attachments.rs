@@ -971,6 +971,20 @@ async fn stopping_discards_unsent_uploads_but_keeps_sent_files() {
         .unwrap();
     r.wait_idle(s.id).await;
     r.stage(s.id, "never-sent.png", PNG.to_vec()).await.unwrap();
+    let other = r.create(None).await;
+    let untouched = r.stage(other.id, "keep.png", PNG.to_vec()).await.unwrap();
+    let discard = RequestBody::DiscardStagedUploads { session: s.id };
+    assert_eq!(
+        r.kernel
+            .handle(&RequestCtx::internal(), discard)
+            .await
+            .unwrap(),
+        ResponseBody::Ok
+    );
+    assert_eq!(r.staged(s.id), 0);
+    assert_eq!(r.stored(s.id), ["keep.txt"]);
+    assert_eq!(std::fs::read(untouched.path).unwrap(), PNG);
+    r.stage(s.id, "never-sent.png", PNG.to_vec()).await.unwrap();
     r.kernel
         .handle(
             &RequestCtx::internal(),

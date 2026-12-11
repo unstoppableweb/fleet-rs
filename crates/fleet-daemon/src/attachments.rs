@@ -615,6 +615,7 @@ impl Attachments {
         let home = self.home.clone();
         tokio::task::spawn_blocking(move || {
             let parent = Directory::session(&home, session).map_err(|e| internal("create the uploads folder", &e))?;
+            parent.fd.try_lock_shared().map_err(|error| ServiceError::conflict(format!("could not lock the uploads folder: {error}")))?;
             let dir = parent.child(STAGED).map_err(|e| internal("create the uploads folder", &e))?;
             let waiting = dir.count().map_err(|e| internal("list the uploads folder", &e))?;
             if waiting >= MAX_STAGED_PER_SESSION {
@@ -655,6 +656,44 @@ impl Attachments {
             )
         })
         .await;
+    }
+
+    pub(crate) async fn staged_uploads(
+        &self,
+        session: SessionId,
+        send: Option<Vec<AttachmentRequest>>,
+    ) -> ServiceResult<Option<Arc<File>>> {
+        if matches!(&send, Some(files) if files.is_empty()) {
+            return Ok(None);
+        }
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let folder = match store.cleanup_root().and_then(|root| root.folder(session)) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+                folder => folder?,
+            };
+            if let Some(files) = send {
+                let dir = folder.dir.path.join(STAGED);
+                let uploaded = |path: PathBuf| path.parent() == Some(dir.as_path());
+                let used = files
+                    .iter()
+                    .any(|file| file.path.canonicalize().is_ok_and(uploaded));
+                if used {
+                    folder.dir.fd.try_lock_shared()?;
+                    return Ok(Some(folder.dir.fd));
+                }
+            } else {
+                folder.dir.fd.try_lock()?;
+                folder.stop()?;
+            }
+            Ok(None)
+        })
+        .await
+        .map_err(|error| ServiceError::internal(format!("attachment task: {error}")))?
+        .map_err(|error: io::Error| match error.kind() {
+            io::ErrorKind::WouldBlock => ServiceError::conflict("staged uploads are in use"),
+            _ => internal("access staged uploads", &error),
+        })
     }
 
     fn cleanup_root(&self) -> io::Result<Arc<cleanup::Root>> {

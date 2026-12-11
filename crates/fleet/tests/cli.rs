@@ -2793,6 +2793,39 @@ async fn session_resume_reports_pending_model_confirmation() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn session_discard_staged_uploads_json_and_exit_codes() {
+    use serde_json::json;
+
+    let session = fleet_core::SessionId::new();
+    let id = session.to_string();
+    let args = ["--json", "session", "discard-staged-uploads", &id];
+    let request = fleet_protocol::RequestBody::DiscardStagedUploads { session };
+    let ok = run_model_guard_cli(&args, request.clone(), json!({"ok": {"type": "ok"}})).await;
+    assert_eq!(ok.status.code(), Some(0));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&ok.stdout).unwrap(),
+        json!({"session": session, "status": "discarded staged uploads"})
+    );
+    let refused = run_model_guard_cli(
+        &args,
+        request,
+        json!({"err": {"code": "conflict", "message": "staged uploads are in use"}}),
+    )
+    .await;
+    assert_eq!(refused.status.code(), Some(1));
+    assert_eq!(refused.stdout, [] as [u8; 0]);
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("staged uploads are in use"));
+    let mut old = fleet_protocol::Manifest::current();
+    old.methods
+        .retain(|method| method != "discard_staged_uploads");
+    let gated =
+        run_with_contract_daemon(&args, old, [], async |mut cmd| cmd.output().await.unwrap()).await;
+    assert_eq!(gated.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&gated.stderr).contains("discard_staged_uploads"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn session_repair_acp_binding_json_and_refusal_exit_code() {
     let help = Command::new(env!("CARGO_BIN_EXE_fleet"))
         .args(["session", "repair-acp-binding", "--help"])
