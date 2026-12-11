@@ -159,6 +159,24 @@ impl SpawnProfile {
         }
     }
 
+    #[cfg(unix)]
+    pub(crate) fn with_install_key(mut self) -> Self {
+        use std::{env, os::unix::fs::MetadataExt as _};
+        let explicit = self.binary.as_encoded_bytes().contains(&b'/');
+        let search = match self.env.iter().find(|(name, _)| name == "PATH") {
+            _ if explicit => Some(OsString::new()),
+            Some((_, path)) => path.as_ref().map(OsString::from),
+            None => env::var_os("PATH").map(|path| fleet_proc::harness_path(&path).unwrap_or(path)),
+        };
+        let executable = |meta: std::fs::Metadata| meta.is_file() && meta.mode() & 0o111 != 0;
+        self.binary = env::split_paths(&search.unwrap_or_else(|| "/usr/bin:/bin".into()))
+            .map(|dir| dir.join(&self.binary))
+            .find(|path| explicit || path.metadata().is_ok_and(executable))
+            .and_then(|path| path.canonicalize().ok())
+            .map_or(self.binary, std::path::PathBuf::into_os_string);
+        self
+    }
+
     /// Sets how much of the daemon's environment the process inherits.
     #[must_use]
     pub fn with_env_scope(mut self, scope: EnvScope) -> Self {

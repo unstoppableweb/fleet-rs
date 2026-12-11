@@ -790,12 +790,17 @@ impl Pool {
         // One retry covers a process that died between selection and use. A
         // failed *start* is not retried: it is reported to every waiter.
         for _ in 0..2 {
-            let (profile_arc, slot_id, start) = if let Some(names) = inner.gateway_env_names.get() {
+            let key = if let Some(names) = inner.gateway_env_names.get() {
                 let names = names.read();
-                self.reserve(profile.clone().with_env_removals(&names), thread)?
+                profile.clone().with_env_removals(&names)
             } else {
-                self.reserve(profile.clone(), thread)?
+                profile.clone()
             };
+            #[cfg(unix)]
+            let key = tokio::task::spawn_blocking(move || key.with_install_key())
+                .await
+                .map_err(|error| CodexError::Closed(error.to_string().into()))?;
+            let (profile_arc, slot_id, start) = self.reserve(key, thread)?;
             let release = Release {
                 pool: Arc::downgrade(&self.inner),
                 profile: Arc::clone(&profile_arc),
