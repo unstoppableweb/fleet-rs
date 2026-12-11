@@ -1182,9 +1182,11 @@ impl Shared {
             .publications
             .as_ref()
             .ok_or(HarnessError::Closed.not_dispatched())?;
-        let prepared = self
-            .prepare_prompt(key, prompt, Some(check))
-            .ok_or(HarnessError::Busy.not_dispatched())?;
+        let Some(prepared) = self.prepare_prompt(key, prompt, Some(check)) else {
+            let cancelled = pending.cancel.filter(LaunchCancellation::is_cancelled);
+            let error = cancelled.map_or(HarnessError::Busy, |_| HarnessError::LaunchCancelled);
+            return Err(error.not_dispatched());
+        };
         let id = prepared.raw_id().clone();
         if send_tracked_prompt(
             prepared,

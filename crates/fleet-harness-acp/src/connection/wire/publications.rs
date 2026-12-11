@@ -158,6 +158,21 @@ impl Publications {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn fill_prompt_publications_for_test(self: &Arc<Self>) -> Vec<PromptTicket> {
+        let key = PromptKey {
+            route: 0,
+            turn: 0,
+            sequence: 0,
+        };
+        (0..super::MAX_OUTBOUND_REQUESTS)
+            .map(|index| {
+                let id = RawJsonRpcId::Str(format!("test-publication-{index}"));
+                self.track(&id, key, None).unwrap()
+            })
+            .collect()
+    }
+
     pub(crate) fn track(
         self: &Arc<Self>,
         id: &RawJsonRpcId,

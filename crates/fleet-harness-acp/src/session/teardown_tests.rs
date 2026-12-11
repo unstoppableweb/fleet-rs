@@ -899,6 +899,65 @@ async fn writer_refusal_clears_only_its_turn_model_registration() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn full_prompt_publications_preserve_launch_cancellation() {
+    let mut agent = AcpAgentConfig::new("synthetic-agent", "unused");
+    agent.require_model = true;
+    let (conn, mut peer) =
+        connect_prompt_peer(Connection::in_memory_with_config(STALL, agent)).await;
+    let up = conn.wait_ready().await.unwrap();
+    let (session, _events) = attach(up.cx.clone(), conn, false);
+    session.shared.ready.store(true, Ordering::Release);
+    let choices = vec![
+        SessionConfigOption::select(
+            "model",
+            "model",
+            "unused",
+            vec![acp::SessionConfigSelectOption::new("unused", "unused")],
+        )
+        .category(SessionConfigOptionCategory::Model),
+    ];
+    {
+        let mut options = session.shared.options.lock();
+        options.want_model = Some("unused".into());
+        options.replied.clone_from(&choices);
+    }
+    let _tickets = session
+        .shared
+        .conn
+        .publications
+        .as_ref()
+        .unwrap()
+        .fill_prompt_publications_for_test();
+    let cancel = LaunchCancellation::new(CancellationToken::new());
+    let hook = |event: TurnModelEvent<'_>| {
+        if let TurnModelEvent::Confirmed(model) = event {
+            assert_eq!(model, Some("unused"));
+            cancel.cancel();
+        }
+        None
+    };
+    let start = session.start_launch_turn(
+        TurnId::new(),
+        TurnInput::text("unused"),
+        None,
+        Some(&hook),
+        &cancel,
+    );
+    let confirm = async {
+        let setting = peer.recv().await;
+        assert_eq!(setting["method"], "session/set_config_option");
+        peer.send(json!({"jsonrpc":"2.0","id":setting["id"],"result":{"configOptions":choices}}))
+            .await;
+    };
+    let (result, ()) = tokio::join!(start, confirm);
+    assert_eq!(peer.drain(&session).await, [] as [Value; 0]);
+    assert!(
+        matches!(&result, Err(HarnessError::NotDispatched(cause)) if matches!(**cause, HarnessError::LaunchCancelled)),
+        "{result:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn rejected_compaction_releases_the_idle_route_before_waking_the_caller() {
     use std::task::{Context, Wake, Waker};
 
