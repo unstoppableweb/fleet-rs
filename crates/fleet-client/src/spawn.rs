@@ -165,7 +165,7 @@ impl SpawnLock {
             path: paths.spawn_lock.clone(),
             source,
         };
-        std::fs::create_dir_all(&paths.run_dir).map_err(lock_err)?;
+        fleet_core::win_ipc_acl::ensure_private_dir(&paths.run_dir).map_err(lock_err)?;
         let file = OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -227,13 +227,16 @@ fn open_stderr(paths: &Paths) -> io::Result<File> {
 
 #[cfg(windows)]
 fn open_stderr(paths: &Paths) -> io::Result<File> {
-    // On Windows `.append(true)` omits `FILE_WRITE_DATA`, causing `set_len(0)`
-    // to fail with `ERROR_ACCESS_DENIED`; truncate directly on open instead.
+    let path = stderr_path(paths);
+    // Truncate via a separate write handle first because Windows `.append(true)`
+    // omits `FILE_WRITE_DATA`, then return an append-mode handle so later
+    // `truncate_stderr` calls never leave subsequent child writes past EOF.
     OpenOptions::new()
         .create(true)
         .write(true)
         .truncate(true)
-        .open(stderr_path(paths))
+        .open(&path)?;
+    OpenOptions::new().append(true).open(&path)
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -573,5 +576,22 @@ mod tests {
         assert!(SpawnLock::try_acquire(&paths).unwrap().is_none());
         drop(first);
         assert!(SpawnLock::try_acquire(&paths).unwrap().is_some());
+
+        #[cfg(windows)]
+        {
+            let fresh = Paths::new(dir.path().join("fresh-home"));
+            let lock = SpawnLock::try_acquire(&fresh).unwrap().expect("fresh lock");
+            fleet_core::win_ipc_acl::ensure_private_dir(&fresh.home).expect("protected home");
+            fleet_core::win_ipc_acl::ensure_private_dir(&fresh.run_dir).expect("protected run");
+            drop(lock);
+
+            let unsafe_home = Paths::new(dir.path().join("unsafe-home"));
+            std::fs::create_dir_all(&unsafe_home.run_dir).unwrap();
+            let err = SpawnLock::try_acquire(&unsafe_home).unwrap_err();
+            assert!(matches!(
+                err,
+                SpawnError::Lock { ref source, .. } if source.kind() == io::ErrorKind::PermissionDenied
+            ));
+        }
     }
 }

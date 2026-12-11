@@ -43,13 +43,10 @@ type H = *mut c_void;
 type Iosb = [usize; 2];
 
 #[repr(C)]
-struct ByHandleFileInfo {
-    attrs: u32,
-    _t: [u32; 6],
-    vol: u32,
-    sz: [u32; 2],
-    links: u32,
-    idx: [u32; 2],
+struct SecurityAttributes {
+    n_length: u32,
+    lp_security_descriptor: H,
+    b_inherit_handle: i32,
 }
 #[repr(C)]
 struct FileIdInfo {
@@ -82,9 +79,17 @@ struct FileRenameInfoHead {
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn CompareStringOrdinal(s1: *const u16, n1: i32, s2: *const u16, n2: i32, ic: i32) -> i32;
-    fn CreateFileW(n: *const u16, a: u32, s: u32, sa: H, d: u32, f: u32, t: H) -> H;
+    fn CreateFileW(
+        n: *const u16,
+        a: u32,
+        s: u32,
+        sa: *const SecurityAttributes,
+        d: u32,
+        f: u32,
+        t: H,
+    ) -> H;
     fn GetCurrentProcess() -> H;
-    fn GetFileInformationByHandle(f: H, i: *mut ByHandleFileInfo) -> i32;
+    fn GetFileInformationByHandle(f: H, i: *mut [u32; 13]) -> i32;
     fn GetFileInformationByHandleEx(f: H, class: i32, buf: H, len: u32) -> i32;
     fn GetFinalPathNameByHandleW(f: H, s: *mut u16, cap: u32, flags: u32) -> u32;
     fn GetNamedPipeServerProcessId(p: H, pid: *mut u32) -> i32;
@@ -169,7 +174,7 @@ impl FileIdentity {
 pub fn file_identity(file: &File) -> io::Result<FileIdentity> {
     let h = file.as_raw_handle();
     let mut id_info = MaybeUninit::<FileIdInfo>::zeroed();
-    let mut basic = MaybeUninit::<ByHandleFileInfo>::zeroed();
+    let mut b = [0u32; 13];
     let id_len = u32::try_from(size_of::<FileIdInfo>()).unwrap_or(0);
     let ip = id_info.as_mut_ptr().cast();
     // SAFETY: `file` owns a valid handle and `id_info` is aligned writable storage.
@@ -181,18 +186,18 @@ pub fn file_identity(file: &File) -> io::Result<FileIdentity> {
         }
         return Err(err);
     }
-    // SAFETY: `file` owns a valid handle and `basic` is aligned writable storage.
-    if unsafe { GetFileInformationByHandle(h, basic.as_mut_ptr()) } == 0 {
+    // SAFETY: `file` owns a valid handle and `b` matches `BY_HANDLE_FILE_INFORMATION` (13 `u32`s).
+    if unsafe { GetFileInformationByHandle(h, &raw mut b) } == 0 {
         return Err(io::Error::last_os_error());
     }
-    // SAFETY: Both Win32 queries succeeded and initialized both structs.
-    let (id, b) = unsafe { (id_info.assume_init(), basic.assume_init()) };
+    // SAFETY: `GetFileInformationByHandleEx(FileIdInfo)` succeeded and initialized `id_info`.
+    let id = unsafe { id_info.assume_init() };
     Ok(FileIdentity {
         volume_serial: id.volume_serial_number,
         file_id: u128::from_le_bytes(id.file_id),
-        links: b.links,
-        attributes: b.attrs,
-        size: (u64::from(b.sz[0]) << 32) | u64::from(b.sz[1]),
+        links: b[10],
+        attributes: b[0],
+        size: (u64::from(b[8]) << 32) | u64::from(b[9]),
     })
 }
 
@@ -417,7 +422,7 @@ fn parse_unc_walk(rest: &[u16]) -> io::Result<(Vec<u16>, &[u16])> {
 fn open_root_no_follow(root_w: &[u16], acc: u32) -> io::Result<File> {
     let (p, fl) = (root_w.as_ptr(), 0x0220_0000); // BACKUP_SEMANTICS | OPEN_REPARSE_POINT
     // SAFETY: `root_w` is NUL-terminated UTF-16.
-    let raw = unsafe { CreateFileW(p, acc, SHARE_ALL, null_mut(), 3, fl, null_mut()) };
+    let raw = unsafe { CreateFileW(p, acc, SHARE_ALL, ptr::null(), 3, fl, null_mut()) };
     if raw == INVALID_H {
         return Err(io::Error::last_os_error());
     }
@@ -934,7 +939,7 @@ pub fn named_pipe_server_pid(pipe: &Path) -> Option<u32> {
     let mut pid = 0u32;
     // SAFETY: `w` is NUL-terminated UTF-16; `FILE_READ_ATTRIBUTES` + identification SQOS.
     let ok = unsafe {
-        let r = CreateFileW(w.as_ptr(), 0x80, 0, null_mut(), 3, 0x0011_0000, null_mut());
+        let r = CreateFileW(w.as_ptr(), 0x80, 0, ptr::null(), 3, 0x0011_0000, null_mut());
         if r == INVALID_H {
             return None;
         }
@@ -1042,7 +1047,7 @@ mod tests {
         fn DeviceIoControl(
             h: H,
             code: u32,
-            ib: *const c_void,
+            ib: *const u8,
             il: u32,
             ob: H,
             ol: u32,
@@ -1069,15 +1074,11 @@ mod tests {
             buf.extend_from_slice(&u.to_le_bytes());
         }
         let jw: Vec<u16> = junction.as_os_str().encode_wide().chain(Some(0)).collect();
-        let (jp, bp, len) = (
-            jw.as_ptr(),
-            buf.as_ptr().cast(),
-            u32::try_from(buf.len()).unwrap(),
-        );
+        let (jp, bp, len) = (jw.as_ptr(), buf.as_ptr(), u32::try_from(buf.len()).unwrap());
         let (mut ret, n0) = (0u32, null_mut());
         // SAFETY: `jw` is NUL-terminated UTF-16; `FSCTL_SET_REPARSE_POINT` receives valid `buf`.
         unsafe {
-            let raw = CreateFileW(jp, 0x4000_0000, SHARE_ALL, n0, 3, 0x0220_0000, n0);
+            let raw = CreateFileW(jp, 0x4000_0000, SHARE_ALL, ptr::null(), 3, 0x0220_0000, n0);
             if raw == INVALID_H {
                 return Err(io::Error::last_os_error());
             }
@@ -1127,19 +1128,20 @@ mod tests {
         let dir_h = open_dir_walk_no_follow(dir.path()).unwrap();
         let junc_w: Vec<u16> = junc.as_os_str().encode_wide().chain(Some(0)).collect();
         // SAFETY: `junc_w` is NUL-terminated; opens the reparse point itself without following.
-        let junc_h = unsafe {
-            let raw = CreateFileW(
+        let raw = unsafe {
+            CreateFileW(
                 junc_w.as_ptr(),
                 FILE_READ_ATTRIBUTES,
                 SHARE_ALL,
-                null_mut(),
+                ptr::null(),
                 3,
                 0x0220_0000,
                 null_mut(),
-            );
-            assert_ne!(raw, INVALID_H);
-            File::from_raw_handle(raw)
+            )
         };
+        assert_ne!(raw, INVALID_H);
+        // SAFETY: `CreateFileW` succeeded with an owned handle.
+        let junc_h = unsafe { File::from_raw_handle(raw) };
         assert!(!is_within_dir_handle(&junc_h, &dir_h).unwrap());
         drop(junc_h);
         let (existing_p, tail) = walk_existing_prefix_no_follow(&dir.path().join("a/b/c")).unwrap();
@@ -1387,7 +1389,7 @@ mod tests {
                 cs_w.as_ptr(),
                 0x0010_0100,
                 SHARE_ALL,
-                n0,
+                ptr::null(),
                 3,
                 0x0200_0000,
                 n0,

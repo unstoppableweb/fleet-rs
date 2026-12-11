@@ -5,7 +5,9 @@ use std::ffi::{OsStr, c_void};
 use std::fs::File;
 use std::io::{self, ErrorKind};
 use std::mem::{MaybeUninit, offset_of, size_of};
-use std::os::windows::io::{AsHandle as _, AsRawHandle as _, BorrowedHandle};
+use std::os::windows::io::{
+    AsHandle as _, AsRawHandle as _, BorrowedHandle, FromRawHandle as _, OwnedHandle,
+};
 use std::path::Path;
 use std::ptr::null_mut;
 
@@ -15,12 +17,12 @@ use fleet_core::win_fs::{
     file_identity, open_child_no_follow, open_child_no_follow_sd, open_dir_walk_no_follow,
     open_parent_and_leaf_no_follow, rename_handle_to, walk_existing_prefix_no_follow,
 };
+use fleet_core::win_ipc_acl::encode_wide_nul;
 use windows_sys::Win32::Foundation as wf;
 use windows_sys::Win32::Security as ws;
 use windows_sys::Win32::Security::Authorization as wsa;
 use windows_sys::Win32::Storage::FileSystem as wfs;
-
-use crate::server::win_pipe::{LocalMem, OwnerOnlySd, current_owner_sid, current_user_sid};
+use windows_sys::Win32::System::Threading as wth;
 
 const PRIVATE_FILE_ACCESS: u32 =
     wf::GENERIC_READ | wf::GENERIC_WRITE | DELETE | READ_CONTROL | SYNCHRONIZE;
@@ -42,6 +44,121 @@ fn denied(msg: &'static str) -> io::Error {
 
 fn os_err(code: u32) -> io::Error {
     io::Error::from_raw_os_error(i32::try_from(code).unwrap_or(0))
+}
+
+struct LocalMem(wf::HLOCAL);
+
+impl Drop for LocalMem {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` was allocated by a Win32 API requiring `LocalFree`.
+            unsafe { wf::LocalFree(self.0) };
+            self.0 = null_mut();
+        }
+    }
+}
+
+/// Owned self-relative Win32 security descriptor (`O:{sid}D:P(...)`).
+pub(crate) struct OwnerOnlySd(LocalMem);
+
+impl OwnerOnlySd {
+    pub(crate) fn from_sddl(sddl: &str) -> io::Result<Self> {
+        let wide = encode_wide_nul(OsStr::new(sddl))?;
+        let mut raw: ws::PSECURITY_DESCRIPTOR = null_mut();
+        // SAFETY: `wide` is NUL-terminated UTF-16; `raw` is freed by `LocalMem`.
+        let ok = unsafe {
+            wsa::ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                wide.as_ptr(),
+                wsa::SDDL_REVISION_1,
+                &raw mut raw,
+                null_mut(),
+            )
+        };
+        if ok == 0 || raw.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self(LocalMem(raw)))
+    }
+
+    pub(crate) fn raw(&self) -> ws::PSECURITY_DESCRIPTOR {
+        self.0.0
+    }
+}
+
+struct UserSid(Vec<usize>);
+
+impl UserSid {
+    fn from_current_token(class: ws::TOKEN_INFORMATION_CLASS, min: usize) -> io::Result<Self> {
+        let mut raw: wf::HANDLE = null_mut();
+        // SAFETY: `GetCurrentProcess` returns the current process pseudo-handle.
+        if unsafe { wth::OpenProcessToken(wth::GetCurrentProcess(), ws::TOKEN_QUERY, &raw mut raw) }
+            == 0
+            || raw.is_null()
+        {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `OpenProcessToken` succeeded with an owned handle.
+        let tok = unsafe { OwnedHandle::from_raw_handle(raw.cast()) };
+        let (h, mut need, mut got) = (tok.as_raw_handle().cast(), 0u32, 0u32);
+        // SAFETY: Querying required byte length with a null buffer.
+        if unsafe { ws::GetTokenInformation(h, class, null_mut(), 0, &raw mut need) } == 0 {
+            // SAFETY: Reads thread-local Win32 error set by `GetTokenInformation`.
+            let err = unsafe { wf::GetLastError() };
+            if err != wf::ERROR_INSUFFICIENT_BUFFER {
+                return Err(os_err(err));
+            }
+        }
+        let n = usize::try_from(need).map_err(|_| io::Error::other("token size overflow"))?;
+        let mut buf = vec![0usize; n.max(min).div_ceil(size_of::<usize>())];
+        let len = u32::try_from(buf.len() * size_of::<usize>())
+            .map_err(|_| io::Error::other("token len overflow"))?;
+        // SAFETY: `buf` is word-aligned and writable for `len` bytes.
+        if unsafe { ws::GetTokenInformation(h, class, buf.as_mut_ptr().cast(), len, &raw mut got) }
+            == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        if usize::try_from(got).unwrap_or(0) < min || buf.first().copied().unwrap_or(0) == 0 {
+            return Err(io::Error::other("invalid token SID response"));
+        }
+        Ok(Self(buf))
+    }
+
+    fn psid(&self) -> ws::PSID {
+        // SAFETY: `self.0` holds a validated `TOKEN_USER` or `TOKEN_OWNER` (`PSID` at offset 0).
+        unsafe { (*self.0.as_ptr().cast::<ws::TOKEN_USER>()).User.Sid }
+    }
+
+    fn to_sid_string(&self) -> io::Result<String> {
+        let mut wide: *mut u16 = null_mut();
+        // SAFETY: `self.psid()` is valid; Windows allocates `wide` via `LocalAlloc`.
+        if unsafe { wsa::ConvertSidToStringSidW(self.psid(), &raw mut wide) } == 0 || wide.is_null()
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let _guard = LocalMem(wide.cast());
+        let mut n = 0usize;
+        // SAFETY: `ConvertSidToStringSidW` returns a NUL-terminated UTF-16 string.
+        unsafe {
+            while *wide.add(n) != 0 {
+                n += 1;
+            }
+            Ok(String::from_utf16_lossy(std::slice::from_raw_parts(
+                wide, n,
+            )))
+        }
+    }
+}
+
+fn current_user_sid() -> io::Result<UserSid> {
+    UserSid::from_current_token(ws::TokenUser, size_of::<ws::TOKEN_USER>())
+}
+
+fn current_owner_sid() -> io::Result<UserSid> {
+    UserSid::from_current_token(
+        ws::TokenOwner,
+        size_of::<ws::TOKEN_OWNER>().max(size_of::<usize>()),
+    )
 }
 
 /// Builds a self-relative security descriptor pinning explicit owner and protected DACL.

@@ -2997,8 +2997,9 @@ that harness is gone or at its usage limit and costs no model call.
 
 - Transport: Unix domain socket `$FLEET_HOME/run/fleetd.sock` (0700 dir);
   Windows named pipe `\\.\pipe\fleetd-<16-hex>` with an owner-only protected
-  DACL and mutual `TokenUser` SID checks on both accept and connect (transport
-  trait; in-memory pair for tests).
+  DACL and mutual `TokenUser` SID checks on accept and connect (plus
+  `discovery.pid` server-PID verification on discovered connects, matching
+  Unix same-user trust parity; transport trait; in-memory pair for tests).
 - Discovery: `$FLEET_HOME/run/daemon.json` `{pid, started_at, protocol:
   {min,max}, build, socket, mcp_http?}`; auth token in `$FLEET_HOME/run/token`
   (0600 on Unix; owner-only protected DACL on Windows for the run dir and
@@ -3055,9 +3056,10 @@ that harness is gone or at its usage limit and costs no model call.
     with its device and kind.
   - *Process tree (authority).* From the peer pid (`LOCAL_PEERPID` /
     `SO_PEERCRED` on Unix; `GetNamedPipeClientProcessId` plus `agents_job`
-    membership and `ProcessSnapshot` ancestry on Windows, failing closed to
-    `Uncertain` on incomplete walks or indeterminate/agent-started daemon
-    sessions), `server::peer::classify` decides:
+    membership and lazy `ProcessSnapshot` ancestry on Windows, failing closed
+    to `Uncertain` on incomplete walks, unreadable live parents such as
+    elevated or `SYSTEM`-hosted ancestors, or indeterminate/agent-started
+    daemon sessions), `server::peer::classify` decides:
     - **InProcess:** the daemon itself. Tests are the person; the external
       HTTP MCP bridge is `Unverified`.
 
