@@ -2034,6 +2034,40 @@ async fn regression_manual_allow_after_deny_updates_transcript() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn manually_approved_unannounced_agy_shell_times_out() {
+    run_on(
+        Connection::in_memory_with_config(WAIT, AcpAgentConfig::new(ANTIGRAVITY_ID, "unused")),
+        PermissionMode::Ask,
+        async |peer| {
+            peer.ask(
+                1,
+                TOOL,
+                json!({"name": "run_command", "kind": "execute"}),
+                false,
+            );
+            let card = peer.card(None).await;
+            tokio::time::advance(Duration::from_hours(1)).await;
+            assert!(peer.agent.rx.next().now_or_never().is_none());
+            peer.select(1, &card, "allow", DecisionEffect::AllowOnce)
+                .await;
+            assert_eq!(peer.tool_status().await, ToolStatus::Running);
+            tokio::time::advance(Duration::from_hours(1)).await;
+            let cancel = tokio::time::timeout(WAIT, peer.agent.rx.next())
+                .await
+                .expect("approved run_command must be cancelled");
+            assert!(matches!(cancel, Some(TransportFrame::Single(message))
+                if serde_json::to_value(&message).unwrap()["method"] == "session/cancel"));
+            assert_eq!(peer.tool_status().await, ToolStatus::Failed);
+            assert!(matches!(peer.event().await,
+                HarnessEvent::Event(EventKind::TurnEnded {
+                    outcome: TurnOutcome::Failed { message, retryable: false }, ..
+                }) if message.contains("60 minutes")));
+        },
+    )
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn regression_manual_move_keeps_announced_input_when_omitted() {
     run_in_mode(PermissionMode::Ask, async |peer| {
         let input = json!({"source":"/work/from.txt", "destination":"/work/to.txt"});
