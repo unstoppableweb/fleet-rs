@@ -1274,13 +1274,14 @@ pub(crate) fn plan_open(cfg: &CodexConfig, spec: &SessionSpec) -> Result<OpenPla
     let profile = cfg.app_server_profile(mode, overrides, env, scope);
     #[cfg(unix)]
     let profile = {
+        use fleet_proc::harness_path;
         use std::ffi::{OsStr, OsString};
         use std::{env, fs::Metadata, os::unix::fs::MetadataExt as _, path::Path};
         let mut profile = profile;
         if let Some(dir) = &cfg.patch_bin {
             const PATH_KEY: &str = "shell_environment_policy.set.PATH";
             let path = profile.env().iter().find(|(name, _)| name == "PATH");
-            let inherited = || env::var_os("PATH");
+            let inherited = || env::var_os("PATH").map(|path| harness_path(&path).unwrap_or(path));
             let path = path.map_or_else(inherited, |(_, path)| path.as_ref().map(Into::into));
             let search_path = path.as_deref().unwrap_or(OsStr::new("/usr/bin:/bin"));
             let name = Path::new(profile.binary());

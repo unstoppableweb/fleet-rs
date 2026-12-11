@@ -937,6 +937,13 @@ Fleet sends a held message when its turn can start. If the turn cannot start,
 Fleet posts a notice.
 If Fleet refuses the oldest held message, it refuses all messages held behind it
 and posts one notice for each message. To send a refused message, send it again.
+
+The `delivery_unknown` notice means Fleet cannot confirm whether it sent the held message. A resend requires a new request.
+If Fleet reports `delivery_unknown` for the oldest held message, it removes the later held messages and posts a `held_turn_not_sent` notice for each one.
+A held receipt confirms only that Fleet accepted the message for a later send,
+and `fleet session transcript <ses>` shows a `delivery_unknown` notice if Fleet
+later records that outcome.
+
 A key, `--attach`, `--if-state`, `--if-busy reject`, non-text input, a deadline,
 an agent caller, or MCP prevents holding.
 
@@ -1230,6 +1237,9 @@ fleet session deny <ses> <req>                       # keep planning, send nothi
   and exits nonzero on timeout. "Compaction observed; trigger unknown" does not identify the request
   as the trigger. Without `--wait`, it exits 0 only for acknowledged submission.
   The Antigravity ACP preset requires the agent to advertise `/compact`.
+  `queued: true` means the daemon queued the request. It does not mean
+  the ACP writer queue accepted the prompt. Writer acceptance does not
+  mean that compaction is complete.
   If cancelled ACP prompts outlast the cancel grace, queued compaction fails
   without sending `/compact`. Retry after those prompts receive their own
   replies or the agent process exits. This also applies after reattach.
@@ -1298,7 +1308,12 @@ fleet session deny <ses> <req>                       # keep planning, send nothi
   other as superseded. The `queued` list names these sessions. Each send later uses normal
   scheduled-send dispatch with `System` provenance and the idle-or-parked check. With
   `--no-continue`, fleet clears a usage-limit record and cancels its retry without reopening the
-  session. Restart causes keep their existing resume behavior.
+  session.
+
+  During recovery from a daemon shutdown or crash, Fleet opens the harness for an eligible
+  idle Antigravity delegate. Fleet sends no continuation to that idle delegate, regardless
+  of the continuation setting.
+
   Usage-limit sessions are not resumed at daemon start. Fleet retries them itself: shortly after
   the reset time when it is known, else on a probe ladder of 5, 10, 20 and 40 minutes, then every
   60 minutes (each with a small per-session offset). The pending retry is cancelled when the

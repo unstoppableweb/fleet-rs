@@ -3887,6 +3887,7 @@ struct Probe {
     hang_start_turn: std::sync::atomic::AtomicBool,
     opened_managed_stdio: std::sync::atomic::AtomicBool,
     ambiguous_start: std::sync::atomic::AtomicBool,
+    proven_start_timeout: std::sync::atomic::AtomicBool,
     definite_start_refusal: std::sync::atomic::AtomicBool,
     startup_effort_refusal: bool,
     unconfirmed_native_end: std::sync::atomic::AtomicBool,
@@ -4466,6 +4467,11 @@ impl HarnessSession for ProbeSession {
         }
         if self.probe.ambiguous_start.load(Ordering::Relaxed) {
             return Err(HarnessError::Timeout("synthetic start reply"));
+        }
+        if self.probe.proven_start_timeout.load(Ordering::Relaxed) {
+            return Err(HarnessError::not_dispatched(HarnessError::Timeout(
+                "synthetic start reply",
+            )));
         }
         if let Some(input_tokens) = self.fork_input {
             self.probe
@@ -5698,12 +5704,12 @@ async fn local_end_refuses_waiting_input_once() {
 }
 
 #[tokio::test]
-async fn held_start_timeout_refuses_dependent_input() {
+async fn held_acp_timeout_with_unconfirmed_enqueue_stays_unknown() {
     let (rig, probe, session, predecessor) = hold_rig().await;
     let mut events = rig.subscribe();
     let first = hold_turn(&rig, session, TurnInput::text("first")).await;
     let second = hold_turn(&rig, session, TurnInput::text("second")).await;
-    probe.ambiguous_start.store(true, Ordering::Relaxed);
+    probe.proven_start_timeout.store(true, Ordering::Relaxed);
     hold_end(&probe, session, predecessor, TurnOutcome::Completed).await;
     for turn in [first, second] {
         assert_eq!(
@@ -5713,6 +5719,114 @@ async fn held_start_timeout_refuses_dependent_input() {
     }
     assert_eq!(probe.starts.load(Ordering::Relaxed), 2);
     assert_eq!(*probe.last_start.lock().unwrap(), Some(first));
+
+    let (rig, probe, session, predecessor) = hold_rig().await;
+    let mut events = rig.subscribe();
+    let first = hold_turn(&rig, session, TurnInput::text("first")).await;
+    let second = hold_turn(&rig, session, TurnInput::text("second")).await;
+    probe.ambiguous_start.store(true, Ordering::Relaxed);
+    hold_end(&probe, session, predecessor, TurnOutcome::Completed).await;
+    let not_sent = tokio::time::timeout(WAIT, async {
+        loop {
+            if let EventBody::Session { event, .. } = next_body(&mut events).await {
+                match event.kind {
+                    EventKind::Notice { notice } if notice.code == "delivery_unknown" => break false,
+                    EventKind::ItemUpserted { item } if item.turn == Some(first)
+                        && matches!(&item.body, ItemBody::Notice(notice) if notice.code == "held_turn_not_sent") => break true,
+                    _ => {}
+                }
+            }
+        }
+    }).await.unwrap();
+    assert!(!not_sent);
+    assert_eq!(
+        hold_notice(&mut events, second).await.message,
+        "The next turn did not start. Fleet did not send the message."
+    );
+    let notices = wait_for("refusal for waiting input", || async {
+        let notices = held_refusals(&rig, session).await;
+        notices.contains(&second).then_some(notices)
+    })
+    .await;
+    assert_eq!(notices, [second]);
+    assert_eq!(probe.starts.load(Ordering::Relaxed), 2);
+    assert_eq!(*probe.last_start.lock().unwrap(), Some(first));
+}
+
+#[tokio::test]
+async fn held_acp_unknown_delivery_is_in_the_transcript() {
+    let (rig, probe, session, predecessor) = hold_rig().await;
+    let mut events = rig.subscribe();
+    let held = hold_turn(&rig, session, TurnInput::text("go")).await;
+    probe.ambiguous_start.store(true, Ordering::Relaxed);
+    hold_end(&probe, session, predecessor, TurnOutcome::Completed).await;
+    collect_until(&mut events, |label| label == "notice:delivery_unknown").await;
+
+    let page = rig
+        .kernel
+        .sessions
+        .transcript(session, PageRequest::default())
+        .await
+        .unwrap();
+    let notices: Vec<_> = page
+        .items
+        .iter()
+        .filter_map(|item| match &item.body {
+            ItemBody::Notice(notice)
+                if matches!(
+                    notice.code.as_str(),
+                    "delivery_unknown" | "held_turn_not_sent"
+                ) =>
+            {
+                Some((item.turn, notice.code.as_str()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(notices, [(Some(held), "delivery_unknown")]);
+    assert_eq!(probe.starts.load(Ordering::Relaxed), 2);
+    assert_eq!(*probe.last_start.lock().unwrap(), Some(held));
+}
+
+#[tokio::test]
+async fn held_acp_timeout_before_staging_allows_a_new_send() {
+    let (rig, probe, session, predecessor) = hold_rig().await;
+    let mut events = rig.subscribe();
+    let first = hold_turn(&rig, session, TurnInput::text("first")).await;
+    let second = hold_turn(&rig, session, TurnInput::text("second")).await;
+    probe.ambiguous_start.store(true, Ordering::Relaxed);
+    hold_end(&probe, session, predecessor, TurnOutcome::Completed).await;
+    collect_until(&mut events, |label| label == "notice:delivery_unknown").await;
+    hold_notice(&mut events, second).await;
+    assert_eq!(*probe.last_start.lock().unwrap(), Some(first));
+    assert_eq!(probe.starts.load(Ordering::Relaxed), 2);
+
+    probe.ambiguous_start.store(false, Ordering::Relaxed);
+    let error = rig.send(session, "go").await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::Unavailable);
+    assert_eq!(
+        error.message,
+        "the last model check has no recorded outcome: choose a model or effort"
+    );
+    assert_eq!(probe.starts.load(Ordering::Relaxed), 2);
+
+    rig.kernel
+        .handle(
+            &hold_person(),
+            RequestBody::UpdateSessionSettings {
+                id: session,
+                model: fleet_core::Change::Set("first".into()),
+                reasoning_effort: fleet_core::Change::Keep,
+                permission_mode: None,
+                speed: None,
+                handoff: None,
+            },
+        )
+        .await
+        .unwrap();
+    let next = rig.send(session, "go").await.unwrap();
+    assert_eq!(*probe.last_start.lock().unwrap(), Some(next));
+    assert_eq!(probe.starts.load(Ordering::Relaxed), 3);
 }
 
 #[tokio::test]

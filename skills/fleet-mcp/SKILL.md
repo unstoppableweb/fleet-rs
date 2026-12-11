@@ -365,9 +365,14 @@ Create and change things:
   `sessions.usage_limited`. The request checks reach and permission for each row. Shutdown and
   crash resumes wait for the worktree index if the daemon is still loading it. Requests that
   select only usage-limit sessions do not wait for the index. The request returns `resumed`,
-  `continued`, `queued` and `failed` (id and reason). With
-  `continue: true`, shutdown and crash rows resume as before. Each mid-turn shutdown or crash
-  row gets one continuation. The request reopens no usage-limit session and starts no harness.
+  `continued`, `queued` and `failed` (id and reason). With `continue: true`, the request asks
+  Fleet to continue selected sessions that a shutdown or crash interrupted mid-turn.
+
+  During recovery from a daemon shutdown or crash, Fleet opens the harness for an eligible
+  idle Antigravity delegate. Fleet sends no continuation to that idle delegate, regardless
+  of the continuation setting.
+
+  For a usage-limit row with `continue: true`, the request reopens no session and starts no harness.
   Fleet schedules a separate send with fixed continuation text and the same stop guard. The caller
   owns this send. The first send is due now. Each next send is due 10 seconds after the previous
   one. The automatic retry stays unchanged. Fleet reuses a pending send only when the same caller
@@ -375,9 +380,8 @@ Create and change things:
   the fixed continuation text. The first of the automatic retry and separate send to run clears the
   stop. Fleet cancels the other as superseded. `queued` lists these rows. Each send later uses
   normal scheduled-send dispatch with `System` provenance and the idle-or-parked check. With
-  `continue: false`, shutdown and crash rows keep their existing behavior. Fleet clears a
-  usage-limit record and cancels its retry without reopening the session. See the note on usage
-  limits above.
+  `continue: false`, Fleet clears a usage-limit record and cancels its retry without reopening
+  the session. See the note on usage limits above.
 - `fleet_session_fork` - start a new session from a settled session's history, beside
   it in the same worktree; it ends idle, titled `<title> (fork)`. Refused, with the
   reason, mid-turn, with no history yet, or when the harness cannot fork.
@@ -411,8 +415,11 @@ Create and change things:
   on the operation identifier as a turn. Normal sends remain independent. Forks can be refused
   until Fleet persists the history through the original provider lease's close. Update an older
   MCP client if the daemon refuses the request because it cannot decode the receipt. The Antigravity ACP
-  preset requires the agent to advertise `/compact`. Queued compaction fails
-  without sending `/compact` if cancelled prompts outlast their cancel grace.
+  preset requires the agent to advertise `/compact`.
+  `queued: true` means the daemon queued the request. It does not mean
+  the ACP writer queue accepted the prompt. Writer acceptance does not
+  mean that compaction is complete. Queued compaction fails without
+  sending `/compact` if cancelled prompts outlast their cancel grace.
   Retry after those prompts receive their own replies or the agent process
   exits. This also applies after reattach. ACP compaction denies tool
   permissions and questions. It fails if the agent does not reply by the
@@ -816,6 +823,10 @@ It copies no attachments and resumes/restarts nothing. States are `starting`,
 still requires the normal lifecycle preconditions; empty or unknown sets fail.
 An accepted turn awaiting its first event counts as running.
 
+For a new ACP turn, a successful start confirms only that the writer queue accepted the
+prompt. A confirmed refusal before enqueue leaves the prompt unsent. An error can also
+occur when delivery is unknown.
+
 A fork can reserve the next send for an interactive person. A priority conflict
 is `isError: true` with a JSON text block containing `code: "conflict"`,
 `message`, `holder: "person"`, and `retry_after_ms`. No input was sent. The
@@ -876,7 +887,9 @@ tries the same scheduled turn. The park itself does not fail the send. `sending`
 the receipt without sending again. For one-shot sends, this status can remain after the
 retry limit or a restart. For recurring sends, restart recovery records the known outcome
 and advances the schedule. Do not schedule a replacement for an accepted send.
-`failed` means delivery did not happen. A scheduled message does not answer
+`failed` means Fleet did not send the message. `outcome_unknown` means Fleet cannot confirm
+whether it sent the message. Schedule a replacement only after you confirm that Fleet did
+not send the original. A scheduled message does not answer
 the agent's open questions or plan. Attachments must be absolute paths of files (no folders).
 Fleet allows at most 100 open sends per session and 10 000 in all. Fleet refuses a send
 that would exceed either limit or the 64 MiB open-queue budget with

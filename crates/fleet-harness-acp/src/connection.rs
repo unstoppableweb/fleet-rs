@@ -74,7 +74,7 @@ pub(crate) fn spawn_spec(
 ) -> SpawnSpec {
     let mut spec = SpawnSpec::new(&agent.command)
         .args(&agent.args)
-        .env(inherited.policy())
+        .env(inherited.policy().with_harness_path())
         .label(format!("acp:{}", agent.id));
     for (key, value) in &agent.env {
         spec = spec.set_env(key, value);
@@ -2638,7 +2638,7 @@ pub(crate) mod tests {
             let prepared = cx.prepare_request(
                 agent_client_protocol::v1::schema::PromptRequest::new(id.clone(), content),
             );
-            send_tracked_prompt(prepared, router, &owner, &id, old_key).unwrap();
+            send_tracked_prompt(prepared, router, &owner, &id, old_key, None).unwrap();
             assert!(peer.rx.next().await.is_some(), "prompt was published");
             drop(peer);
             let done = rx.recv().await.expect("SDK delivered the pending result");

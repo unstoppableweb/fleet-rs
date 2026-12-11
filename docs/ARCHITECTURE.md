@@ -569,8 +569,9 @@ daemon restart without a persisted counter or deleted-child records.
     check, and the `stop_at` guard. The first accepted turn clears the record,
     and the other send is cancelled as `superseded`. With
     `continue_turns: false`, the request clears a usage-limit record and
-    cancels its retry without reopening the session. Restart causes keep their
-    existing behavior.
+    cancels its retry without reopening the session. During shutdown or crash
+    recovery with `continue_turns: false`, Fleet can open an eligible idle
+    Antigravity delegate’s harness without sending a continuation.
     Clients check `sessions.usage_limited` before they send `cause` or
     `interrupted_cause`.
 
@@ -582,7 +583,8 @@ daemon restart without a persisted counter or deleted-child records.
     ordinary admission, `max_starting` and worktree leases. It bounds
     outstanding reopens and shutdown cancels its waits. Manual mode starts
     nothing. Interrupted delegates reopen as parked rows unless they need a
-    continuation; person-stopped descendants are never selected.
+    continuation or are idle Antigravity delegates; person-stopped descendants
+    are never selected.
     Startup recovery checks the Antigravity automatic-resume guard before
     reopening a session or sending a continuation. With `[antigravity]
     auto_resume = false`, it leaves the session parked and
@@ -590,10 +592,12 @@ daemon restart without a persisted counter or deleted-child records.
     An interrupted Antigravity session counts as resumed only after recovery
     opens or finds a live harness. If the driver or agent is missing, the
     agent is unavailable, or the reopen only restores a parked row, recovery
-    keeps the interruption and records the reason. This includes idle delegates
-    and roots that wait for a saved model choice. Usage-limit retries check
-    availability before recovery schedules or dispatches them. Only acceptance
-    by a live harness clears the interruption on a retry.
+    keeps the interruption and records the reason. Recovery opens the harness
+    for idle Antigravity delegates when the guard permits it, unless an
+    ancestor is stopped or missing. Roots that wait for a saved model choice
+    stay parked and keep the interruption. Usage-limit retries check
+    availability before recovery schedules or dispatches them.
+    Only acceptance by a live harness clears the interruption on a retry.
     Both automatic and manual restart recovery wait for the worktree index
     before reopening shutdown or crash sessions. Usage-limit requests do
     not need that wait because they do not reopen sessions.
@@ -1569,8 +1573,7 @@ daemon restart without a persisted counter or deleted-child records.
         is untouched. The first accepted turn clears the record and the other
         send is superseded.
       - An interrupted usage-limit resume without a continuation clears the
-        record and cancels its retry without reopening the session. An
-        interrupted resume for a restart cause keeps its existing behavior.
+        record and cancels its retry without reopening the session.
       - A dismiss, a stop (for a tree stop, its descendants too), a hide (stop
         first, then clear) and worktree removal
         (`clear_removed_worktree_usage`). Each clears the record too.
@@ -5827,6 +5830,8 @@ counts against its original placement key, not against other placement keys.
 After removing or changing every entry that names the variable, restart the
 daemon to restore normal inheritance.
 
+On Unix, if the inherited `PATH` is set and nonempty, Fleet appends `/opt/homebrew/bin` and `/usr/local/bin` to it for Claude, Codex and ACP harness launches. Fleet skips each directory that is already in `PATH`. Explicit launch overrides can still replace or remove `PATH`.
+
 | Daemon environment source or carrier | Does this source add a name to the bound set? | Explicit delivery: what is kept, where, and for whom | Default inheritance **before** removal (not explicit delivery) | Scope in PR 259 |
 |---|---|---|---|---|
 | Ambient daemon environment; default `SessionSpec.env_inherit` (`crates/fleet-harness/src/spi.rs:143`, `crates/fleet-daemon/src/sessions/open.rs:1342`) | No. Reading a name is not registration. At this revision the kernel binds the endpoint service's set (`crates/fleet-daemon/src/kernel.rs:905`). A **No** below does not undo another source's **Yes** for the same name. | None. Session `MinimalPlus` and `All` expand inheritance, not the explicit assignment list; neither defeats removal for real providers. Claude help does not use the session override. | **D(n)** in this table means: for the actual source name *n*, Codex uses the safe list plus its exact names and prefixes (`crates/fleet-harness-codex/src/process.rs:99`); Claude session and help use the safe list plus Claude's exact names and prefixes (`crates/fleet-harness-claude/src/launch.rs:82`, `crates/fleet-harness-claude/src/help.rs:68`). ACP uses the safe list plus its preset patterns (`crates/fleet-harness-acp/src/env.rs:55`, `crates/fleet-harness-acp/src/agents.rs:50`): Claude ACP adds the Claude/Anthropic prefixes, Codex ACP adds the Codex/OpenAI prefixes, Antigravity and an unconfigured custom agent add none. The common list is `crates/fleet-proc/src/spec.rs:9`. Without a configured name there is no unconditional provider yes/no. | in 259 |
@@ -6662,6 +6667,10 @@ deciding whether to send `/compact`. Ordinary prompts and steers cannot send
 this command. The actor refuses compaction while an earlier prompt remains
 outstanding. The native reference carries unsettled state across reattach.
 A prompt settles on its own reply or confirmed exit of its agent process.
+A daemon response with `queued: true` does not confirm ACP acceptance.
+Fleet registers the `/compact` prompt before it reports ACP acceptance.
+It reports acceptance only after the writer queue accepts the prompt.
+Writer acceptance does not mean that compaction is complete.
 For agents with either switch, the turn's permission policy applies only
 when exactly one outstanding prompt belongs to the active, uncancelled
 ordinary turn. The actor orders permission responses with prompt replies.
@@ -6676,6 +6685,13 @@ successful wait or shutdown confirms exit for the old process only.
 Compaction never grants permissions, even in FullAccess.
 Compaction refuses question forms. For guarded agents, an ordinary form and
 its answer must belong to the same sole active prompt.
+
+For Antigravity, a turn with an active `run_command` times out after 60 minutes
+without turn progress. The timer counts only time outside approval waits.
+Fleet requests cancellation, fails the turn, and marks the unfinished tool
+call failed. Fleet retires the adapter when its lease is released and preserves
+the existing process-exit checks. Running the command again requires a new
+request.
 
 A `/compact` prompt has 120 seconds to reply by default. The actor checks
 its queued replies before enforcing the deadline. If there is no reply,
@@ -7524,12 +7540,12 @@ A process-free daemon config test checks that omitting `telemetry` adds
     to the gateway route the live harness uses. The ACP adapter calls the
     hook after the model guard confirms the model. The hook commits the
     `TurnId`, model key, and monotonic registration time synchronously, under
-    the config lock, before the adapter publishes `session/prompt`. Keep
-    the final authority check after registration and before publication,
-    with no await between these steps. Pin the harness route generation
-    when registering. Do not register on a replacement route the harness
-    does not use. A failed model check or a compaction does not register a
-    turn.
+    the config lock, before the adapter publishes `session/prompt`. ACP
+    registers the model before it waits for writer capacity. ACP checks
+    authority again before the prompt enters the writer queue. Pin the
+    harness route generation when registering. Do not register on a
+    replacement route the harness does not use. A failed model check or a
+    compaction does not register a turn.
   - Map the model selector ID from the ACP confirmation reply, not a
     requested or cached value, to the model key the gateway extracts from
     the Gemini generation URL. Remove an optional `models/` prefix and
@@ -8820,10 +8836,7 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   deadline the handle closes the answer, so the task can no longer accept
   the steer, and reports a steer accepted just before as sent. A request
   whose wait is dropped is removed from the connection's pending table.
-  ACP: the handle checks, then
-  queues the turn to its actor and sends the prompt itself, so no event
-  flush comes between them (and the handle still never waits for the event
-  consumer). The fake checks before it marks itself busy. A refusal,
+  The fake checks before it marks itself busy. A refusal,
   `HarnessError::AuthorityChanged`, means that nothing was sent: the actor
   undoes the dispatch state and runs the last checks again and dispatches
   again, within the same recheck budget, so an unrelated lowering only
@@ -8834,12 +8847,13 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   reruns, so at most 4 guard runs per steer.
   **The commit point is the adapter's outbound byte queue.** An input is
   committed when the adapter puts its bytes on the queue to its agent's
-  writer: Claude's writer queue, or the Codex connection writer. For ACP
-  the commit point is the hand-off to the SDK's `send_request` (fleet does
-  not patch the SDK): the check comes right before that call, with no await
-  between them, and the SDK's outgoing and transport actors then queue the
-  request with no epoch. Writers never drop queued bytes. The residual:
-  bytes queued (or handed to the ACP SDK) before a lowering are still
+  writer: Claude's writer queue, or the Codex connection writer.
+  ACP checks authority and cancellation before adding a new turn prompt to the writer queue.
+  A successful enqueue confirms that the writer queue accepted the prompt.
+  A timeout alone leaves queue acceptance unknown.
+  For an ACP steer, the commit point is the handoff to the SDK's `send_request`. ACP checks authority before that handoff. The writer-queue check described above applies to new turn prompts.
+  Writers never drop queued bytes. The residual:
+  bytes queued before a lowering are still
   written when the writer is back-pressured (the agent does not read), so
   a floor lowered after the commit does not recall them. The epoch closes
   the window up to the commit only. A queued mail that is finally refused

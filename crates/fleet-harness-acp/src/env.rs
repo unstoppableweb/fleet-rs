@@ -167,12 +167,33 @@ mod tests {
         );
     }
 
-    #[test]
-    fn antigravity_spawn_uses_a_clean_environment_by_default() {
+    #[tokio::test]
+    async fn antigravity_spawn_uses_a_clean_environment_by_default() {
         use fleet_core::SessionId;
         use fleet_core::model::HarnessKind;
         use fleet_harness::SessionSpec;
 
+        const FIXTURE: &str = "FLEET_ACP_CLEAN_ENV_FIXTURE";
+        const FORBIDDEN: &[&str] = &[
+            "SSH_AUTH_SOCK",
+            "SSH_CONNECTION",
+            "SSH_TTY",
+            "AGY_CONFIG_DIR",
+            "AGY_DEBUG",
+            "GEMINI_HOME",
+            "BROWSER",
+            "GOOGLE_API_KEY",
+            "GOOGLE_CLOUD_PROJECT",
+            "GEMINI_API_KEY",
+            "GEMINI_MODEL",
+        ];
+        if std::env::var_os(FIXTURE).is_some() {
+            assert!(std::env::var_os("PATH").is_some_and(|path| path == "session-path"));
+            for name in FORBIDDEN {
+                assert!(std::env::var_os(name).is_none(), "unexpected {name}");
+            }
+            return;
+        }
         let agent = crate::agents::AcpAgentConfig::antigravity(
             "agy",
             std::path::Path::new("fleet-home"),
@@ -206,32 +227,32 @@ mod tests {
                 "allowlist pattern {pattern} admits a forbidden variable"
             );
         }
-        let ambient = [
-            "PATH",
-            "SSH_AUTH_SOCK",
-            "SSH_CONNECTION",
-            "SSH_TTY",
-            "AGY_CONFIG_DIR",
-            "AGY_DEBUG",
-            "GEMINI_HOME",
-            "BROWSER",
-            "GOOGLE_API_KEY",
-            "GOOGLE_CLOUD_PROJECT",
-            "GEMINI_API_KEY",
-            "GEMINI_MODEL",
-        ]
-        .into_iter()
-        .map(|name| (name.into(), "synthetic".into()));
+        let ambient = std::iter::once("PATH")
+            .chain(FORBIDDEN.iter().copied())
+            .map(|name| (name.into(), "synthetic".into()));
         let inherited =
             InheritedEnv::resolve_from(&session.env_inherit, &agent.env_inherit, ambient);
         let edits =
             crate::driver::launch_env(&agent, session.endpoint.as_ref(), &session.env).unwrap();
         let spawn = crate::connection::spawn_spec(&agent, &inherited, &edits);
-        assert_eq!(
-            spawn.env_policy(),
-            &EnvPolicy::clean()
-                .set("PATH", "synthetic")
-                .set("PATH", "session-path")
+        let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
+        for name in FORBIDDEN {
+            child.env(name, "synthetic");
+        }
+        spawn.env_policy().apply(&mut child);
+        let output = child
+            .args([
+                "--exact",
+                "env::tests::antigravity_spawn_uses_a_clean_environment_by_default",
+            ])
+            .env(FIXTURE, "1")
+            .output()
+            .await
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}"
         );
     }
 
