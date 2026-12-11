@@ -742,13 +742,7 @@ mod imp {
         }
     }
 
-    #[derive(Debug, Clone, Copy)]
-    pub(super) struct SnapshotEntry {
-        pub(super) ppid: u32,
-        pub(super) child_start: u64,
-    }
-
-    pub(super) fn capture_parent_map() -> Option<std::collections::HashMap<u32, SnapshotEntry>> {
+    pub(super) fn capture_parent_map() -> Option<std::collections::HashMap<u32, u32>> {
         // SAFETY: `CreateToolhelp32Snapshot` takes integer flags and returns
         // either `INVALID_HANDLE_VALUE` or a fresh owned snapshot handle.
         let raw_snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
@@ -762,38 +756,26 @@ mod imp {
             dwSize: u32::try_from(size_of::<PROCESSENTRY32W>()).ok()?,
             ..Default::default()
         };
-        let mut raw_edges = Vec::new();
+        let mut parents = std::collections::HashMap::new();
         // SAFETY: `snap` is a valid Toolhelp32 handle and `entry.dwSize` is set
         // to `size_of::<PROCESSENTRY32W>()`.
         let mut ok = unsafe { Process32FirstW(snap.as_raw_handle().cast(), &raw mut entry) };
         while ok != 0 {
             if entry.th32ProcessID != 0 {
-                raw_edges.push((entry.th32ProcessID, entry.th32ParentProcessID));
+                parents.insert(entry.th32ProcessID, entry.th32ParentProcessID);
             }
             // SAFETY: `snap` and `entry` remain valid for the iteration.
             ok = unsafe { Process32NextW(snap.as_raw_handle().cast(), &raw mut entry) };
         }
-        drop(snap);
-
-        let mut entries = std::collections::HashMap::with_capacity(raw_edges.len());
-        for (pid, ppid) in raw_edges {
-            // Fail closed: omit any process whose creation time cannot be
-            // captured at snapshot time so lookups never validate against a
-            // post-capture incarnation.
-            if let Some(child_start) = start_time(pid) {
-                entries.insert(pid, SnapshotEntry { ppid, child_start });
-            }
-        }
-        Some(entries)
+        Some(parents)
     }
 
     pub(super) fn verify_parent_step(
         pid: u32,
         ppid: u32,
         child_start: u64,
-        expected_parent_start: Option<u64>,
-    ) -> Result<u32, super::ParentChainStop> {
-        use super::ParentChainStop::{Incomplete, ParentGone, Root};
+    ) -> Result<(u32, u64), super::ParentChainStop> {
+        use super::ParentChainStop::{AccessDenied, Incomplete, ParentGone, Root};
         if start_time(pid) != Some(child_start) {
             return Err(Incomplete);
         }
@@ -802,13 +784,7 @@ mod imp {
         }
         let handle = match open_process(ppid, PROCESS_QUERY_LIMITED_INFORMATION) {
             Ok(h) => h,
-            Err(ERROR_ACCESS_DENIED) => {
-                return Err(if start_time(pid) == Some(child_start) {
-                    Root
-                } else {
-                    Incomplete
-                });
-            }
+            Err(ERROR_ACCESS_DENIED) => return Err(AccessDenied),
             Err(ERROR_INVALID_PARAMETER) => {
                 return Err(ParentGone {
                     oldest_start: child_start,
@@ -824,25 +800,20 @@ mod imp {
                 oldest_start: child_start,
             });
         }
-        // A terminated parent whose kernel handle is still held open (e.g. login
-        // launcher) succeeds `OpenProcess` but is absent from Toolhelp32; check
-        // exit code on the already-open handle without a second PID lookup.
         let mut exit_code = 0u32;
         // SAFETY: `handle` was opened with `PROCESS_QUERY_LIMITED_INFORMATION`.
-        if unsafe { GetExitCodeProcess(handle.as_raw_handle().cast(), &raw mut exit_code) } != 0
-            && exit_code != u32::from_ne_bytes(STILL_ACTIVE.to_ne_bytes())
-        {
+        if unsafe { GetExitCodeProcess(handle.as_raw_handle().cast(), &raw mut exit_code) } == 0 {
+            return Err(Incomplete);
+        }
+        if exit_code != u32::from_ne_bytes(STILL_ACTIVE.to_ne_bytes()) {
             return Err(ParentGone {
                 oldest_start: child_start,
             });
         }
-        if expected_parent_start.is_some_and(|expected| parent_start != expected)
-            || start_time(pid) != Some(child_start)
-            || start_time(ppid) != Some(parent_start)
-        {
+        if start_time(pid) != Some(child_start) {
             return Err(Incomplete);
         }
-        Ok(ppid)
+        Ok((ppid, parent_start))
     }
 
     pub(super) fn parent_pid(pid: u32) -> Option<u32> {
@@ -872,7 +843,9 @@ mod imp {
             // SAFETY: `snap` and `entry` remain valid for the iteration.
             ok = unsafe { Process32NextW(snap.as_raw_handle().cast(), &raw mut entry) };
         }
-        verify_parent_step(pid, found_ppid?, child_start, None).ok()
+        verify_parent_step(pid, found_ppid?, child_start)
+            .ok()
+            .map(|(p, _)| p)
     }
 }
 
@@ -880,15 +853,17 @@ mod imp {
 #[cfg(windows)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ParentChainStop {
-    /// Reached a verified kernel root or higher-privileged/other-user ancestor.
+    /// Reached a verified kernel root (`ppid == 0 || ppid == pid`).
     Root,
-    /// Reached a verified ancestor whose parent exited or had its PID reused.
+    /// Encountered an unreadable live parent (`ERROR_ACCESS_DENIED`).
+    AccessDenied,
+    /// Reached a verified ancestor whose parent is absent, exited, or PID-reused.
     ParentGone {
         /// Win32 creation `FILETIME` of the oldest verified ancestor reached.
         oldest_start: u64,
     },
     /// Stopped early due to missing snapshot entry, identity mismatch, cycle,
-    /// or reaching `max_depth`.
+    /// unexpected Win32 error, or reaching `max_depth`.
     Incomplete,
 }
 
@@ -902,20 +877,20 @@ pub struct ParentChain {
     pub stop: ParentChainStop,
 }
 
-/// Reusable single-snapshot Windows process table for ancestor walks.
+/// Reusable single-snapshot Windows process table for lazy per-chain ancestor walks.
 #[cfg(windows)]
 #[derive(Debug)]
 pub struct ProcessSnapshot {
-    entries: std::collections::HashMap<u32, imp::SnapshotEntry>,
+    parents: std::collections::HashMap<u32, u32>,
 }
 
 #[cfg(windows)]
 impl ProcessSnapshot {
-    /// Captures a single Toolhelp32 process snapshot synchronously.
+    /// Captures a single Toolhelp32 `pid -> ppid` map without opening unrelated processes.
     #[must_use]
     pub fn capture() -> Option<Self> {
         Some(Self {
-            entries: imp::capture_parent_map()?,
+            parents: imp::capture_parent_map()?,
         })
     }
 
@@ -930,50 +905,43 @@ impl ProcessSnapshot {
     /// Returns the verified parent PID of `pid` from this snapshot.
     #[must_use]
     pub fn parent_pid(&self, pid: u32) -> Option<u32> {
-        let entry = self.entries.get(&pid)?;
-        let expected_parent_start = self.entries.get(&entry.ppid).map(|p| p.child_start);
-        imp::verify_parent_step(pid, entry.ppid, entry.child_start, expected_parent_start).ok()
+        let &ppid = self.parents.get(&pid)?;
+        let child_start = imp::start_time(pid)?;
+        imp::verify_parent_step(pid, ppid, child_start)
+            .ok()
+            .map(|(p, _)| p)
     }
 
-    /// Walks up to `max_depth` verified ancestors of `pid` using this single
-    /// snapshot, reporting whether the walk reached a verified stop condition.
+    /// Walks up to `max_depth` verified ancestors of `pid` lazily along its own
+    /// parent chain, reporting why the walk terminated.
     #[must_use]
     pub fn parent_chain_with_status(&self, pid: u32, max_depth: usize) -> ParentChain {
         let mut chain = Vec::new();
+        let incomplete = |chain| ParentChain {
+            chain,
+            stop: ParentChainStop::Incomplete,
+        };
+        let Some(mut cur_start) = imp::start_time(pid) else {
+            return incomplete(chain);
+        };
         let mut current = pid;
         for _ in 0..max_depth {
-            let Some(entry) = self.entries.get(&current) else {
-                return ParentChain {
-                    chain,
-                    stop: ParentChainStop::Incomplete,
-                };
+            let Some(&ppid) = self.parents.get(&current) else {
+                return incomplete(chain);
             };
-            let expected = self.entries.get(&entry.ppid).map(|p| p.child_start);
-            match imp::verify_parent_step(current, entry.ppid, entry.child_start, expected) {
-                Ok(parent) if parent != pid && !chain.contains(&parent) => {
+            match imp::verify_parent_step(current, ppid, cur_start) {
+                Ok((parent, parent_start)) if parent != pid && !chain.contains(&parent) => {
                     chain.push(parent);
-                    if self.entries.contains_key(&parent) {
-                        current = parent;
-                    } else {
-                        return ParentChain {
-                            chain,
-                            stop: ParentChainStop::Incomplete,
-                        };
+                    if !self.parents.contains_key(&parent) {
+                        return incomplete(chain);
                     }
+                    (current, cur_start) = (parent, parent_start);
                 }
-                Ok(_) => {
-                    return ParentChain {
-                        chain,
-                        stop: ParentChainStop::Incomplete,
-                    };
-                }
+                Ok(_) => return incomplete(chain),
                 Err(stop) => return ParentChain { chain, stop },
             }
         }
-        ParentChain {
-            chain,
-            stop: ParentChainStop::Incomplete,
-        }
+        incomplete(chain)
     }
 
     /// Walks up to `max_depth` verified ancestors of `pid` using this single
@@ -1256,64 +1224,60 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn process_snapshot_rejects_mismatched_captured_start_times() {
+    fn process_snapshot_walk_contract_fails_closed_on_missing_and_reused_pids() {
         use std::os::windows::process::CommandExt as _;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         const PHASE: &str = "FLEET_PROC_SNAPSHOT_STALE_HELPER";
-
         if std::env::var(PHASE).as_deref() == Ok("wait-eof") {
-            let mut buf = Vec::new();
-            let _ = std::io::Read::read_to_end(&mut std::io::stdin(), &mut buf);
+            let _ = std::io::Read::read_to_end(&mut std::io::stdin(), &mut Vec::new());
             return;
         }
-
         let me = std::process::id();
-        let mut child = std::process::Command::new(std::env::current_exe().expect("current_exe"))
-            .args([
-                "--exact",
-                "identity::tests::process_snapshot_rejects_mismatched_captured_start_times",
-            ])
-            .env(PHASE, "wait-eof")
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-            .expect("spawn child");
-        let pid = child.id();
-
-        let snap = ProcessSnapshot::capture().expect("capture snapshot");
+        let spawn = || {
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "identity::tests::process_snapshot_walk_contract_fails_closed_on_missing_and_reused_pids"])
+                .env(PHASE, "wait-eof")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .creation_flags(0x0800_0000)
+                .spawn()
+                .unwrap()
+        };
+        let (child, newer) = (spawn(), spawn());
+        let (pid, newer_pid) = (child.id(), newer.id());
+        let snap = ProcessSnapshot::capture().unwrap();
         assert_eq!(snap.parent_pid(pid), Some(me));
         assert_eq!(snap.parent_chain(pid, 4).first().copied(), Some(me));
 
-        // Simulate child PID reuse between snapshot capture and lookup: the
-        // snapshot holds an earlier creation time for `pid` than the live
-        // process now occupying `pid`.
-        let mut stale_child_snap = ProcessSnapshot {
-            entries: snap.entries.clone(),
+        let mut reused = ProcessSnapshot {
+            parents: snap.parents.clone(),
         };
-        let child_entry = stale_child_snap
-            .entries
-            .get_mut(&pid)
-            .expect("child entry present in snapshot");
-        child_entry.child_start = child_entry.child_start.saturating_sub(1);
-        assert_eq!(stale_child_snap.parent_pid(pid), None);
-        assert_eq!(stale_child_snap.parent_chain(pid, 4), Vec::<u32>::new());
-
-        // Simulate parent PID reuse between snapshot capture and lookup: the
-        // snapshot holds a stale creation time for `me`.
-        let mut stale_parent_snap = ProcessSnapshot {
-            entries: snap.entries,
+        reused.parents.insert(pid, newer_pid);
+        assert_eq!(reused.parent_pid(pid), None);
+        assert!(matches!(
+            reused.parent_chain_with_status(pid, 4),
+            ParentChain { chain, stop: ParentChainStop::ParentGone { .. } } if chain.is_empty()
+        ));
+        let mut missing = ProcessSnapshot {
+            parents: snap.parents.clone(),
         };
-        let parent_entry = stale_parent_snap
-            .entries
-            .get_mut(&me)
-            .expect("parent entry present in snapshot");
-        parent_entry.child_start = parent_entry.child_start.saturating_sub(1);
-        assert_eq!(stale_parent_snap.parent_pid(pid), None);
-        assert_eq!(stale_parent_snap.parent_chain(pid, 4), Vec::<u32>::new());
+        missing.parents.remove(&me);
+        assert_eq!(
+            missing.parent_chain_with_status(pid, 4).stop,
+            ParentChainStop::Incomplete
+        );
+        let mut root_snap = ProcessSnapshot {
+            parents: snap.parents,
+        };
+        root_snap.parents.insert(pid, 0);
+        assert_eq!(
+            root_snap.parent_chain_with_status(pid, 4).stop,
+            ParentChainStop::Root
+        );
 
-        drop(child.stdin.take());
-        child.wait().expect("wait child");
+        for mut c in [newer, child] {
+            drop(c.stdin.take());
+            c.wait().unwrap();
+        }
     }
 }

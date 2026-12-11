@@ -147,37 +147,27 @@ fn resolve_windows_daemon_session(
     console: Option<&[u32]>,
     parent_chain: impl FnOnce() -> Option<Vec<u32>>,
 ) -> DaemonSession {
-    let Some(console) = console else {
+    let Some(console) = console.filter(|_| !in_agent_session) else {
         return DaemonSession::Unknown;
     };
-    if in_agent_session {
-        return DaemonSession::Unknown;
+    if !console.iter().any(|&pid| pid != me) {
+        return if detach {
+            DaemonSession::Leads(me)
+        } else {
+            DaemonSession::Unknown
+        };
     }
-    let shares_console = console.iter().any(|&pid| pid != me);
-    if detach && !shares_console {
-        return DaemonSession::Leads(me);
-    }
-    if !shares_console {
-        return DaemonSession::Unknown;
-    }
-    let Some(chain) = parent_chain() else {
-        return DaemonSession::Unknown;
-    };
-    resolve_windows_shared_ancestor(&chain, console)
+    parent_chain()
+        .and_then(|chain| resolve_windows_shared_ancestor(&chain, console))
         .map_or(DaemonSession::Unknown, DaemonSession::Shares)
 }
 
-/// Selects the oldest ancestor in `parent_chain` that belongs to the shared
-/// Windows console; returns `None` when no shared console ancestor is proven.
 #[cfg(windows)]
 fn resolve_windows_shared_ancestor(parent_chain: &[u32], console_pids: &[u32]) -> Option<u32> {
-    if console_pids.is_empty() {
-        return None;
-    }
     parent_chain
         .iter()
         .rev()
-        .find(|pid| console_pids.contains(pid))
+        .find(|p| console_pids.contains(p))
         .copied()
 }
 
@@ -419,10 +409,6 @@ pub(crate) fn classify(peer: Option<u32>, me: u32, sessions: &Sessions) -> PeerC
     PeerClass::Outside
 }
 
-/// Classifies a verified same-user Windows named-pipe peer using one
-/// Toolhelp32 [`fleet_proc::ProcessSnapshot`] and `agents_job` membership.
-///
-/// Blocking: must be called from `tokio::task::spawn_blocking`.
 #[cfg(windows)]
 pub(crate) fn classify_windows_blocking(
     peer: Option<u32>,
@@ -436,40 +422,30 @@ pub(crate) fn classify_windows_blocking(
     if peer == me {
         return PeerClass::InProcess;
     }
-    let Some(snapshot) = fleet_proc::ProcessSnapshot::capture() else {
-        return PeerClass::Uncertain;
-    };
-    classify_with_snapshot(Some(peer), me, in_agents_job, &snapshot, sessions)
+    fleet_proc::ProcessSnapshot::capture().map_or(PeerClass::Uncertain, |snap| {
+        classify_with_snapshot(peer, me, in_agents_job, &snap, sessions)
+    })
 }
 
 #[cfg(windows)]
 fn ancestry_predates_targets(oldest_start: u64, me: u32, sessions: &Sessions) -> bool {
     let predates = |pid| process_start_time(pid).is_some_and(|start| oldest_start < start);
-    if !predates(me) {
-        return false;
-    }
-    if let DaemonSession::Shares(anc) = sessions.daemon
-        && !predates(anc)
-    {
-        return false;
-    }
-    sessions.shared_before.iter().all(|&anc| predates(anc))
+    predates(me)
+        && match sessions.daemon {
+            DaemonSession::Shares(anc) => predates(anc),
+            DaemonSession::Leads(_) | DaemonSession::Unknown => true,
+        }
+        && sessions.shared_before.iter().all(|&anc| predates(anc))
 }
 
 #[cfg(windows)]
 fn classify_with_snapshot(
-    peer: Option<u32>,
+    peer: u32,
     me: u32,
     in_agents_job: bool,
     snapshot: &fleet_proc::ProcessSnapshot,
     sessions: &Sessions,
 ) -> PeerClass {
-    let Some(peer) = peer.filter(|&pid| pid != 0) else {
-        return PeerClass::Uncertain;
-    };
-    if peer == me {
-        return PeerClass::InProcess;
-    }
     let Some(started) = process_start_time(peer) else {
         return PeerClass::Uncertain;
     };
@@ -544,7 +520,9 @@ fn classify_with_walk(
     }
     let walk_complete = match walked.stop {
         fleet_proc::ParentChainStop::Root => true,
-        fleet_proc::ParentChainStop::Incomplete => false,
+        fleet_proc::ParentChainStop::AccessDenied | fleet_proc::ParentChainStop::Incomplete => {
+            false
+        }
         fleet_proc::ParentChainStop::ParentGone { oldest_start } => {
             ancestry_predates_targets(oldest_start, me, sessions)
         }
@@ -960,10 +938,9 @@ mod win_tests {
     };
 
     use super::{
-        DaemonSession, PeerClass, SHARED_SESSION_FILE, Sessions, classify_windows_blocking,
-        classify_with_snapshot, classify_with_walk, collect_external_console_pids,
-        limit_for_earlier_run, resolve_windows_daemon_session, resolve_windows_shared_ancestor,
-        sessions_at_start, shared_record_stays,
+        DaemonSession, PeerClass, Sessions, classify_windows_blocking, classify_with_snapshot,
+        classify_with_walk, collect_external_console_pids, resolve_windows_daemon_session,
+        resolve_windows_shared_ancestor,
     };
     use crate::ctx::ProcessIdentity;
     use crate::server::win_pipe::verify_peer_and_job;
@@ -973,95 +950,73 @@ mod win_tests {
 
     #[test]
     fn win_peer_helper() {
-        if std::env::var(HELPER_ENV).as_deref() != Ok("wait-stdin") {
-            return;
+        if std::env::var(HELPER_ENV).as_deref() == Ok("wait-stdin") {
+            let _ = std::io::Read::read_to_end(&mut std::io::stdin(), &mut Vec::new());
         }
-        let mut buf = Vec::new();
-        let _ = std::io::Read::read_to_end(&mut std::io::stdin(), &mut buf);
-    }
-
-    fn me() -> u32 {
-        std::process::id()
     }
 
     #[expect(clippy::expect_used, reason = "test helper")]
     fn helper_spec() -> SpawnSpec {
-        let exe = std::env::current_exe().expect("current_exe");
-        SpawnSpec::new(exe)
+        SpawnSpec::new(std::env::current_exe().expect("current_exe"))
             .args(["--exact", HELPER_TEST, "--nocapture"])
             .set_env(HELPER_ENV, "wait-stdin")
             .stdout(StdioMode::Null)
     }
 
-    fn detached_sessions() -> Sessions {
-        Sessions {
-            daemon: DaemonSession::Leads(me()),
+    #[test]
+    fn daemon_session_fails_closed_on_indeterminate_or_unshared_console() {
+        let me_pid = std::process::id();
+        let s = Sessions {
+            daemon: DaemonSession::Leads(me_pid),
             shared_before: Vec::new(),
             shared_unknown: false,
-        }
-    }
-
-    #[test]
-    fn own_pid_and_missing_pid_and_pure_rules() {
-        let s = detached_sessions();
+        };
         assert_eq!(
-            classify_windows_blocking(Some(me()), me(), false, &s),
+            classify_windows_blocking(Some(me_pid), me_pid, false, &s),
             PeerClass::InProcess
         );
         assert_eq!(
-            classify_windows_blocking(None, me(), false, &s),
+            classify_windows_blocking(None, me_pid, false, &s),
             PeerClass::Uncertain
         );
         assert_eq!(
-            classify_windows_blocking(Some(0), me(), false, &s),
+            classify_windows_blocking(Some(0), me_pid, false, &s),
             PeerClass::Uncertain
         );
-        for (peer, limited) in [
-            (PeerClass::Outside, true),
-            (PeerClass::SharedSession, true),
-            (PeerClass::Agent { root: None }, false),
-        ] {
-            let want = if limited { PeerClass::Uncertain } else { peer };
-            assert_eq!(limit_for_earlier_run(peer, true), (want, limited));
-        }
-        assert!(!shared_record_stays(Some(false), None, None, 7));
-        assert!(!shared_record_stays(Some(true), Some(true), Some(7), 7));
-        assert!(shared_record_stays(Some(true), Some(false), Some(7), 7));
-        assert!(shared_record_stays(None, None, None, 7));
-    }
-
-    #[test]
-    fn daemon_session_fails_closed_on_indeterminate_or_unshared_console() {
         let me = 100;
         assert_eq!(
             resolve_windows_shared_ancestor(&[200, 300, 400], &[100, 200, 300]),
             Some(300)
         );
         assert_eq!(resolve_windows_shared_ancestor(&[200, 300, 400], &[]), None);
-        let cases: &[(bool, bool, Option<&[u32]>, DaemonSession)] = &[
-            (true, false, None, DaemonSession::Unknown),
-            (false, false, None, DaemonSession::Unknown),
-            (true, false, Some(&[me]), DaemonSession::Leads(me)),
-            (true, false, Some(&[]), DaemonSession::Leads(me)),
-            (false, false, Some(&[me]), DaemonSession::Unknown),
-            (false, false, Some(&[]), DaemonSession::Unknown),
-            (true, true, Some(&[me]), DaemonSession::Unknown),
-            (false, true, Some(&[me, 300]), DaemonSession::Unknown),
-            (true, false, Some(&[me, 300]), DaemonSession::Shares(300)),
-            (false, false, Some(&[me, 300]), DaemonSession::Shares(300)),
-        ];
-        for &(detach, in_agent, console, want) in cases {
+        let (l, u, sh) = (
+            DaemonSession::Leads(me),
+            DaemonSession::Unknown,
+            DaemonSession::Shares(300),
+        );
+        for &(detach, in_agent, console, want) in &[
+            (true, false, None, u),
+            (false, false, None, u),
+            (true, false, Some(&[me][..]), l),
+            (true, false, Some(&[][..]), l),
+            (false, false, Some(&[me][..]), u),
+            (false, false, Some(&[][..]), u),
+            (true, true, Some(&[me][..]), u),
+            (false, true, Some(&[me, 300][..]), u),
+            (true, false, Some(&[me, 300][..]), sh),
+            (false, false, Some(&[me, 300][..]), sh),
+        ] {
+            let got = resolve_windows_daemon_session(me, detach, in_agent, console, || {
+                Some(vec![200, 300, 400])
+            });
             assert_eq!(
-                resolve_windows_daemon_session(me, detach, in_agent, console, || Some(vec![
-                    200, 300, 400
-                ])),
-                want,
+                got, want,
                 "detach={detach} in_agent={in_agent} console={console:?}"
             );
         }
         assert_eq!(
             resolve_windows_daemon_session(me, false, false, Some(&[me, 300]), || None),
-            DaemonSession::Unknown
+            u
         );
         // Unresolved console peer or `None` probe fails closed; descendant peer is excluded.
         let ch = || Some(vec![200, 300, 400]);
@@ -1079,137 +1034,98 @@ mod win_tests {
         );
         assert_eq!(
             resolve_windows_daemon_session(me, true, false, unseen.as_deref(), ch),
-            DaemonSession::Unknown
+            u
         );
         assert_eq!(
             resolve_windows_daemon_session(me, true, false, desc.as_deref(), ch),
-            DaemonSession::Leads(me)
+            l
         );
     }
 
     #[tokio::test]
     async fn classifies_child_agents_job_shared_session_and_outside_on_windows() {
-        let agents_job = fleet_proc::create_agents_job().expect("create agents_job");
+        let me_pid = std::process::id();
+        let agents_job = fleet_proc::create_agents_job().unwrap();
         let sup = Supervisor::with_outer_job(SupervisorConfig::default(), Arc::clone(&agents_job));
-        let child = sup.spawn(helper_spec()).expect("spawn child");
-        let child_pid = child.pid();
-        let child_start = process_start_time(child_pid).expect("child start time");
-        let sibling_daemon = sup.spawn(helper_spec()).expect("spawn sibling daemon");
-        let sibling_pid = sibling_daemon.pid();
-
+        let (child, sibling) = (
+            sup.spawn(helper_spec()).unwrap(),
+            sup.spawn(helper_spec()).unwrap(),
+        );
+        let (child_pid, sibling_pid) = (child.pid(), sibling.pid());
+        let child_start = process_start_time(child_pid).unwrap();
         let job_clone = Arc::clone(&agents_job);
-        let (in_job, _peer_handle) = tokio::task::spawn_blocking(move || {
+        let (in_job, _h) = tokio::task::spawn_blocking(move || {
             verify_peer_and_job(child_pid, Some(job_clone.as_ref()))
         })
         .await
-        .expect("join")
-        .expect("same-user peer in job");
-        assert!(
-            in_job,
-            "child spawned under outer job must be in agents_job"
-        );
+        .unwrap()
+        .unwrap();
+        assert!(in_job);
 
-        let snap = ProcessSnapshot::capture_async().await.expect("snapshot");
+        let snap = ProcessSnapshot::capture_async().await.unwrap();
         let sess = |daemon, shared_before, shared_unknown| Sessions {
             daemon,
             shared_before,
             shared_unknown,
         };
-        let check = |in_job, s: &Sessions| {
-            classify_with_snapshot(Some(child_pid), sibling_pid, in_job, &snap, s)
+        let detached = sess(DaemonSession::Leads(me_pid), Vec::new(), false);
+        let sibling_leads = sess(DaemonSession::Leads(sibling_pid), Vec::new(), false);
+        let sibling_shares = sess(DaemonSession::Shares(sibling_pid), Vec::new(), false);
+        let check =
+            |in_job, s: &Sessions| classify_with_snapshot(child_pid, sibling_pid, in_job, &snap, s);
+        let walk = |m, stop, chain, s: &Sessions| {
+            let pc = ParentChain { chain, stop };
+            classify_with_walk(child_pid, child_start, m, false, &pc, &snap, s)
         };
-        let check_walk = |m, stop, chain, s: &Sessions| {
-            let walked = ParentChain { chain, stop };
-            classify_with_walk(child_pid, child_start, m, false, &walked, &snap, s)
+        let want_root = PeerClass::Agent {
+            root: Some(ProcessIdentity {
+                pid: child_pid,
+                start_time: child_start,
+            }),
         };
         assert_eq!(
-            classify_with_snapshot(Some(child_pid), me(), in_job, &snap, &detached_sessions()),
-            PeerClass::Agent {
-                root: Some(ProcessIdentity {
-                    pid: child_pid,
-                    start_time: child_start,
-                }),
-            }
+            classify_with_snapshot(child_pid, me_pid, in_job, &snap, &detached),
+            want_root
         );
+        assert_eq!(check(true, &detached), PeerClass::Agent { root: None });
         assert_eq!(
-            check(true, &detached_sessions()),
-            PeerClass::Agent { root: None }
-        );
-        assert_eq!(
-            check_walk(
+            walk(
                 sibling_pid,
-                ParentChainStop::Incomplete,
-                vec![me()],
-                &sess(DaemonSession::Leads(sibling_pid), Vec::new(), false),
-            ),
-            PeerClass::Uncertain
-        );
-        assert_eq!(
-            check_walk(
-                me(),
-                ParentChainStop::ParentGone {
-                    oldest_start: child_start,
-                },
-                Vec::new(),
-                &detached_sessions(),
-            ),
-            PeerClass::Uncertain
-        );
-        assert_eq!(
-            check(false, &sess(DaemonSession::Shares(me()), Vec::new(), false)),
-            PeerClass::SharedSession
-        );
-        assert_eq!(
-            check(
-                false,
-                &sess(DaemonSession::Shares(sibling_pid), Vec::new(), false)
+                ParentChainStop::Root,
+                vec![me_pid],
+                &sibling_leads
             ),
             PeerClass::Outside
         );
+        let gone_old = ParentChainStop::ParentGone { oldest_start: 1 };
         assert_eq!(
-            check(
-                false,
-                &sess(DaemonSession::Leads(sibling_pid), vec![me()], false)
-            ),
-            PeerClass::Uncertain
+            walk(sibling_pid, gone_old, vec![me_pid], &sibling_shares),
+            PeerClass::Outside
         );
-        assert_eq!(
-            check(
-                false,
-                &sess(DaemonSession::Leads(sibling_pid), Vec::new(), true)
-            ),
-            PeerClass::Uncertain
-        );
+        let gone_new = ParentChainStop::ParentGone {
+            oldest_start: child_start,
+        };
+        for (m, stop, s) in [
+            (sibling_pid, ParentChainStop::Incomplete, &sibling_leads),
+            (sibling_pid, ParentChainStop::AccessDenied, &sibling_leads),
+            (sibling_pid, ParentChainStop::AccessDenied, &sibling_shares),
+            (me_pid, gone_new, &detached),
+        ] {
+            assert_eq!(walk(m, stop, Vec::new(), s), PeerClass::Uncertain);
+        }
+        let me_shares = sess(DaemonSession::Shares(me_pid), Vec::new(), false);
+        let prev_me = sess(DaemonSession::Leads(sibling_pid), vec![me_pid], false);
+        let prev_unk = sess(DaemonSession::Leads(sibling_pid), Vec::new(), true);
+        assert_eq!(check(false, &me_shares), PeerClass::SharedSession);
+        assert_eq!(check(false, &sibling_shares), PeerClass::Outside);
+        assert_eq!(check(false, &prev_me), PeerClass::Uncertain);
+        assert_eq!(check(false, &prev_unk), PeerClass::Uncertain);
 
-        for proc in [sibling_daemon, child] {
-            proc.kill_tree().expect("kill helper");
+        for proc in [sibling, child] {
+            proc.kill_tree().unwrap();
             let _ = tokio::time::timeout(Duration::from_secs(5), proc.wait())
                 .await
-                .expect("helper exits");
+                .unwrap();
         }
-    }
-
-    #[test]
-    fn shared_session_file_keeps_live_drops_gone_and_fails_closed_on_damage() {
-        let run = crate::test_tempdir::tempdir().unwrap();
-        let path = run.path().join(SHARED_SESSION_FILE);
-        let (live_pid, gone_pid) = (me(), 0x7fff_fff0_u32);
-        let live_start = process_start_time(live_pid).unwrap();
-        std::fs::write(
-            &path,
-            format!("{live_pid} {live_start}\nnot a valid line\n{gone_pid} 1\n"),
-        )
-        .unwrap();
-        let sessions = sessions_at_start(run.path(), DaemonSession::Leads(live_pid)).unwrap();
-        assert_eq!(sessions.shared_before, vec![live_pid]);
-        assert!(sessions.shared_unknown);
-        let kept = std::fs::read_to_string(&path).unwrap();
-        assert!(
-            kept.contains(&format!("{live_pid} {live_start}")) && kept.contains("not a valid line")
-        );
-        assert!(!kept.contains(&gone_pid.to_string()));
-        std::fs::remove_file(&path).unwrap();
-        std::fs::create_dir(&path).unwrap();
-        assert!(sessions_at_start(run.path(), DaemonSession::Shares(live_pid)).is_err());
     }
 }

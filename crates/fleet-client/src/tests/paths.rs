@@ -70,42 +70,27 @@ fn windows_daemon_lock_and_starting_pid_contract() {
     let home = tempfile::Builder::new().prefix("fl.").tempdir().unwrap();
     let paths = Paths::new(home.path());
     std::fs::create_dir_all(&paths.run_dir).unwrap();
-
-    // No lock file yet.
     assert!(!paths.daemon_is_locked().unwrap());
     assert_eq!(paths.starting_pid(), None);
-
-    // Valid marker without held lock returns None.
-    let marker = paths.run_dir.join("starting.json");
-    std::fs::write(
-        &marker,
-        format!(r#"{{"pid":{},"state":"starting"}}"#, std::process::id()),
-    )
-    .unwrap();
+    let (marker, pid) = (paths.run_dir.join("starting.json"), std::process::id());
+    std::fs::write(&marker, format!(r#"{{"pid":{pid},"state":"starting"}}"#)).unwrap();
     assert_eq!(paths.starting_pid(), None);
-
-    // Holding exclusive lock makes daemon_is_locked and starting_pid report active.
-    let lock_path = paths.run_dir.join("fleetd.lock");
     let lock = std::fs::OpenOptions::new()
         .create(true)
         .read(true)
         .write(true)
         .truncate(false)
-        .open(&lock_path)
+        .open(paths.run_dir.join("fleetd.lock"))
         .unwrap();
     lock.try_lock().unwrap();
     assert!(paths.daemon_is_locked().unwrap());
-    assert_eq!(paths.starting_pid(), Some(std::process::id()));
-
-    // Dead PID (u32::MAX) is rejected even while lock is held.
+    assert_eq!(paths.starting_pid(), Some(pid));
     std::fs::write(
         &marker,
         format!(r#"{{"pid":{},"state":"starting"}}"#, u32::MAX),
     )
     .unwrap();
     assert_eq!(paths.starting_pid(), None);
-
-    // Dropping the lock makes daemon_is_locked false again.
     drop(lock);
     assert!(!paths.daemon_is_locked().unwrap());
 }

@@ -39,34 +39,26 @@ pub(crate) fn spawn(stop: CancellationToken, supervisor: Supervisor) -> anyhow::
     Ok(())
 }
 
-/// Installs Windows console/control handlers (`CTRL_C`, `CTRL_BREAK`,
-/// `CTRL_CLOSE`, `CTRL_SHUTDOWN`). The first event starts graceful shutdown; a
-/// second terminates every supervised Job Object synchronously and exits.
 #[cfg(windows)]
 pub(crate) fn spawn(stop: CancellationToken, supervisor: Supervisor) -> anyhow::Result<()> {
     use tokio::signal::windows::{ctrl_break, ctrl_c, ctrl_close, ctrl_shutdown};
 
     let mut sig_c = ctrl_c().context("install CTRL_C handler")?;
-    let mut sig_break = ctrl_break().ok();
-    let mut sig_close = ctrl_close().ok();
-    let mut sig_shutdown = ctrl_shutdown().ok();
+    let (mut sig_b, mut sig_cl, mut sig_s) =
+        (ctrl_break().ok(), ctrl_close().ok(), ctrl_shutdown().ok());
     tokio::spawn(async move {
-        let first = next_windows(
-            &mut sig_c,
-            &mut sig_break,
-            &mut sig_close,
-            &mut sig_shutdown,
-        )
-        .await;
+        let mut next = async || {
+            tokio::select! {
+                _ = sig_c.recv() => "CTRL_C",
+                Some(()) = async { match sig_b.as_mut() { Some(s) => s.recv().await, None => None } } => "CTRL_BREAK",
+                Some(()) = async { match sig_cl.as_mut() { Some(s) => s.recv().await, None => None } } => "CTRL_CLOSE",
+                Some(()) = async { match sig_s.as_mut() { Some(s) => s.recv().await, None => None } } => "CTRL_SHUTDOWN",
+            }
+        };
+        let first = next().await;
         tracing::info!(signal = first, "shutting down");
         stop.cancel();
-        let second = next_windows(
-            &mut sig_c,
-            &mut sig_break,
-            &mut sig_close,
-            &mut sig_shutdown,
-        )
-        .await;
+        let second = next().await;
         let killed = emergency_stop(&supervisor);
         tracing::warn!(
             signal = second,
@@ -76,36 +68,6 @@ pub(crate) fn spawn(stop: CancellationToken, supervisor: Supervisor) -> anyhow::
         std::process::exit(EXIT_FORCED);
     });
     Ok(())
-}
-
-#[cfg(windows)]
-async fn next_windows(
-    sig_c: &mut tokio::signal::windows::CtrlC,
-    sig_break: &mut Option<tokio::signal::windows::CtrlBreak>,
-    sig_close: &mut Option<tokio::signal::windows::CtrlClose>,
-    sig_shutdown: &mut Option<tokio::signal::windows::CtrlShutdown>,
-) -> &'static str {
-    tokio::select! {
-        _ = sig_c.recv() => "CTRL_C",
-        () = async {
-            match sig_break.as_mut() {
-                Some(s) => { s.recv().await; }
-                None => std::future::pending::<()>().await,
-            }
-        } => "CTRL_BREAK",
-        () = async {
-            match sig_close.as_mut() {
-                Some(s) => { s.recv().await; }
-                None => std::future::pending::<()>().await,
-            }
-        } => "CTRL_CLOSE",
-        () = async {
-            match sig_shutdown.as_mut() {
-                Some(s) => { s.recv().await; }
-                None => std::future::pending::<()>().await,
-            }
-        } => "CTRL_SHUTDOWN",
-    }
 }
 
 #[cfg(not(any(unix, windows)))]

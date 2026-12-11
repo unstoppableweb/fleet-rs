@@ -43,6 +43,8 @@ pub mod usage;
 pub mod watch;
 #[cfg(windows)]
 pub mod win_fs;
+#[cfg(windows)]
+pub mod win_ipc_acl;
 
 pub use canopy::{CanopyAccountChange, CanopyChangeKind, CanopyIdentity};
 pub use capabilities::{AccountPlan, Capabilities};

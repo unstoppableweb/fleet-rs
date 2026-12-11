@@ -314,6 +314,9 @@ async fn concurrent_spawners_start_exactly_one_daemon() {
 #[tokio::test]
 async fn startup_owner_exits_before_serving_so_the_waiter_launches_once() {
     let env = Env::new();
+    #[cfg(windows)]
+    fleet_core::win_ipc_acl::ensure_private_dir(&env.paths.run_dir).unwrap();
+    #[cfg(not(windows))]
     std::fs::create_dir_all(&env.paths.run_dir).unwrap();
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true).write(true).create_new(true);

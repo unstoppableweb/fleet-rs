@@ -543,12 +543,12 @@ pub(super) fn refuse_opened(
 
 #[cfg(all(test, windows))]
 pub(crate) fn grant_everyone_for_test(path: &Path, is_dir: bool) -> std::io::Result<()> {
-    use crate::server::win_pipe::{OwnerOnlySd, current_user_sid};
     use fleet_core::win_fs as w;
+    use fleet_core::win_ipc_acl::{current_user_sid_string, encode_wide_nul};
     use std::os::windows::io::AsRawHandle as _;
     use std::ptr::null_mut as n0;
     use windows_sys::Win32::{
-        Security as ws, Security::Authorization as wsa, Storage::FileSystem as fs,
+        Foundation as wf, Security as ws, Security::Authorization as wsa, Storage::FileSystem as fs,
     };
     let (p, l) = w::open_parent_and_leaf_no_follow(&std::path::absolute(path)?)?;
     let opt = if is_dir {
@@ -558,21 +558,39 @@ pub(crate) fn grant_everyone_for_test(path: &Path, is_dir: bool) -> std::io::Res
     };
     let acc = fs::WRITE_DAC | w::READ_CONTROL | w::FILE_READ_ATTRIBUTES | w::SYNCHRONIZE;
     let h = w::open_child_no_follow(&p, &l, acc, w::SHARE_ALL, w::FILE_OPEN, opt)?;
-    let (sid, ace) = (
-        current_user_sid()?.to_sid_string()?,
-        if is_dir { "OICI" } else { "" },
-    );
-    let sd = OwnerOnlySd::from_sddl(&format!("O:{sid}D:P(A;{ace};FA;;;{sid})(A;{ace};FR;;;WD)"))?;
-    let (mut pr, mut df, mut acl) = (0i32, 0i32, n0::<ws::ACL>());
+    let (sid, ace) = (current_user_sid_string()?, if is_dir { "OICI" } else { "" });
+    let sddl = format!("O:{sid}D:P(A;{ace};FA;;;{sid})(A;{ace};FR;;;WD)");
+    let wide = encode_wide_nul(std::ffi::OsStr::new(&sddl))?;
+    let (mut sd, mut pr, mut df, mut acl) = (n0(), 0i32, 0i32, n0::<ws::ACL>());
     let info = ws::DACL_SECURITY_INFORMATION | ws::PROTECTED_DACL_SECURITY_INFORMATION;
-    // SAFETY: `sd.raw()` is a valid security descriptor; `h` has `WRITE_DAC`.
+    // SAFETY: `wide` is NUL-terminated UTF-16; `sd` is freed via `LocalFree` before return; `h` has `WRITE_DAC`.
     let st = unsafe {
-        let ok = ws::GetSecurityDescriptorDacl(sd.raw(), &raw mut pr, &raw mut acl, &raw mut df);
-        if ok == 0 || pr == 0 || acl.is_null() {
-            return Err(std::io::Error::other("missing test DACL"));
+        let c = wsa::ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            wide.as_ptr(),
+            wsa::SDDL_REVISION_1,
+            &raw mut sd,
+            n0(),
+        );
+        if c == 0 || sd.is_null() {
+            return Err(std::io::Error::last_os_error());
         }
-        let rh = h.as_raw_handle().cast();
-        wsa::SetSecurityInfo(rh, wsa::SE_FILE_OBJECT, info, n0(), n0(), acl, n0())
+        let ok = ws::GetSecurityDescriptorDacl(sd, &raw mut pr, &raw mut acl, &raw mut df);
+        let st = if ok == 0 || pr == 0 || acl.is_null() {
+            wf::LocalFree(sd);
+            return Err(std::io::Error::other("missing test DACL"));
+        } else {
+            wsa::SetSecurityInfo(
+                h.as_raw_handle().cast(),
+                wsa::SE_FILE_OBJECT,
+                info,
+                n0(),
+                n0(),
+                acl,
+                n0(),
+            )
+        };
+        wf::LocalFree(sd);
+        st
     };
     (st == 0)
         .then_some(())
