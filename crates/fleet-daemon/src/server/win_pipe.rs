@@ -17,8 +17,8 @@ use sha2::{Digest, Sha256};
 use tokio::net::windows::named_pipe::ClientOptions;
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 use windows_sys::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_SHARING_VIOLATION,
-    GetLastError, HANDLE, HLOCAL, LocalFree,
+    ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_HANDLE,
+    ERROR_SHARING_VIOLATION, GetLastError, HANDLE, HLOCAL, LocalFree, SetLastError,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -30,7 +30,7 @@ use windows_sys::Win32::Security::{
 use windows_sys::Win32::Storage::FileSystem::{
     MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
 };
-use windows_sys::Win32::System::Console::GetConsoleProcessList;
+use windows_sys::Win32::System::Console::{GetConsoleProcessList, GetConsoleWindow};
 use windows_sys::Win32::System::JobObjects::IsProcessInJob;
 use windows_sys::Win32::System::Pipes::{GetNamedPipeClientProcessId, WaitNamedPipeW};
 use windows_sys::Win32::System::Threading::{
@@ -432,25 +432,35 @@ pub(super) fn verify_peer_and_job(
     Ok((in_job != 0, proc_handle))
 }
 
-/// Returns the PIDs attached to the current process's console (empty when
-/// running headless with `CREATE_NO_WINDOW`).
-pub(super) fn console_process_ids() -> Vec<u32> {
+/// Returns the PIDs attached to the current process's console:
+/// - `Some(pids)` when membership was queried (`pids` is empty only when the
+///   process is verified to have no console attached).
+/// - `None` when console membership is indeterminate (unexpected API error or
+///   buffer resize retries exhausted).
+pub(super) fn console_process_ids() -> Option<Vec<u32>> {
     let mut buf = vec![0u32; 32];
     for _ in 0..4 {
         let cap = u32::try_from(buf.len()).unwrap_or(u32::MAX);
+        // SAFETY: Clears thread-local last error before querying the console.
+        unsafe { SetLastError(0) };
         // SAFETY: `buf` is writable for `cap` `u32` entries.
         let count = unsafe { GetConsoleProcessList(buf.as_mut_ptr(), cap) };
         if count == 0 {
-            return Vec::new();
+            // SAFETY: Reads thread-local Win32 error set by `GetConsoleProcessList`.
+            let err = unsafe { GetLastError() };
+            // SAFETY: `GetConsoleWindow` takes no arguments and returns null when
+            // no console window is associated with this process.
+            let hwnd = unsafe { GetConsoleWindow() };
+            return (err == ERROR_INVALID_HANDLE && hwnd.is_null()).then(Vec::new);
         }
-        let count_usize = usize::try_from(count).unwrap_or(0);
+        let count_usize = usize::try_from(count).ok()?;
         if count_usize <= buf.len() {
             buf.truncate(count_usize);
-            return buf;
+            return Some(buf);
         }
         buf.resize(count_usize.saturating_add(8), 0);
     }
-    Vec::new()
+    None
 }
 
 /// Returns the lowercase executable filename (e.g. `"fleet.exe"`) of `pid`,
@@ -720,5 +730,14 @@ mod tests {
         c2.read_exact(&mut reply).await.expect("recv");
         assert_eq!(&accept_task.await.expect("join accept"), b"ping");
         assert_eq!(&reply, b"pong");
+    }
+
+    #[test]
+    fn console_process_ids_reports_determinate_membership() {
+        let pids = console_process_ids().expect("console membership should be determinate");
+        assert!(
+            pids.is_empty() || pids.contains(&std::process::id()),
+            "attached console list must include current process: {pids:?}"
+        );
     }
 }
