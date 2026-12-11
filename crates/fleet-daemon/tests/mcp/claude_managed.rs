@@ -399,6 +399,69 @@ async fn claude_refuses_send_with_removed_plugin_mcp_when_restart_is_blocked() {
 }
 
 #[tokio::test]
+async fn claude_keeps_managed_stdio_after_refusing_plugin_only_change() {
+    let rig = Rig::new(false).await;
+    let (session, cwd) = background_with_plugin(&rig).await;
+    let sessions = &rig.kernel.sessions;
+    sessions
+        .change_plugins(
+            session,
+            SelectionChange::Patch(PluginPatch {
+                disable: vec![PLUGIN.into()],
+                ..PluginPatch::default()
+            }),
+        )
+        .await
+        .unwrap();
+    assert_restart_required(&rig, session).await;
+    let pid = observed(&cwd, "child")["pid"].as_u64().unwrap();
+    assert!(
+        rig.supervisor
+            .children()
+            .iter()
+            .any(|child| u64::from(child.pid) == pid)
+    );
+    sessions
+        .change_plugins(
+            session,
+            SelectionChange::Patch(PluginPatch {
+                enable: vec![PLUGIN.into()],
+                ..PluginPatch::default()
+            }),
+        )
+        .await
+        .unwrap();
+    rig.turn(session, "after").await;
+    assert_eq!(observed(&cwd, "after")["result"], true);
+}
+
+#[tokio::test]
+async fn claude_does_not_reload_unchanged_plugins_twice_while_managed_mcp_is_pending() {
+    let rig = Rig::new(false).await;
+    let (session, cwd) = background_with_plugin(&rig).await;
+    let sessions = &rig.kernel.sessions;
+    sessions
+        .change_plugins(
+            session,
+            SelectionChange::Patch(PluginPatch {
+                disable_mcp: vec![NAME.into()],
+                disable_skills: vec![SkillRef::new(PLUGIN, "codeword-alpha")],
+                ..PluginPatch::default()
+            }),
+        )
+        .await
+        .unwrap();
+    rig.turn(session, "after").await;
+    assert!(cwd.join("skill-disabled").is_file());
+    rig.turn(session, "after").await;
+    assert_eq!(
+        std::fs::read_to_string(cwd.join("plugin-reloads")).unwrap(),
+        "1"
+    );
+    assert!(sessions.plugins(session).await.unwrap().pending);
+}
+
+#[tokio::test]
 async fn claude_reloads_skills_while_managed_selection_is_pending() {
     let rig = Rig::new(false).await;
     let (session, cwd) = background_with_plugin(&rig).await;

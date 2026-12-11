@@ -56,7 +56,7 @@ pub(super) struct PluginState {
     pub(super) desired: AtomicU64,
     /// Generation the harness runs ([`NEVER`] if none).
     pub(super) applied: AtomicU64,
-    /// Fingerprint of the set the harness runs (plugins and managed MCP).
+    /// Running plugin fingerprint, including managed MCP outside Claude.
     pub(super) fingerprint: Mutex<Option<String>>,
     managed_fingerprint: Option<String>,
     managed_env_names: Vec<String>,
@@ -354,7 +354,7 @@ impl Env {
             None => crate::mcp_servers::ManagedMcpSpecs::default(),
         };
         let mcp_fingerprint = combined_fingerprint(
-            plugin_fingerprint,
+            plugin_fingerprint.clone(),
             &record.selection.mcp_servers,
             &managed.revisions,
             &managed.auth_states,
@@ -369,7 +369,11 @@ impl Env {
             }
         }
         out.fingerprint.clone_from(&mcp_fingerprint);
-        *out.state.fingerprint.lock() = mcp_fingerprint;
+        *out.state.fingerprint.lock() = if claude {
+            plugin_fingerprint
+        } else {
+            mcp_fingerprint
+        };
         out.state
             .auth_sign_in_ids
             .lock()
@@ -700,7 +704,7 @@ pub(super) async fn prepare(
     mcp.extend(managed.specs);
     let fingerprint = combined_fingerprint(
         plugin_fingerprint,
-        if managed_changed {
+        if harness == HarnessKind::Claude {
             &[]
         } else {
             &record.selection.mcp_servers
@@ -721,7 +725,7 @@ pub(super) async fn prepare(
         None => {
             set.roots.is_empty()
                 && set.mcp_servers.is_empty()
-                && record.selection.mcp_servers.is_empty()
+                && (harness == HarnessKind::Claude || record.selection.mcp_servers.is_empty())
         }
     };
     if same && !auth_changed && !managed_changed {

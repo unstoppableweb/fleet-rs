@@ -5009,17 +5009,21 @@ impl Actor {
         let fingerprint = set.fingerprint.clone();
         let roots = set.roots.len();
         let handle = Arc::clone(&self.live.handle);
-        let applied = if auth_changed {
-            // A new OAuth sign-in can represent a different account and may
-            // invalidate the upstream MCP session-id. Rebuild the harness
-            // process even when it supports live plugin changes.
-            Err(HarnessError::Unsupported(
-                "MCP OAuth sign-in identity changed",
-            ))
-        } else {
-            self.drive(async move { handle.apply_plugins(set).await }, CALL_TIMEOUT)
-                .await
-        };
+        let current = &self.live.plugins.fingerprint;
+        let applied =
+            if managed_pending && current.lock().as_deref().unwrap_or_default() == fingerprint {
+                Ok(())
+            } else if auth_changed {
+                // A new OAuth sign-in can represent a different account and may
+                // invalidate the upstream MCP session-id. Rebuild the harness
+                // process even when it supports live plugin changes.
+                Err(HarnessError::Unsupported(
+                    "MCP OAuth sign-in identity changed",
+                ))
+            } else {
+                self.drive(async move { handle.apply_plugins(set).await }, CALL_TIMEOUT)
+                    .await
+            };
         let result = match applied {
             Ok(()) => {
                 self.live
@@ -5044,9 +5048,10 @@ impl Actor {
             Err(HarnessError::Unsupported(_)) => {
                 // Restart + resume with the new set, if that loses nothing.
                 let claude = self.live.row.lock().harness.kind == HarnessKind::Claude;
-                let reaped =
-                    reaped && (managed_pending || !claude || self.reap_managed_stdio().await);
-                if reaped && self.can_restart_for_plugins() {
+                if self.can_restart_for_plugins()
+                    && reaped
+                    && (managed_pending || !claude || self.reap_managed_stdio().await)
+                {
                     Err(CallError::Reopen)
                 } else if claude {
                     Err(ServiceError::conflict(MCP_RESTART).into())

@@ -10187,9 +10187,8 @@ generation immediately; a running turn is never touched. Right before the next
 turn starts, the session actor materializes the stored selection and brings the
 harness up to date (`sessions/plugins.rs`): `HarnessSession::apply_plugins`, or,
 when the harness answers `Unsupported`, park + resume with the new set in the
-`SessionSpec` (restart + resume). A session that is busy with background work
-or cannot resume keeps its old plugins and says so (`plugins_deferred`); any
-failure is a warning notice and a still-pending selection, never a failed turn.
+`SessionSpec` (restart + resume).
+Claude requires a restart when the plugin MCP server set changes or Fleet must exclude an additional environment variable at launch. If Fleet cannot restart Claude, it refuses the send and asks the caller to restart the session before sending again. For other harnesses, if a plugin change needs a restart and the session cannot restart, Fleet keeps the current plugins and emits `plugins_deferred`.
 The one thing that does *not* wait for the boundary is the list of skills and
 commands the composer offers (§7): it follows the stored selection at once, so
 a skill switched off disappears from the `/` menu when it is clicked, not when

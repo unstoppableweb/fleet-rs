@@ -115,6 +115,7 @@ def peer():
     signal.signal(signal.SIGTERM, close_peer)
     positive = False
     initialized_ack = False
+    reloads = 0
     if NAME in servers:
         ask("initialize", "initialize", protocolVersion="2025-11-25", capabilities={}, clientInfo={"name": NAME, "version": "1"})
         if reply("initialize", "initialize")[0].get("serverInfo", {}).get("name") == NAME:
@@ -134,10 +135,11 @@ def peer():
                 inner = (response.get("response") or {}).get("mcp_response") or {}
                 save(f"reply-{request_id}", error=(inner.get("error") or {}).get("message") or response.get("error"))
         if frame["type"] == "control_request":
-            if frame["request"]["subtype"] == "reload_plugins" and plugin_roots and not any(
-                (root / "skills/codeword-alpha/SKILL.md").is_file() for root in plugin_roots
-            ):
-                Path("skill-disabled").touch()
+            if frame["request"]["subtype"] == "reload_plugins":
+                reloads += 1
+                Path("plugin-reloads").write_text(str(reloads))
+                if plugin_roots and not any((root / "skills/codeword-alpha/SKILL.md").is_file() for root in plugin_roots):
+                    Path("skill-disabled").touch()
             send(type="control_response", response=dict(subtype="success", request_id=frame["request_id"], response={}))
         if frame["type"] != "user":
             continue
