@@ -233,20 +233,12 @@ fn validate_component(name: &OsStr) -> io::Result<Vec<u16>> {
     Ok(w)
 }
 
-/// Opens or creates a single child relative to `dir` via `NtCreateFile` without following reparse points.
-///
-/// # Safety
-/// `sd` must be null or point to a valid Win32 `SECURITY_DESCRIPTOR` alive for the call.
-///
-/// # Errors
-/// Rejects invalid component names, reparse points (`PermissionDenied`), and NT/OS errors.
-pub unsafe fn open_child_no_follow_sd(
+const OBJ_CASE_INSENSITIVE: u32 = 0x0000_0040;
+
+unsafe fn open_child_raw(
     dir: &File,
     name: &OsStr,
-    access: u32,
-    share: u32,
-    disp: u32,
-    opts: u32,
+    (access, share, disp, opts, obj_attrs): (u32, u32, u32, u32, u32),
     sd: *mut c_void,
 ) -> io::Result<File> {
     let mut w = validate_component(name)?;
@@ -263,7 +255,7 @@ pub unsafe fn open_child_no_follow_sd(
         length: u32::try_from(size_of::<ObjectAttributes>()).unwrap_or(0),
         root_directory: dir.as_raw_handle(),
         object_name: &raw mut us,
-        attributes: 0x0000_0040, // OBJ_CASE_INSENSITIVE
+        attributes: obj_attrs,
         security_descriptor: sd,
         security_quality_of_service: null_mut(),
     };
@@ -297,6 +289,33 @@ pub unsafe fn open_child_no_follow_sd(
         return Err(io::Error::from(ErrorKind::IsADirectory));
     }
     Ok(file)
+}
+
+/// Opens or creates a single child relative to `dir` via `NtCreateFile` without following reparse points.
+///
+/// # Safety
+/// `sd` must be null or point to a valid Win32 `SECURITY_DESCRIPTOR` alive for the call.
+///
+/// # Errors
+/// Rejects invalid component names, reparse points (`PermissionDenied`), and NT/OS errors.
+pub unsafe fn open_child_no_follow_sd(
+    dir: &File,
+    name: &OsStr,
+    access: u32,
+    share: u32,
+    disp: u32,
+    opts: u32,
+    sd: *mut c_void,
+) -> io::Result<File> {
+    // SAFETY: Caller guarantees `sd` is null or points to a valid security descriptor.
+    unsafe {
+        open_child_raw(
+            dir,
+            name,
+            (access, share, disp, opts, OBJ_CASE_INSENSITIVE),
+            sd,
+        )
+    }
 }
 
 /// Opens or creates a single child relative to `dir` without following reparse points.
@@ -413,13 +432,21 @@ fn open_root_no_follow(root_w: &[u16], acc: u32) -> io::Result<File> {
     Ok(file)
 }
 
-fn walk_dirs(root_w: &[u16], dirs: &[OsString], leaf_acc: u32, disp: u32) -> io::Result<File> {
+fn walk_dirs(
+    root_w: &[u16],
+    dirs: &[OsString],
+    leaf_acc: u32,
+    disp: u32,
+    oa: u32,
+) -> io::Result<File> {
     let mid = FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
     let mut cur = open_root_no_follow(root_w, if dirs.is_empty() { leaf_acc } else { mid })?;
     let last = dirs.len().saturating_sub(1);
     for (i, comp) in dirs.iter().enumerate() {
         let acc = if i == last { leaf_acc } else { mid };
-        cur = open_child_no_follow(&cur, comp, acc, SHARE_ALL, disp, FILE_DIRECTORY_FILE)?;
+        let spec = (acc, SHARE_ALL, disp, FILE_DIRECTORY_FILE, oa);
+        // SAFETY: Null security descriptor is always valid for `open_child_raw`.
+        cur = unsafe { open_child_raw(&cur, comp, spec, null_mut()) }?;
     }
     Ok(cur)
 }
@@ -429,7 +456,10 @@ fn walk_parent_and_leaf(path: &Path, disp: u32) -> io::Result<(File, OsString)> 
     let leaf = parts
         .pop()
         .ok_or_else(|| err_k(ErrorKind::InvalidInput, "path has no leaf"))?;
-    Ok((walk_dirs(&root_w, &parts, DIR_READ_ACCESS, disp)?, leaf))
+    Ok((
+        walk_dirs(&root_w, &parts, DIR_READ_ACCESS, disp, OBJ_CASE_INSENSITIVE)?,
+        leaf,
+    ))
 }
 
 /// Opens a directory by walking every component from root without following reparse points.
@@ -438,7 +468,13 @@ fn walk_parent_and_leaf(path: &Path, disp: u32) -> io::Result<(File, OsString)> 
 /// Fails on invalid/relative/device paths, any reparse point, non-directories, or OS errors.
 pub fn open_dir_walk_no_follow(path: &Path) -> io::Result<File> {
     let (root_w, parts) = parse_walk_path(path)?;
-    walk_dirs(&root_w, &parts, DIR_READ_ACCESS, FILE_OPEN)
+    walk_dirs(
+        &root_w,
+        &parts,
+        DIR_READ_ACCESS,
+        FILE_OPEN,
+        OBJ_CASE_INSENSITIVE,
+    )
 }
 
 /// Walks every parent component without following reparse points, returning `(parent, leaf)`.
@@ -493,7 +529,8 @@ pub fn handle_final_path(file: &File) -> io::Result<PathBuf> {
     Err(io::Error::other("final handle path grew"))
 }
 
-/// Reports whether `target` resides inside `root` by verifying volume serials and final paths.
+/// Reports whether `target` resides inside `root` by verifying volume serials and comparing the
+/// `StableFileId` of `target`'s ancestor at `root`'s depth against `root`.
 ///
 /// # Errors
 /// Fails if either handle lacks a valid `StableFileId`, `root` is not a directory, or path query fails.
@@ -502,11 +539,39 @@ pub fn is_within_dir_handle(target: &File, root: &File) -> io::Result<bool> {
     if rinfo.is_reparse_point() || !rinfo.is_dir() {
         return Err(err_k(ErrorKind::PermissionDenied, "root not a directory"));
     }
-    if tid.0 != rinfo.stable_id()?.0 {
+    let rid = rinfo.stable_id()?;
+    if tid == rid {
+        return Ok(true);
+    }
+    if tid.0 != rid.0 {
         return Ok(false);
     }
     let (tp, rp) = (handle_final_path(target)?, handle_final_path(root)?);
-    Ok(path_starts_with_ci(&tp, &rp))
+    let (t_root, t_parts) = parse_walk_path(&tp)?;
+    let (_, r_parts) = parse_walk_path(&rp)?;
+    if t_parts.len() <= r_parts.len() {
+        return Ok(false);
+    }
+    // Walk `target`'s kernel-normalized final path to `root`'s depth with exact-case lookups
+    // (`obj_attrs = 0`) so case-sensitive sibling directories are never conflated.
+    match walk_dirs(
+        &t_root,
+        &t_parts[..r_parts.len()],
+        DIR_READ_ACCESS,
+        FILE_OPEN,
+        0,
+    ) {
+        Ok(boundary) => Ok(file_identity(&boundary)?.stable_id()? == rid),
+        Err(e)
+            if matches!(
+                e.kind(),
+                ErrorKind::NotFound | ErrorKind::PermissionDenied | ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// Reads `buf.len()` bytes at `offset` via `ReOpenFile` with 128-bit `StableFileId` check,
@@ -628,45 +693,70 @@ pub fn strip_verbatim(path: &str) -> String {
     }
 }
 
-fn norm_sep(path: &Path) -> String {
-    strip_verbatim(&path.to_string_lossy()).replace('/', r"\")
+fn eq_wide_ci(a: &[u16], b: &[u16]) -> bool {
+    let fold = |u: u16| if (65..=90).contains(&u) { u + 32 } else { u };
+    a.len() == b.len() && a.iter().zip(b).all(|(&x, &y)| fold(x) == fold(y))
 }
 
-fn trim_norm(s: &str) -> &str {
-    let t = s.trim_end_matches('\\');
-    let b = t.as_bytes();
-    if b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && s.len() > 2 {
-        &s[..3]
+fn norm_sep_wide(path: &Path) -> Vec<u16> {
+    let raw: Vec<u16> = path.as_os_str().encode_wide().collect();
+    let mut out = if raw.len() >= 8 && eq_ascii_w(&raw[..8], br"\\?\UNC\") {
+        [&[92u16, 92][..], &raw[8..]].concat()
+    } else if raw.len() >= 4 && eq_ascii_w(&raw[..4], br"\\?\") {
+        raw[4..].to_vec()
     } else {
-        t
+        raw
+    };
+    for u in &mut out {
+        if *u == u16::from(b'/') {
+            *u = u16::from(b'\\');
+        }
     }
+    out
 }
 
-/// Case-insensitive, separator- and verbatim-normalized path equality.
+fn trim_norm_wide(s: &[u16]) -> &[u16] {
+    let mut end = s.len();
+    while end > 0 && s[end - 1] == u16::from(b'\\') {
+        end -= 1;
+    }
+    let t = &s[..end];
+    let drv = t.len() == 2
+        && u8::try_from(t[0]).is_ok_and(|c| c.is_ascii_alphabetic())
+        && t[1] == u16::from(b':');
+    if drv && s.len() > 2 { &s[..3] } else { t }
+}
+
+/// Case-insensitive, separator- and verbatim-normalized path equality over native UTF-16 units.
 #[must_use]
 pub fn path_eq_ci(a: &Path, b: &Path) -> bool {
-    let (na, nb) = (norm_sep(a), norm_sep(b));
-    trim_norm(&na).eq_ignore_ascii_case(trim_norm(&nb))
+    let (na, nb) = (norm_sep_wide(a), norm_sep_wide(b));
+    eq_wide_ci(trim_norm_wide(&na), trim_norm_wide(&nb))
 }
 
-/// Case-insensitive, component-boundary prefix check preserving the suffix's casing.
+/// Case-insensitive, component-boundary prefix check preserving the suffix's native UTF-16 units.
 #[must_use]
 pub fn strip_prefix_ci(path: &Path, root: &Path) -> Option<PathBuf> {
-    let (p_raw, r_raw) = (norm_sep(path), norm_sep(root));
-    let (p, r) = (trim_norm(&p_raw), trim_norm(&r_raw));
-    if r.is_empty() || !p.to_ascii_lowercase().starts_with(&r.to_ascii_lowercase()) {
+    let (p_raw, r_raw) = (norm_sep_wide(path), norm_sep_wide(root));
+    let (p, r) = (trim_norm_wide(&p_raw), trim_norm_wide(&r_raw));
+    if r.is_empty() || p.len() < r.len() || !eq_wide_ci(&p[..r.len()], r) {
         return None;
     }
+    let trim_lead = |mut s: &[u16]| {
+        while let Some(rest) = s.strip_prefix(&[u16::from(b'\\')]) {
+            s = rest;
+        }
+        PathBuf::from(OsString::from_wide(s))
+    };
     let tail = &p[r.len()..];
     if tail.is_empty() {
         Some(PathBuf::new())
-    } else if r.ends_with('\\') {
-        Some(PathBuf::from(tail.trim_start_matches('\\')))
-    } else if r.ends_with(':') {
+    } else if r.last() == Some(&u16::from(b'\\')) {
+        Some(trim_lead(tail))
+    } else if r.last() == Some(&u16::from(b':')) {
         None
     } else {
-        tail.strip_prefix('\\')
-            .map(|s| PathBuf::from(s.trim_start_matches('\\')))
+        tail.strip_prefix(&[u16::from(b'\\')]).map(trim_lead)
     }
 }
 
@@ -774,6 +864,39 @@ pub fn named_pipe_server_pid(pipe: &Path) -> Option<u32> {
     (ok != 0 && pid > 0).then_some(pid)
 }
 
+/// Canonicalizes `path`, or canonicalizes its deepest existing ancestor and re-appends the tail.
+#[must_use]
+pub fn canonicalize_best_effort(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    let mut tail = Vec::new();
+    let mut current = path;
+    while let Some(name) = current.file_name() {
+        tail.push(name.to_os_string());
+        let Some(parent) = current.parent() else {
+            break;
+        };
+        if !parent.as_os_str().is_empty()
+            && let Ok(mut base) = std::fs::canonicalize(parent)
+        {
+            for part in tail.into_iter().rev() {
+                base.push(part);
+            }
+            return base;
+        }
+        current = parent;
+    }
+    path.to_path_buf()
+}
+
+/// Normalizes a home path for deterministic Windows named-pipe derivation.
+#[must_use]
+pub fn normalize_pipe_home(home: &Path) -> String {
+    let resolved = canonicalize_best_effort(home);
+    strip_verbatim(&resolved.to_string_lossy()).to_ascii_lowercase()
+}
+
 /// Computes the deterministic daemon named-pipe path for `home` under the current user SID.
 #[must_use]
 pub fn home_pipe_path(home: &Path) -> Option<PathBuf> {
@@ -800,8 +923,7 @@ pub fn home_pipe_path(home: &Path) -> Option<PathBuf> {
         LocalFree(wide.cast());
         s
     };
-    let c = std::fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
-    let norm = strip_verbatim(&c.to_string_lossy()).to_ascii_lowercase();
+    let norm = normalize_pipe_home(home);
     let data = [sid.as_bytes(), &[0], norm.as_bytes()].concat();
     let (mut alg, sha, mut out) = (null_mut(), [83u16, 72, 65, 50, 53, 54, 0], [0u8; 32]);
     // SAFETY: `sha` is NUL-terminated `"SHA256"`; `BCryptOpen/Hash/Close` use valid buffers.
@@ -915,6 +1037,10 @@ mod tests {
         assert_denied(open_dir_walk_no_follow(&junc.join("sub")));
         assert_denied(ensure_parent_and_leaf_no_follow(&junc.join("new/leaf")));
         assert!(!outside.path().join("new").exists());
+        assert_eq!(
+            home_pipe_path(&junc.join("missing-leaf")),
+            home_pipe_path(&outside.path().join("missing-leaf"))
+        );
         std::fs::remove_dir(&junc).unwrap();
         assert!(secret.exists());
     }
@@ -993,6 +1119,74 @@ mod tests {
             strip_prefix_ci(Path::new(r"\\srv\sh2"), Path::new(r"\\srv\sh")),
             None
         );
+
+        let wp = |pre: &str, code: u16, tail: &str| {
+            let units: Vec<u16> = OsStr::new(pre)
+                .encode_wide()
+                .chain(Some(code))
+                .chain(OsStr::new(tail).encode_wide())
+                .collect();
+            PathBuf::from(OsString::from_wide(&units))
+        };
+        let (sr, rr) = (wp(r"C:\Root\", 0xD800, ""), wp(r"C:\Root\", 0xFFFD, ""));
+        let (sc, rc) = (
+            wp(r"c:\root\", 0xD800, r"\Leaf"),
+            wp(r"c:\root\", 0xFFFD, r"\Leaf"),
+        );
+        assert!(!path_eq_ci(&sr, &rr) && path_eq_ci(&sr, &wp(r"C:\Root\", 0xD800, "")));
+        assert_eq!(strip_prefix_ci(&rc, &sr), None);
+        assert_eq!(strip_prefix_ci(&sc, &rr), None);
+        assert_eq!(strip_prefix_ci(&sc, &sr), Some(PathBuf::from("Leaf")));
+        assert_eq!(
+            strip_prefix_ci(&sc, Path::new(r"C:\Root")),
+            Some(wp("", 0xD800, r"\Leaf"))
+        );
+
+        let sub2 = root.path().join("sub2");
+        std::fs::create_dir(&sub2).unwrap();
+        let sub2_f = sub2.join("f.txt");
+        std::fs::write(&sub2_f, b"x").unwrap();
+        let sub_h = open_dir_walk_no_follow(&sub).unwrap();
+        assert!(
+            !is_within_dir_handle(&open_file_walk_no_follow(&sub2_f, r, s).unwrap(), &sub_h)
+                .unwrap()
+        );
+
+        let cs = tempfile::tempdir().unwrap();
+        let cs_w: Vec<u16> = cs.path().as_os_str().encode_wide().chain(Some(0)).collect();
+        let (cs_f, n0) = (1u32, null_mut());
+        // SAFETY: `cs_w` is NUL-terminated; `FileCaseSensitiveInfo` (class 23) takes a `u32` flag.
+        let cs_ok = unsafe {
+            let raw = CreateFileW(
+                cs_w.as_ptr(),
+                0x0010_0100,
+                SHARE_ALL,
+                n0,
+                3,
+                0x0200_0000,
+                n0,
+            );
+            raw != INVALID_H && {
+                let dh = OwnedHandle::from_raw_handle(raw);
+                let fp = ptr::from_ref(&cs_f).cast_mut().cast();
+                SetFileInformationByHandle(dh.as_raw_handle(), 23, fp, 4) != 0
+            }
+        };
+        if cs_ok {
+            let (lo, hi) = (cs.path().join("dir"), cs.path().join("Dir"));
+            std::fs::create_dir(&lo).unwrap();
+            std::fs::create_dir(&hi).unwrap();
+            let (in_lo, in_hi) = (lo.join("in.txt"), hi.join("out.txt"));
+            std::fs::write(&in_lo, b"1").unwrap();
+            std::fs::write(&in_hi, b"2").unwrap();
+            let lo_h = open_dir_walk_no_follow(&lo).unwrap();
+            let fl = open_file_walk_no_follow(&in_lo, r, s).unwrap();
+            let fh = open_file_walk_no_follow(&in_hi, r, s).unwrap();
+            assert!(
+                is_within_dir_handle(&fl, &lo_h).unwrap()
+                    && !is_within_dir_handle(&fh, &lo_h).unwrap()
+            );
+        }
 
         for bad in [
             "CON",

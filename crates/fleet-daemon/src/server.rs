@@ -406,7 +406,7 @@ impl InstanceLock {
         #[cfg(unix)]
         let live = paths.socket.exists() && files::socket_is_live(&paths.socket).await;
         #[cfg(windows)]
-        let live = files::socket_is_live(&paths.socket).await;
+        let live = files::socket_is_live(&paths.socket).await?;
         if live {
             // E.g. an older daemon that predates the lock file.
             return Err(ServerError::AlreadyRunning {
@@ -415,34 +415,30 @@ impl InstanceLock {
         }
         let starting = paths.run_dir.join("starting.json");
         let status = format!("{{\"pid\":{},\"state\":\"starting\"}}", std::process::id());
-        #[cfg(unix)]
-        let write_result = files::write_atomic(&starting, status.as_bytes(), 0o600);
-        #[cfg(windows)]
-        let write_result = {
-            let starting_path = starting.clone();
-            tokio::task::spawn_blocking(move || {
-                files::write_atomic(&starting_path, status.as_bytes(), 0o600)
-            })
-            .await
-            .unwrap_or_else(|e| {
-                Err(ServerError::io(
-                    "write file",
-                    &starting,
-                    std::io::Error::other(e),
-                ))
-            })
-        };
-        let starting = match write_result {
-            Ok(()) => Some(starting),
-            Err(error) => {
-                tracing::warn!(%error, "could not publish advisory startup status");
-                None
+        let publish = move || {
+            let starting = match files::write_atomic(&starting, status.as_bytes(), 0o600) {
+                Ok(()) => Some(starting),
+                Err(error) => {
+                    tracing::warn!(%error, "could not publish advisory startup status");
+                    None
+                }
+            };
+            Self {
+                _file: file,
+                starting,
             }
         };
-        Ok(Self {
-            _file: file,
-            starting,
-        })
+        #[cfg(unix)]
+        {
+            Ok(publish())
+        }
+        #[cfg(windows)]
+        {
+            let run_dir = paths.run_dir.clone();
+            tokio::task::spawn_blocking(publish)
+                .await
+                .map_err(|e| ServerError::io("write file", &run_dir, std::io::Error::other(e)))
+        }
     }
 }
 

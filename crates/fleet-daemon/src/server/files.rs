@@ -29,7 +29,8 @@ const LOCK_FILE: &str = "fleetd.lock";
 #[cfg(unix)]
 const PROBE_TIMEOUT: Duration = Duration::from_secs(1);
 
-/// Creates `dir` (and parents) and forces mode 0700 on Unix.
+/// Creates `dir` (and parents) with owner-only permissions (mode 0700 on Unix,
+/// protected owner-only DACL on Windows).
 pub(super) fn ensure_run_dir(dir: &Path) -> Result<(), ServerError> {
     let io = |source| ServerError::io("prepare run dir", dir, source);
     #[cfg(unix)]
@@ -107,24 +108,26 @@ pub(super) async fn acquire_lock(dir: &Path, socket: &Path) -> Result<File, Serv
     }
 }
 
-/// Whether something is accepting connections on the socket or named pipe at `path`.
+/// Whether something is accepting connections on the Unix socket at `path`.
+#[cfg(unix)]
 pub(super) async fn socket_is_live(path: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        match tokio::time::timeout(PROBE_TIMEOUT, UnixStream::connect(path)).await {
-            Ok(Ok(_stream)) => true,
-            Ok(Err(_)) => false,
-            // Connect did not complete: someone owns it and is not serving.
-            Err(_elapsed) => true,
-        }
+    match tokio::time::timeout(PROBE_TIMEOUT, UnixStream::connect(path)).await {
+        Ok(Ok(_stream)) => true,
+        Ok(Err(_)) => false,
+        // Connect did not complete: someone owns it and is not serving.
+        Err(_elapsed) => true,
     }
-    #[cfg(windows)]
-    {
-        let owned = path.to_owned();
-        tokio::task::spawn_blocking(move || super::win_pipe::probe_pipe_is_live(&owned))
+}
+
+/// Whether a same-user server is accepting connections on the Windows named pipe at `path`.
+#[cfg(windows)]
+pub(super) async fn socket_is_live(path: &Path) -> Result<bool, ServerError> {
+    let owned = path.to_owned();
+    let res =
+        tokio::task::spawn_blocking(move || super::win_pipe::probe_pipe_is_live(&owned, true))
             .await
-            .unwrap_or(true)
-    }
+            .map_err(|e| ServerError::io("probe named pipe", path, io::Error::other(e)))?;
+    res.map_err(|e| ServerError::io("probe named pipe", path, e))
 }
 
 /// Removes a leftover socket file (refuses to delete anything that is not a
@@ -288,5 +291,22 @@ mod tests {
         assert_eq!(fs::read(&path).expect("read first"), b"first");
         write_atomic(&path, b"second", 0o600).expect("write second");
         assert_eq!(fs::read(&path).expect("read second"), b"second");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_run_dir_and_private_files_enforce_protected_owner_dacls() {
+        let dir = crate::test_tempdir::tempdir().unwrap();
+        let run_dir = dir.path().join("run");
+        ensure_run_dir(&run_dir).unwrap();
+        ensure_run_dir(&run_dir).unwrap();
+        let token = run_dir.join("token");
+        write_atomic(&token, b"secret", 0o600).unwrap();
+        let handle = File::open(&token).unwrap();
+        crate::win_fs::verify_private_handle(&handle, false, true).unwrap();
+        let unhardened = dir.path().join("unhardened");
+        fs::create_dir(&unhardened).unwrap();
+        ensure_run_dir(&unhardened).unwrap();
+        crate::win_fs::open_existing_private_dir(&unhardened).unwrap();
     }
 }

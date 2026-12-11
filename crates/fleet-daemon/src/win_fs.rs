@@ -25,6 +25,16 @@ use crate::server::win_pipe::{LocalMem, OwnerOnlySd, current_owner_sid, current_
 const PRIVATE_FILE_ACCESS: u32 =
     wf::GENERIC_READ | wf::GENERIC_WRITE | DELETE | READ_CONTROL | SYNCHRONIZE;
 const OICI_FLAGS: u32 = ws::OBJECT_INHERIT_ACE | ws::CONTAINER_INHERIT_ACE;
+const UNTRUSTED_WRITE_MASK: u32 = wfs::WRITE_DAC
+    | wfs::WRITE_OWNER
+    | DELETE
+    | wf::GENERIC_WRITE
+    | wf::GENERIC_ALL
+    | wfs::FILE_WRITE_DATA
+    | wfs::FILE_APPEND_DATA
+    | wfs::FILE_WRITE_EA
+    | wfs::FILE_DELETE_CHILD
+    | wfs::FILE_WRITE_ATTRIBUTES;
 
 fn denied(msg: &'static str) -> io::Error {
     io::Error::new(ErrorKind::PermissionDenied, msg)
@@ -99,17 +109,101 @@ fn query_security(file: &File) -> io::Result<SecInfo> {
     Ok((sd, own, dacl, LocalMem(sd)))
 }
 
-fn verify_owner_sid(owner: ws::PSID, user: ws::PSID, tok_owner: ws::PSID) -> io::Result<()> {
+fn verify_owner_sid(
+    owner: ws::PSID,
+    user: ws::PSID,
+    tok_owner: ws::PSID,
+    strict: bool,
+) -> io::Result<()> {
     if owner.is_null() {
         return Err(denied("missing owner SID"));
     }
     // SAFETY: All three SID pointers remain valid for the duration of the call.
     let ok = unsafe {
         ws::EqualSid(owner, user) != 0
-            || (ws::EqualSid(tok_owner, user) == 0 && ws::EqualSid(owner, tok_owner) != 0)
+            || (!strict
+                && ws::EqualSid(tok_owner, user) == 0
+                && ws::EqualSid(owner, tok_owner) != 0)
     };
     ok.then_some(())
         .ok_or_else(|| denied("owned by another principal"))
+}
+
+fn acl_ace_count(dacl: *mut ws::ACL) -> io::Result<u32> {
+    let mut info = MaybeUninit::<ws::ACL_SIZE_INFORMATION>::zeroed();
+    let len = u32::try_from(size_of::<ws::ACL_SIZE_INFORMATION>()).unwrap_or(0);
+    let (ip, cls) = (info.as_mut_ptr().cast(), ws::AclSizeInformation);
+    // SAFETY: `dacl` points inside a valid security descriptor and `info` is writable.
+    unsafe {
+        if ws::GetAclInformation(dacl, ip, len, cls) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(info.assume_init().AceCount)
+    }
+}
+
+fn read_allowed_ace(dacl: *mut ws::ACL, index: u32) -> io::Result<Option<(u8, u32, ws::PSID)>> {
+    let mut ace: *mut c_void = null_mut();
+    // SAFETY: `index < AceCount`, `dacl` is valid, and every ACE begins with `ACE_HEADER`.
+    let h = unsafe {
+        if ws::GetAce(dacl, index, &raw mut ace) == 0 || ace.is_null() {
+            return Err(denied("unreadable ACE"));
+        }
+        *ace.cast::<ws::ACE_HEADER>()
+    };
+    match h.AceType {
+        1 | 6 => Ok(None),
+        0 => {
+            let off = offset_of!(ws::ACCESS_ALLOWED_ACE, SidStart);
+            let sz = usize::from(h.AceSize);
+            if sz < size_of::<ws::ACCESS_ALLOWED_ACE>() || sz < off.saturating_add(8) {
+                return Err(denied("truncated ACE"));
+            }
+            // SAFETY: `ace` holds `ACCESS_ALLOWED_ACE` with an 8-byte SID header; `GetLengthSid` requires valid SID.
+            let (mask, sid, valid) = unsafe {
+                let a = &*ace.cast::<ws::ACCESS_ALLOWED_ACE>();
+                let s: ws::PSID = (&raw const a.SidStart).cast_mut().cast();
+                let ok = ws::IsValidSid(s) != 0
+                    && usize::try_from(ws::GetLengthSid(s))
+                        .ok()
+                        .and_then(|l| off.checked_add(l))
+                        .is_some_and(|end| end <= sz);
+                (a.Mask, s, ok)
+            };
+            if !valid {
+                return Err(denied("invalid SID in ACE"));
+            }
+            Ok(Some((h.AceFlags, mask, sid)))
+        }
+        _ => Err(denied("unsupported ACE type")),
+    }
+}
+
+fn is_system_or_admin_sid(sid: ws::PSID) -> bool {
+    // SAFETY: `sid` was validated by `IsValidSid` inside `read_allowed_ace`.
+    unsafe {
+        ws::IsWellKnownSid(sid, ws::WinLocalSystemSid) != 0
+            || ws::IsWellKnownSid(sid, ws::WinBuiltinAdministratorsSid) != 0
+    }
+}
+
+fn verify_safe_to_tighten(dacl: *mut ws::ACL, user: ws::PSID) -> io::Result<()> {
+    if dacl.is_null() {
+        return Err(denied("null DACL grants untrusted access"));
+    }
+    for i in 0..acl_ace_count(dacl)? {
+        let Some((_, mask, sid)) = read_allowed_ace(dacl, i)? else {
+            continue;
+        };
+        // SAFETY: `sid` is validated within ACE bounds and `user` is valid.
+        let trusted = unsafe { ws::EqualSid(sid, user) != 0 } || is_system_or_admin_sid(sid);
+        if !trusted && (mask & UNTRUSTED_WRITE_MASK) != 0 {
+            return Err(denied(
+                "existing directory grants untrusted write or permission rights",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn verify_private_sd(
@@ -121,7 +215,7 @@ fn verify_private_sd(
     is_dir: bool,
     strict: bool,
 ) -> io::Result<()> {
-    verify_owner_sid(owner, user, tok_owner)?;
+    verify_owner_sid(owner, user, tok_owner, strict)?;
     if sd.is_null() || dacl.is_null() {
         return Err(denied("missing security descriptor or null DACL"));
     }
@@ -133,76 +227,24 @@ fn verify_private_sd(
     if strict && (ctrl & ws::SE_DACL_PROTECTED) == 0 {
         return Err(denied("DACL is not protected"));
     }
-    let mut info = MaybeUninit::<ws::ACL_SIZE_INFORMATION>::zeroed();
-    let len = u32::try_from(size_of::<ws::ACL_SIZE_INFORMATION>()).unwrap_or(0);
-    let (ip, cls) = (info.as_mut_ptr().cast(), ws::AclSizeInformation);
-    // SAFETY: `dacl` points inside a valid security descriptor and `info` is writable.
-    let count = unsafe {
-        if ws::GetAclInformation(dacl, ip, len, cls) == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        info.assume_init().AceCount
-    };
     let (mut has_owner, mut has_oici) = (false, false);
-    for i in 0..count {
-        let mut ace: *mut c_void = null_mut();
-        // SAFETY: `i < count`, `dacl` is valid, and every ACE begins with `ACE_HEADER`.
-        let h = unsafe {
-            if ws::GetAce(dacl, i, &raw mut ace) == 0 || ace.is_null() {
-                return Err(denied("unreadable ACE"));
-            }
-            *ace.cast::<ws::ACE_HEADER>()
+    for i in 0..acl_ace_count(dacl)? {
+        let Some((flags, mask, sid)) = read_allowed_ace(dacl, i)? else {
+            continue;
         };
-        match h.AceType {
-            1 | 6 => {}
-            0 => {
-                let off = offset_of!(ws::ACCESS_ALLOWED_ACE, SidStart);
-                let sz = usize::from(h.AceSize);
-                if sz < size_of::<ws::ACCESS_ALLOWED_ACE>() || sz < off.saturating_add(8) {
-                    return Err(denied("truncated ACE"));
-                }
-                // SAFETY: `ace` holds `ACCESS_ALLOWED_ACE` with an 8-byte SID header; `GetLengthSid` requires valid SID.
-                let (mask, sid, valid) = unsafe {
-                    let a = &*ace.cast::<ws::ACCESS_ALLOWED_ACE>();
-                    let s: ws::PSID = (&raw const a.SidStart).cast_mut().cast();
-                    let ok = ws::IsValidSid(s) != 0
-                        && usize::try_from(ws::GetLengthSid(s))
-                            .ok()
-                            .and_then(|l| off.checked_add(l))
-                            .is_some_and(|end| end <= sz);
-                    (a.Mask, s, ok)
-                };
-                if !valid {
-                    return Err(denied("invalid SID in ACE"));
-                }
-                // SAFETY: `sid` is validated within ACE bounds and `user` is valid.
-                if unsafe { ws::EqualSid(sid, user) != 0 } {
-                    let fl = u32::from(h.AceFlags);
-                    let full = (mask & wfs::FILE_ALL_ACCESS) == wfs::FILE_ALL_ACCESS
-                        || (mask & wf::GENERIC_ALL) != 0;
-                    if (fl & ws::INHERIT_ONLY_ACE) == 0 && (!strict || full) {
-                        has_owner = true;
-                    }
-                    if full
-                        && (fl & OICI_FLAGS) == OICI_FLAGS
-                        && (fl & ws::NO_PROPAGATE_INHERIT_ACE) == 0
-                    {
-                        has_oici = true;
-                    }
-                } else if strict {
-                    return Err(denied("DACL grants access to another principal"));
-                } else {
-                    // SAFETY: `sid` is a valid SID.
-                    let sys = unsafe {
-                        ws::IsWellKnownSid(sid, ws::WinLocalSystemSid) != 0
-                            || ws::IsWellKnownSid(sid, ws::WinBuiltinAdministratorsSid) != 0
-                    };
-                    if !sys {
-                        return Err(denied("DACL grants access to another principal"));
-                    }
-                }
+        // SAFETY: `sid` is validated within ACE bounds and `user` is valid.
+        if unsafe { ws::EqualSid(sid, user) != 0 } {
+            let fl = u32::from(flags);
+            let full = (mask & wfs::FILE_ALL_ACCESS) == wfs::FILE_ALL_ACCESS
+                || (mask & wf::GENERIC_ALL) != 0;
+            if (fl & ws::INHERIT_ONLY_ACE) == 0 && (!strict || full) {
+                has_owner = true;
             }
-            _ => return Err(denied("unsupported ACE type")),
+            if full && (fl & OICI_FLAGS) == OICI_FLAGS && (fl & ws::NO_PROPAGATE_INHERIT_ACE) == 0 {
+                has_oici = true;
+            }
+        } else if strict || !is_system_or_admin_sid(sid) {
+            return Err(denied("DACL grants access to another principal"));
         }
     }
     if !has_owner || (is_dir && strict && !has_oici) {
@@ -272,16 +314,18 @@ pub fn create_private_child_dir(parent: &File, name: &OsStr) -> io::Result<File>
     if verify_private_handle(&ro, true, true).is_ok() {
         return Ok(ro);
     }
-    let (user, tok_owner) = (current_user_sid()?, current_owner_sid()?);
-    let (_, ro_owner, _, _g1) = query_security(&ro)?;
-    verify_owner_sid(ro_owner, user.psid(), tok_owner.psid())?;
+    let user = current_user_sid()?;
+    let (_, ro_owner, ro_dacl, _g1) = query_security(&ro)?;
+    verify_owner_sid(ro_owner, user.psid(), user.psid(), true)?;
+    verify_safe_to_tighten(ro_dacl, user.psid())?;
 
     let rw = open_child_no_follow(parent, name, wfs::WRITE_DAC | a, s, FILE_OPEN, d)?;
     if file_identity(&rw)?.stable_id()? != initial {
         return Err(denied("directory changed before ACL update"));
     }
-    let (_, rw_owner, _, _g2) = query_security(&rw)?;
-    verify_owner_sid(rw_owner, user.psid(), tok_owner.psid())?;
+    let (_, rw_owner, rw_dacl, _g2) = query_security(&rw)?;
+    verify_owner_sid(rw_owner, user.psid(), user.psid(), true)?;
+    verify_safe_to_tighten(rw_dacl, user.psid())?;
     apply_protected_dacl(rw.as_handle(), &sd)?;
     verify_private_handle(&rw, true, true)?;
     drop(rw);
@@ -394,55 +438,81 @@ mod tests {
             assert_ne!(unsafe { ws::EqualSid(sd_owner(&sd), user.psid()) }, 0);
         }
 
-        let mk = |body: &str| format!("O:{us}D:{body}");
-        let cases = [
-            (mk(&format!("P(A;OICI;FA;;;{us})")), true, true, true),
-            (mk(&format!("(A;OICI;FA;;;{us})")), true, true, false),
-            (
-                mk(&format!("P(A;OICI;FA;;;{us})(A;IOOI;FR;;;WD)")),
-                true,
-                true,
-                false,
-            ),
-            (
-                mk(&format!("P(A;OICI;FA;;;{us})(A;IOOI;FR;;;WD)")),
-                true,
-                false,
-                false,
-            ),
-            (
-                mk(&format!("P(A;OICI;FA;;;{us})(A;IOOI;FR;;;BA)")),
-                true,
-                true,
-                false,
-            ),
-            (mk(&format!("P(A;;FA;;;{us})")), true, true, false),
-            (mk(&format!("P(A;OICINP;FA;;;{us})")), true, true, false),
-            (format!("O:BAD:P(A;OICI;FA;;;{us})"), true, true, false),
-            (mk(&format!("P(A;;FA;;;{us})")), false, true, true),
-            (mk(&format!("(A;;FA;;;{us})")), false, true, false),
-        ];
-        for (sddl, is_dir, strict, expected) in cases {
+        let ba_sd = OwnerOnlySd::from_sddl("O:BAD:P(A;;FA;;;BA)").unwrap();
+        let ba_owner = sd_owner(&ba_sd);
+        let mk = |b: &str| format!("O:{us}D:{b}");
+        let chk = |sddl: String, elev: bool, dir: bool, strict: bool, exp: bool| {
             let sd = OwnerOnlySd::from_sddl(&sddl).unwrap();
             let (o, d, u) = (sd_owner(&sd), dacl_ptr(&sd).unwrap(), user.psid());
-            let ok = verify_private_sd(sd.raw(), o, d, u, u, is_dir, strict).is_ok();
-            assert_eq!(ok, expected, "{sddl} dir={is_dir} strict={strict}");
-        }
+            let tok = if elev { ba_owner } else { u };
+            assert_eq!(
+                verify_private_sd(sd.raw(), o, d, u, tok, dir, strict).is_ok(),
+                exp,
+                "{sddl} dir={dir} strict={strict}"
+            );
+        };
+        let fa_dir = format!("(A;OICI;FA;;;{us})");
+        let fa_file = format!("(A;;FA;;;{us})");
+        let ba_base = format!("O:BAD:P{fa_file}(A;;FA;;;SY)(A;;FA;;;BA)");
+        chk(mk(&format!("P{fa_dir}")), false, true, true, true);
+        chk(mk(&fa_dir), false, true, true, false);
+        chk(
+            mk(&format!("P{fa_dir}(A;IOOI;FR;;;WD)")),
+            false,
+            true,
+            true,
+            false,
+        );
+        chk(
+            mk(&format!("P{fa_dir}(A;IOOI;FR;;;WD)")),
+            false,
+            true,
+            false,
+            false,
+        );
+        chk(
+            mk(&format!("P{fa_dir}(A;IOOI;FR;;;BA)")),
+            false,
+            true,
+            true,
+            false,
+        );
+        chk(mk(&format!("P{fa_file}")), false, true, true, false);
+        chk(
+            mk(&format!("P(A;OICINP;FA;;;{us})")),
+            false,
+            true,
+            true,
+            false,
+        );
+        chk(format!("O:BAD:P{fa_dir}"), true, true, true, false);
+        chk(format!("O:BAD:P{fa_file}"), true, false, true, false);
+        chk(ba_base.clone(), true, false, false, true);
+        chk(format!("{ba_base}(A;;FW;;;WD)"), true, false, false, false);
+        chk(
+            format!("{ba_base}(A;;FA;;;S-1-5-21-0-0-0-1001)"),
+            true,
+            false,
+            false,
+            false,
+        );
+        chk(mk(&format!("P{fa_file}")), false, false, true, true);
+        chk(mk(&fa_file), false, false, true, false);
 
         let root = tempfile::tempdir().unwrap();
+        let acc = wfs::WRITE_DAC | READ_CONTROL | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+        let set_dacl = |path: &Path, body: &str| {
+            let (p, l) = open_parent_and_leaf_no_follow(path).unwrap();
+            let rw = open_child_no_follow(&p, &l, acc, SHARE_ALL, FILE_OPEN, FILE_DIRECTORY_FILE)
+                .unwrap();
+            let sd = OwnerOnlySd::from_sddl(&mk(body)).unwrap();
+            apply_protected_dacl(rw.as_handle(), &sd).unwrap();
+        };
+
         let priv_dir = root.path().join("priv");
         let id1 = sid_of(&create_private_dir(&priv_dir).unwrap());
         assert_eq!(sid_of(&create_private_dir(&priv_dir).unwrap()), id1);
-
-        let (p, l) = open_parent_and_leaf_no_follow(&priv_dir).unwrap();
-        let acc = wfs::WRITE_DAC | READ_CONTROL | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
-        let rw =
-            open_child_no_follow(&p, &l, acc, SHARE_ALL, FILE_OPEN, FILE_DIRECTORY_FILE).unwrap();
-        let wide =
-            OwnerOnlySd::from_sddl(&mk(&format!("P(A;OICI;FA;;;{us})(A;IOOI;FR;;;WD)"))).unwrap();
-        apply_protected_dacl(rw.as_handle(), &wide).unwrap();
-        drop(rw);
-        assert!(open_existing_private_dir(&priv_dir).is_err());
+        set_dacl(&priv_dir, &format!("P{fa_dir}(A;OICI;FR;;;WD)"));
         assert!(open_existing_private_dir(&priv_dir).is_err());
 
         let tightened = create_private_dir(&priv_dir).unwrap();
@@ -450,6 +520,24 @@ mod tests {
         verify_private_handle(&tightened, true, true).unwrap();
         drop(tightened);
         open_existing_private_dir(&priv_dir).unwrap();
+
+        for (tag, extra) in [("wdac", "(A;OICI;WD;;;WD)"), ("gall", "(A;OICI;GA;;;WD)")] {
+            let unsafe_dir = root.path().join(format!("unsafe-{tag}"));
+            let _ = create_private_dir(&unsafe_dir).unwrap();
+            set_dacl(&unsafe_dir, &format!("P{fa_dir}{extra}"));
+            let err = create_private_dir(&unsafe_dir).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::PermissionDenied, "{tag}");
+            assert!(open_existing_private_dir(&unsafe_dir).is_err(), "{tag}");
+            let check = open_dir_walk_no_follow(&unsafe_dir).unwrap();
+            let (_, _, dacl, _g) = query_security(&check).unwrap();
+            assert_eq!(
+                verify_safe_to_tighten(dacl, user.psid())
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::PermissionDenied,
+                "{tag} DACL must remain unmutated"
+            );
+        }
     }
 
     #[test]

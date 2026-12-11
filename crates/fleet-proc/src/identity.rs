@@ -787,33 +787,62 @@ mod imp {
         Some(entries)
     }
 
-    pub(super) fn verify_parent(
+    pub(super) fn verify_parent_step(
         pid: u32,
         ppid: u32,
         child_start: u64,
         expected_parent_start: Option<u64>,
-    ) -> Option<u32> {
+    ) -> Result<u32, super::ParentChainStop> {
+        use super::ParentChainStop::{Incomplete, ParentGone, Root};
+        if start_time(pid) != Some(child_start) {
+            return Err(Incomplete);
+        }
         if ppid == 0 || ppid == pid {
-            return None;
+            return Err(Root);
         }
-        let parent_start = start_time(ppid)?;
-        if let Some(expected) = expected_parent_start
-            && parent_start != expected
+        let handle = match open_process(ppid, PROCESS_QUERY_LIMITED_INFORMATION) {
+            Ok(h) => h,
+            Err(ERROR_ACCESS_DENIED) => {
+                return Err(if start_time(pid) == Some(child_start) {
+                    Root
+                } else {
+                    Incomplete
+                });
+            }
+            Err(ERROR_INVALID_PARAMETER) => {
+                return Err(ParentGone {
+                    oldest_start: child_start,
+                });
+            }
+            Err(_) => return Err(Incomplete),
+        };
+        let Ok(parent_start) = crate::win_job::process_creation_time(handle.as_handle()) else {
+            return Err(Incomplete);
+        };
+        if parent_start > child_start {
+            return Err(ParentGone {
+                oldest_start: child_start,
+            });
+        }
+        // A terminated parent whose kernel handle is still held open (e.g. login
+        // launcher) succeeds `OpenProcess` but is absent from Toolhelp32; check
+        // exit code on the already-open handle without a second PID lookup.
+        let mut exit_code = 0u32;
+        // SAFETY: `handle` was opened with `PROCESS_QUERY_LIMITED_INFORMATION`.
+        if unsafe { GetExitCodeProcess(handle.as_raw_handle().cast(), &raw mut exit_code) } != 0
+            && exit_code != u32::from_ne_bytes(STILL_ACTIVE.to_ne_bytes())
         {
-            return None;
+            return Err(ParentGone {
+                oldest_start: child_start,
+            });
         }
-        // Confirm the live child still matches the captured creation time
-        // (rejecting PID reuse between capture and lookup) and that the parent
-        // started no later than the child (rejecting parent PID reuse).
-        if start_time(pid) != Some(child_start) || parent_start > child_start {
-            return None;
+        if expected_parent_start.is_some_and(|expected| parent_start != expected)
+            || start_time(pid) != Some(child_start)
+            || start_time(ppid) != Some(parent_start)
+        {
+            return Err(Incomplete);
         }
-        // Re-confirm the parent creation time did not change across the child
-        // check.
-        if start_time(ppid) != Some(parent_start) {
-            return None;
-        }
-        Some(ppid)
+        Ok(ppid)
     }
 
     pub(super) fn parent_pid(pid: u32) -> Option<u32> {
@@ -843,16 +872,37 @@ mod imp {
             // SAFETY: `snap` and `entry` remain valid for the iteration.
             ok = unsafe { Process32NextW(snap.as_raw_handle().cast(), &raw mut entry) };
         }
-        verify_parent(pid, found_ppid?, child_start, None)
+        verify_parent_step(pid, found_ppid?, child_start, None).ok()
     }
 }
 
+/// How a [`ProcessSnapshot::parent_chain_with_status`] walk terminated.
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParentChainStop {
+    /// Reached a verified kernel root or higher-privileged/other-user ancestor.
+    Root,
+    /// Reached a verified ancestor whose parent exited or had its PID reused.
+    ParentGone {
+        /// Win32 creation `FILETIME` of the oldest verified ancestor reached.
+        oldest_start: u64,
+    },
+    /// Stopped early due to missing snapshot entry, identity mismatch, cycle,
+    /// or reaching `max_depth`.
+    Incomplete,
+}
+
+/// Result of walking a process's verified ancestors in a [`ProcessSnapshot`].
+#[cfg(windows)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParentChain {
+    /// Verified ancestor PIDs starting from the immediate parent.
+    pub chain: Vec<u32>,
+    /// Why the walk terminated.
+    pub stop: ParentChainStop,
+}
+
 /// Reusable single-snapshot Windows process table for ancestor walks.
-///
-/// Capturing one `CreateToolhelp32Snapshot` along with each process's creation
-/// time avoids taking a new OS-wide snapshot on every hop while verifying both
-/// the captured child incarnation and
-/// `creation_time(parent) <= creation_time(child)` on each hop.
 #[cfg(windows)]
 #[derive(Debug)]
 pub struct ProcessSnapshot {
@@ -877,34 +927,60 @@ impl ProcessSnapshot {
             .flatten()
     }
 
-    /// Returns the verified parent PID of `pid` from this snapshot, requiring
-    /// the live child's creation time to match the captured snapshot and
-    /// enforcing `creation_time(parent) <= creation_time(child)` to prevent
-    /// Windows PID reuse misattribution.
+    /// Returns the verified parent PID of `pid` from this snapshot.
     #[must_use]
     pub fn parent_pid(&self, pid: u32) -> Option<u32> {
         let entry = self.entries.get(&pid)?;
         let expected_parent_start = self.entries.get(&entry.ppid).map(|p| p.child_start);
-        imp::verify_parent(pid, entry.ppid, entry.child_start, expected_parent_start)
+        imp::verify_parent_step(pid, entry.ppid, entry.child_start, expected_parent_start).ok()
+    }
+
+    /// Walks up to `max_depth` verified ancestors of `pid` using this single
+    /// snapshot, reporting whether the walk reached a verified stop condition.
+    #[must_use]
+    pub fn parent_chain_with_status(&self, pid: u32, max_depth: usize) -> ParentChain {
+        let mut chain = Vec::new();
+        let mut current = pid;
+        for _ in 0..max_depth {
+            let Some(entry) = self.entries.get(&current) else {
+                return ParentChain {
+                    chain,
+                    stop: ParentChainStop::Incomplete,
+                };
+            };
+            let expected = self.entries.get(&entry.ppid).map(|p| p.child_start);
+            match imp::verify_parent_step(current, entry.ppid, entry.child_start, expected) {
+                Ok(parent) if parent != pid && !chain.contains(&parent) => {
+                    chain.push(parent);
+                    if self.entries.contains_key(&parent) {
+                        current = parent;
+                    } else {
+                        return ParentChain {
+                            chain,
+                            stop: ParentChainStop::Incomplete,
+                        };
+                    }
+                }
+                Ok(_) => {
+                    return ParentChain {
+                        chain,
+                        stop: ParentChainStop::Incomplete,
+                    };
+                }
+                Err(stop) => return ParentChain { chain, stop },
+            }
+        }
+        ParentChain {
+            chain,
+            stop: ParentChainStop::Incomplete,
+        }
     }
 
     /// Walks up to `max_depth` verified ancestors of `pid` using this single
     /// snapshot, stopping on an unverified hop or cycle.
     #[must_use]
     pub fn parent_chain(&self, pid: u32, max_depth: usize) -> Vec<u32> {
-        let mut chain = Vec::new();
-        let mut current = pid;
-        for _ in 0..max_depth {
-            let Some(parent) = self.parent_pid(current) else {
-                break;
-            };
-            if parent == pid || chain.contains(&parent) {
-                break;
-            }
-            chain.push(parent);
-            current = parent;
-        }
-        chain
+        self.parent_chain_with_status(pid, max_depth).chain
     }
 }
 
