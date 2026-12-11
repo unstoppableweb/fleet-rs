@@ -194,6 +194,7 @@ pub(crate) enum Cmd {
     Compact {
         check: CheckedPrompt,
         prompt: Vec<acp::ContentBlock>,
+        deadline: oneshot::Receiver<Instant>,
     },
     Interrupted {
         first_sequence: u64,
@@ -1021,6 +1022,7 @@ struct PendingPrompt {
     cancel: Option<LaunchCancellation>,
     held: Option<HeldSettings>,
     deadline: Instant,
+    compact_deadline: Option<oneshot::Sender<Instant>>,
     start: Cmd,
     permit: mpsc::OwnedPermit<Inbound>,
     refused: Arc<Refused>,
@@ -1111,6 +1113,7 @@ impl CheckedPrompt {
                             return Err(HarnessError::Timeout("harness did not answer in time"));
                         }
                         enqueue()?;
+                        let accepted = pending.compact_deadline.as_ref().map(|_| Instant::now());
                         turns.activate(key.turn, pending.compacting);
                         *generation = Some(key.turn);
                         if let Cmd::StartTurn { attribution, .. } = &pending.start {
@@ -1120,6 +1123,9 @@ impl CheckedPrompt {
                         shared.resume_forms();
                         published.send_replace(true);
                         pending.permit.send(Inbound::Cmd(pending.start));
+                        if let Some((reply, accepted)) = pending.compact_deadline.zip(accepted) {
+                            let _ = reply.send(accepted + shared.tuning.compact_timeout);
+                        }
                         Ok(())
                     })
                 })
@@ -5328,10 +5334,12 @@ impl AcpSession {
             self.preflight_turn(&input)?;
         }
         let (prompt, echo) = self.prepare_prompt(&input).await?;
-        let compact = if compacting {
-            Some(reserve_dispatch(&self.tx).await?)
+        let (compact_deadline, compact) = if compacting {
+            let permit = reserve_dispatch(&self.tx).await?;
+            let (deadline, accepted) = oneshot::channel();
+            (Some(deadline), Some((permit, accepted)))
         } else {
-            None
+            (None, None)
         };
         let permit = reserve_dispatch(&self.tx).await?;
         // The confirmation's budget starts once the queue has room.
@@ -5392,6 +5400,7 @@ impl AcpSession {
                 cancel: cancel.cloned(),
                 held: input.meta.held_settings().cloned(),
                 deadline,
+                compact_deadline,
                 start,
                 permit,
                 refused: Arc::clone(&self.refused),
@@ -5402,11 +5411,12 @@ impl AcpSession {
             };
             shared.turn_reserved.store(true, Ordering::Release);
             turns.prompt = Some((pending, receipt));
-            if let Some(permit) = compact {
+            if let Some((permit, deadline)) = compact {
                 drop(work);
                 permit.send(Inbound::Cmd(Cmd::Compact {
                     check: check.clone(),
                     prompt,
+                    deadline,
                 }));
             } else if let Err(error) = shared.register_prompt(check.clone(), prompt) {
                 let busy = matches!(&error, HarnessError::NotDispatched(cause) if matches!(**cause, HarnessError::Busy));
@@ -6294,6 +6304,11 @@ impl Actor {
         };
         let refused = Arc::clone(&self.refused);
         let shared = Arc::clone(&self.shared);
+        let urgent_ready = || async {
+            if shared.urgent.lock().is_empty() {
+                shared.urgent_ready.notified().await;
+            }
+        };
         while matches!(flow, Flow::Continue) {
             let deadline = self.cancel_deadline;
             let idle_flush = self.idle_flush;
@@ -6304,7 +6319,11 @@ impl Actor {
                     self.then_flush().await
                 }
                 // Refusals and model fault reports never wait behind the inbox.
-                () = shared.urgent_ready.notified() => Self::drain_urgent(&self.sink, &shared.urgent).await,
+                () = urgent_ready(), if self.compact_deadline.is_none() => Self::drain_urgent(&self.sink, &shared.urgent).await,
+                flow = async {
+                    urgent_ready().await;
+                    Self::drain_urgent(&self.sink, &shared.urgent).await
+                }, if self.compact_deadline.is_some() => flow,
                 () = sleep_until_opt(self.compact_deadline) => {
                     let flow = self.settle_compaction_deadline(rx).await;
                     if self.flush().await { flow } else { Flow::SinkGone }
@@ -6753,8 +6772,13 @@ impl Actor {
                 self.on_steer(first_sequence, prompt, content, echo, epoch.as_ref(), reply);
                 self.then_flush().await
             }
-            Cmd::Compact { check, prompt } => {
+            Cmd::Compact {
+                check,
+                prompt,
+                deadline,
+            } => {
                 self.compact(check, prompt);
+                self.compact_deadline = deadline.await.ok();
                 Flow::Continue
             }
             Cmd::Interrupted {
@@ -7029,11 +7053,8 @@ impl Actor {
             .lock()
             .active
             .as_ref()
-            .map(|active| (active.first_sequence, active.compacting));
-        if let Some((first, compacting)) = first {
-            if compacting {
-                self.compact_deadline = Some(Instant::now() + self.tuning.compact_timeout);
-            }
+            .map(|active| active.first_sequence);
+        if let Some(first) = first {
             self.await_response(first, content.0);
         }
         self.record_prompt(turn, content);

@@ -1731,7 +1731,23 @@ async fn permission_during_compaction_does_not_treat_deferred_flush_as_shown() {
                 "availableCommands":[{"name":"compact", "description":"Compact"}]}
         }}));
         assert!(matches!(peer.event().await, HarnessEvent::Commands(_)));
+        let (committed, deadline) = oneshot::channel();
+        let compact = Inbound::Cmd(Cmd::Compact {
+            check: CheckedPrompt {
+                shared: Arc::new(|| None),
+                key: PromptKey {
+                    route: 0,
+                    turn: 0,
+                    sequence: 0,
+                },
+            },
+            prompt: Vec::new(),
+            deadline,
+        });
+        peer.session.tx.send(compact).await.unwrap();
+        let reply_by = Instant::now() + peer.session.shared.tuning.compact_timeout;
         peer.queue_turn(true).await;
+        committed.send(reply_by).unwrap();
         assert!(matches!(
             peer.event().await,
             HarnessEvent::Event(EventKind::TurnStarted { .. })

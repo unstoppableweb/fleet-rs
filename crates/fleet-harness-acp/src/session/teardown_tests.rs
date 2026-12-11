@@ -551,6 +551,47 @@ async fn abandoned_compact_before_enqueue_leaves_next_compact_available() {
     assert_eq!(peer.drain(&session).await.len(), 1);
 }
 
+#[tokio::test(start_paused = true)]
+async fn compact_timeout_cancels_while_event_sink_is_full() {
+    let (session, _events, mut peer) = compact_fixture().await;
+    let (writer, enqueue) = hold_prompt(&session, false);
+    let mut compact = Box::pin(session.compact(TurnId::new(), None));
+    assert!(futures::poll!(&mut compact).is_pending());
+    tokio::time::timeout(STALL, writer).await.unwrap().unwrap();
+    let shared = &session.shared;
+    assert!(shared.sink.try_send(HarnessEvent::Event(notice_event(
+        Severity::Info,
+        "test_sink_full",
+        "Test occupied the sink",
+    ))));
+    assert!(
+        session
+            .tx
+            .try_send(Inbound::Update(
+                json!({"sessionUpdate":"available_commands_update",
+                "availableCommands":[{"name":"compact","description":"Compact"}]})
+            ))
+            .is_ok()
+    );
+    enqueue.send(()).unwrap();
+    compact.await.unwrap();
+    let prompt = peer.recv().await;
+    assert_eq!(prompt["method"], "session/prompt");
+    assert_eq!(prompt["params"]["prompt"][0]["text"], "/compact");
+
+    tokio::time::advance(STALL).await;
+    let line = tokio::time::timeout(STALL / 4, peer.input.next_line())
+        .await
+        .expect("missing session/cancel while the event sink is full")
+        .unwrap()
+        .unwrap();
+    let cancel: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(cancel["method"], "session/cancel");
+    assert_eq!(cancel["params"]["sessionId"], "synthetic-session");
+    assert!(shared.turns.lock().active.is_none());
+    assert!(!shared.turn_reserved.load(Ordering::Acquire));
+}
+
 async fn prompt_events(events: &mut EventStream, turn: TurnId, echo: ItemId) {
     let mut started = false;
     let mut settled = false;
