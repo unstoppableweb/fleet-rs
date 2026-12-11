@@ -842,9 +842,14 @@ async fn silent_agy_run_command_fails_turn_and_retires_route() {
                 tokio::time::advance(limit / 2).await;
                 tool("working").await;
                 assert!(matches!(events.recv().await, Some(HarnessEvent::Event(EventKind::ItemUpserted { .. }))));
+            } else if name == "run_command" {
+                tokio::time::advance(Duration::from_mins(59)).await;
+                conn.router.route_update("synthetic-session", json!({"sessionUpdate":"available_commands_update","availableCommands":[]})).await;
+                assert!(matches!(events.recv().await, Some(HarnessEvent::Commands(_))));
+                tokio::time::advance(Duration::from_secs(60)).await;
             }
-            tokio::time::advance(if progress { limit / 2 } else { limit }).await;
             if progress || name != "run_command" {
+                tokio::time::advance(if progress { limit / 2 } else { limit }).await;
                 assert!(tokio::time::timeout(STALL, events.recv()).await.is_err());
                 assert!(!conn.is_draining());
                 return Ok(agent);

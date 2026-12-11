@@ -6105,10 +6105,10 @@ impl Actor {
                 },
                 msg = rx.recv() => match msg {
                     Some(msg) => {
-                        progress = matches!(msg, Inbound::Update(_) | Inbound::Permission(..)
+                        progress = matches!(msg, Inbound::Permission(..)
                             | Inbound::PermissionRefused(_) | Inbound::Form(..) | Inbound::PromptDone { .. }
                             | Inbound::Cmd(Cmd::StartTurn { .. } | Cmd::Steer { .. } | Cmd::Respond { .. }));
-                        self.on_inbound(msg).await
+                        self.on_inbound(msg, &mut progress).await
                     }
                     None => Flow::Detached,
                 },
@@ -6308,7 +6308,7 @@ impl Actor {
         let mut flow = Flow::Continue;
         for _ in 0..rx.len() {
             let Ok(msg) = rx.try_recv() else { break };
-            flow = self.on_inbound(msg).await;
+            flow = self.on_inbound(msg, &mut false).await;
             if self.compact_deadline.is_none() || !matches!(flow, Flow::Continue) {
                 break;
             }
@@ -6409,10 +6409,15 @@ impl Actor {
         }
     }
 
-    fn on_update(&mut self, raw: &serde_json::Value) {
+    fn on_update(&mut self, raw: &serde_json::Value, progress: &mut bool) {
         match SessionUpdate::deserialize(raw) {
             Ok(update) => {
                 match &update {
+                    SessionUpdate::AgentMessageChunk(_)
+                    | SessionUpdate::AgentThoughtChunk(_)
+                    | SessionUpdate::ToolCall(_)
+                    | SessionUpdate::ToolCallUpdate(_)
+                    | SessionUpdate::Plan(_) => *progress = true,
                     SessionUpdate::AvailableCommandsUpdate(u) => {
                         self.record_commands(u);
                     }
@@ -6477,10 +6482,10 @@ impl Actor {
         self.pending_commands = Some(commands_report(update));
     }
 
-    async fn on_inbound(&mut self, msg: Inbound) -> Flow {
+    async fn on_inbound(&mut self, msg: Inbound, progress: &mut bool) -> Flow {
         match msg {
             Inbound::Update(raw) => {
-                self.on_update(&raw);
+                self.on_update(&raw, progress);
                 self.arm_idle_flush();
                 self.then_flush().await
             }
@@ -7890,13 +7895,13 @@ impl Actor {
                         answer, withdrawal, ..
                     }) => answer.settle_withdrawn(&withdrawal),
                     _ if !process => {}
-                    Inbound::Update(raw) => self.on_update(&raw),
+                    Inbound::Update(raw) => self.on_update(&raw, &mut false),
                     Inbound::ReplayTruncated(dropped) => self.record_replay_truncated(dropped),
                     Inbound::PermissionRefused(refusal) => {
                         self.account_refusal(refusal);
                     }
                     msg @ Inbound::PromptDone { .. } => {
-                        let _ = self.on_inbound(msg).await;
+                        let _ = self.on_inbound(msg, &mut false).await;
                     }
                     Inbound::Cmd(cmd) => match cmd {
                         #[cfg(test)]
