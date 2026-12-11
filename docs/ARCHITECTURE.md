@@ -6667,6 +6667,10 @@ deciding whether to send `/compact`. Ordinary prompts and steers cannot send
 this command. The actor refuses compaction while an earlier prompt remains
 outstanding. The native reference carries unsettled state across reattach.
 A prompt settles on its own reply or confirmed exit of its agent process.
+A daemon response with `queued: true` does not confirm ACP acceptance.
+Fleet registers the `/compact` prompt before it reports ACP acceptance.
+It reports acceptance only after the writer queue accepts the prompt.
+Writer acceptance does not mean that compaction is complete.
 For agents with either switch, the turn's permission policy applies only
 when exactly one outstanding prompt belongs to the active, uncancelled
 ordinary turn. The actor orders permission responses with prompt replies.

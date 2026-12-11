@@ -182,9 +182,13 @@ impl Peer {
     }
 
     async fn queue_start(&mut self) {
+        self.queue_turn(false).await;
+    }
+
+    async fn queue_turn(&mut self, compacting: bool) {
         let permit = self.session.tx.reserve().await.unwrap();
         let shared = &self.session.shared;
-        self.sequence = shared.turns.lock().begin(false);
+        self.sequence = shared.turns.lock().begin(compacting);
         self.session.refused.start_turn(self.sequence, || {
             permit.send(Inbound::Cmd(Cmd::StartTurn {
                 turn: TurnId::new(),
@@ -1727,20 +1731,23 @@ async fn permission_during_compaction_does_not_treat_deferred_flush_as_shown() {
                 "availableCommands":[{"name":"compact", "description":"Compact"}]}
         }}));
         assert!(matches!(peer.event().await, HarnessEvent::Commands(_)));
-        let (reply, accepted) = oneshot::channel();
-        peer.session
-            .tx
-            .try_send(Inbound::Cmd(Cmd::Compact {
-                turn: TurnId::new(),
-                epoch: None,
-                reply,
-            }))
-            .unwrap();
-        tokio::time::timeout(WAIT, accepted)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
+        let (committed, deadline) = oneshot::channel();
+        let compact = Inbound::Cmd(Cmd::Compact {
+            check: CheckedPrompt {
+                shared: Arc::new(|| None),
+                key: PromptKey {
+                    route: 0,
+                    turn: 0,
+                    sequence: 0,
+                },
+            },
+            prompt: Vec::new(),
+            deadline,
+        });
+        peer.session.tx.send(compact).await.unwrap();
+        let reply_by = Instant::now() + peer.session.shared.tuning.compact_timeout;
+        peer.queue_turn(true).await;
+        committed.send(reply_by).unwrap();
         assert!(matches!(
             peer.event().await,
             HarnessEvent::Event(EventKind::TurnStarted { .. })

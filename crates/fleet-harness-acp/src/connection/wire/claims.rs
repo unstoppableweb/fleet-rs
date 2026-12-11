@@ -765,6 +765,7 @@ impl Claims {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn open_route(&self, session: &str, token: u64) {
         if let Some(route) = self
             .live

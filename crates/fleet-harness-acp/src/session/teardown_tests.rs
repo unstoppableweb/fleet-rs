@@ -489,6 +489,109 @@ fn hold_prompt(
     (wait, release)
 }
 
+async fn compact_fixture() -> (Arc<AcpSession>, EventStream, PromptPeer) {
+    let mut agent = AcpAgentConfig::new("synthetic-agent", "unused");
+    agent.compact_by_command = true;
+    let mut conn = Connection::in_memory_with_config(STALL, agent);
+    Arc::get_mut(&mut conn).unwrap().prompts = crate::guard::ProcessPrompts::new(true);
+    let (conn, peer) = connect_prompt_peer(conn).await;
+    let up = conn.wait_ready().await.unwrap();
+    let (session, mut events) = attach(up.cx.clone(), Arc::clone(&conn), false);
+    session.shared.ready.store(true, Ordering::Release);
+    conn.router
+        .route_update(
+            "synthetic-session",
+            json!({"sessionUpdate":"available_commands_update",
+                "availableCommands":[{"name":"compact","description":"Compact"}]}),
+        )
+        .await;
+    assert!(matches!(
+        events.recv().await,
+        Some(HarnessEvent::Commands(_))
+    ));
+    (session, events, peer)
+}
+
+#[tokio::test(start_paused = true)]
+async fn compact_ack_follows_prompt_registration_and_enqueue() {
+    let (session, _events, mut peer) = compact_fixture().await;
+    let (admission, admit) = hold_prompt(&session, true);
+    let (writer, enqueue) = hold_prompt(&session, false);
+    let mut compact = Box::pin(session.compact(TurnId::new(), None));
+    assert!(futures::poll!(&mut compact).is_pending());
+    tokio::time::timeout(STALL, admission)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(futures::poll!(&mut compact).is_pending());
+    admit.send(()).unwrap();
+    tokio::time::timeout(STALL, writer).await.unwrap().unwrap();
+    assert!(futures::poll!(&mut compact).is_pending());
+    let shared = &session.shared;
+    assert!(shared.conn.prompts.pending(&shared.acp_id.0));
+    enqueue.send(()).unwrap();
+    compact.await.unwrap();
+    assert_eq!(peer.drain(&session).await.len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn abandoned_compact_before_enqueue_leaves_next_compact_available() {
+    let (session, _events, mut peer) = compact_fixture().await;
+    let (writer, enqueue) = hold_prompt(&session, false);
+    let mut compact = Box::pin(session.compact(TurnId::new(), None));
+    assert!(futures::poll!(&mut compact).is_pending());
+    tokio::time::timeout(STALL, writer).await.unwrap().unwrap();
+    let shared = &session.shared;
+    assert!(shared.conn.prompts.pending(&shared.acp_id.0));
+    drop(compact);
+    enqueue.send(()).unwrap();
+    assert_eq!(peer.drain(&session).await.len(), 0);
+    assert!(!shared.conn.prompts.pending(&shared.acp_id.0));
+    session.compact(TurnId::new(), None).await.unwrap();
+    assert_eq!(peer.drain(&session).await.len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn compact_timeout_cancels_while_event_sink_is_full() {
+    let (session, _events, mut peer) = compact_fixture().await;
+    let (writer, enqueue) = hold_prompt(&session, false);
+    let mut compact = Box::pin(session.compact(TurnId::new(), None));
+    assert!(futures::poll!(&mut compact).is_pending());
+    tokio::time::timeout(STALL, writer).await.unwrap().unwrap();
+    let shared = &session.shared;
+    assert!(shared.sink.try_send(HarnessEvent::Event(notice_event(
+        Severity::Info,
+        "test_sink_full",
+        "Test occupied the sink",
+    ))));
+    assert!(
+        session
+            .tx
+            .try_send(Inbound::Update(
+                json!({"sessionUpdate":"available_commands_update",
+                "availableCommands":[{"name":"compact","description":"Compact"}]})
+            ))
+            .is_ok()
+    );
+    enqueue.send(()).unwrap();
+    compact.await.unwrap();
+    let prompt = peer.recv().await;
+    assert_eq!(prompt["method"], "session/prompt");
+    assert_eq!(prompt["params"]["prompt"][0]["text"], "/compact");
+
+    tokio::time::advance(STALL).await;
+    let line = tokio::time::timeout(STALL / 4, peer.input.next_line())
+        .await
+        .expect("missing session/cancel while the event sink is full")
+        .unwrap()
+        .unwrap();
+    let cancel: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(cancel["method"], "session/cancel");
+    assert_eq!(cancel["params"]["sessionId"], "synthetic-session");
+    assert!(shared.turns.lock().active.is_none());
+    assert!(!shared.turn_reserved.load(Ordering::Acquire));
+}
+
 async fn prompt_events(events: &mut EventStream, turn: TurnId, echo: ItemId) {
     let mut started = false;
     let mut settled = false;
@@ -1008,17 +1111,12 @@ async fn rejected_compaction_releases_the_idle_route_before_waking_the_caller() 
             called: tokio::sync::Notify::new(),
         });
         let waker = Waker::from(Arc::clone(&at_wake));
-        let (reply, mut decision) = oneshot::channel();
-        assert!(std::pin::Pin::new(&mut decision)
+        let mut decision = Box::pin(session.compact(TurnId::new(), None));
+        assert!(decision.as_mut()
             .poll(&mut Context::from_waker(&waker))
             .is_pending());
-        session.tx.try_send(Inbound::Cmd(Cmd::Compact {
-            turn: TurnId::new(),
-            epoch: None,
-            reply,
-        })).unwrap();
         tokio::time::timeout(STALL, at_wake.called.notified()).await.unwrap();
-        let decision = decision.try_recv().unwrap();
+        let decision = decision.await;
         conn.prompts.exited();
         assert!(matches!(decision, Err(HarnessError::Unavailable(message)) if message.contains("cancelled prompts")));
         assert!(at_wake.eligible.load(Ordering::Acquire));

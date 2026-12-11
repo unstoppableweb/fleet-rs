@@ -366,6 +366,7 @@ impl Refused {
         run(&mut self.state.lock().prompt_generation)
     }
 
+    #[cfg(test)]
     pub(crate) fn start_turn(&self, generation: u64, queue_start: impl FnOnce()) {
         let mut state = self.state.lock();
         state.prompt_generation = Some(generation);
