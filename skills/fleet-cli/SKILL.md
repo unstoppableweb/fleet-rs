@@ -182,6 +182,17 @@ project   a repository fleet knows (it keeps its own bare mirror)
 - Modes (`--mode`): `ask` (default), `accept-edits`, `plan`, `full-access`. fleet
   never raises a session above the mode it was created with.
 
+## Run a Fleet tool
+
+Use `fleet run tool <tool-name> [<arguments>]` from a live local session with Fleet tools.
+Pass one JSON object, or pass `-` to read the object from stdin.
+If you omit the arguments, Fleet uses `{}`.
+The read tools are `fleet_sessions`, `fleet_delegates`, `fleet_delegate_output`,
+`fleet_session_usage`, and `fleet_get_base_branch`.
+Fleet refuses all other tools. It does not start the daemon or fall back to MCP.
+Fleet prints a successful result as JSON to stdout. With `--json`, Fleet also prints tool error results as JSON to stdout.
+Fleet returns exit `0` on success, `1` on failure, and `2` for invalid CLI syntax.
+
 ## Tracked worktree base
 
 `fleet wt base <wt>` reads `{worktree, base_branch, effective_base}` (`--json`):
