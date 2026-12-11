@@ -518,8 +518,7 @@ impl FileConfig {
     pub(crate) fn parse(text: &str, origin: &Path) -> anyhow::Result<Self> {
         let config: Self =
             toml::from_str(text).with_context(|| format!("invalid config {}", origin.display()))?;
-        let ri = config.ri.binary.as_deref();
-        if ri.is_some_and(Path::is_relative) {
+        if config.ri.binary.as_deref().is_some_and(Path::is_relative) {
             bail!("[ri] binary must be an absolute path");
         }
         Ok(config)
@@ -744,7 +743,11 @@ fn build_acp(
         });
     }
     if let Some(binary) = ri.as_ref().filter(|_| !custom_ids.contains("ri")) {
-        agents.push(AcpAgentConfig::ri(binary, home));
+        let mut agent = AcpAgentConfig::ri(binary, home);
+        if binary.is_absolute() && !is_executable(binary) {
+            agent.unavailable_reason = Some("Set [ri].binary to an executable file".into());
+        }
+        agents.push(agent);
     }
     for custom in &section.custom {
         let mut agent = AcpAgentConfig::new(custom.id.as_str(), &custom.command)

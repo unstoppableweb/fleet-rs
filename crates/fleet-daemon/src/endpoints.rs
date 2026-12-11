@@ -3060,11 +3060,17 @@ fn check_suits(profile: &EndpointProfile, harness: &HarnessRef) -> ServiceResult
             "Antigravity endpoints require gateway routing",
         ));
     }
+    let ri = harness.kind == HarnessKind::Acp && harness.agent.as_deref() == Some("ri");
     match wanted_apis(harness) {
         Some(apis) if !apis.contains(&profile.api) => Err(ServiceError::invalid(format!(
             "endpoint `{}` speaks {:?}, which {:?} sessions cannot use",
             profile.name, profile.api, harness.kind
         ))),
+        _ if ri && profile.via == EndpointVia::Direct && !profile.headers.is_empty() => {
+            Err(ServiceError::invalid(
+                "ri requires a gateway route for OpenAI Chat endpoints with static headers.",
+            ))
+        }
         _ => Ok(()),
     }
 }

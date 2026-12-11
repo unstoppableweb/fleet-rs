@@ -187,6 +187,13 @@ project   a repository fleet knows (it keeps its own bare mirror)
   the mode explicitly, use `--mode full-access`. For routed sessions, select an
   OpenAI Chat endpoint. ri requires a gateway route for OpenAI Chat endpoints
   with static headers.
+
+  Setting `[ri].binary` adds ri to the configured ACP agents. If a request
+  omits its agent, Fleet uses a valid `[acp].default_agent`. Without a valid
+  explicit default, Fleet uses the sole configured agent, excluding the
+  automatically registered Antigravity preset. When adding ri creates multiple
+  choices, name the agent in the request or set `[acp].default_agent` to keep
+  your previous default.
 - Modes (`--mode`): `ask` (default), `accept-edits`, `plan`, `full-access`. fleet
   never raises a session above the mode it was created with.
 
