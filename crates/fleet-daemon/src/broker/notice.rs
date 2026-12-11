@@ -307,7 +307,11 @@ impl Inner {
         }
         if mail {
             let inner = Arc::clone(self);
-            tokio::spawn(async move { inner.deliver_mail(session).await });
+            tokio::spawn(async move {
+                if inner.deliver_mail(session).await {
+                    inner.deliver_mail(session).await;
+                }
+            });
         }
     }
 
@@ -1489,10 +1493,10 @@ impl Inner {
 
     // ---- agent mail ------------------------------------------------------------
 
-    /// Starts the next queued message for `session`, if it is idle.
-    pub(super) async fn deliver_mail(self: &Arc<Self>, session: SessionId) {
+    /// Attempts delivery for an idle recipient. Returns `true` if it restores the message.
+    async fn deliver_mail(self: &Arc<Self>, session: SessionId) -> bool {
         if !self.sessions.accepts_idle_mail(session) {
-            return;
+            return false;
         }
         let mail = {
             let mut st = self.state.lock();
@@ -1500,7 +1504,7 @@ impl Inner {
             self.interest_changed(&st, session);
             mail
         };
-        let Some(mail) = mail else { return };
+        let Some(mail) = mail else { return false };
         let guard = mail
             .authority
             .clone()
@@ -1517,11 +1521,12 @@ impl Inner {
             .await
             .map(|_| ());
         if let Err(e) = sent {
-            if matches!(classify(&e), Delivery::Later | Delivery::Retry) {
-                // Not its turn yet: put it back at the front.
+            if e.not_sent && matches!(classify(&e), Delivery::Later | Delivery::Retry) {
+                // Restore the unsent message at the front of the queue.
                 let mut st = self.state.lock();
                 st.restore_mail(session, vec![mail]);
                 self.interest_changed(&st, session);
+                return true;
             } else if e.code == ErrorCode::Unauthorized {
                 // Refused at delivery (its sender's reach, rechecked until no
                 // floor was lowered meanwhile): dropped, and said so, never
@@ -1531,6 +1536,7 @@ impl Inner {
                 self.after_idle(session);
             }
         }
+        false
     }
 }
 

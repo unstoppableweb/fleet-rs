@@ -10132,6 +10132,77 @@ async fn cutover_delegate_message_does_not_use_planned_authority_after_a_read_er
 }
 
 #[tokio::test]
+async fn restored_peer_mail_gets_one_idle_recheck() {
+    use super::state::{Caps, Mail};
+
+    tokio::time::timeout(WAIT, async {
+        let rig = Rig::new().await;
+        let (submissions, mut observed) = tokio::sync::mpsc::unbounded_channel();
+        *rig.probe.dispatch.lock() = Some(submissions);
+        let sender = rig.root().await;
+        let recipient = rig.root_with("fake:dispatch_gate=1").await;
+        rig.wait_state(recipient, &SessionState::Idle).await;
+        let inner = rig.inner();
+        let text = "restore this peer message";
+        inner
+            .state
+            .lock()
+            .push_mail(
+                recipient,
+                Mail {
+                    from: sender,
+                    text: text.into(),
+                    authority: None,
+                },
+                Caps::of(&inner.limits()),
+            )
+            .unwrap();
+
+        inner.after_idle(recipient);
+        let first = observed.recv().await.unwrap();
+        first.reply.send(Err(HarnessError::Busy)).unwrap();
+        let Ok(Some(retry)) = tokio::time::timeout(Duration::from_secs(2), observed.recv()).await
+        else {
+            assert_eq!(rig.state(recipient).await, SessionState::Idle);
+            assert_eq!(inner.state.lock().mail[&recipient][0].text, text);
+            panic!("mail was restored to an idle recipient with no second dispatch");
+        };
+        assert_ne!(first.turn, retry.turn);
+        assert_eq!(retry.session, recipient);
+        assert!(matches!(
+            retry.input.content.as_slice(),
+            [ContentBlock::Text { text: received }] if received.ends_with(text)
+        ));
+        retry.reply.send(Err(HarnessError::Busy)).unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), observed.recv())
+                .await
+                .is_err(),
+            "a second refusal must not cause a third dispatch"
+        );
+        assert_eq!(rig.state(recipient).await, SessionState::Idle);
+        assert_eq!(inner.state.lock().mail[&recipient][0].text, text);
+
+        inner.after_idle(recipient);
+        let unknown = observed.recv().await.unwrap();
+        unknown
+            .reply
+            .send(Err(HarnessError::Timeout("dispatch")))
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), observed.recv())
+                .await
+                .is_err(),
+            "an ambiguous dispatch must not be retried"
+        );
+        assert!(!inner.state.lock().mail.contains_key(&recipient));
+        rig.kernel.shutdown().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn cutover_peer_recheck_does_not_queue_on_an_unknown_receiver_state() {
     tokio::time::timeout(WAIT, async {
         let rig = Rig::new().await;
