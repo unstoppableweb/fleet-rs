@@ -77,7 +77,9 @@ pub(crate) fn daemon_session(me: u32) -> DaemonSession {
 }
 
 /// On Windows, determines whether `fleetd` runs detached (leading its own
-/// session) or shares a foreground terminal / agent parent tree.
+/// session) or shares a foreground terminal console. Fails closed to
+/// [`DaemonSession::Unknown`] inside agent sessions or when console evidence
+/// is indeterminate or absent for a non-detached daemon.
 #[cfg(windows)]
 pub(crate) fn daemon_session(me: u32) -> DaemonSession {
     let detach = std::env::args_os().skip(1).any(|arg| arg == "--detach");
@@ -88,14 +90,9 @@ pub(crate) fn daemon_session(me: u32) -> DaemonSession {
     .iter()
     .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()));
     let console = super::win_pipe::console_process_ids();
-    resolve_windows_daemon_session(
-        me,
-        detach,
-        in_agent_session,
-        console.as_deref(),
-        || fleet_proc::ProcessSnapshot::capture().map(|snap| snap.parent_chain(me, MAX_WALK)),
-        super::win_pipe::process_image_basename,
-    )
+    resolve_windows_daemon_session(me, detach, in_agent_session, console.as_deref(), || {
+        fleet_proc::ProcessSnapshot::capture().map(|snap| snap.parent_chain(me, MAX_WALK))
+    })
 }
 
 #[cfg(windows)]
@@ -105,43 +102,39 @@ fn resolve_windows_daemon_session(
     in_agent_session: bool,
     console: Option<&[u32]>,
     parent_chain: impl FnOnce() -> Option<Vec<u32>>,
-    image_basename: impl Fn(u32) -> Option<String>,
 ) -> DaemonSession {
     let Some(console) = console else {
         return DaemonSession::Unknown;
     };
+    if in_agent_session {
+        return DaemonSession::Unknown;
+    }
     let shares_console = console.iter().any(|&pid| pid != me);
-    if detach && !in_agent_session && !shares_console {
+    if detach && !shares_console {
         return DaemonSession::Leads(me);
+    }
+    if !shares_console {
+        return DaemonSession::Unknown;
     }
     let Some(chain) = parent_chain() else {
         return DaemonSession::Unknown;
     };
-    resolve_windows_shared_ancestor(&chain, console, image_basename)
+    resolve_windows_shared_ancestor(&chain, console)
         .map_or(DaemonSession::Unknown, DaemonSession::Shares)
 }
 
-/// Selects the shared shell/console ancestor for a non-detached Windows
-/// daemon, skipping the `fleet.exe` foreground launcher wrapper so sibling
-/// processes in the same terminal shell share the shell/console ancestor.
+/// Selects the oldest ancestor in `parent_chain` that belongs to the shared
+/// Windows console; returns `None` when no shared console ancestor is proven.
 #[cfg(windows)]
-fn resolve_windows_shared_ancestor(
-    parent_chain: &[u32],
-    console_pids: &[u32],
-    image_basename: impl Fn(u32) -> Option<String>,
-) -> Option<u32> {
-    if !console_pids.is_empty()
-        && let Some(&oldest_console) = parent_chain
-            .iter()
-            .rev()
-            .find(|pid| console_pids.contains(pid))
-    {
-        return Some(oldest_console);
+fn resolve_windows_shared_ancestor(parent_chain: &[u32], console_pids: &[u32]) -> Option<u32> {
+    if console_pids.is_empty() {
+        return None;
     }
-    if parent_chain.len() >= 2 && image_basename(parent_chain[0]).as_deref() == Some("fleet.exe") {
-        return Some(parent_chain[1]);
-    }
-    parent_chain.first().copied()
+    parent_chain
+        .iter()
+        .rev()
+        .find(|pid| console_pids.contains(pid))
+        .copied()
 }
 
 /// Where the daemon stands among Unix sessions, for [`classify`].
@@ -406,6 +399,20 @@ pub(crate) fn classify_windows_blocking(
 }
 
 #[cfg(windows)]
+fn ancestry_predates_targets(oldest_start: u64, me: u32, sessions: &Sessions) -> bool {
+    let predates = |pid| process_start_time(pid).is_some_and(|start| oldest_start < start);
+    if !predates(me) {
+        return false;
+    }
+    if let DaemonSession::Shares(anc) = sessions.daemon
+        && !predates(anc)
+    {
+        return false;
+    }
+    sessions.shared_before.iter().all(|&anc| predates(anc))
+}
+
+#[cfg(windows)]
 fn classify_with_snapshot(
     peer: Option<u32>,
     me: u32,
@@ -422,9 +429,29 @@ fn classify_with_snapshot(
     let Some(started) = process_start_time(peer) else {
         return PeerClass::Uncertain;
     };
-    // `parent_chain` enforces `creation_time(parent) <= creation_time(child)`
-    // on every hop, stopping cleanly if a parent exited or its PID was reused.
-    let chain = snapshot.parent_chain(peer, MAX_WALK);
+    let walked = snapshot.parent_chain_with_status(peer, MAX_WALK);
+    classify_with_walk(
+        peer,
+        started,
+        me,
+        in_agents_job,
+        &walked,
+        snapshot,
+        sessions,
+    )
+}
+
+#[cfg(windows)]
+fn classify_with_walk(
+    peer: u32,
+    started: u64,
+    me: u32,
+    in_agents_job: bool,
+    walked: &fleet_proc::ParentChain,
+    snapshot: &fleet_proc::ProcessSnapshot,
+    sessions: &Sessions,
+) -> PeerClass {
+    let chain = &walked.chain;
     if let Some(pos) = chain.iter().position(|&pid| pid == me) {
         let root_pid = if pos == 0 { peer } else { chain[pos - 1] };
         let Some(root_start) = process_start_time(root_pid) else {
@@ -451,9 +478,6 @@ fn classify_with_snapshot(
         }
         return PeerClass::Agent { root: None };
     }
-    if chain.len() >= MAX_WALK {
-        return PeerClass::Uncertain;
-    }
     match sessions.daemon {
         DaemonSession::Shares(shared_ancestor)
             if peer == shared_ancestor || chain.contains(&shared_ancestor) =>
@@ -472,6 +496,16 @@ fn classify_with_snapshot(
             .iter()
             .any(|&anc| peer == anc || chain.contains(&anc))
     {
+        return PeerClass::Uncertain;
+    }
+    let walk_complete = match walked.stop {
+        fleet_proc::ParentChainStop::Root => true,
+        fleet_proc::ParentChainStop::Incomplete => false,
+        fleet_proc::ParentChainStop::ParentGone { oldest_start } => {
+            ancestry_predates_targets(oldest_start, me, sessions)
+        }
+    };
+    if !walk_complete {
         return PeerClass::Uncertain;
     }
     // Final PID-reuse guard: confirm `peer` is still the same process.
@@ -877,13 +911,15 @@ mod win_tests {
     use std::time::Duration;
 
     use fleet_proc::{
-        ProcessSnapshot, SpawnSpec, StdioMode, Supervisor, SupervisorConfig, process_start_time,
+        ParentChain, ParentChainStop, ProcessSnapshot, SpawnSpec, StdioMode, Supervisor,
+        SupervisorConfig, process_start_time,
     };
 
     use super::{
         DaemonSession, PeerClass, SHARED_SESSION_FILE, Sessions, classify_windows_blocking,
-        classify_with_snapshot, limit_for_earlier_run, resolve_windows_daemon_session,
-        resolve_windows_shared_ancestor, sessions_at_start, shared_record_stays,
+        classify_with_snapshot, classify_with_walk, limit_for_earlier_run,
+        resolve_windows_daemon_session, resolve_windows_shared_ancestor, sessions_at_start,
+        shared_record_stays,
     };
     use crate::ctx::ProcessIdentity;
     use crate::server::win_pipe::verify_peer_and_job;
@@ -923,30 +959,27 @@ mod win_tests {
 
     #[test]
     fn own_pid_and_missing_pid_and_pure_rules() {
+        let s = detached_sessions();
         assert_eq!(
-            classify_windows_blocking(Some(me()), me(), false, &detached_sessions()),
+            classify_windows_blocking(Some(me()), me(), false, &s),
             PeerClass::InProcess
         );
         assert_eq!(
-            classify_windows_blocking(None, me(), false, &detached_sessions()),
+            classify_windows_blocking(None, me(), false, &s),
             PeerClass::Uncertain
         );
         assert_eq!(
-            classify_windows_blocking(Some(0), me(), false, &detached_sessions()),
+            classify_windows_blocking(Some(0), me(), false, &s),
             PeerClass::Uncertain
         );
-        assert_eq!(
-            limit_for_earlier_run(PeerClass::Outside, true),
-            (PeerClass::Uncertain, true)
-        );
-        assert_eq!(
-            limit_for_earlier_run(PeerClass::SharedSession, true),
-            (PeerClass::Uncertain, true)
-        );
-        assert_eq!(
-            limit_for_earlier_run(PeerClass::Agent { root: None }, true),
-            (PeerClass::Agent { root: None }, false)
-        );
+        for (peer, limited) in [
+            (PeerClass::Outside, true),
+            (PeerClass::SharedSession, true),
+            (PeerClass::Agent { root: None }, false),
+        ] {
+            let want = if limited { PeerClass::Uncertain } else { peer };
+            assert_eq!(limit_for_earlier_run(peer, true), (want, limited));
+        }
         assert!(!shared_record_stays(Some(false), None, None, 7));
         assert!(!shared_record_stays(Some(true), Some(true), Some(7), 7));
         assert!(shared_record_stays(Some(true), Some(false), Some(7), 7));
@@ -954,69 +987,36 @@ mod win_tests {
     }
 
     #[test]
-    fn shared_ancestor_skips_fleet_exe_launcher_wrapper() {
-        // Console case: shell (300) -> fleet.exe (200) -> fleetd.exe.
-        let chain = [200, 300, 400];
-        let console = [100, 200, 300];
-        assert_eq!(
-            resolve_windows_shared_ancestor(&chain, &console, |_| None),
-            Some(300)
-        );
-        // Headless case: agent (300) -> fleet.exe (200) -> fleetd.exe.
-        assert_eq!(
-            resolve_windows_shared_ancestor(&chain, &[], |pid| {
-                (pid == 200).then(|| "fleet.exe".to_owned())
-            }),
-            Some(300)
-        );
-        // Headless direct launch without fleet.exe wrapper: picks direct parent.
-        assert_eq!(
-            resolve_windows_shared_ancestor(&chain, &[], |pid| {
-                (pid == 200).then(|| "pwsh.exe".to_owned())
-            }),
-            Some(200)
-        );
-    }
-
-    #[test]
-    fn daemon_session_fails_closed_on_indeterminate_console_evidence() {
+    fn daemon_session_fails_closed_on_indeterminate_or_unshared_console() {
         let me = 100;
-        let chain = || Some(vec![200, 300, 400]);
-        let launcher = |pid| (pid == 200).then(|| "fleet.exe".to_owned());
-
-        // Indeterminate console membership (`None`) must fail closed to `Unknown`
-        // even when `--detach` is set outside an agent session.
         assert_eq!(
-            resolve_windows_daemon_session(me, true, false, None, chain, launcher),
-            DaemonSession::Unknown
+            resolve_windows_shared_ancestor(&[200, 300, 400], &[100, 200, 300]),
+            Some(300)
         );
+        assert_eq!(resolve_windows_shared_ancestor(&[200, 300, 400], &[]), None);
+        let cases: &[(bool, bool, Option<&[u32]>, DaemonSession)] = &[
+            (true, false, None, DaemonSession::Unknown),
+            (false, false, None, DaemonSession::Unknown),
+            (true, false, Some(&[me]), DaemonSession::Leads(me)),
+            (true, false, Some(&[]), DaemonSession::Leads(me)),
+            (false, false, Some(&[me]), DaemonSession::Unknown),
+            (false, false, Some(&[]), DaemonSession::Unknown),
+            (true, true, Some(&[me]), DaemonSession::Unknown),
+            (false, true, Some(&[me, 300]), DaemonSession::Unknown),
+            (true, false, Some(&[me, 300]), DaemonSession::Shares(300)),
+            (false, false, Some(&[me, 300]), DaemonSession::Shares(300)),
+        ];
+        for &(detach, in_agent, console, want) in cases {
+            assert_eq!(
+                resolve_windows_daemon_session(me, detach, in_agent, console, || Some(vec![
+                    200, 300, 400
+                ])),
+                want,
+                "detach={detach} in_agent={in_agent} console={console:?}"
+            );
+        }
         assert_eq!(
-            resolve_windows_daemon_session(me, false, false, None, chain, launcher),
-            DaemonSession::Unknown
-        );
-        // Solo hidden console (`Some(&[me])`) or verified headless (`Some(&[])`)
-        // detached outside an agent session leads its own session.
-        assert_eq!(
-            resolve_windows_daemon_session(me, true, false, Some(&[me]), chain, launcher),
-            DaemonSession::Leads(me)
-        );
-        assert_eq!(
-            resolve_windows_daemon_session(me, true, false, Some(&[]), chain, launcher),
-            DaemonSession::Leads(me)
-        );
-        // Shared console does not lead even with `--detach`.
-        assert_eq!(
-            resolve_windows_daemon_session(me, true, false, Some(&[me, 300]), chain, launcher),
-            DaemonSession::Shares(300)
-        );
-        // Inside an agent session never leads, even with a solo console.
-        assert_eq!(
-            resolve_windows_daemon_session(me, true, true, Some(&[me]), chain, launcher),
-            DaemonSession::Shares(300)
-        );
-        // Snapshot failure fails closed to `Unknown`.
-        assert_eq!(
-            resolve_windows_daemon_session(me, false, false, Some(&[me]), || None, launcher),
+            resolve_windows_daemon_session(me, false, false, Some(&[me, 300]), || None),
             DaemonSession::Unknown
         );
     }
@@ -1028,6 +1028,8 @@ mod win_tests {
         let child = sup.spawn(helper_spec()).expect("spawn child");
         let child_pid = child.pid();
         let child_start = process_start_time(child_pid).expect("child start time");
+        let sibling_daemon = sup.spawn(helper_spec()).expect("spawn sibling daemon");
+        let sibling_pid = sibling_daemon.pid();
 
         let job_clone = Arc::clone(&agents_job);
         let (in_job, _peer_handle) = tokio::task::spawn_blocking(move || {
@@ -1041,10 +1043,19 @@ mod win_tests {
             "child spawned under outer job must be in agents_job"
         );
 
-        let snap = ProcessSnapshot::capture_async()
-            .await
-            .expect("capture snapshot");
-        // Direct child of `me` -> `Agent { root: Some(...) }`.
+        let snap = ProcessSnapshot::capture_async().await.expect("snapshot");
+        let sess = |daemon, shared_before, shared_unknown| Sessions {
+            daemon,
+            shared_before,
+            shared_unknown,
+        };
+        let check = |in_job, s: &Sessions| {
+            classify_with_snapshot(Some(child_pid), sibling_pid, in_job, &snap, s)
+        };
+        let check_walk = |m, stop, chain, s: &Sessions| {
+            let walked = ParentChain { chain, stop };
+            classify_with_walk(child_pid, child_start, m, false, &walked, &snap, s)
+        };
         assert_eq!(
             classify_with_snapshot(Some(child_pid), me(), in_job, &snap, &detached_sessions()),
             PeerClass::Agent {
@@ -1054,98 +1065,85 @@ mod win_tests {
                 }),
             }
         );
-
-        // Simulated orphan whose ancestor walk misses `me` (different daemon
-        // pid) but is still inside `agents_job` -> `Agent { root: None }`.
         assert_eq!(
-            classify_with_snapshot(
-                Some(child_pid),
-                u32::MAX - 1,
-                true,
-                &snap,
-                &detached_sessions()
-            ),
+            check(true, &detached_sessions()),
             PeerClass::Agent { root: None }
         );
-
-        // Sibling in the same foreground shell (`DaemonSession::Shares(me)`
-        // with unrelated daemon pid) -> `SharedSession`.
-        let shared = Sessions {
-            daemon: DaemonSession::Shares(me()),
-            shared_before: Vec::new(),
-            shared_unknown: false,
-        };
         assert_eq!(
-            classify_with_snapshot(Some(child_pid), u32::MAX - 1, false, &snap, &shared),
+            check_walk(
+                sibling_pid,
+                ParentChainStop::Incomplete,
+                vec![me()],
+                &sess(DaemonSession::Leads(sibling_pid), Vec::new(), false),
+            ),
+            PeerClass::Uncertain
+        );
+        assert_eq!(
+            check_walk(
+                me(),
+                ParentChainStop::ParentGone {
+                    oldest_start: child_start,
+                },
+                Vec::new(),
+                &detached_sessions(),
+            ),
+            PeerClass::Uncertain
+        );
+        assert_eq!(
+            check(false, &sess(DaemonSession::Shares(me()), Vec::new(), false)),
             PeerClass::SharedSession
         );
-
-        // Unrelated terminal (`DaemonSession::Shares(other)` not in child's
-        // ancestor chain) -> `Outside` (`Caller::Person`).
-        let other_terminal = Sessions {
-            daemon: DaemonSession::Shares(u32::MAX - 2),
-            shared_before: Vec::new(),
-            shared_unknown: false,
-        };
         assert_eq!(
-            classify_with_snapshot(Some(child_pid), u32::MAX - 1, false, &snap, &other_terminal),
+            check(
+                false,
+                &sess(DaemonSession::Shares(sibling_pid), Vec::new(), false)
+            ),
             PeerClass::Outside
         );
-
-        // Recorded earlier shared ancestor containing child -> `Uncertain`.
-        let shared_before = Sessions {
-            daemon: DaemonSession::Leads(u32::MAX - 1),
-            shared_before: vec![me()],
-            shared_unknown: false,
-        };
         assert_eq!(
-            classify_with_snapshot(Some(child_pid), u32::MAX - 1, false, &snap, &shared_before),
+            check(
+                false,
+                &sess(DaemonSession::Leads(sibling_pid), vec![me()], false)
+            ),
+            PeerClass::Uncertain
+        );
+        assert_eq!(
+            check(
+                false,
+                &sess(DaemonSession::Leads(sibling_pid), Vec::new(), true)
+            ),
             PeerClass::Uncertain
         );
 
-        // Damaged shared-session record -> fail closed (`Uncertain`).
-        let unknown_record = Sessions {
-            daemon: DaemonSession::Leads(u32::MAX - 1),
-            shared_before: Vec::new(),
-            shared_unknown: true,
-        };
-        assert_eq!(
-            classify_with_snapshot(Some(child_pid), u32::MAX - 1, false, &snap, &unknown_record),
-            PeerClass::Uncertain
-        );
-
-        // Clean shutdown of test child.
-        child.kill_tree().expect("kill child");
-        let _ = tokio::time::timeout(Duration::from_secs(5), child.wait())
-            .await
-            .expect("child exits");
+        for proc in [sibling_daemon, child] {
+            proc.kill_tree().expect("kill helper");
+            let _ = tokio::time::timeout(Duration::from_secs(5), proc.wait())
+                .await
+                .expect("helper exits");
+        }
     }
 
     #[test]
     fn shared_session_file_keeps_live_drops_gone_and_fails_closed_on_damage() {
-        let run = crate::test_tempdir::tempdir().expect("run dir");
+        let run = crate::test_tempdir::tempdir().unwrap();
         let path = run.path().join(SHARED_SESSION_FILE);
-        let live_pid = me();
-        let live_start = process_start_time(live_pid).expect("own start time");
-        let gone_pid = 0x7fff_fff0_u32;
-
+        let (live_pid, gone_pid) = (me(), 0x7fff_fff0_u32);
+        let live_start = process_start_time(live_pid).unwrap();
         std::fs::write(
             &path,
             format!("{live_pid} {live_start}\nnot a valid line\n{gone_pid} 1\n"),
         )
-        .expect("write shared-session");
-        let sessions =
-            sessions_at_start(run.path(), DaemonSession::Leads(live_pid)).expect("sessions");
+        .unwrap();
+        let sessions = sessions_at_start(run.path(), DaemonSession::Leads(live_pid)).unwrap();
         assert_eq!(sessions.shared_before, vec![live_pid]);
         assert!(sessions.shared_unknown);
-        let kept = std::fs::read_to_string(&path).expect("read kept");
-        assert!(kept.contains(&format!("{live_pid} {live_start}")));
-        assert!(kept.contains("not a valid line"));
+        let kept = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            kept.contains(&format!("{live_pid} {live_start}")) && kept.contains("not a valid line")
+        );
         assert!(!kept.contains(&gone_pid.to_string()));
-
-        // A daemon sharing a session refuses to start if the record cannot be read.
-        std::fs::remove_file(&path).expect("remove");
-        std::fs::create_dir(&path).expect("replace with dir");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
         assert!(sessions_at_start(run.path(), DaemonSession::Shares(live_pid)).is_err());
     }
 }

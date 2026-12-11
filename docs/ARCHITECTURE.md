@@ -2996,9 +2996,13 @@ that harness is gone or at its usage limit and costs no model call.
 ## 4. Wire protocol (`fleet-protocol`)
 
 - Transport: Unix domain socket `$FLEET_HOME/run/fleetd.sock` (0700 dir);
-  Windows named pipe later (transport trait; in-memory pair for tests).
+  Windows named pipe `\\.\pipe\fleetd-<16-hex>` with an owner-only protected
+  DACL and mutual `TokenUser` SID checks on both accept and connect (transport
+  trait; in-memory pair for tests).
 - Discovery: `$FLEET_HOME/run/daemon.json` `{pid, started_at, protocol:
-  {min,max}, build, socket, mcp_http?}`; auth token in `$FLEET_HOME/run/token` (0600).
+  {min,max}, build, socket, mcp_http?}`; auth token in `$FLEET_HOME/run/token`
+  (0600 on Unix; owner-only protected DACL on Windows for the run dir and
+  private files, plus file-based startup/instance locks).
 - Handshake: client `Hello{protocol range, codec, client_kind}` → server
   `Challenge{nonce}` → client `Auth{proof: hmac_sha256(token, nonce),
   session?: {session, proof: hmac_sha256(session secret, nonce)}}` → server
@@ -3050,7 +3054,10 @@ that harness is gone or at its usage limit and costs no model call.
     Every non-read remote request, and every remote refusal, is audited
     with its device and kind.
   - *Process tree (authority).* From the peer pid (`LOCAL_PEERPID` /
-    `SO_PEERCRED`), `server::peer::classify` decides:
+    `SO_PEERCRED` on Unix; `GetNamedPipeClientProcessId` plus `agents_job`
+    membership and `ProcessSnapshot` ancestry on Windows, failing closed to
+    `Uncertain` on incomplete walks or indeterminate/agent-started daemon
+    sessions), `server::peer::classify` decides:
     - **InProcess:** the daemon itself. Tests are the person; the external
       HTTP MCP bridge is `Unverified`.
 
@@ -11770,10 +11777,11 @@ private configuration/build-guard internals. The agent test loop selects
 ## 13. Platforms
 
 macOS Apple Silicon first. Linux: daemon + CLI must build and pass tests
-(CI). Windows: headless libraries and binaries compile for ARM64 and x64.
-Windows runtime support is outside this change, including named-pipe
-transport, process supervision, file vaults, and Windows-specific path
-handling.
+(CI). Windows: headless libraries and binaries compile for ARM64 and x64, with
+process supervision (`fleet-proc`), named-pipe IPC with owner-only protected
+DACLs and mutual `TokenUser` SID checks, file-based startup/instance locks,
+and fail-closed Windows caller classification. Windows `FileVault` and
+attachment storage follow in the next Windows change.
 
 **Secure storage needs an OS keychain** (owner decision, 2026-11-10).
 - The vault's key-encryption key lives in the macOS login Keychain or the
