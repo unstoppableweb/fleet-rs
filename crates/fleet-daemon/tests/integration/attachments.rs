@@ -357,8 +357,8 @@ async fn attached_files_are_copied_and_the_transcript_keeps_their_metadata() {
         .filter_map(ContentBlock::as_attachment)
         .collect();
     assert_eq!(attached.len(), 2);
-    let (path, image) = attached[0];
-    assert_eq!(Path::new(path), dir.join("screen-shot-1.png"));
+    let (path, image) = &attached[0];
+    assert_eq!(Path::new(path.as_ref()), dir.join("screen-shot-1.png"));
     assert_eq!(
         (
             image.name.as_str(),
@@ -368,7 +368,7 @@ async fn attached_files_are_copied_and_the_transcript_keeps_their_metadata() {
         ),
         ("Screen Shot 1.png", AttachmentKind::Image, "image/png", 12)
     );
-    let (_, file) = attached[1];
+    let (_, file) = &attached[1];
     assert_eq!(
         (file.name.as_str(), file.kind, file.mime.as_str(), file.size),
         ("notes.md", AttachmentKind::File, "text/markdown", 7)
@@ -526,7 +526,7 @@ async fn promotion_preserves_occupied_entries() {
     std::fs::write(&upload.path, b"later").unwrap();
     let result = store.undo(undo).await;
     assert_eq!(std::fs::read(dir.join("note")).unwrap(), b"existing");
-    assert_eq!(std::fs::read(sent).unwrap(), b"first");
+    assert_eq!(std::fs::read(sent.as_ref()).unwrap(), b"first");
     assert_eq!(std::fs::read(&upload.path).unwrap(), b"later");
     assert_eq!(result.unwrap_err().code, ErrorCode::Conflict);
 }

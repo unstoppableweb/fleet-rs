@@ -58,7 +58,17 @@ pub fn same_dir(a: &std::path::Path, b: &std::path::Path) -> bool {
             use std::os::unix::fs::MetadataExt as _;
             a.dev() == b.dev() && a.ino() == b.ino()
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        (Ok(_), Ok(_)) => matches!(
+            (
+                crate::win_fs::open_dir_walk_no_follow(a)
+                    .and_then(|f| crate::win_fs::file_identity(&f)?.stable_id()),
+                crate::win_fs::open_dir_walk_no_follow(b)
+                    .and_then(|f| crate::win_fs::file_identity(&f)?.stable_id()),
+            ),
+            (Ok(fa), Ok(fb)) if fa == fb
+        ),
+        #[cfg(not(any(unix, windows)))]
         (Ok(_), Ok(_)) => std::fs::canonicalize(a).ok() == std::fs::canonicalize(b).ok(),
         (Err(_), Err(_)) => std::path::absolute(a).ok() == std::path::absolute(b).ok(),
         _ => false,

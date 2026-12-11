@@ -11,7 +11,7 @@
 //! target directory (`target/debug/fleetd`, which is where a plain
 //! `cargo build -p fleetd` puts it).
 
-#![cfg(unix)]
+#![cfg(any(unix, windows))]
 #![expect(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -29,21 +29,26 @@ use std::process::Command;
 use std::time::Duration;
 
 use fleet_client::{
-    AddProject, Client, ClientError, ConnectOptions, CreateWorktree, Paths, ResumableSubscription,
-    ResumeOptions, SpawnOptions, SubscriptionItem,
+    AddProject, Client, ConnectOptions, Paths, ResumeOptions, SpawnOptions, SubscriptionItem,
 };
+#[cfg(unix)]
+use fleet_client::{ClientError, CreateWorktree, ResumableSubscription};
+#[cfg(unix)]
 use fleet_core::model::WorktreeState;
-use fleet_protocol::{Codec, EventBody, PageRequest, SnapshotReason, SubscriptionFilter, Topics};
+use fleet_protocol::{Codec, EventBody, SnapshotReason, SubscriptionFilter};
+#[cfg(unix)]
+use fleet_protocol::{PageRequest, Topics};
 use tempfile::TempDir;
 
 const WAIT: Duration = Duration::from_secs(30);
 
 fn fleetd_bin() -> PathBuf {
+    let bin_name = ["fleetd", "fleetd.exe"][usize::from(cfg!(windows))];
     if let Some(bin) = std::env::var_os("FLEETD_BIN").filter(|v| !v.is_empty()) {
         return PathBuf::from(bin);
     }
     if let Some(dir) = std::env::var_os("CARGO_TARGET_DIR").filter(|v| !v.is_empty()) {
-        let bin = Path::new(&dir).join("debug").join("fleetd");
+        let bin = Path::new(&dir).join("debug").join(bin_name);
         if bin.is_file() {
             return bin;
         }
@@ -94,6 +99,7 @@ impl Env {
     }
 
     /// SIGKILLs the daemon (simulating a crash) and waits until it is gone.
+    #[cfg(unix)]
     async fn crash(&self) {
         let pid = self.pid().expect("a daemon to crash");
         kill(pid);
@@ -105,6 +111,7 @@ impl Env {
     }
 }
 
+#[cfg(unix)]
 fn kill(pid: u32) {
     if let Some(pid) = i32::try_from(pid)
         .ok()
@@ -114,6 +121,7 @@ fn kill(pid: u32) {
     }
 }
 
+#[cfg(unix)]
 fn alive(pid: u32) -> bool {
     i32::try_from(pid)
         .ok()
@@ -121,16 +129,25 @@ fn alive(pid: u32) -> bool {
         .is_some_and(|pid| rustix::process::test_kill_process(pid).is_ok())
 }
 
+#[cfg(windows)]
+fn alive(pid: u32) -> bool {
+    daemon_guard::process_is_alive(pid)
+}
+
 fn git(dir: &Path, args: &[&str]) {
-    let status = Command::new("git")
-        .args(args)
+    let mut cmd = Command::new("git");
+    cmd.args(args)
         .current_dir(dir)
         .env("GIT_AUTHOR_NAME", "t")
         .env("GIT_AUTHOR_EMAIL", "t@example.com")
         .env("GIT_COMMITTER_NAME", "t")
-        .env("GIT_COMMITTER_EMAIL", "t@example.com")
-        .status()
-        .expect("run git");
+        .env("GIT_COMMITTER_EMAIL", "t@example.com");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let status = cmd.status().expect("run git");
     assert!(status.success(), "git {args:?} failed");
 }
 
@@ -150,6 +167,7 @@ async fn within<T>(what: &str, fut: impl Future<Output = T>) -> T {
         .unwrap_or_else(|_| panic!("timed out: {what}"))
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn runtime_build_identity_survives_a_reconnect_and_detects_a_stale_daemon() {
     use fleet_client::BuildMatch;
@@ -224,16 +242,19 @@ async fn connect_or_spawn_starts_a_daemon_and_serves_requests() {
     // the agent's session, so the agent's own daemon still sees it as an
     // agent (ARCHITECTURE §4, "Callers"). Which caller this test is depends on
     // where it runs, so it asserts the rule for the caller it actually is.
+    #[cfg(unix)]
     let in_agent_session = [
         fleet_core::session_credential::SESSION_CREDENTIAL_ENV,
         fleet_core::session_credential::SESSION_HOME_ENV,
     ]
     .iter()
     .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()));
+    #[cfg(unix)]
     let daemon_group = rustix::process::getpgid(rustix::process::Pid::from_raw(
         i32::try_from(client.daemon().pid).unwrap(),
     ))
     .unwrap();
+    #[cfg(unix)]
     if in_agent_session {
         assert_eq!(
             daemon_group,
@@ -292,18 +313,20 @@ async fn concurrent_spawners_start_exactly_one_daemon() {
 
 #[tokio::test]
 async fn startup_owner_exits_before_serving_so_the_waiter_launches_once() {
-    use rustix::fs::{FlockOperation, flock};
-    use std::os::unix::fs::OpenOptionsExt as _;
-
     let env = Env::new();
+    #[cfg(windows)]
+    fleet_core::win_ipc_acl::ensure_private_dir(&env.paths.run_dir).unwrap();
+    #[cfg(not(windows))]
     std::fs::create_dir_all(&env.paths.run_dir).unwrap();
-    let owner = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(env.paths.run_dir.join("fleetd.lock"))
-        .unwrap();
-    flock(&owner, FlockOperation::LockExclusive).unwrap();
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let owner = opts.open(env.paths.run_dir.join("fleetd.lock")).unwrap();
+    owner.try_lock().unwrap();
     let paths = env.paths.clone();
     let spawn = env.spawn.clone();
     let waiter = tokio::spawn(async move { Client::connect_or_spawn(&paths, &spawn).await });
@@ -342,6 +365,7 @@ async fn shutdown_stops_the_daemon_and_frees_the_data_root() {
     assert_ne!(again.daemon().pid, pid);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_crashed_daemons_stale_files_do_not_block_a_new_one() {
     let env = Env::new();
@@ -357,6 +381,7 @@ async fn a_crashed_daemons_stale_files_do_not_block_a_new_one() {
     client.ping().await.unwrap();
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_missing_fleetd_binary_is_a_clear_error() {
     let env = Env::new();
@@ -376,6 +401,7 @@ async fn a_missing_fleetd_binary_is_a_clear_error() {
 /// Runs a freshly written script once, so its first exec is not inside a timed
 /// call, retrying while another test's fork still holds it open for writing
 /// (Linux ETXTBSY, errno 26). The script answers `__warm_up__` at once.
+#[cfg(unix)]
 fn warm_up(path: &std::path::Path) {
     for _ in 0..500 {
         match std::process::Command::new(path).arg("__warm_up__").status() {
@@ -391,6 +417,7 @@ fn warm_up(path: &std::path::Path) {
     panic!("{} stayed busy (ETXTBSY) for 5 s", path.display());
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_daemon_that_dies_on_startup_is_reported_with_its_stderr() {
     use std::os::unix::fs::PermissionsExt as _;
@@ -421,6 +448,7 @@ async fn a_daemon_that_dies_on_startup_is_reported_with_its_stderr() {
     assert!(started.elapsed() < Duration::from_secs(20));
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn projects_worktrees_and_events_flow_through_a_subscription() {
     let env = Env::new();
@@ -487,6 +515,7 @@ async fn projects_worktrees_and_events_flow_through_a_subscription() {
     client.remove_project(project.id).await.unwrap();
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn delegations_are_listed_and_announced_over_the_wire() {
     use fleet_core::event::TurnInput;
@@ -560,6 +589,7 @@ async fn delegations_are_listed_and_announced_over_the_wire() {
     assert_eq!(client.all_delegations(settled.child).await.unwrap(), vec![]);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn daemon_errors_are_typed() {
     let env = Env::new();
@@ -622,6 +652,7 @@ async fn a_resumable_subscription_reconnects_after_a_daemon_restart() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_resumable_subscription_resumes_without_loss_after_a_dropped_connection() {
     let env = Env::new();
@@ -656,6 +687,7 @@ async fn a_resumable_subscription_resumes_without_loss_after_a_dropped_connectio
     assert_eq!(subscription.reconnects(), 1);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 #[allow(
     clippy::assert_is_empty,
@@ -712,6 +744,7 @@ async fn session_detail_and_harnesses_are_served() {
     assert!(!blocked.pending_approvals[0].options.is_empty());
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pending_approval_is_listed_by_every_open_and_answerable_after_a_reconnect() {
     use fleet_core::event::{Decision, DecisionEffect, EventKind, TurnInput};
@@ -832,6 +865,7 @@ async fn a_pending_approval_is_listed_by_every_open_and_answerable_after_a_recon
 }
 
 /// A question as the fake harness's `!ask` directive takes it.
+#[cfg(unix)]
 fn planet_question() -> serde_json::Value {
     serde_json::json!([{
         "id": "planet",
@@ -845,6 +879,7 @@ fn planet_question() -> serde_json::Value {
 }
 
 /// The decision of the next `ApprovalResolved` on `sub`.
+#[cfg(unix)]
 async fn resolved(sub: &mut fleet_client::Subscription) -> fleet_core::event::Decision {
     within("the request is resolved on the stream", async {
         loop {
@@ -859,6 +894,7 @@ async fn resolved(sub: &mut fleet_client::Subscription) -> fleet_core::event::De
     .await
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn questions_reach_new_clients_whole_and_old_clients_in_the_older_shape() {
     use fleet_core::event::{ApprovalSubject, Decision, DecisionEffect, TurnInput};
@@ -984,6 +1020,7 @@ async fn questions_reach_new_clients_whole_and_old_clients_in_the_older_shape() 
     assert!(reply.contains("[answers -> planet: Mercury]"), "{reply}");
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_panicking_client_test_reaps_its_daemon_even_without_discovery() {
     use futures::FutureExt as _;
@@ -1011,6 +1048,7 @@ async fn a_panicking_client_test_reaps_its_daemon_even_without_discovery() {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn proposed_plans_reach_new_clients_whole_and_older_ones_as_a_question() {
     use fleet_core::event::{ApprovalSubject, Decision, DecisionEffect, TurnInput};
@@ -1127,6 +1165,18 @@ async fn proposed_plans_reach_new_clients_whole_and_older_ones_as_a_question() {
     let detail = new.get_session_detail(session.id).await.unwrap();
     assert_eq!(detail.session.permission_mode, PermissionMode::Ask);
     assert_eq!(detail.pending_approvals, vec![]);
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn home_guard_teardown_probes_pipe_without_discovery_file() {
+    let env = Env::new();
+    let client = env.client().await;
+    let pid = client.daemon().pid;
+    drop(client);
+    std::fs::remove_file(&env.paths.discovery).unwrap();
+    drop(env);
+    assert!(!alive(pid), "HomeGuard must stop daemon via pipe probe");
 }
 
 use ::tempfile as test_tempdir;

@@ -45,7 +45,10 @@ pub(super) fn ensure_run_dir(dir: &Path) -> Result<(), ServerError> {
     }
     #[cfg(windows)]
     {
-        fleet_core::win_ipc_acl::ensure_private_dir(dir).map_err(io)
+        let abs = std::path::absolute(dir).map_err(io)?;
+        crate::win_fs::create_private_dir(&abs)
+            .map(|_| ())
+            .map_err(io)
     }
 }
 
@@ -163,6 +166,7 @@ pub(super) fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), S
         tmp.push(format!(".{}.{seq}.tmp", std::process::id()));
     }
     let tmp = PathBuf::from(tmp);
+    #[cfg(unix)]
     // A leftover from a crashed run with the same pid.
     let _ = fs::remove_file(&tmp);
     let result = (|| {
@@ -179,23 +183,35 @@ pub(super) fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), S
         }
         #[cfg(windows)]
         {
-            #[expect(
-                clippy::verbose_bit_mask,
-                reason = "octal permission mask is clearer than trailing_zeros"
-            )]
-            let private = (mode & 0o077) == 0;
-            let mut file = if private {
-                fleet_core::win_ipc_acl::create_private_file_new(&tmp)?
+            use fleet_core::win_fs as wfs;
+            let (parent, leaf) = wfs::open_parent_and_leaf_no_follow(&std::path::absolute(path)?)?;
+            let tmp_name = tmp
+                .file_name()
+                .ok_or_else(|| io::Error::other("tmp name"))?;
+            let mut file = if mode.trailing_zeros() >= 6 {
+                crate::win_fs::create_private_file_new_in(&parent, tmp_name)?
             } else {
-                OpenOptions::new().write(true).create_new(true).open(&tmp)?
+                let acc = 0xC000_0000 | wfs::DELETE | wfs::SYNCHRONIZE;
+                wfs::open_child_no_follow(
+                    &parent,
+                    tmp_name,
+                    acc,
+                    wfs::SHARE_ALL,
+                    wfs::FILE_CREATE,
+                    wfs::FILE_NON_DIRECTORY_FILE,
+                )?
             };
-            file.write_all(bytes)?;
-            file.sync_all()?;
-            // Close the handle before `MoveFileExW`.
-            drop(file);
-            super::win_pipe::atomic_replace_file(&tmp, path)
+            let res = file
+                .write_all(bytes)
+                .and_then(|()| file.sync_all())
+                .and_then(|()| crate::win_fs::replace_handle_into(&file, &parent, &leaf, true));
+            if res.is_err() {
+                let _ = wfs::delete_handle(&file);
+            }
+            res
         }
     })();
+    #[cfg(unix)]
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
     }
@@ -281,17 +297,22 @@ mod tests {
         assert_eq!(fs::read(&path).expect("read first"), b"first");
         write_atomic(&path, b"second", 0o600).expect("write second");
         assert_eq!(fs::read(&path).expect("read second"), b"second");
-        #[cfg(windows)]
-        {
-            fleet_core::win_ipc_acl::verify_private_handle(&File::open(&path).unwrap(), false)
-                .unwrap();
-            let unhardened = dir.path().join("unhardened");
-            fs::create_dir(&unhardened).unwrap();
-            let err = ensure_run_dir(&unhardened).unwrap_err();
-            assert!(matches!(
-                err,
-                ServerError::Io { ref source, .. } if source.kind() == io::ErrorKind::PermissionDenied
-            ));
-        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_run_dir_and_private_files_enforce_protected_owner_dacls() {
+        let dir = crate::test_tempdir::tempdir().unwrap();
+        let run_dir = dir.path().join("run");
+        ensure_run_dir(&run_dir).unwrap();
+        ensure_run_dir(&run_dir).unwrap();
+        let token = run_dir.join("token");
+        write_atomic(&token, b"secret", 0o600).unwrap();
+        let handle = File::open(&token).unwrap();
+        crate::win_fs::verify_private_handle(&handle, false, true).unwrap();
+        let unhardened = dir.path().join("unhardened");
+        fs::create_dir(&unhardened).unwrap();
+        ensure_run_dir(&unhardened).unwrap();
+        crate::win_fs::open_existing_private_dir(&unhardened).unwrap();
     }
 }

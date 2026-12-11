@@ -113,9 +113,7 @@ impl SecretSource {
             };
         }
         if let Some(path) = text.strip_prefix("file:") {
-            let ok = !path.is_empty()
-                && (path.starts_with('/') || path.starts_with("~/"))
-                && !path.contains('\0');
+            let ok = fleet_core::file_uri::is_host_secret_file_path(path);
             return if ok {
                 Ok(Self::File(path.to_owned()))
             } else {
@@ -379,13 +377,26 @@ impl SecretStore {
     }
 }
 
-fn expand(path: &str) -> PathBuf {
-    match path.strip_prefix("~/") {
-        Some(rest) => directories::BaseDirs::new()
-            .map_or_else(|| PathBuf::from("."), |d| d.home_dir().to_path_buf())
-            .join(rest),
-        None => PathBuf::from(path),
+#[cfg(not(windows))]
+fn expand(path: &str) -> Result<PathBuf, SecretError> {
+    let bad = || SecretError::Invalid("`file:` needs an absolute path on this host".to_owned());
+    if !fleet_core::file_uri::is_host_secret_file_path(path) {
+        return Err(bad());
     }
+    let resolved = if let Some(rest) = path.strip_prefix("~/") {
+        let home = directories::BaseDirs::new()
+            .ok_or_else(bad)?
+            .home_dir()
+            .to_path_buf();
+        let joined = home.join(rest);
+        if !joined.starts_with(&home) {
+            return Err(bad());
+        }
+        joined
+    } else {
+        PathBuf::from(path)
+    };
+    resolved.is_absolute().then_some(resolved).ok_or_else(bad)
 }
 
 async fn read_file(
@@ -393,7 +404,10 @@ async fn read_file(
     path: &str,
     vault_dir: &std::path::Path,
 ) -> Result<Secret, SecretError> {
-    let path = expand(path);
+    #[cfg(not(windows))]
+    let path = expand(path)?;
+    #[cfg(windows)]
+    let (home, path) = expand_windows(path)?;
     let what = source.describe();
     let vault_dir = vault_dir.to_owned();
     // Blocking `open`/`read`; the caller's timeout abandons a hung mount.
@@ -405,10 +419,34 @@ async fn read_file(
         // it returns (the caller's timeout abandons it, not the thread); move to
         // a per-entry provenance check if that ever shows up.
         let _shared = vault::LOCK.read();
-        read_secret_file(&path, &what, &vault_dir)
+        #[cfg(not(windows))]
+        let res = read_secret_file(&path, &what, &vault_dir);
+        #[cfg(windows)]
+        let res = read_secret_file_windows(home.as_deref(), &path, &what, &vault_dir);
+        res
     })
     .await
     .map_err(|_| SecretError::Unavailable("secret file read was interrupted".to_owned()))?
+}
+
+#[cfg(windows)]
+fn expand_windows(path: &str) -> Result<(Option<PathBuf>, PathBuf), SecretError> {
+    let bad = || SecretError::Invalid("`file:` needs an absolute path on this host".to_owned());
+    if !fleet_core::file_uri::is_host_secret_file_path(path) {
+        return Err(bad());
+    }
+    if let Some(rest) = path.strip_prefix("~/").or_else(|| path.strip_prefix(r"~\")) {
+        let home = directories::BaseDirs::new()
+            .ok_or_else(bad)?
+            .home_dir()
+            .to_path_buf();
+        return home
+            .is_absolute()
+            .then_some((Some(home), PathBuf::from(rest)))
+            .ok_or_else(bad);
+    }
+    let abs = PathBuf::from(path);
+    abs.is_absolute().then_some((None, abs)).ok_or_else(bad)
 }
 
 /// Opens `path` once and judges the open descriptor, so what is checked is
@@ -479,7 +517,85 @@ fn read_secret_file(
     first_line(&bytes, what)
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn read_secret_file_windows(
+    home: Option<&std::path::Path>,
+    path: &std::path::Path,
+    what: &str,
+    vault_dir: &std::path::Path,
+) -> Result<Secret, SecretError> {
+    use fleet_core::win_fs as w;
+    use std::io::Read as _;
+    let unavail = |e: std::io::Error| SecretError::Unavailable(format!("{what}: {}", io_kind(&e)));
+    let map_open = |e: std::io::Error| match e.kind() {
+        std::io::ErrorKind::IsADirectory => {
+            SecretError::Unavailable(format!("{what} is not a file"))
+        }
+        std::io::ErrorKind::PermissionDenied => {
+            SecretError::Unavailable(format!("{what}: is a reparse point or symlink"))
+        }
+        _ => unavail(e),
+    };
+    let acc = w::FILE_GENERIC_READ | w::READ_CONTROL;
+    let mut f = if let Some(home) = home {
+        let home_fd = w::open_dir_walk_no_follow(home).map_err(map_open)?;
+        let mut segs = path.components().filter_map(|c| match c {
+            std::path::Component::Normal(s) => Some(s),
+            _ => None,
+        });
+        let mut cur = home_fd.try_clone().map_err(unavail)?;
+        let mut prev = segs.next().ok_or_else(|| {
+            SecretError::Invalid("`file:` needs an absolute path on this host".into())
+        })?;
+        let mid = w::FILE_TRAVERSE | w::FILE_READ_ATTRIBUTES | w::SYNCHRONIZE;
+        for next in segs {
+            cur = w::open_child_no_follow(
+                &cur,
+                prev,
+                mid,
+                w::SHARE_ALL,
+                w::FILE_OPEN,
+                w::FILE_DIRECTORY_FILE,
+            )
+            .map_err(map_open)?;
+            prev = next;
+        }
+        let f = w::open_child_no_follow(
+            &cur,
+            prev,
+            acc,
+            w::SHARE_ALL,
+            w::FILE_OPEN,
+            w::FILE_NON_DIRECTORY_FILE,
+        )
+        .map_err(map_open)?;
+        if !w::is_within_dir_handle(&f, &home_fd).map_err(unavail)? {
+            return Err(SecretError::Invalid(
+                "`file:` home reference resolves outside home".into(),
+            ));
+        }
+        f
+    } else {
+        let abs = std::path::absolute(path).map_err(unavail)?;
+        w::open_file_walk_no_follow(&abs, acc, w::SHARE_ALL).map_err(map_open)?
+    };
+    crate::win_fs::verify_private_handle(&f, false, false).map_err(|e| {
+        SecretError::Unavailable(format!("{what} is not private ({})", io_kind(&e)))
+    })?;
+    let id = w::file_identity(&f).map_err(unavail)?;
+    if id.size > MAX_SECRET_BYTES as u64 {
+        return Err(SecretError::Unavailable(format!("{what} is too large")));
+    }
+    vault::refuse_opened(id.stable_id().map_err(unavail)?, vault_dir)?;
+    let mut bytes = Vec::new();
+    (&mut f)
+        .take(MAX_SECRET_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(unavail)?;
+    first_line(&bytes, what)
+}
+
+#[cfg(not(any(unix, windows)))]
 fn read_secret_file(
     path: &std::path::Path,
     what: &str,
@@ -645,6 +761,11 @@ mod tests {
             "env:A-B",
             "file:relative/path",
             "file:",
+            "file:C:relative",
+            #[cfg(unix)]
+            r"file:C:\Windows\secret",
+            #[cfg(windows)]
+            "file:/etc/secret",
             "keychain:onlyservice",
             "keychain:/acct",
             "vault:x/y",
@@ -1020,5 +1141,62 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_secret_files_enforce_acl_size_and_vault_exclusion() {
+        use crate::secrets::vault::{FileVault, Vault as _};
+        use std::io::Write as _;
+
+        let (dir, outside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let vdir = dir.path().join("secrets");
+        FileVault::open(&vdir)
+            .unwrap()
+            .put("api-key", &Secret::new("vault-secret"))
+            .unwrap();
+        let mk = |p: std::path::PathBuf, d: &[u8]| {
+            crate::win_fs::create_private_file_new(&p)
+                .unwrap()
+                .write_all(d)
+                .unwrap();
+            p
+        };
+        let get = |p: &std::path::Path| {
+            let s = SecretStore::with_ttl(Duration::ZERO).with_vault_dir(vdir.clone());
+            let rf = r(&format!("file:{}", p.display()));
+            async move { s.resolve(&rf).await }
+        };
+        let ok_file = mk(dir.path().join("tok.txt"), b"my-token\nsecond\n");
+        assert_eq!(get(&ok_file).await.unwrap().expose(), "my-token");
+        crate::secrets::vault::grant_everyone_for_test(&ok_file, false).unwrap();
+        assert!(get(&ok_file).await.is_err() && get(dir.path()).await.is_err());
+        let big = mk(
+            dir.path().join("big.txt"),
+            &vec![b'x'; MAX_SECRET_BYTES + 1],
+        );
+        assert!(
+            get(&big)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("too large")
+        );
+        let vn = FileVault::filename("api-key");
+        let (entry, alias) = (vdir.join(&vn), dir.path().join("alias.txt"));
+        let dotdot = dir.path().join("other/../secrets").join(&vn);
+        std::fs::create_dir(dir.path().join("other")).unwrap();
+        std::fs::hard_link(&entry, &alias).unwrap();
+        for p in [&entry, &alias, &dotdot] {
+            assert!(matches!(get(p).await, Err(SecretError::Invalid(_))));
+        }
+        let home_dir = dir.path().join("home");
+        std::fs::create_dir(&home_dir).unwrap();
+        let _ = mk(outside.path().join("tok.txt"), b"out\n");
+        let junc = home_dir.join("escape");
+        tempfile::create_ntfs_junction(&junc, outside.path()).unwrap();
+        let rel = std::path::Path::new("escape/tok.txt");
+        assert!(read_secret_file_windows(Some(&home_dir), rel, "the secret file", &vdir).is_err());
+        std::fs::remove_dir(&junc).unwrap();
     }
 }

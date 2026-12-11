@@ -284,7 +284,8 @@ impl Attachments {
                             offset += span.len();
                             let name = if start == body_start
                                 && let Some(name) =
-                                    word.strip_prefix("file://").filter(|name| !name.is_empty())
+                                    fleet_core::attachment::paths::literal_reference(word)
+                                        .filter(|name| !name.is_empty())
                             {
                                 name
                             } else if let Some(name) = word.strip_prefix('@').filter(|name| {
@@ -294,11 +295,11 @@ impl Attachments {
                                             byte.is_ascii_alphanumeric() || b"._-".contains(&byte)
                                         }))
                             }) {
-                                name
+                                std::borrow::Cow::Borrowed(name)
                             } else {
                                 continue;
                             };
-                            if let Some(path) = bind(name.into())? {
+                            if let Some(path) = bind(PathBuf::from(name.as_ref()))? {
                                 let path = path.to_str().ok_or_else(refused_reference)?;
                                 if compact && (path.chars().any(char::is_control) || path.trim_end() != path) {
                                     return Err(ServiceError::invalid("native compaction cannot represent the checked file location exactly; use a different file location"));
@@ -328,7 +329,9 @@ impl Attachments {
                         )?)?
                         .ok_or_else(refused_reference)?;
                         *uri = if matches!(kind, HarnessKind::Claude | HarnessKind::Codex) {
-                            format!("file://{}", path.to_str().ok_or_else(refused_reference)?)
+                            fleet_core::file_uri::path_to_literal_uri(
+                                path.to_str().ok_or_else(refused_reference)?,
+                            )
                         } else {
                             url::Url::from_file_path(path)
                                 .map_err(|()| refused_reference())?
@@ -480,13 +483,19 @@ impl Attachments {
             }
             let real = location.attachment(&home, session).map_err(read_failure)?;
             let leaf = real.file_name();
-            let staging = (real.parent() == Some(staged.as_path()))
+            #[cfg(windows)]
+            let same = fleet_core::win_fs::path_eq_ci;
+            #[cfg(not(windows))]
+            let same = |a: &Path, b: &Path| a == b;
+            let parent = real.parent();
+            let staging = parent
+                .is_some_and(|p| same(p, &staged))
                 .then(|| dir.child(STAGED))
                 .transpose()
                 .map_err(read_failure)?;
             let owned = staging
                 .as_ref()
-                .or_else(|| (real.parent() == Some(&dir.path)).then_some(&dir));
+                .or_else(|| parent.is_some_and(|p| same(p, &dir.path)).then_some(&dir));
             let source = match owned {
                 Some(parent) => parent.entry(leaf.ok_or_else(refused_reference)?),
                 None => fleet_core::attachment::paths::open_regular(&real),
@@ -688,7 +697,7 @@ impl Attachments {
                     }
                     let reservation = creates.try_lock(key)?;
                     let folder = root.folder(id).ok()?;
-                    (directory::file_ino(&folder.dir.fd.metadata().ok()?) == Some(ino))
+                    (directory::file_ino(&folder.dir.fd) == Some(ino))
                         .then_some((id, (reservation, folder)))
                 })
                 .collect()
@@ -852,7 +861,7 @@ fn reference_path(
     let target = if matches!(kind, Claude | Codex)
         && let Some(literal) = fleet_core::attachment::paths::literal_reference(uri)
     {
-        PathBuf::from(literal)
+        PathBuf::from(literal.as_ref())
     } else {
         let location = uri.trim_start();
         let relative = location
@@ -1053,14 +1062,15 @@ mod tests {
         for name in ["note#appendix", "notes%20here"] {
             let literal = dir.path().join(name);
             fs::write(&literal, b"synthetic").unwrap();
-            let uri = format!("file://{}", literal.display());
+            let uri = fleet_core::file_uri::path_to_literal_uri(&literal.to_string_lossy());
             for kind in [Claude, Codex] {
                 check_reference_for(&uri, &home, kind, |_| Ok(None)).unwrap();
             }
             assert!(check_reference_for(&uri, &home, Acp, |_| Ok(None)).is_err());
         }
         fs::write(dir.path().join("notes here"), b"synthetic").unwrap();
-        let uri = format!("file://{}/notes%20here", dir.path().display());
+        let uri =
+            fleet_core::file_uri::path_to_encoded_uri(&dir.path().join("notes here")).unwrap();
         check_reference_for(&uri, &home, Acp, |_| Ok(None)).unwrap();
         let normalized = uri.replacen("file:", "fi\tle:", 1);
         assert_eq!(url::Url::parse(&normalized), url::Url::parse(&uri));
@@ -1081,12 +1091,12 @@ mod tests {
         let own = own.canonicalize().unwrap();
         let note = own.join("note");
         fs::write(&note, b"synthetic").unwrap();
-        let uri = format!("file://{}", note.display());
+        let uri = fleet_core::file_uri::path_to_literal_uri(&note.to_string_lossy());
         check_reference_for(&uri, &home, Codex, |_| Ok(Some(own.clone()))).unwrap();
         assert!(check_reference_for(&uri, &home, Codex, |_| Ok(None)).is_err());
         let private = home.join("run");
         fs::create_dir(&private).unwrap();
-        let uri = format!("file://{}", private.display());
+        let uri = fleet_core::file_uri::path_to_literal_uri(&private.to_string_lossy());
         assert!(check_reference_for(&uri, &home, Codex, |_| Ok(Some(own.clone()))).is_err());
     }
 

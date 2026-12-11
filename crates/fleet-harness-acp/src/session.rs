@@ -4998,7 +4998,7 @@ async fn inline_images(
             continue;
         };
         if let Some(image) =
-            attachments::read_inline_image(session, input, path, meta, takes_images).await?
+            attachments::read_inline_image(session, input, &path, meta, takes_images).await?
         {
             out.insert(index, image);
         }
@@ -5035,7 +5035,7 @@ fn to_prompt(
                             .not_dispatched()
                     };
                     let (native, _) = block.as_attachment().ok_or_else(refused)?;
-                    let native = std::path::Path::new(native);
+                    let native = std::path::Path::new(native.as_ref());
                     encoded = url::Url::from_file_path(native).map_err(|()| refused())?;
                     if encoded.to_file_path().map_err(|()| refused())?.as_os_str()
                         != native.as_os_str()

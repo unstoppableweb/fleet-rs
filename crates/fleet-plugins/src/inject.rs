@@ -15,7 +15,6 @@
 //! carry the layout the harness reads) but starts nothing.
 
 use std::ffi::OsString;
-use std::fmt::Write as _;
 use std::path::Path;
 
 use serde::Serialize;
@@ -180,7 +179,7 @@ impl InjectionPlan {
                         environment_id: "local".into(),
                         path: match style {
                             CodexPathStyle::Absolute => text.to_owned(),
-                            CodexPathStyle::FileUrl => file_url(path, text),
+                            CodexPathStyle::FileUrl => file_url(path)?,
                         },
                     },
                 })
@@ -287,23 +286,11 @@ fn resolve(
         .collect()
 }
 
-fn file_url(path: &Path, text: &str) -> String {
-    debug_assert!(
-        path.is_absolute(),
-        "store paths are absolute when the store base is"
-    );
-    let mut url = String::from("file://");
-    for b in text.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
-                url.push(char::from(b));
-            }
-            other => {
-                let _ = write!(url, "%{other:02X}");
-            }
-        }
-    }
-    url
+fn file_url(path: &Path) -> Result<String, PlanError> {
+    fleet_core::file_uri::path_to_encoded_uri(path).ok_or(PlanError::Unsupported {
+        harness: "codex",
+        reason: "the store path cannot be encoded as a file URL",
+    })
 }
 
 #[cfg(test)]
@@ -389,10 +376,17 @@ mod tests {
 
     #[test]
     fn file_urls_escape_special_characters() {
-        assert_eq!(
-            file_url(Path::new("/a b/c#d"), "/a b/c#d"),
-            "file:///a%20b/c%23d"
-        );
+        for (raw, want) in [
+            ("/a b/c#d", "file:///a%20b/c%23d"),
+            (
+                r"\\?\unc\srv\my share\dir a",
+                "file://srv/my%20share/dir%20a",
+            ),
+            (r"\\?\C:\a b\c#d", "file:///C:/a%20b/c%23d"),
+            (r"C:\plain\p", "file:///C:/plain/p"),
+        ] {
+            assert_eq!(file_url(Path::new(raw)).unwrap(), want, "{raw}");
+        }
     }
 
     #[test]

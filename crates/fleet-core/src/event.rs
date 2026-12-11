@@ -592,7 +592,7 @@ impl ContentBlock {
     #[must_use]
     pub fn attached(path: &str, attachment: Attachment) -> Self {
         Self::Resource {
-            uri: format!("file://{path}"),
+            uri: crate::file_uri::path_to_literal_uri(path),
             attachment: Some(Box::new(attachment)),
         }
     }
@@ -600,12 +600,12 @@ impl ContentBlock {
     /// The local path and metadata of an attached file, if this block is one
     /// (a `Resource` with `attachment` and a `file://` URI).
     #[must_use]
-    pub fn as_attachment(&self) -> Option<(&str, &Attachment)> {
+    pub fn as_attachment(&self) -> Option<(std::borrow::Cow<'_, str>, &Attachment)> {
         match self {
             Self::Resource {
                 uri,
                 attachment: Some(meta),
-            } => uri.strip_prefix("file://").map(|path| (path, &**meta)),
+            } => crate::file_uri::strip_literal_uri(uri).map(|path| (path, &**meta)),
             _ => None,
         }
     }

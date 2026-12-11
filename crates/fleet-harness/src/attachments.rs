@@ -39,14 +39,14 @@ pub const PREAMBLE_TAIL: &str = "</system_instruction>";
 /// </system_instruction>
 /// ```
 #[must_use]
-pub fn preamble<'a>(paths: impl IntoIterator<Item = &'a str>) -> Option<String> {
+pub fn preamble<S: AsRef<str>>(paths: impl IntoIterator<Item = S>) -> Option<String> {
     let mut out = String::new();
     for path in paths {
         if out.is_empty() {
             out.push_str(PREAMBLE_HEAD);
         }
         out.push('\n');
-        out.push_str(path);
+        out.push_str(path.as_ref());
     }
     if out.is_empty() {
         return None;
@@ -83,7 +83,9 @@ pub fn split_preamble(text: &str) -> Option<(Vec<&str>, &str)> {
 
 /// The attached files of `input`, in order: each one's absolute path and
 /// metadata.
-pub fn attached(input: &TurnInput) -> impl Iterator<Item = (&str, &Attachment)> {
+pub fn attached(
+    input: &TurnInput,
+) -> impl Iterator<Item = (std::borrow::Cow<'_, str>, &Attachment)> {
     input.content.iter().filter_map(ContentBlock::as_attachment)
 }
 
@@ -162,7 +164,7 @@ mod tests {
             "<system_instruction>Review these attachments before responding to the user message:\n\
              /a/one.png\n/a/two.pdf\n</system_instruction>"
         );
-        assert_eq!(preamble([]), None);
+        assert_eq!(preamble::<&str>([]), None);
         let text = prefix_text(Some(&block), "what is this?");
         assert!(text.ends_with("</system_instruction>\n\nwhat is this?"));
         assert_eq!(prefix_text(None, "hi"), "hi");

@@ -89,10 +89,54 @@ pub(crate) fn daemon_session(me: u32) -> DaemonSession {
     ]
     .iter()
     .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()));
-    let console = super::win_pipe::console_process_ids();
-    resolve_windows_daemon_session(me, detach, in_agent_session, console.as_deref(), || {
-        fleet_proc::ProcessSnapshot::capture().map(|snap| snap.parent_chain(me, MAX_WALK))
+    let Some(init) = super::win_pipe::console_process_ids() else {
+        return DaemonSession::Unknown;
+    };
+    if detach && !in_agent_session && init.iter().all(|&pid| pid == me) {
+        return DaemonSession::Leads(me);
+    }
+    let mut last_snap = None;
+    let external = collect_external_console_pids(me, || {
+        let (snap, console) = (
+            fleet_proc::ProcessSnapshot::capture()?,
+            super::win_pipe::console_process_ids()?,
+        );
+        let s = last_snap.insert(snap);
+        let chains = console
+            .iter()
+            .filter(|&&p| p != me)
+            .map(|&p| (p, s.parent_chain(p, MAX_WALK)))
+            .collect();
+        Some((console, chains))
+    });
+    resolve_windows_daemon_session(me, detach, in_agent_session, external.as_deref(), || {
+        last_snap.as_ref().map(|s| s.parent_chain(me, MAX_WALK))
     })
+}
+
+#[cfg(windows)]
+fn collect_external_console_pids(
+    me: u32,
+    mut probe: impl FnMut() -> Option<(Vec<u32>, Vec<(u32, Vec<u32>)>)>,
+) -> Option<Vec<u32>> {
+    for _ in 0..3 {
+        let (console, chains) = probe()?;
+        let (mut unseen, mut ext) = (false, Vec::new());
+        for pid in console.into_iter().filter(|&p| p != me) {
+            let chain = chains
+                .iter()
+                .find(|(p, _)| *p == pid)
+                .map_or(&[][..], |(_, c)| c);
+            unseen |= chain.is_empty();
+            if !chain.contains(&me) {
+                ext.push(pid);
+            }
+        }
+        if ext.is_empty() || !unseen {
+            return Some(ext);
+        }
+    }
+    None
 }
 
 #[cfg(windows)]
@@ -895,7 +939,8 @@ mod win_tests {
 
     use super::{
         DaemonSession, PeerClass, Sessions, classify_windows_blocking, classify_with_snapshot,
-        classify_with_walk, resolve_windows_daemon_session, resolve_windows_shared_ancestor,
+        classify_with_walk, collect_external_console_pids, resolve_windows_daemon_session,
+        resolve_windows_shared_ancestor,
     };
     use crate::ctx::ProcessIdentity;
     use crate::server::win_pipe::verify_peer_and_job;
@@ -972,6 +1017,28 @@ mod win_tests {
         assert_eq!(
             resolve_windows_daemon_session(me, false, false, Some(&[me, 300]), || None),
             u
+        );
+        // Unresolved console peer or `None` probe fails closed; descendant peer is excluded.
+        let ch = || Some(vec![200, 300, 400]);
+        let unseen =
+            collect_external_console_pids(me, || Some((vec![me, 999], vec![(999, vec![])])));
+        let desc =
+            collect_external_console_pids(me, || Some((vec![me, 500], vec![(500, vec![me])])));
+        assert_eq!(
+            (
+                unseen.as_ref(),
+                collect_external_console_pids(me, || None),
+                desc.as_deref()
+            ),
+            (None, None, Some(&[][..]))
+        );
+        assert_eq!(
+            resolve_windows_daemon_session(me, true, false, unseen.as_deref(), ch),
+            u
+        );
+        assert_eq!(
+            resolve_windows_daemon_session(me, true, false, desc.as_deref(), ch),
+            l
         );
     }
 

@@ -2315,7 +2315,7 @@ fn real_file(base: &Path, rel: &str) -> bool {
 }
 
 /// Largest `marketplace.json` read.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 const MAX_MARKETPLACE_BYTES: u64 = 1024 * 1024;
 
 /// The text of `dir/.claude-plugin/marketplace.json`, read through real
@@ -2331,12 +2331,24 @@ fn marketplace_json(dir: &Path) -> Option<String> {
     read_marketplace_json(fd.into())
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn marketplace_json(dir: &Path) -> Option<String> {
+    let folder = real_subdir(dir, Path::new(".claude-plugin")).ok()?;
+    let file = fleet_core::win_fs::open_file_walk_no_follow(
+        &folder.join("marketplace.json"),
+        fleet_core::win_fs::FILE_GENERIC_READ,
+        fleet_core::win_fs::SHARE_ALL,
+    )
+    .ok()?;
+    read_marketplace_json(file)
+}
+
+#[cfg(not(any(unix, windows)))]
 fn marketplace_json(_dir: &Path) -> Option<String> {
     None
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn read_marketplace_json(file: std::fs::File) -> Option<String> {
     use std::io::Read as _;
     if !file.metadata().ok()?.is_file() {

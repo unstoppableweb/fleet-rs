@@ -1,5 +1,6 @@
 //! Filesystem boundaries for local attachments and references.
 
+use std::borrow::Cow;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -7,8 +8,8 @@ use std::sync::Arc;
 
 /// The literal path used by adapters that convert a file part to a mention.
 #[must_use]
-pub fn literal_reference(part: &str) -> Option<&str> {
-    part.strip_prefix("file://")
+pub fn literal_reference(part: &str) -> Option<Cow<'_, str>> {
+    crate::file_uri::parse_literal_reference(part)
 }
 
 /// Whether Claude must receive the text without native mention expansion.
@@ -124,6 +125,8 @@ fn check_in_home(
     let real = location.existing()?;
     #[cfg(unix)]
     check_link_count(&fs::metadata(&real)?)?;
+    #[cfg(windows)]
+    check_windows_link_count(&real)?;
     Ok(real)
 }
 
@@ -147,6 +150,8 @@ impl<'a> SourceLocation<'a> {
                 "the path must be absolute",
             ));
         }
+        #[cfg(windows)]
+        reject_reserved_windows_path(path)?;
         let (real, missing) = match path.canonicalize() {
             Ok(real) => (real, None),
             Err(error) if unresolved(&error) => {
@@ -200,6 +205,8 @@ impl<'a> SourceLocation<'a> {
         }
         #[cfg(unix)]
         check_link_count(&fs::metadata(&self.real)?)?;
+        #[cfg(windows)]
+        check_windows_link_count(&self.real)?;
         reference_mount(&self.real)?;
         Ok(Some(self.real))
     }
@@ -215,19 +222,19 @@ fn source_policy(
     let real = &location.real;
     let fleet_home = fleet_home.canonicalize().map_err(|_| protected())?;
     let own = checkout.is_some_and(|root| {
-        root.strip_prefix(fleet_home.join("worktrees"))
-            .is_ok_and(|suffix| suffix.components().count() == 2)
-            && real.starts_with(root)
+        strip_prefix_host(root, &fleet_home.join("worktrees"))
+            .is_some_and(|suffix| suffix.components().count() == 2)
+            && path_starts_with(real, root)
     }) || session.is_some_and(|id| {
         let dir = fleet_home.join("attachments").join(id.to_string());
         real.parent()
-            .is_some_and(|parent| parent == dir || parent == dir.join("staged"))
+            .is_some_and(|parent| path_eq(parent, &dir) || path_eq(parent, &dir.join("staged")))
     });
     let default_home = home.join(".fleet");
     let inside_default = own
         && default_home
             .canonicalize()
-            .is_ok_and(|default| fleet_home.starts_with(default));
+            .is_ok_and(|default| path_starts_with(&fleet_home, &default));
     let overrides = [
         "CODEX_HOME",
         "CLAUDE_CONFIG_DIR",
@@ -278,6 +285,28 @@ fn source_policy(
         PathBuf::from("/Library/Keychains"),
         PathBuf::from("/System/Library/Keychains"),
     ]);
+    #[cfg(windows)]
+    let roots = roots.chain(std::iter::once(home.join("_netrc"))).chain(
+        [
+            (
+                "APPDATA",
+                r"AppData\Roaming",
+                r"Microsoft\Credentials|Microsoft\Protect|GitHub CLI|gcloud|gnupg",
+            ),
+            (
+                "LOCALAPPDATA",
+                r"AppData\Local",
+                r"Microsoft\Credentials|Microsoft\Vault|agy",
+            ),
+        ]
+        .into_iter()
+        .flat_map(|(env, rel, subs)| {
+            [Some(home.join(rel)), configured(env)]
+                .into_iter()
+                .flatten()
+                .flat_map(move |d| subs.split('|').map(move |s| d.join(s)))
+        }),
+    );
     check_against(
         location.original,
         real,
@@ -367,13 +396,110 @@ fn missing_location(path: &Path, self_link: bool) -> io::Result<(PathBuf, PathBu
             let name = base.join(suffix);
             return Ok((base, name));
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            use crate::win_fs as w;
+            let _ = self_link;
+            let (ra, sh, op) = (w::FILE_READ_ATTRIBUTES, w::SHARE_ALL, w::FILE_OPEN);
+            let ok = match w::open_dir_walk_no_follow(&base) {
+                Ok(p) => {
+                    w::open_child_no_follow(&p, first, ra, sh, op, 0).is_err_and(|e| absent(&e))
+                }
+                Err(e) => {
+                    e.kind() == io::ErrorKind::NotADirectory
+                        && w::open_file_walk_no_follow(&base, ra, sh).is_ok()
+                }
+            };
+            if !ok {
+                return Err(protected());
+            }
+            return Ok((base.clone(), base.join(suffix)));
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = (base, first, self_link);
             return Err(protected());
         }
     }
     Err(protected())
+}
+
+#[cfg(windows)]
+fn reject_reserved_windows_path(path: &Path) -> io::Result<()> {
+    for part in path.components() {
+        if let std::path::Component::Normal(n) = part
+            && crate::win_fs::is_reserved_device_name(&n.to_string_lossy())
+        {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn windows_path_identity(path: &Path) -> io::Result<crate::win_fs::StableFileId> {
+    use crate::win_fs as w;
+    let f = w::open_dir_walk_no_follow(path)
+        .or_else(|_| w::open_file_walk_no_follow(path, w::FILE_READ_ATTRIBUTES, w::SHARE_ALL))?;
+    w::file_identity(&f)?.stable_id()
+}
+
+#[cfg(windows)]
+fn windows_leaf_id(path: &Path, opts: u32) -> io::Result<crate::win_fs::FileIdentity> {
+    use crate::win_fs as w;
+    let (p, l) = w::open_parent_and_leaf_no_follow(path)?;
+    let e = w::open_child_no_follow(
+        &p,
+        &l,
+        w::FILE_READ_ATTRIBUTES,
+        w::SHARE_ALL,
+        w::FILE_OPEN,
+        opts,
+    )?;
+    w::file_identity(&e)
+}
+
+#[cfg(windows)]
+fn verify_pinned_regular(path: &Path, pinned: &fs::File) -> io::Result<u64> {
+    use crate::win_fs as w;
+    let (eid, pid) = (
+        windows_leaf_id(path, w::FILE_NON_DIRECTORY_FILE)?,
+        w::file_identity(pinned)?,
+    );
+    if pid.is_dir()
+        || pid.is_reparse_point()
+        || pid.links != 1
+        || eid.stable_id()? != pid.stable_id()?
+    {
+        return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+    }
+    Ok(pid.size)
+}
+
+#[cfg(windows)]
+fn check_windows_link_count(path: &Path) -> io::Result<()> {
+    let id = windows_leaf_id(path, 0)?;
+    (id.is_dir() || id.links == 1)
+        .then_some(())
+        .ok_or_else(|| io::Error::from(io::ErrorKind::PermissionDenied))
+}
+
+#[cfg(windows)]
+use crate::win_fs::{
+    path_eq_ci as path_eq, path_starts_with_ci as path_starts_with,
+    strip_prefix_ci as strip_prefix_host,
+};
+#[cfg(not(windows))]
+fn path_starts_with(path: &Path, root: &Path) -> bool {
+    path.starts_with(root)
+}
+#[cfg(not(windows))]
+fn path_eq(a: &Path, b: &Path) -> bool {
+    a == b
+}
+#[cfg(not(windows))]
+fn strip_prefix_host(path: &Path, root: &Path) -> Option<PathBuf> {
+    path.strip_prefix(root).ok().map(Path::to_path_buf)
 }
 
 fn check_against(
@@ -388,6 +514,12 @@ fn check_against(
         .ancestors()
         .map(|ancestor| fs::metadata(ancestor).map(|meta| identity(&meta)))
         .collect::<io::Result<_>>()?;
+    #[cfg(windows)]
+    let ancestors: Vec<_> = existing
+        .unwrap_or(real)
+        .ancestors()
+        .map(windows_path_identity)
+        .collect::<io::Result<_>>()?;
     for root in roots {
         if !root.is_absolute() {
             return Err(io::Error::new(
@@ -395,20 +527,25 @@ fn check_against(
                 "protected store location is not absolute",
             ));
         }
-        if path.starts_with(&root) || real.starts_with(&root) {
+        if path_starts_with(path, &root) || path_starts_with(real, &root) {
             return Err(protected());
         }
         let protected_root = match fs::canonicalize(&root) {
             Ok(protected) => protected,
             Err(error) if absent(&error) => {
-                if existing.is_some() && real.starts_with(missing_location(&root, false)?.1) {
-                    return Err(protected());
+                if existing.is_some() {
+                    let (_, missing) = missing_location(&root, false)?;
+                    if path_starts_with(real, &missing) {
+                        return Err(protected());
+                    }
                 }
                 continue;
             }
             Err(error) => return Err(error),
         };
-        let inside = real.starts_with(&protected_root);
+        let inside = path_starts_with(real, &protected_root);
+        #[cfg(windows)]
+        let inside = inside || ancestors.contains(&windows_path_identity(&protected_root)?);
         #[cfg(unix)]
         let inside = inside || ancestors.contains(&identity(&fs::metadata(protected_root)?));
         if inside {
@@ -487,11 +624,27 @@ pub fn open_directory(path: &Path) -> io::Result<fs::File> {
     )
 }
 
+/// Opens an absolute directory without following a reparse point on the final
+/// component.
+///
+/// # Errors
+/// Refuses a missing directory, reparse point, or non-canonical component.
+#[cfg(windows)]
+pub fn open_directory(path: &Path) -> io::Result<fs::File> {
+    reject_reserved_windows_path(path)?;
+    crate::win_fs::open_dir_walk_no_follow(path)
+}
+
 /// An open sent file, held from daemon preparation through adapter delivery.
+///
+/// Keeps the canonical native filesystem path (`path`) separate from the
+/// transport `file://` URI (`uri`) so OS handle checks use the canonical native
+/// path while wire delivery uses the validated transport URI.
 #[derive(Clone, Debug)]
 pub struct PreparedAttachment {
     session: crate::SessionId,
     path: PathBuf,
+    uri: String,
     file: Arc<fs::File>,
     #[cfg(feature = "test-support")]
     before_read: Option<fn(&Path) -> io::Result<()>>,
@@ -501,6 +654,7 @@ impl PartialEq for PreparedAttachment {
     fn eq(&self, other: &Self) -> bool {
         self.session == other.session
             && self.path == other.path
+            && self.uri == other.uri
             && Arc::ptr_eq(&self.file, &other.file)
     }
 }
@@ -518,29 +672,47 @@ impl PreparedAttachment {
         path: &Path,
         file: impl Into<Arc<fs::File>>,
     ) -> io::Result<Self> {
+        let expected_dir = home
+            .canonicalize()?
+            .join("attachments")
+            .join(session.to_string());
         if !path.is_absolute()
-            || path.parent()
-                != Some(
-                    home.canonicalize()?
-                        .join("attachments")
-                        .join(session.to_string())
-                        .as_path(),
-                )
+            || !path
+                .parent()
+                .is_some_and(|parent| path_eq(parent, &expected_dir))
         {
             return Err(invalid_copy());
         }
+        let canonical_path = expected_dir.join(path.file_name().ok_or_else(invalid_copy)?);
+        let uri = canonical_path
+            .to_str()
+            .and_then(crate::file_uri::try_path_to_literal_uri)
+            .ok_or_else(invalid_copy)?;
         let file = file.into();
         #[cfg(target_os = "linux")]
         check_filesystem(&file)?;
         let copy = Self {
             session,
-            path: path.to_owned(),
+            path: canonical_path,
+            uri,
             file,
             #[cfg(feature = "test-support")]
             before_read: None,
         };
         copy.verified_size()?;
         Ok(copy)
+    }
+
+    /// The canonical native path for this prepared copy.
+    #[must_use]
+    pub fn native_path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The validated transport `file://` URI for this prepared copy.
+    #[must_use]
+    pub fn transport_uri(&self) -> &str {
+        &self.uri
     }
 
     #[cfg(feature = "test-support")]
@@ -552,7 +724,15 @@ impl PreparedAttachment {
     /// Whether this delivery names exactly this copy and its owning session.
     #[must_use]
     pub fn matches(&self, session: crate::SessionId, path: &Path) -> bool {
-        self.session == session && self.path == path
+        self.session == session && path_eq(&self.path, path)
+    }
+
+    /// Whether this delivery's transport URI matches this copy and owning session.
+    #[must_use]
+    pub fn matches_uri(&self, session: crate::SessionId, uri: &str) -> bool {
+        self.session == session
+            && crate::file_uri::parse_local_file_uri(uri)
+                .is_some_and(|path| self.matches(session, Path::new(path.as_ref())))
     }
 
     /// Checks the name against the pinned descriptor without opening the file again.
@@ -579,7 +759,11 @@ impl PreparedAttachment {
             }
             u64::try_from(pinned.st_size).map_err(|_| invalid_copy())
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            verify_pinned_regular(&self.path, &self.file).map_err(|_| invalid_copy())
+        }
+        #[cfg(not(any(unix, windows)))]
         Err(io::ErrorKind::Unsupported.into())
     }
 
@@ -603,7 +787,20 @@ impl PreparedAttachment {
             }
             Ok((size, bytes))
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            let size = self.verified_size()?;
+            let mut bytes = vec![0; usize::try_from(size).unwrap_or(usize::MAX).min(limit)];
+            #[cfg(feature = "test-support")]
+            if let Some(hook) = self.before_read {
+                hook(&self.path)?;
+            }
+            crate::win_fs::read_exact_at(&self.file, &mut bytes, 0)?;
+            (crate::win_fs::file_identity(&self.file)?.size == size)
+                .then_some((size, bytes))
+                .ok_or_else(invalid_copy)
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = limit;
             Err(io::ErrorKind::Unsupported.into())
@@ -638,13 +835,13 @@ pub fn open_regular(path: &Path) -> io::Result<fs::File> {
     if !path.is_absolute() {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    let expected = fs::symlink_metadata(path)?;
-    if !expected.is_dir() && !expected.is_file() {
-        return Err(protected());
-    }
     #[cfg(unix)]
     {
         use rustix::fs::OFlags;
+        let expected = fs::symlink_metadata(path)?;
+        if !expected.is_dir() && !expected.is_file() {
+            return Err(protected());
+        }
         let file = open_without_links(path, OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY)?;
         let opened = file.metadata()?;
         check_link_count(&opened)?;
@@ -661,7 +858,15 @@ pub fn open_regular(path: &Path) -> io::Result<fs::File> {
         check_filesystem(&file)?;
         Ok(file)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use crate::win_fs as wfs;
+        reject_reserved_windows_path(path)?;
+        let file = wfs::open_file_walk_no_follow(path, wfs::FILE_GENERIC_READ, wfs::SHARE_ALL)?;
+        verify_pinned_regular(path, &file)?;
+        Ok(file)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -1050,10 +1255,20 @@ mod tests {
             "aws-config",
             "web-token",
         ];
+        let extra = if cfg!(windows) {
+            "_netrc|appdata/Microsoft/Credentials/c|appdata/Microsoft/Protect/k|appdata/GitHub CLI/h|appdata/gcloud/c|appdata/gnupg/secring.gpg|localappdata/Microsoft/Credentials/c|localappdata/Microsoft/Vault/v|localappdata/agy/c"
+        } else {
+            ""
+        };
+        let all = || {
+            files
+                .into_iter()
+                .chain(extra.split('|').filter(|s| !s.is_empty()))
+        };
         if let Some(root) = std::env::var_os(CASE) {
             let root = PathBuf::from(root);
             let fleet = root.join("fleet");
-            for name in files {
+            for name in all() {
                 let file = root.join(name);
                 assert!(
                     checked_path(&file, &fleet)
@@ -1072,37 +1287,95 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let root = dir.path().canonicalize()?;
         fs::create_dir(root.join("fleet"))?;
-        for name in files.into_iter().chain(["xdg/ordinary"]) {
+        for name in all().chain(["xdg/ordinary"]) {
             let file = root.join(name);
             fs::create_dir_all(file.parent().unwrap())?;
             fs::write(file, b"fixture")?;
         }
-        let status = std::process::Command::new(std::env::current_exe()?)
-            .args(["--exact", "attachment::paths::tests::credential_stores_are_not_attachment_or_reference_sources"])
-            .env(CASE, &root).env("HOME", &root)
-            .env("XDG_CONFIG_HOME", root.join("xdg")).env("DOCKER_CONFIG", root.join("docker"))
-            .env("KUBECONFIG", std::env::join_paths([root.join("kube-one"),root.join("kube-two")]).unwrap())
-            .env("AWS_SHARED_CREDENTIALS_FILE", root.join("aws-credentials")).env("AWS_CONFIG_FILE", root.join("aws-config")).env("AWS_WEB_IDENTITY_TOKEN_FILE", root.join("web-token"))
-            .status()?;
-        assert!(status.success());
+        let kube = std::env::join_paths([root.join("kube-one"), root.join("kube-two")]).unwrap();
+        let mut cmd = std::process::Command::new(std::env::current_exe()?);
+        cmd.args([
+            "--exact",
+            "attachment::paths::tests::credential_stores_are_not_attachment_or_reference_sources",
+        ])
+        .envs([
+            (CASE, root.as_os_str()),
+            ("HOME", root.as_os_str()),
+            ("USERPROFILE", root.as_os_str()),
+            ("KUBECONFIG", &kube),
+        ]);
+        for (k, v) in [
+            ("APPDATA", "appdata"),
+            ("LOCALAPPDATA", "localappdata"),
+            ("XDG_CONFIG_HOME", "xdg"),
+            ("DOCKER_CONFIG", "docker"),
+            ("AWS_SHARED_CREDENTIALS_FILE", "aws-credentials"),
+            ("AWS_CONFIG_FILE", "aws-config"),
+            ("AWS_WEB_IDENTITY_TOKEN_FILE", "web-token"),
+        ] {
+            cmd.env(k, root.join(v));
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt as _;
+            cmd.creation_flags(0x0800_0000);
+        }
+        assert!(cmd.status()?.success());
         Ok(())
     }
 
     #[test]
-    fn claude_settings_are_not_an_attachment_source() -> io::Result<()> {
-        let home = tempfile::tempdir()?;
-        let settings = home.path().join(".claude.json");
-        fs::create_dir(home.path().join("fleet"))?;
-        fs::write(&settings, b"synthetic settings")?;
+    fn prepared_attachment_separates_native_identity_from_transport_uri() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (home, sid) = (dir.path().canonicalize()?, crate::SessionId::new());
+        let stored = home.join("attachments").join(sid.to_string()).join("n.txt");
+        fs::create_dir_all(stored.parent().unwrap())?;
+        fs::write(&stored, b"hello")?;
+        let copy = PreparedAttachment::bind(&home, sid, &stored, open_regular(&stored)?)?;
+        let meta = crate::attachment::Attachment {
+            name: "n.txt".into(),
+            kind: crate::attachment::AttachmentKind::File,
+            mime: "text/plain".into(),
+            size: 5,
+        };
+        let blk = crate::event::ContentBlock::attached(copy.native_path().to_str().unwrap(), meta);
+        let (dec, dm) = blk.as_attachment().unwrap();
         assert!(
-            check_in_home(
-                &settings,
-                &fs::canonicalize(home.path())?.join("fleet"),
-                home.path(),
-                None
-            )
-            .is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied)
+            copy.matches(sid, Path::new(dec.as_ref())) && copy.matches(sid, copy.native_path())
         );
+        assert!(copy.matches_uri(sid, copy.transport_uri()) && copy.verified_size()? == 5);
+        assert!(!copy.matches(crate::SessionId::new(), Path::new(dec.as_ref())));
+        #[cfg(windows)]
+        {
+            let st = crate::win_fs::strip_verbatim(&stored.to_string_lossy());
+            let alt = st.to_ascii_uppercase().replace('\\', "/");
+            assert!(copy.matches(sid, Path::new(&st)) && copy.matches(sid, Path::new(&alt)));
+            let u = crate::event::ContentBlock::attached(r"\\?\UNC\s\sh\a.png", dm.clone());
+            assert_eq!(
+                u.as_attachment().map(|(p, _)| p.into_owned()).as_deref(),
+                Some(r"\\s\sh\a.png")
+            );
+            let miss = dir.path().join("absent").join("leaf.txt");
+            assert!(check_against(&miss, &miss, None, std::iter::empty()).is_err());
+            let (outside, junc) = (tempfile::tempdir()?, dir.path().join("redirect"));
+            let (pd, ii) = (io::ErrorKind::PermissionDenied, io::ErrorKind::InvalidInput);
+            fs::write(outside.path().join("note.txt"), b"outside")?;
+            tempfile::create_ntfs_junction(&junc, outside.path())?;
+            assert_eq!(open_regular(&junc.join("note.txt")).unwrap_err().kind(), pd);
+            assert_eq!(open_directory(&junc).unwrap_err().kind(), pd);
+            fs::remove_dir(&junc)?;
+            for bad in [r"C:\tmp\CON", r"C:\tmp\NUL.txt", r"C:\tmp\aux "] {
+                let p = Path::new(bad);
+                assert_eq!(SourceLocation::resolve(p).unwrap_err().kind(), ii);
+                assert_eq!(open_regular(p).unwrap_err().kind(), ii);
+            }
+        }
+        let _ = dm;
+        let settings = dir.path().join(".claude.json");
+        fs::create_dir(dir.path().join("fleet"))?;
+        fs::write(&settings, b"x")?;
+        let err = check_in_home(&settings, &home.join("fleet"), dir.path(), None).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
         Ok(())
     }
 }

@@ -3,8 +3,12 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus};
-use std::time::{Duration, Instant};
+#[cfg(unix)]
+use std::process::Command;
+use std::process::{Child, ExitStatus};
+use std::time::Duration;
+#[cfg(unix)]
+use std::time::Instant;
 
 /// A child that is killed and synchronously reaped even if the runtime unwinds.
 pub(crate) struct ChildGuard(pub(crate) Child);
@@ -70,6 +74,7 @@ impl Drop for AsyncChildGuard {
     }
 }
 
+#[cfg(unix)]
 impl Drop for ChildGuard {
     fn drop(&mut self) {
         // Retain the handle until wait returns; taking it before a timed wait
@@ -102,18 +107,37 @@ impl Drop for ChildGuard {
     }
 }
 
+#[cfg(not(unix))]
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if !matches!(self.0.try_wait(), Ok(Some(_))) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+}
+
 /// Daemons started indirectly by CLI/MCP/client calls have their own process
 /// group and their Child is owned by the client's reaper. Keep their home alive
 /// until they are gone, including a startup that never wrote discovery.
-pub(crate) struct HomeGuard(pub(crate) PathBuf);
+pub(crate) struct HomeGuard {
+    home: PathBuf,
+    #[cfg(windows)]
+    created_at: u64,
+}
 
 impl HomeGuard {
     pub(crate) fn new(home: &Path) -> Self {
-        Self(home.to_owned())
+        Self {
+            home: home.to_owned(),
+            #[cfg(windows)]
+            created_at: win_guard::current_filetime(),
+        }
     }
 }
 
 /// Only fleetd processes whose --home argument is this test's unique directory.
+#[cfg(unix)]
 pub(crate) fn pids_for_home(home: &Path) -> Vec<rustix::process::Pid> {
     let Ok(out) = Command::new("ps")
         .args(["-axww", "-o", "pid=,args="])
@@ -140,10 +164,11 @@ pub(crate) fn pids_for_home(home: &Path) -> Vec<rustix::process::Pid> {
         .collect()
 }
 
+#[cfg(unix)]
 impl Drop for HomeGuard {
     fn drop(&mut self) {
         use rustix::process::{Signal, WaitOptions, kill_process, test_kill_process, waitpid};
-        let pids = pids_for_home(&self.0);
+        let pids = pids_for_home(&self.home);
         // A normal teardown lets fleetd reap its agents; a stuck daemon
         // still gets SIGKILL. No CLI subprocess can wedge this Drop.
         for &pid in &pids {
@@ -163,18 +188,151 @@ impl Drop for HomeGuard {
                 if !killed && Instant::now() >= kill_at {
                     // The original process can have exited and its PID been
                     // reused during the grace period. Never kill its successor.
-                    if !pids_for_home(&self.0).contains(&pid) {
+                    if !pids_for_home(&self.home).contains(&pid) {
                         break;
                     }
                     let _ = kill_process(pid, Signal::KILL);
                     killed = true;
                 }
                 if Instant::now() >= deadline {
-                    eprintln!("test daemon {pid} for {} did not exit", self.0.display());
+                    eprintln!("test daemon {pid} for {} did not exit", self.home.display());
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(5));
             }
         }
+    }
+}
+
+#[cfg(windows)]
+pub(crate) use win_guard::process_is_alive;
+
+#[cfg(windows)]
+#[expect(
+    unsafe_code,
+    reason = "test teardown verifies Windows process identity and same-user SID before terminating"
+)]
+mod win_guard {
+    use std::ffi::{OsStr, OsString, c_void};
+    use std::os::windows::ffi::OsStringExt as _;
+    use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
+    use std::path::{Path, PathBuf};
+    use std::{mem::size_of, ptr::null_mut};
+    type H = *mut c_void;
+    type Ft = [u32; 2];
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> H;
+        fn GetLastError() -> u32;
+        fn GetProcessTimes(p: H, c: *mut Ft, e: *mut Ft, k: *mut Ft, u: *mut Ft) -> i32;
+        fn GetSystemTimeAsFileTime(ft: *mut Ft);
+        fn OpenProcess(a: u32, inh: i32, pid: u32) -> H;
+        fn QueryFullProcessImageNameW(p: H, fl: u32, buf: *mut u16, sz: *mut u32) -> i32;
+        fn TerminateProcess(p: H, code: u32) -> i32;
+        fn WaitForSingleObject(h: H, ms: u32) -> u32;
+    }
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn OpenProcessToken(p: H, a: u32, o: *mut H) -> i32;
+        fn GetTokenInformation(t: H, c: u32, b: H, l: u32, r: *mut u32) -> i32;
+        fn EqualSid(a: H, b: H) -> i32;
+    }
+    pub(crate) fn current_filetime() -> u64 {
+        let mut ft: Ft = [0; 2];
+        // SAFETY: `ft` is writable storage for `GetSystemTimeAsFileTime`.
+        unsafe { GetSystemTimeAsFileTime(&raw mut ft) };
+        (u64::from(ft[1]) << 32) | u64::from(ft[0])
+    }
+    pub(crate) fn process_is_alive(pid: u32) -> bool {
+        // SAFETY: `OpenProcess` returns null or an owned handle; `WaitForSingleObject` checks exit.
+        pid != 0
+            && unsafe {
+                let raw = OpenProcess(0x0010_1000, 0, pid);
+                if raw.is_null() {
+                    GetLastError() != 87
+                } else {
+                    let h = OwnedHandle::from_raw_handle(raw);
+                    WaitForSingleObject(h.as_raw_handle(), 0) != 0
+                }
+            }
+    }
+    fn same_user_sid(proc_handle: H) -> bool {
+        const W: usize = 128usize.div_ceil(size_of::<usize>());
+        let sid_buf = |p: H| -> Option<[usize; W]> {
+            let (mut raw, mut buf, mut need) = (null_mut(), [0usize; W], 0u32);
+            let cap = u32::try_from(std::mem::size_of_val(&buf)).unwrap_or(0);
+            // SAFETY: `p` is a valid process handle; `buf` holds `TOKEN_USER` + trailing SID.
+            unsafe {
+                if OpenProcessToken(p, 0x0008, &raw mut raw) == 0 {
+                    return None;
+                }
+                let t = OwnedHandle::from_raw_handle(raw);
+                let (th, bp) = (t.as_raw_handle(), buf.as_mut_ptr().cast());
+                let ok = GetTokenInformation(th, 1, bp, cap, &raw mut need);
+                (ok != 0 && usize::try_from(need).unwrap_or(0) >= size_of::<usize>() && buf[0] != 0)
+                    .then_some(buf)
+            }
+        };
+        // SAFETY: `GetCurrentProcess` is valid; both `buf[0]` pointers live inside `a`/`b`.
+        unsafe {
+            let (Some(a), Some(b)) = (sid_buf(GetCurrentProcess()), sid_buf(proc_handle)) else {
+                return false;
+            };
+            EqualSid(a[0] as H, b[0] as H) != 0
+        }
+    }
+    pub(crate) fn drop_home(home: &Path, created_at: u64) {
+        use fleet_core::win_fs as wfs;
+        let exp = wfs::home_pipe_path(home);
+        let mut pids: Vec<u32> = wfs::home_pipe_server_pid(home).into_iter().collect();
+        for name in ["daemon.json", "starting.json"] {
+            if let Ok(text) = std::fs::read_to_string(home.join("run").join(name))
+                && let Ok(v) = serde_json::from_str::<serde_json::Value>(&text)
+                && exp.as_deref().is_some_and(|e| {
+                    v["socket"]
+                        .as_str()
+                        .is_some_and(|s| wfs::path_eq_ci(Path::new(s), e))
+                })
+            {
+                pids.extend(v["pid"].as_u64().and_then(|n| u32::try_from(n).ok()));
+            }
+        }
+        pids.sort_unstable();
+        pids.dedup();
+        let min_ft = created_at.saturating_sub(1_000_000);
+        for pid in pids {
+            // SAFETY: Verifies image basename, creation time, and same-user SID on one pinned handle.
+            unsafe {
+                let raw = OpenProcess(0x0010_1001, 0, pid);
+                if raw.is_null() {
+                    continue;
+                }
+                let h = OwnedHandle::from_raw_handle(raw);
+                let (mut ft, mut buf, mut len) = ([[0u32; 2]; 4], [0u16; 1024], 1024u32);
+                let (rh, p) = (h.as_raw_handle(), ft.as_mut_ptr());
+                let ok_img = QueryFullProcessImageNameW(rh, 0, buf.as_mut_ptr(), &raw mut len) != 0
+                    && PathBuf::from(OsString::from_wide(
+                        &buf[..usize::try_from(len).unwrap_or(0).min(1024)],
+                    ))
+                    .file_name()
+                    .and_then(OsStr::to_str)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("fleetd.exe"));
+                if ok_img
+                    && GetProcessTimes(rh, p, p.add(1), p.add(2), p.add(3)) != 0
+                    && ((u64::from(ft[0][1]) << 32) | u64::from(ft[0][0])) >= min_ft
+                    && same_user_sid(rh)
+                {
+                    let _ = TerminateProcess(rh, 1);
+                    let _ = WaitForSingleObject(rh, 5_000);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for HomeGuard {
+    fn drop(&mut self) {
+        win_guard::drop_home(&self.home, self.created_at);
     }
 }

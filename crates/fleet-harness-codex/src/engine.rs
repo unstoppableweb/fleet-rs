@@ -223,7 +223,7 @@ impl SharedState {
             if self.attached.len() == MAX_QUEUED_ATTACHED {
                 self.attached.remove(0);
             }
-            self.attached.push((path.to_owned(), meta.clone()));
+            self.attached.push((path.into_owned(), meta.clone()));
         }
     }
 

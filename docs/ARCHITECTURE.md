@@ -1756,7 +1756,7 @@ daemon restart without a persisted counter or deleted-child records.
   appears in the refusal, without the file path.
   External files and local file references exclude Fleet and board data,
   provider stores (including `~/.claude.json`), OS keychains, SSH, AWS, GitHub
-  CLI, netrc, Docker credentials and Kubernetes configuration. The list also covers GPG, Git credentials, Google Cloud, Azure, Cargo and npm credentials, including configured store locations. Fleet refuses protected sources before reporting file details. Cleanup warnings report the error kind, not the path. File attachments and references require a single link for regular files. An external attachment cannot come from another registered checkout. A local file
+  CLI, netrc, Docker credentials and Kubernetes configuration. The list also covers GPG, Git credentials, Google Cloud, Azure, Cargo and npm credentials, including configured store locations, plus Windows credential and DPAPI stores (`%APPDATA%\Microsoft\Credentials`, `%APPDATA%\Microsoft\Protect`, `%LOCALAPPDATA%\Microsoft\Credentials`, `%LOCALAPPDATA%\Microsoft\Vault`, `%APPDATA%\GitHub CLI`, `%APPDATA%\gcloud`, `%LOCALAPPDATA%\agy`). Fleet refuses protected sources before reporting file details. Cleanup warnings report the error kind, not the path. File attachments and references require a single link for regular files. On Windows, Fleet opens attachments and session directories without following reparse points, requires non-zero handle identity (`volume_serial`, `file_index`) before reading, moving, or unlinking, pins explicit owner-only protected DACLs (`O:<user_sid>D:P(...)`) for private folders and atomic private files, and keeps canonical native paths separate from `file://` URIs parsed through one host-aware URI contract (supporting drive, `localhost`, and UNC paths). An external attachment cannot come from another registered checkout. A local file
   reference may name the receiving session’s checkout, but not another registered
   checkout or Fleet-private state. Fleet checks the spelling the selected adapter
   forwards, including Claude text parts that become references. It excludes system
@@ -8310,10 +8310,15 @@ that can ignore fresh route settings, including a new gateway token, so it
 cannot safely implement parking for authentication changes.
 
 **Secrets** (`fleet-daemon::secrets`): `SecretRef` strings only name a source.
-`env:NAME` reads the daemon's environment live; `file:PATH` requires no
-group/other access (0600), is a regular file owned by the daemon's user (not a
-symlink), is opened once with `O_NOFOLLOW` and judged by `fstat` on the open
-descriptor (no check-then-open race), is read through a 16 KiB cap and uses the
+`env:NAME` reads the daemon's environment live; `file:PATH` requires a
+host-native absolute path (or `~/…`, and `~\…` on Windows, with no `..`
+traversal or home-boundary escape), no group/other
+access (mode 0600 on Unix; on Windows, a non-null DACL restricted to the
+current user plus `LocalSystem`/`Administrators` and owned by the current
+user, or the token's default owner to support elevated tokens whose default
+owner is Administrators), is a regular file (not a symlink or reparse point),
+is opened once without following links and judged on the open descriptor or
+handle with non-zero identity (no check-then-open race), is read through a 16 KiB cap and uses the
 first line; `keychain:SERVICE/ACCOUNT` runs `/usr/bin/security
 find-generic-password -w` (macOS). File and keychain results are cached for
 5 s **including failures** (a broken keychain costs one `security` spawn per
@@ -8339,10 +8344,11 @@ a `0600` secret file is outside this boundary.
 Managed MCP server slots (§10a) use the same `env:`, `file:` and `keychain:`
 references, plus `stored` values held by fleet. The `file:` resolver refuses
 any file that is a vault entry, judged on the descriptor it opened (device and
-inode against the vault's entries), so symlinked ancestors, `..` and hard links
+inode on Unix, or volume serial and file index on Windows, against the vault's
+entries), so symlinked ancestors, reparse points, `..` and hard links
 cannot name a vault entry and nothing can swap the path between check and read.
 The check runs on actual reads only, never on cache hits. The vault is
-under that 0700 directory; each entry is a 0600 file named by the hex
+under that 0700 (or owner-only protected DACL on Windows) directory; each entry is a 0600 (or owner-only protected DACL) file named by the hex
 SHA-256 of its logical id (for example `mcp-value/<server>/<slot>`), written
 through a private temporary file, `fsync` and rename. The exceptions are the
 vault's headers, 0600 files that keep readable names so nobody deletes them as
@@ -11787,8 +11793,9 @@ macOS Apple Silicon first. Linux: daemon + CLI must build and pass tests
 (CI). Windows: headless libraries and binaries compile for ARM64 and x64, with
 process supervision (`fleet-proc`), named-pipe IPC with owner-only protected
 DACLs and mutual `TokenUser` SID checks, file-based startup/instance locks,
-and fail-closed Windows caller classification. Windows `FileVault` and
-attachment storage follow in the next Windows change.
+fail-closed Windows caller classification, handle-based no-reparse filesystem
+and ACL safety, file vaults, attachments, and path/URI handling; the Windows
+Credential Manager vault key backend lands as a follow-up.
 
 **Secure storage needs an OS keychain** (owner decision, 2026-11-10).
 - The vault's key-encryption key lives in the macOS login Keychain or the
