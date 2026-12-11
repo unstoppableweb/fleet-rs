@@ -1357,10 +1357,11 @@ impl Inner {
     pub(super) fn prepare_turn(
         self: &Arc<Self>,
         session: SessionId,
-        input: TurnInput,
+        mut input: TurnInput,
         from: TurnFrom,
         ceiling: fleet_core::model::PermissionMode,
     ) -> PreparedTurn {
+        let queued_mail_head = input.meta.take_queued_mail_head();
         if !self.interest.contains(session) {
             return PreparedTurn::unchanged(input);
         }
@@ -1420,6 +1421,12 @@ impl Inner {
             origins.push(InputOrigin::Report);
         }
         let mut starts = vec![None; origins.len()];
+        if queued_mail_head {
+            content.push(input.content.remove(0));
+            origins.push(InputOrigin::Mail);
+            starts.push(input.meta.authored_start(0));
+            input.meta.remove_origin(0);
+        }
         let mut riders = Vec::with_capacity(mail.len());
         let mail = mail
             .into_iter()
@@ -1509,12 +1516,14 @@ impl Inner {
             .authority
             .clone()
             .map(|authority| self.queued_guard(mail.from, session, authority));
+        let mut input = mail_input(&mail.from, &mail.text);
+        input.meta.mark_queued_mail_head();
         let sent = self
             .sessions
             .send_turn_as_guarded(
                 &notice_ctx(),
                 session,
-                mail_input(&mail.from, &mail.text),
+                input,
                 Provenance::Agent { from: mail.from },
                 guard,
             )

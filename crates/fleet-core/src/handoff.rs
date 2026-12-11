@@ -442,9 +442,21 @@ struct MetaFields {
     authored_starts: Vec<Option<usize>>,
     source: Option<crate::source::SentSource>,
     held_settings: Option<HeldSettings>,
+    queued_mail_head: bool,
 }
 
 impl InputMeta {
+    pub fn mark_queued_mail_head(&mut self) {
+        self.fields().queued_mail_head = true;
+    }
+
+    #[must_use]
+    pub fn take_queued_mail_head(&mut self) -> bool {
+        self.0
+            .as_deref_mut()
+            .is_some_and(|fields| std::mem::take(&mut fields.queued_mail_head))
+    }
+
     #[must_use]
     pub fn held_settings(&self) -> Option<&HeldSettings> {
         self.0.as_deref()?.held_settings.as_ref()

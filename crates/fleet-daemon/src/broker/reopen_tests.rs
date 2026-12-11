@@ -10131,41 +10131,61 @@ async fn cutover_delegate_message_does_not_use_planned_authority_after_a_read_er
     .unwrap();
 }
 
+async fn peer_mail_dispatch_rig() -> (
+    Rig,
+    SessionId,
+    SessionId,
+    tokio::sync::mpsc::UnboundedReceiver<DispatchAttempt>,
+) {
+    let rig = Rig::new().await;
+    let (submissions, observed) = tokio::sync::mpsc::unbounded_channel();
+    *rig.probe.dispatch.lock() = Some(submissions);
+    let sender = rig.root().await;
+    let recipient = rig.root_with("fake:dispatch_gate=1").await;
+    rig.wait_state(recipient, &SessionState::Idle).await;
+    (rig, sender, recipient, observed)
+}
+
+fn queue_test_peer_mail(rig: &Rig, sender: SessionId, recipient: SessionId, text: &str) {
+    use super::state::{Caps, Mail};
+    let inner = rig.inner();
+    let mail = Mail {
+        from: sender,
+        text: text.into(),
+        authority: None,
+    };
+    inner
+        .state
+        .lock()
+        .push_mail(recipient, mail, Caps::of(&inner.limits()))
+        .unwrap();
+}
+
 #[tokio::test]
 async fn restored_peer_mail_gets_one_idle_recheck() {
-    use super::state::{Caps, Mail};
+    assert_peer_mail_idle_recheck(HarnessError::Busy).await;
+}
 
+#[tokio::test]
+async fn restored_peer_mail_rechecks_after_unavailable() {
+    assert_peer_mail_idle_recheck(HarnessError::Unavailable("synthetic refusal".into())).await;
+}
+
+async fn assert_peer_mail_idle_recheck(refusal: HarnessError) {
     tokio::time::timeout(WAIT, async {
-        let rig = Rig::new().await;
-        let (submissions, mut observed) = tokio::sync::mpsc::unbounded_channel();
-        *rig.probe.dispatch.lock() = Some(submissions);
-        let sender = rig.root().await;
-        let recipient = rig.root_with("fake:dispatch_gate=1").await;
-        rig.wait_state(recipient, &SessionState::Idle).await;
+        let (rig, sender, recipient, mut observed) = peer_mail_dispatch_rig().await;
         let inner = rig.inner();
         let text = "restore this peer message";
-        inner
-            .state
-            .lock()
-            .push_mail(
-                recipient,
-                Mail {
-                    from: sender,
-                    text: text.into(),
-                    authority: None,
-                },
-                Caps::of(&inner.limits()),
-            )
-            .unwrap();
+        queue_test_peer_mail(&rig, sender, recipient, text);
 
         inner.after_idle(recipient);
         let first = observed.recv().await.unwrap();
-        first.reply.send(Err(HarnessError::Busy)).unwrap();
+        first.reply.send(Err(refusal)).unwrap();
         let Ok(Some(retry)) = tokio::time::timeout(Duration::from_secs(2), observed.recv()).await
         else {
-            assert_eq!(rig.state(recipient).await, SessionState::Idle);
-            assert_eq!(inner.state.lock().mail[&recipient][0].text, text);
-            panic!("mail was restored to an idle recipient with no second dispatch");
+            let state = rig.state(recipient).await;
+            let queued = inner.state.lock().mail.contains_key(&recipient);
+            panic!("no second dispatch: recipient={state:?}, mail queued={queued}");
         };
         assert_ne!(first.turn, retry.turn);
         assert_eq!(retry.session, recipient);
@@ -10200,6 +10220,42 @@ async fn restored_peer_mail_gets_one_idle_recheck() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn restored_peer_mail_precedes_newer_riders() {
+    use fleet_core::handoff::InputOrigin::Mail;
+
+    let (rig, sender, recipient, mut observed) = peer_mail_dispatch_rig().await;
+    queue_test_peer_mail(&rig, sender, recipient, "A");
+    rig.inner().after_idle(recipient);
+    let first = tokio::time::timeout(WAIT, observed.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    queue_test_peer_mail(&rig, sender, recipient, "B");
+    first.reply.send(Err(HarnessError::Busy)).unwrap();
+    let retry = tokio::time::timeout(WAIT, observed.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let input = &retry.input;
+    let texts: Vec<_> = input
+        .content
+        .iter()
+        .enumerate()
+        .map(|(index, block)| match block {
+            ContentBlock::Text { text } => {
+                text[input.meta.authored_start(index).unwrap()..].trim_end()
+            }
+            _ => panic!("expected peer text"),
+        })
+        .collect();
+    assert_eq!(texts, ["A", "B"], "restored head must come first");
+    assert_eq!(input.meta.origins(), [Mail, Mail]);
+    retry.reply.send(Ok(())).unwrap();
+    rig.turn_ended(recipient, retry.turn).await;
+    rig.kernel.shutdown().await;
 }
 
 #[tokio::test]

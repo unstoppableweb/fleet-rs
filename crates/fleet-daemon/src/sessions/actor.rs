@@ -3370,9 +3370,7 @@ impl Actor {
                 ServiceError::from(error).not_sent().into()
             } else {
                 match CallError::from(error) {
-                    CallError::Rejected(error) if additions.dispatch_fence.is_some() => {
-                        error.not_sent().into()
-                    }
+                    CallError::Rejected(error) => error.not_sent().into(),
                     other => other,
                 }
             })
@@ -3420,6 +3418,8 @@ impl Actor {
                         && !matches!(failed.error, CallError::Reopen)
                     {
                         failed.error.into_service(self.id).not_sent().into()
+                    } else if known_unsent && matches!(failed.error, CallError::Rejected(_)) {
+                        failed.delivery_error(self.id).into()
                     } else {
                         CallError::from(failed)
                     }
