@@ -123,6 +123,7 @@ use actor::{CallError, Command, ReportSteerCmd, SteerCmd};
 pub(crate) use actor::{REPORT_STEER_BUDGET, ReportSteer, ReportSteerOutcome};
 use env::Env;
 pub(crate) use hooks::OwnedEnd;
+pub use hooks::TurnDelivery;
 pub use hooks::{
     OpenGrant, PreparedTurn, Reopen, ReopenId, SessionEnd, SessionHooks, SharedHooks, TurnClaim,
     TurnEnd, TurnEndSource, TurnFrom, TurnRider, UsageLimitHit,
@@ -854,6 +855,39 @@ impl SessionManager {
             .await
     }
 
+    pub(crate) async fn send_queued_mail(
+        &self,
+        ctx: &RequestCtx,
+        id: SessionId,
+        input: TurnInput,
+        provenance: Provenance,
+        guard: Option<crate::reach::SendGuard>,
+    ) -> (TurnDelivery, Option<ServiceError>) {
+        let receipt = hooks::MailReceipt::default();
+        let origin = OpenOrigin::from_turn(&ctx.caller, &provenance);
+        let error = self
+            .env
+            .send_turn_inner(
+                id,
+                input,
+                provenance,
+                OpenRequest::new(&create::wait_of(ctx), &ctx.cancel, origin),
+                None,
+                ops::TurnPlan {
+                    guard,
+                    mail_receipt: Some(receipt.clone()),
+                    ..ops::TurnPlan::default()
+                },
+            )
+            .await
+            .err();
+        let verdict = receipt.lock().unwrap_or_else(|| match &error {
+            Some(error) if error.not_sent => TurnDelivery::DefinitelyUnsent,
+            _ => TurnDelivery::Ambiguous,
+        });
+        (verdict, error)
+    }
+
     #[expect(clippy::too_many_arguments, reason = "guard, fence and explicit flag")]
     pub(crate) async fn send_turn_with_dispatch_fence(
         &self,
@@ -1016,6 +1050,7 @@ impl SessionManager {
                     guard,
                     dispatch_fence: None,
                     usage_stop,
+                    mail_receipt: None,
                     riders: Vec::new(),
                     delivery: None,
                     restart_continuation: None,

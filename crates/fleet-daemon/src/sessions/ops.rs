@@ -57,6 +57,7 @@ const BUSY_POLL: Duration = Duration::from_millis(250);
 
 /// The turn an opening session starts as its first act.
 pub(super) struct FirstTurnSpec {
+    mail_receipt: Option<super::hooks::MailReceipt>,
     initial_copies: Option<Arc<crate::attachments::InitialCopies>>,
     pub(super) turn: TurnId,
     pub(super) input: TurnInput,
@@ -92,6 +93,7 @@ impl From<FirstTurn> for FirstTurnSpec {
     fn from(turn: FirstTurn) -> Self {
         Self {
             initial_copies: turn.initial_copies,
+            mail_receipt: turn.mail_receipt,
             turn: turn.turn,
             input: turn.input,
             preflight_input: turn.preflight_input,
@@ -351,6 +353,7 @@ pub(super) fn check_state(
 /// How [`Env::send_turn_inner`] starts its turn, beyond the input and options.
 #[derive(Default)]
 pub(super) struct TurnPlan {
+    pub(super) mail_receipt: Option<super::hooks::MailReceipt>,
     pub(super) hold_if_busy: bool,
     pub(super) interactive_person: bool,
     /// Re-evaluated before every attempt, including a cold resume's first turn.
@@ -468,6 +471,7 @@ impl Env {
                             .call_then(
                                 |reply| {
                                     Command::StartTurn(Box::new(StartTurnCmd {
+                                        mail_receipt: plan.mail_receipt.clone(),
                                         turn,
                                         input: input.clone(),
                                         hold_if_busy: plan.hold_if_busy,
@@ -499,6 +503,9 @@ impl Env {
                             )
                             .await;
                         let sent = match sent {
+                            Err(CallError::Gone) if queued && plan.mail_receipt.is_some() => {
+                                Err(ServiceError::unavailable("peer dispatch verdict lost").into())
+                            }
                             Err(CallError::Gone)
                                 if dequeued.is_some_and(|read| {
                                     !read.load(std::sync::atomic::Ordering::Acquire)
@@ -1098,6 +1105,7 @@ impl Env {
             .clone()
             .filter(|_| plan.explicit && reopening.is_none());
         let first = FirstTurnSpec {
+            mail_receipt: plan.mail_receipt,
             initial_copies,
             turn,
             input: prepared.input,
@@ -1700,6 +1708,7 @@ impl Env {
             caps,
             notices: open_notices,
             first_turn: first.map(|f| FirstTurn {
+                mail_receipt: f.mail_receipt,
                 initial_copies: f.initial_copies,
                 turn: f.turn,
                 input: f.input,

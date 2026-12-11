@@ -10162,6 +10162,156 @@ fn queue_test_peer_mail(rig: &Rig, sender: SessionId, recipient: SessionId, text
 }
 
 #[tokio::test]
+async fn queued_peer_mail_keeps_dispatch_verdict() {
+    use fleet_core::{
+        event::Provenance,
+        model::{Interruption, InterruptionCause},
+    };
+    use fleet_protocol::request::SendOptions;
+
+    let selected = std::env::var("FLEET_MAIL_CASE").ok();
+    let mut ran = false;
+    for case in [
+        "sent",
+        "busy",
+        "timeout",
+        "closed",
+        "restart-busy",
+        "restart-timeout",
+        "report-first",
+        "report-recheck",
+        "person",
+        "person-refused",
+        "scheduled",
+        "scheduled-refused",
+        "continuation",
+        "continuation-refused",
+        "cold",
+        "cold-refused",
+    ] {
+        if selected.as_deref().is_some_and(|selected| selected != case) {
+            continue;
+        }
+        ran = true;
+        tokio::time::timeout(WAIT, Box::pin(async {
+            let rig = Rig::new().await;
+            let route = case.strip_suffix("-refused").unwrap_or(case);
+            let rider_refused = route != case;
+            let report_case = case.starts_with("report-");
+            let restart = case.starts_with("restart-");
+            let (sender, recipient, mut attempts) = if report_case {
+                live_followup_fixture(&rig).await
+            } else {
+                if restart {
+                    enable_cutover(&rig).await;
+                }
+                let (dispatch, attempts) = tokio::sync::mpsc::unbounded_channel();
+                *rig.probe.dispatch.lock() = Some(dispatch);
+                (rig.root().await, rig.root_with("fake:dispatch_gate=1").await, attempts)
+            };
+            let sessions = &rig.kernel.sessions;
+            let inner = rig.inner();
+            let original_life = sessions.writer_life(recipient);
+            if restart {
+                assert!(original_life.is_some(), "{case}: missing initial writer life");
+                sessions.update_settings(recipient, fleet_core::Change::Set("fake-deep".into()), fleet_core::Change::Keep, None, None).await.unwrap();
+            }
+            let now = Timestamp::now();
+            if matches!(route, "continuation" | "cold") {
+                sessions.park(recipient).await.unwrap();
+            }
+            if route == "continuation" {
+                let mut row = sessions.get(recipient).await.unwrap();
+                row.interrupted = Some(Box::new(Interruption {
+                    at: now, cause: InterruptionCause::Crash, mid_turn: true,
+                    cancelled_approvals: 0, continued: false, resume_error: None, limit: None,
+                }));
+                inner.deps.store.write(fleet_store::WriteCmd::UpsertSession(row)).await.unwrap();
+            }
+            queue_test_peer_mail(&rig, sender, recipient, "test mail A");
+            inner.interest_changed(&inner.state.lock(), recipient);
+            let add_report = || async {
+                let child = rig.root().await;
+                let report = commit_test_report(inner, recipient, child).await;
+                rig.report(recipient, child);
+                report
+            };
+            let mut report = None;
+            if case == "report-first" {
+                report = Some(add_report().await);
+            }
+            let ctx = RequestCtx::internal();
+            let carrier = async {
+                let input = TurnInput::text("carrier");
+                match route {
+                    "person" | "cold" => sessions.send_turn(&ctx, recipient, input).await,
+                    "scheduled" => sessions.send_turn_scheduled(&ctx, recipient, input, &SendOptions::default(), Provenance::Human, TurnId::new(), None).await,
+                    _ => sessions.continue_interrupted_guarded(&ctx, recipient, now, None, None).await,
+                }
+            };
+            let assert_mail = |attempt: &DispatchAttempt| {
+                let copies = attempt.input.content.iter().filter(|block| matches!(block, ContentBlock::Text { text } if text.contains("test mail A"))).count();
+                assert_eq!(copies, 1, "{case}: expected one copy of A in dispatch");
+            };
+            let queued = || inner.state.lock().mail.get(&recipient).map_or(0, |mail| mail.iter().filter(|mail| mail.text == "test mail A").count());
+            let first_turn = if matches!(route, "person" | "scheduled" | "continuation" | "cold") {
+                tokio::pin!(carrier);
+                let first = tokio::select! {
+                    result = &mut carrier => panic!("{case}: no dispatch: {result:?}"),
+                    first = attempts.recv() => first.unwrap(),
+                };
+                assert_mail(&first);
+                let refusal = if rider_refused {
+                    HarnessError::Unavailable("test rider refusal".into())
+                } else {
+                    HarnessError::Timeout("dispatch")
+                };
+                first.reply.send(Err(refusal)).unwrap();
+                if rider_refused {
+                    assert!(carrier.await.is_err(), "{case}: carrier must report the refusal");
+                } else {
+                    let _ = carrier.await;
+                }
+                first.turn
+            } else {
+                inner.after_idle(recipient);
+                let first = tokio::time::timeout(Duration::from_secs(2), attempts.recv()).await.unwrap_or_else(|_| panic!("{case}: no first dispatch; queued={}", queued())).unwrap();
+                assert_mail(&first);
+                if restart {
+                    assert!(sessions.writer_life(recipient).is_some_and(|life| Some(life) != original_life), "{case}: first dispatch must use a new actor");
+                }
+                if case == "report-recheck" {
+                    report = Some(add_report().await);
+                }
+                first.reply.send(match case {
+                    "sent" => Ok(()),
+                    "closed" => Err(HarnessError::Closed),
+                    "timeout" | "restart-timeout" => Err(HarnessError::Timeout("dispatch")),
+                    _ => Err(HarnessError::Busy),
+                }).unwrap();
+                first.turn
+            };
+            let expect_recheck = rider_refused || matches!(case, "busy" | "restart-busy" | "report-first" | "report-recheck");
+            if expect_recheck {
+                let second = tokio::time::timeout(Duration::from_secs(2), attempts.recv()).await.unwrap_or_else(|_| panic!("{case}: no recheck; queued={}", queued())).unwrap();
+                assert_mail(&second);
+                if let Some(report) = report {
+                    let receipt = accepted_test_report(&inner.deps.store, report).await.unwrap();
+                    assert_eq!(receipt.reports, [report]);
+                    assert_eq!(receipt.target.turn, if case == "report-first" { first_turn } else { second.turn });
+                }
+                assert_ne!(first_turn, second.turn, "{case}: actor redispatched");
+                second.reply.send(Err(HarnessError::Busy)).unwrap();
+            }
+            assert!(tokio::time::timeout(Duration::from_millis(150), attempts.recv()).await.is_err(), "{case}: unexpected dispatch after budget");
+            assert_eq!(queued(), usize::from(expect_recheck), "{case}: wrong queue count after dispatch");
+            rig.kernel.shutdown().await;
+        })).await.unwrap_or_else(|_| panic!("{case}: timed out"));
+    }
+    assert!(ran, "unknown mail test case");
+}
+
+#[tokio::test]
 async fn restored_peer_mail_gets_one_idle_recheck() {
     assert_peer_mail_idle_recheck(HarnessError::Busy).await;
 }

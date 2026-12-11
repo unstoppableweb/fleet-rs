@@ -413,7 +413,7 @@ impl Inner {
         }
         // This session may itself be waiting for input: notices from its own
         // delegates, or messages from peers.
-        self.after_idle(ev.session);
+        self.wake_idle(ev.session, ev.source != TurnEndSource::MailUnsent);
     }
 
     async fn on_cutover_turn_end(self: &Arc<Self>, ev: TurnEnd, stamp: Option<TurnStamp>) {
@@ -448,7 +448,7 @@ impl Inner {
             }
         }
         if !ev.closing {
-            self.after_idle(child);
+            self.wake_idle(child, ev.source != TurnEndSource::MailUnsent);
         }
     }
 

@@ -276,6 +276,7 @@ is no tool to change them. Errors name the limit in force.
 - `fleet_send_message` is rate limited per sender (by default a burst of 10, then one per
   3 s). The default queue limit is 16 messages per recipient. A full recipient queue returns `capacity_exceeded` to the sender.
   After restoring a queued peer message that it confirmed was unsent, Fleet checks once more whether the recipient can receive it while idle.
+  If Fleet cannot confirm whether a queued peer message was sent, it does not restore the message, to avoid a duplicate.
 - Notices travel exactly one level up: a parent hears only from its direct delegates, and
   a delegate that has delegates of its own counts as still running until they are done.
 
