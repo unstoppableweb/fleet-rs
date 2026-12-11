@@ -6648,18 +6648,34 @@ interrupts and ends the turn as `Interrupted` even if the agent never answers
 the prompt.
 Agents without the capability keep their text fallback.
 
-Fleet records whether the ACP peer advertises the JSON boolean `true`
-at `agentCapabilities._meta.fleet.steer` in its `initialize` result.
-Fleet refuses live ACP steering before reserving or sending a steer.
-The broker can queue messages for later delivery.
+An ACP steer adds input to a running turn. An acceptance receipt confirms
+that the peer accepted the input into that turn. Model processing is a
+separate event. Fleet enables generic steering only when the ACP peer
+advertises the JSON boolean `true` at `agentCapabilities._meta.fleet.steer`
+in the session's `initialize` result.
+Agents that require a named model, such as the Antigravity preset, still refuse steering.
+Fleet submits at most one text-only
+steer per turn. It sends a `session/prompt` request with a fresh ID and
+`_meta.fleet.steer: true`. The peer must apply a marked request only to
+the running turn.
 
-Only tests send a marked `session/prompt` with `_meta.fleet.steer: true`
-and read its receipt. The tests cover acceptance, explicit refusal, and
-unknown delivery without replay. The legacy unmarked prompt overlap is
-also limited to tests.
+The matching reply confirms acceptance only with
+`result._meta.fleet.steerAccepted: true`. The steer reply's
+`stopReason: "end_turn"` applies only to the steer request. A matching
+`-32000` error with `error.data._meta.fleet.steerRefused: true` and a
+reason of `late`, `cancelled`, `full`, or `not_started` confirms that
+the peer refused the input. A missing or malformed receipt, a timeout,
+or EOF after possible dispatch leaves delivery unknown. Fleet skips
+replay when delivery is unknown.
+
+Only the original prompt's reply supplies the peer's turn outcome and
+usage. Fleet can end the turn on that reply while the steer reply is
+still pending. Fleet drains the steer request separately and blocks the
+next prompt or compaction until the matching reply arrives or Fleet
+confirms that the route has stopped.
 
 An accepted interrupt immediately revokes pending approvals and sends one
-`session/cancel`. In the legacy prompt-overlap tests, the actor ends a steered turn as interrupted
+`session/cancel`. After an accepted interrupt, the actor ends a steered turn as interrupted
 when the replies arrive or the cancel grace expires. On grace expiry, the session
 releases the turn slot. Late replies cannot end a newer turn.
 The prompt-bound driver test waits for the mock to register the first prompt
@@ -8855,6 +8871,13 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   ACP checks authority and cancellation before adding a new turn prompt to the writer queue.
   A successful enqueue confirms that the writer queue accepted the prompt.
   A timeout alone leaves queue acceptance unknown.
+  For an ACP steer, Fleet reserves writer capacity, then rechecks authority,
+  the caller's deadline and continued interest, and the steer reservation
+  for the same open route and active turn. The turn must be free of
+  cancellation and compaction, and the original prompt must still await a
+  reply. Fleet performs these checks synchronously with enqueue. Enqueue
+  commits the request to the writer queue. The matching peer receipt
+  confirms acceptance into the turn.
   Writers never drop queued bytes. The residual:
   bytes queued before a lowering are still
   written when the writer is back-pressured (the agent does not read), so

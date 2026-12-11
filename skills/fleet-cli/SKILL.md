@@ -480,8 +480,13 @@ not apply a deferred permission-mode restart. The CLI returns exit 1 for this
 refusal. Earlier errors keep their existing exit codes, including exit 5 for
 unsupported steering.
 
-Fleet refuses live ACP steering even when the agent advertises support.
-A direct steer returns `Unsupported` (exit 5).
+An ACP steer adds input to a running turn. An acceptance receipt confirms
+that the peer accepted the input into that turn. Model processing is a
+separate event. Fleet submits at most one text-only steer per turn to an
+ACP agent that advertises steering.
+Agents that require a named model, such as the Antigravity preset, still refuse steering.
+If Fleet reports unknown delivery,
+avoid resending the same input until you can confirm the peer refused it.
 
 Claude writes the message
 into its running CLI input: it folds into the next tool boundary or

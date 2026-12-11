@@ -844,8 +844,13 @@ and compaction checks pass. A locally refused prompt sends nothing and does
 not apply a deferred permission-mode restart. Earlier errors keep their
 existing results.
 
-Fleet refuses live ACP steering even when the agent advertises support.
-A direct steer returns `Unsupported`.
+An ACP steer adds input to a running turn. An acceptance receipt confirms
+that the peer accepted the input into that turn. Model processing is a
+separate event. Fleet submits at most one text-only steer per turn to an
+ACP agent that advertises steering.
+Agents that require a named model, such as the Antigravity preset, still refuse steering.
+If Fleet reports unknown delivery,
+avoid resending the same input until you can confirm the peer refused it.
 
 Claude may consume guidance at its next tool boundary or in its next turn. A send with `steer: true` returns
 `status: "accepted"` and the new or steered turn id; `wait` follows that turn.

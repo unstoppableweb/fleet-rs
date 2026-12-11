@@ -973,6 +973,9 @@ impl Task {
                 };
                 match init.and_then(|caps| admit(&agent, caps)) {
                     Ok(caps) => {
+                        if caps.steer && !agent.require_model {
+                            conn.prompts.enable_reattach();
+                        }
                         tracing::debug!(agent = %agent_id, ?caps, "ACP agent initialized");
                         let _ = state.send(ConnState::Ready(Arc::new(Up {
                             cx: cx.clone(),

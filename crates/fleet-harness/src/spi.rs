@@ -786,7 +786,8 @@ pub trait HarnessDriver: Send + Sync + 'static {
 ///   commit or refuse the input, so they may wait for that decision (a
 ///   Codex steer waits for the Codex turn id), but never longer than
 ///   [`HANDLE_CALL_BUDGET`]; past it they return a timeout and the input
-///   is never sent.
+///   is never sent. A checked ACP steer can time out after enqueue while it
+///   waits for the peer receipt. Then delivery is unknown; do not replay it.
 /// - **Claimed approvals.** An adapter with its own approval deadline may
 ///   wait beyond the admission budget to report the outcome of a claimed
 ///   response. See [`HarnessSession::approval_has_own_deadline`].

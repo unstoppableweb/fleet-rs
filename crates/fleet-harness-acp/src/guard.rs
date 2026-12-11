@@ -1,6 +1,7 @@
 //! Outstanding ACP prompts outlive a turn and its routing registration.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 
 use fleet_core::SessionId;
@@ -22,7 +23,7 @@ pub(crate) struct PromptKey {
 
 pub(crate) struct ProcessPrompts {
     id: SessionId,
-    reattachable: bool,
+    reattachable: AtomicBool,
     prompts: Mutex<Option<HashMap<Arc<str>, HashSet<PromptKey>>>>,
 }
 
@@ -30,17 +31,23 @@ impl ProcessPrompts {
     pub(crate) fn new(reattachable: bool) -> Arc<Self> {
         let process = Arc::new(Self {
             id: SessionId::new(),
-            reattachable,
+            reattachable: AtomicBool::new(false),
             prompts: Mutex::new(Some(HashMap::new())),
         });
         if reattachable {
-            PROCESSES.lock().insert(process.id, Arc::clone(&process));
+            process.enable_reattach();
         }
         process
     }
 
     pub(crate) fn reattachable(&self) -> bool {
-        self.reattachable
+        self.reattachable.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn enable_reattach(self: &Arc<Self>) {
+        if !self.reattachable.swap(true, Ordering::AcqRel) {
+            PROCESSES.lock().insert(self.id, Arc::clone(self));
+        }
     }
 
     pub(crate) fn sent(&self, session: &Arc<str>, key: PromptKey) {
@@ -66,6 +73,17 @@ impl ProcessPrompts {
         PROCESSES.lock().remove(&self.id);
     }
 
+    pub(crate) fn close_route(&self, session: &str, route: u64) {
+        if let Some(prompts) = self.prompts.lock().as_mut()
+            && let Some(keys) = prompts.get_mut(session)
+        {
+            keys.retain(|key| key.route != route);
+            if keys.is_empty() {
+                prompts.remove(session);
+            }
+        }
+    }
+
     pub(crate) fn pending(&self, session: &str) -> bool {
         self.prompts
             .lock()
@@ -73,14 +91,21 @@ impl ProcessPrompts {
             .is_some_and(|prompts| prompts.contains_key(session))
     }
 
-    pub(crate) fn pending_turn(&self, session: &str, route: u64, turn: u64) -> bool {
+    pub(crate) fn pending_turn(
+        &self,
+        session: &str,
+        route: u64,
+        turn: u64,
+        original: bool,
+    ) -> bool {
         self.prompts
             .lock()
             .as_ref()
             .and_then(|prompts| prompts.get(session))
             .is_some_and(|keys| {
-                keys.iter()
-                    .any(|key| key.route == route && key.turn == turn)
+                keys.iter().any(|key| {
+                    key.route == route && key.turn == turn && (!original || key.sequence == turn)
+                })
             })
     }
 
@@ -113,6 +138,10 @@ pub(crate) struct PromptGuard {
 }
 
 impl PromptGuard {
+    pub(crate) fn has_snapshot(resume: Option<&NativeRef>) -> bool {
+        resume.is_some_and(|native| native.extra[REATTACH_KEY].is_array())
+    }
+
     pub(crate) fn new(current: &Arc<ProcessPrompts>, resume: Option<&NativeRef>) -> Self {
         let ids: Vec<SessionId> = resume
             .and_then(|native| serde_json::from_value(native.extra[REATTACH_KEY].clone()).ok())
@@ -136,6 +165,17 @@ impl PromptGuard {
         self.current.pending(session) || self.pending_previous(session)
     }
 
+    pub(crate) fn pending_previous_steer(&self, session: &str) -> bool {
+        self.previous.iter().any(|process| {
+            process
+                .prompts
+                .lock()
+                .as_ref()
+                .and_then(|prompts| prompts.get(session))
+                .is_some_and(|keys| keys.iter().any(|key| key.sequence != key.turn))
+        })
+    }
+
     pub(crate) fn sole_prompt(&self, session: &str, route: u64, turn: u64) -> Option<PromptKey> {
         self.with_sole_prompt(session, route, turn, |prompt| prompt)
     }
@@ -156,10 +196,9 @@ impl PromptGuard {
             .and_then(|prompts| prompts.get(session))
             .filter(|prompts| prompts.len() == 1)
             .and_then(|prompts| {
-                prompts
-                    .iter()
-                    .copied()
-                    .find(|prompt| prompt.route == route && prompt.turn == turn)
+                prompts.iter().copied().find(|prompt| {
+                    prompt.route == route && prompt.turn == turn && prompt.sequence == turn
+                })
             });
         commit(sole)
     }
