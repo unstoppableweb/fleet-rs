@@ -735,7 +735,7 @@ impl Inner {
             let Some(attempt) = attempt else {
                 return Delivery::Held;
             };
-            match self.claim_continuation(attempt).await {
+            match self.claim_continuation(attempt, None).await {
                 Ok(claim) => *continuation = claim.map(|(wake, ..)| wake),
                 Err(error) if error.not_sent => return Delivery::ReadRetry,
                 Err(error) => {
@@ -1329,6 +1329,13 @@ impl Inner {
             st.enqueue_resume(root, parent, from, text, true, authority);
         }
         self.reconcile_parent_wait_locked(st, parent);
+        if st.runs[&parent]
+            .retry_wait
+            .as_ref()
+            .is_some_and(|retry| retry.cancel.is_cancelled())
+        {
+            self.reconcile_retry(parent);
+        }
         let launched = self.pump(st, root, cap);
         self.publish_waits(st);
         launched

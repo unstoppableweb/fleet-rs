@@ -362,6 +362,11 @@ impl RefusalBatch {
 }
 
 impl Refused {
+    pub(crate) fn with_generation<T>(&self, run: impl FnOnce(&mut Option<u64>) -> T) -> T {
+        run(&mut self.state.lock().prompt_generation)
+    }
+
+    #[cfg(test)]
     pub(crate) fn start_turn(&self, generation: u64, queue_start: impl FnOnce()) {
         let mut state = self.state.lock();
         state.prompt_generation = Some(generation);

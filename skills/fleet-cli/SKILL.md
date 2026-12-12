@@ -16,7 +16,7 @@ coding agents (Claude Code, Codex, ACP agents) across many git worktrees. The
 `fleet` command, the desktop app and the MCP server are all thin clients of that
 one daemon, so anything you start from the CLI shows up in the app and the other
 way round. If you are an agent that wants tools instead of a shell, use the
-`fleet-mcp` skill (`fleet mcp`).
+`fleet-mcp` skill (`fleet serve mcp`).
 
 ## Built-in fleet skills
 
@@ -329,7 +329,7 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
   fleetd sees your connection (`connected as:`).
 - **Autonomy (reach).** An agent session, or a caller fleetd cannot verify, is held to its
   floor: the least permission mode its process tree is sure to have. The person (their own
-  terminal, the app, a `fleet mcp` they run) is unlimited. An agent may `fleet session send`
+  terminal, the app, or `fleet serve mcp` they run) is unlimited. An agent may `fleet session send`
   or `steer` to, `fleet session schedule` a send for, or change with `fleet session set`
   (settings, `--endpoint`) or `fleet session plugins` another session only if that session
   runs with no more autonomy than the agent (`plan` < `ask` < `accept-edits` <
@@ -461,7 +461,7 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
 | Canopy turn-signal preference | `fleet canopy telemetry [show|on|off] [--json]` |
 | Canopy per-turn metadata ingest preference | `fleet canopy ingest [show|on|off] [--json]` |
 | Import from Canopy | `fleet import canopy` (plan), then `--all` or `--skills --mcp` ... |
-| Serve MCP | `fleet mcp` (stdio), `fleet mcp --http` |
+| Serve MCP | `fleet serve mcp` (stdio), `fleet serve mcp --http` |
 
 ## Conditional sends and steering
 
@@ -894,6 +894,13 @@ fleet session new --harness claude --worktree app/fix-x \
   ready. A parked session started by `--cwd` refuses to resume once a later task reused or
   recreated its checkout: start a new session there instead.
   `--speed normal|fast|ultrafast` selects Codex inference speed (default normal).
+  In a Unix Codex session, use `apply_patch "$patch"`.
+  When the shell relies on PATH inheritance, `inherit = "none"` or a PATH filter can leave `apply_patch` unavailable.
+  A login profile that replaces PATH can also hide the command.
+  If `apply_patch` is unavailable, run `"/absolute/path/to/selected/codex" --codex-run-as-apply-patch "$patch"`.
+  Replace the example path with the absolute path of the Codex executable Fleet selected for the session.
+  An npm-installed Codex launcher requires `node` on the session shell's PATH.
+  If that PATH omits `node`, use the absolute path of the native Codex executable when available.
   `--model`, `--effort` default to the harness's own; `fleet harnesses` lists valid values.
   With `--harness acp --agent antigravity`, standalone creation accepts `--effort`
   for the built-in preset before Fleet learns the route's model levels.
@@ -928,6 +935,13 @@ Fleet sends a held message when its turn can start. If the turn cannot start,
 Fleet posts a notice.
 If Fleet refuses the oldest held message, it refuses all messages held behind it
 and posts one notice for each message. To send a refused message, send it again.
+
+The `delivery_unknown` notice means Fleet cannot confirm whether it sent the held message. A resend requires a new request.
+If Fleet reports `delivery_unknown` for the oldest held message, it removes the later held messages and posts a `held_turn_not_sent` notice for each one.
+A held receipt confirms only that Fleet accepted the message for a later send,
+and `fleet session transcript <ses>` shows a `delivery_unknown` notice if Fleet
+later records that outcome.
+
 A key, `--attach`, `--if-state`, `--if-busy reject`, non-text input, a deadline,
 an agent caller, or MCP prevents holding.
 
@@ -1136,8 +1150,9 @@ fleet session deny <ses> <req>                       # keep planning, send nothi
   across a daemon restart while the old process still exists. If the session
   was the last one on that app-server, the park waits for it to stop; if fleet
   cannot confirm the stop, the park fails and the session becomes `failed`.
-- `stop` ends the agent (`--tree` also stops every descendant). Without `--tree`, children
-  keep running. A stopped session is resumed by the next `send` (if it can resume).
+- `stop` ends the agent (`--tree` also stops every descendant). Stopping only the
+  parent ends pending retries for its delegates. Other delegate work continues.
+  A stopped session is resumed by the next `send` (if it can resume).
   A Codex thread unload that is not confirmed is handled as for `park`: the
   session stops, its siblings keep running, and a resume or fork waits for the
   old process (retryable `unavailable` after 60 s). If the session's running
@@ -1220,6 +1235,9 @@ fleet session deny <ses> <req>                       # keep planning, send nothi
   and exits nonzero on timeout. "Compaction observed; trigger unknown" does not identify the request
   as the trigger. Without `--wait`, it exits 0 only for acknowledged submission.
   The Antigravity ACP preset requires the agent to advertise `/compact`.
+  `queued: true` means the daemon queued the request. It does not mean
+  the ACP writer queue accepted the prompt. Writer acceptance does not
+  mean that compaction is complete.
   If cancelled ACP prompts outlast the cancel grace, queued compaction fails
   without sending `/compact`. Retry after those prompts receive their own
   replies or the agent process exits. This also applies after reattach.
@@ -1288,7 +1306,12 @@ fleet session deny <ses> <req>                       # keep planning, send nothi
   other as superseded. The `queued` list names these sessions. Each send later uses normal
   scheduled-send dispatch with `System` provenance and the idle-or-parked check. With
   `--no-continue`, fleet clears a usage-limit record and cancels its retry without reopening the
-  session. Restart causes keep their existing resume behavior.
+  session.
+
+  During recovery from a daemon shutdown or crash, Fleet opens the harness for an eligible
+  idle Antigravity delegate. Fleet sends no continuation to that idle delegate, regardless
+  of the continuation setting.
+
   Usage-limit sessions are not resumed at daemon start. Fleet retries them itself: shortly after
   the reset time when it is known, else on a probe ladder of 5, 10, 20 and 40 minutes, then every
   60 minutes (each with a small per-session offset). The pending retry is cancelled when the
@@ -1501,9 +1524,9 @@ Every live session gets eleven tools injected by the daemon (`fleet_delegate`,
 `fleet_set_base_branch`, `fleet_session_usage`, `fleet_send_focused_response`; see the `fleet-mcp`
 skill). The CLI is how a human or supervising agent *observes* that:
 
-If the daemon restarts with an unadmitted follow-up, the sender's transcript shows
-`followup_requires_new_request` with the follow-up ID and target. Fleet does not send
-the held prompt after restart. A new request is needed to continue it.
+Automatic delegate retries are off by default. To enable them, set `[daemon].delegate_retries` to `true`. Fleet tracks the known limits of automatic delegate retries as follow-up work.
+
+If a delegate enters a retry wait with an accepted follow-up still pending, Fleet records a `followup_requires_new_request` notice in the sender's transcript. The notice is available on the next transcript read or refresh. A daemon restart before admission produces a notice with the same code. The notice gives the follow-up ID and target. Match the tool reply's `followup_id` to the notice item's `id`. Send a new request if the work is still needed.
 
 ```bash
 fleet session delegates <ses>          # direct delegates: status, phase, generation, reported
@@ -1743,7 +1766,7 @@ short version:
 ## Managed MCP servers
 
 `fleet mcp-server` manages the daemon's first-class server catalog. It is
-separate from `fleet mcp`, which serves fleet's own tools, and from the plugin
+separate from `fleet serve mcp`, which serves fleet's own tools, and from the plugin
 catalog. Every command accepts `--json`.
 
 Use `list` to see managed entries plus plugin-declared MCP servers. Managed
@@ -1975,9 +1998,9 @@ Remote Control needs a valid Canopy sign-in and access to the OS keychain for it
 
 ## MCP and benchmarks
 
-- `fleet mcp` serves fleet's tools over stdio (the host starts it); `fleet mcp --http`
-  serves loopback HTTP and prints the URL and a bearer-token file path. Registration
-  snippets: `fleet mcp --help`. Tool details: the `fleet-mcp` skill.
+- `fleet serve mcp` serves fleet's tools over stdio. The host starts it.
+  `fleet serve mcp --http` serves loopback HTTP and prints the URL and bearer-token file path.
+  Run `fleet serve mcp --help` for registration examples. See the `fleet-mcp` skill for tool details.
 - `fleet bench sessions`, `fleet bench subscribers`, `fleet bench delegation`,
   `fleet bench worktrees`, `fleet bench idle` and `fleet bench procs` are maintainer
   scale benchmarks. They start a private daemon in a temporary data root and generate
@@ -2022,7 +2045,9 @@ Always stop the daemon you started.
 - A stopped session that can resume is resumed by a `send`; one that cannot is refused with
   the reason. A running session refuses a `send` unless the send qualifies for a hold. `close` hides,
   `stop` ends the agent.
-- `stop` without `--tree` leaves delegates running; `session tree` shows them.
+- Stopping only the parent ends pending retries for its delegates. Other
+  delegate work continues. Reopening the parent does not restore a cancelled
+  retry. `session tree` shows the delegates.
 - `--home` is a global flag (anywhere on the line). A child process that inherits
   `FLEET_HOME` from your shell talks to the same daemon.
 - Never write into `~/.fleet`, `~/.claude`, `~/.codex` or an attached checkout by hand;

@@ -154,10 +154,9 @@ impl Drop for ManagedMcpLine {
 }
 
 /// Commands from the session handle to the actor.
-#[derive(Debug)]
 pub(crate) enum Cmd {
     Initialize {
-        sdk_servers: bool,
+        append: Option<String>,
         reply: oneshot::Sender<Result<(), HarnessError>>,
     },
     StartTurn {
@@ -324,10 +323,10 @@ impl Drop for ExitGuard {
 
 impl Link {
     /// Sends `initialize` and waits for the CLI's answer.
-    pub(crate) async fn initialize(&self, sdk_servers: bool) -> Result<(), HarnessError> {
+    pub(crate) async fn initialize(&self, append: Option<String>) -> Result<(), HarnessError> {
         let (reply, rx) = oneshot::channel();
         self.cmd_tx
-            .send(Cmd::Initialize { sdk_servers, reply })
+            .send(Cmd::Initialize { append, reply })
             .await
             .map_err(|_| HarnessError::Closed)?;
         rx.await.map_err(|_| HarnessError::Closed)?
@@ -1024,10 +1023,10 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
             return;
         }
         match cmd {
-            Cmd::Initialize { sdk_servers, reply } => {
+            Cmd::Initialize { append, reply } => {
                 let managed = self.managed.clone();
                 let mut servers = Vec::new();
-                if sdk_servers {
+                if self.ctx.tools.is_some() {
                     servers.push(FLEET_MCP_SERVER_NAME);
                 }
                 if let Some(managed) = &managed {
@@ -1037,6 +1036,7 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
                 let request = OutRequest::Initialize {
                     hooks: None,
                     sdk_mcp_servers: (!servers.is_empty()).then_some(&servers),
+                    append_system_prompt: append.as_deref(),
                 };
                 let timeout = self.limits.startup_timeout;
                 self.send_ctl(request, PendingKind::Init(reply), timeout)
@@ -1638,6 +1638,22 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
         };
         let interrupted = self.shared.turn.lock().interrupting;
         let outcome = normalize::outcome_of(&parsed, interrupted);
+        if matches!(outcome, TurnOutcome::Failed { .. }) {
+            let code = match parsed.api_error_status.as_ref().and_then(Value::as_u64) {
+                Some(400) => "claude_http_400",
+                Some(401) => "claude_http_401",
+                Some(403) => "claude_http_403",
+                Some(429) => "claude_http_429",
+                Some(500..=599) => "claude_http_5xx",
+                _ => match parsed.terminal_reason.as_deref() {
+                    Some("api_error") => "claude_api_error",
+                    Some("model_error") => "claude_model_error",
+                    _ => "claude_result_failed",
+                },
+            };
+            self.emit(notice(Severity::Debug, code, "Claude turn failed."))
+                .await;
+        }
         // A turn a usage or rate limit stopped says so the way a rejected
         // `rate_limit_event` does, once, before it ends.
         if matches!(outcome, TurnOutcome::Failed { .. })

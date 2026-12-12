@@ -218,6 +218,9 @@ impl From<HarnessError> for CallError {
         match e {
             HarnessError::Closed => Self::Gone,
             HarnessError::Busy => Self::Busy(ServiceError::from(HarnessError::Busy)),
+            HarnessError::NotDispatched(ref cause) if matches!(**cause, HarnessError::Busy) => {
+                Self::Busy(e.into())
+            }
             other => Self::Rejected(other.into()),
         }
     }
@@ -3369,7 +3372,12 @@ impl Actor {
             Err(if continuation || scheduled {
                 ServiceError::from(error).not_sent().into()
             } else {
-                CallError::from(error)
+                match CallError::from(error) {
+                    CallError::Rejected(error) if additions.dispatch_fence.is_some() => {
+                        error.not_sent().into()
+                    }
+                    other => other,
+                }
             })
         } else {
             // Check the resolved caller input before broker notices and mail
@@ -3683,7 +3691,12 @@ impl Actor {
         self.live
             .handle
             .preflight_turn(&first.preflight_input)
-            .map_err(CallError::from)?;
+            .map_err(|error| match CallError::from(error) {
+                CallError::Rejected(error) if first.dispatch_fence.is_some() => {
+                    CallError::Rejected(error.not_sent())
+                }
+                other => other,
+            })?;
         #[cfg(test)]
         if self.env.reopen_first_turn.take(self.id) {
             return Err(StartFailed {
@@ -3850,7 +3863,13 @@ impl Actor {
             let _ =
                 tokio::time::timeout(Duration::from_secs(5), self.reconcile_prior_history()).await;
         }
-        let checkpoint = self.begin_model_check().await?;
+        let checkpoint = self
+            .begin_model_check()
+            .await
+            .map_err(|error| match error {
+                CallError::Rejected(error) => CallError::Rejected(error.not_sent()),
+                other => other,
+            })?;
         let model_check_hold = dispatch_hold
             .as_ref()
             .map(super::source_use::SourceHold::retain);
@@ -4488,7 +4507,15 @@ impl Actor {
             if let Some(owner) = owner.filter(|_| !self.owns_committed_turn(turn)) {
                 if committed_input.is_none() {
                     if let Err(failed) = self
-                        .commit_owned_turn(owner, &input, conditions, &dispatch)
+                        .commit_owned_turn(
+                            owner,
+                            &input,
+                            conditions,
+                            &dispatch,
+                            dispatch_fence
+                                .as_ref()
+                                .and_then(|fence| fence.retry_cancel.clone()),
+                        )
                         .await
                     {
                         if failed.outcome == StartOutcome::NotSent && handoff.is_some() {
@@ -4572,7 +4599,12 @@ impl Actor {
             if let Some(owner) = owner.filter(|owner| owner.key.reservation.is_some())
                 && let Some(hooks) = self.env.hooks()
             {
-                hooks.owned_turn_submitting(self.id, turn, owner.key);
+                hooks.owned_turn_submitting(
+                    self.id,
+                    turn,
+                    owner.key,
+                    provenance == Provenance::Human,
+                );
             }
             match self.claim_owned_submission(turn).await {
                 Ok(()) => {}
@@ -4701,6 +4733,7 @@ impl Actor {
             };
             let pending = matches!(&self.pending_turn, Some((t, _)) if *t == turn);
             let held = self.held_start.is_some();
+            let held_acp = held && self.live.row.lock().harness.kind == HarnessKind::Acp;
             let outcome = match error {
                 HarnessError::Busy
                 | HarnessError::Unsupported(_)
@@ -4710,10 +4743,11 @@ impl Actor {
                 | HarnessError::Unavailable(_)
                 | HarnessError::LaunchCancelled
                 | HarnessError::AuthorityChanged => StartOutcome::Refused,
-                _ if held => StartOutcome::Refused,
+                _ if held && !held_acp => StartOutcome::Refused,
                 _ => StartOutcome::Ambiguous,
             };
-            let uncharged_unknown = !held
+            let held_unknown = held_acp && outcome == StartOutcome::Ambiguous;
+            let uncharged_unknown = (!held || held_unknown)
                 && pending
                 && owner.map_or(!delegated, |owner| owner.key.reservation.is_none())
                 && matches!(dispatch, Dispatch::Turn { .. })
@@ -4726,8 +4760,13 @@ impl Actor {
             } else {
                 broker_delivery::DispatchVerdict::Unknown
             };
+            if held_unknown {
+                self.held_input_notice(turn, "delivery_unknown", "The previous turn's delivery is unknown. It will not be sent again automatically.").await;
+                self.flush_items().await;
+                self.held_start.take();
+            }
             self.record_owned_dispatch(turn, verdict).await?;
-            if uncharged_unknown {
+            if uncharged_unknown || held_unknown {
                 self.emitter.emit(EventKind::Notice {
                     notice: Notice {
                         severity: Severity::Warning,
@@ -4737,7 +4776,9 @@ impl Actor {
                         compaction: None,
                     },
                 });
-                self.restore_failed_start();
+                if uncharged_unknown {
+                    self.restore_failed_start();
+                }
                 return Err(StartFailed {
                     error: error.into(),
                     outcome,
@@ -4850,7 +4891,7 @@ impl Actor {
             }
             return Err(StartFailed {
                 error: if matches!(error, HarnessError::AuthorityChanged) {
-                    CallError::Rejected(authority_unsettled())
+                    CallError::Rejected(authority_unsettled().not_sent())
                 } else {
                     error.into()
                 },
@@ -6021,6 +6062,11 @@ impl Actor {
         let retry = self.interrupt_retry.take();
         result?;
         self.accepted_interrupt = turn.filter(|turn| self.has_turn(*turn));
+        if let Some(turn) = turn.filter(|turn| self.accepted_interrupt != Some(*turn))
+            && let Some(hooks) = self.env.hooks()
+        {
+            hooks.cancel_delegate_retry(self.id, turn);
+        }
         if let (Some(mark), Some(scheduled)) = (retry, self.env.scheduled()) {
             scheduled.supersede_usage_resume(self.id, mark).await;
             self.live.row.lock().interrupted = None;
@@ -9580,6 +9626,7 @@ impl Actor {
                     parent,
                     turn,
                     outcome,
+                    retry: false,
                     source,
                     owned: Some(owned),
                     final_message: None,
@@ -9823,6 +9870,7 @@ impl Actor {
                 parent,
                 turn,
                 outcome,
+                retry: retry_hinted && !interrupted,
                 source,
                 owned,
                 final_message,
@@ -12165,6 +12213,14 @@ fn handoff_unreadable() -> ServiceError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn not_dispatched_busy_remains_retryable_and_unsent() {
+        let refusal = CallError::from(HarnessError::Busy.not_dispatched());
+        assert!(matches!(refusal, CallError::Busy(error) if error.not_sent));
+        let timeout = CallError::from(HarnessError::Timeout("unconfirmed enqueue"));
+        assert!(matches!(timeout, CallError::Rejected(error) if !error.not_sent));
+    }
 
     /// `input` as the broker sends it with a held report in front.
     fn behind_a_report(input: TurnInput) -> TurnInput {
