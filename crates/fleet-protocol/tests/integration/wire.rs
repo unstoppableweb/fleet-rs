@@ -2065,7 +2065,7 @@ fn golden_json_requests() {
     // The Remote Control methods are appended at the end and also get fresh
     // ids so the earlier method ids stay stable.
     let mut canopy_id = u64::try_from(
-        reqs.len() - 9 - fresh_canopy_count - group_count - remote_count - repair_count,
+        reqs.len() - 10 - fresh_canopy_count - group_count - remote_count - repair_count,
     )
     .unwrap();
     let refresh_canopy_id = canopy_id + u64::try_from(existing_canopy_count).unwrap();
@@ -2081,7 +2081,9 @@ fn golden_json_requests() {
     let lines: Vec<String> = reqs
         .into_iter()
         .map(|body| {
-            let id = if matches!(&body, RequestBody::GetSessionUsage { .. }) {
+            let id = if matches!(&body, RequestBody::RunTool { .. }) {
+                acp_binding_id + 4
+            } else if matches!(&body, RequestBody::GetSessionUsage { .. }) {
                 token_usage_id
             } else if matches!(&body, RequestBody::RefreshCanopyAccount) {
                 refresh_canopy_id

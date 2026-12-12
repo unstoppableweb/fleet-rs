@@ -36,6 +36,7 @@ pub(super) struct Accepted {
     /// Who the peer is (its process tree and any session proof).
     pub(super) caller: Caller,
     pub(super) lifecycle_caller: Caller,
+    pub(super) tool_credential_generation: Option<u64>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -161,7 +162,7 @@ async fn exchange(
         .map(|proof| shared.kernel.deps.credentials.check(proof, &nonce));
     let session_proof = matches!(
         session_check,
-        Some(ProofCheck::Valid(_) | ProofCheck::Inherited)
+        Some(ProofCheck::Valid(..) | ProofCheck::Inherited)
     );
     let remote_proof = remote.as_ref().is_some_and(|remote| {
         shared
@@ -217,6 +218,10 @@ async fn exchange(
         protocol,
         codec,
         lifecycle_caller,
+        tool_credential_generation: match session_check {
+            Some(ProofCheck::Valid(_, generation)) => Some(generation),
+            _ => None,
+        },
     })
 }
 
@@ -269,7 +274,7 @@ pub(super) fn caller_of(
                     [only] => Some(*only),
                     _ => None,
                 },
-                Some(ProofCheck::Valid(claimed)) if served.contains(&claimed) => Some(claimed),
+                Some(ProofCheck::Valid(claimed, _)) if served.contains(&claimed) => Some(claimed),
                 // A credential this tree does not serve, an unknown one, or
                 // the inherited one leaking into an agent of this daemon.
                 Some(_) => return UNVERIFIED_CONFLICT,
@@ -286,7 +291,7 @@ pub(super) fn caller_of(
         }
         PeerClass::Outside => match proof {
             None | Some(ProofCheck::Inherited) => Caller::Person,
-            Some(ProofCheck::Valid(claimed)) => Caller::Session(SessionCaller {
+            Some(ProofCheck::Valid(claimed, _)) => Caller::Session(SessionCaller {
                 session: Some(claimed),
                 harness: None,
                 evidence: Evidence::Credential,
@@ -383,7 +388,7 @@ mod tests {
         );
         assert_eq!(caller_of(shared, None, CLI, served(&[])), UNVERIFIED_OTHER);
         assert_eq!(
-            caller_of(shared, Some(ProofCheck::Valid(s(1))), CLI, served(&[])),
+            caller_of(shared, Some(ProofCheck::Valid(s(1), 1)), CLI, served(&[])),
             UNVERIFIED_OTHER
         );
         assert_eq!(
@@ -397,7 +402,7 @@ mod tests {
         for proof in [
             None,
             Some(ProofCheck::Inherited),
-            Some(ProofCheck::Valid(s(1))),
+            Some(ProofCheck::Valid(s(1), 1)),
             Some(ProofCheck::Unknown),
         ] {
             assert_eq!(
@@ -423,7 +428,7 @@ mod tests {
         assert!(matches!(pooled, Caller::Session(_)));
         let pooled_claim = caller_of(
             ROOT,
-            Some(ProofCheck::Valid(s(2))),
+            Some(ProofCheck::Valid(s(2), 1)),
             CLI,
             served(&[s(1), s(2)]),
         );
@@ -446,7 +451,7 @@ mod tests {
             })
         ));
         assert_eq!(
-            caller_of(orphan, Some(ProofCheck::Valid(s(1))), CLI, |_| None),
+            caller_of(orphan, Some(ProofCheck::Valid(s(1), 1)), CLI, |_| None),
             UNVERIFIED_CONFLICT
         );
     }
@@ -455,7 +460,7 @@ mod tests {
     fn a_credential_the_tree_disagrees_with_is_unverified() {
         // Borrowed from another session's environment.
         assert_eq!(
-            caller_of(ROOT, Some(ProofCheck::Valid(s(9))), CLI, served(&[s(1)])),
+            caller_of(ROOT, Some(ProofCheck::Valid(s(9), 1)), CLI, served(&[s(1)])),
             UNVERIFIED_CONFLICT
         );
         assert_eq!(
@@ -467,7 +472,7 @@ mod tests {
             UNVERIFIED_CONFLICT
         );
         assert_eq!(
-            caller_of(ROOT, Some(ProofCheck::Valid(s(1))), CLI, |_| None),
+            caller_of(ROOT, Some(ProofCheck::Valid(s(1), 1)), CLI, |_| None),
             UNVERIFIED_CONFLICT
         );
         assert_eq!(
@@ -503,7 +508,7 @@ mod tests {
         assert_eq!(
             caller_of(
                 PeerClass::Outside,
-                Some(ProofCheck::Valid(s(1))),
+                Some(ProofCheck::Valid(s(1), 1)),
                 CLI,
                 served(&[])
             ),

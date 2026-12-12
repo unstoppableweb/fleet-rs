@@ -34,6 +34,7 @@ mod plugin;
 mod project;
 mod proxy;
 mod remote;
+mod run;
 mod scheduled;
 mod session;
 mod settings;
@@ -58,6 +59,7 @@ pub(crate) async fn run(cli: Cli) -> Result<ExitCode> {
         Command::Worktree { command } => worktree::run(&ctx, command).await,
         Command::Group { command } => group::run(&ctx, command).await,
         Command::Session { command } => session::run(&ctx, command).await,
+        Command::Run { command } => run::tool(&ctx, command).await,
         Command::Tabs {
             worktree,
             closed,

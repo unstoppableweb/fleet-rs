@@ -49,6 +49,75 @@ use fleet::{Fleet, bench, fleetd_bin, metric};
 use steer_agent::install_steering_fixture;
 
 #[test]
+fn run_tool_does_not_start_daemon() {
+    let fleet = Fleet::new();
+    let output = fleet.output(&["run", "tool", "fleet_sessions"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("daemon is not running"));
+    assert!(fleet.daemon_pid().is_none());
+}
+
+#[test]
+fn run_tool_rejects_oversized_stdin_before_connect() {
+    let fleet = Fleet::new();
+    let mut input = vec![b' '; fleet_protocol::MAX_FRAME_LEN];
+    input[..2].copy_from_slice(b"{}");
+    for message in ["daemon is not running", "stdin exceeds the limit"] {
+        let output = fleet.output_with_stdin(&["run", "tool", "fleet_sessions", "-"], &input);
+        assert_eq!(output.status.code(), Some(1));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(message), "{stderr}");
+        input.push(b' ');
+    }
+}
+
+#[tokio::test]
+async fn run_tool_on_old_daemon_does_not_fall_back() {
+    let mut manifest = fleet_protocol::Manifest::current();
+    manifest.methods.retain(|method| method != "run_tool");
+    let output = run_with_contract_daemon(
+        &["run", "tool", "fleet_sessions"],
+        manifest,
+        [],
+        async |mut command| command.output().await.unwrap(),
+    )
+    .await;
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("run_tool"));
+}
+
+#[tokio::test]
+async fn run_tool_json_parity() {
+    use fleet_protocol::RequestBody;
+    use serde_json::json;
+    let cases = json!({
+        "fleet_sessions": [{"scope":"tree"}, {"ok":true,"sessions":[],"next_cursor":null}],
+        "fleet_delegates": [{}, {"ok":true,"delegates":[],"next_cursor":null}],
+        "fleet_delegate_output": [{"delegate":"example"}, {"ok":true,"answer":{"text":"é"}}],
+        "fleet_session_usage": [{"limit":2}, {"total":{},"turns":{"items":[]}}],
+        "fleet_get_base_branch": [{}, {"worktree":"example","base_branch":null,"effective_base":"refs/heads/main"}],
+        "fleet_delegate_stop": [{}, {"ok":false,"error":{"code":"invalid_request","message":"this tool is not available through run tool yet","retryable":false}}]
+    });
+    for (name, case) in cases.as_object().unwrap() {
+        let payload = &case[1];
+        let is_error = payload["ok"] == false;
+        let request = RequestBody::RunTool {
+            name: name.clone(),
+            args: case[0].clone(),
+        };
+        let reply = json!({"ok":{"type":"tool_result","data":{"text":payload.to_string(),"is_error":is_error}}});
+        let args = &["run", "tool", name, &case[0].to_string(), "--json"];
+        let output = run_scripted_cli(args, [(request, reply)]).await;
+        assert_eq!(output.status.code(), Some(i32::from(is_error)), "{name}");
+        assert_eq!(
+            &serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+            payload,
+            "{name}"
+        );
+    }
+}
+
+#[test]
 fn dispatch_repair_cli_has_no_confirmation_bypass() {
     let help = Command::new(env!("CARGO_BIN_EXE_fleet"))
         .args(["session", "repair-dispatch-blocked", "--help"])

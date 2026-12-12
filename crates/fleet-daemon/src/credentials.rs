@@ -36,7 +36,7 @@ use fleet_proc::{StartTime, process_start_time};
 use fleet_protocol::{Nonce, SessionProof};
 use parking_lot::Mutex;
 
-use crate::ctx::ProcessIdentity;
+use crate::ctx::{Caller, Evidence, ProcessIdentity, SessionCaller};
 
 /// The sessions one harness process serves: one for Claude, several for a
 /// Codex `app-server` or an ACP adapter process.
@@ -46,7 +46,7 @@ pub type Served = Vec<SessionId>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProofCheck {
     /// A live credential of this daemon.
-    Valid(SessionId),
+    Valid(SessionId, u64),
     /// The credential this daemon inherited from the agent that started it
     /// (another home only; see the module docs).
     Inherited,
@@ -645,16 +645,41 @@ impl Credentials {
         {
             return ProofCheck::Inherited;
         }
-        let secret = self
+        let issued = self
             .inner
             .lock()
             .issued
             .get(&proof.session)
-            .map(|issued| issued.secret);
-        match secret {
-            Some(secret) if proof.proof.verify(&secret, nonce) => ProofCheck::Valid(proof.session),
+            .map(|issued| (issued.secret, issued.generation));
+        match issued {
+            Some((secret, generation)) if proof.proof.verify(&secret, nonce) => {
+                ProofCheck::Valid(proof.session, generation)
+            }
             _ => ProofCheck::Unknown,
         }
+    }
+
+    pub(crate) fn run_tool_session(
+        &self,
+        caller: &Caller,
+        generation: Option<u64>,
+    ) -> Option<(SessionId, u64)> {
+        let Caller::Session(SessionCaller {
+            session: Some(session),
+            harness: Some(root),
+            evidence: Evidence::Both,
+        }) = caller
+        else {
+            return None;
+        };
+        let generation = generation?;
+        let inner = self.inner.lock();
+        let issued = inner.issued.get(session)?;
+        let bound = inner.processes.get(root)?;
+        (issued.generation == generation
+            && bound.iter().any(|(id, _)| id == session)
+            && (self.probe)(*root) == Liveness::Current)
+            .then_some((*session, generation))
     }
 
     fn revoke(&self, session: &SessionId, generation: u64) {
@@ -726,7 +751,7 @@ impl Credentials {
 pub struct CredentialGuard {
     registry: Weak<Credentials>,
     session: SessionId,
-    generation: u64,
+    pub(crate) generation: u64,
 }
 
 impl Drop for CredentialGuard {
@@ -794,7 +819,7 @@ mod tests {
         let (credential, guard) = registry.issue(session);
         assert_eq!(
             registry.check(&proof(&credential, &nonce), &nonce),
-            ProofCheck::Valid(session)
+            ProofCheck::Valid(session, guard.generation)
         );
         // A reopen issues a new credential; the old open's guard must not
         // revoke it.
@@ -802,7 +827,7 @@ mod tests {
         drop(guard);
         assert_eq!(
             registry.check(&proof(&again, &nonce), &nonce),
-            ProofCheck::Valid(session)
+            ProofCheck::Valid(session, newer.generation)
         );
         assert_eq!(
             registry.check(&proof(&credential, &nonce), &nonce),
