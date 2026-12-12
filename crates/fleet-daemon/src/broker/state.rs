@@ -1158,6 +1158,7 @@ pub(crate) struct State {
     pub(super) fresh_scans: BTreeMap<SessionId, super::settle::FreshScan>,
     pub(crate) mail: HashMap<SessionId, VecDeque<Mail>>,
     pub(super) mail_in_flight: HashSet<SessionId>,
+    pub(super) mail_wake_pending: HashSet<SessionId>,
     /// Parents that cannot take a notice now (see [`Away`]).
     pub(crate) away: HashMap<SessionId, Away>,
     /// The last [`Life`] handed out.

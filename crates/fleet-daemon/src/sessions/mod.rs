@@ -2097,8 +2097,17 @@ impl SessionManager {
     pub(crate) fn accepts_idle_mail(&self, id: SessionId) -> bool {
         self.env.index.live(id).is_some_and(|live| {
             let row = live.row.lock();
-            !row.hidden && row.state == SessionState::Idle
+            !row.hidden
+                && row.state == SessionState::Idle
+                && !live.mail_writer_failed.load(Ordering::Acquire)
         })
+    }
+
+    pub(crate) fn mail_writer_failed(&self, id: SessionId) -> bool {
+        self.env
+            .index
+            .live(id)
+            .is_some_and(|live| live.mail_writer_failed.load(Ordering::Acquire))
     }
 
     /// Whether any session holds `worktree`'s checkout: queued for

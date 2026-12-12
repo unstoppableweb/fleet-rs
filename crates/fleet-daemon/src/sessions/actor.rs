@@ -4768,6 +4768,10 @@ impl Actor {
                 && kind == HarnessKind::Claude
                 && matches!(&error, HarnessError::NotDispatched(cause)
                     if matches!(cause.as_ref(), HarnessError::Io(e) if e.kind() == std::io::ErrorKind::BrokenPipe));
+            if writer_refused {
+                // The handle can close before the actor processes its exit event.
+                self.live.mail_writer_failed.store(true, Ordering::Release);
+            }
             let outcome = match error {
                 HarnessError::Busy
                 | HarnessError::Unsupported(_)
@@ -4887,7 +4891,7 @@ impl Actor {
                     }
                     self.restore_failed_start();
                     if delegated && let Some(hooks) = self.env.hooks() {
-                        hooks.uncharged_turn_released(self.id, turn, !writer_refused);
+                        hooks.uncharged_turn_released(self.id, turn, true);
                     }
                     return Err(StartFailed {
                         error: error.into(),

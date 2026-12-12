@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -1166,6 +1166,17 @@ async fn live_followup_fixture(
     tokio::sync::mpsc::UnboundedReceiver<DispatchAttempt>,
 ) {
     let root = rig.root().await;
+    live_followup_fixture_for(rig, root).await
+}
+
+async fn live_followup_fixture_for(
+    rig: &Rig,
+    root: SessionId,
+) -> (
+    SessionId,
+    SessionId,
+    tokio::sync::mpsc::UnboundedReceiver<DispatchAttempt>,
+) {
     enable_cutover(rig).await;
     let (transport, mut attempts) = tokio::sync::mpsc::unbounded_channel();
     *rig.probe.dispatch.lock() = Some(transport);
@@ -1770,6 +1781,7 @@ impl HarnessDriver for ControlledFake {
                 handle,
                 stage_timeout: Arc::clone(&self.stage_timeout),
                 dispatch,
+                writer_closed: AtomicBool::new(false),
                 report_steer,
                 interrupt: Arc::clone(&self.interrupt),
                 retry_failures: AtomicUsize::new(retry_failures),
@@ -1810,6 +1822,7 @@ struct GatedHarness {
     handle: Arc<dyn HarnessSession>,
     stage_timeout: Arc<Mutex<Option<SessionId>>>,
     dispatch: Option<tokio::sync::mpsc::UnboundedSender<DispatchAttempt>>,
+    writer_closed: AtomicBool,
     report_steer: Option<tokio::sync::mpsc::UnboundedSender<ReportSteerAttempt>>,
     interrupt: InterruptProbe,
     retry_failures: AtomicUsize,
@@ -1869,7 +1882,16 @@ impl HarnessSession for GatedHarness {
                     reply,
                 })
                 .map_err(|_| HarnessError::Closed)?;
-            verdict.await.map_err(|_| HarnessError::Closed)??;
+            let verdict = verdict.await.map_err(|_| HarnessError::Closed)?;
+            if self.writer_closed.load(Ordering::Acquire) {
+                return Err(HarnessError::Closed.not_dispatched());
+            }
+            if matches!(&verdict, Err(HarnessError::NotDispatched(cause))
+                if matches!(cause.as_ref(), HarnessError::Io(error) if error.kind() == std::io::ErrorKind::BrokenPipe))
+            {
+                self.writer_closed.store(true, Ordering::Release);
+            }
+            verdict?;
         }
         if let Some(ContentBlock::Text { text }) = input.content.last_mut()
             && text == DELEGATE_RETRY_INPUT
@@ -10210,25 +10232,33 @@ async fn queued_peer_mail_restores_only_after_writer_refusal() {
                 } else {
                     drop(first.reply);
                 }
-                if case == "writer" {
-                    let retry = tokio::time::timeout(Duration::from_secs(2), observed.recv()).await
-                        .expect("writer refusal did not get an idle recheck").unwrap();
-                    assert_ne!(retry.turn, first.turn);
-                    assert!(matches!(retry.input.content.as_slice(), [ContentBlock::Text { text }] if text.ends_with(head)));
-                    retry.reply.send(Err(writer_refusal())).unwrap();
-                } else if case == "authority" {
+                if case == "authority" {
                     while let Ok(Some(retry)) = tokio::time::timeout(Duration::from_millis(150), observed.recv()).await {
                         assert_eq!(retry.turn, first.turn, "authority refusal restored the head");
                         retry.reply.send(Err(HarnessError::AuthorityChanged)).unwrap();
                     }
                 }
             }
-            tokio::select! {
-                () = wait_for("the idle mail check to finish", || async {
+            let finished = wait_for("the idle mail check to finish", || async {
                     (!inner.state.lock().mail_in_flight.contains(&recipient)).then_some(())
-                }) => {}
-                extra = observed.recv() => panic!("{case}: unexpected extra dispatch: {extra:?}"),
-            }
+            });
+            let rechecked_closed = if case == "writer" {
+                tokio::pin!(finished);
+                tokio::select! {
+                    () = &mut finished => false,
+                    retry = observed.recv() => {
+                        retry.unwrap().reply.send(Ok(())).unwrap();
+                        finished.await;
+                        true
+                    }
+                }
+            } else {
+                tokio::select! {
+                    () = finished => {}
+                    extra = observed.recv() => panic!("{case}: unexpected extra dispatch: {extra:?}"),
+                }
+                false
+            };
             assert!(observed.try_recv().is_err(), "{case}: unexpected extra dispatch");
             let queued = inner.state.lock().mail.get(&recipient).map_or_else(Vec::new, |mail| {
                 mail.iter().map(|item| item.text.clone()).collect::<Vec<_>>()
@@ -10236,9 +10266,118 @@ async fn queued_peer_mail_restores_only_after_writer_refusal() {
             let restored = [head, "mail B"];
             let expected: &[&str] = if case == "writer" { &restored } else { &[] };
             assert_eq!(queued.as_slice(), expected, "{case}: wrong queue after refusal");
+            assert!(!rechecked_closed, "idle recheck used the closed writer");
+            if case == "writer" {
+                assert_eq!(rig.state(recipient).await, SessionState::Idle);
+                rig.probe.sink(recipient).send(HarnessEvent::Exited { error: None }).await.unwrap();
+                rig.wait_state(recipient, &SessionState::Parked).await;
+                wait_for("the closed actor to unregister", || async {
+                    (!rig.kernel.sessions.is_live(recipient)).then_some(())
+                }).await;
+                rig.resume(recipient).await;
+                rig.wait_state(recipient, &SessionState::Idle).await;
+                inner.after_idle(recipient);
+                let sent = observed.recv().await.unwrap();
+                assert!(matches!(sent.input.content.as_slice(), [ContentBlock::Text { text }] if text.ends_with(head)));
+                sent.reply.send(Ok(())).unwrap();
+                rig.turn_ended(recipient, sent.turn).await;
+                let next = observed.recv().await.unwrap();
+                assert!(matches!(next.input.content.as_slice(), [ContentBlock::Text { text }] if text.ends_with("mail B")));
+                next.reply.send(Err(HarnessError::Busy)).unwrap();
+            }
             rig.kernel.shutdown().await;
         })).await.unwrap_or_else(|_| panic!("{case}: mail test timed out"));
     }
+}
+
+#[tokio::test]
+async fn idle_wake_during_peer_mail_dispatch_is_kept() {
+    tokio::time::timeout(WAIT, async {
+        let (rig, sender, recipient, mut observed) = peer_mail_dispatch_rig().await;
+        let inner = rig.inner();
+        queue_test_peer_mail(&rig, sender, recipient, "mail A");
+        inner.after_idle(recipient);
+        let first = observed.recv().await.unwrap();
+        queue_test_peer_mail(&rig, sender, recipient, "mail B");
+        inner.after_idle(recipient);
+        first.reply.send(Err(HarnessError::Busy)).unwrap();
+        let sent = tokio::select! {
+            sent = observed.recv() => sent.unwrap(),
+            () = wait_for("mail worker release", || async {
+                (!inner.state.lock().mail_in_flight.contains(&recipient)).then_some(())
+            }) => panic!("mail worker released without dispatching the pending head"),
+        };
+        assert!(matches!(sent.input.content.as_slice(), [ContentBlock::Text { text }] if text.ends_with("mail B")));
+        sent.reply.send(Err(HarnessError::Busy)).unwrap();
+        wait_for("latched check to finish", || async {
+            (!inner.state.lock().mail_in_flight.contains(&recipient)).then_some(())
+        })
+        .await;
+        assert!(observed.try_recv().is_err(), "the idle wake dispatched twice");
+        rig.kernel.shutdown().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn writer_refusal_releases_queued_delegate_followup() {
+    tokio::time::timeout(WAIT, async {
+        let rig = Rig::with_policy(quiet(), None, false).await;
+        let root = rig
+            .root_with_harness(HarnessKind::Claude, "fake:chunks=1")
+            .await;
+        let (_, child, mut observed) = live_followup_fixture_for(&rig, root).await;
+        let inner = rig.inner();
+        // Send through the actor without starting the broker's idle recheck.
+        let sessions = Arc::clone(&rig.kernel.sessions);
+        let peer = tokio::spawn(async move {
+            sessions
+                .send_queued_mail(
+                    &RequestCtx::internal(),
+                    child,
+                    TurnInput::text("mail A"),
+                    fleet_core::event::Provenance::Agent { from: root },
+                    None,
+                )
+                .await
+        });
+        let first = observed.recv().await.unwrap();
+        assert_eq!(
+            inner.state.lock().uncharged_turns.get(&child),
+            Some(&first.turn)
+        );
+        let reply = rig
+            .tool(
+                root,
+                "fleet_delegate_message",
+                json!({
+                    "delegate": child, "message": "follow the exact end"
+                }),
+            )
+            .await;
+        assert_eq!(reply["status"], "queued");
+        let (_admitted, release) = inner.gates.resume_sending.arm(child);
+        first
+            .reply
+            .send(Err(
+                HarnessError::Io(std::io::ErrorKind::BrokenPipe.into()).not_dispatched()
+            ))
+            .unwrap();
+        let verdict = peer.await.unwrap();
+        assert_eq!(verdict, crate::sessions::TurnDelivery::WriterRefused);
+        drain_broker_events(inner).await;
+        assert_eq!(
+            rig.kernel.broker.tree_stats(root).running,
+            1,
+            "the follow-up was not admitted after the writer refusal"
+        );
+        drop(observed);
+        release.send(()).unwrap();
+        rig.kernel.shutdown().await;
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

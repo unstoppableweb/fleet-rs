@@ -300,10 +300,15 @@ impl Inner {
     pub(super) fn wake_idle(self: &Arc<Self>, session: SessionId, wake_mail: bool) {
         let (notices, mail) = {
             let mut st = self.state.lock();
-            (
-                st.notices.contains_key(&session),
-                wake_mail && st.mail.contains_key(&session) && st.mail_in_flight.insert(session),
-            )
+            let start_mail = if !wake_mail {
+                false
+            } else if st.mail_in_flight.contains(&session) {
+                st.mail_wake_pending.insert(session);
+                false
+            } else {
+                st.mail.contains_key(&session) && st.mail_in_flight.insert(session)
+            };
+            (st.notices.contains_key(&session), start_mail)
         };
         if notices {
             let inner = Arc::clone(self);
@@ -318,8 +323,14 @@ impl Inner {
         let inner = Arc::clone(self);
         tokio::spawn(async move {
             let mut may_recheck = true;
-            while inner.deliver_mail(session, &mut may_recheck).await {}
-            inner.state.lock().mail_in_flight.remove(&session);
+            loop {
+                while inner.deliver_mail(session, &mut may_recheck).await {}
+                let mut st = inner.state.lock();
+                if !st.mail_wake_pending.remove(&session) {
+                    st.mail_in_flight.remove(&session);
+                    break;
+                }
+            }
         });
     }
 
@@ -1375,6 +1386,7 @@ impl Inner {
             return PreparedTurn::unchanged(input);
         }
         let takes_notices = !matches!(from, TurnFrom::Agent { top_level: true });
+        let takes_mail = !queued_mail_head && !self.sessions.mail_writer_failed(session);
         let (entries, life, mail, kids) = {
             let mut st = self.state.lock();
             let limits = self.limits();
@@ -1391,7 +1403,7 @@ impl Inner {
                 }
                 _ => (Vec::new(), None),
             };
-            let mut mail = if !queued_mail_head && !st.mail_in_flight.contains(&session) {
+            let mut mail = if takes_mail && !st.mail_in_flight.contains(&session) {
                 st.take_mail(session)
             } else {
                 Vec::new()
