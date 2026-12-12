@@ -120,18 +120,16 @@ pub struct SessionEnd {
 /// until the turn it was prepended to is known to have started or not.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TurnDelivery {
+    NotAttempted,
     Sent,
-    DefinitelyUnsent,
+    WriterRefused,
+    Refused,
     Ambiguous,
 }
 
 pub(super) type MailReceipt = Arc<parking_lot::Mutex<TurnDelivery>>;
 
 pub trait TurnClaim: Send {
-    fn has_mail(&self) -> bool {
-        false
-    }
-
     fn mail_delivery(&mut self, _delivery: TurnDelivery) {}
 
     /// The exact slot owned by a broker wake, if this claim supplies it.

@@ -310,13 +310,14 @@ impl Inner {
             tokio::spawn(async move { inner.try_deliver(session).await });
         }
         if mail {
-            self.spawn_mail_check(session, true);
+            self.spawn_mail_check(session);
         }
     }
 
-    fn spawn_mail_check(self: &Arc<Self>, session: SessionId, mut may_recheck: bool) {
+    fn spawn_mail_check(self: &Arc<Self>, session: SessionId) {
         let inner = Arc::clone(self);
         tokio::spawn(async move {
+            let mut may_recheck = true;
             while inner.deliver_mail(session, &mut may_recheck).await {}
             inner.state.lock().mail_in_flight.remove(&session);
         });
@@ -843,8 +844,7 @@ impl Inner {
                 life: Some(life),
                 reservation: wake_attempt,
                 mail: Vec::new(),
-                mail_delivery: TurnDelivery::DefinitelyUnsent,
-                owns_mail_check: false,
+                mail_delivery: TurnDelivery::NotAttempted,
                 accepting: false,
                 sender_releases: true,
             });
@@ -1375,7 +1375,7 @@ impl Inner {
             return PreparedTurn::unchanged(input);
         }
         let takes_notices = !matches!(from, TurnFrom::Agent { top_level: true });
-        let (entries, life, mail, kids, owns_mail_check) = {
+        let (entries, life, mail, kids) = {
             let mut st = self.state.lock();
             let limits = self.limits();
             let (entries, life) = match st.notices.get_mut(&session) {
@@ -1391,7 +1391,7 @@ impl Inner {
                 }
                 _ => (Vec::new(), None),
             };
-            let mut mail = if queued_mail_head || !st.mail_in_flight.contains(&session) {
+            let mut mail = if !queued_mail_head && !st.mail_in_flight.contains(&session) {
                 st.take_mail(session)
             } else {
                 Vec::new()
@@ -1409,8 +1409,7 @@ impl Inner {
                 false
             });
             let kids = Self::kids_after_reports(&st, session, &entries);
-            let owns_mail_check = !mail.is_empty() && st.mail_in_flight.insert(session);
-            (entries, life, mail, kids, owns_mail_check)
+            (entries, life, mail, kids)
         };
         if entries.is_empty() && mail.is_empty() {
             return PreparedTurn::unchanged(input);
@@ -1435,12 +1434,6 @@ impl Inner {
             origins.push(InputOrigin::Report);
         }
         let mut starts = vec![None; origins.len()];
-        if queued_mail_head {
-            content.push(input.content.remove(0));
-            origins.push(InputOrigin::Mail);
-            starts.push(input.meta.authored_start(0));
-            input.meta.remove_origin(0);
-        }
         let mut riders = Vec::with_capacity(mail.len());
         let mail = mail
             .into_iter()
@@ -1497,8 +1490,7 @@ impl Inner {
                 life,
                 reservation: None,
                 mail,
-                mail_delivery: TurnDelivery::DefinitelyUnsent,
-                owns_mail_check,
+                mail_delivery: TurnDelivery::NotAttempted,
                 accepting: false,
                 sender_releases: false,
             })),
@@ -1544,8 +1536,10 @@ impl Inner {
                 guard.clone(),
             )
             .await;
-        if verdict == TurnDelivery::DefinitelyUnsent
-            && let Some(guard) = guard
+        if matches!(
+            verdict,
+            TurnDelivery::NotAttempted | TurnDelivery::WriterRefused
+        ) && let Some(guard) = guard
             && guard()
                 .await
                 .is_err_and(|error| error.code == ErrorCode::Unauthorized)
@@ -1553,7 +1547,7 @@ impl Inner {
             return true;
         }
         let mut st = self.state.lock();
-        self.resolve_queued_mail(&mut st, session, vec![mail], verdict, false)
+        self.resolve_queued_mail(&mut st, session, vec![mail], verdict)
             && std::mem::take(may_recheck)
     }
 
@@ -1563,9 +1557,8 @@ impl Inner {
         session: SessionId,
         mail: Vec<Mail>,
         verdict: TurnDelivery,
-        owns_mail_check: bool,
     ) -> bool {
-        let restored = verdict == TurnDelivery::DefinitelyUnsent && !mail.is_empty();
+        let restored = verdict == TurnDelivery::WriterRefused && !mail.is_empty();
         if restored {
             st.restore_mail(session, mail);
         } else if verdict == TurnDelivery::Ambiguous && !mail.is_empty() {
@@ -1581,11 +1574,6 @@ impl Inner {
             });
         }
         self.interest_changed(st, session);
-        if owns_mail_check && restored {
-            self.spawn_mail_check(session, false);
-        } else if owns_mail_check {
-            st.mail_in_flight.remove(&session);
-        }
         restored
     }
 }
@@ -1648,7 +1636,6 @@ struct Claim {
     reservation: Option<ResumeAttempt>,
     mail: Vec<(Mail, Arc<AtomicBool>)>,
     mail_delivery: TurnDelivery,
-    owns_mail_check: bool,
     accepting: bool,
     sender_releases: bool,
 }
@@ -1664,8 +1651,6 @@ impl Claim {
     fn release(&mut self, disposition: ClaimDisposition) {
         let delivered = !matches!(disposition, ClaimDisposition::Restore);
         let entries = std::mem::take(&mut self.entries);
-        let owns_mail_check = !matches!(disposition, ClaimDisposition::Committed)
-            && std::mem::take(&mut self.owns_mail_check);
         // A refused rider is consumed even if the surrounding turn fails.
         let mail = if matches!(disposition, ClaimDisposition::Committed) {
             Vec::new()
@@ -1676,7 +1661,7 @@ impl Claim {
             .into_iter()
             .filter_map(|(mail, refused)| (!refused.load(Ordering::Relaxed)).then_some(mail))
             .collect();
-        if entries.is_empty() && mail.is_empty() && !owns_mail_check {
+        if entries.is_empty() && mail.is_empty() {
             return;
         }
         let inner = &self.inner;
@@ -1734,13 +1719,12 @@ impl Claim {
                     inner.arm_notice_locked(&mut st, self.session);
                 }
             }
-            inner.resolve_queued_mail(
-                &mut st,
-                self.session,
-                mail,
-                self.mail_delivery,
-                owns_mail_check,
-            );
+            if !delivered && current && self.mail_delivery == TurnDelivery::NotAttempted {
+                st.restore_mail(self.session, mail);
+                inner.interest_changed(&st, self.session);
+            } else {
+                inner.resolve_queued_mail(&mut st, self.session, mail, self.mail_delivery);
+            }
             if current && !self.sender_releases {
                 inner.reconcile_parent_wait_locked(&mut st, self.session);
             }
@@ -1761,10 +1745,6 @@ impl Claim {
 }
 
 impl TurnClaim for Claim {
-    fn has_mail(&self) -> bool {
-        !self.mail.is_empty()
-    }
-
     fn mail_delivery(&mut self, delivery: TurnDelivery) {
         self.mail_delivery = delivery;
     }

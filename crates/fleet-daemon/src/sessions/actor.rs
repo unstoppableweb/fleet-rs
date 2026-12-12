@@ -227,16 +227,6 @@ impl From<HarnessError> for CallError {
 }
 
 impl CallError {
-    fn mail_carrier_error(error: HarnessError) -> Self {
-        if matches!(error, HarnessError::Closed) {
-            return Self::Rejected(error.into());
-        }
-        match Self::from(error) {
-            Self::Busy(error) => Self::Rejected(error.unsent(UnsentCause::Busy)),
-            other => other,
-        }
-    }
-
     /// The error to surface to a client when retrying is not possible.
     pub(super) fn into_service(self, session: SessionId) -> ServiceError {
         match self {
@@ -4653,19 +4643,16 @@ impl Actor {
             if let Some(claim) = &dispatch_claim {
                 claim.set_may_run(true);
             }
-            let mail_bearing = mail_receipt.is_some()
-                || legacy_claim.as_ref().is_some_and(|claim| claim.has_mail());
-            let carrier_error: fn(HarnessError) -> CallError = if mail_bearing {
-                CallError::mail_carrier_error
-            } else {
-                CallError::from
-            };
             let mut delivery_verdict = |verdict| {
                 if let Some(receipt) = &mail_receipt {
                     *receipt.lock() = verdict;
                 }
                 if let Some(claim) = &mut legacy_claim {
-                    claim.mail_delivery(verdict);
+                    claim.mail_delivery(if verdict == TurnDelivery::WriterRefused {
+                        TurnDelivery::Refused
+                    } else {
+                        verdict
+                    });
                 }
             };
             delivery_verdict(TurnDelivery::Ambiguous);
@@ -4775,7 +4762,12 @@ impl Actor {
             };
             let pending = matches!(&self.pending_turn, Some((t, _)) if *t == turn);
             let held = self.held_start.is_some();
-            let held_acp = held && self.live.row.lock().harness.kind == HarnessKind::Acp;
+            let kind = self.live.row.lock().harness.kind;
+            let held_acp = held && kind == HarnessKind::Acp;
+            let writer_refused = mail_receipt.is_some()
+                && kind == HarnessKind::Claude
+                && matches!(&error, HarnessError::NotDispatched(cause)
+                    if matches!(cause.as_ref(), HarnessError::Io(e) if e.kind() == std::io::ErrorKind::BrokenPipe));
             let outcome = match error {
                 HarnessError::Busy
                 | HarnessError::Unsupported(_)
@@ -4785,13 +4777,17 @@ impl Actor {
                 | HarnessError::Unavailable(_)
                 | HarnessError::LaunchCancelled
                 | HarnessError::AuthorityChanged => StartOutcome::Refused,
-                _ if held && !held_acp && !mail_bearing => StartOutcome::Refused,
+                _ if held && !held_acp => StartOutcome::Refused,
                 _ => StartOutcome::Ambiguous,
             };
             if outcome == StartOutcome::Refused {
-                delivery_verdict(TurnDelivery::DefinitelyUnsent);
+                delivery_verdict(if writer_refused {
+                    TurnDelivery::WriterRefused
+                } else {
+                    TurnDelivery::Refused
+                });
             }
-            let held_unknown = held && outcome == StartOutcome::Ambiguous;
+            let held_unknown = held_acp && outcome == StartOutcome::Ambiguous;
             let uncharged_unknown = (!held || held_unknown)
                 && pending
                 && owner.map_or(!delegated, |owner| owner.key.reservation.is_none())
@@ -4863,10 +4859,7 @@ impl Actor {
                 }
                 if !reports_committed
                     && owner.is_some_and(|owner| owner.key.reservation.is_none())
-                    && (mail_bearing
-                        || held
-                        || retried_refusal
-                        || !matches!(error, HarnessError::AuthorityChanged))
+                    && (held || retried_refusal || !matches!(error, HarnessError::AuthorityChanged))
                 {
                     if !self
                         .finish_owned_turn(turn, TurnEndSource::DefinitelyUnsent)
@@ -4894,19 +4887,19 @@ impl Actor {
                     }
                     self.restore_failed_start();
                     if delegated && let Some(hooks) = self.env.hooks() {
-                        hooks.uncharged_turn_released(self.id, turn, true);
+                        hooks.uncharged_turn_released(self.id, turn, !writer_refused);
                     }
                     return Err(StartFailed {
-                        error: carrier_error(error),
+                        error: error.into(),
                         outcome: StartOutcome::EndedUnsent,
                     });
                 }
-                if !mail_bearing && !held && !retried_refusal {
+                if !writer_refused && !held && !retried_refusal {
                     retried_refusal = true;
                     continue;
                 }
-                if mail_bearing {
-                    let error = carrier_error(error).into_service(self.id);
+                let error = ServiceError::from(error).not_sent();
+                if writer_refused {
                     self.end_refused_input_with_source(
                         turn,
                         error.clone(),
@@ -4915,7 +4908,6 @@ impl Actor {
                     .await;
                     return Err(error.into());
                 }
-                let error = ServiceError::from(error).not_sent();
                 if scheduled {
                     self.end_refused_input(turn, error.clone()).await;
                     return Err(error.into());
@@ -4934,8 +4926,7 @@ impl Actor {
             {
                 claim.set_may_run(false);
             }
-            if !mail_bearing
-                && !held
+            if !held
                 && matches!(error, HarnessError::AuthorityChanged)
                 && rechecks < AUTHORITY_RECHECKS
             {
@@ -4952,7 +4943,7 @@ impl Actor {
                 error: if matches!(error, HarnessError::AuthorityChanged) {
                     CallError::Rejected(authority_unsettled().not_sent())
                 } else {
-                    carrier_error(error)
+                    error.into()
                 },
                 outcome,
             });

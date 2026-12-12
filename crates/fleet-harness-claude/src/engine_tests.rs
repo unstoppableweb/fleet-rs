@@ -4356,6 +4356,39 @@ async fn wait_writer_full(before: usize) {
     .expect("the engine waits for room on the writer queue");
 }
 
+#[tokio::test]
+async fn writer_close_before_enqueue_refuses_turn() {
+    let rig = rig(RigOptions {
+        cli_buffer: 64,
+        out_capacity: Some(2),
+        ..RigOptions::default()
+    });
+    for mode in [
+        PermissionMode::AcceptEdits,
+        PermissionMode::Plan,
+        PermissionMode::AcceptEdits,
+    ] {
+        rig.session.set_permission_mode(mode).await.unwrap();
+    }
+    let waits = engine::WRITER_WAITS.get();
+    let start = rig
+        .session
+        .start_turn_checked(TurnId::new(), TurnInput::text("unsent"), None);
+    tokio::pin!(start);
+    tokio::select! {
+        () = wait_writer_full(waits) => {}
+        result = &mut start => panic!("the turn did not wait for writer room: {result:?}"),
+    }
+    drop(rig.cli);
+    let error = start.await.unwrap_err();
+    assert!(
+        matches!(&error, HarnessError::NotDispatched(cause)
+            if matches!(cause.as_ref(), HarnessError::Io(error) if error.kind() == std::io::ErrorKind::BrokenPipe)),
+        "expected a pre-enqueue writer refusal, got {error:?}"
+    );
+    assert!(rig.shared.turn.lock().current.is_none());
+}
+
 /// A turn whose epoch moves while the engine waits for room on its writer
 /// queue (the CLI is not reading: one mode change's line holds the writer
 /// and two more fill a queue of 2) is refused where the engine would queue

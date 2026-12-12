@@ -863,8 +863,7 @@ impl SessionManager {
         provenance: Provenance,
         guard: Option<crate::reach::SendGuard>,
     ) -> TurnDelivery {
-        let receipt =
-            hooks::MailReceipt::new(parking_lot::Mutex::new(TurnDelivery::DefinitelyUnsent));
+        let receipt = hooks::MailReceipt::new(parking_lot::Mutex::new(TurnDelivery::NotAttempted));
         let origin = OpenOrigin::from_turn(&ctx.caller, &provenance);
         let _ = self
             .env
