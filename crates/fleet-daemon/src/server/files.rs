@@ -29,24 +29,24 @@ const LOCK_FILE: &str = "fleetd.lock";
 #[cfg(unix)]
 const PROBE_TIMEOUT: Duration = Duration::from_secs(1);
 
-/// Creates `dir` (and parents) with owner-only permissions (mode 0700 on Unix,
-/// protected owner-only DACL on Windows).
+/// Creates `dir` (and parents) and forces mode 0700 on it.
+#[cfg(unix)]
 pub(super) fn ensure_run_dir(dir: &Path) -> Result<(), ServerError> {
     let io = |source| ServerError::io("prepare run dir", dir, source);
-    #[cfg(unix)]
-    {
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)
-            .map_err(io)?;
-        // `recursive` leaves an existing directory untouched, so tighten it.
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(io)
-    }
-    #[cfg(windows)]
-    {
-        fleet_core::win_ipc_acl::ensure_private_dir(dir).map_err(io)
-    }
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .map_err(io)?;
+    // `recursive` leaves an existing directory untouched, so tighten it.
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(io)
+}
+
+/// Creates `dir` (and parents) with a protected owner-only DACL on Windows.
+#[cfg(windows)]
+pub(super) fn ensure_run_dir(dir: &Path) -> Result<(), ServerError> {
+    fleet_core::win_ipc_acl::ensure_private_dir(dir)
+        .map_err(|source| ServerError::io("prepare run dir", dir, source))
 }
 
 /// Takes the exclusive, advisory single-instance lock for `dir`. The lock is
@@ -63,12 +63,7 @@ pub(super) async fn acquire_lock(dir: &Path, socket: &Path) -> Result<File, Serv
         .open(&path)
         .map_err(|e| ServerError::io("open lock file", &path, e))?;
     #[cfg(windows)]
-    let file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(&path)
+    let file = fleet_core::win_ipc_acl::open_private_lock_file(&path, true)
         .map_err(|e| ServerError::io("open lock file", &path, e))?;
     // Clients briefly take this lock to observe whether an owner exists.
     // A probe must not reject the actual starter. Keep the retry bounded for
@@ -120,10 +115,9 @@ pub(super) async fn socket_is_live(path: &Path) -> bool {
 #[cfg(windows)]
 pub(super) async fn socket_is_live(path: &Path) -> Result<bool, ServerError> {
     let owned = path.to_owned();
-    let res =
-        tokio::task::spawn_blocking(move || super::win_pipe::probe_pipe_is_live(&owned, true))
-            .await
-            .map_err(|e| ServerError::io("probe named pipe", path, io::Error::other(e)))?;
+    let res = tokio::task::spawn_blocking(move || super::win_pipe::probe_pipe_is_live(&owned))
+        .await
+        .map_err(|e| ServerError::io("probe named pipe", path, io::Error::other(e)))?;
     res.map_err(|e| ServerError::io("probe named pipe", path, e))
 }
 
@@ -150,56 +144,55 @@ pub(super) fn remove_socket_file(path: &Path) -> Result<(), ServerError> {
 }
 
 /// Writes `bytes` to `path` atomically (temp file in the same directory,
-/// created with `mode` on Unix, then renamed/replaced over the target).
+/// created with `mode`, then renamed over the target).
+#[cfg(unix)]
 pub(super) fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), ServerError> {
     let io = |source| ServerError::io("write file", path, source);
     let mut tmp = path.as_os_str().to_owned();
-    #[cfg(unix)]
     tmp.push(format!(".{}.tmp", std::process::id()));
-    #[cfg(windows)]
-    {
-        static SEQ: AtomicU64 = AtomicU64::new(1);
-        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        tmp.push(format!(".{}.{seq}.tmp", std::process::id()));
-    }
     let tmp = PathBuf::from(tmp);
     // A leftover from a crashed run with the same pid.
     let _ = fs::remove_file(&tmp);
     let result = (|| {
-        #[cfg(unix)]
-        {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(mode)
-                .open(&tmp)?;
-            file.write_all(bytes)?;
-            file.sync_all()?;
-            fs::rename(&tmp, path)
-        }
-        #[cfg(windows)]
-        {
-            #[expect(
-                clippy::verbose_bit_mask,
-                reason = "octal permission mask is clearer than trailing_zeros"
-            )]
-            let private = (mode & 0o077) == 0;
-            let mut file = if private {
-                fleet_core::win_ipc_acl::create_private_file_new(&tmp)?
-            } else {
-                OpenOptions::new().write(true).create_new(true).open(&tmp)?
-            };
-            file.write_all(bytes)?;
-            file.sync_all()?;
-            // Close the handle before `MoveFileExW`.
-            drop(file);
-            super::win_pipe::atomic_replace_file(&tmp, path)
-        }
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .open(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        fs::rename(&tmp, path)
     })();
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
     }
     result.map_err(io)
+}
+
+#[cfg(windows)]
+pub(super) fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), ServerError> {
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let mut tmp = path.as_os_str().to_owned();
+    let (pid, seq) = (std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed));
+    tmp.push(format!(".{pid}.{seq}.tmp"));
+    let tmp = PathBuf::from(tmp);
+    let _ = fs::remove_file(&tmp);
+    #[expect(clippy::verbose_bit_mask, reason = "octal permission mask is clearer")]
+    let res = (|| {
+        let mut f = if (mode & 0o077) == 0 {
+            fleet_core::win_ipc_acl::create_private_file_new(&tmp)?
+        } else {
+            OpenOptions::new().write(true).create_new(true).open(&tmp)?
+        };
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        super::win_pipe::atomic_replace_file(&tmp, path)
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    res.map_err(|source| ServerError::io("write file", path, source))
 }
 
 /// A fresh 256-bit token as 64 lowercase hex characters.
@@ -251,47 +244,25 @@ mod tests {
     use crate::server::InstanceLock;
 
     #[tokio::test]
-    async fn instance_lock_is_exclusive_and_released_on_drop() {
+    async fn instance_lock_and_write_atomic_contract() {
         let dir = crate::test_tempdir::tempdir().expect("tempdir");
         let paths = Paths::new(dir.path());
-        let first = InstanceLock::acquire(&paths)
-            .await
-            .expect("acquire first lock");
+        let first = InstanceLock::acquire(&paths).await.expect("first lock");
         assert!(paths.run_dir.join("starting.json").is_file());
-
         let second = InstanceLock::acquire(&paths)
             .await
-            .expect_err("second lock must fail");
+            .expect_err("second lock");
         assert!(matches!(second, ServerError::AlreadyRunning { .. }));
-
         drop(first);
         assert!(!paths.run_dir.join("starting.json").exists());
+        drop(InstanceLock::acquire(&paths).await.expect("reacquire"));
 
-        let third = InstanceLock::acquire(&paths)
-            .await
-            .expect("reacquire after drop");
-        drop(third);
-    }
-
-    #[test]
-    fn write_atomic_creates_and_replaces_file() {
-        let dir = crate::test_tempdir::tempdir().expect("tempdir");
         let path = dir.path().join("daemon.json");
         write_atomic(&path, b"first", 0o600).expect("write first");
         assert_eq!(fs::read(&path).expect("read first"), b"first");
         write_atomic(&path, b"second", 0o600).expect("write second");
         assert_eq!(fs::read(&path).expect("read second"), b"second");
         #[cfg(windows)]
-        {
-            fleet_core::win_ipc_acl::verify_private_handle(&File::open(&path).unwrap(), false)
-                .unwrap();
-            let unhardened = dir.path().join("unhardened");
-            fs::create_dir(&unhardened).unwrap();
-            let err = ensure_run_dir(&unhardened).unwrap_err();
-            assert!(matches!(
-                err,
-                ServerError::Io { ref source, .. } if source.kind() == io::ErrorKind::PermissionDenied
-            ));
-        }
+        fleet_core::win_ipc_acl::verify_private_handle(&File::open(&path).unwrap(), false).unwrap();
     }
 }

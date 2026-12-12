@@ -12,7 +12,7 @@
 //!   Parent pids come from `KERN_PROC_PID`, which is readable across users.
 //! - Linux parent pids come from field 4 of `/proc/<pid>/stat`.
 //! - Windows: `GetProcessTimes` creation time (`FILETIME` 100-ns ticks since
-//!   1601-01-01 UTC). Parent pids come from `CreateToolhelp32Snapshot` with a
+//!   1601-01-01 UTC). Parent pids come from handle-pinned `NtQueryInformationProcess(ProcessBasicInformation)` with a
 //!   `creation_time(parent) <= creation_time(child)` check to reject recycled
 //!   parent pids.
 //! - Other targets: `None` (the orphan sweep then refuses to kill, which is
@@ -52,7 +52,7 @@ pub fn process_exists(pid: u32) -> Option<bool> {
 
 /// Parent process id of `pid`, or `None` if it cannot be read.
 ///
-/// On Windows this takes a `CreateToolhelp32Snapshot` and enforces
+/// On Windows this walks a pinned handle via `NtQueryInformationProcess(ProcessBasicInformation)` and enforces
 /// `creation_time(parent) <= creation_time(child)` to prevent PID-reuse
 /// misattribution. Prefer [`parent_pid_async`] inside async Tokio tasks.
 #[must_use]
@@ -61,7 +61,7 @@ pub fn parent_pid(pid: u32) -> Option<u32> {
 }
 
 /// Async version of [`parent_pid`] that offloads blocking OS queries (such as
-/// Windows `CreateToolhelp32Snapshot`) onto Tokio's blocking pool.
+/// Windows `NtQueryInformationProcess(ProcessBasicInformation)`) onto Tokio's blocking pool.
 pub async fn parent_pid_async(pid: u32) -> Option<u32> {
     tokio::task::spawn_blocking(move || parent_pid(pid))
         .await
@@ -613,21 +613,36 @@ mod imp {
 
 #[cfg(windows)]
 mod imp {
-    use std::mem::size_of;
-    use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::ffi::c_void;
+    use std::mem::{MaybeUninit, size_of};
+    use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
 
     use windows_sys::Win32::Foundation::{
-        ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, GetLastError, INVALID_HANDLE_VALUE,
-        STILL_ACTIVE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+        ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, GetLastError, HANDLE, STILL_ACTIVE,
+        WAIT_OBJECT_0, WAIT_TIMEOUT,
     };
     use windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE;
-    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
-        TH32CS_SNAPPROCESS,
-    };
     use windows_sys::Win32::System::Threading::{
-        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, WaitForSingleObject,
+        GetCurrentProcess, GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        WaitForSingleObject,
     };
+
+    #[repr(C)]
+    struct ProcessBasicInformation {
+        exit_status: i32,
+        peb_base_address: *mut c_void,
+        affinity_mask: usize,
+        base_priority: i32,
+        unique_process_id: usize,
+        inherited_from_unique_process_id: usize,
+    }
+    const _: () = assert!(size_of::<ProcessBasicInformation>() == 6 * size_of::<usize>());
+
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtQueryInformationProcess(p: HANDLE, c: u32, i: *mut c_void, l: u32, r: *mut u32)
+        -> i32;
+    }
 
     /// Seconds between the Windows FILETIME epoch (1601-01-01) and the Unix
     /// epoch (1970-01-01).
@@ -742,114 +757,87 @@ mod imp {
         }
     }
 
-    pub(super) fn capture_parent_map() -> Option<std::collections::HashMap<u32, u32>> {
-        // SAFETY: `CreateToolhelp32Snapshot` takes integer flags and returns
-        // either `INVALID_HANDLE_VALUE` or a fresh owned snapshot handle.
-        let raw_snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
-        if raw_snap == INVALID_HANDLE_VALUE {
-            return None;
+    pub(super) fn handle_is_alive(handle: BorrowedHandle<'_>) -> bool {
+        let raw = handle.as_raw_handle().cast();
+        // SAFETY: `handle` is a valid process handle (`WaitForSingleObject` fails gracefully without `SYNCHRONIZE`).
+        match unsafe { WaitForSingleObject(raw, 0) } {
+            WAIT_TIMEOUT => return true,
+            WAIT_OBJECT_0 => return false,
+            _ => {}
         }
-        // SAFETY: `raw_snap` is a valid owned handle returned by Toolhelp32.
-        let snap = unsafe { OwnedHandle::from_raw_handle(raw_snap.cast()) };
-
-        let mut entry = PROCESSENTRY32W {
-            dwSize: u32::try_from(size_of::<PROCESSENTRY32W>()).ok()?,
-            ..Default::default()
-        };
-        let mut parents = std::collections::HashMap::new();
-        // SAFETY: `snap` is a valid Toolhelp32 handle and `entry.dwSize` is set
-        // to `size_of::<PROCESSENTRY32W>()`.
-        let mut ok = unsafe { Process32FirstW(snap.as_raw_handle().cast(), &raw mut entry) };
-        while ok != 0 {
-            if entry.th32ProcessID != 0 {
-                parents.insert(entry.th32ProcessID, entry.th32ParentProcessID);
-            }
-            // SAFETY: `snap` and `entry` remain valid for the iteration.
-            ok = unsafe { Process32NextW(snap.as_raw_handle().cast(), &raw mut entry) };
-        }
-        Some(parents)
+        let mut code = 0u32;
+        // SAFETY: `handle` is a valid process handle with query rights and `code` is writable.
+        let ok = unsafe { GetExitCodeProcess(raw, &raw mut code) } != 0;
+        ok && code == u32::from_ne_bytes(STILL_ACTIVE.to_ne_bytes())
     }
 
-    pub(super) fn verify_parent_step(
-        pid: u32,
-        ppid: u32,
-        child_start: u64,
-    ) -> Result<(u32, u64), super::ParentChainStop> {
-        use super::ParentChainStop::{AccessDenied, Incomplete, ParentGone, Root};
-        if start_time(pid) != Some(child_start) {
-            return Err(Incomplete);
+    pub(super) fn read_handle_info(
+        expected_pid: u32,
+        h: BorrowedHandle<'_>,
+    ) -> Option<(u64, u32, bool)> {
+        let start = crate::win_job::process_creation_time(h)
+            .ok()
+            .filter(|&s| s != 0)?;
+        let (raw, mut code) = (h.as_raw_handle().cast(), 0u32);
+        // SAFETY: `h` is a valid process handle with query rights and `code` is writable.
+        if unsafe { GetExitCodeProcess(raw, &raw mut code) } == 0 {
+            return None;
         }
-        if ppid == 0 || ppid == pid {
-            return Err(Root);
+        let alive = code == u32::from_ne_bytes(STILL_ACTIVE.to_ne_bytes());
+        let (mut pbi, mut ret) = (MaybeUninit::<ProcessBasicInformation>::zeroed(), 0u32);
+        let len = u32::try_from(size_of::<ProcessBasicInformation>()).ok()?;
+        // SAFETY: `raw` is a valid process handle, class 0 is `ProcessBasicInformation`, and `pbi` is writable.
+        let st = unsafe {
+            NtQueryInformationProcess(raw, 0, pbi.as_mut_ptr().cast(), len, &raw mut ret)
+        };
+        if st < 0 || usize::try_from(ret).ok()? < size_of::<ProcessBasicInformation>() {
+            return None;
         }
+        // SAFETY: `NtQueryInformationProcess` succeeded and wrote a full `ProcessBasicInformation`.
+        let pbi = unsafe { pbi.assume_init() };
+        if u32::try_from(pbi.unique_process_id).ok() != Some(expected_pid) {
+            return None;
+        }
+        Some((
+            start,
+            u32::try_from(pbi.inherited_from_unique_process_id).ok()?,
+            alive,
+        ))
+    }
+
+    pub(super) fn step_parent(ppid: u32, cur_start: u64) -> super::StepResult {
+        use super::StepResult::{AccessDenied, Gone, Incomplete, Live};
         let handle = match open_process(ppid, PROCESS_QUERY_LIMITED_INFORMATION) {
             Ok(h) => h,
-            Err(ERROR_ACCESS_DENIED) => return Err(AccessDenied),
-            Err(ERROR_INVALID_PARAMETER) => {
-                return Err(ParentGone {
-                    oldest_start: child_start,
-                });
-            }
-            Err(_) => return Err(Incomplete),
+            Err(ERROR_INVALID_PARAMETER) => return Gone,
+            Err(ERROR_ACCESS_DENIED) => return AccessDenied,
+            Err(_) => return Incomplete,
         };
-        let Ok(parent_start) = crate::win_job::process_creation_time(handle.as_handle()) else {
-            return Err(Incomplete);
-        };
-        if parent_start > child_start {
-            return Err(ParentGone {
-                oldest_start: child_start,
-            });
+        match read_handle_info(ppid, handle.as_handle()) {
+            None => Incomplete,
+            Some((start, _, _)) if start > cur_start => Incomplete,
+            Some((_, _, false)) => Gone,
+            Some((start, ppid, true)) => Live(start, ppid),
         }
-        let mut exit_code = 0u32;
-        // SAFETY: `handle` was opened with `PROCESS_QUERY_LIMITED_INFORMATION`.
-        if unsafe { GetExitCodeProcess(handle.as_raw_handle().cast(), &raw mut exit_code) } == 0 {
-            return Err(Incomplete);
-        }
-        if exit_code != u32::from_ne_bytes(STILL_ACTIVE.to_ne_bytes()) {
-            return Err(ParentGone {
-                oldest_start: child_start,
-            });
-        }
-        if start_time(pid) != Some(child_start) {
-            return Err(Incomplete);
-        }
-        Ok((ppid, parent_start))
+    }
+
+    pub(super) fn walk_current(max_depth: usize) -> Option<(u64, super::ParentChain)> {
+        // SAFETY: `GetCurrentProcess` returns a pseudo-handle valid for the lifetime of this process.
+        let cur = unsafe { BorrowedHandle::borrow_raw(GetCurrentProcess().cast()) };
+        super::walk_parent_chain_from_handle(std::process::id(), cur, max_depth)
     }
 
     pub(super) fn parent_pid(pid: u32) -> Option<u32> {
-        let child_start = start_time(pid)?;
-        // SAFETY: `CreateToolhelp32Snapshot` takes integer flags and returns
-        // either `INVALID_HANDLE_VALUE` or a fresh owned snapshot handle.
-        let raw_snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
-        if raw_snap == INVALID_HANDLE_VALUE {
-            return None;
-        }
-        // SAFETY: `raw_snap` is a valid owned handle returned by Toolhelp32.
-        let snap = unsafe { OwnedHandle::from_raw_handle(raw_snap.cast()) };
-
-        let mut entry = PROCESSENTRY32W {
-            dwSize: u32::try_from(size_of::<PROCESSENTRY32W>()).ok()?,
-            ..Default::default()
-        };
-        // SAFETY: `snap` is a valid Toolhelp32 handle and `entry.dwSize` is set
-        // to `size_of::<PROCESSENTRY32W>()`.
-        let mut ok = unsafe { Process32FirstW(snap.as_raw_handle().cast(), &raw mut entry) };
-        let mut found_ppid = None;
-        while ok != 0 {
-            if entry.th32ProcessID == pid {
-                found_ppid = Some(entry.th32ParentProcessID);
-                break;
-            }
-            // SAFETY: `snap` and `entry` remain valid for the iteration.
-            ok = unsafe { Process32NextW(snap.as_raw_handle().cast(), &raw mut entry) };
-        }
-        verify_parent_step(pid, found_ppid?, child_start)
-            .ok()
-            .map(|(p, _)| p)
+        let h = open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION).ok()?;
+        super::walk_parent_chain_from_handle(pid, h.as_handle(), 1)?
+            .1
+            .chain
+            .first()
+            .map(|&(p, _)| p)
     }
 }
 
-/// How a [`ProcessSnapshot::parent_chain_with_status`] walk terminated.
+/// How a handle-pinned Windows ancestor walk terminated.
 #[cfg(windows)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ParentChainStop {
@@ -857,99 +845,93 @@ pub enum ParentChainStop {
     Root,
     /// Encountered an unreadable live parent (`ERROR_ACCESS_DENIED`).
     AccessDenied,
-    /// Reached a verified ancestor whose parent is absent, exited, or PID-reused.
+    /// Reached a verified ancestor whose parent is absent or exited.
     ParentGone {
         /// Win32 creation `FILETIME` of the oldest verified ancestor reached.
         oldest_start: u64,
     },
-    /// Stopped early due to missing snapshot entry, identity mismatch, cycle,
-    /// unexpected Win32 error, or reaching `max_depth`.
+    /// Stopped early due to identity mismatch, PID reuse or reversed clock, cycle, error, or depth cap.
     Incomplete,
 }
 
-/// Result of walking a process's verified ancestors in a [`ProcessSnapshot`].
+/// Result of walking verified `(pid, start_time)` ancestors from a pinned handle.
 #[cfg(windows)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParentChain {
-    /// Verified ancestor PIDs starting from the immediate parent.
-    pub chain: Vec<u32>,
+    /// Verified `(pid, start_time)` ancestors starting from the immediate parent.
+    pub chain: Vec<(u32, u64)>,
     /// Why the walk terminated.
     pub stop: ParentChainStop,
 }
 
-/// Reusable single-snapshot Windows process table for lazy per-chain ancestor walks.
 #[cfg(windows)]
-#[derive(Debug)]
-pub struct ProcessSnapshot {
-    parents: std::collections::HashMap<u32, u32>,
+enum StepResult {
+    Live(u64, u32),
+    Gone,
+    AccessDenied,
+    Incomplete,
 }
 
 #[cfg(windows)]
-impl ProcessSnapshot {
-    /// Captures a single Toolhelp32 `pid -> ppid` map without opening unrelated processes.
-    #[must_use]
-    pub fn capture() -> Option<Self> {
-        Some(Self {
-            parents: imp::capture_parent_map()?,
-        })
-    }
-
-    /// Captures a single Toolhelp32 process snapshot on Tokio's blocking pool.
-    pub async fn capture_async() -> Option<Self> {
-        tokio::task::spawn_blocking(Self::capture)
-            .await
-            .ok()
-            .flatten()
-    }
-
-    /// Returns the verified parent PID of `pid` from this snapshot.
-    #[must_use]
-    pub fn parent_pid(&self, pid: u32) -> Option<u32> {
-        let &ppid = self.parents.get(&pid)?;
-        let child_start = imp::start_time(pid)?;
-        imp::verify_parent_step(pid, ppid, child_start)
-            .ok()
-            .map(|(p, _)| p)
-    }
-
-    /// Walks up to `max_depth` verified ancestors of `pid` lazily along its own
-    /// parent chain, reporting why the walk terminated.
-    #[must_use]
-    pub fn parent_chain_with_status(&self, pid: u32, max_depth: usize) -> ParentChain {
-        let mut chain = Vec::new();
-        let incomplete = |chain| ParentChain {
-            chain,
-            stop: ParentChainStop::Incomplete,
-        };
-        let Some(mut cur_start) = imp::start_time(pid) else {
-            return incomplete(chain);
-        };
-        let mut current = pid;
-        for _ in 0..max_depth {
-            let Some(&ppid) = self.parents.get(&current) else {
-                return incomplete(chain);
-            };
-            match imp::verify_parent_step(current, ppid, cur_start) {
-                Ok((parent, parent_start)) if parent != pid && !chain.contains(&parent) => {
-                    chain.push(parent);
-                    if !self.parents.contains_key(&parent) {
-                        return incomplete(chain);
-                    }
-                    (current, cur_start) = (parent, parent_start);
-                }
-                Ok(_) => return incomplete(chain),
-                Err(stop) => return ParentChain { chain, stop },
-            }
+fn walk_with_stepper(
+    pid: u32,
+    start: u64,
+    first_ppid: u32,
+    max_depth: usize,
+    mut step: impl FnMut(u32, u64) -> StepResult,
+) -> ParentChain {
+    use ParentChainStop as S;
+    let done = |chain, stop| ParentChain { chain, stop };
+    let (mut chain, mut cp, mut cs, mut pp) = (Vec::new(), pid, start, first_ppid);
+    for _ in 0..max_depth {
+        if pp == 0 || pp == cp {
+            return done(chain, S::Root);
         }
-        incomplete(chain)
+        if pp == pid || chain.iter().any(|&(p, _)| p == pp) {
+            return done(chain, S::Incomplete);
+        }
+        match step(pp, cs) {
+            StepResult::Live(ps, ppid) if ps != 0 && ps <= cs => {
+                chain.push((pp, ps));
+                (cp, cs, pp) = (pp, ps, ppid);
+            }
+            StepResult::Live(..) | StepResult::Incomplete => return done(chain, S::Incomplete),
+            StepResult::Gone => return done(chain, S::ParentGone { oldest_start: cs }),
+            StepResult::AccessDenied => return done(chain, S::AccessDenied),
+        }
     }
+    done(chain, S::Incomplete)
+}
 
-    /// Walks up to `max_depth` verified ancestors of `pid` using this single
-    /// snapshot, stopping on an unverified hop or cycle.
-    #[must_use]
-    pub fn parent_chain(&self, pid: u32, max_depth: usize) -> Vec<u32> {
-        self.parent_chain_with_status(pid, max_depth).chain
-    }
+/// Returns whether the process pinned by `handle` is still alive.
+#[cfg(windows)]
+#[must_use]
+pub fn handle_is_alive(handle: std::os::windows::io::BorrowedHandle<'_>) -> bool {
+    imp::handle_is_alive(handle)
+}
+
+/// Walks up to `max_depth` verified `(pid, start_time)` ancestors from a pinned handle.
+#[cfg(windows)]
+#[must_use]
+pub fn walk_parent_chain_from_handle(
+    pid: u32,
+    handle: std::os::windows::io::BorrowedHandle<'_>,
+    max_depth: usize,
+) -> Option<(u64, ParentChain)> {
+    let (start, ppid, alive) = imp::read_handle_info(pid, handle)?;
+    alive.then(|| {
+        (
+            start,
+            walk_with_stepper(pid, start, ppid, max_depth, imp::step_parent),
+        )
+    })
+}
+
+/// Walks up to `max_depth` verified `(pid, start_time)` ancestors for the current process.
+#[cfg(windows)]
+#[must_use]
+pub fn walk_parent_chain_current(max_depth: usize) -> Option<(u64, ParentChain)> {
+    imp::walk_current(max_depth)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
@@ -1168,7 +1150,11 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test]
     async fn windows_zombie_and_parent_pid_respect_creation_time() {
+        use ParentChainStop as S;
+        use StepResult::{AccessDenied, Gone, Incomplete, Live};
+        use std::os::windows::io::{AsHandle as _, BorrowedHandle};
         use std::os::windows::process::CommandExt as _;
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         const PHASE: &str = "FLEET_PROC_IDENTITY_HELPER";
 
@@ -1198,11 +1184,12 @@ mod tests {
         assert_eq!(parent_pid(pid), Some(me));
         assert_eq!(parent_pid_async(pid).await, Some(me));
 
-        let snap = ProcessSnapshot::capture_async()
-            .await
-            .expect("capture single snapshot");
-        assert_eq!(snap.parent_pid(pid), Some(me));
-        assert_eq!(snap.parent_chain(pid, 8).first().copied(), Some(me));
+        let me_st = process_start_time(me).unwrap();
+        let (cst, w) = walk_parent_chain_from_handle(pid, child.as_handle(), 8).unwrap();
+        assert_eq!(w.chain.first().copied(), Some((me, me_st)));
+        assert_eq!(process_start_time(pid), Some(cst));
+        assert!(handle_is_alive(child.as_handle()));
+        assert_eq!(walk_parent_chain_current(8).unwrap().0, me_st);
 
         // Close stdin so the child exits while `child` still holds its OS
         // process handle (Windows equivalent of an unreaped exited process).
@@ -1213,6 +1200,8 @@ mod tests {
         }
         assert_eq!(process_is_zombie(pid), Some(true));
         assert_eq!(process_exists(pid), Some(false));
+        assert!(!handle_is_alive(child.as_handle()));
+        assert!(walk_parent_chain_from_handle(pid, child.as_handle(), 8).is_none());
 
         // Closing the child handle via `wait` + `drop` finishes cleanup; the
         // process remains reported non-existent and never live.
@@ -1220,64 +1209,29 @@ mod tests {
         drop(child);
         assert_eq!(process_exists(pid), Some(false));
         assert_ne!(process_is_zombie(pid), Some(false));
-    }
 
-    #[cfg(windows)]
-    #[test]
-    fn process_snapshot_walk_contract_fails_closed_on_missing_and_reused_pids() {
-        use std::os::windows::process::CommandExt as _;
-        const PHASE: &str = "FLEET_PROC_SNAPSHOT_STALE_HELPER";
-        if std::env::var(PHASE).as_deref() == Ok("wait-eof") {
-            let _ = std::io::Read::read_to_end(&mut std::io::stdin(), &mut Vec::new());
-            return;
-        }
-        let me = std::process::id();
-        let spawn = || {
-            std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "identity::tests::process_snapshot_walk_contract_fails_closed_on_missing_and_reused_pids"])
-                .env(PHASE, "wait-eof")
-                .stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .creation_flags(0x0800_0000)
-                .spawn()
-                .unwrap()
-        };
-        let (child, newer) = (spawn(), spawn());
-        let (pid, newer_pid) = (child.id(), newer.id());
-        let snap = ProcessSnapshot::capture().unwrap();
-        assert_eq!(snap.parent_pid(pid), Some(me));
-        assert_eq!(snap.parent_chain(pid, 4).first().copied(), Some(me));
-
-        let mut reused = ProcessSnapshot {
-            parents: snap.parents.clone(),
-        };
-        reused.parents.insert(pid, newer_pid);
-        assert_eq!(reused.parent_pid(pid), None);
-        assert!(matches!(
-            reused.parent_chain_with_status(pid, 4),
-            ParentChain { chain, stop: ParentChainStop::ParentGone { .. } } if chain.is_empty()
-        ));
-        let mut missing = ProcessSnapshot {
-            parents: snap.parents.clone(),
-        };
-        missing.parents.remove(&me);
+        let run = |ppid, d, f: fn(u32, u64) -> StepResult| walk_with_stepper(10, 500, ppid, d, f);
+        let pc = |chain, stop| ParentChain { chain, stop };
+        assert_eq!(run(20, 4, |_, _| Live(600, 0)).stop, S::Incomplete);
+        assert_eq!(run(0, 4, |_, _| panic!("no step")).stop, S::Root);
+        assert_eq!(run(10, 4, |_, _| panic!("no step")).stop, S::Root);
+        assert_eq!(run(20, 4, |_, _| AccessDenied).stop, S::AccessDenied);
         assert_eq!(
-            missing.parent_chain_with_status(pid, 4).stop,
-            ParentChainStop::Incomplete
+            run(20, 4, |_, _| Gone),
+            pc(vec![], S::ParentGone { oldest_start: 500 })
         );
-        let mut root_snap = ProcessSnapshot {
-            parents: snap.parents,
+        let cyc = |p, _| match p {
+            20 => Live(400, 30),
+            30 => Live(300, 20),
+            _ => Incomplete,
         };
-        root_snap.parents.insert(pid, 0);
+        assert_eq!(run(20, 4, cyc).stop, S::Incomplete);
         assert_eq!(
-            root_snap.parent_chain_with_status(pid, 4).stop,
-            ParentChainStop::Root
+            run(20, 1, |_, _| Live(400, 30)),
+            pc(vec![(20, 400)], S::Incomplete)
         );
-
-        for mut c in [newer, child] {
-            drop(c.stdin.take());
-            c.wait().unwrap();
-        }
+        // SAFETY: `GetCurrentProcess` pseudo-handle is valid for the process lifetime.
+        let cur = unsafe { BorrowedHandle::borrow_raw(GetCurrentProcess().cast()) };
+        assert!(walk_parent_chain_from_handle(me.wrapping_add(4), cur, 4).is_none());
     }
 }

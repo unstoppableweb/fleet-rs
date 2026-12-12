@@ -108,7 +108,10 @@ pub fn create_agents_job() -> std::io::Result<std::sync::Arc<std::os::windows::i
 pub use error::{ProcError, Result};
 pub use exit::ExitKind;
 #[cfg(windows)]
-pub use identity::{ParentChain, ParentChainStop, ProcessSnapshot};
+pub use identity::{
+    ParentChain, ParentChainStop, handle_is_alive, walk_parent_chain_current,
+    walk_parent_chain_from_handle,
+};
 pub use identity::{
     StartTime, parent_pid, parent_pid_async, process_exists, process_is_zombie, process_start_time,
     session_id, start_time_unix_secs,

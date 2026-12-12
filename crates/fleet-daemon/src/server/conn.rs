@@ -119,15 +119,18 @@ async fn serve_inner(shared: Arc<Shared>, stream: Stream, id: u64, _guard: ConnG
                 return;
             }
         };
-        let agents_job = shared.kernel.deps.supervisor.outer_job().cloned();
-        let sessions = shared.sessions.clone();
+        let (job, sessions) = (
+            shared.kernel.deps.supervisor.outer_job().cloned(),
+            shared.sessions.clone(),
+        );
         let verified = tokio::task::spawn_blocking(move || {
-            let (in_agents_job, _peer_handle) =
-                super::win_pipe::verify_peer_and_job(peer_pid, agents_job.as_deref())?;
+            use std::os::windows::io::AsHandle as _;
+            let (in_job, h) = super::win_pipe::verify_peer_and_job(peer_pid, job.as_deref())?;
             Ok::<_, std::io::Error>(super::peer::classify_windows_blocking(
                 Some(peer_pid),
+                Some(h.as_handle()),
                 me,
-                in_agents_job,
+                in_job,
                 &sessions,
             ))
         })
@@ -135,11 +138,7 @@ async fn serve_inner(shared: Arc<Shared>, stream: Stream, id: u64, _guard: ConnG
         match verified {
             Ok(Ok(class)) => (class, 0u32),
             Ok(Err(error)) => {
-                tracing::warn!(
-                    peer_pid,
-                    %error,
-                    "rejecting named-pipe connection after peer SID verification failed"
-                );
+                tracing::warn!(peer_pid, %error, "rejecting connection: peer SID check failed");
                 return;
             }
             Err(error) => {
