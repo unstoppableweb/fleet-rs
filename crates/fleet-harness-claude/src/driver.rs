@@ -199,26 +199,33 @@ impl HarnessDriver for ClaudeDriver {
         let fork_discard = matches!(spec.resume_mode, fleet_harness::ResumeMode::Fork { .. })
             .then(|| (sink.clone(), launch.session_id.clone()));
 
-        let mut policy = launch::env_policy(&spec.env_inherit).with_harness_path();
-        for (key, value) in &launch.env {
-            policy = match value {
-                Some(value) => policy.set(key, value),
-                None => policy.remove(key),
-            };
-        }
-        let mut process = SpawnSpec::new(&cfg.binary)
-            .args(&launch.args)
-            .cwd(&spec.cwd)
-            .env(policy)
-            .label(format!("claude:{}", spec.session));
-        if spec.system_prompt_append.is_some() {
-            process = process.stderr(fleet_proc::StdioMode::Null);
-        }
-        spec.ensure_can_open()?;
-        let mut child = self
-            .gateway_env
-            .spawn_session(&self.supervisor, process, &[], &launch.env)
-            .map_err(|e| launch_error(cfg, &e))?;
+        let mut retried = false;
+        let mut child = loop {
+            let mut policy = launch::env_policy(&spec.env_inherit).with_harness_path();
+            for (key, value) in &launch.env {
+                policy = match value {
+                    Some(value) => policy.set(key, value),
+                    None => policy.remove(key),
+                };
+            }
+            let mut process = SpawnSpec::new(&cfg.binary)
+                .args(&launch.args)
+                .cwd(&spec.cwd)
+                .env(policy)
+                .label(format!("claude:{}", spec.session));
+            if spec.system_prompt_append.is_some() {
+                process = process.stderr(fleet_proc::StdioMode::Null);
+            }
+            spec.ensure_can_open()?;
+            let result =
+                self.gateway_env
+                    .spawn_session(&self.supervisor, process, &[], &launch.env);
+            let missing = matches!(&result, Err(ProcError::Spawn { source, .. }) if source.kind() == std::io::ErrorKind::NotFound);
+            if retried || !missing || !spec.cwd.is_dir() {
+                break result.map_err(|error| launch_error(cfg, &error))?;
+            }
+            retried = true;
+        };
         if let Some(on_process) = &spec.on_process {
             on_process(child.pid());
         }

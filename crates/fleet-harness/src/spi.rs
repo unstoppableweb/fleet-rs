@@ -374,6 +374,9 @@ impl ChosenSettings {
 /// Errors surfaced by drivers and sessions.
 #[derive(Debug, thiserror::Error)]
 pub enum HarnessError {
+    /// The OS could not start the child because a file was missing.
+    #[error("a file needed to start {0} was missing")]
+    MissingStartFile(String),
     /// The harness binary could not be found or launched.
     #[error("failed to launch {program}: {message}")]
     Launch {
