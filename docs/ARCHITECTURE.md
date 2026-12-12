@@ -6667,17 +6667,26 @@ reason of `late`, `cancelled`, `full`, or `not_started` confirms that
 the peer refused the input. A missing or malformed receipt, a timeout,
 or EOF after possible dispatch leaves delivery unknown. Fleet skips
 replay when delivery is unknown.
+An accepted steer keeps its original input and sender record for a late
+acceptance, and its turn keeps the history checkpoint until the accepted input
+is stored. If the caller timed out before the acceptance, the checkpoint can
+stay held after a late acceptance.
 
 Only the original prompt's reply supplies the peer's turn outcome and
 usage. Fleet can end the turn on that reply while the steer reply is
-still pending. Fleet drains the steer request separately and blocks the
-next prompt or compaction until the matching reply arrives or Fleet
-confirms that the route has stopped.
+still pending. Fleet drains the steer request separately, and the actor
+settles steer receipts in the order it receives them. The next prompt or
+compaction waits for the matching reply, or for Fleet to confirm that the route
+has stopped. Stop does not wait for a pending steer reply, but it can still
+wait for the native close. After the cancel grace, an unanswered original
+prompt alone does not block the next send.
 
 An accepted interrupt immediately revokes pending approvals and sends one
 `session/cancel`. After an accepted interrupt, the actor ends a steered turn as interrupted
 when the replies arrive or the cancel grace expires. On grace expiry, the session
 releases the turn slot. Late replies cannot end a newer turn.
+If the original reply arrives after a cancel, the turn keeps the interrupted
+outcome.
 The prompt-bound driver test waits for the mock to register the first prompt
 before steering. The mock shares that prompt's cancellation token with later
 prompts.

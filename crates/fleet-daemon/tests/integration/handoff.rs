@@ -343,6 +343,7 @@ struct Rig {
 enum AcpFixtureResume {
     Resume,
     ResumeWithFork,
+    Steer,
     LoadOnly,
     Unsupported,
 }
@@ -400,6 +401,11 @@ async fn open_acp_lifecycle_kernel(
                 *'"session/load"'*)
                     : > "$2/load-was-sent"
                     printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;
+                *'"session/prompt"'*'"hold for guidance"'*) original="$id" ;;
+                *'"session/prompt"'*'"steer":true'*)
+                    printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$original"
+                    while [ ! -f "$2/release-guidance" ]; do /bin/sleep 0.01; done
+                    printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","_meta":{"fleet":{"steerAccepted":true}}}}\n' "$id" ;;
                 *'"session/prompt"'*)
                     printf '%s\n' "$line" >> "$2/prompt-requests"
                     : > "$2/prompt-was-sent"
@@ -412,6 +418,9 @@ async fn open_acp_lifecycle_kernel(
         AcpFixtureResume::Resume => r#"{"sessionCapabilities":{"resume":{},"close":{}}}"#,
         AcpFixtureResume::ResumeWithFork => {
             r#"{"sessionCapabilities":{"resume":{},"close":{},"fork":{}}}"#
+        }
+        AcpFixtureResume::Steer => {
+            r#"{"sessionCapabilities":{"resume":{},"close":{},"fork":{}},"_meta":{"fleet":{"steer":true}}}"#
         }
         AcpFixtureResume::LoadOnly => r#"{"loadSession":true,"sessionCapabilities":{"close":{}}}"#,
         AcpFixtureResume::Unsupported => r#"{"sessionCapabilities":{"close":{}}}"#,
@@ -1421,6 +1430,62 @@ async fn acp_handoff_return_does_not_take_another_sessions_live_wire_id() {
         rig.kernel.sessions.harness_identities(peer_id).identities,
         peer_processes
     );
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn acp_steer_records_late_acceptance() {
+    check_acp_steer_history(true).await;
+}
+
+#[tokio::test]
+async fn acp_steer_preserves_closed_history() {
+    check_acp_steer_history(false).await;
+}
+
+async fn check_acp_steer_history(late: bool) {
+    use fleet_core::source::{MessageSource, SentSource};
+    let rig = acp_lifecycle_rig(AcpFixtureResume::Steer).await;
+    let ctx = RequestCtx::internal();
+    let sessions = &rig.kernel.sessions;
+    let mut request = create_req(rig.cwd.path());
+    request.harness = acp_fixture_harness();
+    let id = sessions.create(&ctx, request).await.unwrap().id;
+    let initial = TurnInput::text("hold for guidance");
+    let turn = sessions.send_turn(&ctx, id, initial).await.unwrap();
+    let source = SentSource::of(MessageSource::Gui);
+    let input = TurnInput::text("guidance").with_source(source.clone());
+    let release = || std::fs::write(rig.cwd.path().join("release-guidance"), b"").unwrap();
+    if late {
+        let error = sessions.steer(id, input).await.unwrap_err();
+        assert_eq!(error.code, fleet_protocol::ErrorCode::Timeout);
+        release();
+    } else {
+        let (result, ()) = tokio::join!(sessions.steer(id, input), async {
+            let ended = |row: &Session| row.last_turn.as_ref().is_some_and(|end| end.turn == turn);
+            rig.wait(id, "original reply", ended).await;
+            release();
+        });
+        result.unwrap();
+    }
+    let store = &rig.kernel.deps.store;
+    let mut ready = false;
+    for _ in 0..100 {
+        ready = if late {
+            rig.items(id).await.iter().any(|item| item.source.as_ref() == Some(&source)
+                && matches!(&item.body, ItemBody::Message { role: Role::User, content } if content == &TurnInput::text("guidance").content))
+        } else {
+            !store
+                .read(move |conn| fleet_store::forks::pending_checkpoint(conn, id))
+                .await
+                .unwrap()
+        };
+        if ready {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(ready, "expected stored guidance or closed history");
     rig.kernel.shutdown().await;
 }
 

@@ -1431,6 +1431,7 @@ pub(super) struct Actor {
     compaction_exit_received: bool,
     history_items_lost: bool,
     native_write_inflight: bool,
+    steer_history: Option<(ItemId, TurnId)>,
     buffered_history: Option<super::source_use::SourceHold>,
     buffered_history_checkpoint: bool,
     installed_reservation: Option<Box<broker_delivery::InputOwner>>,
@@ -1735,6 +1736,7 @@ impl Actor {
             compaction_exit_received: false,
             history_items_lost: false,
             native_write_inflight: false,
+            steer_history: None,
             buffered_history: None,
             buffered_history_checkpoint: false,
             handoff_run: None,
@@ -4082,7 +4084,11 @@ impl Actor {
     }
 
     async fn settle_history(&mut self, turn: TurnId) {
-        if self.native_write_inflight {
+        if self.native_write_inflight
+            || self
+                .steer_history
+                .is_some_and(|(_, pending)| pending == turn)
+        {
             return;
         }
         if self.history_quiet == Some(turn)
@@ -5928,6 +5934,7 @@ impl Actor {
             .as_ref()
             .map(|active| active.id)
             .or_else(|| self.pending_turn.as_ref().map(|(turn, _)| *turn));
+        let acp = self.live.row.lock().harness.kind == HarnessKind::Acp;
         let usage_stop = self
             .live
             .row
@@ -5978,8 +5985,24 @@ impl Actor {
                 )
                 .await;
             self.native_write_inflight = was_inflight;
-            if steered.is_err() {
+            if steered.is_err()
+                && !(acp
+                    && matches!(
+                        steered,
+                        Err(HarnessError::Timeout(_) | HarnessError::Protocol(_))
+                    ))
+            {
                 self.forget_echo(echo);
+            }
+            let preserve_history = acp && steered.is_ok();
+            if preserve_history
+                && self.requires_history_checkpoint
+                && let Some(owed) = self
+                    .echoes_owed
+                    .iter()
+                    .find(|owed| owed.record.echo == echo)
+            {
+                self.steer_history = Some((echo, owed.record.turn));
             }
             if steered
                 .as_ref()
@@ -5990,7 +6013,7 @@ impl Actor {
             if let Some(turn) = turn
                 && !self.has_turn(turn)
             {
-                if !matches!(steered, Err(HarnessError::AuthorityChanged)) {
+                if !preserve_history && !matches!(steered, Err(HarnessError::AuthorityChanged)) {
                     self.history_quiet = None;
                     self.fail_history();
                 }
@@ -7668,6 +7691,15 @@ impl Actor {
                         || (id != echo && self.focus_originals.contains(id))
                     {
                         Box::pin(self.correct_item(id, late_echo)).await;
+                    }
+                }
+                if let Some((expected, turn)) = self.steer_history
+                    && expected == echo
+                {
+                    self.steer_history = None;
+                    if !self.has_turn(turn) {
+                        self.flush_items().await;
+                        self.settle_history(turn).await;
                     }
                 }
             }
@@ -11367,7 +11399,13 @@ impl Actor {
             ]);
         }
         let ended = match &lead {
-            Some(EventKind::TurnEnded { turn, .. }) if idle && !self.native_write_inflight => {
+            Some(EventKind::TurnEnded { turn, .. })
+                if idle
+                    && !self.native_write_inflight
+                    && self
+                        .steer_history
+                        .is_none_or(|(_, pending)| pending != *turn) =>
+            {
                 Some(*turn)
             }
             _ => None,

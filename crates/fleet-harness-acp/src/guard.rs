@@ -165,15 +165,25 @@ impl PromptGuard {
         self.current.pending(session) || self.pending_previous(session)
     }
 
+    pub(crate) fn pending_steer(&self, session: &str) -> bool {
+        std::iter::once(&self.current)
+            .chain(&self.previous)
+            .any(|process| Self::has_steer(process, session))
+    }
+
     pub(crate) fn pending_previous_steer(&self, session: &str) -> bool {
-        self.previous.iter().any(|process| {
-            process
-                .prompts
-                .lock()
-                .as_ref()
-                .and_then(|prompts| prompts.get(session))
-                .is_some_and(|keys| keys.iter().any(|key| key.sequence != key.turn))
-        })
+        self.previous
+            .iter()
+            .any(|process| Self::has_steer(process, session))
+    }
+
+    fn has_steer(process: &ProcessPrompts, session: &str) -> bool {
+        process
+            .prompts
+            .lock()
+            .as_ref()
+            .and_then(|prompts| prompts.get(session))
+            .is_some_and(|keys| keys.iter().any(|key| key.sequence != key.turn))
     }
 
     pub(crate) fn sole_prompt(&self, session: &str, route: u64, turn: u64) -> Option<PromptKey> {
