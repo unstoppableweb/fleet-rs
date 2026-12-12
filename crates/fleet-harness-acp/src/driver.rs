@@ -875,7 +875,7 @@ impl HarnessDriver for AcpDriver {
                             && spec.model_hold.as_ref().is_some_and(|hold| hold.chosen))
                         .then_some(&sink),
                     },
-                    spec.check_open.as_ref(),
+                    spec.launch_check().as_ref(),
                 )
                 .await?;
             let conn = slot.connection();

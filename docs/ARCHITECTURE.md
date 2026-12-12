@@ -7385,6 +7385,7 @@ configured agent, excluding the automatically registered Antigravity preset.
 If multiple agents count
 toward the implicit default, the request must name an agent. Set
 `[acp].default_agent` to keep an existing default when adding ri.
+The ri preset is experimental. Do not set `[ri].binary` for a routed endpoint yet.
 
 **Antigravity preset (`antigravity`).** The daemon registers the
 preset by default. An explicit `[acp].agents` list replaces the default list.

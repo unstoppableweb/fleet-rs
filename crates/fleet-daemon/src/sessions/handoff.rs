@@ -15,7 +15,7 @@ use compact_str::CompactString;
 use fleet_core::background::BackgroundTask;
 use fleet_core::event::{Notice, Severity};
 use fleet_core::handoff::{HandoffFailure, PendingHandoff};
-use fleet_core::model::{Session, SessionState};
+use fleet_core::model::{HarnessKind, PermissionMode, Session, SessionState};
 use fleet_core::{Change, ItemId, SessionId, Timestamp};
 use fleet_protocol::HandoffChange;
 
@@ -510,6 +510,13 @@ pub(super) struct HandoffOpen {
     pub(super) hold: Option<super::source_use::SourceHold>,
 }
 
+pub(super) struct HandoffTarget {
+    target: Session,
+    pending: PendingHandoff,
+    resume: bool,
+    journaled: bool,
+}
+
 /// The header facts of a handoff context.
 pub(super) struct ContextFor<'a> {
     pub(super) session: SessionId,
@@ -586,16 +593,11 @@ impl Env {
         Ok(context)
     }
 
-    /// Builds the open of the pending handoff of `row` (the durable row):
-    /// the target row as it will be committed, with the context owed
-    /// (`due`); the turn's start attaches it (`Actor::apply_owed_context`).
-    /// Refuses (to be recorded as a failed handoff) when the target cannot
-    /// run here or cannot take the attachments of `input`.
-    pub(super) async fn prepare_handoff(
+    pub(super) async fn handoff_target(
         &self,
         row: &Session,
-        input: &fleet_core::event::TurnInput,
-    ) -> Result<(Session, HandoffOpen), (ServiceError, HandoffFailure)> {
+        attachments: bool,
+    ) -> Result<HandoffTarget, (ServiceError, HandoffFailure)> {
         let pending = row
             .handoff
             .as_ref()
@@ -606,27 +608,30 @@ impl Env {
                     HandoffFailure::Other,
                 )
             })?;
+        let mut harness = pending.harness.clone();
+        let driver = self
+            .driver_for(harness.kind)
+            .map_err(|e| (e, HandoffFailure::Unavailable))?;
+        super::endpoint::resolve_agent(&mut harness, &*driver);
+        let caps = driver.capabilities(harness.agent.as_deref());
         if row.endpoint.is_some()
-            && pending.harness.kind == fleet_core::model::HarnessKind::Acp
-            && pending.harness.agent.as_deref() == Some("ri")
+            && harness.kind == HarnessKind::Acp
+            && harness.agent.as_deref() == Some("ri")
+            && caps.permission_modes.as_slice() == [PermissionMode::FullAccess]
         {
             return Err((
                 ServiceError::invalid("ri handoff requires a replacement endpoint"),
                 HandoffFailure::SignIn,
             ));
         }
-        let driver = self
-            .driver_for(pending.harness.kind)
-            .map_err(|e| (e, HandoffFailure::Unavailable))?;
-        let caps = driver.capabilities(pending.harness.agent.as_deref());
-        if !input.attachments.is_empty() && !caps.attachments {
+        if attachments && !caps.attachments {
             return Err((
                 ServiceError::unsupported("the new harness cannot take attached files"),
                 HandoffFailure::Attachments,
             ));
         }
         let mut target = row.clone();
-        target.harness = pending.harness.clone();
+        target.harness = harness;
         target.model.clone_from(&pending.model);
         target
             .reasoning_effort
@@ -695,8 +700,30 @@ impl Env {
             }
             _ => None,
         };
+        Ok(HandoffTarget {
+            target,
+            pending,
+            resume: caps.resume,
+            journaled: driver.uses_acp_journal(),
+        })
+    }
+
+    /// Builds the target row and the history owed on its first turn.
+    pub(super) async fn prepare_handoff(
+        &self,
+        row: &Session,
+        input: &fleet_core::event::TurnInput,
+    ) -> Result<(Session, HandoffOpen), (ServiceError, HandoffFailure)> {
+        let HandoffTarget {
+            mut target,
+            pending,
+            resume,
+            journaled,
+        } = self
+            .handoff_target(row, !input.attachments.is_empty())
+            .await?;
         let mut state = row.handoff.as_deref().cloned().unwrap_or_default();
-        let archived_acp = if driver.uses_acp_journal()
+        let archived_acp = if journaled
             && let Some(earlier) = state
                 .earlier_for(&target.harness)
                 .filter(|entry| entry.native.id.is_some())
@@ -707,7 +734,7 @@ impl Env {
                 HandoffFailure::Resume,
             )
             };
-            if !caps.resume || earlier.endpoint != target.endpoint {
+            if !resume || earlier.endpoint != target.endpoint {
                 return Err(refused());
             }
             let left_at = earlier.left_at;
@@ -736,7 +763,7 @@ impl Env {
         // a return's tail.
         let earlier = state
             .earlier_for(&target.harness)
-            .filter(|e| caps.resume && e.endpoint == target.endpoint && e.native.id.is_some())
+            .filter(|e| resume && e.endpoint == target.endpoint && e.native.id.is_some())
             .cloned();
         let resumed = earlier.is_some();
         target.native = earlier

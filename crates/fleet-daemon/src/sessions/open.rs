@@ -699,6 +699,7 @@ async fn open_session_inner(
         credential: Some(credential),
         on_process: Some(on_process),
         check_open,
+        open_authority: None,
         resume_mode: resume_mode.clone(),
         reasoning_effort: session.reasoning_effort.clone().or(explicit.effort),
         startup_effort_check: match &first_turn {
@@ -737,12 +738,7 @@ async fn open_session_inner(
         {
             let credentials = &env.deps.credentials;
             let generation = credentials.settled_check(|| guard()).await?;
-            let epoch = credentials.authority_epoch(generation);
-            let build = spec.check_open.take();
-            spec.check_open = Some(Arc::new(move || {
-                fleet_harness::AuthorityEpoch::check(Some(&epoch))?;
-                fleet_harness::spi::check_admission(build.as_ref())
-            }));
+            spec.open_authority = Some(credentials.authority_epoch(generation));
             Ok(())
         } else {
             env.check_reopen_guard(open_guard).await

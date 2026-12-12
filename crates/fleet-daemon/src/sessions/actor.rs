@@ -6983,7 +6983,14 @@ impl Actor {
             // applied (the mark's write waited since the turn's check).
             // The reach check waits too, so the queue is read once more;
             // from that last read to `handle.close` nothing awaits.
-            let mut checked = self.apply_queued_events().await;
+            let row = self.live.row.lock().clone();
+            let mut checked = Box::pin(self.env.handoff_target(&row, false))
+                .await
+                .map(|_| ())
+                .map_err(|(error, code)| super::handoff::handoff_refusal(&error, code));
+            if checked.is_ok() {
+                checked = self.apply_queued_events().await;
+            }
             // The reach verdict's authority snapshot.
             let mut seen = None;
             if checked.is_ok()

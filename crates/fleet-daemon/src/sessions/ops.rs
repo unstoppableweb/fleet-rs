@@ -1552,7 +1552,9 @@ impl Env {
         let driver = self
             .driver_for(session.harness.kind)
             .map_err(refuse_preflight)?;
-        endpoint::resolve_agent(&mut session.harness, &*driver);
+        if handoff.as_ref().is_none_or(|open| open.way_back) {
+            endpoint::resolve_agent(&mut session.harness, &*driver);
+        }
         self.validate_reopen_endpoint(&session)
             .await
             .map_err(refuse_preflight)?;

@@ -187,6 +187,7 @@ project   a repository fleet knows (it keeps its own bare mirror)
   the mode explicitly, use `--mode full-access`. For routed sessions, select an
   OpenAI Chat endpoint. ri requires a gateway route for OpenAI Chat endpoints
   with static headers.
+  The ri preset is experimental. Do not set `[ri].binary` for a routed endpoint yet.
 
   Setting `[ri].binary` adds ri to the configured ACP agents. If a request
   omits its agent, Fleet uses `[acp].default_agent`. If `[acp].agents` or

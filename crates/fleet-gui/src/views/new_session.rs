@@ -266,6 +266,7 @@ impl NewSessionMenu {
             .read(cx)
             .harnesses
             .entry_for_session(&self.harness, self.endpoint)
+            .filter(|entry| ri_fixed_mode(entry))
             .map_or(&[], |entry| entry.caps.permission_modes.as_slice())
     }
 
@@ -599,6 +600,12 @@ impl Render for NewSessionMenu {
             .on_action(cx.listener(|_, _: &Cancel, _, cx| cx.emit(DismissEvent)))
             .child(menu)
     }
+}
+
+pub(super) fn ri_fixed_mode(entry: &HarnessEntry) -> bool {
+    entry.harness.kind == HarnessKind::Acp
+        && entry.harness.agent.as_deref() == Some("ri")
+        && entry.caps.permission_modes.as_slice() == [PermissionMode::FullAccess]
 }
 
 fn selected_permission(offered: &[PermissionMode], remembered: PermissionMode) -> PermissionMode {

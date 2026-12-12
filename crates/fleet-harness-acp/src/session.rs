@@ -2240,7 +2240,6 @@ async fn rpc_with_variants<R: serde::de::DeserializeOwned>(
     request: &impl serde::Serialize,
     mut restore: Option<RestoreRequest<'_>>,
 ) -> Result<(R, Vec<String>), HarnessError> {
-    check_admission(launch.build_check.as_ref())?;
     let message = agent_client_protocol::UntypedMessage::new(method, request)
         .map_err(|e| HarnessError::Protocol(format!("{method}: {}", e.message)))?;
     let request = launch.cx.prepare_request(message);
@@ -2265,6 +2264,7 @@ async fn rpc_with_variants<R: serde::de::DeserializeOwned>(
     } else {
         None
     };
+    check_admission(launch.open_check.as_ref())?;
     let reply: serde_json::Value = rpc(
         launch.tuning.new_session_timeout,
         method,
@@ -2296,6 +2296,7 @@ async fn rpc_with_variants<R: serde::de::DeserializeOwned>(
 struct Launch {
     owner: fleet_core::SessionId,
     build_check: Option<OpenCheck>,
+    open_check: Option<OpenCheck>,
     conn: Arc<Connection>,
     cx: Cx,
     caps: AgentCaps,
@@ -2613,6 +2614,7 @@ pub(crate) async fn open(
     let launch = Launch {
         owner: spec.session,
         build_check: spec.check_open.clone(),
+        open_check: spec.launch_check(),
         cx: up.cx.clone(),
         caps: up.caps.clone(),
         agent: Arc::clone(&conn.agent),
@@ -3287,6 +3289,7 @@ async fn new_session(
             // An agent-type method that needs no human (API key in env, ...):
             // authenticate once and retry.
             let method = agent.auth_method.clone().unwrap_or_default();
+            check_admission(launch.open_check.as_ref())?;
             rpc(
                 tuning.new_session_timeout,
                 "authenticate",
@@ -8088,6 +8091,8 @@ impl Actor {
                         Some(hint) => format!("the agent requires authentication; {hint}"),
                         None => "the agent requires authentication".to_owned(),
                     }
+                } else if self.shared.conn.key.routed {
+                    "session/prompt failed".to_owned()
                 } else {
                     format!("session/prompt failed: {}", error.message)
                 };

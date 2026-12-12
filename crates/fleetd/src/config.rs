@@ -788,7 +788,9 @@ fn build_acp(
             );
             default_agent = None;
         } else if configured.is_none() {
-            if section.agents.is_none() && section.custom.is_empty() {
+            if (agents.is_empty() && ri.is_none())
+                || (section.agents.is_none() && section.custom.is_empty())
+            {
                 tracing::warn!(
                     agent = default,
                     "Ignoring [acp].default_agent: the ACP agent is not configured"
@@ -1091,6 +1093,11 @@ mod tests {
         for (text, expected, default) in [
             ("[acp]", &[ANTIGRAVITY_ID][..], None),
             ("[acp]\nagents = []", &[][..], None),
+            (
+                "[acp]\nagents = []\ndefault_agent = 'unknown'",
+                &[][..],
+                None,
+            ),
             (
                 "[acp]\nagents = ['claude-acp']",
                 &[CLAUDE_ACP_ID][..],

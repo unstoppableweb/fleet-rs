@@ -508,6 +508,11 @@ impl Connection {
         } = params;
 
         let spec = spawn_spec(&agent, agent.launch_command()?, &inherited, &env);
+        let spec = if key.routed {
+            spec.stderr(fleet_proc::StdioMode::Null)
+        } else {
+            spec
+        };
         let mut child = gateway_env
             .spawn_session(&supervisor, spec, &agent.env, &env)
             .map_err(|e| HarnessError::Launch {
@@ -965,7 +970,7 @@ impl Task {
                     }
                 };
                 let init = tokio::select! {
-                    init = initialize(&cx, init_timeout, elicitation_form) => init,
+                    init = initialize(&cx, init_timeout, elicitation_form, conn.key.routed) => init,
                     _ = stop_init.wait_for(|s| *s) => Err(ConnectError::Closed),
                     fatal = &mut form_work => {
                         reject_connection(fatal);
@@ -1166,6 +1171,7 @@ async fn initialize(
     cx: &Cx,
     timeout: Duration,
     elicitation_form: bool,
+    routed: bool,
 ) -> Result<AgentCaps, ConnectError> {
     let mut capabilities = ClientCapabilities::default();
     if elicitation_form {
@@ -1178,6 +1184,7 @@ async fn initialize(
     let response = match tokio::time::timeout(timeout, cx.send_request(request).block_task()).await
     {
         Err(_) => return Err(ConnectError::Timeout("initialize")),
+        Ok(Err(_)) if routed => return Err(ConnectError::Protocol("initialize failed".into())),
         Ok(Err(error)) => {
             return Err(ConnectError::Protocol(format!(
                 "initialize failed: {}",

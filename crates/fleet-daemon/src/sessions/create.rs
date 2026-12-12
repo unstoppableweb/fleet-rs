@@ -94,6 +94,7 @@ struct Lineage {
 
 pub(crate) struct ChildLaunch {
     pub(crate) guard: Option<SendGuard>,
+    pub(crate) launch_guard: Option<SendGuard>,
     pub(crate) route_choice: endpoint::DelegateRouteChoice,
     pub(crate) cancel: Option<LaunchCancellation>,
     pub(crate) admission: Option<Box<fleet_store::broker_delivery::LaunchAdmission>>,
@@ -103,6 +104,7 @@ pub(crate) struct ChildLaunch {
 struct CreateOptions<'a> {
     fork: Option<ForkRequest>,
     guard: Option<SendGuard>,
+    launch_guard: Option<SendGuard>,
     may_have_dispatched: Option<&'a mut bool>,
 }
 
@@ -345,6 +347,7 @@ impl Env {
             spec,
             ChildLaunch {
                 guard: None,
+                launch_guard: None,
                 route_choice,
                 cancel: None,
                 admission: None,
@@ -391,6 +394,7 @@ impl Env {
             Some(&lineage),
             CreateOptions {
                 guard: launch.guard,
+                launch_guard: launch.launch_guard,
                 ..CreateOptions::default()
             },
         )
@@ -645,6 +649,7 @@ impl Env {
         let CreateOptions {
             fork: fork_request,
             guard,
+            launch_guard,
             may_have_dispatched,
         } = options;
         let fork = fork_request.as_ref().map(|request| request.source);
@@ -653,7 +658,8 @@ impl Env {
         } else {
             (None, guard)
         };
-        let launch_guard = lineage.is_none().then(|| guard.clone()).flatten();
+        let launch_guard =
+            launch_guard.or_else(|| lineage.is_none().then(|| guard.clone()).flatten());
         let CreateSession {
             mut harness,
             worktree,

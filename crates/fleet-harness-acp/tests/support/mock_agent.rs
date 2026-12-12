@@ -391,6 +391,13 @@ async fn main() -> Result<()> {
         .name("fleet-acp-mock-agent")
         .on_receive_request(
             async move |req: InitializeRequest, responder, _cx| {
+                if flag("MOCK_INIT_ERROR") {
+                    return responder.respond_with_error(agent_client_protocol::Error::new(
+                        -32603,
+                        std::env::var("MOCK_ROUTE_VALUE")
+                            .unwrap_or_else(|_| panic!("route fixture")),
+                    ));
+                }
                 let mut sessions = SessionCapabilities::new();
                 if !flag("MOCK_NO_CLOSE") {
                     sessions = sessions.close(SessionCloseCapabilities::new());
@@ -798,11 +805,16 @@ async fn main() -> Result<()> {
                         return responder
                             .respond_with_error(agent_client_protocol::Error::auth_required());
                     }
-                    if text == "failpath" {
-                        let home = std::env::var("HOME").unwrap_or_default();
+                    if matches!(text.as_str(), "failpath" | "failroute") {
+                        let message = if text == "failroute" {
+                            std::env::var("MOCK_ROUTE_VALUE")
+                                .unwrap_or_else(|_| panic!("route fixture"))
+                        } else {
+                            let home = std::env::var("HOME").unwrap_or_default();
+                            format!("bad {home}/secret/y")
+                        };
                         return responder.respond_with_error(agent_client_protocol::Error::new(
-                            -32603,
-                            format!("bad {home}/secret/y"),
+                            -32603, message,
                         ));
                     }
                     if text == "/compact" && flag("MOCK_COMPACT_429") {

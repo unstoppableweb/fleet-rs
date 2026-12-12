@@ -11032,7 +11032,28 @@ async fn a_follow_up_whose_end_record_is_gone_still_settles() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn stopping_a_delegate_whose_session_is_still_opening_succeeds_and_says_why() {
+async fn a_delegated_open_checks_the_parents_current_mode() {
+    use fleet_core::Change::Keep;
+    use fleet_core::model::PermissionMode::{Ask, FullAccess};
+    let (rig, parent, child, release) = delegate_waiting_to_open(Some(FullAccess)).await;
+    *rig.probe.fail_open.lock() = Some(child);
+    rig.kernel
+        .sessions
+        .update_settings(parent, Keep, Keep, Some(Ask), None)
+        .await
+        .unwrap();
+    release.send(()).unwrap();
+    wait_for("settled", || async {
+        rig.delegation_settled(parent, child).await.then_some(())
+    })
+    .await;
+    assert_eq!(*rig.probe.fail_open.lock(), Some(child));
+    rig.kernel.shutdown().await;
+}
+
+async fn delegate_waiting_to_open(
+    mode: Option<fleet_core::model::PermissionMode>,
+) -> (Rig, SessionId, SessionId, tokio::sync::oneshot::Sender<()>) {
     // Two live sessions: the root and a busy blocker. The delegate waits for
     // a live session, then is held right after its row reads `starting`;
     // the parent's stop lands in that window.
@@ -11042,14 +11063,16 @@ async fn stopping_a_delegate_whose_session_is_still_opening_succeeds_and_says_wh
         ..quiet()
     })
     .await;
-    let root = rig.root().await;
+    let root = rig
+        .root_with_mode(HarnessKind::Fake, "fake:chunks=1", mode)
+        .await;
     let blocker = rig.root_with(LONG).await;
     rig.send(blocker, "keep busy").await;
     let out = rig
         .tool(
             root,
             "fleet_delegate",
-            json!({"prompt": "work", "agent": LONG}),
+            json!({"prompt": "work", "agent": LONG, "permission_mode": mode}),
         )
         .await;
     assert_eq!(out["waiting_on"], "max_live_sessions", "{out}");
@@ -11061,7 +11084,12 @@ async fn stopping_a_delegate_whose_session_is_still_opening_succeeds_and_says_wh
         rig.kernel.sessions.get(child).await.is_ok(),
         "its row exists"
     );
+    (rig, root, child, release)
+}
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stopping_a_delegate_whose_session_is_still_opening_succeeds_and_says_why() {
+    let (rig, root, child, release) = delegate_waiting_to_open(None).await;
     let out = rig
         .tool(root, "fleet_delegate_stop", json!({"delegate": child}))
         .await;

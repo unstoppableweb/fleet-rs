@@ -77,6 +77,7 @@ const BEARER_SOURCE: &str = "ANTHROPIC_FLEET_TEST_SYNTHETIC_BEARER";
 #[derive(Clone)]
 struct Opened {
     session: SessionId,
+    check_open: Option<fleet_harness::spi::OpenCheck>,
     parent: Option<SessionId>,
     endpoint: Option<ResolvedEndpoint>,
     resume: Option<fleet_core::model::NativeRef>,
@@ -373,6 +374,7 @@ impl HarnessDriver for Recorder {
         });
         self.opened.lock().push(Opened {
             session: spec.session,
+            check_open: spec.check_open.clone(),
             parent: spec.parent,
             endpoint: spec.endpoint.clone(),
             resume: spec.resume.clone(),
@@ -8748,41 +8750,95 @@ async fn ri_handoff_without_replacement_route_is_not_sent() {
         (EndpointVia::Gateway, Some(false), false),
         (EndpointVia::Gateway, None, false),
     ] {
-        assert_ri_handoff_route(via, native_sign_in, headers).await;
+        assert_handoff_route(HandoffRoute::Ri, via, native_sign_in, headers).await;
     }
 }
 
-async fn assert_ri_handoff_route(via: EndpointVia, native_sign_in: Option<bool>, headers: bool) {
-    let mut direct = config_profile(
-        "cpa-chat",
-        "https://chat.example.test/v1",
-        EndpointAuth::None,
-        via,
-    );
-    direct.api = EndpointApi::OpenAiChat;
-    if headers {
-        direct.headers.insert("x-test".into(), "fixture".into());
-    }
-    let endpoint = fleet_daemon::endpoints::config_profile_id(&direct.name);
-    let rig = rig_for(
-        RoutingConfig {
-            endpoints: vec![direct],
-            ..RoutingConfig::default()
-        },
-        HarnessKind::Acp,
+#[tokio::test]
+async fn a_saved_handoff_selects_the_route_for_its_resolved_agent() {
+    assert_handoff_route(
+        HandoffRoute::Resolved,
+        EndpointVia::Gateway,
+        Some(false),
+        false,
     )
     .await;
+}
+
+#[tokio::test]
+async fn a_handoff_with_an_unavailable_route_keeps_the_source_live() {
+    assert_handoff_route(
+        HandoffRoute::Unavailable,
+        EndpointVia::Gateway,
+        Some(false),
+        false,
+    )
+    .await;
+}
+
+#[derive(PartialEq)]
+enum HandoffRoute {
+    Ri,
+    Resolved,
+    Unavailable,
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn a_guarded_open_keeps_the_adapter_build_check_live() {
+    let rig = rig_for(RoutingConfig::default(), HarnessKind::Acp).await;
+    let mut ctx = RequestCtx::internal();
+    ctx.caller = Caller::Unverified {
+        conflicting_session_evidence: false,
+    };
+    let mut req = create_req(rig.cwd.path());
+    req.harness = HarnessRef::new(HarnessKind::Acp);
+    req.permission_mode = Some(PermissionMode::Plan);
+    rig.kernel
+        .handle(&ctx, RequestBody::CreateSession(req))
+        .await
+        .unwrap();
+    let check = rig.last_open().check_open;
+    rig.kernel.sessions.lower_an_authority_floor();
+    fleet_harness::spi::check_admission(check.as_ref()).unwrap();
+    rig.kernel.shutdown().await;
+}
+
+async fn assert_handoff_route(
+    target: HandoffRoute,
+    via: EndpointVia,
+    native_sign_in: Option<bool>,
+    headers: bool,
+) {
+    let recorder = Recorder {
+        kind: Some(HarnessKind::Acp),
+        ..Recorder::default()
+    };
+    let default = Arc::clone(&recorder.default_antigravity);
+    let rig = rig_with_recorder(RoutingConfig::default(), recorder).await;
+    let ri = target == HandoffRoute::Ri;
+    let mut route = profile("route", "https://chat.example.test/v1", via);
+    route.api = if ri {
+        EndpointApi::OpenAiChat
+    } else {
+        EndpointApi::Gemini
+    };
+    if headers {
+        route.headers.insert("x-test".into(), "fixture".into());
+    }
+    let endpoints = &rig.kernel.deps.endpoints;
+    let endpoint = endpoints.put(route).await.unwrap().profile.id;
+    let sessions = &rig.kernel.sessions;
+    let ctx = RequestCtx::internal();
     let request = || CreateSession {
         harness: HarnessRef {
             kind: HarnessKind::Acp,
-            agent: Some("codex-acp".into()),
+            agent: Some(if ri { "codex-acp" } else { "custom" }.into()),
         },
         permission_mode: Some(PermissionMode::FullAccess),
         endpoint: Some(endpoint),
         ..create_req(rig.cwd.path())
     };
-    let sessions = &rig.kernel.sessions;
-    let ctx = RequestCtx::internal();
     let parent = sessions.create(&ctx, request()).await.unwrap();
     let child = sessions
         .create_child(&ctx, parent.id, request())
@@ -8808,7 +8864,7 @@ async fn assert_ri_handoff_route(via: EndpointVia, native_sign_in: Option<bool>,
             fleet_protocol::HandoffChange::Queue {
                 harness: HarnessRef {
                     kind: HarnessKind::Acp,
-                    agent: Some("ri".into()),
+                    agent: ri.then(|| "ri".into()),
                 },
                 force: false,
                 covers: None,
@@ -8818,6 +8874,10 @@ async fn assert_ri_handoff_route(via: EndpointVia, native_sign_in: Option<bool>,
         )
         .await
         .unwrap();
+    default.store(!ri, Ordering::Relaxed);
+    if target == HandoffRoute::Unavailable {
+        endpoints.remove(endpoint).await.unwrap();
+    }
     rig.opened.lock().clear();
     let sent = sessions
         .send_turn(&ctx, child.id, TurnInput::text("go"))
@@ -8828,10 +8888,17 @@ async fn assert_ri_handoff_route(via: EndpointVia, native_sign_in: Option<bool>,
         .iter()
         .filter(|open| open.session == child.id)
         .count();
-    assert_eq!(launches, 0, "handoff must not launch a child");
-    assert!(sent.unwrap_err().not_sent);
     let saved = sessions.get(child.id).await.unwrap();
-    assert_eq!(saved.harness, child.harness);
+    if target == HandoffRoute::Resolved {
+        sent.unwrap();
+    } else {
+        assert_eq!(launches, 0, "handoff must not launch a child");
+        assert!(sent.unwrap_err().not_sent);
+        assert_eq!(saved.harness, child.harness);
+        if target == HandoffRoute::Unavailable {
+            assert_eq!(saved.state, SessionState::Idle);
+        }
+    }
     assert_eq!(saved.endpoint, Some(endpoint));
     rig.kernel.shutdown().await;
 }

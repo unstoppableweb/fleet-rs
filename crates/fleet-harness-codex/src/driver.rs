@@ -1321,7 +1321,7 @@ pub(crate) fn plan_open(cfg: &CodexConfig, spec: &SessionSpec) -> Result<OpenPla
     };
     Ok(OpenPlan {
         profile,
-        build_check: spec.check_open.clone(),
+        build_check: spec.launch_check(),
         kind,
         model,
         cwd: spec.cwd.to_string_lossy().into_owned(),

@@ -354,6 +354,7 @@ fn launch_in_mode(
     let launch = Launch {
         owner: fleet_core::SessionId::new(),
         build_check: None,
+        open_check: None,
         cx,
         agent: Arc::clone(&conn.agent),
         conn,

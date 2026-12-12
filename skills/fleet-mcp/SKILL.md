@@ -311,6 +311,7 @@ Create and change things:
   executable and restart `fleetd`. Fleet launches the preset from that path and
   passes endpoint credentials only to the configured executable. ri requires a
   gateway route for OpenAI Chat endpoints with static headers.
+  The ri preset is experimental. Do not set `[ri].binary` for a routed endpoint yet.
 
   Setting `[ri].binary` adds ri to the configured ACP agents. If a request
   omits its agent, Fleet uses `[acp].default_agent`. If `[acp].agents` or

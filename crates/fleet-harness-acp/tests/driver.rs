@@ -4317,16 +4317,14 @@ async fn configured_executable_is_checked_on_open() {
 
 #[tokio::test]
 async fn routed_process_exit_reports_status() {
-    let (driver, _) = driver(vec![mock("mock").endpoint_mapping(
-        EndpointEnvMapping::Vars {
-            base_url: None,
-            bearer: Some("MOCK_ROUTE_VALUE".into()),
-            api_key: None,
-        },
-    )]);
-    let mut request = spec("mock");
-    request.endpoint = Some(endpoint("http://127.0.0.1:1/v1"));
-    let (session, mut stream) = open_spec(&driver, request).await.unwrap();
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .with_env_filter("off,fleet_proc::stderr=debug")
+        .with_writer(log.reopen().unwrap())
+        .finish();
+    let _trace = tracing::subscriber::set_default(subscriber);
+    let (driver, _) = driver(vec![routed_mock("mock")]);
+    let (session, mut stream) = open_spec(&driver, routed_spec("mock")).await.unwrap();
     session
         .start_turn(TurnId::new(), TurnInput::text("crashroute"))
         .await
@@ -4335,9 +4333,45 @@ async fn routed_process_exit_reports_status() {
     let error = error.expect("crash result");
     assert!(error.contains("ACP agent"));
     assert!(!error.contains("route-token"));
+    assert!(!log_text(&log).contains("route-token"));
     assert!(events.iter().all(|event| {
         !matches!(event, EventKind::TurnEnded { outcome: TurnOutcome::Failed { message, .. }, .. } if message.contains("route-token"))
     }));
+}
+
+#[tokio::test]
+async fn routed_rpc_errors_report_the_failed_operation() {
+    let (driver, _) = driver(vec![
+        routed_mock("init").env("MOCK_INIT_ERROR", "1"),
+        routed_mock("prompt"),
+    ]);
+    let init = open_spec(&driver, routed_spec("init"))
+        .await
+        .err()
+        .unwrap()
+        .to_string();
+    let (session, mut stream) = open_spec(&driver, routed_spec("prompt")).await.unwrap();
+    let events = run_turn(&session, &mut stream, "failroute").await;
+    assert!(init.contains("initialize") && !init.contains("route-token"));
+    assert!(
+        matches!(outcome(&events), TurnOutcome::Failed { message, .. }
+        if message.contains("session/prompt") && !message.contains("route-token"))
+    );
+    driver.shutdown().await;
+}
+
+fn routed_mock(id: &str) -> AcpAgentConfig {
+    mock(id).endpoint_mapping(EndpointEnvMapping::Vars {
+        base_url: None,
+        bearer: Some("MOCK_ROUTE_VALUE".into()),
+        api_key: None,
+    })
+}
+
+fn routed_spec(id: &str) -> SessionSpec {
+    let mut request = spec(id);
+    request.endpoint = Some(endpoint("http://127.0.0.1:1/v1"));
+    request
 }
 
 #[tokio::test]

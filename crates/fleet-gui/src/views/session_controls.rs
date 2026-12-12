@@ -63,6 +63,7 @@ pub(super) struct ControlsView {
     pub(super) effort_value: Option<SharedString>,
     pub(super) effort_off: Option<SharedString>,
     pub(super) modes: Vec<DropdownOption>,
+    fixed_mode: bool,
     pub(super) mode_value: SharedString,
     pub(super) mode_off: Option<SharedString>,
     pub(super) speed_visible: bool,
@@ -85,6 +86,7 @@ impl ControlsView {
         busy: Option<&'static str>,
     ) -> Self {
         let entry = catalog.entry_for_session(&session.harness, session.endpoint);
+        let fixed_mode = entry.is_some_and(super::new_session::ri_fixed_mode);
         let picker = super::new_session::PickerView::of(
             entry,
             catalog.is_loaded(),
@@ -184,7 +186,8 @@ impl ControlsView {
             default_effort,
             effort_value,
             effort_off,
-            modes: mode_options(entry, session.permission_mode),
+            modes: mode_options(entry, session.permission_mode, fixed_mode),
+            fixed_mode,
             mode_value: mode_value(session.permission_mode).into(),
             mode_off: mode_off(session, catalog),
         }
@@ -236,12 +239,16 @@ fn mode_off(session: &SessionRow, catalog: &HarnessCatalog) -> Option<SharedStri
 /// The modes the chip offers: those the harness lists (all of them when it
 /// does not say, or the daemon did not list it), and always the one in force
 /// so the chip can show it.
-fn mode_options(entry: Option<&HarnessEntry>, current: PermissionMode) -> Vec<DropdownOption> {
+fn mode_options(
+    entry: Option<&HarnessEntry>,
+    current: PermissionMode,
+    fixed_mode: bool,
+) -> Vec<DropdownOption> {
     let offered = entry.map_or(&[][..], |e| e.caps.permission_modes.as_slice());
     super::new_session::PERMISSIONS
         .iter()
         .filter(|(mode, _)| {
-            offered.is_empty() || offered.contains(mode) || (offered.len() != 1 && *mode == current)
+            offered.is_empty() || offered.contains(mode) || (!fixed_mode && *mode == current)
         })
         .map(|(mode, label)| {
             let option = DropdownOption::new(mode_value(*mode), *label);
@@ -654,8 +661,8 @@ impl SessionControls {
             d.set_footer(Some(APPLIES.into()), cx);
             d.set_value(view.effort_value, cx);
         });
-        self.fixed_mode = match view.modes.as_slice() {
-            [mode] => Some(mode.label.clone()),
+        self.fixed_mode = match (view.fixed_mode, view.modes.as_slice()) {
+            (true, [mode]) => Some(mode.label.clone()),
             _ => None,
         };
         self.mode_menu.update(cx, |d, cx| {
@@ -1144,6 +1151,9 @@ mod tests {
                 .is_some_and(|d| d.contains("restarts")),
             "{full:?}"
         );
+        let single = catalog_with(true, vec![PermissionMode::Ask]);
+        let view = ControlsView::of(&planning, &single);
+        assert_eq!(values(&view.modes), ["ask", "plan"]);
         // A value goes back to its mode, and nothing else does.
         for (mode, _) in super::super::new_session::PERMISSIONS {
             assert_eq!(mode_of(mode_value(mode)), Some(mode));
