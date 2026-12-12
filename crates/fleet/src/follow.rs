@@ -304,7 +304,10 @@ pub(crate) async fn attach(
         }
     }
 
-    if until_settled && let Some(code) = settled_exit(&opened.model().session().state) {
+    if until_settled
+        && let Some(code) = settled_exit(&opened.model().session().state)
+        && client.get_session(session).await?.state == opened.model().session().state
+    {
         return Ok(code);
     }
     let mut changes = Vec::new();
@@ -313,25 +316,35 @@ pub(crate) async fn attach(
         changes.clear();
         let item = tokio::select! {
             item = opened.next_item(&mut changes) => item,
-            _ = tokio::signal::ctrl_c() => return Ok(ExitCode::SUCCESS),
+            _ = tokio::signal::ctrl_c() => {
+                if until_settled {
+                    bail!("attach wait canceled");
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
         };
         let Some(item) = item else {
             let why = client
                 .disconnect_reason()
                 .map_or_else(|| "the subscription ended".into(), |r| r.to_string());
-            bail!("lost the daemon while following the session: {why}");
+            let hint = if until_settled { "; attach again" } else { "" };
+            bail!("lost the daemon while following the session: {why}{hint}");
         };
         if until_settled {
             match &item {
                 SubscriptionItem::Event(envelope) => {
                     if let EventBody::SessionUpserted(row) = &envelope.body
                         && row.id == session
-                        && let Some(code) = settled_exit(&row.state)
+                        && settled_exit(&row.state).is_some()
+                        && let Some(code) = settled_event_exit(
+                            &row.state,
+                            &client.get_session(session).await?.state,
+                        )
                     {
                         if as_json {
                             json(&item)?;
                         } else {
-                            note(&render::session_state(&row.state));
+                            note(&render::terminal_safe(&render::session_state(&row.state)));
                         }
                         return Ok(code);
                     }
@@ -379,6 +392,10 @@ fn settled_exit(state: &SessionState) -> Option<ExitCode> {
         SessionState::Failed { .. } => Some(ExitCode::FAILURE),
         _ => None,
     }
+}
+
+fn settled_event_exit(event: &SessionState, current: &SessionState) -> Option<ExitCode> {
+    settled_exit(event).filter(|_| event == current)
 }
 
 /// What has been printed so far, so streamed and final text do not repeat.

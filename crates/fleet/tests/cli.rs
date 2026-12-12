@@ -4106,6 +4106,11 @@ fn attach_until_settled_exits_after_stop() {
     check_attach_settlement("stop", "stopped", false);
 }
 
+#[test]
+fn attach_until_settled_cancel_exits_nonzero() {
+    check_attach_settlement("cancel", "", false);
+}
+
 fn check_attach_settlement(action: &str, state: &str, already_settled: bool) {
     let fleet = Fleet::new();
     let cwd = tempfile::tempdir().unwrap();
@@ -4149,6 +4154,12 @@ fn check_attach_settlement(action: &str, state: &str, already_settled: bool) {
     assert_eq!(first["id"], id);
     if already_settled {
         assert_eq!(first["state"]["state"], state);
+    } else if action == "cancel" {
+        // A live event proves attach has started polling its signal handler.
+        fleet.ok(&["session", "send", id, "ready", "--wait"]);
+        while !rx.recv_timeout(bound).unwrap().contains("turn_ended") {}
+        let pid = rustix::process::Pid::from_raw(i32::try_from(child.id()).unwrap()).unwrap();
+        rustix::process::kill_process(pid, rustix::process::Signal::INT).unwrap();
     } else {
         fleet.ok(&["session", action, id]);
     }
@@ -4163,13 +4174,13 @@ fn check_attach_settlement(action: &str, state: &str, already_settled: bool) {
     }
     loop {
         if let Some(status) = child.try_wait().unwrap() {
-            assert_eq!(status.code(), Some(0));
+            assert_eq!(status.code(), Some(i32::from(action == "cancel")));
             break;
         }
         assert!(Instant::now() < deadline, "attach process did not exit");
         thread::sleep(Duration::from_millis(10));
     }
-    if !already_settled {
+    if !already_settled && action != "cancel" {
         assert_eq!(last["data"]["body"]["type"], "session_upserted");
         assert_eq!(last["data"]["body"]["data"]["id"], id);
         assert_eq!(last["data"]["body"]["data"]["state"]["state"], state);
