@@ -419,42 +419,50 @@ impl HarnessDriver for CodexDriver {
         spec: SessionSpec,
         sink: EventSink,
     ) -> Result<Arc<dyn HarnessSession>, HarnessError> {
-        #[cfg(unix)]
-        let plan = if self.cfg.patch_bin.is_some() {
-            let (cfg, spec) = (Arc::clone(&self.cfg), spec.clone());
-            tokio::task::spawn_blocking(move || plan_open(&cfg, &spec))
+        let mut retried = false;
+        let (plan, _thread_lock, lease) = loop {
+            #[cfg(unix)]
+            let plan = if self.cfg.patch_bin.is_some() {
+                let (cfg, spec) = (Arc::clone(&self.cfg), spec.clone());
+                tokio::task::spawn_blocking(move || plan_open(&cfg, &spec))
+                    .await
+                    .map_err(|err| HarnessError::Unavailable(format!("Codex open: {err}")))??
+            } else {
+                plan_open(&self.cfg, &spec)?
+            };
+            #[cfg(not(unix))]
+            let plan = plan_open(&self.cfg, &spec)?;
+            // The thread must not load here while an earlier process may still
+            // hold it (two writers of one rollout). Waited for before taking a
+            // lease, so the wait holds no pool slot. The thread lock is held
+            // through the load: no other open of the thread runs in between.
+            let _thread_lock = match plan.kind.loads_thread() {
+                Some(thread_id) => {
+                    let lock = self
+                        .pool
+                        .lock_thread(thread_id, self.cfg.release_wait)
+                        .await?;
+                    self.pool
+                        .await_release(thread_id, self.cfg.release_wait)
+                        .await?;
+                    Some(lock)
+                }
+                None => None,
+            };
+            match self
+                .pool
+                .acquire_checked(
+                    &plan.profile,
+                    plan.kind.loads_thread(),
+                    plan.build_check.as_ref(),
+                )
                 .await
-                .map_err(|err| HarnessError::Unavailable(format!("Codex open: {err}")))??
-        } else {
-            plan_open(&self.cfg, &spec)?
-        };
-        #[cfg(not(unix))]
-        let plan = plan_open(&self.cfg, &spec)?;
-        // The thread must not load here while an earlier process may still
-        // hold it (two writers of one rollout). Waited for before taking a
-        // lease, so the wait holds no pool slot. The thread lock is held
-        // through the load: no other open of the thread runs in between.
-        let _thread_lock = match plan.kind.loads_thread() {
-            Some(thread_id) => {
-                let lock = self
-                    .pool
-                    .lock_thread(thread_id, self.cfg.release_wait)
-                    .await?;
-                self.pool
-                    .await_release(thread_id, self.cfg.release_wait)
-                    .await?;
-                Some(lock)
+            {
+                Ok(lease) => break (plan, _thread_lock, lease),
+                Err(HarnessError::MissingStartFile(_)) if !retried => retried = true,
+                Err(error) => return Err(error),
             }
-            None => None,
         };
-        let lease = self
-            .pool
-            .acquire_checked(
-                &plan.profile,
-                plan.kind.loads_thread(),
-                plan.build_check.as_ref(),
-            )
-            .await?;
         spec.ensure_can_open()?;
         let conn = lease.connection().clone();
         if let Some(on_process) = &spec.on_process

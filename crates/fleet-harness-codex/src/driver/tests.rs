@@ -20,6 +20,26 @@ fn spec() -> SessionSpec {
     SessionSpec::new(SessionId::new(), HarnessKind::Codex, "/work/tree".into())
 }
 
+#[tokio::test]
+async fn codex_retries_missing_os_start_once() {
+    let temp = tempfile::tempdir().unwrap();
+    let driver = CodexDriver::new(CodexConfig {
+        binary: temp.path().join("missing-codex"),
+        ..CodexConfig::default()
+    });
+    let checks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut spec = spec();
+    let observed = Arc::clone(&checks);
+    spec.check_open = Some(Arc::new(move || {
+        assert!(observed.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 2);
+        Ok(())
+    }));
+    let (sink, _events) = fleet_harness::sink::channel(8);
+    let result = driver.open(spec, sink).await;
+    assert_eq!(checks.load(std::sync::atomic::Ordering::Relaxed), 2);
+    assert!(matches!(result, Err(HarnessError::MissingStartFile(_))));
+}
+
 #[cfg(unix)]
 mod patch_shim {
     use super::*;

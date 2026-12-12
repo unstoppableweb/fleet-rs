@@ -385,9 +385,15 @@ impl Connector for SpawnConnector {
         let mut child = self
             .supervisor
             .spawn_with_env_removals(spec, removals.map(Arc::as_ref), &protected)
-            .map_err(|e| CodexError::Launch {
-                program: program.clone(),
-                message: e.to_string(),
+            .map_err(|error| {
+                let missing = matches!(&error, fleet_proc::ProcError::Spawn { source, .. } if source.kind() == std::io::ErrorKind::NotFound);
+                if missing {
+                    return CodexError::MissingStartFile(program.clone());
+                }
+                CodexError::Launch {
+                    program: program.clone(),
+                    message: error.to_string(),
+                }
             })?;
         let (Some(stdin), Some(stdout)) = (child.take_stdin(), child.take_stdout()) else {
             return Err(CodexError::Launch {
@@ -850,7 +856,7 @@ mod tests {
                 ))
                 .await
                 .unwrap_err();
-            assert!(matches!(err, CodexError::Launch { .. }), "{err:?}");
+            assert!(matches!(err, CodexError::MissingStartFile(_)), "{err:?}");
         }
 
         #[tokio::test]

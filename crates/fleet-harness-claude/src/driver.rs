@@ -199,26 +199,33 @@ impl HarnessDriver for ClaudeDriver {
         let fork_discard = matches!(spec.resume_mode, fleet_harness::ResumeMode::Fork { .. })
             .then(|| (sink.clone(), launch.session_id.clone()));
 
-        let mut policy = launch::env_policy(&spec.env_inherit).with_harness_path();
-        for (key, value) in &launch.env {
-            policy = match value {
-                Some(value) => policy.set(key, value),
-                None => policy.remove(key),
-            };
-        }
-        let mut process = SpawnSpec::new(&cfg.binary)
-            .args(&launch.args)
-            .cwd(&spec.cwd)
-            .env(policy)
-            .label(format!("claude:{}", spec.session));
-        if spec.system_prompt_append.is_some() {
-            process = process.stderr(fleet_proc::StdioMode::Null);
-        }
-        spec.ensure_can_open()?;
-        let mut child = self
-            .gateway_env
-            .spawn_session(&self.supervisor, process, &[], &launch.env)
-            .map_err(|e| launch_error(cfg, &e))?;
+        let mut retried = false;
+        let mut child = loop {
+            let mut policy = launch::env_policy(&spec.env_inherit).with_harness_path();
+            for (key, value) in &launch.env {
+                policy = match value {
+                    Some(value) => policy.set(key, value),
+                    None => policy.remove(key),
+                };
+            }
+            let mut process = SpawnSpec::new(&cfg.binary)
+                .args(&launch.args)
+                .cwd(&spec.cwd)
+                .env(policy)
+                .label(format!("claude:{}", spec.session));
+            if spec.system_prompt_append.is_some() {
+                process = process.stderr(fleet_proc::StdioMode::Null);
+            }
+            spec.ensure_can_open()?;
+            let result =
+                self.gateway_env
+                    .spawn_session(&self.supervisor, process, &[], &launch.env);
+            let missing = matches!(&result, Err(ProcError::Spawn { source, .. }) if source.kind() == std::io::ErrorKind::NotFound);
+            if retried || !missing || !spec.cwd.is_dir() {
+                break result.map_err(|error| launch_error(cfg, &error))?;
+            }
+            retried = true;
+        };
         if let Some(on_process) = &spec.on_process {
             on_process(child.pid());
         }
@@ -488,6 +495,30 @@ fn startup_error(error: HarnessError, child: &Child) -> HarnessError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn claude_retries_missing_os_start_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let driver = ClaudeDriver::new(
+            ClaudeConfig::with_binary(temp.path().join("missing-claude")),
+            Supervisor::new(),
+        );
+        let checks = Arc::new(AtomicU64::new(0));
+        let mut spec = SessionSpec::new(
+            fleet_core::SessionId::new(),
+            HarnessKind::Claude,
+            temp.path().into(),
+        );
+        let observed = Arc::clone(&checks);
+        spec.check_open = Some(Arc::new(move || {
+            assert!(observed.fetch_add(1, Ordering::Relaxed) < 2);
+            Ok(())
+        }));
+        let (sink, _events) = fleet_harness::sink::channel(8);
+        let result = driver.open(spec, sink).await;
+        assert!(matches!(result, Err(HarnessError::Launch { .. })));
+        assert_eq!(checks.load(Ordering::Relaxed), 2);
+    }
 
     #[tokio::test]
     async fn fork_startup_failure_confirms_the_dedicated_child_reap() {
