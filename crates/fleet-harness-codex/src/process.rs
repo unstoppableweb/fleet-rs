@@ -165,6 +165,7 @@ impl SpawnProfile {
 
     #[cfg(unix)]
     pub(crate) fn with_install_key(mut self) -> Self {
+        use rustix::fs::{self, Access};
         use std::{env, os::unix::fs::MetadataExt as _};
         let explicit = self.binary.as_encoded_bytes().contains(&b'/');
         let search = match self.env.iter().find(|(name, _)| name == "PATH") {
@@ -172,10 +173,9 @@ impl SpawnProfile {
             Some((_, path)) => path.as_ref().map(OsString::from),
             None => env::var_os("PATH").map(|path| fleet_proc::harness_path(&path).unwrap_or(path)),
         };
-        let executable = |meta: std::fs::Metadata| meta.is_file() && meta.mode() & 0o111 != 0;
         if let Some(path) = env::split_paths(&search.unwrap_or_else(|| "/usr/bin:/bin".into()))
             .map(|dir| dir.join(&self.binary))
-            .find(|path| explicit || path.metadata().is_ok_and(executable))
+            .find(|path| explicit || path.is_file() && fs::access(path, Access::EXEC_OK).is_ok())
             .and_then(|path| path.canonicalize().ok())
         {
             self.install_file = path.metadata().ok().map(|meta| (meta.dev(), meta.ino()));
@@ -470,6 +470,34 @@ impl ProcessControl for ChildControl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn install_key_skips_an_inaccessible_path_entry() {
+        use std::{env, fs, os::unix::fs::PermissionsExt as _};
+
+        if rustix::process::getuid().is_root() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let denied = dir.path().join("denied");
+        let allowed = dir.path().join("allowed");
+        for (directory, mode) in [(&denied, 0o001), (&allowed, 0o755)] {
+            fs::create_dir(directory).unwrap();
+            let binary = directory.join("codex");
+            fs::write(&binary, []).unwrap();
+            fs::set_permissions(binary, fs::Permissions::from_mode(mode)).unwrap();
+        }
+        let path = env::join_paths([denied, allowed.clone()]).unwrap();
+        let edits = [("PATH".into(), Some(path.into_string().unwrap()))];
+        let key = SpawnProfile::new("codex", PermissionMode::Ask, [], edits).with_install_key();
+        let expected = allowed.join("codex").canonicalize().unwrap();
+        assert_eq!(
+            key.binary(),
+            expected.as_os_str(),
+            "use the executable PATH entry"
+        );
+    }
 
     #[test]
     fn profiles_are_canonical() {
