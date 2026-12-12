@@ -862,10 +862,11 @@ impl SessionManager {
         input: TurnInput,
         provenance: Provenance,
         guard: Option<crate::reach::SendGuard>,
-    ) -> (TurnDelivery, Option<ServiceError>) {
-        let receipt = hooks::MailReceipt::default();
+    ) -> TurnDelivery {
+        let receipt =
+            hooks::MailReceipt::new(parking_lot::Mutex::new(TurnDelivery::DefinitelyUnsent));
         let origin = OpenOrigin::from_turn(&ctx.caller, &provenance);
-        let error = self
+        let _ = self
             .env
             .send_turn_inner(
                 id,
@@ -875,17 +876,12 @@ impl SessionManager {
                 None,
                 ops::TurnPlan {
                     guard,
-                    mail_receipt: Some(receipt.clone()),
+                    mail_receipt: Some(Arc::clone(&receipt)),
                     ..ops::TurnPlan::default()
                 },
             )
-            .await
-            .err();
-        let verdict = receipt.lock().unwrap_or_else(|| match &error {
-            Some(error) if error.not_sent => TurnDelivery::DefinitelyUnsent,
-            _ => TurnDelivery::Ambiguous,
-        });
-        (verdict, error)
+            .await;
+        *receipt.lock()
     }
 
     #[expect(clippy::too_many_arguments, reason = "guard, fence and explicit flag")]

@@ -125,7 +125,7 @@ pub enum TurnDelivery {
     Ambiguous,
 }
 
-pub(super) type MailReceipt = Arc<parking_lot::Mutex<Option<TurnDelivery>>>;
+pub(super) type MailReceipt = Arc<parking_lot::Mutex<TurnDelivery>>;
 
 pub trait TurnClaim: Send {
     fn has_mail(&self) -> bool {

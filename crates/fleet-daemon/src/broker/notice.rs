@@ -1534,24 +1534,23 @@ impl Inner {
             .map(|authority| self.queued_guard(mail.from, session, authority));
         let mut input = mail_input(&mail.from, &mail.text);
         input.meta.mark_queued_mail_head();
-        let (verdict, error) = self
+        let verdict = self
             .sessions
             .send_queued_mail(
                 &notice_ctx(),
                 session,
                 input,
                 Provenance::Agent { from: mail.from },
-                guard,
+                guard.clone(),
             )
             .await;
-        if let Some(e) = error {
-            if e.code == ErrorCode::Unauthorized {
-                tracing::warn!(target: "fleet::audit", sender = %mail.from, target_session = %session, error = %e, "dropped queued mail refused at delivery");
-                return verdict == TurnDelivery::DefinitelyUnsent;
-            }
-            if !matches!(classify(&e), Delivery::Later | Delivery::Retry) {
-                return false;
-            }
+        if verdict == TurnDelivery::DefinitelyUnsent
+            && let Some(guard) = guard
+            && guard()
+                .await
+                .is_err_and(|error| error.code == ErrorCode::Unauthorized)
+        {
+            return true;
         }
         let mut st = self.state.lock();
         self.resolve_queued_mail(&mut st, session, vec![mail], verdict, false)
@@ -1569,6 +1568,17 @@ impl Inner {
         let restored = verdict == TurnDelivery::DefinitelyUnsent && !mail.is_empty();
         if restored {
             st.restore_mail(session, mail);
+        } else if verdict == TurnDelivery::Ambiguous && !mail.is_empty() {
+            let sessions = Arc::clone(&self.sessions);
+            tokio::spawn(async move {
+                let _ = sessions.post_notice(session, Notice {
+                    severity: Severity::Warning,
+                    code: "delivery_unknown".into(),
+                    message: "Queued peer message delivery is unknown. Fleet will not send it again.".into(),
+                    limit: None,
+                    compaction: None,
+                }).await;
+            });
         }
         self.interest_changed(st, session);
         if owns_mail_check && restored {
