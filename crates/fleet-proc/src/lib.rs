@@ -109,8 +109,8 @@ pub use error::{ProcError, Result};
 pub use exit::ExitKind;
 #[cfg(windows)]
 pub use identity::{
-    ParentChain, ParentChainStop, handle_is_alive, walk_parent_chain_current,
-    walk_parent_chain_from_handle,
+    ParentChain, ParentChainStop, handle_is_alive, live_process_start_time,
+    walk_parent_chain_current, walk_parent_chain_from_handle,
 };
 pub use identity::{
     StartTime, parent_pid, parent_pid_async, process_exists, process_is_zombie, process_start_time,
@@ -118,7 +118,10 @@ pub use identity::{
 };
 pub use orphan::{Incomplete, OrphanRecord, OrphanRegistry, RunningProcess, SweepReport};
 pub use reaper::ReaperKind;
-pub use spec::{EnvPolicy, Priority, SAFE_ENV_ALLOWLIST, SpawnSpec, StdioMode};
+pub use spec::{
+    EnvPolicy, HARNESS_FALLBACK_DIRS, Priority, SAFE_ENV_ALLOWLIST, SpawnSpec, StdioMode,
+    harness_path,
+};
 pub use supervisor::{
     ChildInfo, DEFAULT_STDERR_TAIL_BYTES, ShutdownAllReport, Supervisor, SupervisorConfig,
 };

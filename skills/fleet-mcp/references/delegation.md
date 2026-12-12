@@ -45,6 +45,7 @@ Session rows include the `labels` map. The map is `{}` when the session has no l
    `collab_wait` (it waits only for Codex sub-agents, never for fleet delegates): then the
    notice is steered into your turn, headed `[delegate update]`. Prefer ending your turn
    over `collab_wait` to wait for fleet delegates.
+   If your session cannot accept steering, end your turn after launching delegates so Fleet can deliver their completion notices.
    Each notice ends with how many of your delegates are still running. If the count is
    zero, you can use `fleet_delegates` and `fleet_delegate_output` to inspect any results
    outside the notice instead of waiting for active delegates.
@@ -149,9 +150,9 @@ delivery is not retried. Inspection does not accept a report or change its wake.
 Rows in the other views carry `status`
 (`queued`, `running`, `completed`, `failed`, `stopped`), `phase` (`queued`, `starting`,
 `running`, `idle`), `generation`, `depth`, `result_available`, `notified`, and, once the
-session exists, `harness`, `model` and `reasoning_effort` (absent = the agent's default). Status `running` with
-phase `idle` means the delegate is waiting on delegates of its own or reported
-background work. An optional `notice_overdue` diagnostic is on the receiving
+session exists, `harness`, `model` and `reasoning_effort` (absent = the agent's default).
+Status `running` with phase `idle` means the delegate waits for its own delegates,
+reported background work, or a retry. An optional `notice_overdue` diagnostic is on the receiving
 delegate's row: that delegate is still owed a completion notice from one of its
 own children. The receiving delegate can read the child's result with
 `fleet_delegate_output`. This does not mark the report read or change the
@@ -187,10 +188,13 @@ it, otherwise queued like a follow-up), `if_busy`, `model` and `reasoning_effort
 next run on, checked like `fleet_delegate`'s (a bad level is `invalid_request` and nothing
 is sent or changed). Omitted means unchanged; the delegate keeps the new values for later
 runs. The result echoes the effective `model` / `reasoning_effort` when you passed either.
-For a follow-up (not a steer), the result includes a `followup_id` when the daemon
-supports it. If the daemon restarts before the follow-up is admitted, the sender's
-transcript shows one `followup_requires_new_request` notice with its ID and target.
-Fleet does not replay the prompt. Send a new request if the work is still needed.
+
+Automatic delegate retries are off by default. To enable them, set `[daemon].delegate_retries` to `true`. Fleet tracks the known limits of automatic delegate retries as follow-up work.
+
+While a delegate waits to retry, Fleet refuses new parent follow-ups with the retryable error `delegate_retry_wait`. Fleet leaves the follow-up unsent. You can send it again after the wait ends.
+
+An accepted follow-up can return `followup_id`. If a delegate enters a retry wait with an accepted follow-up still pending, Fleet records a `followup_requires_new_request` notice in the sender's transcript. The notice is available on the next transcript read or refresh. A daemon restart before admission produces a notice with the same code. The notice gives the follow-up ID and target. Match the tool reply's `followup_id` to the notice item's `id`. Send a new request if the work is still needed.
+
 A `steer` is your message, not the user's: it does not settle the delegate's open async
 questions or its offered plan, which stay for the user. A `steer` never alters the run in progress. A delegate still waiting in the queue for its
 first slot takes them on its launch. If another edit changes those queued settings during
@@ -205,8 +209,8 @@ does not start, and that run ends `failed`; a delegate still queued for its firs
 not started, and its delegation ends `failed`. The same holds for `fleet_send_message` mail held for a busy or parked
 recipient: it is dropped from the recipient's next turn instead of delivered.
 
-`fleet_delegate_stop`: `delegate`*, `scope` (`session` default: only this delegate, its own
-delegates keep running; `tree`: it and everything below). Stopping is idempotent and, for
+`fleet_delegate_stop`: `delegate`*, `scope` (`session` default: only this delegate;
+`tree`: it and everything below). Stopping is idempotent and, for
 you, final: only a user can reopen it (`fleet session resume`). A
 queued delegate (waiting for a slot or a live session) is cancelled. Its result so far
 stays readable.
@@ -287,7 +291,9 @@ is no tool to change them. Errors name the limit in force.
   makes the recipient act on its own authority).
 - A delegate cannot see your conversation: only the prompt you gave it and whatever it can
   find in the files.
-- Stopping, interrupting or parking a parent does not stop its delegates. Only
+- Stopping only the parent ends pending retries for its delegates. Other
+  delegate work continues. Reopening the parent does not restore a cancelled
+  retry. Interrupting or parking a parent does not stop its delegates. Only
   `fleet_delegate_stop {scope: tree}` (or the CLI's `fleet session stop <ses> --tree`) does.
   Completion notices that could not be delivered are recorded and shown later.
 

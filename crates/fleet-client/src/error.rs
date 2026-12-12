@@ -180,6 +180,9 @@ pub enum ClientError {
         /// Versions the daemon speaks.
         daemon: ProtocolRange,
     },
+    /// The local IPC peer failed server identity verification.
+    #[error("daemon identity verification failed: {0}")]
+    ServerIdentity(String),
     /// Starting the daemon failed.
     #[error(transparent)]
     Spawn(#[from] SpawnError),

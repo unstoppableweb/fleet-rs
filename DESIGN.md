@@ -74,7 +74,7 @@ When requirements compete, protect them in this order:
 | [icons](docs/design/icons.md)             | add or pick an icon or glyph                                       |
 | [layout](docs/design/layout.md)           | arrange a view: spacing roles, surfaces, radii, rows, overflow     |
 | [pages](docs/design/pages.md)             | build the detail page: `PageHeader`, facts sections                |
-| [chat](docs/design/chat.md)               | build or change the session page: transcript rows, approvals, composer |
+| [chat](docs/design/chat.md)               | build or change the session page, including the transcript, banner scroll area, approvals, and composer |
 | [overlays](docs/design/overlays.md)       | open a menu, popover or dialog; add a form                         |
 | [search](docs/design/search.md)           | search or filter a page list                                       |
 | [buttons](docs/design/buttons.md)         | add an action: `Button` variants and sizes                         |

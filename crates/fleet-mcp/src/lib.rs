@@ -3,7 +3,7 @@
 //!
 //! Two transports share one tool set ([`FleetMcp`]):
 //!
-//! - **stdio** — [`serve_stdio`], for `fleet mcp` launched by Claude Desktop,
+//! - **stdio** — [`serve_stdio`], for `fleet serve mcp` launched by Claude Desktop,
 //!   an IDE or another agent;
 //! - **streamable HTTP** — [`http_router`] / [`serve_http`], loopback-only
 //!   and bearer-authenticated (see [`http`]).
