@@ -538,6 +538,20 @@ fn schedule_skill_documents_every_flag() {
 }
 
 #[test]
+fn attach_skill_documents_until_settled_in_both_places() {
+    let skill = std::fs::read_to_string(repo_root().join(SKILL_DIR).join("SKILL.md"))
+        .expect("read the fleet CLI skill");
+    for prefix in ["| Read what happened |", "- `fleet session attach <ses>"] {
+        assert!(
+            skill.lines().any(|line| line.starts_with(prefix)
+                && line.contains("`fleet session attach <ses>")
+                && flags_in(line).contains("until-settled")),
+            "{SKILL_DIR}/SKILL.md must document attach --until-settled at {prefix}"
+        );
+    }
+}
+
+#[test]
 fn mcp_login_skill_documents_recoverable_invalid_callback() {
     let skill = std::fs::read_to_string(repo_root().join(SKILL_DIR).join("SKILL.md"))
         .expect("read fleet CLI skill");

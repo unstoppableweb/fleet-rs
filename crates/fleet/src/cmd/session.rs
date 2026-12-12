@@ -709,8 +709,19 @@ pub(crate) async fn run(ctx: &Ctx, command: SessionCommand) -> Result<ExitCode> 
         SessionCommand::Tree { session } => {
             delegation_tree(ctx, &client, session_id(&session)?).await?;
         }
-        SessionCommand::Attach { session, tail } => {
-            return follow::attach(&client, session_id(&session)?, tail, ctx.json).await;
+        SessionCommand::Attach {
+            session,
+            tail,
+            until_settled,
+        } => {
+            return follow::attach(
+                &client,
+                session_id(&session)?,
+                tail,
+                ctx.json,
+                until_settled,
+            )
+            .await;
         }
     }
     Ok(ExitCode::SUCCESS)

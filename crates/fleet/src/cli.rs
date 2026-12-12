@@ -2240,6 +2240,9 @@ pub(crate) enum SessionCommand {
         /// Recent items to show first (1-500).
         #[arg(long, default_value_t = 50, value_name = "N")]
         tail: u32,
+        /// Exit when the session parks, stops, or fails.
+        #[arg(long)]
+        until_settled: bool,
     },
 }
 

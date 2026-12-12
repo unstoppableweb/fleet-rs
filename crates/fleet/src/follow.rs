@@ -13,6 +13,7 @@ use fleet_client::{Client, Subscription, SubscriptionItem, TurnSubmission};
 use fleet_core::event::{
     ApprovalRequest, Delta, EventKind, ItemBody, Role, TurnInput, TurnOutcome,
 };
+use fleet_core::model::SessionState;
 use fleet_core::{ItemId, RequestId, SessionId, TurnId};
 use fleet_protocol::{DeltaBatch, EventBody, RequestMeta, SubscriptionFilter, Topics};
 use serde::Serialize;
@@ -273,6 +274,7 @@ pub(crate) async fn attach(
     session: SessionId,
     tail: u32,
     as_json: bool,
+    until_settled: bool,
 ) -> Result<ExitCode> {
     let mut opened = client
         .open_session(session, tail, true)
@@ -302,6 +304,9 @@ pub(crate) async fn attach(
         }
     }
 
+    if until_settled && let Some(code) = settled_exit(&opened.model().session().state) {
+        return Ok(code);
+    }
     let mut changes = Vec::new();
     let mut ended: HashMap<TurnId, TurnOutcome> = HashMap::new();
     loop {
@@ -316,6 +321,28 @@ pub(crate) async fn attach(
                 .map_or_else(|| "the subscription ended".into(), |r| r.to_string());
             bail!("lost the daemon while following the session: {why}");
         };
+        if until_settled {
+            match &item {
+                SubscriptionItem::Event(envelope) => {
+                    if let EventBody::SessionUpserted(row) = &envelope.body
+                        && row.id == session
+                        && let Some(code) = settled_exit(&row.state)
+                    {
+                        if as_json {
+                            json(&item)?;
+                        } else {
+                            note(&render::session_state(&row.state));
+                        }
+                        return Ok(code);
+                    }
+                }
+                SubscriptionItem::SnapshotRequired(reason) => bail!(
+                    "events may have been missed ({}); attach again",
+                    render::snapshot_reason(*reason)
+                ),
+                SubscriptionItem::Deltas(_) => {}
+            }
+        }
         if as_json {
             json(&item)?;
             continue;
@@ -343,6 +370,14 @@ pub(crate) async fn attach(
             view.break_line()?;
             note(&format!("-- turn {turn} {}", render::outcome(&outcome)));
         }
+    }
+}
+
+fn settled_exit(state: &SessionState) -> Option<ExitCode> {
+    match state {
+        SessionState::Parked | SessionState::Stopped => Some(ExitCode::SUCCESS),
+        SessionState::Failed { .. } => Some(ExitCode::FAILURE),
+        _ => None,
     }
 }
 

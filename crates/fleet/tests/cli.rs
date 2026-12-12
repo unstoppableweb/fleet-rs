@@ -4092,6 +4092,91 @@ fn attach_shows_the_tail_then_follows_new_turns() {
 }
 
 #[test]
+fn attach_until_settled_exits_after_park() {
+    check_attach_settlement("park", "parked", false);
+}
+
+#[test]
+fn attach_until_settled_exits_when_already_parked() {
+    check_attach_settlement("park", "parked", true);
+}
+
+#[test]
+fn attach_until_settled_exits_after_stop() {
+    check_attach_settlement("stop", "stopped", false);
+}
+
+fn check_attach_settlement(action: &str, state: &str, already_settled: bool) {
+    let fleet = Fleet::new();
+    let cwd = tempfile::tempdir().unwrap();
+    let session = fleet.json(&[
+        "session",
+        "new",
+        "--harness",
+        "fake",
+        "--cwd",
+        cwd.path().to_str().unwrap(),
+    ]);
+    let id = session["id"].as_str().unwrap();
+    if already_settled {
+        fleet.ok(&["session", action, id]);
+    }
+    let mut child = fleet
+        .cmd(&[
+            "session",
+            "attach",
+            id,
+            "--json",
+            "--tail",
+            "1",
+            "--until-settled",
+        ])
+        .stdout(Stdio::piped())
+        .spawn()
+        .map(ChildGuard)
+        .unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let bound = Duration::from_secs(10);
+    let first: Value = serde_json::from_str(&rx.recv_timeout(bound).unwrap()).unwrap();
+    assert_eq!(first["id"], id);
+    if already_settled {
+        assert_eq!(first["state"]["state"], state);
+    } else {
+        fleet.ok(&["session", action, id]);
+    }
+    let deadline = Instant::now() + bound;
+    let mut last = first;
+    loop {
+        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(line) => last = serde_json::from_str(&line).unwrap(),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(err) => panic!("attach did not exit after {state}: {err}"),
+        }
+    }
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            assert_eq!(status.code(), Some(0));
+            break;
+        }
+        assert!(Instant::now() < deadline, "attach process did not exit");
+        thread::sleep(Duration::from_millis(10));
+    }
+    if !already_settled {
+        assert_eq!(last["data"]["body"]["type"], "session_upserted");
+        assert_eq!(last["data"]["body"]["data"]["id"], id);
+        assert_eq!(last["data"]["body"]["data"]["state"]["state"], state);
+    }
+}
+
+#[test]
 fn delegates_and_tree_show_what_an_agent_delegated() {
     let fleet = Fleet::new();
     let cwd = tempfile::tempdir().unwrap();
