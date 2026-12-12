@@ -65,23 +65,19 @@ impl Ctx {
     }
 
     /// Reads the startup marker without blocking the async runtime on Windows.
-    #[cfg_attr(
-        not(windows),
-        expect(clippy::unused_async, reason = "Windows offloads via spawn_blocking")
-    )]
+    #[cfg(windows)]
     pub(crate) async fn starting_pid_async(&self) -> Option<u32> {
-        #[cfg(windows)]
-        {
-            let p = self.paths.clone();
-            tokio::task::spawn_blocking(move || p.starting_pid())
-                .await
-                .ok()
-                .flatten()
-        }
-        #[cfg(not(windows))]
-        {
-            self.paths.starting_pid()
-        }
+        let p = self.paths.clone();
+        tokio::task::spawn_blocking(move || p.starting_pid())
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// Reads the startup marker without requiring an async state machine off Windows.
+    #[cfg(not(windows))]
+    pub(crate) fn starting_pid_async(&self) -> std::future::Ready<Option<u32>> {
+        std::future::ready(self.paths.starting_pid())
     }
 
     /// Connects to a running daemon; `None` when there is none (never
