@@ -274,11 +274,21 @@ async fn turn_input(
     for item in attachments {
         let request = match item.source {
             Source::Path(path) => AttachmentRequest::new(path),
-            Source::Pasted { bytes, .. } => {
-                let staged = client
-                    .stage_attachment(session, item.name.to_string(), bytes.to_vec())
-                    .await?;
-                AttachmentRequest::new(staged.path).named(item.name.as_str())
+            Source::Pasted { bytes, staged, .. } => {
+                let cached = staged.lock().clone();
+                let path = if let Some((owner, path)) = cached
+                    && owner == session
+                    && !matches!(tokio::fs::try_exists(&path).await, Ok(false))
+                {
+                    path
+                } else {
+                    let upload = client
+                        .stage_attachment(session, item.name.to_string(), bytes.to_vec())
+                        .await?;
+                    *staged.lock() = Some((session, upload.path.clone()));
+                    upload.path
+                };
+                AttachmentRequest::new(path).named(item.name.as_str())
             }
         };
         requests.push(request);
