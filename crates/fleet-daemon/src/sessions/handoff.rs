@@ -606,6 +606,15 @@ impl Env {
                     HandoffFailure::Other,
                 )
             })?;
+        if row.endpoint.is_some()
+            && pending.harness.kind == fleet_core::model::HarnessKind::Acp
+            && pending.harness.agent.as_deref() == Some("ri")
+        {
+            return Err((
+                ServiceError::invalid("ri handoff requires a replacement endpoint"),
+                HandoffFailure::SignIn,
+            ));
+        }
         let driver = self
             .driver_for(pending.harness.kind)
             .map_err(|e| (e, HandoffFailure::Unavailable))?;

@@ -11,9 +11,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use compact_str::CompactString;
+use data_encoding::HEXLOWER;
 use fleet_core::endpoint::{AntigravityPreset, EndpointApi};
 use fleet_core::model::PermissionMode;
+use fleet_harness::HarnessError;
 use fleet_harness::endpoint::{ResolvedAuth, ResolvedEndpoint, claude_env};
+use sha2::{Digest as _, Sha256};
 
 /// Pinned npm package of the Claude ACP adapter.
 pub const CLAUDE_ACP_PACKAGE: &str = "@agentclientprotocol/claude-agent-acp";
@@ -256,6 +259,8 @@ pub struct AcpAgentConfig {
     /// How a routed endpoint reaches this agent (`None` = not routable).
     pub env_from_endpoint: Option<EndpointEnvMapping>,
     pub(crate) routed: Option<Arc<Self>>,
+    pub(crate) ri_fleet_home: Option<PathBuf>,
+    ri_executable: Option<(PathBuf, (u64, u64))>,
     /// Sessions multiplexed on one process before spilling to another.
     pub max_sessions_per_process: u32,
     pub(crate) peer_request_window_configured: bool,
@@ -364,6 +369,8 @@ impl AcpAgentConfig {
             env_inherit: Vec::new(),
             env_from_endpoint: None,
             routed: None,
+            ri_fleet_home: None,
+            ri_executable: None,
             max_sessions_per_process: DEFAULT_MAX_SESSIONS_PER_PROCESS,
             peer_request_window_configured: false,
             #[cfg(any(test, feature = "test-support"))]
@@ -587,6 +594,69 @@ impl AcpAgentConfig {
             })
     }
 
+    /// The opt-in `ri` preset. Use an absolute path to the executable.
+    pub fn ri(command: impl Into<PathBuf>, fleet_home: &Path) -> Self {
+        let mut agent = Self::new("ri", command)
+            .args(["acp"])
+            .permission_modes(vec![PermissionMode::FullAccess])
+            .endpoint_mapping(EndpointEnvMapping::Vars {
+                base_url: Some("RI_OPENAI_BASE_URL".into()),
+                bearer: Some("RI_OPENAI_BEARER_TOKEN".into()),
+                api_key: None,
+            });
+        agent.ri_fleet_home = Some(fleet_home.to_path_buf());
+        if agent.command.is_absolute() {
+            agent.ri_executable = executable_identity(&agent.command).ok();
+        }
+        agent.unavailable_reason = (!agent.command.is_absolute())
+            .then(|| "ri executable not found; install ri and restart fleetd".into());
+        agent
+    }
+
+    pub(crate) fn launch_command(&self) -> Result<&Path, HarnessError> {
+        if self.ri_fleet_home.is_none() {
+            return Ok(&self.command);
+        }
+        let changed = || HarnessError::Unavailable("Check [ri].binary and restart fleetd".into());
+        let expected = self.ri_executable.as_ref().ok_or_else(changed)?;
+        let current = executable_identity(&self.command).map_err(|_| changed())?;
+        if &current != expected {
+            return Err(changed());
+        }
+        Ok(&expected.0)
+    }
+
+    pub(crate) async fn ri_launch(&self, cwd: &mut PathBuf) -> Result<Option<Self>, HarnessError> {
+        let Some(home) = self.ri_fleet_home.clone() else {
+            return Ok(None);
+        };
+        let mut agent = self.clone();
+        let workspace = cwd.clone();
+        let (agent, workspace) = tokio::task::spawn_blocking(move || {
+            let workspace = workspace.canonicalize()?;
+            let home = crate::checked_fleet_home(&home).map_err(HarnessError::Unavailable)?;
+            let digest = Sha256::digest(workspace.as_os_str().as_encoded_bytes());
+            let state = home.join("acp/ri").join(HEXLOWER.encode(&digest));
+            if state.starts_with(&workspace) {
+                return Err(HarnessError::Unsupported("ri state inside workspace"));
+            }
+            let paths = [workspace.to_str(), state.to_str()];
+            let [Some(workspace_arg), Some(state_arg)] = paths else {
+                return Err(HarnessError::Unsupported("ri needs UTF-8 launch paths"));
+            };
+            let args = ["--workspace", workspace_arg, "--state-dir", state_arg];
+            agent.args.extend(args.map(str::to_owned));
+            for directory in [&home.join("acp"), &home.join("acp/ri"), &state] {
+                crate::private_level(directory).map_err(HarnessError::Unavailable)?;
+            }
+            Ok((agent, workspace))
+        })
+        .await
+        .map_err(|error| HarnessError::Unavailable(error.to_string()))??;
+        *cwd = workspace;
+        Ok(Some(agent))
+    }
+
     /// The `antigravity` preset: `agy acp` with its state in `gemini_dir`.
     ///
     /// `gemini_dir` is a fleet-owned folder (`<fleet_home>/acp/antigravity`),
@@ -753,6 +823,22 @@ fn npm_bin_path(prefix: &Path, package: &str, bin: &str) -> String {
         .join(bin)
         .to_string_lossy()
         .into_owned()
+}
+
+fn executable_identity(path: &Path) -> std::io::Result<(PathBuf, (u64, u64))> {
+    let path = path.canonicalize()?;
+    let metadata = path.metadata()?;
+    if !metadata.is_file() {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    #[cfg(unix)]
+    let identity = {
+        use std::os::unix::fs::MetadataExt as _;
+        (metadata.dev(), metadata.ino())
+    };
+    #[cfg(not(unix))]
+    let identity = (0, 0);
+    Ok((path, identity))
 }
 
 #[cfg(test)]

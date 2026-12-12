@@ -222,6 +222,7 @@ pub(crate) struct FileConfig {
     pub(crate) daemon: DaemonConfig,
     pub(crate) claude: ClaudeSection,
     pub(crate) acp: AcpSection,
+    ri: RiSection,
     pub(crate) antigravity: AntigravitySection,
     pub(crate) codex: CodexSection,
     pub(crate) endpoints: Vec<EndpointConfig>,
@@ -357,6 +358,12 @@ pub(crate) struct AcpSection {
     pub(crate) agents: Option<Vec<String>>,
     pub(crate) default_agent: Option<String>,
     pub(crate) custom: Vec<CustomAgent>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RiSection {
+    binary: Option<PathBuf>,
 }
 
 /// `[antigravity]`: options of the `antigravity` ACP preset.
@@ -510,7 +517,12 @@ impl FileConfig {
 
     /// Parses `text`; `origin` names it in errors.
     pub(crate) fn parse(text: &str, origin: &Path) -> anyhow::Result<Self> {
-        toml::from_str(text).with_context(|| format!("invalid config {}", origin.display()))
+        let config: Self =
+            toml::from_str(text).with_context(|| format!("invalid config {}", origin.display()))?;
+        if config.ri.binary.as_deref().is_some_and(Path::is_relative) {
+            bail!("[ri] binary must be an absolute path");
+        }
+        Ok(config)
     }
 
     /// Loads `path`; a missing file is the default configuration.
@@ -664,7 +676,7 @@ pub(crate) fn build_drivers(
     }
 
     let mut antigravity_routing = false;
-    if let Some(acp) = build_acp(&cfg.acp, &cfg.antigravity, home, supervisor)? {
+    if let Some(acp) = build_acp(cfg, home, supervisor)? {
         antigravity_routing = acp.capabilities(Some(ANTIGRAVITY_ID)).endpoint_routing;
         let ids = acp
             .agents()
@@ -682,11 +694,11 @@ pub(crate) fn build_drivers(
 }
 
 fn build_acp(
-    section: &AcpSection,
-    antigravity: &AntigravitySection,
+    cfg: &FileConfig,
     home: &Path,
     supervisor: &Supervisor,
 ) -> anyhow::Result<Option<AcpDriver>> {
+    let (section, antigravity, ri) = (&cfg.acp, &cfg.antigravity, &cfg.ri.binary);
     let default_presets = [ANTIGRAVITY_ID.to_owned()];
     let presets = section.agents.as_deref().unwrap_or(&default_presets);
     let node = section
@@ -736,11 +748,19 @@ fn build_acp(
                     AntigravityPreset::Explicit
                 },
             ),
+            "ri" => continue,
             other => bail!(
                 "unknown ACP preset `{other}` in [acp].agents (known: {CLAUDE_ACP_ID}, {CODEX_ACP_ID}, \
                  {ANTIGRAVITY_ID}; use [[acp.custom]] for others)"
             ),
         });
+    }
+    if let Some(binary) = ri.as_ref().filter(|_| !custom_ids.contains("ri")) {
+        let mut agent = AcpAgentConfig::ri(binary, home);
+        if binary.is_absolute() && !is_executable(binary) {
+            agent.unavailable_reason = Some("Set [ri].binary to an executable file".into());
+        }
+        agents.push(agent);
     }
     for custom in &section.custom {
         let mut agent = AcpAgentConfig::new(custom.id.as_str(), &custom.command)
@@ -752,9 +772,6 @@ fn build_acp(
             agent = agent.env(key, value);
         }
         agents.push(agent);
-    }
-    if agents.is_empty() {
-        return Ok(None);
     }
     let mut default_agent = section
         .default_agent
@@ -781,6 +798,9 @@ fn build_acp(
                 bail!("[acp].default_agent `{default}` is not among the configured ACP agents");
             }
         }
+    }
+    if agents.is_empty() {
+        return Ok(None);
     }
     if uses_node {
         warn_if_unresolvable("acp node", &node, section.node.is_none());
@@ -993,6 +1013,37 @@ mod tests {
     }
 
     #[test]
+    fn ri_preset_requires_an_explicit_absolute_binary() {
+        let home = tempfile::tempdir().unwrap();
+        let supervisor = Supervisor::new();
+        let names = |text| {
+            build_drivers(
+                &parse(text).unwrap(),
+                home.path(),
+                &supervisor,
+                &fleet_proc::SweepReport::default(),
+                &DaemonConfig::default(),
+            )
+            .unwrap()
+            .names
+        };
+        assert!(
+            !names("[acp]\nagents = ['ri']")
+                .iter()
+                .any(|name| name.starts_with("acp("))
+        );
+        let error = parse("[ri]\nbinary = 'ri'").unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("[ri] binary must be an absolute path")
+        );
+        let binary = home.path().join("ri");
+        let text = format!("[antigravity]\nenabled = false\n[ri]\nbinary = {binary:?}");
+        assert!(names(&text).iter().any(|name| name == "acp(ri)"));
+    }
+
+    #[test]
     fn the_codex_initialize_bound_is_the_default_unless_overridden_with_whole_seconds() {
         let default = Duration::from_secs(30);
         assert_eq!(codex_initialize_timeout(default, None), default);
@@ -1064,7 +1115,7 @@ mod tests {
             ),
         ] {
             let cfg = parse(text).unwrap();
-            let driver = build_acp(&cfg.acp, &cfg.antigravity, home.path(), &supervisor).unwrap();
+            let driver = build_acp(&cfg, home.path(), &supervisor).unwrap();
             assert_eq!(driver.is_some(), !expected.is_empty(), "{text}");
             let agents = driver.as_ref().map_or_else(Vec::new, HarnessDriver::agents);
             assert_eq!(
@@ -1095,7 +1146,7 @@ mod tests {
                  display_name = 'Custom bridge'\n{switch}"
             ))
             .unwrap();
-            let driver = build_acp(&cfg.acp, &cfg.antigravity, home.path(), &Supervisor::new())
+            let driver = build_acp(&cfg, home.path(), &Supervisor::new())
                 .unwrap()
                 .unwrap();
             assert_eq!(driver.agents()[0].display_name, "Custom bridge");
@@ -1108,7 +1159,7 @@ mod tests {
     fn a_custom_only_configuration_keeps_its_implicit_acp_default() {
         let home = tempfile::tempdir().unwrap();
         let cfg = parse("[[acp.custom]]\nid = 'custom'\ncommand = 'custom-bridge'").unwrap();
-        let driver = build_acp(&cfg.acp, &cfg.antigravity, home.path(), &Supervisor::new())
+        let driver = build_acp(&cfg, home.path(), &Supervisor::new())
             .unwrap()
             .unwrap();
         assert!(
@@ -1127,7 +1178,7 @@ mod tests {
         std::fs::write(&binary, "not executable").unwrap();
         let mut cfg = parse("").unwrap();
         cfg.antigravity.binary = Some(binary);
-        let driver = build_acp(&cfg.acp, &cfg.antigravity, home.path(), &Supervisor::new())
+        let driver = build_acp(&cfg, home.path(), &Supervisor::new())
             .unwrap()
             .unwrap();
         assert!(driver.agents()[0].unavailable_reason.is_some());
@@ -1142,7 +1193,7 @@ mod tests {
 
         let cfg = parse("[antigravity]\nbinary = '/bin/false'").unwrap();
         let supervisor = Supervisor::new();
-        let open = |home: &Path| build_acp(&cfg.acp, &cfg.antigravity, home, &supervisor);
+        let open = |home: &Path| build_acp(&cfg, home, &supervisor);
         let fresh = tempfile::tempdir().unwrap();
         assert!(open(fresh.path()).unwrap().is_some());
         assert!(
@@ -1207,7 +1258,7 @@ mod tests {
             "[acp]\nagents = [\"antigravity\"]\n[antigravity]",
         ] {
             let cfg = parse(config).unwrap();
-            let driver = build_acp(&cfg.acp, &cfg.antigravity, home.path(), &Supervisor::new())
+            let driver = build_acp(&cfg, home.path(), &Supervisor::new())
                 .unwrap()
                 .expect("the Antigravity preset is enabled");
             assert!(
@@ -1311,7 +1362,7 @@ esac
             Some("cpa")
         );
         let home = tempfile::tempdir().unwrap();
-        build_acp(&cfg.acp, &cfg.antigravity, home.path(), &Supervisor::new()).unwrap();
+        build_acp(&cfg, home.path(), &Supervisor::new()).unwrap();
         let settings = |profile| {
             home.path()
                 .join("acp")

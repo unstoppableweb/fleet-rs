@@ -179,6 +179,24 @@ project   a repository fleet knows (it keeps its own bare mirror)
   out of the default route. If the user records an opt-out on an ancestor
   later, already-running descendants keep their route until they end or the
   user stops them.
+
+  To enable the ri preset, set `[ri].binary` to the absolute path of the ri
+  executable and restart `fleetd`. Fleet launches the preset from that path and
+  passes endpoint credentials only to the configured executable. Select ri
+  with `--harness acp --agent ri`. The preset defaults to Full Access. To set
+  the mode explicitly, use `--mode full-access`. For routed sessions, select an
+  OpenAI Chat endpoint. ri requires a gateway route for OpenAI Chat endpoints
+  with static headers.
+
+  Setting `[ri].binary` adds ri to the configured ACP agents. If a request
+  omits its agent, Fleet uses `[acp].default_agent`. If `[acp].agents` or
+  custom ACP agents are configured and `[acp].default_agent` names an unknown
+  agent, `fleetd` refuses to start. Fleet ignores a default that names the
+  automatically registered Antigravity preset; list Antigravity in `[acp].agents`
+  to make it the default. Without an explicit default, Fleet uses the sole
+  configured agent, excluding the automatically registered Antigravity preset.
+  When adding ri creates multiple choices, name the agent
+  in the request or set `[acp].default_agent` to keep your previous default.
 - Modes (`--mode`): `ask` (default), `accept-edits`, `plan`, `full-access`. fleet
   never raises a session above the mode it was created with.
 

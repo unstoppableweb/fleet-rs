@@ -302,6 +302,25 @@ Create and change things:
   the tool returns an error before any prompt.
   A keyed create requires a verified caller. Only the original caller and request
   can replay a stored result. A session credential alone does not verify the caller.
+
+  The enabled ri preset (`harness: "acp", agent: "ri"`) supports only
+  `permission_mode: "full_access"`. Fleet uses that mode when the field is
+  omitted, subject to the caller's permission floor.
+
+  To enable the ri preset, set `[ri].binary` to the absolute path of the ri
+  executable and restart `fleetd`. Fleet launches the preset from that path and
+  passes endpoint credentials only to the configured executable. ri requires a
+  gateway route for OpenAI Chat endpoints with static headers.
+
+  Setting `[ri].binary` adds ri to the configured ACP agents. If a request
+  omits its agent, Fleet uses `[acp].default_agent`. If `[acp].agents` or
+  custom ACP agents are configured and `[acp].default_agent` names an unknown
+  agent, `fleetd` refuses to start. Fleet ignores a default that names the
+  automatically registered Antigravity preset; list Antigravity in `[acp].agents`
+  to make it the default. Without an explicit default, Fleet uses the sole
+  configured agent, excluding the automatically registered Antigravity preset.
+  When adding ri creates multiple choices, name the agent
+  in the request or set `[acp].default_agent` to keep your previous default.
 - `fleet_session_send` - send a message to an idle, parked or stopped (if it can resume) session; `wait` to get the reply; `attachments` to attach files by absolute path. `if_state` restricts delivery atomically. For Claude and Codex, `steer: true` adds guidance to the running turn. A send from an agent (and a scheduled send an agent made) is not the user's: it does not reopen a stopped session (`Conflict`; use `fleet_session_resume`) and does not settle the target's open questions or plan.
   The first prompt and later sends use the same file checks. Protected stores cannot be attachments or local file references. Linux attachments must be on a supported data filesystem.
   File attachments and local references must not name a multiply linked regular file. An external attachment cannot come from another registered checkout.

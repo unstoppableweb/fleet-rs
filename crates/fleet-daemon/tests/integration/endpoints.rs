@@ -29,8 +29,8 @@ use fleet_core::endpoint::{
 };
 use fleet_core::event::{ContentBlock, EventKind, ItemBody, Role, TurnInput, TurnOutcome};
 use fleet_core::model::{
-    Delegation, DelegationStatus, HarnessKind, HarnessRef, InterruptionCause, Session,
-    SessionState, UsageLimitKind,
+    Delegation, DelegationStatus, HarnessKind, HarnessRef, InterruptionCause, PermissionMode,
+    Session, SessionState, UsageLimitKind,
 };
 use fleet_core::scheduled::{ScheduledBy, ScheduledSend, ScheduledState};
 use fleet_core::session_credential::{SESSION_CREDENTIAL_ENV, SESSION_HOME_ENV};
@@ -41,6 +41,7 @@ use fleet_daemon::ctx::{Caller, Evidence, RequestCtx, SessionCaller};
 use fleet_daemon::endpoints::{
     AccountProxyConfig, EndpointConfig, EndpointDefaults, RoutingConfig,
 };
+use fleet_daemon::reach::{CallerAuthority, OwnSessions};
 use fleet_daemon::scheduled::Clock;
 use fleet_daemon::sessions::ChildSpec;
 use fleet_daemon::test_support::ManualClock;
@@ -285,10 +286,14 @@ impl HarnessDriver for Recorder {
     }
 
     fn capabilities(&self, agent: Option<&str>) -> fleet_core::Capabilities {
-        fleet_core::Capabilities {
+        let mut capabilities = fleet_core::Capabilities {
             endpoint_routing: true,
             ..self.inner.capabilities(agent)
+        };
+        if agent == Some("ri") {
+            capabilities.permission_modes = vec![PermissionMode::FullAccess];
         }
+        capabilities
     }
 
     async fn models_for_route(
@@ -317,6 +322,11 @@ impl HarnessDriver for Recorder {
         mut spec: SessionSpec,
         sink: EventSink,
     ) -> Result<Arc<dyn HarnessSession>, HarnessError> {
+        if spec.harness.agent.as_deref() == Some("ri")
+            && spec.permission_mode != PermissionMode::FullAccess
+        {
+            return Err(HarnessError::Unsupported("ri requires Full Access"));
+        }
         if let Some(probe) = &self.bearer_probe {
             let policy = self.gateway_env.get().unwrap();
             let Some(endpoint) = spec.endpoint.as_ref() else {
@@ -1432,6 +1442,109 @@ fn create_req(cwd: &Path) -> CreateSession {
         disabled_skills: Vec::new(),
         initial_prompt: None,
     }
+}
+
+#[tokio::test]
+async fn ri_defaults_to_full_access_and_replays_before_checking_the_floor() {
+    let rig = rig_with_recorder(
+        RoutingConfig::default(),
+        Recorder {
+            kind: Some(HarnessKind::Acp),
+            ..Recorder::default()
+        },
+    )
+    .await;
+    let mut ctx = RequestCtx::internal();
+    let request = |permission_mode| CreateSession {
+        harness: HarnessRef {
+            kind: HarnessKind::Acp,
+            agent: Some("ri".into()),
+        },
+        permission_mode,
+        ..create_req(rig.cwd.path())
+    };
+    let sessions = &rig.kernel.sessions;
+    let session = sessions.create(&ctx, request(None)).await.unwrap();
+    assert_eq!(session.permission_mode, PermissionMode::FullAccess);
+    let mut authority = CallerAuthority {
+        floor: None,
+        tree: Vec::new(),
+        process: None,
+        own: OwnSessions::default(),
+    };
+    ctx.meta.idempotency_key = Some("ri-create".into());
+    let session = sessions
+        .create_with_authority(&ctx, request(None), &authority)
+        .await
+        .unwrap();
+    assert_eq!(session.permission_mode, PermissionMode::FullAccess);
+    authority.floor = Some(PermissionMode::Ask);
+    let replay = sessions
+        .create_with_authority(&ctx, request(None), &authority)
+        .await
+        .unwrap();
+    assert_eq!(replay.id, session.id);
+    ctx.meta.idempotency_key = Some("ri-create-new".into());
+    let error = sessions
+        .create_with_authority(&ctx, request(None), &authority)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::Unauthorized);
+    assert_eq!(rig.opened.lock().len(), 2);
+    authority.floor = None;
+    ctx.meta.idempotency_key = Some("ri-correct-mode".into());
+    let error = sessions
+        .create_with_authority(&ctx, request(Some(PermissionMode::Ask)), &authority)
+        .await
+        .unwrap_err();
+    assert!(error.message.contains("requires Full Access"), "{error}");
+    let corrected = sessions
+        .create_with_authority(&ctx, request(Some(PermissionMode::FullAccess)), &authority)
+        .await
+        .unwrap();
+    assert_eq!(corrected.permission_mode, PermissionMode::FullAccess);
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn ri_refuses_an_ask_child_before_launch() {
+    let home = TempDir::new().unwrap();
+    let cwd = TempDir::new().unwrap();
+    let binary = home.path().join("ri");
+    std::fs::write(&binary, "#!/bin/sh\n: > \"$0.launched\"\n").unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let acp = fleet_harness_acp::AcpDriver::new(
+        fleet_harness_acp::AcpDriverConfig::new().agent(AcpAgentConfig::ri(&binary, home.path())),
+    );
+    let kernel = Box::pin(Kernel::open_with(
+        Paths::new(home.path()),
+        DaemonConfig::default(),
+        DriverRegistry::new()
+            .with(Arc::new(FakeDriver::default()))
+            .with(Arc::new(acp)),
+        Supervisor::new(),
+        RoutingConfig::default(),
+    ))
+    .await
+    .unwrap();
+    let ctx = RequestCtx::internal();
+    let sessions = &kernel.sessions;
+    let parent = sessions.create(&ctx, create_req(cwd.path())).await.unwrap();
+    assert_eq!(parent.permission_mode, PermissionMode::Ask);
+    let mut request = create_req(cwd.path());
+    request.harness = HarnessRef::new(HarnessKind::Acp);
+    request.harness.agent = Some("ri".into());
+    request.permission_mode = Some(PermissionMode::Ask);
+    let child = sessions
+        .create_child(&ctx, parent.id, request.clone())
+        .await;
+    assert!(!binary.with_extension("launched").exists(), "ri launched");
+    let error = child.unwrap_err();
+    assert!(error.message.contains("ri requires Full Access"), "{error}");
+    request.permission_mode = Some(PermissionMode::AcceptEdits);
+    let error = sessions.create(&ctx, request).await.unwrap_err();
+    assert!(error.message.contains("ACP agent requires Full Access"));
+    kernel.shutdown().await;
 }
 
 impl Rig {
@@ -8626,6 +8739,101 @@ async fn a_native_lineage_handed_off_to_antigravity_stays_native() {
     assert_eq!(row.harness.agent.as_deref(), Some("antigravity"));
     assert_eq!(row.endpoint, None);
     kernel.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ri_handoff_without_replacement_route_is_not_sent() {
+    for (via, native_sign_in, headers) in [
+        (EndpointVia::Direct, Some(false), true),
+        (EndpointVia::Gateway, Some(false), false),
+        (EndpointVia::Gateway, None, false),
+    ] {
+        assert_ri_handoff_route(via, native_sign_in, headers).await;
+    }
+}
+
+async fn assert_ri_handoff_route(via: EndpointVia, native_sign_in: Option<bool>, headers: bool) {
+    let mut direct = config_profile(
+        "cpa-chat",
+        "https://chat.example.test/v1",
+        EndpointAuth::None,
+        via,
+    );
+    direct.api = EndpointApi::OpenAiChat;
+    if headers {
+        direct.headers.insert("x-test".into(), "fixture".into());
+    }
+    let endpoint = fleet_daemon::endpoints::config_profile_id(&direct.name);
+    let rig = rig_for(
+        RoutingConfig {
+            endpoints: vec![direct],
+            ..RoutingConfig::default()
+        },
+        HarnessKind::Acp,
+    )
+    .await;
+    let request = || CreateSession {
+        harness: HarnessRef {
+            kind: HarnessKind::Acp,
+            agent: Some("codex-acp".into()),
+        },
+        permission_mode: Some(PermissionMode::FullAccess),
+        endpoint: Some(endpoint),
+        ..create_req(rig.cwd.path())
+    };
+    let sessions = &rig.kernel.sessions;
+    let ctx = RequestCtx::internal();
+    let parent = sessions.create(&ctx, request()).await.unwrap();
+    let child = sessions
+        .create_child(&ctx, parent.id, request())
+        .await
+        .unwrap();
+    assert_eq!(child.endpoint, Some(endpoint));
+    assert_eq!(child.native_sign_in, Some(false));
+    if native_sign_in.is_none() {
+        sessions.park(child.id).await.unwrap();
+        let mut saved = sessions.get(child.id).await.unwrap();
+        saved.native_sign_in = native_sign_in;
+        rig.kernel
+            .deps
+            .store
+            .write(fleet_store::WriteCmd::UpsertSession(saved))
+            .await
+            .unwrap();
+    }
+    sessions
+        .queue_handoff(
+            true,
+            child.id,
+            fleet_protocol::HandoffChange::Queue {
+                harness: HarnessRef {
+                    kind: HarnessKind::Acp,
+                    agent: Some("ri".into()),
+                },
+                force: false,
+                covers: None,
+            },
+            fleet_core::Change::Keep,
+            fleet_core::Change::Keep,
+        )
+        .await
+        .unwrap();
+    rig.opened.lock().clear();
+    let sent = sessions
+        .send_turn(&ctx, child.id, TurnInput::text("go"))
+        .await;
+    let launches = rig
+        .opened
+        .lock()
+        .iter()
+        .filter(|open| open.session == child.id)
+        .count();
+    assert_eq!(launches, 0, "handoff must not launch a child");
+    assert!(sent.unwrap_err().not_sent);
+    let saved = sessions.get(child.id).await.unwrap();
+    assert_eq!(saved.harness, child.harness);
+    assert_eq!(saved.endpoint, Some(endpoint));
+    rig.kernel.shutdown().await;
 }
 
 /// An ancestor that opts into native sign-in after the handoff's first

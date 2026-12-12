@@ -2315,6 +2315,7 @@ dependencies = [
  "agent-client-protocol",
  "async-trait",
  "compact_str",
+ "data-encoding",
  "fleet-core",
  "fleet-harness",
  "fleet-harness-acp",

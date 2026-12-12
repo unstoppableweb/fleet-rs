@@ -4240,6 +4240,163 @@ fn log_text(log: &tempfile::NamedTempFile) -> String {
     std::fs::read_to_string(log.path()).unwrap()
 }
 
+#[tokio::test]
+async fn ri_refuses_static_headers_on_a_direct_endpoint_before_launch() {
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let agent = AcpAgentConfig::ri(MOCK, home.path())
+        .env("MOCK_LOG", log.path().display().to_string())
+        .env("MOCK_RI_ENDPOINT", "1")
+        .env("MOCK_MODES", "1")
+        .env("MOCK_START_MODE", "fullAccess")
+        .env("MOCK_MODE_IDS", "fullAccess");
+    let (driver, _) = driver(vec![agent]);
+    let mut request = spec("ri");
+    request.cwd = workspace.path().to_owned();
+    request.permission_mode = PermissionMode::FullAccess;
+    request.endpoint = Some(ResolvedEndpoint {
+        api: EndpointApi::OpenAiChat,
+        auth: ResolvedAuth::Bearer(Secret::new("synthetic-ri-bearer")),
+        headers: BTreeMap::from([("X-Test".into(), "synthetic".into())]),
+        ..endpoint("http://127.0.0.1:1/v1")
+    });
+    let result = open_spec(&driver, request).await;
+    driver.shutdown().await;
+    assert!(log_text(&log).is_empty(), "ri launched");
+    assert!(matches!(
+        result,
+        Err(HarnessError::Unsupported(
+            "ri requires a gateway route for OpenAI Chat endpoints with static headers."
+        ))
+    ));
+}
+
+#[tokio::test]
+async fn ri_rejects_a_non_chat_endpoint_before_mapping() {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let agent = AcpAgentConfig::ri(MOCK, home.path());
+    let (driver, supervisor) = driver(vec![agent]);
+    let mut request = spec("ri");
+    request.cwd = workspace.path().to_owned();
+    request.permission_mode = PermissionMode::FullAccess;
+    request.endpoint = Some(ResolvedEndpoint {
+        api: EndpointApi::OpenAiResponses,
+        auth: ResolvedAuth::Bearer(Secret::new("synthetic-ri-bearer")),
+        ..endpoint("http://127.0.0.1:1/v1")
+    });
+    let result = open_spec(&driver, request).await;
+    driver.shutdown().await;
+    assert_eq!(supervisor.spawned_total(), 0);
+    assert!(matches!(result, Err(HarnessError::Unsupported(_))));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn configured_executable_is_checked_on_open() {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let binary = home.path().join("ri");
+    let replacement = home.path().join("replacement");
+    std::os::unix::fs::symlink(MOCK, &binary).unwrap();
+    let agent = AcpAgentConfig::ri(&binary, home.path());
+    std::os::unix::fs::symlink("/bin/sh", &replacement).unwrap();
+    std::fs::rename(replacement, binary).unwrap();
+    let (driver, supervisor) = driver(vec![agent]);
+    let mut request = spec("ri");
+    request.cwd = workspace.path().to_owned();
+    request.permission_mode = PermissionMode::FullAccess;
+    request.endpoint = Some(ResolvedEndpoint {
+        api: EndpointApi::OpenAiChat,
+        ..endpoint("http://127.0.0.1:1/v1")
+    });
+    assert!(open_spec(&driver, request).await.is_err());
+    assert_eq!(supervisor.spawned_total(), 0);
+}
+
+#[tokio::test]
+async fn routed_process_exit_reports_status() {
+    let (driver, _) = driver(vec![mock("mock").endpoint_mapping(
+        EndpointEnvMapping::Vars {
+            base_url: None,
+            bearer: Some("MOCK_ROUTE_VALUE".into()),
+            api_key: None,
+        },
+    )]);
+    let mut request = spec("mock");
+    request.endpoint = Some(endpoint("http://127.0.0.1:1/v1"));
+    let (session, mut stream) = open_spec(&driver, request).await.unwrap();
+    session
+        .start_turn(TurnId::new(), TurnInput::text("crashroute"))
+        .await
+        .unwrap();
+    let (events, error) = wait_for_exit(&mut stream).await;
+    let error = error.expect("crash result");
+    assert!(error.contains("ACP agent"));
+    assert!(!error.contains("route-token"));
+    assert!(events.iter().all(|event| {
+        !matches!(event, EventKind::TurnEnded { outcome: TurnOutcome::Failed { message, .. }, .. } if message.contains("route-token"))
+    }));
+}
+
+#[tokio::test]
+async fn ri_uses_typed_endpoint_env_without_setting_mode() {
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let cwd = workspace.path().join("a workspace");
+    std::fs::create_dir(&cwd).unwrap();
+    let agent = AcpAgentConfig::ri(MOCK, home.path())
+        .env("MOCK_LOG", log.path().display().to_string())
+        .env("MOCK_RI_ENDPOINT", "1")
+        .env("MOCK_MODES", "1")
+        .env("MOCK_START_MODE", "fullAccess")
+        .env("MOCK_MODE_IDS", "fullAccess");
+    let (driver, _) = driver(vec![agent]);
+    assert_eq!(
+        driver.capabilities(Some("ri")).permission_modes,
+        [PermissionMode::FullAccess]
+    );
+    assert!(!driver.capabilities(Some("ri")).resume);
+    let mut request = spec("ri");
+    request.cwd = cwd.clone();
+    request.permission_mode = PermissionMode::FullAccess;
+    request.endpoint = Some(ResolvedEndpoint {
+        api: EndpointApi::OpenAiChat,
+        auth: ResolvedAuth::Bearer(Secret::new("synthetic-ri-bearer")),
+        ..endpoint("http://127.0.0.1:1/v1")
+    });
+    let _routed = open_spec(&driver, request).await.unwrap();
+    let mut native = spec("ri");
+    native.cwd = cwd;
+    native.permission_mode = PermissionMode::FullAccess;
+    let _native = open_spec(&driver, native).await.unwrap();
+    driver.shutdown().await;
+    let trace = log_text(&log);
+    assert!(trace.lines().any(|line| line == "ri typed endpoint"));
+    assert!(trace.lines().any(|line| line == "ri no endpoint"));
+    assert_eq!(
+        trace
+            .lines()
+            .filter(|line| *line == "ri launch paths")
+            .count(),
+        2
+    );
+    assert!(!trace.contains("set_mode"));
+    let mut states = std::fs::read_dir(home.path().join("acp/ri")).unwrap();
+    let state = states.next().unwrap().unwrap();
+    assert!(states.next().is_none());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(
+            state.metadata().unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+    }
+}
+
 async fn wait_for_log(log: &tempfile::NamedTempFile, needle: &str) {
     tokio::time::timeout(WAIT, async {
         while !log_text(log).contains(needle) {

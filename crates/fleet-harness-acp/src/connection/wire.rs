@@ -1673,6 +1673,7 @@ mod tests {
             let slot = pool
                 .acquire(Placement {
                     agent: &saturated.agent,
+                    routed: false,
                     mode: PermissionMode::Ask,
                     env: Vec::new(),
                     inherited: crate::env::InheritedEnv::Vars(Vec::new()),
