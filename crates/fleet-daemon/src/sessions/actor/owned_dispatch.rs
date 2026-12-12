@@ -521,11 +521,13 @@ impl Actor {
             evidence,
             disposition: EndDisposition::Idle,
         }));
-        let handoff_refusal = source == TurnEndSource::DefinitelyUnsent
-            && self
-                .handoff_run
-                .as_ref()
-                .is_some_and(|run| run.due_turn == Some(turn) && run.echo.is_some());
+        let handoff_refusal = matches!(
+            source,
+            TurnEndSource::DefinitelyUnsent | TurnEndSource::MailUnsent
+        ) && self
+            .handoff_run
+            .as_ref()
+            .is_some_and(|run| run.due_turn == Some(turn) && run.echo.is_some());
         for _ in 0..if handoff_refusal { 2 } else { 1 } {
             if handoff_refusal && self.settle_fault() {
                 continue;
@@ -617,7 +619,9 @@ async fn reconcile_unsent_submission(
 fn end_evidence(source: TurnEndSource, attempt: Option<DispatchAttempt>) -> Option<EndEvidence> {
     match (source, attempt) {
         (TurnEndSource::Provider, Some(attempt)) => Some(EndEvidence::Confirmed(attempt)),
-        (TurnEndSource::DefinitelyUnsent, attempt) => Some(EndEvidence::DefinitelyUnsent(attempt)),
+        (TurnEndSource::DefinitelyUnsent | TurnEndSource::MailUnsent, attempt) => {
+            Some(EndEvidence::DefinitelyUnsent(attempt))
+        }
         _ => None,
     }
 }

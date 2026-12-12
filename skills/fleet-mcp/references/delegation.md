@@ -275,7 +275,14 @@ is no tool to change them. Errors name the limit in force.
   raised it); answers are paged at 64 KiB; listings at 50 rows. Daemon-wide, queued prompts
   are bounded (64 MiB): beyond that `capacity_exceeded` with `retryable: true`.
 - `fleet_send_message` is rate limited per sender (by default a burst of 10, then one per
-  3 s), and at most 16 messages wait for one recipient.
+  3 s). The default queue limit is 16 messages per recipient. A full recipient queue returns `capacity_exceeded` to the sender.
+  Fleet restores a queued peer message only when the Claude writer refuses its turn before the turn is enqueued,
+  so no byte was sent. Fleet then checks once more whether the recipient can receive it while idle. If the second
+  check also refuses, the message stays queued. Every other outcome that is not a confirmed dispatch removes the
+  message or keeps it out of the queue.
+  A queued peer message is removed from the queue when the sender's authority for that exact message is lost, when the recipient stops, or when the daemon restarts (the queue is in memory).
+  A refused rider message, and the messages of a report wait that ends without confirmation, are also removed without a notice to the sender.
+  When delivery cannot be confirmed, the recipient session shows a delivery-unknown notice and the message is not sent again. The sender is not told.
 - Notices travel exactly one level up: a parent hears only from its direct delegates, and
   a delegate that has delegates of its own counts as still running until they are done.
 

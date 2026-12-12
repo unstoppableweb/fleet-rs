@@ -119,7 +119,7 @@ mod owned_dispatch;
 use owned_dispatch::OwnedTurn;
 
 use super::env::{Admitted, Env, managed_stdio_exit_error};
-use super::hooks::{OwnedEnd, SessionEnd, TurnEnd, TurnEndSource};
+use super::hooks::{MailReceipt, OwnedEnd, SessionEnd, TurnDelivery, TurnEnd, TurnEndSource};
 use super::index::{Live, MailboxClose, Phase};
 use super::pending::{PendingItems, stretched};
 use super::tabs::RowPatch;
@@ -284,6 +284,7 @@ pub(super) enum ClosePolicy {
 
 /// Start a turn.
 pub(super) struct StartTurnCmd {
+    pub(super) mail_receipt: Option<MailReceipt>,
     pub(super) turn: TurnId,
     pub(super) input: TurnInput,
     pub(super) hold_if_busy: bool,
@@ -832,6 +833,7 @@ struct KeptError {
 /// between it becoming idle and its first turn starting).
 #[derive(Clone)]
 pub(super) struct FirstTurn {
+    pub(super) mail_receipt: Option<MailReceipt>,
     pub(super) initial_copies: Option<Arc<crate::attachments::InitialCopies>>,
     pub(super) turn: TurnId,
     pub(super) input: TurnInput,
@@ -885,6 +887,7 @@ pub(super) fn initial_prompt_failed(error: &ServiceError) -> Notice {
 
 #[derive(Default)]
 struct TurnAdditions {
+    mail_receipt: Option<MailReceipt>,
     riders: Vec<super::TurnRider>,
     delivery: Option<super::hooks::PendingTurnClaim>,
     dispatch_fence: Option<Arc<crate::broker::FollowupDispatch>>,
@@ -2420,6 +2423,7 @@ impl Actor {
             }
             Command::StartTurn(c) => {
                 let StartTurnCmd {
+                    mail_receipt,
                     turn,
                     input,
                     hold_if_busy,
@@ -2461,6 +2465,7 @@ impl Actor {
                         (
                             guard,
                             TurnAdditions {
+                                mail_receipt,
                                 riders,
                                 delivery,
                                 dispatch_fence,
@@ -3347,6 +3352,7 @@ impl Actor {
         };
         let mut ended_unsent = false;
         let mut known_unsent = true;
+        let queued_mail = additions.mail_receipt.is_some();
         let result = if let Err(error) = explicit_steer_preflight {
             Err(error)
         } else if steering {
@@ -3371,11 +3377,11 @@ impl Actor {
         } else if let Err(error) = self.live.handle.preflight_turn(&input) {
             Err(if continuation || scheduled {
                 ServiceError::from(error).not_sent().into()
+            } else if queued_mail {
+                CallError::from(error)
             } else {
                 match CallError::from(error) {
-                    CallError::Rejected(error) if additions.dispatch_fence.is_some() => {
-                        error.not_sent().into()
-                    }
+                    CallError::Rejected(error) => error.not_sent().into(),
                     other => other,
                 }
             })
@@ -3423,6 +3429,11 @@ impl Actor {
                         && !matches!(failed.error, CallError::Reopen)
                     {
                         failed.error.into_service(self.id).not_sent().into()
+                    } else if !queued_mail
+                        && known_unsent
+                        && matches!(failed.error, CallError::Rejected(_))
+                    {
+                        failed.delivery_error(self.id).into()
                     } else {
                         CallError::from(failed)
                     }
@@ -3732,6 +3743,7 @@ impl Actor {
             first.provenance,
             (None, guard),
             TurnAdditions {
+                mail_receipt: first.mail_receipt,
                 riders: first.riders,
                 delivery: first.delivery,
                 dispatch_fence: first.dispatch_fence,
@@ -4178,6 +4190,7 @@ impl Actor {
         provenance: Provenance,
         (restart, guard): (&mut RestartDispatch, Option<crate::reach::SendGuard>),
         TurnAdditions {
+            mail_receipt,
             riders,
             mut delivery,
             dispatch_fence,
@@ -4475,11 +4488,13 @@ impl Actor {
                     Err(error) => Err(error.not_sent()),
                 };
                 match accepted {
-                    Ok(Some(claim)) => legacy_claim = Some(claim),
-                    Ok(None) => {
-                        committed_input = Some(input.clone());
-                        reports_committed = true;
-                        claim.set_may_run(true);
+                    Ok((accepted, committed)) => {
+                        if committed {
+                            committed_input = Some(input.clone());
+                            reports_committed = true;
+                            claim.set_may_run(true);
+                        }
+                        legacy_claim = Some(accepted);
                     }
                     Err(error) => {
                         if error.not_sent && handoff.is_some() {
@@ -4628,6 +4643,19 @@ impl Actor {
             if let Some(claim) = &dispatch_claim {
                 claim.set_may_run(true);
             }
+            let mut delivery_verdict = |verdict| {
+                if let Some(receipt) = &mail_receipt {
+                    *receipt.lock() = verdict;
+                }
+                if let Some(claim) = &mut legacy_claim {
+                    claim.mail_delivery(if verdict == TurnDelivery::WriterRefused {
+                        TurnDelivery::Refused
+                    } else {
+                        verdict
+                    });
+                }
+            };
+            delivery_verdict(TurnDelivery::Ambiguous);
             let result = match dispatch.clone() {
                 _ if self.held_start.as_ref().is_some_and(|(_, applied)| {
                     !self.can_receive_held_input(restart.checkpoint)
@@ -4693,6 +4721,7 @@ impl Actor {
             };
             let error = match result {
                 Ok(()) => {
+                    delivery_verdict(TurnDelivery::Sent);
                     self.accepted_start = Some((turn, self.held_start.take().is_some()));
                     if matches!(dispatch, Dispatch::Compact { .. }) && self.held_input.is_some() {
                         Box::pin(self.finish_held_input(false, None)).await;
@@ -4733,7 +4762,12 @@ impl Actor {
             };
             let pending = matches!(&self.pending_turn, Some((t, _)) if *t == turn);
             let held = self.held_start.is_some();
-            let held_acp = held && self.live.row.lock().harness.kind == HarnessKind::Acp;
+            let kind = self.live.row.lock().harness.kind;
+            let held_acp = held && kind == HarnessKind::Acp;
+            let writer_refused = mail_receipt.is_some()
+                && kind == HarnessKind::Claude
+                && matches!(&error, HarnessError::NotDispatched(cause)
+                    if matches!(cause.as_ref(), HarnessError::Io(e) if e.kind() == std::io::ErrorKind::BrokenPipe));
             let outcome = match error {
                 HarnessError::Busy
                 | HarnessError::Unsupported(_)
@@ -4746,6 +4780,13 @@ impl Actor {
                 _ if held && !held_acp => StartOutcome::Refused,
                 _ => StartOutcome::Ambiguous,
             };
+            if outcome == StartOutcome::Refused {
+                delivery_verdict(if writer_refused {
+                    TurnDelivery::WriterRefused
+                } else {
+                    TurnDelivery::Refused
+                });
+            }
             let held_unknown = held_acp && outcome == StartOutcome::Ambiguous;
             let uncharged_unknown = (!held || held_unknown)
                 && pending
@@ -4846,18 +4887,27 @@ impl Actor {
                     }
                     self.restore_failed_start();
                     if delegated && let Some(hooks) = self.env.hooks() {
-                        hooks.uncharged_turn_released(self.id, turn, true);
+                        hooks.uncharged_turn_released(self.id, turn, !writer_refused);
                     }
                     return Err(StartFailed {
                         error: error.into(),
                         outcome: StartOutcome::EndedUnsent,
                     });
                 }
-                if !held && !retried_refusal {
+                if !writer_refused && !held && !retried_refusal {
                     retried_refusal = true;
                     continue;
                 }
                 let error = ServiceError::from(error).not_sent();
+                if writer_refused {
+                    self.end_refused_input_with_source(
+                        turn,
+                        error.clone(),
+                        TurnEndSource::MailUnsent,
+                    )
+                    .await;
+                    return Err(error.into());
+                }
                 if scheduled {
                     self.end_refused_input(turn, error.clone()).await;
                     return Err(error.into());
@@ -4912,12 +4962,22 @@ impl Actor {
     }
 
     async fn end_refused_input(&mut self, turn: TurnId, error: ServiceError) {
+        self.end_refused_input_with_source(turn, error, TurnEndSource::DefinitelyUnsent)
+            .await;
+    }
+
+    async fn end_refused_input_with_source(
+        &mut self,
+        turn: TurnId,
+        error: ServiceError,
+        source: TurnEndSource,
+    ) {
         let writer_owned = self.owns_committed_turn(turn);
         let outcome = TurnOutcome::Failed {
             message: error.message,
             retryable: false,
         };
-        Box::pin(self.on_turn_ended(turn, outcome, None, TurnEndSource::DefinitelyUnsent)).await;
+        Box::pin(self.on_turn_ended(turn, outcome, None, source)).await;
         if self.history_checkpoint == Some(turn) && !self.owns_committed_turn(turn) {
             self.restore_history(turn).await;
         }
@@ -6937,6 +6997,7 @@ impl Actor {
             (None, false, false),
             None,
             TurnAdditions {
+                mail_receipt: None,
                 riders: prepared.riders,
                 delivery: prepared.claim.map(|claim| {
                     super::hooks::PendingTurnClaim::new(

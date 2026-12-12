@@ -8849,6 +8849,8 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   guard reruns and adapter refusals share one budget
   (`Credentials::settled_check_within`): at most `AUTHORITY_RECHECKS` (3)
   reruns, so at most 4 guard runs per steer.
+  The carrier turn of a peer message uses this recheck like any turn.
+  The broker's one idle recheck after a writer refusal is separate and does not use this budget.
   **The commit point is the adapter's outbound byte queue.** An input is
   committed when the adapter puts its bytes on the queue to its agent's
   writer: Claude's writer queue, or the Codex connection writer.

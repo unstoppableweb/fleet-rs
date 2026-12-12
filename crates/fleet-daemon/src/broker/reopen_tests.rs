@@ -1848,6 +1848,9 @@ impl HarnessSession for GatedHarness {
     }
 
     fn preflight_turn(&self, input: &TurnInput) -> Result<(), HarnessError> {
+        if input.content.iter().any(|block| matches!(block, ContentBlock::Text { text } if text.ends_with("test preflight mail A"))) {
+            return Err(HarnessError::Unsupported("test peer mail preflight"));
+        }
         self.handle.preflight_turn(input)
     }
 
@@ -2061,10 +2064,15 @@ async fn open_kernel_with_policy(
     let drivers = if antigravity_delegates {
         drivers
     } else {
-        drivers.with(Arc::new(ControlledKind(
-            Arc::clone(&probe),
-            HarnessKind::Acp,
-        )))
+        drivers
+            .with(Arc::new(ControlledKind(
+                Arc::clone(&probe),
+                HarnessKind::Acp,
+            )))
+            .with(Arc::new(ControlledKind(
+                Arc::clone(&probe),
+                HarnessKind::Claude,
+            )))
     };
     let drivers = drivers.with(probe);
     let paths = Paths::new(home);
@@ -10129,6 +10137,108 @@ async fn cutover_delegate_message_does_not_use_planned_authority_after_a_read_er
     })
     .await
     .unwrap();
+}
+
+async fn peer_mail_dispatch_rig() -> (
+    Rig,
+    SessionId,
+    SessionId,
+    tokio::sync::mpsc::UnboundedReceiver<DispatchAttempt>,
+) {
+    let rig = Rig::with_policy(quiet(), None, false).await;
+    let (submissions, observed) = tokio::sync::mpsc::unbounded_channel();
+    *rig.probe.dispatch.lock() = Some(submissions);
+    let sender = rig.root().await;
+    let recipient = rig
+        .root_with_harness(HarnessKind::Claude, "fake:dispatch_gate=1")
+        .await;
+    rig.wait_state(recipient, &SessionState::Idle).await;
+    (rig, sender, recipient, observed)
+}
+
+fn queue_test_peer_mail(rig: &Rig, sender: SessionId, recipient: SessionId, text: &str) {
+    use super::state::{Caps, Mail};
+    let inner = rig.inner();
+    let mail = Mail {
+        from: sender,
+        text: text.into(),
+        authority: None,
+    };
+    inner
+        .state
+        .lock()
+        .push_mail(recipient, mail, Caps::of(&inner.limits()))
+        .unwrap();
+}
+
+#[tokio::test]
+async fn queued_peer_mail_restores_only_after_writer_refusal() {
+    let selected = std::env::var("FLEET_MAIL_CASE").ok();
+    let writer_refusal =
+        || HarnessError::Io(std::io::ErrorKind::BrokenPipe.into()).not_dispatched();
+    for (case, refusal) in [
+        ("busy", Some(HarnessError::Busy)),
+        (
+            "unavailable",
+            Some(HarnessError::Unavailable("adapter unavailable".into())),
+        ),
+        ("closed", Some(HarnessError::Closed)),
+        ("command-close", Some(HarnessError::Closed.not_dispatched())),
+        ("timeout", Some(HarnessError::Timeout("dispatch"))),
+        ("lost-reply", None),
+        ("preflight", None),
+        ("authority", Some(HarnessError::AuthorityChanged)),
+        ("writer", Some(writer_refusal())),
+    ] {
+        if selected.as_deref().is_some_and(|selected| selected != case) {
+            continue;
+        }
+        Box::pin(tokio::time::timeout(WAIT, async {
+            let (rig, sender, recipient, mut observed) = peer_mail_dispatch_rig().await;
+            let inner = rig.inner();
+            let head = if case == "preflight" { "test preflight mail A" } else { "mail A" };
+            queue_test_peer_mail(&rig, sender, recipient, head);
+            inner.after_idle(recipient);
+            if case != "preflight" {
+                let first = observed.recv().await.unwrap();
+                assert!(matches!(first.input.content.as_slice(), [ContentBlock::Text { text }] if text.ends_with(head)));
+                if case == "writer" {
+                    queue_test_peer_mail(&rig, sender, recipient, "mail B");
+                }
+                if let Some(error) = refusal {
+                    first.reply.send(Err(error)).unwrap();
+                } else {
+                    drop(first.reply);
+                }
+                if case == "writer" {
+                    let retry = tokio::time::timeout(Duration::from_secs(2), observed.recv()).await
+                        .expect("writer refusal did not get an idle recheck").unwrap();
+                    assert_ne!(retry.turn, first.turn);
+                    assert!(matches!(retry.input.content.as_slice(), [ContentBlock::Text { text }] if text.ends_with(head)));
+                    retry.reply.send(Err(writer_refusal())).unwrap();
+                } else if case == "authority" {
+                    while let Ok(Some(retry)) = tokio::time::timeout(Duration::from_millis(150), observed.recv()).await {
+                        assert_eq!(retry.turn, first.turn, "authority refusal restored the head");
+                        retry.reply.send(Err(HarnessError::AuthorityChanged)).unwrap();
+                    }
+                }
+            }
+            tokio::select! {
+                () = wait_for("the idle mail check to finish", || async {
+                    (!inner.state.lock().mail_in_flight.contains(&recipient)).then_some(())
+                }) => {}
+                extra = observed.recv() => panic!("{case}: unexpected extra dispatch: {extra:?}"),
+            }
+            assert!(observed.try_recv().is_err(), "{case}: unexpected extra dispatch");
+            let queued = inner.state.lock().mail.get(&recipient).map_or_else(Vec::new, |mail| {
+                mail.iter().map(|item| item.text.clone()).collect::<Vec<_>>()
+            });
+            let restored = [head, "mail B"];
+            let expected: &[&str] = if case == "writer" { &restored } else { &[] };
+            assert_eq!(queued.as_slice(), expected, "{case}: wrong queue after refusal");
+            rig.kernel.shutdown().await;
+        })).await.unwrap_or_else(|_| panic!("{case}: mail test timed out"));
+    }
 }
 
 #[tokio::test]

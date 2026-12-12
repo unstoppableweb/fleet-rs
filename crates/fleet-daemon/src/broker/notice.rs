@@ -51,8 +51,8 @@ use super::{Inner, ResumeAttempt};
 use crate::ctx::{OpenOrigin, RequestCtx};
 use crate::error::{ServiceError, UnsentCause};
 use crate::sessions::{
-    PreparedTurn, REPORT_STEER_BUDGET, ReportSteer, ReportSteerOutcome, TurnClaim, TurnFrom,
-    TurnRider,
+    PreparedTurn, REPORT_STEER_BUDGET, ReportSteer, ReportSteerOutcome, TurnClaim, TurnDelivery,
+    TurnFrom, TurnRider,
 };
 use fleet_protocol::error::ErrorCode;
 
@@ -294,11 +294,15 @@ impl Inner {
 
     /// Called when `session` just became idle: deliver what waits for it.
     pub(super) fn after_idle(self: &Arc<Self>, session: SessionId) {
+        self.wake_idle(session, true);
+    }
+
+    pub(super) fn wake_idle(self: &Arc<Self>, session: SessionId, wake_mail: bool) {
         let (notices, mail) = {
-            let st = self.state.lock();
+            let mut st = self.state.lock();
             (
                 st.notices.contains_key(&session),
-                st.mail.contains_key(&session),
+                wake_mail && st.mail.contains_key(&session) && st.mail_in_flight.insert(session),
             )
         };
         if notices {
@@ -306,9 +310,17 @@ impl Inner {
             tokio::spawn(async move { inner.try_deliver(session).await });
         }
         if mail {
-            let inner = Arc::clone(self);
-            tokio::spawn(async move { inner.deliver_mail(session).await });
+            self.spawn_mail_check(session);
         }
+    }
+
+    fn spawn_mail_check(self: &Arc<Self>, session: SessionId) {
+        let inner = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut may_recheck = true;
+            while inner.deliver_mail(session, &mut may_recheck).await {}
+            inner.state.lock().mail_in_flight.remove(&session);
+        });
     }
 
     /// `session`'s running turn just entered its native wait: a notice that
@@ -832,6 +844,7 @@ impl Inner {
                 life: Some(life),
                 reservation: wake_attempt,
                 mail: Vec::new(),
+                mail_delivery: TurnDelivery::NotAttempted,
                 accepting: false,
                 sender_releases: true,
             });
@@ -1353,10 +1366,11 @@ impl Inner {
     pub(super) fn prepare_turn(
         self: &Arc<Self>,
         session: SessionId,
-        input: TurnInput,
+        mut input: TurnInput,
         from: TurnFrom,
         ceiling: fleet_core::model::PermissionMode,
     ) -> PreparedTurn {
+        let queued_mail_head = input.meta.take_queued_mail_head();
         if !self.interest.contains(session) {
             return PreparedTurn::unchanged(input);
         }
@@ -1377,7 +1391,11 @@ impl Inner {
                 }
                 _ => (Vec::new(), None),
             };
-            let mut mail = st.take_mail(session);
+            let mut mail = if !queued_mail_head && !st.mail_in_flight.contains(&session) {
+                st.take_mail(session)
+            } else {
+                Vec::new()
+            };
             self.interest_changed(&st, session);
             mail.retain(|mail| {
                 let Some(authority) = &mail.authority else {
@@ -1472,6 +1490,7 @@ impl Inner {
                 life,
                 reservation: None,
                 mail,
+                mail_delivery: TurnDelivery::NotAttempted,
                 accepting: false,
                 sender_releases: false,
             })),
@@ -1489,10 +1508,10 @@ impl Inner {
 
     // ---- agent mail ------------------------------------------------------------
 
-    /// Starts the next queued message for `session`, if it is idle.
-    pub(super) async fn deliver_mail(self: &Arc<Self>, session: SessionId) {
+    /// Checks idle mail. Continue after a revoked message or for the single recheck.
+    async fn deliver_mail(self: &Arc<Self>, session: SessionId, may_recheck: &mut bool) -> bool {
         if !self.sessions.accepts_idle_mail(session) {
-            return;
+            return false;
         }
         let mail = {
             let mut st = self.state.lock();
@@ -1500,37 +1519,62 @@ impl Inner {
             self.interest_changed(&st, session);
             mail
         };
-        let Some(mail) = mail else { return };
+        let Some(mail) = mail else { return false };
         let guard = mail
             .authority
             .clone()
             .map(|authority| self.queued_guard(mail.from, session, authority));
-        let sent = self
+        let mut input = mail_input(&mail.from, &mail.text);
+        input.meta.mark_queued_mail_head();
+        let verdict = self
             .sessions
-            .send_turn_as_guarded(
+            .send_queued_mail(
                 &notice_ctx(),
                 session,
-                mail_input(&mail.from, &mail.text),
+                input,
                 Provenance::Agent { from: mail.from },
-                guard,
+                guard.clone(),
             )
-            .await
-            .map(|_| ());
-        if let Err(e) = sent {
-            if matches!(classify(&e), Delivery::Later | Delivery::Retry) {
-                // Not its turn yet: put it back at the front.
-                let mut st = self.state.lock();
-                st.restore_mail(session, vec![mail]);
-                self.interest_changed(&st, session);
-            } else if e.code == ErrorCode::Unauthorized {
-                // Refused at delivery (its sender's reach, rechecked until no
-                // floor was lowered meanwhile): dropped, and said so, never
-                // silently.
-                tracing::warn!(target: "fleet::audit", sender = %mail.from, target_session = %session, error = %e, "dropped queued mail refused at delivery");
-                // No turn will end to drain the next message after a refusal.
-                self.after_idle(session);
-            }
+            .await;
+        if matches!(
+            verdict,
+            TurnDelivery::NotAttempted | TurnDelivery::WriterRefused
+        ) && let Some(guard) = guard
+            && guard()
+                .await
+                .is_err_and(|error| error.code == ErrorCode::Unauthorized)
+        {
+            return true;
         }
+        let mut st = self.state.lock();
+        self.resolve_queued_mail(&mut st, session, vec![mail], verdict)
+            && std::mem::take(may_recheck)
+    }
+
+    fn resolve_queued_mail(
+        self: &Arc<Self>,
+        st: &mut State,
+        session: SessionId,
+        mail: Vec<Mail>,
+        verdict: TurnDelivery,
+    ) -> bool {
+        let restored = verdict == TurnDelivery::WriterRefused && !mail.is_empty();
+        if restored {
+            st.restore_mail(session, mail);
+        } else if verdict == TurnDelivery::Ambiguous && !mail.is_empty() {
+            let sessions = Arc::clone(&self.sessions);
+            tokio::spawn(async move {
+                let _ = sessions.post_notice(session, Notice {
+                    severity: Severity::Warning,
+                    code: "delivery_unknown".into(),
+                    message: "Queued peer message delivery is unknown. Fleet will not send it again.".into(),
+                    limit: None,
+                    compaction: None,
+                }).await;
+            });
+        }
+        self.interest_changed(st, session);
+        restored
     }
 }
 
@@ -1591,6 +1635,7 @@ struct Claim {
     life: Option<Life>,
     reservation: Option<ResumeAttempt>,
     mail: Vec<(Mail, Arc<AtomicBool>)>,
+    mail_delivery: TurnDelivery,
     accepting: bool,
     sender_releases: bool,
 }
@@ -1607,7 +1652,12 @@ impl Claim {
         let delivered = !matches!(disposition, ClaimDisposition::Restore);
         let entries = std::mem::take(&mut self.entries);
         // A refused rider is consumed even if the surrounding turn fails.
-        let mail: Vec<Mail> = std::mem::take(&mut self.mail)
+        let mail = if matches!(disposition, ClaimDisposition::Committed) {
+            Vec::new()
+        } else {
+            std::mem::take(&mut self.mail)
+        };
+        let mail: Vec<Mail> = mail
             .into_iter()
             .filter_map(|(mail, refused)| (!refused.load(Ordering::Relaxed)).then_some(mail))
             .collect();
@@ -1669,10 +1719,12 @@ impl Claim {
                     inner.arm_notice_locked(&mut st, self.session);
                 }
             }
-            if !delivered && current {
+            if !delivered && current && self.mail_delivery == TurnDelivery::NotAttempted {
                 st.restore_mail(self.session, mail);
+                inner.interest_changed(&st, self.session);
+            } else {
+                inner.resolve_queued_mail(&mut st, self.session, mail, self.mail_delivery);
             }
-            inner.interest_changed(&st, self.session);
             if current && !self.sender_releases {
                 inner.reconcile_parent_wait_locked(&mut st, self.session);
             }
@@ -1693,6 +1745,10 @@ impl Claim {
 }
 
 impl TurnClaim for Claim {
+    fn mail_delivery(&mut self, delivery: TurnDelivery) {
+        self.mail_delivery = delivery;
+    }
+
     fn reservation(&self) -> Option<ResumeAttempt> {
         self.reservation
     }
@@ -1777,6 +1833,7 @@ impl TurnClaim for Claim {
     }
 
     fn commit(mut self: Box<Self>) {
+        self.mail_delivery = TurnDelivery::Sent;
         self.release(ClaimDisposition::Consumed);
     }
 

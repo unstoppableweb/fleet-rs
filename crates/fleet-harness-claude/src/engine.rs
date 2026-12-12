@@ -1140,7 +1140,9 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
             return;
         }
         let Some(permit) = self.reserve_line().await else {
-            let _ = reply.send(Err(HarnessError::Closed));
+            let _ = reply.send(Err(
+                HarnessError::Io(std::io::ErrorKind::BrokenPipe.into()).not_dispatched()
+            ));
             return;
         };
         if reply.is_closed() {
