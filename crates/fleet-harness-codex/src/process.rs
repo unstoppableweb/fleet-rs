@@ -133,6 +133,8 @@ impl EnvScope {
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct SpawnProfile {
     pub(crate) binary: OsString,
+    #[cfg(unix)]
+    install_file: Option<(u64, u64)>,
     mode: PermissionMode,
     config_overrides: Vec<(String, String)>,
     env: Vec<(String, Option<String>)>,
@@ -151,6 +153,8 @@ impl SpawnProfile {
     ) -> Self {
         Self {
             binary: binary.into(),
+            #[cfg(unix)]
+            install_file: None,
             mode,
             config_overrides: canonicalize(config_overrides),
             env: canonicalize(env),
@@ -169,11 +173,14 @@ impl SpawnProfile {
             None => env::var_os("PATH").map(|path| fleet_proc::harness_path(&path).unwrap_or(path)),
         };
         let executable = |meta: std::fs::Metadata| meta.is_file() && meta.mode() & 0o111 != 0;
-        self.binary = env::split_paths(&search.unwrap_or_else(|| "/usr/bin:/bin".into()))
+        if let Some(path) = env::split_paths(&search.unwrap_or_else(|| "/usr/bin:/bin".into()))
             .map(|dir| dir.join(&self.binary))
             .find(|path| explicit || path.metadata().is_ok_and(executable))
             .and_then(|path| path.canonicalize().ok())
-            .map_or(self.binary, std::path::PathBuf::into_os_string);
+        {
+            self.install_file = path.metadata().ok().map(|meta| (meta.dev(), meta.ino()));
+            self.binary = path.into_os_string();
+        }
         self
     }
 
@@ -273,7 +280,7 @@ impl fmt::Debug for SpawnProfile {
             )
             .field("env_scope", &self.env_scope)
             .field("session_assignment_count", &self.session_assignments.len())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 

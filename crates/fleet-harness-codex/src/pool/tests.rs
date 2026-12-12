@@ -459,6 +459,60 @@ async fn codex_pool_rechecks_retargeted_launcher() {
     assert!(!old_lease.connection().is_closed());
 }
 
+#[cfg(unix)]
+#[test]
+fn codex_pool_uses_current_gateway_policy_after_install_lookup() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let connector = Arc::new(FakeConnector::default());
+        let pool = pool(&connector, 64, Duration::from_secs(300));
+        let names = GatewayEnvNames::default();
+        pool.set_gateway_env_names(&names).unwrap();
+        let profile = profile("policy");
+        let warm = pool.acquire(&profile).await.unwrap();
+
+        let (release, hold) = std::sync::mpsc::channel();
+        let blocker = tokio::task::spawn_blocking(move || {
+            hold.recv_timeout(Duration::from_secs(5)).unwrap();
+        });
+        let acquire = pool.acquire(&profile);
+        tokio::pin!(acquire);
+        assert!(futures::poll!(&mut acquire).is_pending());
+        names
+            .write()
+            .insert("OPENAI_FLEET_TEST_INSTALL_POLICY".into());
+        release.send(()).unwrap();
+        blocker.await.unwrap();
+
+        let fresh = acquire.await.unwrap();
+        assert_ne!(fresh.release.slot, warm.release.slot);
+    });
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn codex_pool_rechecks_replaced_executable() {
+    let dir = tempfile::tempdir().unwrap();
+    let binary = dir.path().join("codex");
+    let replacement = dir.path().join("replacement");
+    std::fs::write(&binary, []).unwrap();
+    std::fs::write(&replacement, []).unwrap();
+
+    let connector = Arc::new(FakeConnector::default());
+    let pool = pool(&connector, 64, Duration::from_secs(300));
+    let profile = SpawnProfile::new(&binary, PermissionMode::Ask, [], []);
+    let old = pool.acquire(&profile).await.unwrap();
+
+    std::fs::rename(&replacement, &binary).unwrap();
+    let fresh = pool.acquire(&profile).await.unwrap();
+    assert_ne!(fresh.release.slot, old.release.slot);
+    assert!(!old.connection().is_closed());
+}
+
 #[tokio::test]
 async fn a_burst_starts_each_process_once() {
     let connector = Arc::new(FakeConnector {
