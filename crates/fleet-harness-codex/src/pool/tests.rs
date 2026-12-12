@@ -33,6 +33,7 @@ impl ProcessControl for FakeControl {
 #[derive(Default)]
 pub(crate) struct FakeConnector {
     connects: AtomicUsize,
+    expected_program: Option<PathBuf>,
     shutdowns: Arc<AtomicUsize>,
     fail: parking_lot::Mutex<Option<CodexError>>,
     delay: Duration,
@@ -62,7 +63,10 @@ impl crate::connection::ExitProbe for OwnPid {
 
 #[async_trait]
 impl Connector for FakeConnector {
-    async fn connect(&self, _profile: &SpawnProfile) -> Result<Process, CodexError> {
+    async fn connect(&self, profile: &SpawnProfile) -> Result<Process, CodexError> {
+        if let Some(program) = &self.expected_program {
+            assert_eq!(profile.binary(), program.as_os_str());
+        }
         self.connects.fetch_add(1, Ordering::SeqCst);
         if !self.delay.is_zero() {
             tokio::time::sleep(self.delay).await;
@@ -319,16 +323,21 @@ async fn app_server_policy_is_refreshed_on_initializer_handoff() {
     };
     let mut initializer = open();
     let mut waiter = open();
-    assert!(
-        std::future::poll_fn(|cx| std::task::Poll::Ready(initializer.as_mut().poll(cx)))
-            .await
-            .is_pending()
-    );
-    assert!(
-        std::future::poll_fn(|cx| std::task::Poll::Ready(waiter.as_mut().poll(cx)))
-            .await
-            .is_pending()
-    );
+    for (open, leased) in [(&mut initializer, 1), (&mut waiter, 2)] {
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            std::future::poll_fn(|cx| {
+                assert!(open.as_mut().poll(cx).is_pending());
+                if driver.pool().stats().leased == leased {
+                    std::task::Poll::Ready(())
+                } else {
+                    std::task::Poll::Pending
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    }
     assert_eq!(*connector.0.lock(), [false]);
     names.write().insert(NAME.into());
     drop(initializer);
@@ -420,6 +429,88 @@ async fn different_profiles_never_share_a_process() {
     let _b = pool.acquire(&profile("b")).await.unwrap();
     let _a2 = pool.acquire(&profile("a")).await.unwrap();
     assert_eq!(connector.connects.load(Ordering::SeqCst), 2);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn codex_pool_rechecks_retargeted_launcher() {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let launcher = dir.path().join("codex");
+    let alias = dir.path().join("alias");
+    for (link, version) in [(&launcher, "old"), (&alias, "new")] {
+        let binary = dir.path().join(version);
+        fs::write(&binary, []).unwrap();
+        symlink(&binary, link).unwrap();
+    }
+    let profile = SpawnProfile::new(&launcher, PermissionMode::Ask, [], []);
+    let connector = Arc::new(FakeConnector {
+        expected_program: Some(launcher.clone()),
+        ..FakeConnector::default()
+    });
+    let pool = pool(&connector, 64, Duration::from_secs(300));
+    let old_lease = pool.acquire(&profile).await.unwrap();
+
+    fs::rename(&alias, &launcher).unwrap();
+    let _new = pool.acquire(&profile).await.unwrap();
+    assert_eq!(connector.connects.load(Ordering::SeqCst), 2);
+    assert!(!old_lease.connection().is_closed());
+}
+
+#[cfg(unix)]
+#[test]
+fn codex_pool_uses_current_gateway_policy_after_install_lookup() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let connector = Arc::new(FakeConnector::default());
+        let pool = pool(&connector, 64, Duration::from_secs(300));
+        let names = GatewayEnvNames::default();
+        pool.set_gateway_env_names(&names).unwrap();
+        let profile = profile("policy");
+        let warm = pool.acquire(&profile).await.unwrap();
+
+        let (release, hold) = std::sync::mpsc::channel();
+        let blocker = tokio::task::spawn_blocking(move || {
+            hold.recv_timeout(Duration::from_secs(5)).unwrap();
+        });
+        let acquire = pool.acquire(&profile);
+        tokio::pin!(acquire);
+        assert!(futures::poll!(&mut acquire).is_pending());
+        names
+            .write()
+            .insert("OPENAI_FLEET_TEST_INSTALL_POLICY".into());
+        release.send(()).unwrap();
+        blocker.await.unwrap();
+
+        let fresh = acquire.await.unwrap();
+        assert_ne!(fresh.release.slot, warm.release.slot);
+    });
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn codex_pool_rechecks_replaced_executable() {
+    let dir = tempfile::tempdir().unwrap();
+    let binary = dir.path().join("codex");
+    let replacement = dir.path().join("replacement");
+    std::fs::write(&binary, []).unwrap();
+    std::fs::write(&replacement, []).unwrap();
+
+    let connector = Arc::new(FakeConnector::default());
+    let pool = pool(&connector, 64, Duration::from_secs(300));
+    let profile = SpawnProfile::new(&binary, PermissionMode::Ask, [], []);
+    let old = pool.acquire(&profile).await.unwrap();
+
+    std::fs::rename(&replacement, &binary).unwrap();
+    let fresh = pool.acquire(&profile).await.unwrap();
+    assert_ne!(fresh.release.slot, old.release.slot);
+    assert!(!old.connection().is_closed());
 }
 
 #[tokio::test]

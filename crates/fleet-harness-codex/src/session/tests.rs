@@ -4337,9 +4337,21 @@ fn ferric_failure_refuses_codex_transition_after_history_wait() {
         let home = codex_home_with_rollout(TRANSITION_SOURCE_ID, &old_rollout());
         let mut rig = rig(home_config(home.path()));
         let (release, hold) = std::sync::mpsc::channel();
-        let gate = tokio::task::spawn_blocking(move || hold.recv_timeout(Duration::from_secs(5)));
         let mut spec = transition_spec();
         let ready = watch_ferric(&mut spec);
+        let check = spec.check_open.take().unwrap();
+        let connector = Arc::clone(&rig.connector);
+        let hold = parking_lot::Mutex::new(Some(hold));
+        spec.check_open = Some(Arc::new(move || {
+            if connector.connection.lock().is_some()
+                && let Some(hold) = hold.lock().take()
+            {
+                tokio::task::spawn_blocking(move || {
+                    hold.recv_timeout(Duration::from_secs(5)).unwrap();
+                });
+            }
+            check()
+        }));
         let (sink, _events) = channel(16);
         let mut open = std::pin::pin!(rig.driver.open(spec, sink));
         let mut server = tokio::select! {
@@ -4349,7 +4361,6 @@ fn ferric_failure_refuses_codex_transition_after_history_wait() {
         assert!(futures::poll!(&mut open).is_pending());
         ready.store(false, Ordering::Relaxed);
         release.send(()).unwrap();
-        gate.await.unwrap().unwrap();
         tokio::select! {
             result = &mut open => assert!(matches!(result, Err(HarnessError::Unavailable(_)))),
             start = server.recv() => panic!("unexpected thread request: {start}"),
