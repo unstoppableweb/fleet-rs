@@ -58,6 +58,14 @@ project   a repository fleet knows (it keeps its own bare mirror)
   `stopped`, `failed`. `parked` = agent process released, resumable by the next send.
   `stopped` = agent ended; `fleet session send` or `fleet session resume` brings it back
   (see "Lifecycle").
+  During session start or resume, Fleet can retry a Claude or Codex spawn once
+  if the program file is missing.
+  If the file is still missing after the retry, Codex returns an internal
+  error (`a file needed to start ... was missing`).
+  After its retry, Claude returns an internal error (`failed to launch ...`)
+  if the file is still missing.
+  If Codex cannot find the program before the first spawn, it returns a
+  retryable `unavailable` error without a retry.
 - The `fleet status` running count can be zero before an accepted turn starts.
   Use `fleet session send --wait` to wait for the turn that the send accepts.
 - **`idle+bg` (and `running+bg`)** in a STATE column: the agent has background work it

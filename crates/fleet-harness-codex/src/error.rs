@@ -11,6 +11,9 @@ use crate::protocol::RpcError;
 /// Cheap to clone (the pool hands the same startup failure to every waiter).
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum CodexError {
+    /// The OS could not start the child because a file was missing.
+    #[error("a file needed to start {0} was missing")]
+    MissingStartFile(String),
     /// The binary could not be launched.
     #[error("failed to launch {program}: {message}")]
     Launch {
@@ -73,6 +76,7 @@ impl CodexError {
 impl From<CodexError> for HarnessError {
     fn from(err: CodexError) -> Self {
         match err {
+            CodexError::MissingStartFile(program) => Self::MissingStartFile(program),
             CodexError::Launch { program, message } => Self::Launch { program, message },
             CodexError::Closed(_) | CodexError::ShuttingDown => Self::Closed,
             CodexError::Busy(_) => Self::Busy,
