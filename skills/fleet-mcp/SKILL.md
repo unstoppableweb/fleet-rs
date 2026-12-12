@@ -469,6 +469,9 @@ Parameter lists, defaults and limits: [references/tools.md](references/tools.md)
 2. `fleet_worktree_create {project}` to get a `wt_` id (isolated branch; `fleet_worktree_reuse {project}` takes a recycled checkout instead). To use a
    checkout the user already has: `fleet_worktree_scan`, then `fleet_worktree_attach`.
 3. `fleet_session_create {harness, worktree, prompt?, permission_mode?}` to get a `ses_` id.
+   For the FreeHand preset (`harness: "acp", agent: "freehand"`),
+   omit `permission_mode` or set it to `"full_access"`.
+   Fleet refuses other modes when creating a FreeHand session.
 4. `fleet_session_send {session, text, wait: true, timeout_s}` or, after a `create` with a
    `prompt`, `fleet_session_wait {session}`.
 5. Read the result's `status`:

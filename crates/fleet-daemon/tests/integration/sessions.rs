@@ -4145,7 +4145,14 @@ impl HarnessDriver for ProbeDriver {
         Ok(())
     }
 
-    fn capabilities(&self, _agent: Option<&str>) -> Capabilities {
+    fn capabilities(&self, agent: Option<&str>) -> Capabilities {
+        if agent == Some("freehand") {
+            return Capabilities {
+                resume: self.resume,
+                permission_modes: vec![PermissionMode::FullAccess],
+                ..Capabilities::default()
+            };
+        }
         Capabilities {
             resume: self.resume,
             steer_mid_turn: self.probe.steer_supported.load(Ordering::Relaxed),
@@ -4973,6 +4980,56 @@ fn hold_person() -> RequestCtx {
     context.caller = Caller::Person;
     context.held_turn_replies = true;
     context
+}
+
+#[tokio::test]
+async fn freehand_requires_full_access_to_create_or_reopen() {
+    let rig = rig_with(
+        limits(4, 4),
+        DriverRegistry::new().with(Arc::new(ProbeDriver {
+            probe: Arc::new(Probe::default()),
+            resume: true,
+            kind: HarnessKind::Acp,
+        })),
+    )
+    .await;
+    let sessions = &rig.kernel.sessions;
+    let person = hold_person();
+    let mut request = hold_create(&rig, "freehand");
+    request.permission_mode = Some(PermissionMode::Ask);
+    let create = sessions.create(&person, request.clone()).await;
+    request.permission_mode = None;
+    let created = sessions.create(&person, request).await.unwrap();
+    assert_eq!(created.permission_mode, PermissionMode::FullAccess);
+    let id = created.id;
+    sessions.park(id).await.unwrap();
+    sessions
+        .resume(&person, id, StopScope::Session)
+        .await
+        .unwrap();
+    sessions.park(id).await.unwrap();
+    let mut row = sessions.get(id).await.unwrap();
+    row.authorized_mode = Some(PermissionMode::Ask);
+    rig.kernel
+        .deps
+        .store
+        .write(fleet_store::WriteCmd::UpsertSession(row))
+        .await
+        .unwrap();
+    let reopen = sessions.resume(&person, id, StopScope::Session).await;
+
+    assert!(
+        create
+            .as_ref()
+            .is_err_and(|error| error.message.contains("FullAccess")),
+        "create: {create:?}"
+    );
+    assert!(
+        reopen
+            .as_ref()
+            .is_err_and(|error| error.message.contains("FullAccess")),
+        "reopen: {reopen:?}"
+    );
 }
 
 fn hold_request(session: SessionId, input: TurnInput) -> RequestBody {

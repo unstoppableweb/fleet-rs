@@ -217,23 +217,28 @@ impl Env {
         create_id: Option<SessionId>,
         method: &'static str,
     ) -> ServiceResult<SessionCreateReceipt> {
-        // A missing mode resolves to Ask. Check it before the idempotency
+        // Check the effective mode before the idempotency
         // ledger, worktree leases, admission, plugins or the session row.
         let binding = ctx
             .meta
             .idempotency_key
             .as_ref()
             .and_then(|_| create_binding(&ctx.caller, method, &req));
-        let mut req = if let Some(authority) = authority {
-            let permission_mode = req.permission_mode.unwrap_or(PermissionMode::Ask);
+        let mut req = req;
+        if req.permission_mode.is_none()
+            && self.drivers.get(req.harness.kind).is_some_and(|driver| {
+                driver
+                    .capabilities(req.harness.agent.as_deref())
+                    .permission_modes
+                    == [PermissionMode::FullAccess]
+            })
+        {
+            req.permission_mode = Some(PermissionMode::FullAccess);
+        }
+        if let Some(authority) = authority {
+            let permission_mode = *req.permission_mode.get_or_insert(PermissionMode::Ask);
             Reach::check_mode(authority, permission_mode, "create a session")?;
-            CreateSession {
-                permission_mode: Some(permission_mode),
-                ..req
-            }
-        } else {
-            req
-        };
+        }
         self.check_open()?;
         match ctx.meta.idempotency_key.as_deref() {
             None => {
@@ -626,6 +631,15 @@ impl Env {
             disabled_skills,
         } = req;
         endpoint::resolve_agent(&mut harness, &*driver);
+        let permission_mode = permission_mode.unwrap_or(PermissionMode::Ask);
+        if permission_mode != PermissionMode::FullAccess
+            && driver
+                .capabilities(harness.agent.as_deref())
+                .permission_modes
+                == [PermissionMode::FullAccess]
+        {
+            return Err(ServiceError::invalid("This agent requires FullAccess"));
+        }
         let open_origin = if lineage.is_some() {
             OpenOrigin::Agent
         } else {
@@ -1064,7 +1078,7 @@ impl Env {
                 model,
                 reasoning_effort,
                 speed: speed.unwrap_or_default(),
-                permission_mode: permission_mode.unwrap_or(PermissionMode::Ask),
+                permission_mode,
                 endpoint: endpoint_id,
                 title,
                 labels,

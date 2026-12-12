@@ -44,6 +44,7 @@ pub const ANTIGRAVITY_SELECTIONS_DIR: &str = "sel";
 /// Oldest `agy` (`major`, `minor`) fleet runs: 1.5 added `session/resume`,
 /// steering and the `_meta` system prompt fleet relies on.
 pub const ANTIGRAVITY_MIN_VERSION: (u64, u64) = (1, 5);
+const FREEHAND_VERSION: &str = "0.1.5+fleet.2";
 
 /// Environment names/prefixes the Claude adapter needs from the daemon
 /// (`*` suffix = prefix match) beyond the generic safe set.
@@ -576,6 +577,22 @@ impl AcpAgentConfig {
             })
     }
 
+    #[must_use]
+    pub fn freehand(binary: &Path, home: &str) -> Self {
+        Self::new("freehand", binary)
+            .display_name("FreeHand")
+            .version(FREEHAND_VERSION)
+            .args(["acp"])
+            .env("FREEHAND_HOME", home)
+            .permission_modes(vec![PermissionMode::FullAccess])
+            .known(KnownAgentCaps {
+                resume: true,
+                mcp_http: true,
+                model_select: false,
+                system_prompt: true,
+            })
+    }
+
     /// The `antigravity` preset: `agy acp` with its state in `gemini_dir`.
     ///
     /// `gemini_dir` is a fleet-owned folder (`<fleet_home>/acp/antigravity`),
@@ -790,6 +807,23 @@ mod tests {
         assert_eq!(cfg.version, "2.5.0");
         assert!(cfg.args[0].ends_with("@agentclientprotocol/codex-acp/dist/index.js"));
         assert_eq!(cfg.env_inherit, ["OPENAI_*", "CODEX_*"]);
+    }
+
+    #[test]
+    fn freehand_preset_lists_only_full_access() {
+        let cfg = AcpAgentConfig::freehand(Path::new("/opt/freehand"), "/fleet/acp/freehand");
+        assert_eq!(cfg.permission_modes, [PermissionMode::FullAccess]);
+        assert_eq!(cfg.id, "freehand");
+        assert_eq!(cfg.display_name, "FreeHand");
+        assert_eq!(cfg.command, Path::new("/opt/freehand"));
+        assert_eq!(cfg.args, ["acp"]);
+        assert_eq!(
+            cfg.env,
+            [("FREEHAND_HOME".to_owned(), "/fleet/acp/freehand".to_owned())]
+        );
+        assert!(cfg.env_inherit.is_empty() && cfg.env_from_endpoint.is_none());
+        assert!(cfg.known.resume && cfg.known.mcp_http && cfg.known.system_prompt);
+        assert!(!cfg.known.model_select);
     }
 
     #[test]

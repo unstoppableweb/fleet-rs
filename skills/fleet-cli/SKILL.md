@@ -181,6 +181,9 @@ project   a repository fleet knows (it keeps its own bare mirror)
   user stops them.
 - Modes (`--mode`): `ask` (default), `accept-edits`, `plan`, `full-access`. fleet
   never raises a session above the mode it was created with.
+  Select the FreeHand preset with `--harness acp --agent freehand`.
+  Omit `--mode` or use `--mode full-access`.
+  Fleet refuses other modes when creating a FreeHand session.
 
 ## Tracked worktree base
 
