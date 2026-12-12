@@ -731,7 +731,25 @@ async fn open_session_inner(
     if claimed_model_choice {
         REOPEN_CHOICE_PREPARED_PAUSE.pause(session.id).await;
     }
-    if let Err(error) = env.check_reopen_guard(open_guard).await {
+    let authorized = async {
+        if fork_history.is_none()
+            && let Some(guard) = launch_guard.as_ref()
+        {
+            let credentials = &env.deps.credentials;
+            let generation = credentials.settled_check(|| guard()).await?;
+            let epoch = credentials.authority_epoch(generation);
+            let build = spec.check_open.take();
+            spec.check_open = Some(Arc::new(move || {
+                fleet_harness::AuthorityEpoch::check(Some(&epoch))?;
+                fleet_harness::spi::check_admission(build.as_ref())
+            }));
+            Ok(())
+        } else {
+            env.check_reopen_guard(open_guard).await
+        }
+    }
+    .await;
+    if let Err(error) = authorized.map_err(ServiceError::not_sent) {
         return fail(
             &env,
             handoff.map_or(session, |_| starting.clone()),

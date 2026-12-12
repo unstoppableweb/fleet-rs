@@ -606,6 +606,15 @@ impl Env {
                     HandoffFailure::Other,
                 )
             })?;
+        if row.endpoint.is_some()
+            && pending.harness.kind == fleet_core::model::HarnessKind::Acp
+            && pending.harness.agent.as_deref() == Some("ri")
+        {
+            return Err((
+                ServiceError::invalid("ri handoff requires a replacement endpoint"),
+                HandoffFailure::SignIn,
+            ));
+        }
         let driver = self
             .driver_for(pending.harness.kind)
             .map_err(|e| (e, HandoffFailure::Unavailable))?;
@@ -686,17 +695,6 @@ impl Env {
             }
             _ => None,
         };
-        if row.native_sign_in == Some(false)
-            && row.endpoint.is_some()
-            && target.endpoint.is_none()
-            && target.harness.kind == fleet_core::model::HarnessKind::Acp
-            && target.harness.agent.as_deref() == Some("ri")
-        {
-            return Err((
-                ServiceError::invalid("ri handoff requires a replacement endpoint"),
-                HandoffFailure::SignIn,
-            ));
-        }
         let mut state = row.handoff.as_deref().cloned().unwrap_or_default();
         let archived_acp = if driver.uses_acp_journal()
             && let Some(earlier) = state

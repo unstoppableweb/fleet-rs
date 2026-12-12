@@ -240,7 +240,9 @@ fn mode_options(entry: Option<&HarnessEntry>, current: PermissionMode) -> Vec<Dr
     let offered = entry.map_or(&[][..], |e| e.caps.permission_modes.as_slice());
     super::new_session::PERMISSIONS
         .iter()
-        .filter(|(mode, _)| offered.is_empty() || offered.contains(mode) || *mode == current)
+        .filter(|(mode, _)| {
+            offered.is_empty() || offered.contains(mode) || (offered.len() != 1 && *mode == current)
+        })
         .map(|(mode, label)| {
             let option = DropdownOption::new(mode_value(*mode), *label);
             if *mode == PermissionMode::FullAccess {
@@ -463,6 +465,7 @@ pub struct SessionControls {
     model_menu: Entity<Dropdown>,
     effort_menu: Entity<Dropdown>,
     mode_menu: Entity<Dropdown>,
+    fixed_mode: Option<SharedString>,
     speed_menu: Entity<Dropdown>,
     speed_visible: bool,
     synced: Option<SyncKey>,
@@ -543,6 +546,7 @@ impl SessionControls {
             model_menu,
             effort_menu,
             mode_menu,
+            fixed_mode: None,
             speed_menu,
             speed_visible: false,
             synced: None,
@@ -650,6 +654,10 @@ impl SessionControls {
             d.set_footer(Some(APPLIES.into()), cx);
             d.set_value(view.effort_value, cx);
         });
+        self.fixed_mode = match view.modes.as_slice() {
+            [mode] => Some(mode.label.clone()),
+            _ => None,
+        };
         self.mode_menu.update(cx, |d, cx| {
             d.set_options(view.modes, cx);
             d.set_disabled(view.mode_off, cx);
@@ -772,6 +780,9 @@ impl SessionControls {
     }
 
     fn change_mode(&mut self, picked: Option<&str>, cx: &mut Context<'_, Self>) {
+        if self.fixed_mode.is_some() {
+            return;
+        }
         let Some(session) = self.session(cx) else {
             return;
         };
@@ -813,7 +824,10 @@ impl Render for SessionControls {
             .child(self.model_menu.clone())
             .child(self.effort_menu.clone())
             .when(self.speed_visible, |d| d.child(self.speed_menu.clone()))
-            .child(self.mode_menu.clone())
+            .when(self.fixed_mode.is_none(), |d| {
+                d.child(self.mode_menu.clone())
+            })
+            .when_some(self.fixed_mode.clone(), gpui::ParentElement::child)
     }
 }
 

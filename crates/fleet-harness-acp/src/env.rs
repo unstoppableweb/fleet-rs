@@ -129,9 +129,11 @@ pub fn spawn_env_for_test(
     let inherited =
         InheritedEnv::resolve_from(&session.env_inherit, &agent.env_inherit, std::iter::empty());
     let edits = crate::driver::launch_env(agent, session.endpoint.as_ref(), &session.env)?;
-    Ok(crate::connection::spawn_spec(agent, &inherited, &edits)
-        .env_policy()
-        .clone())
+    Ok(
+        crate::connection::spawn_spec(agent, &agent.command, &inherited, &edits)
+            .env_policy()
+            .clone(),
+    )
 }
 
 #[cfg(test)]
@@ -226,7 +228,7 @@ mod tests {
             InheritedEnv::resolve_from(&session.env_inherit, &agent.env_inherit, ambient);
         let edits =
             crate::driver::launch_env(&agent, session.endpoint.as_ref(), &session.env).unwrap();
-        let spawn = crate::connection::spawn_spec(&agent, &inherited, &edits);
+        let spawn = crate::connection::spawn_spec(&agent, &agent.command, &inherited, &edits);
         assert_eq!(
             spawn.env_policy(),
             &EnvPolicy::clean()

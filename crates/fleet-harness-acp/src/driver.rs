@@ -378,6 +378,7 @@ impl AcpDriver {
             .acquire_checked(
                 Placement {
                     agent,
+                    routed: endpoint.is_some(),
                     mode: source.reopen_mode(),
                     env: launch_env(agent, endpoint, launch.env)?,
                     inherited: InheritedEnv::resolve(launch.env_inherit, &agent.env_inherit),
@@ -446,6 +447,11 @@ pub(crate) fn launch_env(
     let mut env = Vec::new();
     let gemini = agent.env_from_endpoint == Some(EndpointEnvMapping::Gemini);
     if !gemini && let Some(endpoint) = endpoint {
+        if agent.ri_fleet_home.is_some() && endpoint.api != EndpointApi::OpenAiChat {
+            return Err(HarnessError::Unsupported(
+                "ri requires an OpenAI Chat endpoint",
+            ));
+        }
         if agent.ri_fleet_home.is_some() && !endpoint.headers.is_empty() {
             return Err(HarnessError::Unsupported(
                 "ri requires a gateway route for OpenAI Chat endpoints with static headers.",
@@ -541,6 +547,7 @@ impl HarnessDriver for AcpDriver {
             .acquire_checked(
                 Placement {
                     agent,
+                    routed: spec.endpoint.is_some(),
                     mode: spec.permission_mode,
                     env,
                     inherited,
@@ -855,6 +862,7 @@ impl HarnessDriver for AcpDriver {
                 .acquire_checked(
                     Placement {
                         agent,
+                        routed: spec.endpoint.is_some(),
                         mode: spec.permission_mode,
                         env: env.clone(),
                         inherited: inherited.clone(),
@@ -872,6 +880,9 @@ impl HarnessDriver for AcpDriver {
             tokio::time::timeout_at(open_deadline, conn.wait_ready())
                 .await
                 .map_err(|_| HarnessError::Timeout("initialize ACP connection"))??;
+            if agent.ri_fleet_home.is_some() {
+                spec.ensure_can_open()?;
+            }
             if claim.is_some() {
                 let work = conn.router.work_until(open_deadline).await?;
                 break (slot, None, Some(work));

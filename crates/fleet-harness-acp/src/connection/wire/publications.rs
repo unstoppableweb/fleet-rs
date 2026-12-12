@@ -491,6 +491,7 @@ mod tests {
         let pool = Pool::with_test_connection(Arc::clone(&conn));
         let placement = || Placement {
             agent: &conn.agent,
+            routed: false,
             mode: PermissionMode::Ask,
             env: Vec::new(),
             inherited: InheritedEnv::Vars(Vec::new()),

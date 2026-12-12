@@ -242,7 +242,10 @@ impl NewSessionMenu {
             route,
             model: model.clone().map(Into::into),
             reasoning_effort: effort.clone().map(Into::into),
-            permission_mode: Some(self.permission),
+            permission_mode: Some(selected_permission(
+                self.offered_permissions(cx),
+                self.permission,
+            )),
         };
         let defaults = NewSessionDefaults {
             harness: self.harness.clone(),
@@ -256,6 +259,14 @@ impl NewSessionMenu {
             s.act(Action::CreateSession(choice), cx);
         });
         cx.emit(DismissEvent);
+    }
+
+    fn offered_permissions<'a>(&self, cx: &'a gpui::App) -> &'a [PermissionMode] {
+        self.state
+            .read(cx)
+            .harnesses
+            .entry_for_session(&self.harness, self.endpoint)
+            .map_or(&[], |entry| entry.caps.permission_modes.as_slice())
     }
 
     fn reopen(&mut self, id: SessionId, cx: &mut Context<'_, Self>) {
@@ -494,15 +505,25 @@ impl Render for NewSessionMenu {
                 }
                 chip
             });
-        let permission_chips = PERMISSIONS.iter().enumerate().map(|(ix, (mode, label))| {
-            let mode = *mode;
-            Choice::new(("permission", ix), *label, mode == self.permission).on_click(cx.listener(
-                move |this, _: &ClickEvent, _, cx| {
-                    this.permission = mode;
-                    cx.notify();
-                },
-            ))
-        });
+        let offered = self.offered_permissions(cx).to_vec();
+        let selected = selected_permission(&offered, self.permission);
+        let fixed = (offered.len() == 1)
+            .then(|| PERMISSIONS.iter().find(|(mode, _)| *mode == selected))
+            .flatten()
+            .map(|(_, label)| *label);
+        let permission_chips = PERMISSIONS
+            .iter()
+            .enumerate()
+            .filter(|(_, (mode, _))| offered.is_empty() || offered.contains(mode))
+            .map(|(ix, (mode, label))| {
+                let mode = *mode;
+                Choice::new(("permission", ix), *label, mode == selected).on_click(cx.listener(
+                    move |this, _: &ClickEvent, _, cx| {
+                        this.permission = mode;
+                        cx.notify();
+                    },
+                ))
+            });
         let chips = |chips: Vec<Choice>| {
             div()
                 .flex()
@@ -522,7 +543,10 @@ impl Render for NewSessionMenu {
             .child(menu_label("Thinking effort", cx))
             .child(div().px(px(space::INLINE)).child(self.effort_menu.clone()))
             .child(menu_label("Permissions", cx))
-            .child(chips(permission_chips.collect()));
+            .child(match fixed {
+                Some(label) => div().px(px(space::INLINE)).child(label),
+                None => chips(permission_chips.collect()),
+            });
         let start = div()
             .flex_none()
             .w_full()
@@ -574,6 +598,14 @@ impl Render for NewSessionMenu {
             .track_focus(&self.focus)
             .on_action(cx.listener(|_, _: &Cancel, _, cx| cx.emit(DismissEvent)))
             .child(menu)
+    }
+}
+
+fn selected_permission(offered: &[PermissionMode], remembered: PermissionMode) -> PermissionMode {
+    if offered.contains(&remembered) {
+        remembered
+    } else {
+        offered.first().copied().unwrap_or(remembered)
     }
 }
 

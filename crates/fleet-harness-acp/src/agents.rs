@@ -260,6 +260,7 @@ pub struct AcpAgentConfig {
     pub env_from_endpoint: Option<EndpointEnvMapping>,
     pub(crate) routed: Option<Arc<Self>>,
     pub(crate) ri_fleet_home: Option<PathBuf>,
+    ri_executable: Option<(PathBuf, (u64, u64))>,
     /// Sessions multiplexed on one process before spilling to another.
     pub max_sessions_per_process: u32,
     pub(crate) peer_request_window_configured: bool,
@@ -369,6 +370,7 @@ impl AcpAgentConfig {
             env_from_endpoint: None,
             routed: None,
             ri_fleet_home: None,
+            ri_executable: None,
             max_sessions_per_process: DEFAULT_MAX_SESSIONS_PER_PROCESS,
             peer_request_window_configured: false,
             #[cfg(any(test, feature = "test-support"))]
@@ -592,9 +594,25 @@ impl AcpAgentConfig {
                 api_key: None,
             });
         agent.ri_fleet_home = Some(fleet_home.to_path_buf());
+        if agent.command.is_absolute() {
+            agent.ri_executable = executable_identity(&agent.command).ok();
+        }
         agent.unavailable_reason = (!agent.command.is_absolute())
             .then(|| "ri executable not found; install ri and restart fleetd".into());
         agent
+    }
+
+    pub(crate) fn launch_command(&self) -> Result<&Path, HarnessError> {
+        if self.ri_fleet_home.is_none() {
+            return Ok(&self.command);
+        }
+        let changed = || HarnessError::Unavailable("Check [ri].binary and restart fleetd".into());
+        let expected = self.ri_executable.as_ref().ok_or_else(changed)?;
+        let current = executable_identity(&self.command).map_err(|_| changed())?;
+        if &current != expected {
+            return Err(changed());
+        }
+        Ok(&expected.0)
     }
 
     pub(crate) async fn ri_launch(&self, cwd: &mut PathBuf) -> Result<Option<Self>, HarnessError> {
@@ -794,6 +812,22 @@ fn npm_bin_path(prefix: &Path, package: &str, bin: &str) -> String {
         .join(bin)
         .to_string_lossy()
         .into_owned()
+}
+
+fn executable_identity(path: &Path) -> std::io::Result<(PathBuf, (u64, u64))> {
+    let path = path.canonicalize()?;
+    let metadata = path.metadata()?;
+    if !metadata.is_file() {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    #[cfg(unix)]
+    let identity = {
+        use std::os::unix::fs::MetadataExt as _;
+        (metadata.dev(), metadata.ino())
+    };
+    #[cfg(not(unix))]
+    let identity = (0, 0);
+    Ok((path, identity))
 }
 
 #[cfg(test)]

@@ -4253,6 +4253,74 @@ async fn ri_refuses_static_headers_on_a_direct_endpoint_before_launch() {
 }
 
 #[tokio::test]
+async fn ri_rejects_a_non_chat_endpoint_before_mapping() {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let agent = AcpAgentConfig::ri(MOCK, home.path());
+    let (driver, supervisor) = driver(vec![agent]);
+    let mut request = spec("ri");
+    request.cwd = workspace.path().to_owned();
+    request.permission_mode = PermissionMode::FullAccess;
+    request.endpoint = Some(ResolvedEndpoint {
+        api: EndpointApi::OpenAiResponses,
+        auth: ResolvedAuth::Bearer(Secret::new("synthetic-ri-bearer")),
+        ..endpoint("http://127.0.0.1:1/v1")
+    });
+    let result = open_spec(&driver, request).await;
+    driver.shutdown().await;
+    assert_eq!(supervisor.spawned_total(), 0);
+    assert!(matches!(result, Err(HarnessError::Unsupported(_))));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn configured_executable_is_checked_on_open() {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let binary = home.path().join("ri");
+    let replacement = home.path().join("replacement");
+    std::os::unix::fs::symlink(MOCK, &binary).unwrap();
+    let agent = AcpAgentConfig::ri(&binary, home.path());
+    std::os::unix::fs::symlink("/bin/sh", &replacement).unwrap();
+    std::fs::rename(replacement, binary).unwrap();
+    let (driver, supervisor) = driver(vec![agent]);
+    let mut request = spec("ri");
+    request.cwd = workspace.path().to_owned();
+    request.permission_mode = PermissionMode::FullAccess;
+    request.endpoint = Some(ResolvedEndpoint {
+        api: EndpointApi::OpenAiChat,
+        ..endpoint("http://127.0.0.1:1/v1")
+    });
+    assert!(open_spec(&driver, request).await.is_err());
+    assert_eq!(supervisor.spawned_total(), 0);
+}
+
+#[tokio::test]
+async fn routed_process_exit_reports_status() {
+    let (driver, _) = driver(vec![mock("mock").endpoint_mapping(
+        EndpointEnvMapping::Vars {
+            base_url: None,
+            bearer: Some("MOCK_ROUTE_VALUE".into()),
+            api_key: None,
+        },
+    )]);
+    let mut request = spec("mock");
+    request.endpoint = Some(endpoint("http://127.0.0.1:1/v1"));
+    let (session, mut stream) = open_spec(&driver, request).await.unwrap();
+    session
+        .start_turn(TurnId::new(), TurnInput::text("crashroute"))
+        .await
+        .unwrap();
+    let (events, error) = wait_for_exit(&mut stream).await;
+    let error = error.expect("crash result");
+    assert!(error.contains("ACP agent"));
+    assert!(!error.contains("route-token"));
+    assert!(events.iter().all(|event| {
+        !matches!(event, EventKind::TurnEnded { outcome: TurnOutcome::Failed { message, .. }, .. } if message.contains("route-token"))
+    }));
+}
+
+#[tokio::test]
 async fn ri_uses_typed_endpoint_env_without_setting_mode() {
     let log = tempfile::NamedTempFile::new().unwrap();
     let home = tempfile::tempdir().unwrap();

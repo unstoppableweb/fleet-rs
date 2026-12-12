@@ -24,6 +24,7 @@ async fn test_slot(
 ) -> Result<Slot, HarnessError> {
     pool.acquire(crate::pool::Placement {
         agent: &conn.agent,
+        routed: false,
         mode,
         env: Vec::new(),
         inherited: crate::env::InheritedEnv::Vars(Vec::new()),

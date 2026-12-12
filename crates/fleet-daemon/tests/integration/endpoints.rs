@@ -8743,14 +8743,26 @@ async fn a_native_lineage_handed_off_to_antigravity_stays_native() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ri_handoff_without_replacement_route_is_not_sent() {
+    for (via, native_sign_in, headers) in [
+        (EndpointVia::Direct, Some(false), true),
+        (EndpointVia::Gateway, Some(false), false),
+        (EndpointVia::Gateway, None, false),
+    ] {
+        assert_ri_handoff_route(via, native_sign_in, headers).await;
+    }
+}
+
+async fn assert_ri_handoff_route(via: EndpointVia, native_sign_in: Option<bool>, headers: bool) {
     let mut direct = config_profile(
-        "direct-chat",
+        "cpa-chat",
         "https://chat.example.test/v1",
         EndpointAuth::None,
-        EndpointVia::Direct,
+        via,
     );
     direct.api = EndpointApi::OpenAiChat;
-    direct.headers.insert("x-test".into(), "fixture".into());
+    if headers {
+        direct.headers.insert("x-test".into(), "fixture".into());
+    }
     let endpoint = fleet_daemon::endpoints::config_profile_id(&direct.name);
     let rig = rig_for(
         RoutingConfig {
@@ -8778,6 +8790,17 @@ async fn ri_handoff_without_replacement_route_is_not_sent() {
         .unwrap();
     assert_eq!(child.endpoint, Some(endpoint));
     assert_eq!(child.native_sign_in, Some(false));
+    if native_sign_in.is_none() {
+        sessions.park(child.id).await.unwrap();
+        let mut saved = sessions.get(child.id).await.unwrap();
+        saved.native_sign_in = native_sign_in;
+        rig.kernel
+            .deps
+            .store
+            .write(fleet_store::WriteCmd::UpsertSession(saved))
+            .await
+            .unwrap();
+    }
     sessions
         .queue_handoff(
             true,

@@ -69,10 +69,11 @@ use wire::Publications;
 
 pub(crate) fn spawn_spec(
     agent: &AcpAgentConfig,
+    command: &std::path::Path,
     inherited: &InheritedEnv,
     env: &[(String, Option<String>)],
 ) -> SpawnSpec {
-    let mut spec = SpawnSpec::new(&agent.command)
+    let mut spec = SpawnSpec::new(command)
         .args(&agent.args)
         .env(inherited.policy())
         .label(format!("acp:{}", agent.id));
@@ -505,7 +506,7 @@ impl Connection {
             on_dead,
         } = params;
 
-        let spec = spawn_spec(&agent, &inherited, &env);
+        let spec = spawn_spec(&agent, agent.launch_command()?, &inherited, &env);
         let mut child = gateway_env
             .spawn_session(&supervisor, spec, &agent.env, &env)
             .map_err(|e| HarnessError::Launch {
@@ -1127,6 +1128,9 @@ fn crash_message(
         Some(ExitKind::Unknown) => msg.push_str("exited (unknown status)"),
         None => msg.push_str("connection closed"),
     }
+    if conn.key.routed {
+        return fleet_core::private_paths::hide(&msg);
+    }
     if let Some(error) = error {
         let _ = write!(msg, "; transport error: {}", error.message);
     }
@@ -1617,6 +1621,7 @@ pub(crate) mod tests {
                 );
                 let held = pool.acquire(Placement {
                     agent: &conn.agent,
+                    routed: false,
                     mode: PermissionMode::Ask,
                     env: Vec::new(),
                     inherited: InheritedEnv::Vars(Vec::new()),

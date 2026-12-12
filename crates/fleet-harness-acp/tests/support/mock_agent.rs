@@ -1711,6 +1711,12 @@ async fn script(
             }
         },
         "crash" => std::process::exit(17),
+        "crashroute" => {
+            if let Ok(value) = std::env::var("MOCK_ROUTE_VALUE") {
+                eprintln!("{value}");
+            }
+            std::process::exit(17);
+        }
         "crashpath" => {
             let home = std::env::var("HOME").unwrap_or_default();
             eprintln!("failed at {home}/secret/x");

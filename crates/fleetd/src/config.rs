@@ -760,9 +760,6 @@ fn build_acp(
         }
         agents.push(agent);
     }
-    if agents.is_empty() {
-        return Ok(None);
-    }
     let mut default_agent = section
         .default_agent
         .as_deref()
@@ -788,6 +785,9 @@ fn build_acp(
                 bail!("[acp].default_agent `{default}` is not among the configured ACP agents");
             }
         }
+    }
+    if agents.is_empty() {
+        return Ok(None);
     }
     if uses_node {
         warn_if_unresolvable("acp node", &node, section.node.is_none());

@@ -37,6 +37,11 @@ const MAX_ADMISSION_WAIT: Duration = Duration::from_secs(600);
 /// Poll interval while another request with the same idempotency key runs.
 const IDEMPOTENT_POLL: Duration = Duration::from_millis(25);
 
+#[cfg(test)]
+tokio::task_local! {
+    static CREATE_RETRY_WAITING: Arc<tokio::sync::Notify>;
+}
+
 fn create_binding(caller: &Caller, method: &str, request: &CreateSession) -> Option<String> {
     let principal = match caller {
         Caller::Internal => serde_json::json!(["internal"]),
@@ -99,6 +104,12 @@ struct CreateOptions<'a> {
     fork: Option<ForkRequest>,
     guard: Option<SendGuard>,
     may_have_dispatched: Option<&'a mut bool>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum CreateAuthority<'a> {
+    Fixed(&'a CallerAuthority),
+    Current(&'a Arc<Reach>),
 }
 
 struct CreatedSession {
@@ -201,7 +212,7 @@ impl Env {
         self: &Arc<Self>,
         ctx: &RequestCtx,
         req: CreateSession,
-        authority: &CallerAuthority,
+        authority: CreateAuthority<'_>,
         create_id: Option<SessionId>,
         method: &'static str,
     ) -> ServiceResult<SessionCreateReceipt> {
@@ -213,7 +224,7 @@ impl Env {
         self: &Arc<Self>,
         ctx: &RequestCtx,
         mut req: CreateSession,
-        authority: Option<&CallerAuthority>,
+        authority: Option<CreateAuthority<'_>>,
         create_id: Option<SessionId>,
         method: &'static str,
     ) -> ServiceResult<SessionCreateReceipt> {
@@ -225,13 +236,14 @@ impl Env {
         self.check_open()?;
         match ctx.meta.idempotency_key.as_deref() {
             None => {
-                let driver = self.standalone_driver(ctx, &mut req, authority)?;
+                let (driver, guard) = self.standalone_driver(ctx, &mut req, authority).await?;
                 self.create_standalone_attempt(
                     ctx,
                     req,
                     driver,
                     create_id.unwrap_or_default(),
                     None,
+                    guard,
                 )
                 .await
             }
@@ -250,12 +262,12 @@ impl Env {
         }
     }
 
-    fn standalone_driver(
+    async fn standalone_driver(
         &self,
         ctx: &RequestCtx,
         req: &mut CreateSession,
-        authority: Option<&CallerAuthority>,
-    ) -> ServiceResult<Arc<dyn HarnessDriver>> {
+        authority: Option<CreateAuthority<'_>>,
+    ) -> ServiceResult<(Arc<dyn HarnessDriver>, Option<SendGuard>)> {
         let driver = self.driver_for(req.harness.kind)?;
         endpoint::resolve_agent(&mut req.harness, &*driver);
         let mode = &mut req.permission_mode;
@@ -266,9 +278,31 @@ impl Env {
         if full_access_only {
             mode.get_or_insert(PermissionMode::FullAccess);
         }
+        let mut guard: Option<SendGuard> = None;
         if let Some(authority) = authority {
             let mode = *mode.get_or_insert(PermissionMode::Ask);
-            Reach::check_mode(authority, mode, "create a session")?;
+            match authority {
+                CreateAuthority::Fixed(authority) => {
+                    Reach::check_mode(authority, mode, "create a session")?;
+                }
+                CreateAuthority::Current(reach) if !ctx.caller.is_person() => {
+                    let reach = Arc::clone(reach);
+                    let caller = ctx.caller.clone();
+                    guard = Some(Arc::new(move || {
+                        let reach = Arc::clone(&reach);
+                        let caller = caller.clone();
+                        Box::pin(async move {
+                            Reach::check_mode(
+                                &reach.authority(&caller).await,
+                                mode,
+                                "create a session",
+                            )
+                        })
+                    }));
+                    self.check_reopen_guard(guard.as_ref()).await?;
+                }
+                CreateAuthority::Current(_) => {}
+            }
         }
         if full_access_only && *mode != Some(PermissionMode::FullAccess) {
             return Err(ServiceError::invalid("ACP agent requires Full Access"));
@@ -278,7 +312,7 @@ impl Env {
             &req.harness,
             ctx.caller.open_origin(),
         )?;
-        Ok(driver)
+        Ok((driver, guard))
     }
 
     /// A session hanging under `parent` in the delegation tree.
@@ -372,7 +406,7 @@ impl Env {
         key: &str,
         mut req: CreateSession,
         binding: &str,
-        authority: Option<&CallerAuthority>,
+        authority: Option<CreateAuthority<'_>>,
     ) -> ServiceResult<SessionCreateReceipt> {
         let ledger_key = format!("session.create:{key}");
         let running_data = || {
@@ -382,7 +416,7 @@ impl Env {
             })
         };
         let deadline = deadline_of(ctx);
-        let (op, _guard, driver) = loop {
+        let (op, _guard, driver, launch_guard) = loop {
             let lookup_key = ledger_key.clone();
             let existing = self
                 .store()
@@ -392,6 +426,8 @@ impl Env {
             if let Some(existing) = existing {
                 check_create_binding(&existing, binding)?;
                 let Some(guard) = InflightGuard::new(self, existing.id) else {
+                    #[cfg(test)]
+                    let _ = CREATE_RETRY_WAITING.try_with(|waiting| waiting.notify_one());
                     // Another request with this key is executing right now.
                     if Instant::now() >= deadline {
                         return Err(ServiceError::new(
@@ -445,7 +481,8 @@ impl Env {
                         return Err(indeterminate_create());
                     }
                 }
-                let driver = self.standalone_driver(ctx, &mut req, authority)?;
+                let (driver, launch_guard) =
+                    self.standalone_driver(ctx, &mut req, authority).await?;
                 let op = Operation {
                     state: OperationState::Running,
                     data: running_data(),
@@ -455,9 +492,9 @@ impl Env {
                 self.store()
                     .write(WriteCmd::UpsertOperation(op.clone()))
                     .await?;
-                break (op, guard, driver);
+                break (op, guard, driver, launch_guard);
             }
-            let driver = self.standalone_driver(ctx, &mut req, authority)?;
+            let (driver, launch_guard) = self.standalone_driver(ctx, &mut req, authority).await?;
             let id = OperationId::new();
             let Some(guard) = InflightGuard::new(self, id) else {
                 continue;
@@ -476,7 +513,7 @@ impl Env {
                 .write(WriteCmd::UpsertOperation(op.clone()))
                 .await
             {
-                Ok(_) => break (op, guard, driver),
+                Ok(_) => break (op, guard, driver, launch_guard),
                 // Lost the race to a concurrent request with the same key:
                 // look the winner up on the next pass.
                 Err(StoreError::Constraint(_)) => {}
@@ -485,7 +522,7 @@ impl Env {
         };
 
         let id = recorded_session(&op).ok_or_else(indeterminate_create)?;
-        self.create_standalone_attempt(ctx, req, driver, id, Some(op))
+        self.create_standalone_attempt(ctx, req, driver, id, Some(op), launch_guard)
             .await
     }
 
@@ -496,6 +533,7 @@ impl Env {
         driver: Arc<dyn HarnessDriver>,
         id: SessionId,
         op: Option<Operation>,
+        guard: Option<SendGuard>,
     ) -> ServiceResult<SessionCreateReceipt> {
         let mut may_have_dispatched = false;
         let result = self
@@ -507,6 +545,7 @@ impl Env {
                 None,
                 CreateOptions {
                     may_have_dispatched: Some(&mut may_have_dispatched),
+                    guard,
                     ..CreateOptions::default()
                 },
             )
@@ -614,6 +653,7 @@ impl Env {
         } else {
             (None, guard)
         };
+        let launch_guard = lineage.is_none().then(|| guard.clone()).flatten();
         let CreateSession {
             mut harness,
             worktree,
@@ -1298,10 +1338,11 @@ impl Env {
             if let Some(may_have_dispatched) = may_have_dispatched {
                 *may_have_dispatched = first_turn_id.is_some();
             }
+            let open_guard = fork_guard.clone().or_else(|| launch_guard.clone());
             let opened = if attempt.is_some() {
-                Box::pin(super::open::open_session(params, fork_guard)).await?
+                Box::pin(super::open::open_session(params, open_guard)).await?
             } else {
-                spawn_open_guarded(params, fork_guard).await?
+                spawn_open_guarded(params, open_guard).await?
             };
             // An initial prompt that needs a restart of the harness first (the
             // new session landed on a process a neighbour lowered meanwhile):
@@ -1310,7 +1351,7 @@ impl Env {
                 .reopen_first_turn(
                     opened,
                     OpenRequest::new(&wait_of(ctx), &ctx.cancel, open_origin),
-                    None,
+                    launch_guard.as_ref(),
                 )
                 .await?;
             if opened.removed {
@@ -1455,6 +1496,109 @@ impl Drop for InflightGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn keyed_create_checks_mode_at_each_attempt() {
+        use crate::ctx::{ProcessIdentity, SessionCaller};
+        use crate::{DaemonConfig, DriverRegistry, Paths, test_support, test_tempdir};
+        use fleet_harness::fake::FakeDriver;
+        use fleet_harness_acp::{AcpAgentConfig, AcpDriver, AcpDriverConfig};
+        use fleet_proc::{Supervisor, process_start_time};
+        use fleet_protocol::error::ErrorCode;
+        use fleet_protocol::request::{RequestBody, RequestMeta};
+
+        let home = test_tempdir::tempdir().unwrap();
+        let workspace = test_tempdir::tempdir().unwrap();
+        let supervisor = Supervisor::new();
+        let acp = AcpDriver::new(
+            AcpDriverConfig::new()
+                .agent(AcpAgentConfig::ri("/bin/sh", home.path()))
+                .supervisor(supervisor.clone()),
+        );
+        let kernel = test_support::open(
+            Paths::new(home.path().to_owned()),
+            DaemonConfig::default(),
+            DriverRegistry::new()
+                .with(Arc::new(FakeDriver::default()))
+                .with(Arc::new(acp)),
+            supervisor.clone(),
+        )
+        .await
+        .unwrap();
+        let request = |harness| {
+            serde_json::from_value::<CreateSession>(serde_json::json!({
+                "harness": harness, "cwd": workspace.path(), "permission_mode": "full_access",
+            }))
+            .unwrap()
+        };
+        let source = kernel
+            .sessions
+            .create(
+                &RequestCtx::internal(),
+                request(HarnessRef::new(HarnessKind::Fake)),
+            )
+            .await
+            .unwrap();
+        let pid = std::process::id();
+        let start_time = process_start_time(pid).unwrap();
+        let identity = ProcessIdentity { pid, start_time };
+        let _process = kernel.deps.credentials.bind_process(
+            pid,
+            start_time,
+            source.id,
+            PermissionMode::FullAccess,
+        );
+        let mut ctx = RequestCtx::internal();
+        ctx.caller = Caller::Session(SessionCaller {
+            session: Some(source.id),
+            harness: Some(identity),
+            evidence: Evidence::Tree,
+        });
+        ctx.meta = RequestMeta::idempotent("mode-check");
+        let req = request(HarnessRef {
+            kind: HarnessKind::Acp,
+            agent: Some("ri".into()),
+        });
+        let binding = create_binding(&ctx.caller, "create_session", &req).unwrap();
+        let now = Timestamp::now();
+        let op = Operation {
+            id: OperationId::new(),
+            kind: "session.create".into(),
+            idempotency_key: Some("session.create:mode-check".into()),
+            state: OperationState::Failed,
+            data: serde_json::json!({"session": SessionId::new(), "retry_safe": true, "create_binding": binding}),
+            created_at: now,
+            updated_at: now,
+        };
+        let in_flight = InflightGuard::new(&kernel.sessions.env, op.id).unwrap();
+        kernel
+            .deps
+            .store
+            .write(WriteCmd::UpsertOperation(op))
+            .await
+            .unwrap();
+        let waiting = Arc::new(tokio::sync::Notify::new());
+        let create = CREATE_RETRY_WAITING.scope(
+            Arc::clone(&waiting),
+            kernel.handle(&ctx, RequestBody::CreateSession(req)),
+        );
+        let lower = async {
+            waiting.notified().await;
+            kernel
+                .deps
+                .credentials
+                .lower_floor(identity, PermissionMode::Ask);
+            drop(in_flight);
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(create, lower)
+        })
+        .await
+        .unwrap();
+        assert_eq!(supervisor.spawned_total(), 0);
+        assert_eq!(result.unwrap_err().code, ErrorCode::Unauthorized);
+        kernel.shutdown().await;
+    }
 
     #[test]
     fn admission_budget_is_strictly_below_the_response_deadline() {
