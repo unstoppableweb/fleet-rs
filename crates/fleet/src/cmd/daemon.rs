@@ -103,19 +103,18 @@ async fn start(ctx: &Ctx, foreground: bool) -> Result<ExitCode> {
         #[cfg(windows)]
         {
             let bin = resolve_fleetd(ctx.spawn.fleetd_bin.as_deref())?;
-            // Windows has no Unix `exec()`; ignore Ctrl+C/Ctrl+Break in the
-            // launcher while `fleetd.exe` drains, then forward its exit code.
-            let _ctrl_guard = win_ctrl::ConsoleCtrlGuard::install();
-            let status = tokio::process::Command::new(&bin)
-                .arg("--home")
-                .arg(&ctx.paths.home)
+            let _ctrl = win_ctrl::ConsoleCtrlGuard::install();
+            let mut cmd = tokio::process::Command::new(&bin);
+            cmd.arg("--home").arg(&ctx.paths.home);
+            let status = cmd
                 .status()
                 .await
                 .with_context(|| format!("failed to start {}", bin.display()))?;
+            let fallback = u8::from(!status.success());
             let code = status
                 .code()
                 .and_then(|c| u8::try_from(c).ok())
-                .unwrap_or_else(|| u8::from(!status.success()));
+                .unwrap_or(fallback);
             return Ok(ExitCode::from(code));
         }
         #[cfg(not(any(unix, windows)))]
@@ -189,7 +188,7 @@ pub(crate) async fn status(ctx: &Ctx, spawn: bool) -> Result<ExitCode> {
         ctx.running_client().await?
     };
     let Some(client) = client else {
-        if let Some(pid) = ctx.paths.starting_pid() {
+        if let Some(pid) = ctx.starting_pid_async().await {
             if ctx.json {
                 json(&serde_json::json!({ "running": false, "state": "starting", "pid": pid }))?;
             } else {

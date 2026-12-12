@@ -1,12 +1,8 @@
 //! Windows named-pipe listener, peer/job verification, console membership, and atomic replace.
 
-use std::io;
-use std::mem::size_of;
 use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
-use std::ptr;
-use std::sync::OnceLock;
-use std::time::Duration;
+use std::{io, mem::size_of, ptr, sync::OnceLock, time::Duration};
 
 use fleet_core::win_ipc_acl::{
     OwnerOnlySd, current_user_sid_string, encode_wide_nul, verify_pipe_server_same_user,
@@ -33,11 +29,11 @@ fn denied(msg: &'static str) -> io::Error {
 /// Deterministic Windows named-pipe path: `\\.\pipe\fleetd-<16-hex-sha256(sid || 0 || home)>`.
 pub(crate) fn pipe_path_for_home(home: &Path) -> PathBuf {
     static SID: OnceLock<Option<String>> = OnceLock::new();
-    let s = SID.get_or_init(|| current_user_sid_string().ok());
-    let (sid, resolved) = (
-        s.as_deref().unwrap_or("unknown"),
-        canonicalize_best_effort(home),
-    );
+    let sid = SID
+        .get_or_init(|| current_user_sid_string().ok())
+        .as_deref()
+        .unwrap_or("unknown");
+    let resolved = canonicalize_best_effort(home);
     let text = resolved.to_string_lossy();
     let norm = match text.strip_prefix(r"\\?\UNC\") {
         Some(rest) => format!(r"\\{rest}"),
@@ -116,17 +112,16 @@ pub(super) fn pipe_client_pid(pipe: &NamedPipeServer) -> io::Result<u32> {
 /// Verifies `peer_pid` runs under the current user's SID and checks `agents_job` membership.
 pub(super) fn verify_peer_and_job(
     peer_pid: u32,
-    agents_job: Option<&OwnedHandle>,
+    job: Option<&OwnedHandle>,
 ) -> io::Result<(bool, OwnedHandle)> {
     let ph = verify_process_same_user_access(peer_pid, 0x0010_1000)?;
-    let Some(job) = agents_job else {
+    let Some(job) = job else {
         return Ok((false, ph));
     };
     let (mut in_job, p, j) = (0i32, ph.as_raw_handle().cast(), job.as_raw_handle().cast());
     // SAFETY: Both handles are valid kernel handles and `in_job` is writable.
-    let ok = unsafe { IsProcessInJob(p, j, &raw mut in_job) };
-    (ok != 0)
-        .then_some((in_job != 0, ph))
+    let ok = unsafe { IsProcessInJob(p, j, &raw mut in_job) } != 0;
+    ok.then_some((in_job != 0, ph))
         .ok_or_else(io::Error::last_os_error)
 }
 /// Returns PIDs attached to the current console (`Some(vec![])` only when verified headless).
@@ -181,10 +176,8 @@ pub(super) fn probe_pipe_is_live(path: &Path) -> io::Result<bool> {
 }
 /// Atomically replaces `dst` with `src` using `MoveFileExW` with bounded retry.
 pub(super) fn atomic_replace_file(src: &Path, dst: &Path) -> io::Result<()> {
-    let (sw, dw) = (
-        encode_wide_nul(src.as_os_str())?,
-        encode_wide_nul(dst.as_os_str())?,
-    );
+    let enc = |p: &Path| encode_wide_nul(p.as_os_str());
+    let (sw, dw) = (enc(src)?, enc(dst)?);
     for attempt in 0..10 {
         // SAFETY: Both path buffers are valid NUL-terminated UTF-16 (`REPLACE_EXISTING | WRITE_THROUGH` = 9).
         if unsafe { MoveFileExW(sw.as_ptr(), dw.as_ptr(), 9) } != 0 {
@@ -226,10 +219,8 @@ mod tests {
         let mut listener = WinPipeListener::bind(pipe.clone()).unwrap();
         assert!(probe_pipe_is_live(&pipe).unwrap());
         let _ = listener.accept().await;
-        assert_eq!(
-            WinPipeListener::bind(pipe.clone()).unwrap_err().kind(),
-            K::PermissionDenied
-        );
+        let dup = WinPipeListener::bind(pipe.clone()).unwrap_err();
+        assert_eq!(dup.kind(), K::PermissionDenied);
         let busy = ClientOptions::new().open(&pipe).unwrap();
         assert_eq!(probe_pipe_is_live(&pipe).unwrap_err().kind(), K::WouldBlock);
         let pp = pipe.clone();
@@ -240,11 +231,12 @@ mod tests {
         assert!(probe.await.unwrap().unwrap());
         let _ = listener.accept().await;
         let mut o = OpenOptions::new();
-        o.create(true).read(true).write(true).truncate(true);
-        let dummy = o
-            .custom_flags(0x4000_0000)
-            .open(dir.path().join("x"))
-            .unwrap();
+        o.create(true)
+            .read(true)
+            .write(true)
+            .truncate(true)
+            .custom_flags(0x4000_0000);
+        let dummy = o.open(dir.path().join("x")).unwrap();
         // SAFETY: Valid overlapped handle used solely to trigger a deterministic connect error.
         let brk = unsafe { NamedPipeServer::from_raw_handle(dummy.into_raw_handle()) }.unwrap();
         let keep = listener.2.replace(brk);

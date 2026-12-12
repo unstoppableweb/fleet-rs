@@ -490,7 +490,12 @@ fn classify_with_walk(
     if sessions.shared_unknown || prev.iter().any(|&(p, s)| s == 0 || has_gen(p, s)) {
         return P::Uncertain;
     }
-    if matches!(walked.stop, fleet_proc::ParentChainStop::Root) {
+    let detached_clean = matches!(sessions.daemon, DaemonSession::Leads(_))
+        && !sessions.shared_unknown
+        && prev.is_empty();
+    let ok_stop = matches!(walked.stop, fleet_proc::ParentChainStop::Root)
+        || (detached_clean && matches!(walked.stop, fleet_proc::ParentChainStop::ParentGone));
+    if ok_stop {
         if_alive(P::Outside)
     } else {
         P::Uncertain
@@ -925,8 +930,13 @@ mod win_tests {
         assert_eq!(c0(Some(me)), P::InProcess);
         assert_eq!((c0(None), c0(Some(0))), (P::Uncertain, P::Uncertain));
 
-        let (mp, ch) = (100u32, [(200, 22), (300, 33), (400, 44)]);
-        let (ld, uk, sh) = (D::Leads(mp), D::Unknown, D::Shares(300));
+        let (mp, ch, ld, uk, sh) = (
+            100u32,
+            [(200, 22), (300, 33), (400, 44)],
+            D::Leads(100),
+            D::Unknown,
+            D::Shares(300),
+        );
         let run_st = |d, a, c: Option<&[u32]>| {
             let ls = |p| (p == 500).then_some(55);
             resolve_windows_startup(mp, d, a, c, || Some((11, ch.to_vec())), ls)
@@ -946,12 +956,16 @@ mod win_tests {
             assert_eq!(run_st(det_f, ag, con).0, want);
         }
         let multi = run_st(false, false, Some(&[mp, 300, 500]));
-        assert_eq!(multi.0, sh);
-        assert_eq!(multi.2, [(300, 33), (500, 55)]);
+        assert_eq!(
+            (multi.0, multi.2.as_slice()),
+            (sh, &[(300, 33), (500, 55)][..])
+        );
         let bad_con = run_st(false, false, Some(&[mp, 300, 999]));
         assert_eq!((bad_con.0, bad_con.3), (uk, true));
-        let nw = resolve_windows_startup(mp, false, false, Some(&[mp, 300]), || None, |_| None);
-        assert_eq!(nw.0, uk);
+        assert_eq!(
+            resolve_windows_startup(mp, false, false, Some(&[mp, 300]), || None, |_| None).0,
+            uk
+        );
 
         let job = fleet_proc::create_agents_job().unwrap();
         let sup = Supervisor::with_outer_job(SupervisorConfig::default(), Arc::clone(&job));
@@ -966,12 +980,9 @@ mod win_tests {
         let (in_job, ph) = jh.await.unwrap().unwrap();
         assert!(in_job);
         let tmp = tempfile::tempdir().unwrap();
-        let (wk, ls) = (
-            || Some((ost, vec![(me, me_st)])),
-            |p| (p == cpid).then_some(cst),
-        );
-        let cp = &[other, me, cpid][..];
-        let st_run = resolve_windows_startup(other, false, false, Some(cp), wk, ls);
+        let wk = || Some((ost, vec![(me, me_st)]));
+        let ls = |p| (p == cpid).then_some(cst);
+        let st_run = resolve_windows_startup(other, false, false, Some(&[other, me, cpid]), wk, ls);
         let persisted = sessions_at_start(tmp.path(), st_run).unwrap();
         assert_eq!(persisted.shared_console_members, [(me, me_st), (cpid, cst)]);
         let rec = std::fs::read_to_string(tmp.path().join(super::SHARED_SESSION_FILE)).unwrap();
@@ -994,28 +1005,37 @@ mod win_tests {
             pid: cpid,
             start_time: cst,
         });
-        assert_eq!(live(me, in_job, &det), P::Agent { root });
-        assert_eq!(live(other, true, &olead), P::Agent { root: None });
+        assert_eq!(
+            (live(me, in_job, &det), live(other, true, &olead)),
+            (P::Agent { root }, P::Agent { root: None })
+        );
         assert_eq!(live(other, false, &mshar), P::SharedSession);
-        assert_eq!(live(other, false, &pme), P::Uncertain);
-        assert_eq!(live(other, false, &punk), P::Uncertain);
+        assert_eq!(
+            (live(other, false, &pme), live(other, false, &punk)),
+            (P::Uncertain, P::Uncertain)
+        );
         let walk = |m, stop, chain, s: &Sessions, ic, so: fn(u32) -> Option<u64>| {
             let pc = ParentChain { chain, stop };
             classify_with_walk((cpid, cst), (m, false, ic), &pc, s, || true, so)
         };
-        let (ok_r, st, ch_m) = (S::Root, process_start_time, || vec![(me, me_st)]);
+        let (ok_r, pg, st, ch_m) = (S::Root, S::ParentGone, process_start_time, || {
+            vec![(me, me_st)]
+        });
         let (nf, tr) = (Some(false), Some(true));
         assert_eq!(walk(other, ok_r, ch_m(), &olead, nf, st), P::Outside);
+        assert_eq!(walk(other, pg, ch_m(), &olead, nf, st), P::Outside);
         assert_eq!(walk(other, ok_r, ch_m(), &stale, nf, st), P::Outside);
-        let w5 = walk(other, ok_r, vec![(500, 55)], &oshar, nf, st);
-        assert_eq!(w5, P::SharedSession);
+        assert_eq!(
+            walk(other, ok_r, vec![(500, 55)], &oshar, nf, st),
+            P::SharedSession
+        );
         assert_eq!(walk(other, ok_r, ch_m(), &oshar, tr, st), P::SharedSession);
         assert_eq!(walk(other, ok_r, ch_m(), &oshar, None, st), P::Uncertain);
         let bad = vec![(999, 50), (me, me_st)];
         assert_eq!(walk(me, ok_r, bad, &det, nf, |_| Some(99)), P::Uncertain);
         for (m, stp, s) in [
-            (other, S::ParentGone, &olead),
-            (other, S::ParentGone, &oshar),
+            (other, pg, &oshar),
+            (other, pg, &stale),
             (other, S::Incomplete, &olead),
             (other, S::Incomplete, &oshar),
             (other, S::AccessDenied, &olead),
@@ -1024,7 +1044,8 @@ mod win_tests {
             assert_eq!(walk(m, stp, ch_m(), s, nf, st), P::Uncertain);
         }
         child.kill_tree().unwrap();
-        let wt = tokio::time::timeout(Duration::from_secs(5), child.wait());
-        let _ = wt.await.unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(5), child.wait())
+            .await
+            .unwrap();
     }
 }

@@ -243,7 +243,7 @@ pub fn new_token() -> String {
     out
 }
 
-/// Writes `bytes` to `path` atomically with mode 0600 on Unix (a secret such as
+/// Writes `bytes` to `path` atomically with mode 0600 (a secret such as
 /// `run/mcp.token`).
 ///
 /// # Errors
@@ -258,7 +258,7 @@ pub fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
 ///
 /// # Errors
 ///
-/// Always returns [`ServerError::Unsupported`] on unsupported platforms.
+/// Always returns [`ServerError::Unsupported`] on non-Unix platforms.
 #[cfg(not(any(unix, windows)))]
 pub fn write_private_file(_path: &Path, _bytes: &[u8]) -> Result<()> {
     Err(ServerError::Unsupported)
@@ -296,7 +296,7 @@ pub(crate) struct Shared {
     pub(crate) compaction_observers: Arc<tokio::sync::Semaphore>,
     pub(crate) metrics: Arc<Metrics>,
     pub(crate) next_conn: AtomicU64,
-    /// The session/shared-ancestor context for caller classification (fixed for
+    /// The Unix session the daemon is in, for the caller check (fixed for
     /// the process's life).
     pub(crate) sessions: peer::Sessions,
 }
@@ -384,7 +384,7 @@ impl InstanceLock {
     #[expect(
         clippy::unused_async,
         clippy::unused_async_trait_impl,
-        reason = "matches the async signature while locking is unimplemented"
+        reason = "matches the Unix async signature while non-Unix locking is unimplemented"
     )]
     pub async fn acquire(_paths: &crate::config::Paths) -> Result<Self> {
         Err(ServerError::Unsupported)
@@ -393,13 +393,13 @@ impl InstanceLock {
 
 #[cfg(any(unix, windows))]
 impl InstanceLock {
-    /// Creates the run directory (mode 0700 on Unix), takes the lock, and
-    /// verifies that nothing live is listening on the socket or named pipe.
+    /// Creates the run directory (mode 0700), takes the lock, and verifies
+    /// that nothing live is listening on the socket.
     ///
     /// # Errors
     ///
     /// [`ServerError::AlreadyRunning`] when another daemon holds the lock or
-    /// answers on the socket or named pipe.
+    /// answers on the socket.
     pub async fn acquire(paths: &crate::config::Paths) -> Result<Self> {
         files::ensure_run_dir(&paths.run_dir)?;
         let file = files::acquire_lock(&paths.run_dir, &paths.socket).await?;
@@ -415,30 +415,26 @@ impl InstanceLock {
         }
         let starting = paths.run_dir.join("starting.json");
         let status = format!("{{\"pid\":{},\"state\":\"starting\"}}", std::process::id());
-        let publish = move || {
-            let starting = match files::write_atomic(&starting, status.as_bytes(), 0o600) {
-                Ok(()) => Some(starting),
-                Err(error) => {
-                    tracing::warn!(%error, "could not publish advisory startup status");
-                    None
-                }
-            };
-            Self {
-                _file: file,
-                starting,
+        #[cfg(unix)]
+        let res = files::write_atomic(&starting, status.as_bytes(), 0o600);
+        #[cfg(windows)]
+        let res = {
+            let p = starting.clone();
+            tokio::task::spawn_blocking(move || files::write_atomic(&p, status.as_bytes(), 0o600))
+                .await
+                .map_err(|e| ServerError::io("write file", &starting, std::io::Error::other(e)))?
+        };
+        let starting = match res {
+            Ok(()) => Some(starting),
+            Err(error) => {
+                tracing::warn!(%error, "could not publish advisory startup status");
+                None
             }
         };
-        #[cfg(unix)]
-        {
-            Ok(publish())
-        }
-        #[cfg(windows)]
-        {
-            let run_dir = paths.run_dir.clone();
-            tokio::task::spawn_blocking(publish)
-                .await
-                .map_err(|e| ServerError::io("write file", &run_dir, std::io::Error::other(e)))
-        }
+        Ok(Self {
+            _file: file,
+            starting,
+        })
     }
 }
 
@@ -469,7 +465,7 @@ impl Drop for InstanceLock {
 #[derive(Debug)]
 pub struct Server {
     #[cfg(any(unix, windows))]
-    inner: BoundServer,
+    inner: UnixServer,
     #[cfg(not(any(unix, windows)))]
     _unsupported: (),
 }
@@ -481,7 +477,7 @@ type Listener = win_pipe::WinPipeListener;
 
 #[cfg(any(unix, windows))]
 #[derive(Debug)]
-struct BoundServer {
+struct UnixServer {
     shared: Arc<Shared>,
     listener: Listener,
     /// Removes the socket (Unix) and discovery files and releases the lock on drop.
@@ -576,7 +572,7 @@ impl Server {
         #[cfg(windows)]
         let listener = win_pipe::WinPipeListener::bind(paths.socket.clone())
             .map_err(|e| ServerError::io("bind named pipe", &paths.socket, e))?;
-        // From here on the guard removes the runtime files if anything below fails.
+        // From here on the guard removes the socket if anything below fails.
         let files = FilesGuard {
             socket: paths.socket.clone(),
             discovery: paths.discovery.clone(),
@@ -633,9 +629,9 @@ impl Server {
         if !matches!(sessions.daemon, peer::DaemonSession::Leads(_)) {
             tracing::warn!(
                 session = ?sessions.daemon,
-                "fleetd shares its caller's terminal session (started in foreground or \
-                 inside an agent session?): processes sharing its session that are not \
-                 its descendants are treated as unverified callers"
+                "fleetd does not lead its own Unix session (started as a shell job?): \
+                 processes sharing its session that are not its descendants are treated \
+                 as unverified callers"
             );
         }
         let compaction_observers = Arc::new(tokio::sync::Semaphore::new(opts.max_requests));
@@ -653,7 +649,7 @@ impl Server {
             sessions,
         });
         Ok(Self {
-            inner: BoundServer {
+            inner: UnixServer {
                 shared,
                 listener,
                 files,
@@ -661,7 +657,7 @@ impl Server {
         })
     }
 
-    /// The socket or named pipe this server listens on.
+    /// The socket this server listens on.
     #[must_use]
     pub fn socket_path(&self) -> &Path {
         &self.inner.files.socket
@@ -689,7 +685,7 @@ impl Server {
         self,
         pre_shutdown: impl std::future::Future<Output = ()> + Send,
     ) -> Result<()> {
-        let BoundServer {
+        let UnixServer {
             shared,
             mut listener,
             files,
@@ -785,7 +781,7 @@ impl Server {
             requests = shared.metrics.requests.load(Ordering::Relaxed),
             "server stopped"
         );
-        drop(files); // removes runtime files and releases the lock
+        drop(files); // removes the socket and discovery file, releases the lock
         Ok(())
     }
 }

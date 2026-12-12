@@ -52,7 +52,7 @@ impl Ctx {
             tokio::select! {
                 result = &mut connect => return result.context("could not reach or start the fleet daemon"),
                 _ = progress.tick(), if !shown => {
-                    let message = if self.paths.starting_pid().is_some() {
+                    let message = if self.starting_pid_async().await.is_some() {
                         "fleetd is starting (opening/migrating the database)…"
                     } else {
                         "fleetd is starting…"
@@ -64,13 +64,52 @@ impl Ctx {
         }
     }
 
+    /// Reads the startup marker without blocking the async runtime on Windows.
+    #[cfg_attr(
+        not(windows),
+        expect(clippy::unused_async, reason = "Windows offloads via spawn_blocking")
+    )]
+    pub(crate) async fn starting_pid_async(&self) -> Option<u32> {
+        #[cfg(windows)]
+        {
+            let p = self.paths.clone();
+            tokio::task::spawn_blocking(move || p.starting_pid())
+                .await
+                .ok()
+                .flatten()
+        }
+        #[cfg(not(windows))]
+        {
+            self.paths.starting_pid()
+        }
+    }
+
     /// Connects to a running daemon; `None` when there is none (never
     /// starts one).
     pub(crate) async fn running_client(&self) -> Result<Option<Client>> {
-        match Client::connect_with(&self.paths, &Self::options()).await {
-            Ok(client) => Ok(Some(client)),
-            Err(ClientError::NotRunning(_)) => Ok(None),
-            Err(error) => Err(error).context("could not connect to the fleet daemon"),
+        #[cfg(windows)]
+        let (dl, mut delay) = (
+            tokio::time::Instant::now() + std::time::Duration::from_secs(3),
+            std::time::Duration::from_millis(10),
+        );
+        #[cfg_attr(
+            not(windows),
+            expect(clippy::never_loop, reason = "Windows retries stale discovery")
+        )]
+        loop {
+            match Client::connect_with(&self.paths, &Self::options()).await {
+                Ok(client) => return Ok(Some(client)),
+                Err(ClientError::NotRunning(_)) => return Ok(None),
+                #[cfg(windows)]
+                Err(ClientError::Io { source, .. })
+                    if source.kind() == std::io::ErrorKind::ConnectionAborted
+                        && tokio::time::Instant::now() < dl =>
+                {
+                    tokio::time::sleep(delay).await;
+                    delay = (delay * 2).min(std::time::Duration::from_millis(100));
+                }
+                Err(error) => return Err(error).context("could not connect to the fleet daemon"),
+            }
         }
     }
 }

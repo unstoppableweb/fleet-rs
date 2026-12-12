@@ -3068,13 +3068,16 @@ that harness is gone or at its usage limit and costs no model call.
     `SO_PEERCRED` on Unix; `GetNamedPipeClientProcessId` with a pinned peer
     handle on Windows, where `agents_job` Job Object membership establishes
     `Agent` and a complete handle-pinned `NtQueryInformationProcess` ancestry
-    walk to a kernel root establishes `Outside`, while `ParentGone`,
-    `ERROR_ACCESS_DENIED` hops, reversed-clock or reused parents, incomplete
-    walks, and indeterminate or agent-started daemon sessions fail closed to
-    `Uncertain`; Windows clients verify the server's `TokenUser` SID,
-    discovery PID, and `Welcome.daemon.pid`, matching Unix same-UID parity
-    while wire-protocol mutual proof in `Welcome` remains a tracked
-    follow-up), `server::peer::classify` decides:
+    walk to a kernel root — or `ParentGone` only when the daemon is detached
+    (`Leads`) with no current or prior shared console (`shared-session` empty)
+    and no wall-clock reliance — establishes `Outside`, while `ParentGone`
+    under any current or prior shared console, `ERROR_ACCESS_DENIED` hops,
+    reversed-clock or reused parents, incomplete walks, and indeterminate or
+    agent-started daemon sessions fail closed to `Uncertain`; Windows clients
+    verify the server's `TokenUser` SID, discovery PID, and
+    `Welcome.daemon.pid`, matching Unix same-UID parity while wire-protocol
+    mutual proof in `Welcome` remains a tracked follow-up),
+    `server::peer::classify` decides:
     - **InProcess:** the daemon itself. Tests are the person; the external
       HTTP MCP bridge is `Unverified`.
 

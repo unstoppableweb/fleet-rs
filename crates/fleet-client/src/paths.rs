@@ -1,8 +1,7 @@
 //! The daemon's on-disk presence: where the socket, token and discovery file
 //! live under a data root.
 //!
-//! This mirrors the layout `fleet-daemon` publishes (`run/fleetd.sock` on Unix
-//! or a per-user Windows named pipe published in `run/daemon.json`,
+//! This mirrors the layout `fleet-daemon` publishes (`run/fleetd.sock`,
 //! `run/token`, `run/daemon.json`); it is duplicated here so that thin
 //! clients (CLI, GUI, MCP bridge) do not link the whole daemon. The
 //! integration tests connect to a real `fleetd`, which fails if the two ever
@@ -30,9 +29,7 @@ pub struct Paths {
     pub home: PathBuf,
     /// Runtime directory (mode 0700).
     pub run_dir: PathBuf,
-    /// Unix socket the daemon listens on; on Windows this is a fallback
-    /// display path while live connections read the per-user named-pipe path
-    /// from `daemon.json` (`Discovery::socket`).
+    /// Unix socket the daemon listens on.
     pub socket: PathBuf,
     /// Discovery descriptor (`daemon.json`).
     pub discovery: PathBuf,

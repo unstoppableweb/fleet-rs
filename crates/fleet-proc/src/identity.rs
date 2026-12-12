@@ -757,18 +757,17 @@ mod imp {
         }
     }
 
-    pub(super) fn handle_is_alive(handle: BorrowedHandle<'_>) -> bool {
-        let raw = handle.as_raw_handle().cast();
-        // SAFETY: `handle` is a valid process handle (`WaitForSingleObject` fails gracefully without `SYNCHRONIZE`).
-        match unsafe { WaitForSingleObject(raw, 0) } {
-            WAIT_TIMEOUT => return true,
-            WAIT_OBJECT_0 => return false,
-            _ => {}
+    fn wait_alive(h: BorrowedHandle<'_>) -> Option<bool> {
+        // SAFETY: `h` is a valid process handle opened with `SYNCHRONIZE`.
+        match unsafe { WaitForSingleObject(h.as_raw_handle().cast(), 0) } {
+            WAIT_TIMEOUT => Some(true),
+            WAIT_OBJECT_0 => Some(false),
+            _ => None,
         }
-        let mut code = 0u32;
-        // SAFETY: `handle` is a valid process handle with query rights and `code` is writable.
-        let ok = unsafe { GetExitCodeProcess(raw, &raw mut code) } != 0;
-        ok && code == u32::from_ne_bytes(STILL_ACTIVE.to_ne_bytes())
+    }
+
+    pub(super) fn handle_is_alive(handle: BorrowedHandle<'_>) -> bool {
+        wait_alive(handle).unwrap_or(false)
     }
 
     pub(super) fn read_handle_info(
@@ -778,13 +777,12 @@ mod imp {
         let start = crate::win_job::process_creation_time(h)
             .ok()
             .filter(|&s| s != 0)?;
-        let (raw, mut code) = (h.as_raw_handle().cast(), 0u32);
-        // SAFETY: `h` is a valid process handle with query rights and `code` is writable.
-        if unsafe { GetExitCodeProcess(raw, &raw mut code) } == 0 {
-            return None;
-        }
-        let alive = code == u32::from_ne_bytes(STILL_ACTIVE.to_ne_bytes());
-        let (mut pbi, mut ret) = (MaybeUninit::<ProcessBasicInformation>::zeroed(), 0u32);
+        let alive = wait_alive(h)?;
+        let (raw, mut pbi, mut ret) = (
+            h.as_raw_handle().cast(),
+            MaybeUninit::<ProcessBasicInformation>::zeroed(),
+            0u32,
+        );
         let len = u32::try_from(size_of::<ProcessBasicInformation>()).ok()?;
         // SAFETY: `raw` is a valid process handle, class 0 is `ProcessBasicInformation`, and `pbi` is writable.
         let st = unsafe {
@@ -807,7 +805,7 @@ mod imp {
 
     pub(super) fn step_parent(ppid: u32, cur_start: u64) -> super::StepResult {
         use super::StepResult::{AccessDenied, Gone, Incomplete, Live};
-        let handle = match open_process(ppid, PROCESS_QUERY_LIMITED_INFORMATION) {
+        let handle = match open_process(ppid, PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE) {
             Ok(h) => h,
             Err(ERROR_INVALID_PARAMETER) => return Gone,
             Err(ERROR_ACCESS_DENIED) => return AccessDenied,
@@ -828,13 +826,13 @@ mod imp {
     }
 
     pub(super) fn live_start_time(pid: u32) -> Option<u64> {
-        let h = open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION).ok()?;
+        let h = open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE).ok()?;
         let (start, _, alive) = read_handle_info(pid, h.as_handle())?;
         alive.then_some(start)
     }
 
     pub(super) fn parent_pid(pid: u32) -> Option<u32> {
-        let h = open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION).ok()?;
+        let h = open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE).ok()?;
         let (_, w) = super::walk_parent_chain_from_handle(pid, h.as_handle(), 1)?;
         w.chain.first().map(|&(p, _)| p)
     }
@@ -1168,7 +1166,7 @@ mod tests {
         if std::env::var(PHASE).as_deref() == Ok("wait-eof") {
             let mut buf = Vec::new();
             let _ = std::io::Read::read_to_end(&mut std::io::stdin(), &mut buf);
-            return;
+            std::process::exit(259);
         }
 
         let me = std::process::id();
@@ -1208,6 +1206,7 @@ mod tests {
         assert_eq!(process_is_zombie(pid), Some(true));
         assert_eq!(process_exists(pid), Some(false));
         assert!(!handle_is_alive(child.as_handle()));
+        assert_eq!(live_process_start_time(pid), None);
         assert!(walk_parent_chain_from_handle(pid, child.as_handle(), 8).is_none());
 
         // Closing the child handle via `wait` + `drop` finishes cleanup; the

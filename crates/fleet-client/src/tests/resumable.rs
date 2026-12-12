@@ -31,8 +31,8 @@ type Stream = NamedPipeServer;
 
 #[cfg(windows)]
 fn mk_pipe(p: &std::path::Path, first: bool) -> NamedPipeServer {
-    let mut o = ServerOptions::new();
-    o.first_pipe_instance(first)
+    ServerOptions::new()
+        .first_pipe_instance(first)
         .reject_remote_clients(true)
         .create(p)
         .unwrap()
@@ -90,31 +90,28 @@ impl FakeDaemon {
     }
 
     async fn accept(&self) -> Fake<Stream> {
-        #[cfg(windows)]
-        let script = Script {
-            daemon_pid: Some(std::process::id()),
-            ..Script::default()
-        };
-        #[cfg(not(windows))]
-        let script = Script::default();
-        self.accept_with(&script).await
+        let mut s = Script::default();
+        if cfg!(windows) {
+            s.daemon_pid = Some(std::process::id());
+        }
+        self.accept_with(&s).await
     }
 
     async fn accept_with(&self, script: &Script) -> Fake<Stream> {
+        let wait = Duration::from_secs(5);
         #[cfg(unix)]
-        let stream = {
-            let (stream, _) = tokio::time::timeout(Duration::from_secs(5), self.listener.accept())
-                .await
-                .expect("timed out waiting for the client to connect")
-                .unwrap();
-            stream
-        };
+        let stream = tokio::time::timeout(wait, self.listener.accept())
+            .await
+            .expect("client connect timeout")
+            .unwrap()
+            .0;
         #[cfg(windows)]
         let stream = {
             let mut g = self.pipe.1.lock().await;
             let server = g.take().unwrap_or_else(|| mk_pipe(&self.pipe.0, false));
-            let t = tokio::time::timeout(Duration::from_secs(5), server.connect()).await;
-            t.expect("timed out waiting for the client to connect")
+            tokio::time::timeout(wait, server.connect())
+                .await
+                .expect("connect timeout")
                 .unwrap();
             *g = Some(mk_pipe(&self.pipe.0, false));
             server
@@ -382,8 +379,10 @@ async fn connector_rejects_remote_unc_pipe_paths() {
     let conn = daemon.connector();
     let (client, _fake) = tokio::join!(conn.connect_or_spawn(&opts), async {
         let stale = daemon.pipe.1.lock().await.take().unwrap();
-        let t = tokio::time::timeout(Duration::from_secs(3), stale.connect()).await;
-        t.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(3), stale.connect())
+            .await
+            .unwrap()
+            .unwrap();
         *daemon.pipe.1.lock().await = Some(mk_pipe(&daemon.pipe.0, false));
         drop(stale);
         write_disc(real_pid, daemon.pipe.0.clone());
@@ -395,5 +394,11 @@ async fn connector_rejects_remote_unc_pipe_paths() {
         ..Script::default()
     };
     let (res, _fake) = tokio::join!(conn.connect(), daemon.accept_with(&bad));
-    assert!(matches!(res, Err(ClientError::Protocol(_))));
+    assert!(matches!(res, Err(ClientError::ServerIdentity(_))));
+    let sub_f = ResumableSubscription::connect(&conn, SubscriptionFilter::default(), None, quick());
+    let (sub, _f2) = tokio::join!(
+        tokio::time::timeout(Duration::from_secs(2), sub_f),
+        daemon.accept_with(&bad)
+    );
+    assert!(matches!(sub.unwrap(), Err(ClientError::ServerIdentity(_))));
 }

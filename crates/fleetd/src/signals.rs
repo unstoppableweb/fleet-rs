@@ -84,7 +84,7 @@ async fn next(term: &mut Signal, int: &mut Signal, hup: &mut Signal) -> &'static
     }
 }
 
-/// Terminates every supervised process group / Job Object; returns how many.
+/// SIGKILLs every supervised process group; returns how many.
 #[cfg(any(unix, windows))]
 fn emergency_stop(supervisor: &Supervisor) -> usize {
     supervisor.kill_all_now()

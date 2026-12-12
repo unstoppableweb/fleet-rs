@@ -172,12 +172,12 @@ pub(super) fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), S
 #[cfg(windows)]
 pub(super) fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), ServerError> {
     static SEQ: AtomicU64 = AtomicU64::new(1);
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(format!(
-        ".{}.{}.tmp",
+    let (mut tmp, p, n) = (
+        path.as_os_str().to_owned(),
         std::process::id(),
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
+        SEQ.fetch_add(1, Ordering::Relaxed),
+    );
+    tmp.push(format!(".{p}.{n}.tmp"));
     let tmp = PathBuf::from(tmp);
     let _ = fs::remove_file(&tmp);
     #[expect(clippy::verbose_bit_mask, reason = "octal permission mask is clearer")]

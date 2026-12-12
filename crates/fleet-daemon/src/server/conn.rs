@@ -116,21 +116,18 @@ async fn serve_inner(shared: Arc<Shared>, stream: Stream, id: u64, _guard: ConnG
             tracing::warn!("named-pipe peer pid unavailable; rejecting");
             return;
         };
-        let (job, sess) = (
-            shared.kernel.deps.supervisor.outer_job().cloned(),
-            shared.sessions.clone(),
-        );
+        let job = shared.kernel.deps.supervisor.outer_job().cloned();
+        let sess = shared.sessions.clone();
         let verified = tokio::task::spawn_blocking(move || {
             use std::os::windows::io::AsHandle as _;
             let (j, h) = super::win_pipe::verify_peer_and_job(peer_pid, job.as_deref())?;
-            let c = super::peer::classify_windows_blocking(
+            Ok::<_, std::io::Error>(super::peer::classify_windows_blocking(
                 Some(peer_pid),
                 Some(h.as_handle()),
                 me,
                 j,
                 &sess,
-            );
-            Ok::<_, std::io::Error>(c)
+            ))
         })
         .await;
         match verified {

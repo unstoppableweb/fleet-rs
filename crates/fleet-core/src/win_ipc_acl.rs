@@ -3,13 +3,11 @@
 
 use std::ffi::{OsStr, c_void};
 use std::fs::{File, Metadata, OpenOptions};
-use std::io;
 use std::mem::{MaybeUninit, offset_of, size_of};
 use std::os::windows::ffi::OsStrExt as _;
 use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::os::windows::io::{AsRawHandle as _, BorrowedHandle, FromRawHandle as _, OwnedHandle};
-use std::path::Path;
-use std::ptr;
+use std::{io, path::Path, ptr};
 
 type Raw = *mut c_void;
 type M = *mut Raw;
@@ -50,6 +48,9 @@ fn os_err(c: u32) -> io::Error {
 fn denied(msg: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, msg)
 }
+fn nz(ok: bool) -> io::Result<()> {
+    ok.then_some(()).ok_or_else(io::Error::last_os_error)
+}
 #[derive(Debug)]
 struct LocalMem(Raw);
 impl Drop for LocalMem {
@@ -82,25 +83,19 @@ unsafe fn decode_wide_nul(p: P16) -> String {
 fn token_user_sid(proc_h: Raw) -> io::Result<(Box<[usize; 32]>, Raw)> {
     let (mut raw, mut buf, mut got) = (ptr::null_mut(), Box::new([0usize; 32]), 0u32);
     // SAFETY: `proc_h` is a valid process handle (`TOKEN_QUERY` = 0x0008).
-    if unsafe { OpenProcessToken(proc_h, 0x0008, &raw mut raw) } == 0 || raw.is_null() {
-        return Err(io::Error::last_os_error());
-    }
+    nz(unsafe { OpenProcessToken(proc_h, 0x0008, &raw mut raw) } != 0 && !raw.is_null())?;
     // SAFETY: `OpenProcessToken` succeeded and returned an owned handle.
     let tok = unsafe { OwnedHandle::from_raw_handle(raw) };
     let cap = u32::try_from(size_of::<[usize; 32]>()).unwrap_or(0);
     let (th, bp) = (tok.as_raw_handle(), buf.as_mut_ptr().cast());
     // SAFETY: `buf` is heap-allocated and word-aligned for `TOKEN_USER` (class 1).
-    if unsafe { GetTokenInformation(th, 1, bp, cap, &raw mut got) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
+    nz(unsafe { GetTokenInformation(th, 1, bp, cap, &raw mut got) } != 0)?;
     // SAFETY: `buf` holds `TOKEN_USER` whose first word is `User.Sid`.
     let sid = unsafe { *buf.as_ptr().cast::<Raw>() };
     let min = size_of::<Raw>() + size_of::<u32>();
-    if usize::try_from(got).unwrap_or(0) >= min && !sid.is_null() {
-        Ok((buf, sid))
-    } else {
-        Err(io::Error::other("invalid TOKEN_USER"))
-    }
+    let ok = usize::try_from(got).unwrap_or(0) >= min && !sid.is_null();
+    ok.then_some((buf, sid))
+        .ok_or_else(|| io::Error::other("bad TOKEN_USER"))
 }
 fn current_user_sid() -> io::Result<(Box<[usize; 32]>, Raw)> {
     // SAFETY: `GetCurrentProcess` returns the pseudo-handle for this process.
@@ -110,9 +105,7 @@ fn current_user_sid() -> io::Result<(Box<[usize; 32]>, Raw)> {
 pub fn current_user_sid_string() -> io::Result<String> {
     let ((_b, sid), mut po) = (current_user_sid()?, ptr::null_mut::<u16>());
     // SAFETY: `sid` is valid inside `_b`; Windows allocates `po` via `LocalAlloc`.
-    if unsafe { ConvertSidToStringSidW(sid, &raw mut po) } == 0 || po.is_null() {
-        return Err(io::Error::last_os_error());
-    }
+    nz(unsafe { ConvertSidToStringSidW(sid, &raw mut po) } != 0 && !po.is_null())?;
     let _g = LocalMem(po.cast());
     // SAFETY: `ConvertSidToStringSidW` returns a NUL-terminated UTF-16 string.
     Ok(unsafe { decode_wide_nul(po) })
@@ -125,9 +118,7 @@ pub fn verify_process_same_user_access(pid: u32, access: u32) -> io::Result<Owne
     let (_ob, own) = current_user_sid()?;
     // SAFETY: `OpenProcess` returns null or an owned handle (`QUERY_LIMITED` = 0x1000).
     let raw = unsafe { OpenProcess(access | 0x1000, 0, pid) };
-    if raw.is_null() {
-        return Err(io::Error::last_os_error());
-    }
+    nz(!raw.is_null())?;
     // SAFETY: `OpenProcess` succeeded and returned a non-null owned handle.
     let ph = unsafe { OwnedHandle::from_raw_handle(raw) };
     let (_pb, peer) = token_user_sid(ph.as_raw_handle())?;
@@ -202,22 +193,16 @@ pub fn verify_private_handle(file: &File, expect_dir: bool) -> io::Result<()> {
     let chk = |ok: bool, msg| ok.then_some(()).ok_or_else(|| denied(msg));
     let (mut fi, fh) = (MaybeUninit::<[u32; 13]>::zeroed(), file.as_raw_handle());
     // SAFETY: `fh` is valid; `BY_HANDLE_FILE_INFORMATION` is 52 bytes (`[u32; 13]`).
-    if unsafe { GetFileInformationByHandle(fh, fi.as_mut_ptr()) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: `GetFileInformationByHandle` succeeded; element 0 is `dwFileAttributes`.
-    let attrs = unsafe { fi.assume_init() }[0];
-    chk(
-        (attrs & 0x0400) == 0 && ((attrs & 0x0010) != 0) == expect_dir,
-        "bad type",
-    )?;
+    nz(unsafe { GetFileInformationByHandle(fh, fi.as_mut_ptr()) } != 0)?;
+    // SAFETY: `GetFileInformationByHandle` succeeded (`[0]` = attrs, `[10]` = `nNumberOfLinks`).
+    let f = unsafe { fi.assume_init() };
+    let t_ok = (f[0] & 0x0400) == 0 && ((f[0] & 0x0010) != 0) == expect_dir;
+    chk(t_ok && (expect_dir || f[10] == 1), "bad type or hard link")?;
     let ((_ub, usid), z, mp): (_, Raw, M) = (current_user_sid()?, ptr::null_mut(), ptr::null_mut());
     let (mut ow, mut dc, mut sd) = (z, z, z);
     // SAFETY: `SE_FILE_OBJECT` = 1, `OWNER | DACL` = 0x5; `sd` is freed by `LocalMem`.
     let st = unsafe { GetSecurityInfo(fh, 1, 5, &raw mut ow, mp, &raw mut dc, mp, &raw mut sd) };
-    if st != 0 {
-        return Err(os_err(st));
-    }
+    (st == 0).then_some(()).ok_or_else(|| os_err(st))?;
     let (_guard, mut ctrl, mut rev, mut info) = (LocalMem(sd), 0u16, 0u32, [0u32; 3]);
     // SAFETY: `ow`, `usid`, and `sd` are valid inside `_guard` (`SE_DACL_PROTECTED` = 0x1000).
     let ok = !ow.is_null()
@@ -227,9 +212,7 @@ pub fn verify_private_handle(file: &File, expect_dir: bool) -> io::Result<()> {
         && (ctrl & 0x1000) != 0;
     chk(ok, "non-owner, unprotected, or null DACL")?;
     // SAFETY: `ACL_SIZE_INFORMATION` is 12 bytes (`[u32; 3]`, class 2); element 0 is `AceCount`.
-    if unsafe { GetAclInformation(dc, info.as_mut_ptr().cast(), 12, 2) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
+    nz(unsafe { GetAclInformation(dc, info.as_mut_ptr().cast(), 12, 2) } != 0)?;
     let (mut has_owner, off) = (false, offset_of!(Ace, 4));
     for idx in 0..info[0] {
         let mut ace: Raw = ptr::null_mut();
@@ -241,8 +224,10 @@ pub fn verify_private_handle(file: &File, expect_dir: bool) -> io::Result<()> {
             let b = ace.cast::<u8>();
             (*b, *b.add(1), usize::from(*ace.cast::<u16>().add(1)))
         };
-        let hdr_ok = kind == 0 && sz >= size_of::<Ace>() && sz >= off + 8;
-        chk(hdr_ok, "bad ACE")?;
+        chk(
+            kind == 0 && sz >= size_of::<Ace>() && sz >= off + 8,
+            "bad ACE",
+        )?;
         // SAFETY: `ace` holds `Ace` with an 8-byte SID header; `GetLengthSid` runs only if valid.
         let (mask, sid, sid_ok) = unsafe {
             let aa = &*ace.cast::<Ace>();
@@ -316,11 +301,9 @@ pub fn ensure_private_dir(dir: &Path) -> io::Result<()> {
 }
 fn open_raw(path: &Path, acc: u32, sh: u32, disp: u32, sd_on: bool, rm: bool) -> io::Result<File> {
     let (wide, z) = (encode_wide_nul(path.as_os_str())?, ptr::null_mut());
-    let sd = if sd_on {
-        Some(OwnerOnlySd::for_user_ace("A;;FA")?)
-    } else {
-        None
-    };
+    let sd = sd_on
+        .then(|| OwnerOnlySd::for_user_ace("A;;FA"))
+        .transpose()?;
     let sa_buf = sd.as_ref().map(OwnerOnlySd::sa);
     let sa = sa_buf.as_ref().map_or(ptr::null(), |s| &raw const *s);
     // SAFETY: `wide` is NUL-terminated UTF-16 (`OPEN_REPARSE_POINT | NORMAL` = 0x0020_0080).
@@ -369,52 +352,66 @@ mod tests {
 
     fn create_junction(junc: &Path, target: &Path) -> io::Result<()> {
         std::fs::create_dir(junc)?;
-        let mut opts = OpenOptions::new();
-        let fh = opts.write(true).custom_flags(0x0220_0000).open(junc)?;
+        let fh = OpenOptions::new()
+            .write(true)
+            .custom_flags(0x0220_0000)
+            .open(junc)?;
         let canon = std::fs::canonicalize(target)?;
         let raw = canon.to_string_lossy();
         let tr = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
-        let sub: Vec<u16> = format!(r"\??\{tr}").encode_utf16().collect();
-        let prt: Vec<u16> = tr.encode_utf16().collect();
-        let bl = |v: &[u16]| u16::try_from(v.len() * 2).unwrap_or(0);
-        let (sb, pb) = (bl(&sub), bl(&prt));
+        let (sub, prt): (Vec<u16>, Vec<u16>) = (
+            format!(r"\??\{tr}").encode_utf16().collect(),
+            tr.encode_utf16().collect(),
+        );
+        let (sb, pb) = (
+            u16::try_from(sub.len() * 2).unwrap_or(0),
+            u16::try_from(prt.len() * 2).unwrap_or(0),
+        );
         let mut hdr = vec![0x0003u16, 0xA000, 12 + sb + pb, 0, 0, sb, sb + 2, pb];
         hdr.extend(sub.into_iter().chain([0]).chain(prt).chain([0]));
         let mut buf: Vec<u8> = hdr.into_iter().flat_map(u16::to_le_bytes).collect();
         let (rh, bp, z) = (fh.as_raw_handle(), buf.as_mut_ptr(), ptr::null_mut());
         let (len, mut ret) = (u32::try_from(buf.len()).unwrap_or(0), 0u32);
         // SAFETY: `rh` is an open empty dir handle and `bp` holds `IO_REPARSE_TAG_MOUNT_POINT`.
-        let ok = unsafe { DeviceIoControl(rh, 0x0009_00A4, bp, len, z, 0, &raw mut ret, z) };
-        (ok != 0).then_some(()).ok_or_else(io::Error::last_os_error)
+        nz(unsafe { DeviceIoControl(rh, 0x0009_00A4, bp, len, z, 0, &raw mut ret, z) } != 0)
     }
     #[test]
     fn owner_only_sd_and_private_dir_enforce_strict_owner_dacl() {
-        let sid = current_user_sid_string().unwrap();
-        let sd = OwnerOnlySd::for_user_ace("A;;GA").unwrap();
+        let (sid, sd) = (
+            current_user_sid_string().unwrap(),
+            OwnerOnlySd::for_user_ace("A;;GA").unwrap(),
+        );
         let (mut po, mut len, rsd) = (ptr::null_mut::<u16>(), 0u32, sd.raw_descriptor());
         // SAFETY: `rsd` is valid (`SDDL_REVISION_1` = 1, `OWNER | DACL` = 5).
         let ok = unsafe { sd_to_sddl(rsd, 1, 5, &raw mut po, &raw mut len) };
         assert_ne!(ok, 0);
         let _guard = LocalMem(po.cast());
         // SAFETY: `sd_to_sddl` returns NUL-terminated UTF-16.
-        let sddl = unsafe { decode_wide_nul(po) };
-        assert_eq!(sddl, format!("O:{sid}D:P(A;;GA;;;{sid})"));
+        let got = unsafe { decode_wide_nul(po) };
+        assert_eq!(got, format!("O:{sid}D:P(A;;GA;;;{sid})"));
         let (me, pd) = (std::process::id(), K::PermissionDenied);
         let base = std::env::temp_dir().join(format!("fleet-core-win-acl-{me}"));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
         let nested = base.join("fresh-home").join("run");
-        ensure_private_dir(&nested).unwrap();
-        ensure_private_dir(&nested).unwrap();
+        for _ in 0..2 {
+            ensure_private_dir(&nested).unwrap();
+        }
         let tok = create_private_file_new(&nested.join("token")).unwrap();
         verify_private_handle(&tok, false).unwrap();
         let lk = open_private_file(&nested.join("fleetd.lock"), true).unwrap();
         lk.try_lock().unwrap();
+        let hl = nested.join("token.hl");
+        std::fs::hard_link(nested.join("token"), &hl).unwrap();
         drop((tok, lk));
         let lk_err = |p: &Path, c| open_private_file(p, c).unwrap_err().kind();
         let sp_err = |pid, exp| verify_server_pid_and_sid(pid, exp).unwrap_err().kind();
         let (ab, mp) = (K::ConnectionAborted, |e| map_server_sid_err(&e).kind());
-        assert_eq!(lk_err(&nested.join("no"), false), K::NotFound);
+        assert_eq!(
+            (lk_err(&hl, false), lk_err(&nested.join("no"), false)),
+            (pd, K::NotFound)
+        );
+        std::fs::remove_file(&hl).unwrap();
         assert_eq!(
             (sp_err(0x7fff_fff0, None), sp_err(me, Some(0))),
             (ab, K::InvalidData)
@@ -433,8 +430,9 @@ mod tests {
             let _ = std::fs::remove_dir_all(&rr);
             let rel = rr.join("run");
             assert!(!rel.is_absolute());
-            ensure_private_dir(&rel).unwrap();
-            ensure_private_dir(&rel).unwrap();
+            for _ in 0..2 {
+                ensure_private_dir(&rel).unwrap();
+            }
             let _ = std::fs::remove_dir_all(&rr);
         }
         let deny = |p: &Path| assert_eq!(ensure_private_dir(p).unwrap_err().kind(), pd);

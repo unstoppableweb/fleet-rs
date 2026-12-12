@@ -167,23 +167,17 @@ async fn run(args: Args) -> anyhow::Result<()> {
         );
     }
 
-    #[cfg(not(windows))]
-    let supervisor = Supervisor::with_config(SupervisorConfig {
+    let sup_cfg = SupervisorConfig {
         orphans: Some(orphans.clone()),
         ..SupervisorConfig::default()
-    });
-    #[cfg(windows)]
-    let supervisor = {
-        let agents_job =
-            fleet_proc::create_agents_job().context("create daemon agents Job Object")?;
-        Supervisor::with_outer_job(
-            SupervisorConfig {
-                orphans: Some(orphans.clone()),
-                ..SupervisorConfig::default()
-            },
-            agents_job,
-        )
     };
+    #[cfg(not(windows))]
+    let supervisor = Supervisor::with_config(sup_cfg);
+    #[cfg(windows)]
+    let supervisor = Supervisor::with_outer_job(
+        sup_cfg,
+        fleet_proc::create_agents_job().context("create daemon agents Job Object")?,
+    );
     // Codex app-servers of the previous run may still be exiting (on their
     // stdin EOF; the sweep signals nothing): Codex thread loads wait for
     // them, and for any the sweep could not prove gone.

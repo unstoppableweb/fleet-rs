@@ -588,25 +588,30 @@ mod tests {
             assert!(!bad.run_dir.exists() && !bad.spawn_lock.exists());
             drop(open_stderr(&paths).unwrap());
             truncate_stderr(&paths).unwrap();
-            let chk_pd = |p: &Paths| {
-                assert_eq!(open_stderr(p).unwrap_err().kind(), pd);
-                assert_eq!(truncate_stderr(p).unwrap_err().kind(), pd);
+            let chk = |p: &Paths| {
+                assert_eq!(
+                    (
+                        open_stderr(p).unwrap_err().kind(),
+                        truncate_stderr(p).unwrap_err().kind()
+                    ),
+                    (pd, pd)
+                );
             };
             let (victim, sp) = (dir.path().join("victim.txt"), stderr_path(&paths));
             std::fs::write(&victim, b"keep").unwrap();
             std::fs::remove_file(&sp).unwrap();
             if std::os::windows::fs::symlink_file(&victim, &sp).is_ok() {
-                chk_pd(&paths);
+                chk(&paths);
                 assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
                 std::fs::remove_file(&sp).unwrap();
             }
             std::fs::create_dir(&sp).unwrap();
-            chk_pd(&paths);
+            chk(&paths);
             std::fs::create_dir_all(&bad.run_dir).unwrap();
-            let bad_sp = stderr_path(&bad);
-            std::fs::write(&bad_sp, b"keep").unwrap();
-            chk_pd(&bad);
-            assert_eq!(std::fs::read(&bad_sp).unwrap(), b"keep");
+            let bsp = stderr_path(&bad);
+            std::fs::write(&bsp, b"keep").unwrap();
+            chk(&bad);
+            assert_eq!(std::fs::read(&bsp).unwrap(), b"keep");
         }
     }
 }

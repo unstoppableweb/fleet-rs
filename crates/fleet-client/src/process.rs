@@ -66,10 +66,8 @@ mod win {
         open_proc(pid).ok()
     }
     async fn wait_until(timeout: Duration, mut done: impl FnMut() -> bool) -> Result<()> {
-        let (dl, mut delay) = (
-            tokio::time::Instant::now() + timeout,
-            Duration::from_millis(10),
-        );
+        let dl = tokio::time::Instant::now() + timeout;
+        let mut delay = Duration::from_millis(10);
         while !done() {
             if tokio::time::Instant::now() >= dl {
                 return Err(ClientError::Timeout {
@@ -83,10 +81,9 @@ mod win {
         Ok(())
     }
     pub(crate) async fn wait_for_exit_handle(h: BorrowedHandle<'_>, t: Duration) -> Result<()> {
-        let raw = h.as_raw_handle().cast();
         // SAFETY: `h` is a valid open process handle with `SYNCHRONIZE`.
         wait_until(t, || unsafe {
-            WaitForSingleObject(raw, 0) == WAIT_OBJECT_0
+            WaitForSingleObject(h.as_raw_handle().cast(), 0) == WAIT_OBJECT_0
         })
         .await
     }
@@ -105,12 +102,13 @@ mod win {
         #[tokio::test]
         async fn wait_for_exit_handle_signals_on_exited_child_and_times_out_on_live() {
             use windows_sys::Win32::System::Threading::GetCurrentProcess;
+            fn is_send<T: Send>(v: T) -> T {
+                v
+            }
             // SAFETY: `GetCurrentProcess` pseudo-handle is valid for the process lifetime.
             let cur = unsafe { BorrowedHandle::borrow_raw(GetCurrentProcess().cast()) };
-            let err = wait_for_exit_handle(cur, Duration::from_millis(25))
-                .await
-                .unwrap_err();
-            assert!(matches!(err, ClientError::Timeout { .. }));
+            let f = is_send(wait_for_exit_handle(cur, Duration::from_millis(25)));
+            assert!(matches!(f.await.unwrap_err(), ClientError::Timeout { .. }));
             let mut cmd = Command::new(std::env::current_exe().unwrap());
             cmd.args(["--exact", "nonexistent_noop_test_name"])
                 .creation_flags(0x0800_0000);

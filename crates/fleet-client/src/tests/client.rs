@@ -1419,24 +1419,18 @@ async fn bulk_attach_falls_back_to_one_request_per_path_on_an_older_daemon() {
     let script = Script::default().without_method("attach_worktrees");
     let (client, mut fake) = pair_with(script, ConnectOptions::default()).await;
     let project = fleet_core::ProjectId::new();
-    let already = abs_work("already");
-    let ok = abs_work("ok");
-    let bad = abs_work("bad");
     let call = tokio::spawn({
         let client = client.clone();
-        let already = already.clone();
-        let ok = ok.clone();
-        let bad = bad.clone();
         async move {
             client
                 .attach_worktrees(
                     project,
                     [
-                        already,
-                        ok.clone(),
-                        bad,
+                        abs_work("already"),
+                        abs_work("ok"),
+                        abs_work("bad"),
                         // Named twice: settled once.
-                        ok,
+                        abs_work("ok"),
                     ],
                 )
                 .await
@@ -1453,23 +1447,24 @@ async fn bulk_attach_falls_back_to_one_request_per_path_on_an_older_daemon() {
     assert_eq!(*listed, Some(project));
     fake.respond(
         request.id,
-        ResponseBody::Worktrees(Page::last(vec![attached_entry(&already)])),
+        ResponseBody::Worktrees(Page::last(vec![attached_entry(&abs_work("already"))])),
     )
     .await;
-    for expected in [&already, &ok, &bad] {
+    for expected in ["already", "ok", "bad"] {
+        let ep = abs_work(expected);
         let request = fake.request().await;
         let RequestBody::AttachWorktree { path, .. } = &request.body else {
             panic!("{:?}", request.body)
         };
-        assert_eq!(path, expected);
-        if expected == &bad {
+        assert_eq!(path, &ep);
+        if expected == "bad" {
             fake.fail(
                 request.id,
                 ProtoError::new(ErrorCode::InvalidRequest, "not a worktree"),
             )
             .await;
         } else {
-            fake.respond(request.id, ResponseBody::Worktree(attached_entry(expected)))
+            fake.respond(request.id, ResponseBody::Worktree(attached_entry(&ep)))
                 .await;
         }
     }

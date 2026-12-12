@@ -79,7 +79,7 @@ impl Connector {
         expect(
             clippy::unused_async,
             clippy::unused_async_trait_impl,
-            reason = "matches the async signature while transport is unimplemented"
+            reason = "matches the Unix async signature while non-Unix transport is unimplemented"
         )
     )]
     pub async fn connect(&self) -> Result<Client> {
@@ -181,17 +181,20 @@ pub(crate) fn validate_local_pipe_path(path: &std::path::Path) -> std::io::Resul
         .ok_or_else(|| invalid(r"expected local named pipe path under \\.\pipe\"))
 }
 
+#[cfg(windows)]
+type PipeConn = (
+    tokio::net::windows::named_pipe::NamedPipeClient,
+    u32,
+    std::os::windows::io::OwnedHandle,
+);
+
 /// Connects to a local Windows named pipe with identification `QoS` and server SID/PID verification.
 #[cfg(windows)]
 async fn connect_named_pipe(
     path: &std::path::Path,
     timeout: Duration,
-    expected_pid: Option<u32>,
-) -> Result<(
-    tokio::net::windows::named_pipe::NamedPipeClient,
-    u32,
-    std::os::windows::io::OwnedHandle,
-)> {
+    expected: Option<u32>,
+) -> Result<PipeConn> {
     use std::io::ErrorKind as K;
     use std::os::windows::io::AsHandle as _;
     let io_err = |op, err| ClientError::io(format!("{op} {}", path.display()), err);
@@ -209,16 +212,15 @@ async fn connect_named_pipe(
             Ok(cli) => {
                 let r = fleet_core::win_ipc_acl::verify_pipe_server_same_user(
                     cli.as_handle(),
-                    expected_pid,
+                    expected,
                 );
-                let map = |e: std::io::Error| {
+                let (pid, h) = r.map_err(|e| {
                     if e.kind() == K::PermissionDenied {
                         id_err(e)
                     } else {
                         io_err("verify", e)
                     }
-                };
-                let (pid, h) = r.map_err(map)?;
+                })?;
                 return Ok((cli, pid, h));
             }
             Err(e) if e.raw_os_error() == Some(231) => {
@@ -374,7 +376,7 @@ impl Client {
         if let Some((expected_pid, _)) = &server
             && welcome.daemon.pid != *expected_pid
         {
-            return Err(ClientError::Protocol(format!(
+            return Err(ClientError::ServerIdentity(format!(
                 "welcome daemon pid {} does not match pipe server pid {expected_pid}",
                 welcome.daemon.pid
             )));
