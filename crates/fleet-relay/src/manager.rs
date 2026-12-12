@@ -115,11 +115,14 @@ pub struct ManagerOptions {
     /// being reassembled, messages waiting to be decoded or read, and
     /// requests whose handlers are running. A session that would go over is
     /// closed. Default [`SESSION_MEMORY_BYTES`].
+    /// Only an increase that leaves at most 16 MiB can use the manager's reserve.
     pub session_memory: usize,
     /// The same for a pair session, which a device can open before anyone
-    /// approves it. Default [`PAIR_SESSION_MEMORY_BYTES`].
+    /// approves it. It cannot use the manager's reserve. Default [`PAIR_SESSION_MEMORY_BYTES`].
     pub pair_session_memory: usize,
     /// Decoded memory all of this manager's sessions may hold together.
+    /// At 192 MiB or more, the final 48 MiB is reserved for control sessions
+    /// whose total after an increase is at most 16 MiB.
     /// Default [`MANAGER_MEMORY_BYTES`].
     pub total_memory: usize,
 }
@@ -141,6 +144,16 @@ impl Default for ManagerOptions {
             session_memory: SESSION_MEMORY_BYTES,
             pair_session_memory: PAIR_SESSION_MEMORY_BYTES,
             total_memory: MANAGER_MEMORY_BYTES,
+        }
+    }
+}
+
+impl ManagerOptions {
+    fn memory_budget(self, purpose: Option<Purpose>) -> Arc<MemoryBudget> {
+        match purpose {
+            None => MemoryBudget::guarded(self.total_memory),
+            Some(Purpose::Pair) => MemoryBudget::new(self.pair_session_memory),
+            Some(Purpose::Control) => MemoryBudget::with_floor(self.session_memory),
         }
     }
 }
@@ -347,7 +360,7 @@ pub fn spawn<A: Authorizer + 'static>(
     options: ManagerOptions,
 ) -> (ManagerHandle, mpsc::Receiver<IncomingSession>) {
     let router = Arc::new(Mutex::new(ManagerState {
-        memory: MemoryBudget::new(options.total_memory),
+        memory: options.memory_budget(None),
         handshake_timeout: options.handshake_timeout,
         ..ManagerState::default()
     }));
@@ -1027,10 +1040,7 @@ impl SecureSession {
         options: ManagerOptions,
         generation: u64,
     ) -> Result<(IncomingSession, Self), ChannelError> {
-        let memory = MemoryBudget::new(match established.purpose {
-            Purpose::Pair => options.pair_session_memory,
-            Purpose::Control => options.session_memory,
-        });
+        let memory = options.memory_budget(Some(established.purpose));
         let manager_memory = Arc::clone(&lock(router).memory);
         // Unbounded in count: every queued message is charged to the budget.
         let (decoder, decode_rx) = mpsc::unbounded_channel();
@@ -2293,6 +2303,19 @@ mod tests {
         rpc::{RequestTimeout, RpcError, Transport},
         testing::{controller::Controller, stub_relay::StubRelay},
     };
+
+    #[test]
+    fn only_the_control_budget_uses_the_manager_reserve() {
+        let options = ManagerOptions {
+            total_memory: 192 << 20,
+            ..ManagerOptions::default()
+        };
+        let manager = options.memory_budget(None);
+        let mut background = Charge::new(&options.memory_budget(Some(Purpose::Control)), &manager);
+        assert!(background.resize(144 << 20));
+        assert!(!Charge::new(&options.memory_budget(Some(Purpose::Pair)), &manager).resize(1));
+        assert!(Charge::new(&options.memory_budget(Some(Purpose::Control)), &manager).resize(1));
+    }
 
     #[test]
     fn a_closed_receiver_ends_the_session_when_the_event_class_is_full() {

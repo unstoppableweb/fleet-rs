@@ -302,13 +302,13 @@ Create and change things:
   the tool returns an error before any prompt.
   A keyed create requires a verified caller. Only the original caller and request
   can replay a stored result. A session credential alone does not verify the caller.
-- `fleet_session_send` - send a message to an idle, parked or stopped (if it can resume) session; `wait` to get the reply; `attachments` to attach files by absolute path. `if_state` restricts delivery atomically; `steer: true` steers an active turn instead. A send from an agent (and a scheduled send an agent made) is not the user's: it does not reopen a stopped session (`Conflict`; use `fleet_session_resume`) and does not settle the target's open questions or plan.
+- `fleet_session_send` - send a message to an idle, parked or stopped (if it can resume) session; `wait` to get the reply; `attachments` to attach files by absolute path. `if_state` restricts delivery atomically. For Claude and Codex, `steer: true` adds guidance to the running turn. A send from an agent (and a scheduled send an agent made) is not the user's: it does not reopen a stopped session (`Conflict`; use `fleet_session_resume`) and does not settle the target's open questions or plan.
   The first prompt and later sends use the same file checks. Protected stores cannot be attachments or local file references. Linux attachments must be on a supported data filesystem.
   File attachments and local references must not name a multiply linked regular file. An external attachment cannot come from another registered checkout.
   Claude and ACP sessions read the image bytes that Fleet checked.
   A Codex session gets an image by file path, so an image that is swapped after the check can be read.
   Configured credential stores are protected too. A refusal for a protected source does not identify the file or say whether it exists.
-- `fleet_session_steer` - inject guidance into the turn that is running now (Claude, Codex and ACP agents with steering; not the Antigravity preset, whose model guard refuses it: send the message again when the turn ends).
+- `fleet_session_steer` - add guidance to a running Claude or Codex turn. Direct steering of a running ACP turn returns `Unsupported`, even when the agent advertises steering. Wait with `fleet_session_wait` or interrupt with `fleet_session_interrupt`, then use `fleet_session_send`. The broker can queue eligible peer messages through `fleet_send_message` for delivery after the turn ends.
 - `fleet_schedule_send` - send a message to a session later (`at` or `in_s`); it goes
   through `fleet_session_send`'s path when due. See "Scheduled sends".
 - `fleet_scheduled_sends`, `fleet_scheduled_send` - list scheduled sends (pending, or
@@ -837,15 +837,16 @@ For one-shot start-or-steer delivery use
 `running` and `awaiting_approval` require `steer: true`; this does not answer approvals.
 Without `steer`, busy sends remain `Conflict` with a `fleet_session_steer` hint
 (or `fleet_session_interrupt`/`fleet_session_wait` when the harness cannot steer).
-Claude, Codex and ACP agents with steering can steer (not the Antigravity preset,
-whose model guard refuses a steer). ACP agents without steering return `Unsupported`.
-For Antigravity ACP, a raw `/compact` prompt or steer is refused with
+Claude and Codex support steering.
+For Antigravity ACP, a raw `/compact` prompt is refused with
 `Unsupported` after earlier session, capability, attachment (when present),
 and compaction checks pass. A locally refused prompt sends nothing and does
 not apply a deferred permission-mode restart. Earlier errors keep their
 existing results.
-An ACP agent that steers by prompt sends another prompt within the same fleet turn.
-It accepts up to eight prompts per turn, including the original.
+
+Fleet refuses live ACP steering even when the agent advertises support.
+A direct steer returns `Unsupported`.
+
 Claude may consume guidance at its next tool boundary or in its next turn. A send with `steer: true` returns
 `status: "accepted"` and the new or steered turn id; `wait` follows that turn.
 If it already has a blocking approval, `wait` returns `awaiting_approval`

@@ -1713,8 +1713,8 @@ daemon restart without a persisted counter or deleted-child records.
     returns `Conflict` ("a turn is already running; interrupt it, or steer it
     if the harness supports that"). The daemon hands back any delegate reports
     that it claimed for a refused send. Clients keep the message:
-    the GUI steers where the harness reports `steer_mid_turn` (Codex, Claude,
-    and ACP agents that opt in). Otherwise it leaves the
+    the GUI steers where the harness reports `steer_mid_turn` (Codex and
+    Claude). Otherwise it leaves the
     text in the composer as a draft with Send disabled until the turn ends or is
     interrupted; it clears the box only once the daemon has accepted the
     message, and a refusal leaves the text and shows the reason.
@@ -6648,15 +6648,19 @@ interrupts and ends the turn as `Interrupted` even if the agent never answers
 the prompt.
 Agents without the capability keep their text fallback.
 
-ACP agents can opt in to steering with a concurrent `session/prompt`
-(`steer_by_prompt`). Fleet accepts up to eight prompts per turn, including
-the original. The actor admits steers in inbox order and refuses them after
-it handles the final prompt reply. The latest submitted prompt supplies the
-outcome and cumulative usage, regardless of reply order. Steers do not split
-an open assistant message. The adapter consumes prompt echoes in send order.
+Fleet records whether the ACP peer advertises the JSON boolean `true`
+at `agentCapabilities._meta.fleet.steer` in its `initialize` result.
+Fleet refuses live ACP steering before reserving or sending a steer.
+The broker can queue messages for later delivery.
+
+Only tests send a marked `session/prompt` with `_meta.fleet.steer: true`
+and read its receipt. The tests cover acceptance, explicit refusal, and
+unknown delivery without replay. The legacy unmarked prompt overlap is
+also limited to tests.
+
 An accepted interrupt immediately revokes pending approvals and sends one
-`session/cancel`. The actor ends a steered turn as interrupted when the
-replies arrive or the cancel grace expires. On grace expiry, the session
+`session/cancel`. In the legacy prompt-overlap tests, the actor ends a steered turn as interrupted
+when the replies arrive or the cancel grace expires. On grace expiry, the session
 releases the turn slot. Late replies cannot end a newer turn.
 The prompt-bound driver test waits for the mock to register the first prompt
 before steering. The mock shares that prompt's cancellation token with later
@@ -7719,8 +7723,8 @@ A process-free daemon config test checks that omitting `telemetry` adds
   without HTTP MCP gets neither on any session. The `antigravity` preset
   declares both before launch. The advertised `_meta` key is kept only up to 64 bytes.
 - **Known before launch:** `resume`, `mcp_http`, `model_select` (so the
-  model can change after open), `system_prompt`, `steer_mid_turn` and `compact`.
-  The preset also sets `require_model`. So an open `agy` session reports
+  model can change after open), `system_prompt` and `compact`.
+  The preset also sets `require_model`. An open `agy` session reports
   `steer_mid_turn` false and refuses a steer (see *No mid-turn message*
   below).
   The preset enables both prompt switches above. Each active session uses
@@ -7775,7 +7779,7 @@ A process-free daemon config test checks that omitting `telemetry` adds
   - *No mid-turn message.* A guarded session reports `steer_mid_turn`
     false: a steer could not be confirmed when sent. The daemon refuses a
     steer with `Unsupported` with `unsupported_feature: steer_mid_turn`. The harness also refuses
-    it (`HarnessError::Unavailable`) as a second guard. The caller must send the message again when the
+    it (`HarnessError::Unsupported`) as a second guard. The caller must send the message again when the
     turn ends; it is not kept.
   - *Compaction.* Before a guarded compaction the daemon applies the row's
     current choice in place, so the compaction confirms it; a choice that
@@ -8851,7 +8855,6 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   ACP checks authority and cancellation before adding a new turn prompt to the writer queue.
   A successful enqueue confirms that the writer queue accepted the prompt.
   A timeout alone leaves queue acceptance unknown.
-  For an ACP steer, the commit point is the handoff to the SDK's `send_request`. ACP checks authority before that handoff. The writer-queue check described above applies to new turn prompts.
   Writers never drop queued bytes. The residual:
   bytes queued before a lowering are still
   written when the writer is back-pressured (the agent does not read), so
@@ -11198,7 +11201,7 @@ One outgoing message, from the top:
 | Message | `message` | Raw DEFLATE from 8 KiB when smaller; 65,470-byte fragments with FINAL and COMPRESSED flags. Fleet reads at most 64 MiB a message (Canopy 256); a larger one ends the session. The writer takes a cap per controller kind (12 MiB for mobile). |
 | Channel | `channel` | AES-256-GCM per direction, nonce `00000000‖u64be(counter)`, AAD `0x20‖sessionId`, strict sequencing; any failure ends the session. |
 | Envelope, handshake | `envelope`, `handshake` | `[type][sessionId][body]`; the signed X25519 handshake (hello1-4, abort) with the initiator's commitment, the length-prefixed transcript, Ed25519 signatures, HKDF traffic keys and the 6-digit SAS. The responder authorizes twice through an `Authorizer` (after hello1, and after hello3 with the same grant) and refuses with Canopy's exact texts, which controllers read as "re-pair". The math is pure functions of the shared secret and the transcript parts, so Canopy-generated vectors test it. |
-| Sessions | `manager` | Routes envelopes by (relay source, session id): admission (4 pending, 8 per peer), the 15 s handshake timer, authorization off the routing loop with a stale-result guard, `unknown_session` aborts (5 s, 256 keys), and teardown when a peer goes offline. Only decryption, the counter check and reassembly run on the routing task; each session's decode task inflates and decodes on a blocking thread. **Memory budgets** cover what a peer holds here (reassembly, messages waiting to be decoded or read, requests whose handlers run): 256 MiB a control session (decoding briefly holds a message about three times: its bytes, the parse and the value), 1 MiB a pair session (open before anyone approves the device), 512 MiB across the manager. A message is charged as it expands (its inflated output chunk by chunk, the reader's own allocations as it parses, then the decoded value's retained size and the materializer's lists before it is materialized), messages waiting to be decoded are limited by the budget rather than a count, and its charge travels with it into the RPC peer until its answer is sent; a session that would go over is closed. A peer's abort or departure closes a session only after what it already sent is delivered. Each session's inbound queue has a slot limit for each kind of message, and no two kinds share slots. Requests have 1,024 slots, and a session whose request slots are full is closed. Replies have 1,024 slots. A request reserves a reply slot when the relay makes room for its frames. If the caller stops waiting or the request times out, the reservation is released. A reply with no reservation is dropped. A message that the RPC parser refuses has 1 slot. `Activity` hints have 32 slots, events 30 and keepalives 1. `session.ended`, the RPC close and the closed event each have a slot of their own, so `session.ended` arrives before the RPC close. A hint or event that finds its limit full is dropped. A session is an `rpc::Transport`: a message's fragments are sealed and sent back to back. A message over 32 MiB is refused whole (`Unencodable`), and the whole message's frames are reserved in the relay socket's shared 64 MiB queue before sealing: when it has no room the send fails `Busy` and the session stays open (an RPC request answers `queue_full`; a keepalive or event is skipped). |
+| Sessions | `manager` | Routes envelopes by (relay source, session id): admission (4 pending, 8 per peer), the 15 s handshake timer, authorization off the routing loop with a stale-result guard, `unknown_session` aborts (5 s, 256 keys), and teardown when a peer goes offline. Only decryption, the counter check and reassembly run on the routing task; each session's decode task inflates and decodes on a blocking thread. **Memory budgets** cover what a peer holds here (reassembly, messages waiting to be decoded or read, requests whose handlers run): 256 MiB a control session (decoding briefly holds a message about three times: its bytes, the parse and the value), 1 MiB a pair session (open before anyone approves the device), 512 MiB across the manager. A message is charged as it expands (its inflated output chunk by chunk, the reader's own allocations as it parses, then the decoded value's retained size and the materializer's lists before it is materialized), messages waiting to be decoded are limited by the budget rather than a count, and its charge travels with it into the RPC peer until its answer is sent; a session that would go over is closed. For a manager budget of at least 192 MiB, only a control session whose total after an increase is at most 16 MiB can use the final 48 MiB of that budget. A peer's abort or departure closes a session only after what it already sent is delivered. Each session's inbound queue has a slot limit for each kind of message, and no two kinds share slots. Requests have 1,024 slots, and a session whose request slots are full is closed. Replies have 1,024 slots. A request reserves a reply slot when the relay makes room for its frames. If the caller stops waiting or the request times out, the reservation is released. A reply with no reservation is dropped. A message that the RPC parser refuses has 1 slot. `Activity` hints have 32 slots, events 30 and keepalives 1. `session.ended`, the RPC close and the closed event each have a slot of their own, so `session.ended` arrives before the RPC close. A hint or event that finds its limit full is dropped. A session is an `rpc::Transport`: a message's fragments are sealed and sent back to back. A message over 32 MiB is refused whole (`Unencodable`), and the whole message's frames are reserved in the relay socket's shared 64 MiB queue before sealing: when it has no room the send fails `Busy` and the session stays open (an RPC request answers `queue_full`; a keepalive or event is skipped). |
 | Relay | `relay` | One WebSocket per identity (`tokio-tungstenite` over the caller's rustls config; no native-tls). The relay URL that comes with each token must be `wss` to public addresses, resolved and pinned; with a loopback Canopy origin, loopback `ws`/`wss` too. Two subprotocols (the token rides in the second; the HTTP upgrade is written by hand, because tungstenite's client handshake traces the whole request), `hello` then `ready` within 15 s (an attempt starts only when its `Ready` and `Disconnected` events both have room, so no socket waits unserviced on a full event channel), the peer map, JSON ping every 10 s and dead after 30 s of silence, `device.update` at most once a second, unknown relay messages and error codes tolerated, and backoff 0.5-30 s ×1.5 with jitter, at the maximum when another process holds the identity (`replaced`, 4409). |
 
 Identity (`identity`, `device`): an Ed25519 key loaded from PKCS#8 (v1 or v2;

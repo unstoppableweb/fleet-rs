@@ -348,16 +348,15 @@ fn launch_in_mode(
     created_mode: PermissionMode,
 ) -> (Launch, EventStream) {
     let (sink, events) = fleet_harness::sink::channel(1);
+    let mut caps = conn.caps_now().unwrap_or_default();
+    caps.close = close;
     let launch = Launch {
         owner: fleet_core::SessionId::new(),
         build_check: None,
         cx,
         agent: Arc::clone(&conn.agent),
         conn,
-        caps: AgentCaps {
-            close,
-            ..AgentCaps::default()
-        },
+        caps,
         sink,
         created_mode,
         tuning: Tuning {
@@ -460,7 +459,9 @@ async fn connect_prompt_peer(conn: Arc<Connection>) -> (Arc<Connection>, PromptP
     };
     let init = peer.recv().await;
     assert_eq!(init["method"], "initialize");
-    peer.send(json!({"jsonrpc":"2.0","id":init["id"],"result":{"protocolVersion":1}}))
+    let caps = conn.agent.env.iter().find(|(key, _)| key == "MOCK_CAPS");
+    let caps: Value = serde_json::from_str(caps.map_or("{}", |(_, value)| value)).unwrap();
+    peer.send(json!({"jsonrpc":"2.0","id":init["id"],"result":{"protocolVersion":1,"agentCapabilities":caps}}))
         .await;
     (conn, peer)
 }
@@ -487,6 +488,143 @@ fn hold_prompt(
     };
     *gate.lock() = Some((entered, held));
     (wait, release)
+}
+
+const STEER_CAP: &str = r#"{"_meta":{"fleet":{"steer":true}}}"#;
+
+async fn steer_fixture(
+    caps: &str,
+    legacy: bool,
+) -> (Arc<AcpSession>, EventStream, PromptPeer, TurnId, Value) {
+    let mut agent = AcpAgentConfig::new("synthetic-agent", "unused")
+        .env("MOCK_CAPS", caps)
+        .with_test_request_window(16, 64 * 1024);
+    agent.steer_by_prompt = legacy;
+    let (conn, mut peer) =
+        connect_prompt_peer(Connection::in_memory_with_config(STALL, agent)).await;
+    let up = conn.wait_ready().await.unwrap();
+    let (session, events) = attach(up.cx.clone(), conn, false);
+    session.shared.ready.store(true, Ordering::Release);
+    let turn = TurnId::new();
+    let start = session.start_turn(turn, TurnInput::text("start"));
+    start.await.unwrap();
+    let id = peer.recv().await["id"].clone();
+    (session, events, peer, turn, id)
+}
+
+#[tokio::test(start_paused = true)]
+async fn acp_steer_requires_live_capability_and_exact_receipt() {
+    use HarnessError::{Protocol, Unavailable, Unsupported};
+    for caps in [
+        "{}",
+        r#"{"_meta":{"fleet":{"steer":false}}}"#,
+        r#"{"_meta":{"fleet":{"steer":"true"}}}"#,
+    ] {
+        let (session, _events, mut peer, turn, _) = steer_fixture(caps, false).await;
+        let result = session.dispatch_steer(TurnInput::text("steer"), turn).await;
+        assert!(matches!(result, Err(Unsupported(_))));
+        assert_eq!(peer.drain(&session).await, [] as [Value; 0]);
+    }
+    for (marker, code, reason) in [
+        (json!(true), 0, ""),
+        (json!(null), 0, ""),
+        (json!("true"), 0, ""),
+        (json!(true), -32000, "late"),
+        (json!(true), -32000, "cancelled"),
+        (json!(true), -32000, "full"),
+        (json!(true), -32000, "not_started"),
+        (json!(true), -32000, "other"),
+        (json!(false), -32000, "late"),
+        (json!(true), -32001, "late"),
+    ] {
+        let (session, _events, mut peer, turn, orig) = steer_fixture(STEER_CAP, false).await;
+        let mut steer = Box::pin(session.dispatch_steer(TurnInput::text("steer"), turn));
+        assert!(futures::poll!(&mut steer).is_pending());
+        let frame = peer.recv().await;
+        let id = &frame["id"];
+        assert_eq!(frame["method"], "session/prompt");
+        assert_eq!(frame["params"]["_meta"]["fleet"]["steer"], true);
+        assert_ne!(id, &orig);
+        peer.send(json!({"jsonrpc":"2.0","id":"wrong","result":{"stopReason":"end_turn","_meta":{"fleet":{"steerAccepted":true}}}})).await;
+        let reply = if marker.is_null() {
+            json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn"}})
+        } else if code == 0 {
+            json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn","_meta":{"fleet":{"steerAccepted":marker}}}})
+        } else {
+            json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":"refused","data":{"_meta":{"fleet":{"steerRefused":marker,"reason":reason}}}}})
+        };
+        peer.send(reply).await;
+        let outcome = steer.await;
+        match (code, marker.as_bool(), reason) {
+            (0, Some(true), _) => outcome.unwrap(),
+            (-32000, Some(true), "late" | "cancelled" | "full" | "not_started") => {
+                assert!(matches!(outcome, Err(Unavailable(_))));
+            }
+            _ => assert!(matches!(outcome, Err(Protocol(_))), "{outcome:?}"),
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn acp_steer_advertisement_does_not_enable_dispatch() {
+    for legacy in [false, true] {
+        let (session, _events, mut peer, ..) = steer_fixture(STEER_CAP, legacy).await;
+        let shared = &session.shared;
+        assert!(shared.caps.steer);
+        assert!(!capabilities_for(&shared.agent, Some(&shared.caps)).steer_mid_turn);
+        let direct = session.steer(TurnInput::text("steer")).await;
+        let checked = session.steer_checked(TurnInput::text("steer"), None).await;
+        for result in [direct, checked] {
+            assert!(matches!(result, Err(HarnessError::Unsupported("steer"))));
+        }
+        assert_eq!(peer.drain(&session).await, [] as [Value; 0]);
+    }
+}
+
+#[cfg(not(debug_assertions))]
+#[tokio::test(start_paused = true)]
+async fn acp_legacy_steer_is_unsupported_in_a_release_build() {
+    let (session, _events, mut peer, ..) = steer_fixture("{}", true).await;
+    let mut steer = std::pin::pin!(session.steer(TurnInput::text("steer")));
+    assert!(matches!(
+        futures::poll!(&mut steer),
+        std::task::Poll::Ready(Err(HarnessError::Unsupported("steer")))
+    ));
+    assert_eq!(peer.drain(&session).await, [] as [Value; 0]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn acp_unsupported_steer_skips_the_model_guard() {
+    let mut agent = AcpAgentConfig::new("synthetic-agent", "unused");
+    agent.require_model = true;
+    let (conn, _peer) = connect_prompt_peer(Connection::in_memory_with_config(STALL, agent)).await;
+    let up = conn.wait_ready().await.unwrap();
+    let (session, _events) = attach(up.cx.clone(), conn, false);
+    let result = session.steer_checked(TurnInput::text("steer"), None).await;
+    assert!(
+        matches!(result, Err(HarnessError::Unsupported("steer"))),
+        "{result:?}"
+    );
+    assert!(session.shared.urgent.lock().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn acp_steer_unknown_delivery_does_not_retry() {
+    use HarnessError::{Closed, Timeout};
+    for eof in [false, true] {
+        let (session, _events, mut peer, turn, _) = steer_fixture(STEER_CAP, false).await;
+        let mut steer = Box::pin(session.dispatch_steer(TurnInput::text("steer"), turn));
+        assert!(futures::poll!(&mut steer).is_pending());
+        assert_eq!(peer.drain(&session).await.len(), 1);
+        if eof {
+            drop(peer.output);
+            assert!(matches!(steer.await, Err(Closed)));
+            assert_eq!(peer.input.next_line().await.unwrap(), None);
+        } else {
+            assert!(matches!(steer.await, Err(Timeout(_))));
+            assert_eq!(peer.drain(&session).await, [] as [Value; 0]);
+        }
+    }
 }
 
 async fn compact_fixture() -> (Arc<AcpSession>, EventStream, PromptPeer) {
