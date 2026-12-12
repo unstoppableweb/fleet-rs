@@ -154,6 +154,20 @@ async fn open_spec(
     Ok((session, stream))
 }
 
+async fn reopen_spec(
+    driver: &AcpDriver,
+    spec: SessionSpec,
+) -> Result<(Session, EventStream), HarnessError> {
+    match open_spec(driver, spec.clone()).await {
+        Err(HarnessError::Unavailable(reason))
+            if reason == "ACP process reap is pending; retry after confirmed process exit" =>
+        {
+            open_spec(driver, spec).await
+        }
+        result => result,
+    }
+}
+
 async fn recv(stream: &mut EventStream) -> HarnessEvent {
     tokio::time::timeout(WAIT, stream.recv())
         .await
@@ -3262,7 +3276,7 @@ async fn a_guarded_session_reset_to_no_model_refuses_after_its_restart() {
     // The reset leaves the row with no model; the restart is a resume.
     let mut reset = spec("default");
     reset.resume = Some(native);
-    let (restarted, _stream) = open_spec(&driver, reset).await.expect("restart");
+    let (restarted, _stream) = reopen_spec(&driver, reset).await.expect("restart");
     let refused = restarted
         .start_turn(TurnId::new(), TurnInput::text("model"))
         .await;
@@ -3318,7 +3332,7 @@ async fn a_guarded_session_that_names_no_model_keeps_the_agents_model_across_a_r
     let mut resumed_spec = spec("default");
     resumed_spec.resume = Some(native);
     resumed_spec.model = Some("fast".into());
-    let (resumed, mut stream) = open_spec(&driver, resumed_spec).await.expect("resume");
+    let (resumed, mut stream) = reopen_spec(&driver, resumed_spec).await.expect("resume");
     let events = run_turn(&resumed, &mut stream, "model").await;
     assert_eq!(assistant_texts(&events).pop().unwrap(), "fast");
     assert_eq!(
@@ -3347,8 +3361,14 @@ async fn a_guarded_session_takes_no_steer_and_no_compaction_through_a_hold() {
         .await
         .expect("confirmed");
     let steer = session.steer(TurnInput::text("more")).await;
+    #[cfg(debug_assertions)]
     assert!(
         matches!(&steer, Err(HarnessError::Unavailable(m)) if m.contains("middle of a turn")),
+        "{steer:?}"
+    );
+    #[cfg(not(debug_assertions))]
+    assert!(
+        matches!(&steer, Err(HarnessError::Unsupported("steer"))),
         "{steer:?}"
     );
     session.interrupt().await.unwrap();
@@ -3535,7 +3555,7 @@ async fn assert_chosen_restore_keeps_older_setting_fence(outer_deadline: bool) {
 async fn a_late_reply_cannot_replace_the_reopened_surface() {
     let (driver, _sup) = driver(vec![late_agent().env("MOCK_LOAD_MODEL", "fast")]);
     let spec = parked_with_a_late_reply(&driver).await;
-    let (reopened, mut stream) = open_spec(&driver, spec).await.expect("reopen");
+    let (reopened, mut stream) = reopen_spec(&driver, spec).await.expect("reopen");
     // Restore waits for the earlier `smart` reply, then resets to `fast`.
     assert_eq!(model_fault(&mut stream).await, (true, Some("fast".into())));
     reopened
@@ -3602,7 +3622,7 @@ async fn a_choice_made_while_parked_is_confirmed_at_the_reopen() {
     let mut hold = ModelHold::new("gone", Some("fast".into()), None);
     hold.chosen = true;
     spec.model_hold = Some(hold);
-    let (reopened, mut stream) = open_spec(&driver, spec).await.expect("reopen");
+    let (reopened, mut stream) = reopen_spec(&driver, spec).await.expect("reopen");
     // The open confirms the choice. The hold ends after the daemon commits.
     assert_eq!(
         model_fault(&mut stream).await,
@@ -3738,7 +3758,7 @@ async fn stopped_delegate_sends_no_prompt_after_async_model_confirmation() {
     let result = send.await;
     driver.shutdown().await;
     assert!(
-        matches!(result, Err(HarnessError::LaunchCancelled)),
+        matches!(&result, Err(HarnessError::NotDispatched(cause)) if matches!(**cause, HarnessError::LaunchCancelled)),
         "{result:?}"
     );
     assert!(!log_text(&log).contains("prompt"));
@@ -6145,6 +6165,7 @@ fn assert_steer_result(events: &[EventKind], turn: TurnId, expected: &TurnOutcom
     );
 }
 
+#[cfg_attr(not(debug_assertions), ignore = "legacy steering is debug-only")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn phase04_steer_keeps_one_turn_with_total_usage() {
     let (driver, _sup) = driver(vec![phase04_agent()]);
@@ -6173,6 +6194,7 @@ async fn phase04_steer_keeps_one_turn_with_total_usage() {
     driver.shutdown().await;
 }
 
+#[cfg_attr(not(debug_assertions), ignore = "legacy steering is debug-only")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn phase04_review3_steer_keeps_the_open_assistant_message() {
     let (driver, _sup) = driver(vec![phase04_agent()]);
@@ -6213,6 +6235,7 @@ fn user_texts(events: &[EventKind]) -> Vec<&str> {
         .collect()
 }
 
+#[cfg_attr(not(debug_assertions), ignore = "legacy steering is debug-only")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn phase04_review3_ordered_anonymous_echoes_with_a_shared_prefix_are_not_repeated() {
     let (driver, _sup) = driver(vec![phase04_agent()]);
@@ -6230,6 +6253,7 @@ async fn phase04_review3_ordered_anonymous_echoes_with_a_shared_prefix_are_not_r
     driver.shutdown().await;
 }
 
+#[cfg_attr(not(debug_assertions), ignore = "legacy steering is debug-only")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn phase04_cancel_waits_for_the_entire_steered_turn() {
     let log = tempfile::NamedTempFile::new().unwrap();
@@ -6271,7 +6295,8 @@ async fn phase04_cancel_waits_for_the_entire_steered_turn() {
 async fn phase04_compaction_uses_the_current_command_list() {
     let (driver, _sup) = driver(vec![phase04_agent()]);
     let caps = driver.capabilities(Some(fleet_harness_acp::ANTIGRAVITY_ID));
-    assert!(caps.steer_mid_turn && caps.compact && !caps.compact_instructions);
+    assert_eq!(caps.steer_mid_turn, cfg!(debug_assertions));
+    assert!(caps.compact && !caps.compact_instructions);
     let (session, mut stream) = open(&driver, fleet_harness_acp::ANTIGRAVITY_ID).await;
     assert!(report_names(&next_report(&mut stream).await).contains(&"compact"));
     assert!(matches!(
@@ -6372,6 +6397,7 @@ async fn phase04_review_interrupt_reaches_agent_while_actor_is_backed_up() {
     );
 }
 
+#[cfg_attr(not(debug_assertions), ignore = "legacy steering is debug-only")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn phase04_review3_steer_refuses_a_reply_already_waiting_for_the_actor() {
     let log = tempfile::NamedTempFile::new().unwrap();
@@ -6489,6 +6515,7 @@ async fn phase04_regate_queued_reply_precedes_permission_answer() {
     driver.shutdown().await;
 }
 
+#[cfg_attr(not(debug_assertions), ignore = "legacy steering is debug-only")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn phase04_regate_overlapping_permissions_report_cancellation() {
     use tokio::io::AsyncWriteExt as _;
@@ -6566,6 +6593,7 @@ async fn phase04_review_compact_checks_a_queued_replacement_list() {
     assert!(!log_text(&log).contains(": /compact"));
 }
 
+#[cfg_attr(not(debug_assertions), ignore = "legacy steering is debug-only")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn phase04_review_bounds_the_number_of_prompts_in_a_turn() {
     let log = tempfile::NamedTempFile::new().unwrap();
@@ -6627,6 +6655,7 @@ async fn phase04_review3_cancel_timeout_releases_a_default_session() {
     driver.shutdown().await;
 }
 
+#[cfg_attr(not(debug_assertions), ignore = "legacy steering is debug-only")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn phase04_review4_compaction_waits_for_cancelled_prompts_to_settle() {
     let log = tempfile::NamedTempFile::new().unwrap();
@@ -6742,6 +6771,7 @@ async fn phase04_review4_compaction_timeout_ends_the_turn_and_releases_the_sessi
     driver.shutdown().await;
 }
 
+#[cfg_attr(not(debug_assertions), ignore = "legacy steering is debug-only")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn phase04_review5_split_echo_without_an_initial_echo_is_not_repeated() {
     let (driver, _sup) = driver(vec![phase04_agent().env("MOCK_OMIT_FIRST_ECHO", "1")]);
@@ -7136,9 +7166,12 @@ async fn phase04_review5_steer_cannot_send_the_compaction_command() {
     wait_for_log(&log, &format!("prompt {id}: steer-hold-first")).await;
     for command in ["/compact", "  /CoMpAcT notes"] {
         let result = session.steer(TurnInput::text(command)).await;
-        assert!(
-            matches!(result, Err(HarnessError::Unsupported(message)) if message == "use compaction instead of sending /compact as prompt text")
-        );
+        let expected = if cfg!(debug_assertions) {
+            "use compaction instead of sending /compact as prompt text"
+        } else {
+            "steer"
+        };
+        assert!(matches!(result, Err(HarnessError::Unsupported(message)) if message == expected));
     }
     session.interrupt().await.unwrap();
     assert_eq!(

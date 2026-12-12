@@ -16,7 +16,7 @@ coding agents (Claude Code, Codex, ACP agents) across many git worktrees. The
 `fleet` command, the desktop app and the MCP server are all thin clients of that
 one daemon, so anything you start from the CLI shows up in the app and the other
 way round. If you are an agent that wants tools instead of a shell, use the
-`fleet-mcp` skill (`fleet mcp`).
+`fleet-mcp` skill (`fleet serve mcp`).
 
 ## Built-in fleet skills
 
@@ -343,7 +343,7 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
   fleetd sees your connection (`connected as:`).
 - **Autonomy (reach).** An agent session, or a caller fleetd cannot verify, is held to its
   floor: the least permission mode its process tree is sure to have. The person (their own
-  terminal, the app, a `fleet mcp` they run) is unlimited. An agent may `fleet session send`
+  terminal, the app, or `fleet serve mcp` they run) is unlimited. An agent may `fleet session send`
   or `steer` to, `fleet session schedule` a send for, or change with `fleet session set`
   (settings, `--endpoint`) or `fleet session plugins` another session only if that session
   runs with no more autonomy than the agent (`plan` < `ask` < `accept-edits` <
@@ -475,7 +475,7 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
 | Canopy turn-signal preference | `fleet canopy telemetry [show|on|off] [--json]` |
 | Canopy per-turn metadata ingest preference | `fleet canopy ingest [show|on|off] [--json]` |
 | Import from Canopy | `fleet import canopy` (plan), then `--all` or `--skills --mcp` ... |
-| Serve MCP | `fleet mcp` (stdio), `fleet mcp --http` |
+| Serve MCP | `fleet serve mcp` (stdio), `fleet serve mcp --http` |
 
 ## Conditional sends and steering
 
@@ -490,18 +490,17 @@ is invalid. A pending accepted turn counts as running even before its first even
 
 Steering is opt-in. Plain send still refuses an active turn (`Conflict`, exit 1).
 `fleet session steer <ses> <text|-> [--attach PATH] [--json]` injects guidance into
-that turn and reports `status: "steered"` when accepted. Claude, Codex and
-ACP agents with steering support it. The Antigravity preset's model guard
-refuses it: send the message again when the turn ends.
-ACP agents without steering return `Unsupported` (exit 5).
-For Antigravity ACP, a raw `/compact` prompt or steer is refused with
+that turn and reports `status: "steered"` when accepted. Claude and Codex support steering.
+For Antigravity ACP, a raw `/compact` prompt is refused with
 `Unsupported` after earlier session, capability, attachment (when present),
 and compaction checks pass. A locally refused prompt sends nothing and does
 not apply a deferred permission-mode restart. The CLI returns exit 1 for this
 refusal. Earlier errors keep their existing exit codes, including exit 5 for
-unsupported steering.
-An ACP agent that steers by prompt sends another prompt within the same fleet turn. It accepts up to
-eight prompts per turn, including the original. Claude writes the message
+unsupported steering. A raw `/compact` steer to an Antigravity ACP session is refused the same way, before the steering check, so the CLI also returns exit 1.
+
+Fleet refuses live ACP steering even when the agent advertises support. Except for that raw `/compact` refusal, a direct steer returns `Unsupported` (exit 5).
+
+Claude writes the message
 into its running CLI input: it folds into the next tool boundary or
 becomes the next turn if no boundary remains. Acceptance does not mean the model
 has consumed it yet.
@@ -908,6 +907,13 @@ fleet session new --harness claude --worktree app/fix-x \
   ready. A parked session started by `--cwd` refuses to resume once a later task reused or
   recreated its checkout: start a new session there instead.
   `--speed normal|fast|ultrafast` selects Codex inference speed (default normal).
+  In a Unix Codex session, use `apply_patch "$patch"`.
+  When the shell relies on PATH inheritance, `inherit = "none"` or a PATH filter can leave `apply_patch` unavailable.
+  A login profile that replaces PATH can also hide the command.
+  If `apply_patch` is unavailable, run `"/absolute/path/to/selected/codex" --codex-run-as-apply-patch "$patch"`.
+  Replace the example path with the absolute path of the Codex executable Fleet selected for the session.
+  An npm-installed Codex launcher requires `node` on the session shell's PATH.
+  If that PATH omits `node`, use the absolute path of the native Codex executable when available.
   `--model`, `--effort` default to the harness's own; `fleet harnesses` lists valid values.
   With `--harness acp --agent antigravity`, standalone creation accepts `--effort`
   for the built-in preset before Fleet learns the route's model levels.
@@ -931,17 +937,21 @@ fleet session new --harness claude --worktree app/fix-x \
 `fleet session send <ses> "text"` starts a turn on an idle or parked session (parked
 resumes, and so does a **stopped** one that can resume: the prompt runs as its turn, with any
 delegate reports it missed in front, marked `[delegate update]`; one that cannot resume is
-refused with the reason). On a **running**
-session it normally fails with a Conflict, with a hint to use
-`fleet session steer <ses> -` or `fleet session send <ses> - --steer`.
-Claude, Codex and ACP agents with steering can steer (not the Antigravity
-preset: its model guard refuses a steer). For the others, interrupt or wait.
+refused with the reason).
+Claude and Codex support `fleet session steer <ses> -` and `fleet session send <ses> - --steer` during a running turn. Direct steering of a running ACP turn returns `Unsupported` (exit 5), even when the agent advertises steering, except that a raw `/compact` steer to an Antigravity ACP session is refused first and returns exit 1. Wait for the ACP turn to end or interrupt it, then send the message. Separately, the broker can queue eligible peer messages for delivery after the turn ends.
 
 Without `--wait`, a held send to a top-level Antigravity session prints an acceptance message, or `status: "held"` and the turn ID in JSON.
 Fleet sends a held message when its turn can start. If the turn cannot start,
 Fleet posts a notice.
 If Fleet refuses the oldest held message, it refuses all messages held behind it
 and posts one notice for each message. To send a refused message, send it again.
+
+The `delivery_unknown` notice means Fleet cannot confirm whether it sent the held message. A resend requires a new request.
+If Fleet reports `delivery_unknown` for the oldest held message, it removes the later held messages and posts a `held_turn_not_sent` notice for each one.
+A held receipt confirms only that Fleet accepted the message for a later send,
+and `fleet session transcript <ses>` shows a `delivery_unknown` notice if Fleet
+later records that outcome.
+
 A key, `--attach`, `--if-state`, `--if-busy reject`, non-text input, a deadline,
 an agent caller, or MCP prevents holding.
 
@@ -1235,6 +1245,9 @@ fleet session deny <ses> <req>                       # keep planning, send nothi
   and exits nonzero on timeout. "Compaction observed; trigger unknown" does not identify the request
   as the trigger. Without `--wait`, it exits 0 only for acknowledged submission.
   The Antigravity ACP preset requires the agent to advertise `/compact`.
+  `queued: true` means the daemon queued the request. It does not mean
+  the ACP writer queue accepted the prompt. Writer acceptance does not
+  mean that compaction is complete.
   If cancelled ACP prompts outlast the cancel grace, queued compaction fails
   without sending `/compact`. Retry after those prompts receive their own
   replies or the agent process exits. This also applies after reattach.
@@ -1303,7 +1316,12 @@ fleet session deny <ses> <req>                       # keep planning, send nothi
   other as superseded. The `queued` list names these sessions. Each send later uses normal
   scheduled-send dispatch with `System` provenance and the idle-or-parked check. With
   `--no-continue`, fleet clears a usage-limit record and cancels its retry without reopening the
-  session. Restart causes keep their existing resume behavior.
+  session.
+
+  During recovery from a daemon shutdown or crash, Fleet opens the harness for an eligible
+  idle Antigravity delegate. Fleet sends no continuation to that idle delegate, regardless
+  of the continuation setting.
+
   Usage-limit sessions are not resumed at daemon start. Fleet retries them itself: shortly after
   the reset time when it is known, else on a probe ladder of 5, 10, 20 and 40 minutes, then every
   60 minutes (each with a small per-session offset). The pending retry is cancelled when the
@@ -1758,7 +1776,7 @@ short version:
 ## Managed MCP servers
 
 `fleet mcp-server` manages the daemon's first-class server catalog. It is
-separate from `fleet mcp`, which serves fleet's own tools, and from the plugin
+separate from `fleet serve mcp`, which serves fleet's own tools, and from the plugin
 catalog. Every command accepts `--json`.
 
 Use `list` to see managed entries plus plugin-declared MCP servers. Managed
@@ -1990,9 +2008,9 @@ Remote Control needs a valid Canopy sign-in and access to the OS keychain for it
 
 ## MCP and benchmarks
 
-- `fleet mcp` serves fleet's tools over stdio (the host starts it); `fleet mcp --http`
-  serves loopback HTTP and prints the URL and a bearer-token file path. Registration
-  snippets: `fleet mcp --help`. Tool details: the `fleet-mcp` skill.
+- `fleet serve mcp` serves fleet's tools over stdio. The host starts it.
+  `fleet serve mcp --http` serves loopback HTTP and prints the URL and bearer-token file path.
+  Run `fleet serve mcp --help` for registration examples. See the `fleet-mcp` skill for tool details.
 - `fleet bench sessions`, `fleet bench subscribers`, `fleet bench delegation`,
   `fleet bench worktrees`, `fleet bench idle` and `fleet bench procs` are maintainer
   scale benchmarks. They start a private daemon in a temporary data root and generate

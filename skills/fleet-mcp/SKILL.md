@@ -2,7 +2,7 @@
 name: fleet-mcp
 description: >-
   Use when you can call fleet-rs through MCP tools such as `fleet_session_send` or
-  `fleet_delegate`: to connect an MCP host to fleet (`fleet mcp` over stdio or HTTP),
+  `fleet_delegate`: to connect an MCP host to fleet (`fleet serve mcp` over stdio or HTTP),
   to run and steer coding-agent sessions in git worktrees (`fleet_session_create`,
   `fleet_session_send`, ...), to hand work to other agents with the delegation tools
   (`fleet_delegate`, `fleet_delegate_output`, ...), or to import from Canopy
@@ -18,12 +18,12 @@ surfaces**. Know which one you have:
 
 | Surface | Who gets it | What it is for | Tools |
 |---|---|---|---|
-| **Management server** (`fleet mcp`) | any MCP host you register it with | projects, worktrees, sessions, turns, approvals, questions, import | 46 tools, below |
+| **Management server** (`fleet serve mcp`) | any MCP host you register it with | projects, worktrees, sessions, turns, approvals, questions, import | 46 tools, below |
 | **Session tools** (injected by the daemon) | every session fleet itself runs | delegating to other agents, messaging peers, tracking the worktree base, focused responses | 11 tools, [references/delegation.md](references/delegation.md) |
 
 Inside a fleet-run session the session tools appear automatically (Claude shows them
 as `mcp__fleet__fleet_delegate`). The management tools exist only if the host was
-configured with `fleet mcp`. **`fleet_sessions` is the one name on both surfaces, with
+configured with `fleet serve mcp`. **`fleet_sessions` is the one name on both surfaces, with
 different arguments**: the management one filters by project/worktree/harness/state,
 the session one takes `scope` (`project`, `tree`, `children`). Both accept optional
 `interrupted: true` to list only sessions interrupted by a daemon shutdown, a crash or a usage
@@ -147,11 +147,11 @@ when an override is tracked.
 stdio (the host launches it; the daemon is started on demand):
 
 ```bash
-claude mcp add fleet -- fleet mcp                 # Claude Code
-# Codex, ~/.codex/config.toml:  [mcp_servers.fleet]  command = "fleet"  args = ["mcp"]
+claude mcp add fleet -- fleet serve mcp           # Claude Code
+# Codex, ~/.codex/config.toml:  [mcp_servers.fleet]  command = "fleet"  args = ["serve", "mcp"]
 ```
 
-A non-default data root: `fleet --home DIR mcp` in the args, or `FLEET_HOME` in the
+A non-default data root: `fleet --home DIR serve mcp` in the args, or `FLEET_HOME` in the
 server environment. `fleetd` is found next to `fleet`, on `PATH`, or at `$FLEETD_BIN`.
 In stdio mode stdout carries only the protocol; diagnostics go to stderr.
 Tools that bind an account, change credentials or traffic routing, load code into the
@@ -175,7 +175,7 @@ Otherwise fleetd refuses with `Unauthorized`: ask the person. An agent can updat
 (`fleet_scheduled_update`) only the sends it scheduled itself, from the same agent process,
 and cancel (`fleet_scheduled_cancel`) those its session tree scheduled.
 
-Inside a fleet agent session (`FLEET_SESSION_CREDENTIAL` is set), `fleet mcp`
+Inside a fleet agent session (`FLEET_SESSION_CREDENTIAL` is set), `fleet serve mcp`
 never starts the daemon of the data root that session came from. If that
 daemon is down, the server fails to connect, saying the person must start
 fleet: ask them, and do not start it yourself. The daemon knows which session
@@ -184,7 +184,7 @@ a stdio server runs for from its process tree and the credential, whatever its
 
 HTTP (loopback only, bearer token). Either the daemon serves it permanently
 (`[daemon.mcp_http] enabled = true` in `$FLEET_HOME/config.toml`; URL in `fleet status`,
-token in `$FLEET_HOME/run/mcp.token`), or run `fleet mcp --http` (`--addr`, `--token-file`),
+token in `$FLEET_HOME/run/mcp.token`), or run `fleet serve mcp --http` (`--addr`, `--token-file`),
 which prints the URL (`http://127.0.0.1:PORT/mcp`) and the token file and runs until
 interrupted:
 
@@ -193,7 +193,7 @@ claude mcp add --transport http fleet URL --header "Authorization: Bearer $(cat 
 ```
 
 Requests need `Authorization: Bearer <token>`; non-loopback `Host`/`Origin` are refused.
-`fleet mcp --help` has the snippets for each host.
+Run `fleet serve mcp --help` for examples for each host.
 
 ## Management tools
 
@@ -321,13 +321,13 @@ Create and change things:
   configured agent, excluding the automatically registered Antigravity preset.
   When adding ri creates multiple choices, name the agent
   in the request or set `[acp].default_agent` to keep your previous default.
-- `fleet_session_send` - send a message to an idle, parked or stopped (if it can resume) session; `wait` to get the reply; `attachments` to attach files by absolute path. `if_state` restricts delivery atomically; `steer: true` steers an active turn instead. A send from an agent (and a scheduled send an agent made) is not the user's: it does not reopen a stopped session (`Conflict`; use `fleet_session_resume`) and does not settle the target's open questions or plan.
+- `fleet_session_send` - send a message to an idle, parked or stopped (if it can resume) session; `wait` to get the reply; `attachments` to attach files by absolute path. `if_state` restricts delivery atomically. For Claude and Codex, `steer: true` adds guidance to the running turn. A send from an agent (and a scheduled send an agent made) is not the user's: it does not reopen a stopped session (`Conflict`; use `fleet_session_resume`) and does not settle the target's open questions or plan.
   The first prompt and later sends use the same file checks. Protected stores cannot be attachments or local file references. Linux attachments must be on a supported data filesystem.
   File attachments and local references must not name a multiply linked regular file. An external attachment cannot come from another registered checkout.
   Claude and ACP sessions read the image bytes that Fleet checked.
   A Codex session gets an image by file path, so an image that is swapped after the check can be read.
   Configured credential stores are protected too. A refusal for a protected source does not identify the file or say whether it exists.
-- `fleet_session_steer` - inject guidance into the turn that is running now (Claude, Codex and ACP agents with steering; not the Antigravity preset, whose model guard refuses it: send the message again when the turn ends).
+- `fleet_session_steer` - add guidance to a running Claude or Codex turn. Direct steering of a running ACP turn returns `Unsupported`, even when the agent advertises steering. Wait with `fleet_session_wait` or interrupt with `fleet_session_interrupt`, then use `fleet_session_send`. The broker can queue eligible peer messages through `fleet_send_message` for delivery after the turn ends.
 - `fleet_schedule_send` - send a message to a session later (`at` or `in_s`); it goes
   through `fleet_session_send`'s path when due. See "Scheduled sends".
 - `fleet_scheduled_sends`, `fleet_scheduled_send` - list scheduled sends (pending, or
@@ -384,9 +384,14 @@ Create and change things:
   `sessions.usage_limited`. The request checks reach and permission for each row. Shutdown and
   crash resumes wait for the worktree index if the daemon is still loading it. Requests that
   select only usage-limit sessions do not wait for the index. The request returns `resumed`,
-  `continued`, `queued` and `failed` (id and reason). With
-  `continue: true`, shutdown and crash rows resume as before. Each mid-turn shutdown or crash
-  row gets one continuation. The request reopens no usage-limit session and starts no harness.
+  `continued`, `queued` and `failed` (id and reason). With `continue: true`, the request asks
+  Fleet to continue selected sessions that a shutdown or crash interrupted mid-turn.
+
+  During recovery from a daemon shutdown or crash, Fleet opens the harness for an eligible
+  idle Antigravity delegate. Fleet sends no continuation to that idle delegate, regardless
+  of the continuation setting.
+
+  For a usage-limit row with `continue: true`, the request reopens no session and starts no harness.
   Fleet schedules a separate send with fixed continuation text and the same stop guard. The caller
   owns this send. The first send is due now. Each next send is due 10 seconds after the previous
   one. The automatic retry stays unchanged. Fleet reuses a pending send only when the same caller
@@ -394,9 +399,8 @@ Create and change things:
   the fixed continuation text. The first of the automatic retry and separate send to run clears the
   stop. Fleet cancels the other as superseded. `queued` lists these rows. Each send later uses
   normal scheduled-send dispatch with `System` provenance and the idle-or-parked check. With
-  `continue: false`, shutdown and crash rows keep their existing behavior. Fleet clears a
-  usage-limit record and cancels its retry without reopening the session. See the note on usage
-  limits above.
+  `continue: false`, Fleet clears a usage-limit record and cancels its retry without reopening
+  the session. See the note on usage limits above.
 - `fleet_session_fork` - start a new session from a settled session's history, beside
   it in the same worktree; it ends idle, titled `<title> (fork)`. Refused, with the
   reason, mid-turn, with no history yet, or when the harness cannot fork.
@@ -430,8 +434,11 @@ Create and change things:
   on the operation identifier as a turn. Normal sends remain independent. Forks can be refused
   until Fleet persists the history through the original provider lease's close. Update an older
   MCP client if the daemon refuses the request because it cannot decode the receipt. The Antigravity ACP
-  preset requires the agent to advertise `/compact`. Queued compaction fails
-  without sending `/compact` if cancelled prompts outlast their cancel grace.
+  preset requires the agent to advertise `/compact`.
+  `queued: true` means the daemon queued the request. It does not mean
+  the ACP writer queue accepted the prompt. Writer acceptance does not
+  mean that compaction is complete. Queued compaction fails without
+  sending `/compact` if cancelled prompts outlast their cancel grace.
   Retry after those prompts receive their own replies or the agent process
   exits. This also applies after reattach. ACP compaction denies tool
   permissions and questions. It fails if the agent does not reply by the
@@ -835,6 +842,10 @@ It copies no attachments and resumes/restarts nothing. States are `starting`,
 still requires the normal lifecycle preconditions; empty or unknown sets fail.
 An accepted turn awaiting its first event counts as running.
 
+For a new ACP turn, a successful start confirms only that the writer queue accepted the
+prompt. A confirmed refusal before enqueue leaves the prompt unsent. An error can also
+occur when delivery is unknown.
+
 A fork can reserve the next send for an interactive person. A priority conflict
 is `isError: true` with a JSON text block containing `code: "conflict"`,
 `message`, `holder: "person"`, and `retry_after_ms`. No input was sent. The
@@ -845,15 +856,16 @@ For one-shot start-or-steer delivery use
 `running` and `awaiting_approval` require `steer: true`; this does not answer approvals.
 Without `steer`, busy sends remain `Conflict` with a `fleet_session_steer` hint
 (or `fleet_session_interrupt`/`fleet_session_wait` when the harness cannot steer).
-Claude, Codex and ACP agents with steering can steer (not the Antigravity preset,
-whose model guard refuses a steer). ACP agents without steering return `Unsupported`.
-For Antigravity ACP, a raw `/compact` prompt or steer is refused with
+Claude and Codex support steering.
+For Antigravity ACP, a raw `/compact` prompt is refused with
 `Unsupported` after earlier session, capability, attachment (when present),
 and compaction checks pass. A locally refused prompt sends nothing and does
 not apply a deferred permission-mode restart. Earlier errors keep their
 existing results.
-An ACP agent that steers by prompt sends another prompt within the same fleet turn.
-It accepts up to eight prompts per turn, including the original.
+
+Fleet refuses live ACP steering even when the agent advertises support.
+A direct steer returns `Unsupported`.
+
 Claude may consume guidance at its next tool boundary or in its next turn. A send with `steer: true` returns
 `status: "accepted"` and the new or steered turn id; `wait` follows that turn.
 If it already has a blocking approval, `wait` returns `awaiting_approval`
@@ -895,7 +907,9 @@ tries the same scheduled turn. The park itself does not fail the send. `sending`
 the receipt without sending again. For one-shot sends, this status can remain after the
 retry limit or a restart. For recurring sends, restart recovery records the known outcome
 and advances the schedule. Do not schedule a replacement for an accepted send.
-`failed` means delivery did not happen. A scheduled message does not answer
+`failed` means Fleet did not send the message. `outcome_unknown` means Fleet cannot confirm
+whether it sent the message. Schedule a replacement only after you confirm that Fleet did
+not send the original. A scheduled message does not answer
 the agent's open questions or plan. Attachments must be absolute paths of files (no folders).
 Fleet allows at most 100 open sends per session and 10 000 in all. Fleet refuses a send
 that would exceed either limit or the 64 MiB open-queue budget with

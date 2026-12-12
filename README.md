@@ -215,18 +215,18 @@ run [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) yourself.
 
 ### MCP: drive fleet from any agent
 
-`fleet mcp` exposes fleet's own tools (projects, worktrees, sessions,
+`fleet serve mcp` exposes fleet's own tools (projects, worktrees, sessions,
 delegation) to any MCP host:
 
 ```bash
-claude mcp add fleet -- fleet mcp          # Claude Code, over stdio
+claude mcp add fleet -- fleet serve mcp    # Claude Code, over stdio
 ```
 
 For Codex, add `[mcp_servers.fleet]` with `command = "fleet"` and
-`args = ["mcp"]` to `~/.codex/config.toml`. For HTTP (loopback only, bearer
-token), run `fleet mcp --http`, or let the daemon serve it permanently with
-`[daemon.mcp_http] enabled = true`. `fleet mcp --help` has the copy-paste
-snippets for each host.
+`args = ["serve", "mcp"]` to `~/.codex/config.toml`. For HTTP (loopback only,
+bearer token), run `fleet serve mcp --http`, or let the daemon serve it
+permanently with `[daemon.mcp_http] enabled = true`. Run `fleet serve mcp --help`
+for configuration examples for each host.
 
 ### Account proxy
 
@@ -441,7 +441,7 @@ whether `fleetd` may use "fleet Safe Storage". Choose Always Allow.
 ## How it works
 
 ```text
-  fleet-gui        fleet (CLI)       fleet mcp (stdio / HTTP)
+  fleet-gui        fleet (CLI)       fleet serve mcp (stdio / HTTP)
        \               |               /
         +---- local socket, authenticated ----+
                        |

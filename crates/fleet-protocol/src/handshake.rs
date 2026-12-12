@@ -25,7 +25,7 @@ pub enum ClientKind {
     Gui,
     /// The `fleet` command line.
     Cli,
-    /// `fleet mcp`, the stdio MCP bridge.
+    /// `fleet serve mcp`, the stdio MCP bridge.
     McpStdio,
     /// An HTTP MCP bridge.
     McpHttp,

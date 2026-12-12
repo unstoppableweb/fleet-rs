@@ -11,6 +11,8 @@ pub const SAFE_ENV_ALLOWLIST: &[&str] = &[
     "TZ",
 ];
 
+pub const HARNESS_FALLBACK_DIRS: [&str; 2] = ["/opt/homebrew/bin", "/usr/local/bin"];
+
 /// Where the child's environment starts from.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 enum EnvBase {
@@ -77,6 +79,26 @@ impl EnvPolicy {
         Self::allowlist(SAFE_ENV_ALLOWLIST)
     }
 
+    /// Add the fixed Unix search directories before applying later launch edits.
+    #[must_use]
+    pub fn with_harness_path(self) -> Self {
+        let path = match self.ops.iter().rev().find(|op| match op {
+            EnvOp::Set(name, _) | EnvOp::Remove(name) => name == "PATH",
+        }) {
+            Some(EnvOp::Set(_, path)) => Some(path.clone()),
+            Some(EnvOp::Remove(_)) => return self,
+            None => match &self.base {
+                EnvBase::Clean => None,
+                EnvBase::Allowlist(names) if !names.iter().any(|name| name == "PATH") => None,
+                _ => std::env::var_os("PATH"),
+            },
+        };
+        match path.as_deref().and_then(harness_path) {
+            Some(path) => self.set("PATH", path),
+            None => self,
+        }
+    }
+
     /// Set (or override) a variable.
     #[must_use]
     pub fn set(mut self, key: impl AsRef<OsStr>, value: impl AsRef<OsStr>) -> Self {
@@ -95,7 +117,7 @@ impl EnvPolicy {
     }
 
     /// Apply the policy to a command.
-    pub(crate) fn apply(&self, cmd: &mut tokio::process::Command) {
+    pub fn apply(&self, cmd: &mut tokio::process::Command) {
         match &self.base {
             EnvBase::Inherit => {}
             EnvBase::Clean => {
@@ -121,6 +143,20 @@ impl EnvPolicy {
             }
         }
     }
+}
+
+/// Append fixed Unix fallback directories to a nonempty PATH.
+pub fn harness_path(path: &OsStr) -> Option<OsString> {
+    if !cfg!(unix) || path.is_empty() {
+        return None;
+    }
+    let mut entries: Vec<_> = std::env::split_paths(path).collect();
+    for dir in HARNESS_FALLBACK_DIRS.map(PathBuf::from) {
+        if !entries.contains(&dir) {
+            entries.push(dir);
+        }
+    }
+    std::env::join_paths(entries).ok()
 }
 
 impl fmt::Debug for EnvPolicy {
@@ -335,6 +371,91 @@ impl SpawnSpec {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    async fn assert_child_path(policy: EnvPolicy, expected: &str) -> crate::Result<()> {
+        let child = crate::Supervisor::new().spawn(
+            SpawnSpec::new("/bin/sh")
+                .args(["-c", "test \"${PATH-}\" = \"$1\"", "fixture", expected])
+                .env(policy),
+        )?;
+        assert!(child.wait().await?.success(), "unexpected child PATH");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn harness_child_path_adds_fallbacks() {
+        const FIXTURE: &str = "FLEET_SYNTHETIC_PATH_FIXTURE";
+        if std::env::var_os(FIXTURE).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "spec::tests::harness_child_path_adds_fallbacks"])
+                .env_clear()
+                .env(FIXTURE, "1")
+                .env("PATH", "/fixture/bin")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            return;
+        }
+        for policy in [EnvPolicy::safe_defaults(), EnvPolicy::inherit()] {
+            assert_child_path(
+                policy.with_harness_path(),
+                "/fixture/bin:/opt/homebrew/bin:/usr/local/bin",
+            )
+            .await
+            .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn harness_child_path_keeps_order_without_duplicates() {
+        let policy = EnvPolicy::clean().set("PATH", "/fixture/first:/usr/local/bin:/fixture/last");
+        assert_child_path(
+            policy.with_harness_path().with_harness_path(),
+            "/fixture/first:/usr/local/bin:/fixture/last:/opt/homebrew/bin",
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn harness_child_path_explicit_override_wins() {
+        assert_child_path(
+            EnvPolicy::clean()
+                .set("PATH", "/fixture/bin")
+                .with_harness_path()
+                .set("PATH", "/explicit/first:/explicit/last"),
+            "/explicit/first:/explicit/last",
+        )
+        .await
+        .unwrap();
+    }
+
+    #[test]
+    fn harness_child_path_explicit_removal_wins() {
+        let policy = EnvPolicy::clean()
+            .set("PATH", "/fixture/bin")
+            .with_harness_path()
+            .remove("PATH");
+        assert!(
+            env_of(&policy).get("PATH").is_none_or(Option::is_none),
+            "explicit PATH removal must win"
+        );
+    }
+
+    #[test]
+    fn harness_child_path_leaves_missing_or_empty_path_alone() {
+        for policy in [EnvPolicy::clean(), EnvPolicy::clean().set("PATH", "")] {
+            assert_eq!(
+                policy.clone().with_harness_path(),
+                policy,
+                "missing or empty PATH must remain unchanged"
+            );
+        }
+    }
 
     fn env_of(policy: &EnvPolicy) -> std::collections::HashMap<String, Option<String>> {
         let mut cmd = tokio::process::Command::new("true");

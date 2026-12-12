@@ -480,6 +480,7 @@ pub(super) async fn drive(
             Arc::new(Semaphore::new(WRITER_ENTRIES)),
             claims,
             publications,
+            Some(ingress),
         );
         let finish_output = async {
             let (sdk, SdkOutputDrained) = tokio::try_join!(async { Ok(sdk.await) }, bridge)?;
@@ -505,6 +506,16 @@ async fn admit_sdk_frame(
     let TransportFrame::Single(RawJsonRpcMessage::Request(request)) = &frame else {
         return Some(frame);
     };
+    #[cfg(test)]
+    if request.method.as_ref() == "session/prompt"
+        && let Some(publications) = publications
+    {
+        let gate = publications.prompt_admission_gate.lock().take();
+        if let Some((entered, release)) = gate {
+            let _ = entered.send(());
+            let _ = release.await;
+        }
+    }
     match claims.admit_outbound(
         &request.id,
         request.params.as_ref(),
@@ -513,6 +524,11 @@ async fn admit_sdk_frame(
         Ok(true) => Some(frame),
         Ok(false) => None,
         Err(error) => {
+            if let Some((_, check)) =
+                publications.and_then(|bridge| bridge.take_checked(&request.id))
+            {
+                check.refuse(fleet_harness::HarnessError::Busy);
+            }
             if let Some((publications, id)) = publications.zip(Publications::close_request(&frame))
             {
                 publications.refuse_unqueued_close(id);
@@ -543,15 +559,18 @@ async fn bridge_sdk(
     sdk_slots: Arc<Semaphore>,
     claims: &Claims,
     publications: Option<&Publications>,
+    ingress: Option<&Mutex<SdkIngress>>,
 ) -> Result<SdkOutputDrained, Error> {
     while let Some(mut frame) = sdk_output.next().await {
-        let prompt = match &frame {
+        let (prompt, marked) = match &frame {
             TransportFrame::Single(RawJsonRpcMessage::Request(request))
                 if request.method.as_ref() == "session/prompt" =>
             {
-                Some(request.id.clone())
+                let marked = matches!(&request.params, Some(RawJsonRpcParams::Object(params))
+                    if params.get("_meta").is_some_and(|meta| meta["fleet"]["steer"] == true));
+                (Some(request.id.clone()), marked)
             }
-            _ => None,
+            _ => (None, false),
         };
         let cancel = Publications::take_cancel(&mut frame);
         #[cfg(test)]
@@ -568,6 +587,33 @@ async fn bridge_sdk(
             .acquire_owned()
             .await
             .map_err(|_| Error::internal_error())?;
+        #[cfg(test)]
+        if prompt.is_some()
+            && let Some(publications) = publications
+        {
+            let gate = publications.prompt_enqueue_gate.lock().take();
+            if let Some((entered, release)) = gate {
+                let _ = entered.send(());
+                let _ = release.await;
+            }
+        }
+        if let Some(id) = &prompt
+            && let Some((published, check)) =
+                publications.and_then(|bridge| bridge.take_checked(id))
+        {
+            if !check.commit(id, &published, || {
+                claims
+                    .enqueue_sdk(frame, sdk_credit, &outbound)
+                    .map_err(|_| fleet_harness::HarnessError::Closed)
+            }) {
+                suppress_sdk_request(claims, ingress, id);
+            }
+            continue;
+        }
+        if marked && let Some(id) = &prompt {
+            suppress_sdk_request(claims, ingress, id);
+            continue;
+        }
         if let Some((publications, id)) =
             publications.zip(Publications::close_request(&frame).cloned())
         {
@@ -631,17 +677,8 @@ async fn write_fifo(
                 Some(outgoing.as_mut().start_send(line))
             };
             let Some(sent) = sent else {
-                if let Some((_, id)) = close.or(open)
-                    && claims.suppress_outbound(id)
-                    && let Some(ingress) = ingress
-                {
-                    let reply = TransportFrame::Single(RawJsonRpcMessage::response(
-                        id.clone(),
-                        Err(Error::request_cancelled()),
-                    ));
-                    ingress
-                        .lock()
-                        .push(reply, 0, IngressScope::LocalSettlement(id.clone()));
+                if let Some((_, id)) = close.or(open) {
+                    suppress_sdk_request(claims, ingress, id);
                 }
                 continue;
             };
@@ -659,6 +696,20 @@ async fn write_fifo(
         }
     }
     outgoing.close().await.map_err(Error::into_internal_error)
+}
+
+fn suppress_sdk_request(claims: &Claims, ingress: Option<&Mutex<SdkIngress>>, id: &RawJsonRpcId) {
+    if claims.suppress_outbound(id)
+        && let Some(ingress) = ingress
+    {
+        let reply = TransportFrame::Single(RawJsonRpcMessage::response(
+            id.clone(),
+            Err(Error::request_cancelled()),
+        ));
+        ingress
+            .lock()
+            .push(reply, 0, IngressScope::LocalSettlement(id.clone()));
+    }
 }
 
 #[cfg(test)]
@@ -2536,6 +2587,7 @@ mod tests {
             Arc::new(Semaphore::new(1)),
             &admission.claims,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -2567,14 +2619,19 @@ mod tests {
             turn: 2,
             sequence: 2,
         };
-        let first = prompts.track(&RawJsonRpcId::Number(8), first_key);
-        let steer = prompts.track(
-            &RawJsonRpcId::Number(9),
-            PromptKey {
-                sequence: 3,
-                ..first_key
-            },
-        );
+        let first = prompts
+            .track(&RawJsonRpcId::Number(8), first_key, None)
+            .unwrap();
+        let steer = prompts
+            .track(
+                &RawJsonRpcId::Number(9),
+                PromptKey {
+                    sequence: 3,
+                    ..first_key
+                },
+                None,
+            )
+            .unwrap();
         let frames = [
             r#"{"jsonrpc":"2.0","method":"session/set_mode","id":7}"#,
             r#"{"jsonrpc":"2.0","method":"session/prompt","id":8}"#,
@@ -2594,7 +2651,8 @@ mod tests {
             outbound,
             Arc::new(Semaphore::new(1)),
             &claims,
-            Some(&prompts)
+            Some(&prompts),
+            None,
         ));
         for (index, expected) in frames.into_iter().enumerate() {
             let poll = futures::poll!(&mut bridge);
@@ -2661,9 +2719,16 @@ mod tests {
             turn: 1,
             sequence: 1,
         };
-        let original = publications.track(&RawJsonRpcId::Number(101), key);
-        let steer =
-            publications.track(&RawJsonRpcId::Number(102), PromptKey { sequence: 2, ..key });
+        let original = publications
+            .track(&RawJsonRpcId::Number(101), key, None)
+            .unwrap();
+        let steer = publications
+            .track(
+                &RawJsonRpcId::Number(102),
+                PromptKey { sequence: 2, ..key },
+                None,
+            )
+            .unwrap();
         for id in [101, 102] {
             assert!(
                 admission
@@ -2686,7 +2751,8 @@ mod tests {
             admission.outbound.clone(),
             Arc::new(Semaphore::new(1)),
             &admission.claims,
-            Some(&publications)
+            Some(&publications),
+            None,
         ));
         assert!(futures::poll!(&mut bridge).is_pending());
         assert!(*original.published.borrow());
