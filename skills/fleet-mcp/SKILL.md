@@ -339,6 +339,7 @@ Create and change things:
   choice blocks open, its agent starts on the same conversation with its selected auth. It clears any
   interruption record without sending a continuation. Refused, with the reason, if it cannot resume. `scope:
   tree` also reopens stopped delegates, as parked (lazy).
+  If a launch attempt fails because the program file of a Claude or Codex session is missing when it starts or resumes, Fleet looks for it again and retries the start once, and the call returns a missing-file error if the file is still missing.
   A load-only ACP adapter must confirm the saved conversation exists before
   loading it. A refusal leaves the saved binding and prior state in place.
   `next` gives the next step for a guarded model choice. Wait for agent confirmation,

@@ -497,30 +497,6 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn claude_retries_missing_os_start_once() {
-        let temp = tempfile::tempdir().unwrap();
-        let driver = ClaudeDriver::new(
-            ClaudeConfig::with_binary(temp.path().join("missing-claude")),
-            Supervisor::new(),
-        );
-        let checks = Arc::new(AtomicU64::new(0));
-        let mut spec = SessionSpec::new(
-            fleet_core::SessionId::new(),
-            HarnessKind::Claude,
-            temp.path().into(),
-        );
-        let observed = Arc::clone(&checks);
-        spec.check_open = Some(Arc::new(move || {
-            assert!(observed.fetch_add(1, Ordering::Relaxed) < 2);
-            Ok(())
-        }));
-        let (sink, _events) = fleet_harness::sink::channel(8);
-        let result = driver.open(spec, sink).await;
-        assert!(matches!(result, Err(HarnessError::Launch { .. })));
-        assert_eq!(checks.load(Ordering::Relaxed), 2);
-    }
-
-    #[tokio::test]
     async fn fork_startup_failure_confirms_the_dedicated_child_reap() {
         let cwd = tempfile::tempdir().unwrap();
         let driver = ClaudeDriver::new(

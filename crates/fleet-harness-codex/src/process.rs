@@ -389,19 +389,34 @@ impl Connector for SpawnConnector {
             .copied()
             .chain(profile.session_assignments.iter().map(String::as_str))
             .collect();
-        let mut child = self
-            .supervisor
-            .spawn_with_env_removals(spec, removals.map(Arc::as_ref), &protected)
-            .map_err(|error| {
+        let child =
+            self.supervisor
+                .spawn_with_env_removals(spec, removals.map(Arc::as_ref), &protected);
+        let mut child = match child {
+            Ok(child) => child,
+            Err(error) => {
                 let missing = matches!(&error, fleet_proc::ProcError::Spawn { source, .. } if source.kind() == std::io::ErrorKind::NotFound);
+                #[cfg(unix)]
+                let missing = missing && {
+                    let profile = profile.clone();
+                    tokio::task::spawn_blocking(move || {
+                        if profile.binary().as_encoded_bytes().contains(&b'/') {
+                            return matches!(std::fs::exists(profile.binary()), Ok(false));
+                        }
+                        profile.with_install_key().install_file.is_none()
+                    })
+                    .await
+                    .unwrap_or(false)
+                };
                 if missing {
-                    return CodexError::MissingStartFile(program.clone());
+                    return Err(CodexError::MissingStartFile(program));
                 }
-                CodexError::Launch {
-                    program: program.clone(),
+                return Err(CodexError::Launch {
+                    program,
                     message: error.to_string(),
-                }
-            })?;
+                });
+            }
+        };
         let (Some(stdin), Some(stdout)) = (child.take_stdin(), child.take_stdout()) else {
             return Err(CodexError::Launch {
                 program,
