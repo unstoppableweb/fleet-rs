@@ -33,35 +33,13 @@ pub(crate) fn pipe_path_for_home(home: &Path) -> PathBuf {
         .get_or_init(|| current_user_sid_string().ok())
         .as_deref()
         .unwrap_or("unknown");
-    let resolved = canonicalize_best_effort(home);
-    let text = resolved.to_string_lossy();
-    let norm = match text.strip_prefix(r"\\?\UNC\") {
-        Some(rest) => format!(r"\\{rest}"),
-        None => text.strip_prefix(r"\\?\").unwrap_or(&text).to_owned(),
-    };
+    let norm = fleet_core::win_fs::normalize_pipe_home(home);
     let mut sha = Sha256::new();
-    for chunk in [sid.as_bytes(), &[0], norm.to_ascii_lowercase().as_bytes()] {
+    for chunk in [sid.as_bytes(), &[0], norm.as_bytes()] {
         sha.update(chunk);
     }
     let digest = u64::from_be_bytes(sha.finalize()[..8].try_into().unwrap_or([0; 8]));
     PathBuf::from(format!(r"\\.\pipe\fleetd-{digest:016x}"))
-}
-fn canonicalize_best_effort(path: &Path) -> PathBuf {
-    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    let (mut tail, mut cur) = (Vec::new(), abs.as_path());
-    loop {
-        if !cur.as_os_str().is_empty()
-            && let Ok(mut base) = std::fs::canonicalize(cur)
-        {
-            tail.into_iter().rev().for_each(|p| base.push(p));
-            return base;
-        }
-        let (Some(name), Some(parent)) = (cur.file_name(), cur.parent()) else {
-            return abs;
-        };
-        tail.push(name.to_os_string());
-        cur = parent;
-    }
 }
 /// Listens on a local Windows named pipe for the current user account.
 #[derive(Debug)]
@@ -208,6 +186,15 @@ mod tests {
         let verb = PathBuf::from(format!(r"\\?\{}", dir.path().display()));
         assert_eq!(pipe, pipe_path_for_home(&verb));
         assert_ne!(pipe, pipe_path_for_home(dir_b.path()));
+        assert_eq!(
+            Some(pipe.clone()),
+            fleet_core::win_fs::home_pipe_path(dir.path())
+        );
+        let missing = dir.path().join("missing-leaf");
+        assert_eq!(
+            Some(pipe_path_for_home(&missing)),
+            fleet_core::win_fs::home_pipe_path(&missing)
+        );
         let rel = Path::new("nonexistent-fleet-home-rel");
         let abs = std::env::current_dir().unwrap().join(rel);
         assert_eq!(pipe_path_for_home(rel), pipe_path_for_home(&abs));

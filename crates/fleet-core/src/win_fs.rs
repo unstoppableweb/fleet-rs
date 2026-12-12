@@ -1,0 +1,1840 @@
+//! Handle-based Windows filesystem identity, no-reparse traversal, atomic handle
+//! rename/delete, path utilities, and process/pipe helpers.
+#![expect(
+    unsafe_code,
+    reason = "isolated Win32/NT FFI for handle-relative opens, 128-bit file IDs, and handle rename/delete"
+)]
+
+use std::ffi::{OsStr, OsString, c_void};
+use std::fs::File;
+use std::io::{self, ErrorKind};
+use std::mem::{MaybeUninit, offset_of, size_of};
+use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
+use std::os::windows::fs::FileExt as _;
+use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
+use std::path::{Path, PathBuf};
+use std::ptr::{self, null_mut};
+
+/// Stable 128-bit file identity `(volume_serial_number, file_id)` from `FileIdInfo`.
+pub type StableFileId = (u64, u128);
+
+pub const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
+pub const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+pub const FILE_LIST_DIRECTORY: u32 = 0x0001;
+pub const FILE_TRAVERSE: u32 = 0x0020;
+pub const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+pub const DELETE: u32 = 0x0001_0000;
+pub const READ_CONTROL: u32 = 0x0002_0000;
+pub const SYNCHRONIZE: u32 = 0x0010_0000;
+pub const FILE_GENERIC_READ: u32 = 0x0012_0089;
+pub const DIR_READ_ACCESS: u32 =
+    FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE;
+pub const SHARE_READ: u32 = 0x0001;
+pub const SHARE_WRITE: u32 = 0x0002;
+pub const SHARE_NO_DELETE: u32 = SHARE_READ | SHARE_WRITE;
+pub const SHARE_ALL: u32 = 0x0007;
+pub const FILE_OPEN: u32 = 1;
+pub const FILE_CREATE: u32 = 2;
+pub const FILE_OPEN_IF: u32 = 3;
+pub const FILE_DIRECTORY_FILE: u32 = 0x0000_0001;
+pub const FILE_NON_DIRECTORY_FILE: u32 = 0x0000_0040;
+const INVALID_H: *mut c_void = (-1isize) as *mut c_void;
+
+type H = *mut c_void;
+type Iosb = [usize; 2];
+
+#[repr(C)]
+struct SecurityAttributes {
+    n_length: u32,
+    lp_security_descriptor: H,
+    b_inherit_handle: i32,
+}
+#[repr(C)]
+struct FileIdInfo {
+    volume_serial_number: u64,
+    file_id: [u8; 16],
+}
+#[repr(C)]
+struct UnicodeString {
+    length: u16,
+    maximum_length: u16,
+    buffer: *mut u16,
+}
+#[repr(C)]
+struct ObjectAttributes {
+    length: u32,
+    root_directory: H,
+    object_name: *mut UnicodeString,
+    attributes: u32,
+    security_descriptor: H,
+    security_quality_of_service: H,
+}
+#[repr(C)]
+struct FileRenameInfoHead {
+    flags: u32,
+    root_directory: H,
+    file_name_length: u32,
+    file_name: [u16; 1],
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn CompareStringOrdinal(s1: *const u16, n1: i32, s2: *const u16, n2: i32, ic: i32) -> i32;
+    fn CreateFileW(
+        n: *const u16,
+        a: u32,
+        s: u32,
+        sa: *const SecurityAttributes,
+        d: u32,
+        f: u32,
+        t: H,
+    ) -> H;
+    fn GetFileInformationByHandle(f: H, i: *mut [u32; 13]) -> i32;
+    fn GetFileInformationByHandleEx(f: H, class: i32, buf: H, len: u32) -> i32;
+    fn GetFinalPathNameByHandleW(f: H, s: *mut u16, cap: u32, flags: u32) -> u32;
+    fn GetNamedPipeServerProcessId(p: H, pid: *mut u32) -> i32;
+    fn OpenProcess(a: u32, inh: i32, pid: u32) -> H;
+    fn QueryFullProcessImageNameW(p: H, f: u32, s: *mut u16, n: *mut u32) -> i32;
+    fn ReOpenFile(h: H, a: u32, s: u32, f: u32) -> H;
+    fn SetFileInformationByHandle(f: H, class: i32, buf: H, len: u32) -> i32;
+}
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtCreateFile(
+        h: *mut H,
+        acc: u32,
+        oa: *mut ObjectAttributes,
+        io: *mut Iosb,
+        al: *mut i64,
+        at: u32,
+        sh: u32,
+        dp: u32,
+        op: u32,
+        ea: H,
+        el: u32,
+    ) -> i32;
+    fn NtSetInformationFile(h: H, io: *mut Iosb, info: H, len: u32, cls: u32) -> i32;
+    fn RtlNtStatusToDosError(status: i32) -> u32;
+}
+#[link(name = "bcrypt")]
+unsafe extern "system" {
+    fn BCryptOpenAlgorithmProvider(a: *mut H, id: *const u16, i: *const u16, f: u32) -> i32;
+    fn BCryptHash(a: H, s: *mut u8, sl: u32, i: *const u8, il: u32, o: *mut u8, ol: u32) -> i32;
+    fn BCryptCloseAlgorithmProvider(a: H, f: u32) -> i32;
+}
+
+fn err_k(kind: ErrorKind, msg: &'static str) -> io::Error {
+    io::Error::new(kind, msg)
+}
+
+/// Handle-level identity backed by 128-bit `FileIdInfo` and `BY_HANDLE_FILE_INFORMATION`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileIdentity {
+    pub volume_serial: u64,
+    pub file_id: u128,
+    pub links: u32,
+    pub attributes: u32,
+    pub size: u64,
+}
+
+impl FileIdentity {
+    /// Returns `(volume_serial, file_id)` or fails closed when either is zero.
+    ///
+    /// # Errors
+    /// Returns `PermissionDenied` if the volume serial number or 128-bit file ID is zero.
+    pub fn stable_id(&self) -> io::Result<StableFileId> {
+        (self.volume_serial != 0 && self.file_id != 0)
+            .then_some((self.volume_serial, self.file_id))
+            .ok_or_else(|| err_k(ErrorKind::PermissionDenied, "missing file id"))
+    }
+
+    #[must_use]
+    pub const fn is_reparse_point(&self) -> bool {
+        (self.attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+
+    #[must_use]
+    pub const fn is_dir(&self) -> bool {
+        (self.attributes & FILE_ATTRIBUTE_DIRECTORY) != 0
+    }
+}
+
+/// Queries 128-bit `FileIdInfo` and basic attributes for an open handle.
+///
+/// # Errors
+/// Fails closed if `GetFileInformationByHandleEx(FileIdInfo)` or basic info query fails.
+pub fn file_identity(file: &File) -> io::Result<FileIdentity> {
+    let h = file.as_raw_handle();
+    let mut id_info = MaybeUninit::<FileIdInfo>::zeroed();
+    let mut b = [0u32; 13];
+    let id_len = u32::try_from(size_of::<FileIdInfo>()).unwrap_or(0);
+    let ip = id_info.as_mut_ptr().cast();
+    // SAFETY: `file` owns a valid handle and `id_info` is aligned writable storage.
+    if unsafe { GetFileInformationByHandleEx(h, 18, ip, id_len) } == 0 {
+        let err = io::Error::last_os_error();
+        let raw = err.raw_os_error().map(i32::cast_unsigned);
+        if matches!(raw, Some(1 | 50 | 87)) {
+            return Err(err_k(ErrorKind::Unsupported, "FileIdInfo unavailable"));
+        }
+        return Err(err);
+    }
+    // SAFETY: `file` owns a valid handle and `b` matches `BY_HANDLE_FILE_INFORMATION` (13 `u32`s).
+    if unsafe { GetFileInformationByHandle(h, &raw mut b) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `GetFileInformationByHandleEx(FileIdInfo)` succeeded and initialized `id_info`.
+    let id = unsafe { id_info.assume_init() };
+    Ok(FileIdentity {
+        volume_serial: id.volume_serial_number,
+        file_id: u128::from_le_bytes(id.file_id),
+        links: b[10],
+        attributes: b[0],
+        size: (u64::from(b[8]) << 32) | u64::from(b[9]),
+    })
+}
+
+fn ntstatus_to_io_error(status: i32) -> io::Error {
+    match status.cast_unsigned() {
+        0xC000_0034 | 0xC000_003A => io::Error::from(ErrorKind::NotFound),
+        0xC000_0035 => io::Error::from(ErrorKind::AlreadyExists),
+        0xC000_0022 => io::Error::from(ErrorKind::PermissionDenied),
+        0xC000_0103 => io::Error::from(ErrorKind::NotADirectory),
+        0xC000_00BA => io::Error::from(ErrorKind::IsADirectory),
+        0xC000_0033 | 0xC000_000D => io::Error::from(ErrorKind::InvalidInput),
+        _ => {
+            // SAFETY: `RtlNtStatusToDosError` is a pure status mapping call.
+            let dos = unsafe { RtlNtStatusToDosError(status) };
+            if dos == 317 {
+                io::Error::other(format!("NTSTATUS 0x{:08x}", status.cast_unsigned()))
+            } else {
+                io::Error::from_raw_os_error(i32::try_from(dos).unwrap_or(0))
+            }
+        }
+    }
+}
+
+fn validate_component(name: &OsStr) -> io::Result<Vec<u16>> {
+    let inv = |m| err_k(ErrorKind::InvalidInput, m);
+    if name.is_empty() {
+        return Err(inv("empty component"));
+    }
+    let w: Vec<u16> = name.encode_wide().collect();
+    if w.len() * 2 > usize::from(u16::MAX) - 2 {
+        return Err(inv("component too long"));
+    }
+    if w == [u16::from(b'.')] || w == [u16::from(b'.'), u16::from(b'.')] {
+        return Err(inv("traversal component"));
+    }
+    if w.iter().any(|&u| matches!(u, 0 | 0x2F | 0x3A | 0x5C)) {
+        return Err(inv("invalid component char"));
+    }
+    Ok(w)
+}
+
+const OBJ_CASE_INSENSITIVE: u32 = 0x0000_0040;
+
+unsafe fn open_child_raw(
+    dir: &File,
+    name: &OsStr,
+    (access, share, disp, opts, obj_attrs): (u32, u32, u32, u32, u32),
+    sd: *mut c_void,
+) -> io::Result<File> {
+    let mut w = validate_component(name)?;
+    if disp != FILE_OPEN && is_reserved_device_name(&name.to_string_lossy()) {
+        return Err(err_k(ErrorKind::InvalidInput, "reserved device name"));
+    }
+    let n = u16::try_from(w.len() * 2).map_err(|_| err_k(ErrorKind::InvalidInput, "name long"))?;
+    let mut us = UnicodeString {
+        length: n,
+        maximum_length: n,
+        buffer: w.as_mut_ptr(),
+    };
+    let mut oa = ObjectAttributes {
+        length: u32::try_from(size_of::<ObjectAttributes>()).unwrap_or(0),
+        root_directory: dir.as_raw_handle(),
+        object_name: &raw mut us,
+        attributes: obj_attrs,
+        security_descriptor: sd,
+        security_quality_of_service: null_mut(),
+    };
+    let (mut iosb, mut h, n0): (Iosb, H, H) = ([0; 2], null_mut(), null_mut());
+    let acc = access | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+    let opt = opts | 0x0020_0020; // FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT
+    let a = if (opts & FILE_DIRECTORY_FILE) != 0 {
+        0x10
+    } else {
+        0x80
+    };
+    let (hp, oap, ip) = (&raw mut h, &raw mut oa, &raw mut iosb);
+    // SAFETY: `dir`, `oa`, `us`, and caller-supplied `sd` remain valid across the call.
+    let st = unsafe { NtCreateFile(hp, acc, oap, ip, null_mut(), a, share, disp, opt, n0, 0) };
+    if st < 0 {
+        return Err(ntstatus_to_io_error(st));
+    }
+    if h.is_null() || h == INVALID_H {
+        return Err(io::Error::other("NtCreateFile returned invalid handle"));
+    }
+    // SAFETY: `NtCreateFile` succeeded and returned an owned handle.
+    let file = unsafe { File::from_raw_handle(h) };
+    let validate = || -> io::Result<()> {
+        let id = file_identity(&file)?;
+        if id.is_reparse_point() {
+            return Err(err_k(ErrorKind::PermissionDenied, "reparse point"));
+        }
+        if (opts & FILE_DIRECTORY_FILE) != 0 && !id.is_dir() {
+            return Err(io::Error::from(ErrorKind::NotADirectory));
+        }
+        if (opts & FILE_NON_DIRECTORY_FILE) != 0 && id.is_dir() {
+            return Err(io::Error::from(ErrorKind::IsADirectory));
+        }
+        Ok(())
+    };
+    if let Err(err) = validate() {
+        if disp == FILE_CREATE && (access & DELETE) != 0 {
+            let _ = delete_handle(&file);
+        }
+        return Err(err);
+    }
+    Ok(file)
+}
+
+/// Opens or creates a single child relative to `dir` via `NtCreateFile` without following reparse points.
+///
+/// # Safety
+/// `sd` must be null or point to a valid Win32 `SECURITY_DESCRIPTOR` alive for the call.
+///
+/// # Errors
+/// Rejects invalid component names, reparse points (`PermissionDenied`), and NT/OS errors.
+pub unsafe fn open_child_no_follow_sd(
+    dir: &File,
+    name: &OsStr,
+    access: u32,
+    share: u32,
+    disp: u32,
+    opts: u32,
+    sd: *mut c_void,
+) -> io::Result<File> {
+    // SAFETY: Caller guarantees `sd` is null or points to a valid security descriptor.
+    unsafe {
+        open_child_raw(
+            dir,
+            name,
+            (access, share, disp, opts, OBJ_CASE_INSENSITIVE),
+            sd,
+        )
+    }
+}
+
+/// Opens or creates a single child relative to `dir` without following reparse points.
+///
+/// # Errors
+/// Rejects invalid component names, reparse points (`PermissionDenied`), and NT/OS errors.
+pub fn open_child_no_follow(
+    dir: &File,
+    name: &OsStr,
+    access: u32,
+    share: u32,
+    disp: u32,
+    opts: u32,
+) -> io::Result<File> {
+    // SAFETY: Null security descriptor is always valid for `open_child_no_follow_sd`.
+    unsafe { open_child_no_follow_sd(dir, name, access, share, disp, opts, null_mut()) }
+}
+
+fn is_sep(u: u16) -> bool {
+    u == u16::from(b'\\') || u == u16::from(b'/')
+}
+
+fn eq_ascii_w(a: &[u16], b: &[u8]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|(&x, &y)| u8::try_from(x).is_ok_and(|c| c.eq_ignore_ascii_case(&y)))
+}
+
+fn parse_walk_path(path: &Path) -> io::Result<(Vec<u16>, Vec<OsString>)> {
+    let inv = |m| err_k(ErrorKind::InvalidInput, m);
+    let raw: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if raw.is_empty() || raw.contains(&0) {
+        return Err(inv("empty or NUL path"));
+    }
+    let is_drv = |s: &[u16]| {
+        s.len() >= 3
+            && u8::try_from(s[0]).is_ok_and(|c| c.is_ascii_alphabetic())
+            && s[1] == u16::from(b':')
+            && is_sep(s[2])
+    };
+    let (root_w, tail) = if raw.len() >= 8 && eq_ascii_w(&raw[..8], br"\\?\UNC\") {
+        parse_unc_walk(&raw[8..])?
+    } else if raw.len() >= 4 && eq_ascii_w(&raw[..4], br"\\?\") {
+        let rest = &raw[4..];
+        if !is_drv(rest) {
+            return Err(inv("unsupported verbatim namespace"));
+        }
+        (vec![rest[0], b':'.into(), b'\\'.into(), 0], &rest[3..])
+    } else if raw.len() >= 4 && eq_ascii_w(&raw[..4], br"\\.\") {
+        return Err(inv("device namespace refused"));
+    } else if raw.len() >= 2 && is_sep(raw[0]) && is_sep(raw[1]) {
+        parse_unc_walk(&raw[2..])?
+    } else if is_drv(&raw) {
+        (
+            vec![raw[0], u16::from(b':'), u16::from(b'\\'), 0],
+            &raw[3..],
+        )
+    } else {
+        return Err(inv("path must be absolute drive or UNC"));
+    };
+    let mut parts = Vec::new();
+    for seg in tail.split(|&u| is_sep(u)).filter(|s| !s.is_empty()) {
+        let os = OsString::from_wide(seg);
+        let _ = validate_component(&os)?;
+        parts.push(os);
+    }
+    Ok((root_w, parts))
+}
+
+fn parse_unc_walk(rest: &[u16]) -> io::Result<(Vec<u16>, &[u16])> {
+    let bad = || err_k(ErrorKind::InvalidInput, "invalid UNC root");
+    let sep = rest.iter().position(|&u| is_sep(u)).ok_or_else(bad)?;
+    let (host, after) = (&rest[..sep], &rest[sep + 1..]);
+    let (share, tail) = after
+        .iter()
+        .position(|&u| is_sep(u))
+        .map_or((after, &[][..]), |j| (&after[..j], &after[j + 1..]));
+    let (d, q, c) = (u16::from(b'.'), u16::from(b'?'), u16::from(b':'));
+    let dot = |s: &[u16]| s.is_empty() || s == [d] || s == [d, d];
+    if dot(host)
+        || host == [q]
+        || host.iter().any(|&u| u == c || u <= 0x20)
+        || dot(share)
+        || share.iter().any(|&u| u == c || u < 0x20)
+    {
+        return Err(bad());
+    }
+    let mut r = Vec::with_capacity(host.len() + share.len() + 5);
+    r.extend_from_slice(&[u16::from(b'\\'), u16::from(b'\\')]);
+    r.extend_from_slice(host);
+    r.push(u16::from(b'\\'));
+    r.extend_from_slice(share);
+    r.extend_from_slice(&[u16::from(b'\\'), 0]);
+    Ok((r, tail))
+}
+
+fn open_root_no_follow(root_w: &[u16], acc: u32, share: u32) -> io::Result<File> {
+    let (p, fl) = (root_w.as_ptr(), 0x0220_0000); // BACKUP_SEMANTICS | OPEN_REPARSE_POINT
+    // SAFETY: `root_w` is NUL-terminated UTF-16.
+    let raw = unsafe { CreateFileW(p, acc, share, ptr::null(), 3, fl, null_mut()) };
+    if raw == INVALID_H {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `CreateFileW` succeeded and returned an owned handle.
+    let file = unsafe { File::from_raw_handle(raw) };
+    let id = file_identity(&file)?;
+    if id.is_reparse_point() {
+        return Err(err_k(ErrorKind::PermissionDenied, "root reparse point"));
+    }
+    if !id.is_dir() {
+        return Err(io::Error::from(ErrorKind::NotADirectory));
+    }
+    Ok(file)
+}
+
+fn walk_dirs(
+    root_w: &[u16],
+    dirs: &[OsString],
+    leaf_acc: u32,
+    leaf_share: u32,
+    disp: u32,
+    oa: u32,
+) -> io::Result<File> {
+    let mid = FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+    let (root_acc, root_share) = if dirs.is_empty() {
+        (leaf_acc, leaf_share)
+    } else {
+        (mid, SHARE_ALL)
+    };
+    let mut cur = open_root_no_follow(root_w, root_acc, root_share)?;
+    let last = dirs.len().saturating_sub(1);
+    for (i, comp) in dirs.iter().enumerate() {
+        let (acc, share) = if i == last {
+            (leaf_acc, leaf_share)
+        } else {
+            (mid, SHARE_ALL)
+        };
+        let spec = (acc, share, disp, FILE_DIRECTORY_FILE, oa);
+        // SAFETY: Null security descriptor is always valid for `open_child_raw`.
+        cur = unsafe { open_child_raw(&cur, comp, spec, null_mut()) }?;
+    }
+    Ok(cur)
+}
+
+/// Opens a directory by walking every component from root without following reparse points.
+///
+/// # Errors
+/// Fails on invalid/relative/device paths, any reparse point, non-directories, or OS errors.
+pub fn open_dir_walk_no_follow(path: &Path) -> io::Result<File> {
+    let (root_w, parts) = parse_walk_path(path)?;
+    walk_dirs(
+        &root_w,
+        &parts,
+        DIR_READ_ACCESS,
+        SHARE_ALL,
+        FILE_OPEN,
+        OBJ_CASE_INSENSITIVE,
+    )
+}
+
+/// Walks every parent component without following reparse points, returning `(parent, leaf)`.
+///
+/// # Errors
+/// Fails on root-only/relative/device paths, trailing separators, intermediate reparse points, or OS errors.
+pub fn open_parent_and_leaf_no_follow(path: &Path) -> io::Result<(File, OsString)> {
+    if path.as_os_str().encode_wide().last().is_some_and(is_sep) {
+        return Err(err_k(
+            ErrorKind::InvalidInput,
+            "file path has trailing separator",
+        ));
+    }
+    let (root_w, mut parts) = parse_walk_path(path)?;
+    let leaf = parts
+        .pop()
+        .ok_or_else(|| err_k(ErrorKind::InvalidInput, "path has no leaf"))?;
+    let traverse = FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+    Ok((
+        walk_dirs(
+            &root_w,
+            &parts,
+            traverse,
+            SHARE_ALL,
+            FILE_OPEN,
+            OBJ_CASE_INSENSITIVE,
+        )?,
+        leaf,
+    ))
+}
+
+fn walk_existing_prefix_inner(
+    path: &Path,
+    share: u32,
+    pin_all: bool,
+) -> io::Result<(Vec<File>, Vec<OsString>)> {
+    let (root_w, mut parts) = parse_walk_path(path)?;
+    if parts.is_empty() {
+        return Err(err_k(ErrorKind::InvalidInput, "path has no leaf"));
+    }
+    let mid = FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+    let mut pinned = vec![open_root_no_follow(&root_w, mid, share)?];
+    let parent_count = parts.len() - 1;
+    for i in 0..parent_count {
+        let spec = (
+            mid,
+            share,
+            FILE_OPEN,
+            FILE_DIRECTORY_FILE,
+            OBJ_CASE_INSENSITIVE,
+        );
+        let cur = pinned.last().ok_or_else(|| io::Error::other("no root"))?;
+        // SAFETY: Null security descriptor is always valid for `open_child_raw`.
+        match unsafe { open_child_raw(cur, &parts[i], spec, null_mut()) } {
+            Ok(next) => {
+                if pin_all {
+                    pinned.push(next);
+                } else {
+                    pinned[0] = next;
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                let tail = parts.split_off(i);
+                return Ok((pinned, tail));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    let tail = parts.split_off(parent_count);
+    Ok((pinned, tail))
+}
+
+/// Walks existing parent components from root without following reparse points or creating
+/// directories, returning `(deepest_existing_parent, remaining_components)`.
+///
+/// # Errors
+/// Fails on root-only/relative/device paths, any reparse point (`PermissionDenied`),
+/// non-directory ancestors (`NotADirectory`), or OS errors.
+pub fn walk_existing_prefix_no_follow(path: &Path) -> io::Result<(File, Vec<OsString>)> {
+    let (mut handles, tail) = walk_existing_prefix_inner(path, SHARE_ALL, false)?;
+    let cur = handles.pop().ok_or_else(|| io::Error::other("no root"))?;
+    Ok((cur, tail))
+}
+
+/// Walks existing parent components from root without following reparse points, pinning every
+/// opened ancestor handle with `SHARE_NO_DELETE`, and returning `(pinned_ancestors, tail)`.
+///
+/// # Errors
+/// Fails on root-only/relative/device paths, any reparse point (`PermissionDenied`),
+/// non-directory ancestors (`NotADirectory`), sharing violations, or OS errors.
+pub fn walk_existing_prefix_pinned_no_follow(
+    path: &Path,
+) -> io::Result<(Vec<File>, Vec<OsString>)> {
+    walk_existing_prefix_inner(path, SHARE_NO_DELETE, true)
+}
+
+/// Opens a regular file by walking parent directories and opening the leaf without following reparse points.
+///
+/// # Errors
+/// Fails on invalid paths, any reparse point (`PermissionDenied`), directories (`IsADirectory`), or OS errors.
+pub fn open_file_walk_no_follow(path: &Path, access: u32, share: u32) -> io::Result<File> {
+    let (parent, leaf) = open_parent_and_leaf_no_follow(path)?;
+    let file = open_child_no_follow(&parent, &leaf, access, share, FILE_OPEN, 0)?;
+    if file_identity(&file)?.is_dir() {
+        return Err(io::Error::from(ErrorKind::IsADirectory));
+    }
+    Ok(file)
+}
+
+/// Returns the normalized DOS final path for an opened file or directory handle.
+///
+/// # Errors
+/// Returns an OS error if `GetFinalPathNameByHandleW` fails or the path keeps growing.
+pub fn handle_final_path(file: &File) -> io::Result<PathBuf> {
+    let (h, mut cap) = (file.as_raw_handle(), 260usize);
+    for _ in 0..4 {
+        let mut buf = vec![0u16; cap];
+        let c = u32::try_from(buf.len()).unwrap_or(u32::MAX);
+        // SAFETY: `buf` holds `c` UTF-16 code units (`FILE_NAME_NORMALIZED | VOLUME_NAME_DOS`).
+        let len = unsafe { GetFinalPathNameByHandleW(h, buf.as_mut_ptr(), c, 0) };
+        if len == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let n = usize::try_from(len).unwrap_or(usize::MAX);
+        if n < buf.len() {
+            return Ok(PathBuf::from(OsString::from_wide(&buf[..n])));
+        }
+        cap = n.saturating_add(16);
+    }
+    Err(io::Error::other("final handle path grew"))
+}
+
+type SameAuthorityParts = (Vec<u16>, Vec<OsString>, Vec<OsString>);
+
+fn parse_same_authority(tp: &Path, rp: &Path) -> io::Result<Option<SameAuthorityParts>> {
+    let (t_root, t_parts) = parse_walk_path(tp)?;
+    let (r_root, r_parts) = parse_walk_path(rp)?;
+    Ok(eq_wide_ci(&t_root, &r_root).then_some((t_root, t_parts, r_parts)))
+}
+
+/// Reports whether `target` resides inside `root` by verifying volume serials and root authority,
+/// reconnecting `target`'s ancestor at `root`'s depth to `root`, walking the remaining suffix
+/// relative to `root` without following reparse points while excluding concurrent renames
+/// (`SHARE_NO_DELETE`), and re-checking handle identity and final paths.
+///
+/// # Errors
+/// Fails if either handle lacks a valid `StableFileId`, `root` is not a directory, or path query fails.
+pub fn is_within_dir_handle(target: &File, root: &File) -> io::Result<bool> {
+    is_within_dir_handle_inner(target, root, || ())
+}
+
+fn is_within_dir_handle_inner(
+    target: &File,
+    root: &File,
+    on_pinned: impl FnOnce(),
+) -> io::Result<bool> {
+    let (tinfo, rinfo) = (file_identity(target)?, file_identity(root)?);
+    if rinfo.is_reparse_point() || !rinfo.is_dir() {
+        return Err(err_k(ErrorKind::PermissionDenied, "root not a directory"));
+    }
+    let (tid, rid) = (tinfo.stable_id()?, rinfo.stable_id()?);
+    if tinfo.is_reparse_point() || tid.0 != rid.0 {
+        return Ok(false);
+    }
+    let tp = match handle_final_path(target) {
+        Ok(p) => p,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    let rp = handle_final_path(root)?;
+    let Some((t_root, t_parts, r_parts)) = parse_same_authority(&tp, &rp)? else {
+        return Ok(false);
+    };
+    if tid == rid {
+        return Ok(true);
+    }
+    if t_parts.len() <= r_parts.len() {
+        return Ok(false);
+    }
+    let is_containment_miss = |e: &io::Error| {
+        matches!(
+            e.kind(),
+            ErrorKind::NotFound | ErrorKind::PermissionDenied | ErrorKind::NotADirectory
+        ) || e.raw_os_error() == Some(32)
+    };
+    let mid = FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+    // Walk `target`'s kernel-normalized final path to `root`'s depth with exact-case lookups
+    // (`obj_attrs = 0`) and `SHARE_NO_DELETE` on `boundary` so case-sensitive sibling directories
+    // are never conflated and concurrent renames are excluded while pinned.
+    let boundary = match walk_dirs(
+        &t_root,
+        &t_parts[..r_parts.len()],
+        mid,
+        SHARE_NO_DELETE,
+        FILE_OPEN,
+        0,
+    ) {
+        Ok(b) => b,
+        Err(e) if is_containment_miss(&e) => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    if file_identity(&boundary)?.stable_id()? != rid {
+        return Ok(false);
+    }
+    let suffix = &t_parts[r_parts.len()..];
+    let mut held = Vec::with_capacity(suffix.len());
+    held.push(boundary);
+    for comp in &suffix[..suffix.len() - 1] {
+        let spec = (mid, SHARE_NO_DELETE, FILE_OPEN, FILE_DIRECTORY_FILE, 0);
+        // SAFETY: Null security descriptor is always valid for `open_child_raw`.
+        let next =
+            match unsafe { open_child_raw(held.last().unwrap_or(root), comp, spec, null_mut()) } {
+                Ok(d) => d,
+                Err(e) if is_containment_miss(&e) => return Ok(false),
+                Err(e) => return Err(e),
+            };
+        held.push(next);
+    }
+    let leaf = &suffix[suffix.len() - 1];
+    // Request `FILE_TRAVERSE` for directories and `FILE_LIST_DIRECTORY` (`FILE_READ_DATA`) for
+    // files so NT enforces `SHARE_NO_DELETE` in `IoCheckShareAccess` without requiring list
+    // permission on traverse-only directories.
+    let leaf_acc = if tinfo.is_dir() {
+        FILE_TRAVERSE | FILE_READ_ATTRIBUTES
+    } else {
+        FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES
+    };
+    let leaf_spec = (leaf_acc, SHARE_NO_DELETE, FILE_OPEN, 0, 0);
+    // SAFETY: Null security descriptor is always valid for `open_child_raw`.
+    let reached =
+        match unsafe { open_child_raw(held.last().unwrap_or(root), leaf, leaf_spec, null_mut()) } {
+            Ok(f) => f,
+            Err(e) if is_containment_miss(&e) => return Ok(false),
+            Err(e) => return Err(e),
+        };
+    if file_identity(&reached)?.stable_id()? != tid {
+        return Ok(false);
+    }
+    on_pinned();
+    let stable = match handle_final_path(target) {
+        Ok(tp2) => tp2 == tp && handle_final_path(root)? == rp,
+        Err(e) if e.kind() == ErrorKind::NotFound => false,
+        Err(e) => return Err(e),
+    };
+    drop(reached);
+    drop(held);
+    Ok(stable)
+}
+
+/// Reads `buf.len()` bytes at `offset` via `ReOpenFile` with 128-bit `StableFileId` check,
+/// leaving `file`'s cursor unchanged.
+///
+/// # Errors
+/// Returns `PermissionDenied` on identity mismatch, `UnexpectedEof` on short read, or OS error.
+pub fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> io::Result<()> {
+    let expected = file_identity(file)?.stable_id()?;
+    if buf.is_empty() {
+        return Ok(());
+    }
+    // SAFETY: `file` owns a valid handle; `ReOpenFile` returns an independent handle or invalid.
+    let reopened = unsafe {
+        let raw = ReOpenFile(file.as_raw_handle(), FILE_GENERIC_READ, SHARE_ALL, 0);
+        if raw == INVALID_H {
+            return Err(io::Error::last_os_error());
+        }
+        File::from_raw_handle(raw)
+    };
+    if file_identity(&reopened)?.stable_id()? != expected {
+        return Err(err_k(ErrorKind::PermissionDenied, "reopened id mismatch"));
+    }
+    while !buf.is_empty() {
+        let n = reopened.seek_read(buf, offset)?;
+        if n == 0 {
+            return Err(err_k(ErrorKind::UnexpectedEof, "short read"));
+        }
+        buf = &mut buf[n..];
+        offset = offset
+            .checked_add(n as u64)
+            .ok_or_else(|| err_k(ErrorKind::InvalidInput, "offset overflow"))?;
+    }
+    Ok(())
+}
+
+/// Renames an open handle (`DELETE`) into `dst_dir` under `dst_name` via
+/// `NtSetInformationFile(FileRenameInformationEx)` with `FileRenameInformation` fallback.
+///
+/// # Errors
+/// Fails on invalid single-component `dst_name` or NT/OS rename errors.
+pub fn rename_handle_to(f: &File, dir: &File, name: &OsStr, replace: bool) -> io::Result<()> {
+    let w = validate_component(name)?;
+    if is_reserved_device_name(&name.to_string_lossy()) {
+        return Err(err_k(ErrorKind::InvalidInput, "reserved device name"));
+    }
+    let nb = u32::try_from(w.len() * 2).map_err(|_| err_k(ErrorKind::InvalidInput, "long"))?;
+    let tot = (offset_of!(FileRenameInfoHead, file_name) + w.len() * 2)
+        .max(size_of::<FileRenameInfoHead>());
+    let tot_u32 = u32::try_from(tot).map_err(|_| err_k(ErrorKind::InvalidInput, "overflow"))?;
+    let mut buf = vec![0usize; tot.div_ceil(size_of::<usize>())];
+    let mut iosb: Iosb = [0; 2];
+    let head = buf.as_mut_ptr().cast::<FileRenameInfoHead>();
+    let h = f.as_raw_handle();
+    // SAFETY: `buf` is aligned to `usize` (>= `FileRenameInfoHead`) and holds `tot` bytes.
+    let st = unsafe {
+        (*head).flags = if replace { 3 } else { 0 }; // REPLACE_IF_EXISTS | POSIX_SEMANTICS
+        (*head).root_directory = dir.as_raw_handle();
+        (*head).file_name_length = nb;
+        let dst = (&raw mut (*head).file_name).cast::<u16>();
+        ptr::copy_nonoverlapping(w.as_ptr(), dst, w.len());
+        NtSetInformationFile(h, &raw mut iosb, head.cast(), tot_u32, 65)
+    };
+    if st >= 0 {
+        return Ok(());
+    }
+    let u = st.cast_unsigned();
+    if !matches!(u, 0xC000_0002 | 0xC000_0003 | 0xC000_000D | 0xC000_00BB) {
+        return Err(ntstatus_to_io_error(st));
+    }
+    // SAFETY: `head` stays valid; set leading `BOOLEAN ReplaceIfExists` for legacy rename.
+    let fb = unsafe {
+        (*head).flags = u32::from(replace);
+        NtSetInformationFile(h, &raw mut iosb, head.cast(), tot_u32, 10)
+    };
+    if fb >= 0 {
+        Ok(())
+    } else {
+        Err(ntstatus_to_io_error(fb))
+    }
+}
+
+/// Unlinks an open handle (`DELETE`) via `FileDispositionInfoEx` with `FileDispositionInfo` fallback.
+///
+/// # Errors
+/// Returns `DirectoryNotEmpty` or OS errors if disposition cannot be set.
+pub fn delete_handle(file: &File) -> io::Result<()> {
+    let (h, ex, leg) = (file.as_raw_handle(), 3u32, 1u8); // DELETE | POSIX_SEMANTICS
+    let ep = ptr::from_ref(&ex).cast_mut().cast();
+    // SAFETY: `file` is valid and `ex` matches `FILE_DISPOSITION_INFO_EX` (`u32` flags).
+    if unsafe { SetFileInformationByHandle(h, 21, ep, 4) } != 0 {
+        return Ok(());
+    }
+    let err = io::Error::last_os_error();
+    if !matches!(
+        err.raw_os_error().map(i32::cast_unsigned),
+        Some(1 | 50 | 87)
+    ) {
+        return Err(err);
+    }
+    let lp = ptr::from_ref(&leg).cast_mut().cast();
+    // SAFETY: `file` is valid and `leg` matches `FILE_DISPOSITION_INFO` (`BOOLEAN DeleteFile`).
+    if unsafe { SetFileInformationByHandle(h, 4, lp, 1) } != 0 {
+        return Ok(());
+    }
+    Err(io::Error::last_os_error())
+}
+
+/// Strips a Windows verbatim prefix (`\\?\` or `\\?\UNC\`).
+#[must_use]
+pub fn strip_verbatim(path: &str) -> String {
+    if path
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case(r"\\?\UNC\"))
+    {
+        format!(r"\\{}", &path[8..])
+    } else {
+        path.strip_prefix(r"\\?\").unwrap_or(path).to_owned()
+    }
+}
+
+fn eq_wide_ci(a: &[u16], b: &[u16]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    if a.is_empty() {
+        return true;
+    }
+    let Ok(n) = i32::try_from(a.len()) else {
+        return false;
+    };
+    // SAFETY: `a` and `b` both hold `n` valid UTF-16 code units; `CSTR_EQUAL` is `2`.
+    unsafe { CompareStringOrdinal(a.as_ptr(), n, b.as_ptr(), n, 1) == 2 }
+}
+
+fn norm_sep_wide(path: &Path) -> Vec<u16> {
+    let raw: Vec<u16> = path.as_os_str().encode_wide().collect();
+    let mut out = if raw.len() >= 8 && eq_ascii_w(&raw[..8], br"\\?\UNC\") {
+        [&[92u16, 92][..], &raw[8..]].concat()
+    } else if raw.len() >= 4 && eq_ascii_w(&raw[..4], br"\\?\") {
+        raw[4..].to_vec()
+    } else {
+        raw
+    };
+    for u in &mut out {
+        if *u == u16::from(b'/') {
+            *u = u16::from(b'\\');
+        }
+    }
+    out
+}
+
+fn trim_norm_wide(s: &[u16]) -> &[u16] {
+    let sep = u16::from(b'\\');
+    let mut end = s.len();
+    while end > 0 && s[end - 1] == sep {
+        end -= 1;
+    }
+    let t = &s[..end];
+    if t.is_empty() && s.first() == Some(&sep) {
+        return &s[..1];
+    }
+    let drv = t.len() == 2
+        && u8::try_from(t[0]).is_ok_and(|c| c.is_ascii_alphabetic())
+        && t[1] == u16::from(b':');
+    if drv && s.len() > 2 { &s[..3] } else { t }
+}
+
+/// Case-insensitive, separator- and verbatim-normalized path equality over native UTF-16 units.
+#[must_use]
+pub fn path_eq_ci(a: &Path, b: &Path) -> bool {
+    let (na, nb) = (norm_sep_wide(a), norm_sep_wide(b));
+    eq_wide_ci(trim_norm_wide(&na), trim_norm_wide(&nb))
+}
+
+/// Case-insensitive, component-boundary prefix check preserving the suffix's native UTF-16 units.
+#[must_use]
+pub fn strip_prefix_ci(path: &Path, root: &Path) -> Option<PathBuf> {
+    let sep = u16::from(b'\\');
+    let (p_raw, r_raw) = (norm_sep_wide(path), norm_sep_wide(root));
+    let (p, r) = (trim_norm_wide(&p_raw), trim_norm_wide(&r_raw));
+    if r.is_empty() || p.len() < r.len() || !eq_wide_ci(&p[..r.len()], r) {
+        return None;
+    }
+    if r == [sep] && p.starts_with(&[sep, sep]) {
+        return None;
+    }
+    let trim_lead = |mut s: &[u16]| {
+        while let Some(rest) = s.strip_prefix(&[sep]) {
+            s = rest;
+        }
+        PathBuf::from(OsString::from_wide(s))
+    };
+    let tail = &p[r.len()..];
+    if tail.is_empty() {
+        Some(PathBuf::new())
+    } else if r.last() == Some(&sep) {
+        Some(trim_lead(tail))
+    } else if r.last() == Some(&u16::from(b':')) {
+        None
+    } else {
+        tail.strip_prefix(&[sep]).map(trim_lead)
+    }
+}
+
+/// Reports whether `path` is equal to or under `root` (case-insensitive, component-bounded).
+#[must_use]
+pub fn path_starts_with_ci(path: &Path, root: &Path) -> bool {
+    strip_prefix_ci(path, root).is_some()
+}
+
+/// Reports whether a path component is a Windows reserved DOS device name or ends with `.`/`' '`.
+#[must_use]
+pub fn is_reserved_device_name(name: &str) -> bool {
+    if name.is_empty() || name.ends_with(['.', ' ']) {
+        return true;
+    }
+    let s = name.split('.').next().unwrap_or("").trim_end_matches(' ');
+    if ["con", "prn", "aux", "nul", "conin$", "conout$"]
+        .iter()
+        .any(|k| s.eq_ignore_ascii_case(k))
+    {
+        return true;
+    }
+    if s.len() >= 4 && s.is_char_boundary(3) {
+        let mut chars = s[3..].chars();
+        if let (Some(ch), None) = (chars.next(), chars.next()) {
+            let sup = matches!(ch, '\u{00B9}' | '\u{00B2}' | '\u{00B3}');
+            if s[..3].eq_ignore_ascii_case("com") {
+                return matches!(ch, '1'..='9') || sup;
+            }
+            if s[..3].eq_ignore_ascii_case("lpt") {
+                return ch.is_ascii_digit() || sup;
+            }
+        }
+    }
+    false
+}
+
+fn open_proc_query(pid: u32) -> io::Result<OwnedHandle> {
+    // SAFETY: `OpenProcess` returns null or an owned handle with `PROCESS_QUERY_LIMITED_INFORMATION`.
+    let raw = unsafe { OpenProcess(0x1000, 0, pid) };
+    if raw.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `raw` is a fresh non-null process handle.
+    Ok(unsafe { OwnedHandle::from_raw_handle(raw) })
+}
+
+/// Returns the full Win32 executable image path for process `pid`.
+///
+/// # Errors
+/// Returns an OS error if `pid` cannot be opened or `QueryFullProcessImageNameW` fails.
+pub fn process_image_path(pid: u32) -> io::Result<PathBuf> {
+    let proc = open_proc_query(pid)?;
+    let (h, mut cap) = (proc.as_raw_handle(), 1024usize);
+    for _ in 0..4 {
+        let mut buf = vec![0u16; cap];
+        let mut len = u32::try_from(buf.len()).unwrap_or(u32::MAX);
+        // SAFETY: `h` has query access and `buf` holds `len` u16 elements.
+        if unsafe { QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &raw mut len) } != 0 {
+            let n = usize::try_from(len).unwrap_or(0).min(buf.len());
+            return Ok(PathBuf::from(OsString::from_wide(&buf[..n])));
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(122) {
+            cap = cap.saturating_mul(2);
+            continue;
+        }
+        return Err(err);
+    }
+    Err(io::Error::other("process image path grew"))
+}
+
+/// Queries the server PID of a local Windows named pipe (`\\.\pipe\...`).
+#[must_use]
+pub fn named_pipe_server_pid(pipe: &Path) -> Option<u32> {
+    let t = pipe.to_str().filter(|t| {
+        t.len() > 9
+            && t.get(..9)
+                .is_some_and(|p| p.eq_ignore_ascii_case(r"\\.\pipe\"))
+            && !t.contains('\0')
+    })?;
+    let w: Vec<u16> = OsStr::new(t).encode_wide().chain(Some(0)).collect();
+    let mut pid = 0u32;
+    // SAFETY: `w` is NUL-terminated UTF-16; `FILE_READ_ATTRIBUTES` + identification SQOS.
+    let ok = unsafe {
+        let r = CreateFileW(w.as_ptr(), 0x80, 0, ptr::null(), 3, 0x0011_0000, null_mut());
+        if r == INVALID_H {
+            return None;
+        }
+        let h = OwnedHandle::from_raw_handle(r);
+        GetNamedPipeServerProcessId(h.as_raw_handle(), &raw mut pid)
+    };
+    (ok != 0 && pid > 0).then_some(pid)
+}
+
+/// Canonicalizes `path`, or canonicalizes its deepest existing ancestor and re-appends the tail.
+#[must_use]
+pub fn canonicalize_best_effort(path: &Path) -> PathBuf {
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    if let Ok(canon) = std::fs::canonicalize(&abs) {
+        return canon;
+    }
+    let mut tail = Vec::new();
+    let mut current = abs.as_path();
+    while let Some(name) = current.file_name() {
+        tail.push(name.to_os_string());
+        let Some(parent) = current.parent() else {
+            break;
+        };
+        if !parent.as_os_str().is_empty()
+            && let Ok(mut base) = std::fs::canonicalize(parent)
+        {
+            for part in tail.into_iter().rev() {
+                base.push(part);
+            }
+            return base;
+        }
+        current = parent;
+    }
+    abs
+}
+
+/// Normalizes a home path for deterministic Windows named-pipe derivation.
+#[must_use]
+pub fn normalize_pipe_home(home: &Path) -> String {
+    let resolved = canonicalize_best_effort(home);
+    strip_verbatim(&resolved.to_string_lossy()).to_ascii_lowercase()
+}
+
+/// Computes the deterministic daemon named-pipe path for `home` under the current user SID.
+#[must_use]
+pub fn home_pipe_path(home: &Path) -> Option<PathBuf> {
+    let sid = crate::win_ipc_acl::current_user_sid_string().ok()?;
+    let norm = normalize_pipe_home(home);
+    let data = [sid.as_bytes(), &[0], norm.as_bytes()].concat();
+    let (mut alg, sha, mut out) = (null_mut(), [83u16, 72, 65, 50, 53, 54, 0], [0u8; 32]);
+    // SAFETY: `sha` is NUL-terminated `"SHA256"`; `BCryptOpen/Hash/Close` use valid buffers.
+    let st = unsafe {
+        if BCryptOpenAlgorithmProvider(&raw mut alg, sha.as_ptr(), null_mut(), 0) != 0 {
+            return None;
+        }
+        let op = out.as_mut_ptr();
+        let r = u32::try_from(data.len()).map_or(-1, |l| {
+            BCryptHash(alg, null_mut(), 0, data.as_ptr(), l, op, 32)
+        });
+        BCryptCloseAlgorithmProvider(alg, 0);
+        r
+    };
+    let p: [u8; 8] = out[..8].try_into().ok()?;
+    (st == 0).then(|| PathBuf::from(format!(r"\\.\pipe\fleetd-{:016x}", u64::from_be_bytes(p))))
+}
+
+/// Probes the server PID of the deterministic daemon named pipe for `home`.
+#[must_use]
+pub fn home_pipe_server_pid(home: &Path) -> Option<u32> {
+    home_pipe_path(home).and_then(|pipe| named_pipe_server_pid(&pipe))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::OpenOptions;
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    use super::*;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn DeviceIoControl(
+            h: H,
+            code: u32,
+            ib: *const u8,
+            il: u32,
+            ob: H,
+            ol: u32,
+            br: *mut u32,
+            ov: H,
+        ) -> i32;
+        fn LocalFree(mem: H) -> H;
+    }
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            s: *const u16,
+            r: u32,
+            sd: *mut H,
+            n: *mut u32,
+        ) -> i32;
+        fn SetKernelObjectSecurity(h: H, info: u32, sd: H) -> i32;
+    }
+
+    fn create_ntfs_junction(junction: &Path, target: &Path) -> io::Result<()> {
+        std::fs::create_dir(junction)?;
+        let print = strip_verbatim(&target.canonicalize()?.to_string_lossy());
+        let sub = format!(r"\??\{print}");
+        let sw: Vec<u16> = OsStr::new(&sub).encode_wide().collect();
+        let pw: Vec<u16> = OsStr::new(&print).encode_wide().collect();
+        let sb = u16::try_from(sw.len() * 2).unwrap();
+        let pb = u16::try_from(pw.len() * 2).unwrap();
+        let dlen = 8u16 + sb + 2 + pb + 2;
+        let mut buf = Vec::with_capacity(8 + usize::from(dlen));
+        buf.extend_from_slice(&0xA000_0003u32.to_le_bytes());
+        for w in [dlen, 0, 0, sb, sb + 2, pb] {
+            buf.extend_from_slice(&w.to_le_bytes());
+        }
+        for u in sw.into_iter().chain(Some(0)).chain(pw).chain(Some(0)) {
+            buf.extend_from_slice(&u.to_le_bytes());
+        }
+        let jw: Vec<u16> = junction.as_os_str().encode_wide().chain(Some(0)).collect();
+        let (jp, bp, len) = (jw.as_ptr(), buf.as_ptr(), u32::try_from(buf.len()).unwrap());
+        let (mut ret, n0) = (0u32, null_mut());
+        // SAFETY: `jw` is NUL-terminated UTF-16; `FSCTL_SET_REPARSE_POINT` receives valid `buf`.
+        unsafe {
+            let raw = CreateFileW(jp, 0x4000_0000, SHARE_ALL, ptr::null(), 3, 0x0220_0000, n0);
+            if raw == INVALID_H {
+                return Err(io::Error::last_os_error());
+            }
+            let h = OwnedHandle::from_raw_handle(raw);
+            let ok = DeviceIoControl(
+                h.as_raw_handle(),
+                0x0009_00A4,
+                bp,
+                len,
+                n0,
+                0,
+                &raw mut ret,
+                n0,
+            );
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
+
+    fn assert_denied<T: std::fmt::Debug>(res: io::Result<T>) {
+        assert_eq!(res.unwrap_err().kind(), ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn ntfs_junction_walk_rejects_intermediate_and_leaf_reparse_points() {
+        let (dir, outside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let secret = outside.path().join("target.txt");
+        std::fs::write(&secret, b"outside").unwrap();
+        let junc = dir.path().join("linkdir");
+        create_ntfs_junction(&junc, outside.path()).unwrap();
+        let (through, r, s) = (junc.join("target.txt"), FILE_GENERIC_READ, SHARE_ALL);
+        assert_denied(open_dir_walk_no_follow(&junc));
+        assert_denied(open_file_walk_no_follow(&junc, r, s));
+        assert_denied(open_file_walk_no_follow(&through, r, s));
+        assert_denied(open_parent_and_leaf_no_follow(&through));
+        assert_denied(open_dir_walk_no_follow(&junc.join("sub")));
+        assert_denied(walk_existing_prefix_no_follow(&junc.join("new/leaf")));
+        assert!(!outside.path().join("new").exists());
+        assert_eq!(
+            walk_existing_prefix_no_follow(Path::new(r"C:\"))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+        let dir_h = open_dir_walk_no_follow(dir.path()).unwrap();
+        let junc_w: Vec<u16> = junc.as_os_str().encode_wide().chain(Some(0)).collect();
+        // SAFETY: `junc_w` is NUL-terminated; opens the reparse point itself without following.
+        let raw = unsafe {
+            CreateFileW(
+                junc_w.as_ptr(),
+                FILE_READ_ATTRIBUTES,
+                SHARE_ALL,
+                ptr::null(),
+                3,
+                0x0220_0000,
+                null_mut(),
+            )
+        };
+        assert_ne!(raw, INVALID_H);
+        // SAFETY: `CreateFileW` succeeded with an owned handle.
+        let junc_h = unsafe { File::from_raw_handle(raw) };
+        assert!(!is_within_dir_handle(&junc_h, &dir_h).unwrap());
+        drop(junc_h);
+        let (existing_p, tail) = walk_existing_prefix_no_follow(&dir.path().join("a/b/c")).unwrap();
+        assert_eq!(
+            file_identity(&existing_p).unwrap().stable_id().unwrap(),
+            file_identity(&dir_h).unwrap().stable_id().unwrap()
+        );
+        assert_eq!(
+            tail,
+            vec![
+                OsString::from("a"),
+                OsString::from("b"),
+                OsString::from("c")
+            ]
+        );
+        assert!(!dir.path().join("a").exists());
+        assert_eq!(
+            home_pipe_path(&junc.join("missing-leaf")),
+            home_pipe_path(&outside.path().join("missing-leaf"))
+        );
+        std::fs::remove_dir(&junc).unwrap();
+        assert!(secret.exists());
+    }
+
+    #[test]
+    fn file_id_128_reopen_cursor_free_read_containment_and_reserved_names() {
+        for (v, i) in [(0, 0), (0, 1), (1, 0)] {
+            let fi = FileIdentity {
+                volume_serial: v,
+                file_id: i,
+                links: 1,
+                attributes: 0,
+                size: 0,
+            };
+            assert_denied(fi.stable_id());
+        }
+        let (root, sibling) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let sub = root.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let (a, b, out) = (
+            sub.join("a.txt"),
+            sub.join("b.txt"),
+            sibling.path().join("o.txt"),
+        );
+        std::fs::write(&a, b"hello world").unwrap();
+        std::fs::hard_link(&a, &b).unwrap();
+        std::fs::write(&out, b"other").unwrap();
+
+        let (r, s) = (FILE_GENERIC_READ, SHARE_ALL);
+        let mut fa = open_file_walk_no_follow(&a, r, s).unwrap();
+        let fb = open_file_walk_no_follow(&b, r, s).unwrap();
+        let (ia, ib) = (file_identity(&fa).unwrap(), file_identity(&fb).unwrap());
+        assert_eq!(ia.stable_id().unwrap(), ib.stable_id().unwrap());
+        assert_eq!(
+            (ia.links, ia.size, ia.is_reparse_point(), ia.is_dir()),
+            (2, 11, false, false)
+        );
+
+        fa.seek(SeekFrom::Start(2)).unwrap();
+        let (mut head, mut next, mut ro_buf) = ([0u8; 5], [0u8; 1], [0u8; 5]);
+        read_exact_at(&fa, &mut head, 6).unwrap();
+        assert_eq!((&head, fa.stream_position().unwrap()), (b"world", 2));
+        fa.read_exact(&mut next).unwrap();
+        assert_eq!(&next, b"l");
+
+        let ro = OpenOptions::new()
+            .read(true)
+            .share_mode(SHARE_READ)
+            .open(&a)
+            .unwrap();
+        read_exact_at(&ro, &mut ro_buf, 0).unwrap();
+        assert_eq!(&ro_buf, b"hello");
+
+        let root_h = open_dir_walk_no_follow(root.path()).unwrap();
+        let out_h = open_file_walk_no_follow(&out, r, s).unwrap();
+        assert!(is_within_dir_handle(&fa, &root_h).unwrap());
+        assert!(!is_within_dir_handle(&out_h, &root_h).unwrap());
+        assert!(is_within_dir_handle(&root_h, &root_h).unwrap());
+        assert!(open_file_walk_no_follow(&sub, r, s).is_err());
+        let stripped = strip_prefix_ci(Path::new(r"C:\Root\MyFile.Txt"), Path::new(r"c:\root"));
+        assert_eq!(stripped, Some(PathBuf::from("MyFile.Txt")));
+        assert!(!path_eq_ci(Path::new(r"C:\"), Path::new("C:")));
+        assert!(path_eq_ci(Path::new(r"C:\"), Path::new(r"c:\")));
+        assert_eq!(strip_prefix_ci(Path::new("C:"), Path::new(r"C:\")), None);
+        assert_eq!(strip_prefix_ci(Path::new(r"C:\"), Path::new("C:")), None);
+        assert_eq!(
+            strip_prefix_ci(Path::new(r"C:\sub"), Path::new(r"C:\")),
+            Some(PathBuf::from("sub"))
+        );
+        assert_eq!(
+            strip_prefix_ci(Path::new(r"C:\"), Path::new(r"c:\")),
+            Some(PathBuf::new())
+        );
+        assert!(!path_eq_ci(Path::new(r"\\srv\sh"), Path::new(r"\\srv\sh2")));
+        assert_eq!(
+            strip_prefix_ci(Path::new(r"\\srv\sh2"), Path::new(r"\\srv\sh")),
+            None
+        );
+        assert!(!path_eq_ci(Path::new(r"\"), Path::new("")));
+        assert!(path_eq_ci(Path::new(r"\"), Path::new(r"\")));
+        assert!(path_starts_with_ci(Path::new(r"\work\a"), Path::new(r"\")));
+        assert_eq!(
+            strip_prefix_ci(Path::new(r"\work\a"), Path::new(r"\")),
+            Some(PathBuf::from(r"work\a"))
+        );
+        assert_eq!(
+            strip_prefix_ci(Path::new(r"\"), Path::new(r"\")),
+            Some(PathBuf::new())
+        );
+        assert_eq!(
+            strip_prefix_ci(Path::new(r"C:\work"), Path::new(r"\")),
+            None
+        );
+        assert_eq!(
+            strip_prefix_ci(Path::new(r"\\srv\sh"), Path::new(r"\")),
+            None
+        );
+        assert!(
+            parse_same_authority(
+                Path::new(r"\\server-a\share\dir\f.txt"),
+                Path::new(r"\\server-b\share\dir")
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(
+            parse_same_authority(
+                Path::new(r"\\server-a\share1\f.txt"),
+                Path::new(r"\\server-a\share2\f.txt")
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(
+            parse_same_authority(
+                Path::new(r"\\?\UNC\SERVER-A\Share\f.txt"),
+                Path::new(r"\\server-a\share")
+            )
+            .unwrap()
+            .is_some()
+        );
+        assert!(
+            parse_same_authority(Path::new(r"C:\a\b"), Path::new(r"D:\a"))
+                .unwrap()
+                .is_none()
+        );
+        assert!(path_eq_ci(
+            Path::new(r"C:\Équipe\ÜBER"),
+            Path::new(r"c:\équipe\über")
+        ));
+        assert!(path_starts_with_ci(
+            Path::new(r"C:\Équipe\ÜBER\Sub\File.Txt"),
+            Path::new(r"c:\équipe\über")
+        ));
+        assert_eq!(
+            strip_prefix_ci(
+                Path::new(r"C:\Équipe\ÜBER\Sub\File.Txt"),
+                Path::new(r"c:\équipe\über")
+            ),
+            Some(PathBuf::from(r"Sub\File.Txt"))
+        );
+
+        let wp = |pre: &str, code: u16, tail: &str| {
+            let units: Vec<u16> = OsStr::new(pre)
+                .encode_wide()
+                .chain(Some(code))
+                .chain(OsStr::new(tail).encode_wide())
+                .collect();
+            PathBuf::from(OsString::from_wide(&units))
+        };
+        let (sr, rr) = (wp(r"C:\Root\", 0xD800, ""), wp(r"C:\Root\", 0xFFFD, ""));
+        let (sc, rc) = (
+            wp(r"c:\root\", 0xD800, r"\Leaf"),
+            wp(r"c:\root\", 0xFFFD, r"\Leaf"),
+        );
+        assert!(!path_eq_ci(&sr, &rr) && path_eq_ci(&sr, &wp(r"C:\Root\", 0xD800, "")));
+        assert_eq!(strip_prefix_ci(&rc, &sr), None);
+        assert_eq!(strip_prefix_ci(&sc, &rr), None);
+        assert_eq!(strip_prefix_ci(&sc, &sr), Some(PathBuf::from("Leaf")));
+        assert_eq!(
+            strip_prefix_ci(&sc, Path::new(r"C:\Root")),
+            Some(wp("", 0xD800, r"\Leaf"))
+        );
+
+        let sub2 = root.path().join("sub2");
+        std::fs::create_dir(&sub2).unwrap();
+        let sub2_f = sub2.join("f.txt");
+        std::fs::write(&sub2_f, b"x").unwrap();
+        let sub_h = open_dir_walk_no_follow(&sub).unwrap();
+        assert!(is_within_dir_handle(&sub_h, &root_h).unwrap());
+        let drv_root = root.path().ancestors().last().unwrap();
+        let drv_h = open_dir_walk_no_follow(drv_root).unwrap();
+        assert!(is_within_dir_handle(&fa, &drv_h).unwrap());
+        assert!(is_within_dir_handle(&sub_h, &drv_h).unwrap());
+
+        // Slash-form UNC parsing and negative namespace rejections.
+        let (unc_r, unc_p) = parse_walk_path(Path::new("//server/share/dir/file")).unwrap();
+        assert_eq!(
+            OsString::from_wide(&unc_r[..unc_r.len() - 1]),
+            r"\\server\share\"
+        );
+        assert_eq!(unc_p, vec![OsString::from("dir"), OsString::from("file")]);
+        let (mix_r, mix_p) = parse_walk_path(Path::new(r"/\server/share/a")).unwrap();
+        assert_eq!(
+            OsString::from_wide(&mix_r[..mix_r.len() - 1]),
+            r"\\server\share\"
+        );
+        assert_eq!(mix_p, vec![OsString::from("a")]);
+        for bad_unc in ["//./pipe/x", "//?/C:/x", "///x", "//server/"] {
+            assert_eq!(
+                parse_walk_path(Path::new(bad_unc)).unwrap_err().kind(),
+                ErrorKind::InvalidInput,
+                "{bad_unc}"
+            );
+        }
+
+        // Trailing separators are rejected for file opens and accepted for directory opens.
+        let trail_bs = PathBuf::from(format!(r"{}\", sub.display()));
+        let trail_fs = PathBuf::from(format!("{}/", sub.display()));
+        for tp in [&trail_bs, &trail_fs] {
+            assert_eq!(
+                open_parent_and_leaf_no_follow(tp).unwrap_err().kind(),
+                ErrorKind::InvalidInput
+            );
+            assert_eq!(
+                open_file_walk_no_follow(tp, r, s).unwrap_err().kind(),
+                ErrorKind::InvalidInput
+            );
+            open_dir_walk_no_follow(tp).unwrap();
+        }
+
+        // Traverse-only directory (no `FILE_LIST_DIRECTORY` or `READ_CONTROL`) still passes
+        // containment checks and allows relative file opens by name.
+        let trav = root.path().join("trav_only");
+        std::fs::create_dir(&trav).unwrap();
+        let trav_child = trav.join("known.txt");
+        std::fs::write(&trav_child, b"ok").unwrap();
+        let sid = crate::win_ipc_acl::current_user_sid_string().unwrap();
+        let sddl = format!("O:{sid}D:P(A;;0x001000A0;;;{sid})");
+        let sw = crate::win_ipc_acl::encode_wide_nul(OsStr::new(&sddl)).unwrap();
+        let tw = crate::win_ipc_acl::encode_wide_nul(trav.as_os_str()).unwrap();
+        let full_sd = crate::win_ipc_acl::OwnerOnlySd::for_user_ace("A;OICI;FA").unwrap();
+        // SAFETY: `tw` and `sw` are NUL-terminated UTF-16; DACL is restored before tempdir drop.
+        let trav_h = unsafe {
+            let mut raw_sd: H = null_mut();
+            assert_ne!(
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    sw.as_ptr(),
+                    1,
+                    &raw mut raw_sd,
+                    null_mut()
+                ),
+                0
+            );
+            let rw = CreateFileW(
+                tw.as_ptr(),
+                0x0004_0000,
+                SHARE_ALL,
+                ptr::null(),
+                3,
+                0x0220_0000,
+                null_mut(),
+            );
+            assert_ne!(rw, INVALID_H);
+            let rw_h = OwnedHandle::from_raw_handle(rw);
+            assert_ne!(SetKernelObjectSecurity(rw_h.as_raw_handle(), 4, raw_sd), 0);
+            LocalFree(raw_sd);
+            let rd_res = std::fs::read_dir(&trav);
+            let child_res = open_file_walk_no_follow(&trav_child, r, s).and_then(|ch| {
+                let mut buf = [0u8; 2];
+                read_exact_at(&ch, &mut buf, 0)?;
+                Ok(buf)
+            });
+            let ro = CreateFileW(
+                tw.as_ptr(),
+                FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                SHARE_ALL,
+                ptr::null(),
+                3,
+                0x0220_0000,
+                null_mut(),
+            );
+            let (ro_f, check_res) = if ro == INVALID_H {
+                (None, None)
+            } else {
+                let file = File::from_raw_handle(ro);
+                let res = is_within_dir_handle(&file, &root_h);
+                (Some(file), Some(res))
+            };
+            let restored =
+                SetKernelObjectSecurity(rw_h.as_raw_handle(), 4, full_sd.raw_descriptor());
+            assert_ne!(restored, 0);
+            assert_eq!(rd_res.unwrap_err().kind(), ErrorKind::PermissionDenied);
+            assert_eq!(child_res.unwrap(), *b"ok");
+            assert!(check_res.unwrap().unwrap());
+            ro_f.unwrap()
+        };
+        drop(trav_h);
+
+        assert!(
+            !is_within_dir_handle(&open_file_walk_no_follow(&sub2_f, r, s).unwrap(), &sub_h)
+                .unwrap()
+        );
+
+        // Moving a file or subdir out of `root` and replacing it with a decoy returns `false`.
+        let mv_dir = sub.join("movable");
+        std::fs::create_dir(&mv_dir).unwrap();
+        let mv_file = mv_dir.join("note.txt");
+        std::fs::write(&mv_file, b"orig").unwrap();
+        let mv_dir_h = open_dir_walk_no_follow(&mv_dir).unwrap();
+        let mv_file_h = open_file_walk_no_follow(&mv_file, r, s).unwrap();
+        assert!(is_within_dir_handle(&mv_dir_h, &root_h).unwrap());
+        assert!(is_within_dir_handle(&mv_file_h, &root_h).unwrap());
+        let escaped_file = sibling.path().join("escaped.txt");
+        std::fs::rename(&mv_file, &escaped_file).unwrap();
+        std::fs::write(&mv_file, b"decoy").unwrap();
+        assert!(!is_within_dir_handle(&mv_file_h, &root_h).unwrap());
+        drop(mv_file_h);
+        std::fs::remove_file(&mv_file).unwrap();
+        let escaped_dir = sibling.path().join("escaped_dir");
+        std::fs::rename(&mv_dir, &escaped_dir).unwrap();
+        std::fs::create_dir(&mv_dir).unwrap();
+        assert!(!is_within_dir_handle(&mv_dir_h, &root_h).unwrap());
+        drop(mv_dir_h);
+
+        for bad in [
+            "CON",
+            "NUL.txt",
+            "CONIN$",
+            "conout$.log",
+            "com1",
+            "com\u{00B2}",
+            "aux ",
+            "lpt0",
+            "lpt9.log",
+            "lpt\u{00B3}",
+            "trail.",
+            "trail ",
+            "",
+        ] {
+            assert!(is_reserved_device_name(bad), "{bad}");
+        }
+        for ok in ["console", "null", "com0", "com10", "lpt10", "normal.txt"] {
+            assert!(!is_reserved_device_name(ok), "{ok}");
+        }
+        let pid = std::process::id();
+        assert!(process_image_path(pid).unwrap().is_absolute());
+    }
+
+    #[test]
+    fn is_within_dir_handle_excludes_concurrent_rename_and_fails_closed_on_delete_handle() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{Arc, mpsc};
+        use std::time::{Duration, Instant};
+
+        let (root, outside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let sub = root.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let file_in = sub.join("item.txt");
+        let dir_in = sub.join("nested");
+        std::fs::write(&file_in, b"data").unwrap();
+        std::fs::create_dir(&dir_in).unwrap();
+
+        let root_h = open_dir_walk_no_follow(root.path()).unwrap();
+        let file_ro = open_file_walk_no_follow(&file_in, FILE_GENERIC_READ, SHARE_ALL).unwrap();
+        let dir_ro = open_dir_walk_no_follow(&dir_in).unwrap();
+
+        // Deterministic pinned-handle contention check on leaf file, leaf dir, and intermediate subdir.
+        let mut contention = 0usize;
+        let file_out = outside.path().join("item.txt");
+        let dir_out = outside.path().join("nested");
+        let sub_out = outside.path().join("sub");
+        assert!(
+            is_within_dir_handle_inner(&file_ro, &root_h, || {
+                assert_eq!(
+                    std::fs::rename(&file_in, &file_out)
+                        .unwrap_err()
+                        .raw_os_error(),
+                    Some(32)
+                );
+                contention += 1;
+                assert_eq!(
+                    std::fs::rename(&sub, &sub_out).unwrap_err().raw_os_error(),
+                    Some(32)
+                );
+                contention += 1;
+            })
+            .unwrap()
+        );
+        assert!(
+            is_within_dir_handle_inner(&dir_ro, &root_h, || {
+                assert_eq!(
+                    std::fs::rename(&dir_in, &dir_out)
+                        .unwrap_err()
+                        .raw_os_error(),
+                    Some(32)
+                );
+                contention += 1;
+            })
+            .unwrap()
+        );
+        assert_eq!(contention, 3);
+
+        // Holding a `DELETE` handle on the target or an intermediate dir fails closed.
+        let del_h = open_file_walk_no_follow(&file_in, DELETE, SHARE_ALL).unwrap();
+        assert!(!is_within_dir_handle(&file_ro, &root_h).unwrap());
+        drop(del_h);
+        let sub_del = open_child_no_follow(
+            &root_h,
+            OsStr::new("sub"),
+            DELETE,
+            SHARE_ALL,
+            FILE_OPEN,
+            FILE_DIRECTORY_FILE,
+        )
+        .unwrap();
+        assert!(!is_within_dir_handle(&file_ro, &root_h).unwrap());
+        drop(sub_del);
+        assert!(is_within_dir_handle(&file_ro, &root_h).unwrap());
+
+        // Bounded channel handshakes guarantee deterministic outside/inside checks without hangs.
+        let (done_tx, done_rx) = mpsc::channel::<io::Result<()>>();
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        let stop = Arc::new(AtomicBool::new(false));
+        let phase = Arc::new(AtomicUsize::new(0));
+        let (stop_m, phase_m) = (Arc::clone(&stop), Arc::clone(&phase));
+        let (fi_m, fo_m, di_m, do_m) = (
+            file_in.clone(),
+            file_out.clone(),
+            dir_in.clone(),
+            dir_out.clone(),
+        );
+        let timeout = Duration::from_secs(10);
+        let mover = std::thread::spawn(move || -> io::Result<()> {
+            let try_move = |src: &Path, dst: &Path| match std::fs::rename(src, dst) {
+                Ok(()) => Ok(true),
+                Err(e) if matches!(e.raw_os_error(), Some(5 | 32)) => Ok(false),
+                Err(e) => Err(e),
+            };
+            let restore = |src: &Path, dst: &Path, st: &AtomicBool| -> io::Result<()> {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                for n in 0..200u32 {
+                    if try_move(src, dst)? {
+                        return Ok(());
+                    }
+                    if st.load(Ordering::Acquire) || Instant::now() >= deadline {
+                        break;
+                    }
+                    if n < 32 {
+                        std::thread::yield_now();
+                    } else {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+                std::fs::rename(src, dst)
+            };
+            let r1 = std::fs::rename(&fi_m, &fo_m).and_then(|()| std::fs::rename(&di_m, &do_m));
+            let ok1 = r1.is_ok();
+            let _ = done_tx.send(r1);
+            if !ok1 || go_rx.recv_timeout(timeout).is_err() {
+                return Ok(());
+            }
+            let r2 = std::fs::rename(&fo_m, &fi_m).and_then(|()| std::fs::rename(&do_m, &di_m));
+            let ok2 = r2.is_ok();
+            let _ = done_tx.send(r2);
+            if !ok2 || go_rx.recv_timeout(timeout).is_err() {
+                return Ok(());
+            }
+            for iter in 0..40usize {
+                if stop_m.load(Ordering::Acquire) {
+                    break;
+                }
+                let base = iter * 4;
+                phase_m.store(base + 1, Ordering::Release);
+                let moved_f = try_move(&fi_m, &fo_m)?;
+                let moved_d = try_move(&di_m, &do_m)?;
+                if moved_f && moved_d {
+                    phase_m.store(base + 2, Ordering::Release);
+                    std::thread::yield_now();
+                }
+                phase_m.store(base + 3, Ordering::Release);
+                if moved_f {
+                    restore(&fo_m, &fi_m, &stop_m)?;
+                }
+                if moved_d {
+                    restore(&do_m, &di_m, &stop_m)?;
+                }
+                phase_m.store(base + 4, Ordering::Release);
+            }
+            Ok(())
+        });
+
+        let (mut saw_outside, mut saw_inside) = (0usize, 0usize);
+        let mut mover = Some(mover);
+        let mut go_tx = Some(go_tx);
+        let wait_step =
+            |rx: &mpsc::Receiver<io::Result<()>>,
+             gt: &mut Option<mpsc::Sender<()>>,
+             mv: &mut Option<std::thread::JoinHandle<io::Result<()>>>| {
+                let res = rx.recv_timeout(timeout).map_err(io::Error::other).flatten();
+                if let Err(err) = res {
+                    stop.store(true, Ordering::Release);
+                    let _ = gt.take();
+                    if let Some(h) = mv.take() {
+                        let _ = h.join();
+                    }
+                    panic!("mover handshake failed: {err}");
+                }
+            };
+        wait_step(&done_rx, &mut go_tx, &mut mover);
+        assert!(!is_within_dir_handle(&file_ro, &root_h).unwrap());
+        assert!(!is_within_dir_handle(&dir_ro, &root_h).unwrap());
+        saw_outside += 1;
+        go_tx.as_ref().unwrap().send(()).unwrap();
+        wait_step(&done_rx, &mut go_tx, &mut mover);
+        assert!(is_within_dir_handle(&file_ro, &root_h).unwrap());
+        assert!(is_within_dir_handle(&dir_ro, &root_h).unwrap());
+        saw_inside += 1;
+        go_tx.as_ref().unwrap().send(()).unwrap();
+
+        for _ in 0..100 {
+            let before = phase.load(Ordering::Acquire);
+            let f_in = is_within_dir_handle(&file_ro, &root_h).unwrap();
+            let d_in = is_within_dir_handle(&dir_ro, &root_h).unwrap();
+            let after = phase.load(Ordering::Acquire);
+            if before == after && before % 4 == 2 {
+                assert!(!f_in && !d_in, "false positive containment while outside");
+            }
+            if mover
+                .as_ref()
+                .is_some_and(std::thread::JoinHandle::is_finished)
+            {
+                break;
+            }
+        }
+        stop.store(true, Ordering::Release);
+        drop(go_tx);
+        mover.take().unwrap().join().unwrap().unwrap();
+        assert!(contention >= 3 && saw_outside >= 1 && saw_inside >= 1);
+        assert!(is_within_dir_handle(&file_ro, &root_h).unwrap());
+        assert!(is_within_dir_handle(&dir_ro, &root_h).unwrap());
+    }
+
+    #[test]
+    fn handle_rename_and_delete_contract() {
+        let root = tempfile::tempdir().unwrap();
+        let dst_p = root.path().join("dst");
+        std::fs::create_dir(&dst_p).unwrap();
+        let (src_p, existing) = (root.path().join("src.txt"), dst_p.join("taken.txt"));
+        std::fs::write(&src_p, b"new-data").unwrap();
+        std::fs::write(&existing, b"old-data").unwrap();
+
+        let dst_dir = open_dir_walk_no_follow(&dst_p).unwrap();
+        let acc = FILE_GENERIC_READ | DELETE;
+        let src = open_file_walk_no_follow(&src_p, acc, SHARE_ALL).unwrap();
+        let orig_id = file_identity(&src).unwrap().stable_id().unwrap();
+        let taken = OsStr::new("taken.txt");
+
+        let cr = open_child_no_follow(
+            &dst_dir,
+            OsStr::new("CON"),
+            FILE_GENERIC_READ,
+            SHARE_ALL,
+            FILE_CREATE,
+            FILE_NON_DIRECTORY_FILE,
+        );
+        assert_eq!(cr.unwrap_err().kind(), ErrorKind::InvalidInput);
+        let rn = rename_handle_to(&src, &dst_dir, OsStr::new("NUL.txt"), true);
+        assert_eq!(rn.unwrap_err().kind(), ErrorKind::InvalidInput);
+
+        assert!(rename_handle_to(&src, &dst_dir, taken, false).is_err());
+        assert_eq!(std::fs::read(&existing).unwrap(), b"old-data");
+
+        rename_handle_to(&src, &dst_dir, taken, true).unwrap();
+        drop(src);
+        assert!(!src_p.exists());
+        assert_eq!(std::fs::read(&existing).unwrap(), b"new-data");
+
+        let moved = open_file_walk_no_follow(&existing, acc, SHARE_ALL).unwrap();
+        assert_eq!(file_identity(&moved).unwrap().stable_id().unwrap(), orig_id);
+
+        delete_handle(&moved).unwrap();
+        drop(moved);
+        assert!(!existing.exists());
+    }
+
+    #[test]
+    fn case_sensitive_sibling_containment_contract() {
+        let cs = tempfile::tempdir().unwrap();
+        let cs_w: Vec<u16> = cs.path().as_os_str().encode_wide().chain(Some(0)).collect();
+        let (cs_f, n0) = (1u32, null_mut());
+        // SAFETY: `cs_w` is NUL-terminated; `FileCaseSensitiveInfo` (class 23) takes a `u32` flag.
+        let (ok, err) = unsafe {
+            let raw = CreateFileW(
+                cs_w.as_ptr(),
+                0x0010_0100,
+                SHARE_ALL,
+                ptr::null(),
+                3,
+                0x0200_0000,
+                n0,
+            );
+            assert_ne!(
+                raw,
+                INVALID_H,
+                "open dir for FileCaseSensitiveInfo: {}",
+                io::Error::last_os_error()
+            );
+            let dh = OwnedHandle::from_raw_handle(raw);
+            let fp = ptr::from_ref(&cs_f).cast_mut().cast();
+            let ok = SetFileInformationByHandle(dh.as_raw_handle(), 23, fp, 4);
+            (ok, io::Error::last_os_error())
+        };
+        assert_ne!(
+            ok, 0,
+            "SetFileInformationByHandle(FileCaseSensitiveInfo) failed: {err}"
+        );
+        let (lo, hi) = (cs.path().join("dir"), cs.path().join("Dir"));
+        std::fs::create_dir(&lo).unwrap();
+        std::fs::create_dir(&hi).unwrap();
+        let (in_lo, in_hi) = (lo.join("in.txt"), hi.join("out.txt"));
+        std::fs::write(&in_lo, b"1").unwrap();
+        std::fs::write(&in_hi, b"2").unwrap();
+        let lo_h = open_dir_walk_no_follow(&lo).unwrap();
+        let fl = open_file_walk_no_follow(&in_lo, FILE_GENERIC_READ, SHARE_ALL).unwrap();
+        let fh = open_file_walk_no_follow(&in_hi, FILE_GENERIC_READ, SHARE_ALL).unwrap();
+        assert!(is_within_dir_handle(&fl, &lo_h).unwrap());
+        assert!(!is_within_dir_handle(&fh, &lo_h).unwrap());
+    }
+}
