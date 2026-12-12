@@ -90,10 +90,13 @@ impl FakeDaemon {
     }
 
     async fn accept(&self) -> Fake<Stream> {
-        let mut s = Script::default();
-        if cfg!(windows) {
-            s.daemon_pid = Some(std::process::id());
-        }
+        #[cfg(windows)]
+        let s = Script {
+            daemon_pid: Some(std::process::id()),
+            ..Script::default()
+        };
+        #[cfg(not(windows))]
+        let s = Script::default();
         self.accept_with(&s).await
     }
 
