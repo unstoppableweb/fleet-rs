@@ -695,12 +695,14 @@ impl Attachments {
                 }
                 return Ok(used.then_some(dir.fd));
             }
-            let folder = match store.cleanup_root().and_then(|root| root.folder(session)) {
+            let folder = match store
+                .cleanup_root()
+                .and_then(|root| root.folder_for_discard(session))
+            {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
                 folder => folder?,
             };
-            folder.dir.fd.try_lock()?;
-            folder.stop()?;
+            folder.empty_staged()?;
             Ok(None)
         })
         .await
@@ -1038,6 +1040,38 @@ fn copy_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn discard_empties_staging_and_keeps_the_directory() {
+        let base = tempfile::tempdir().unwrap();
+        let store = Attachments::new(&Paths::new(base.path()));
+        let session = SessionId::new();
+        for name in ["first", "second"] {
+            store.stage(session, name.into(), vec![1]).await.unwrap();
+        }
+        let staged = store.session_dir(session).join(STAGED);
+        store.staged_uploads(session, None).await.unwrap();
+        assert!(staged.is_dir(), "discard removed the staging directory");
+        assert_eq!(fs::read_dir(&staged).unwrap().count(), 0);
+        store.staged_uploads(session, None).await.unwrap();
+        let fresh = store.stage(session, "fresh".into(), vec![2]).await.unwrap();
+        assert_eq!(fs::read(fresh.path).unwrap(), [2]);
+    }
+
+    #[tokio::test]
+    async fn discard_preserves_a_sent_file_named_staged() {
+        let base = tempfile::tempdir().unwrap();
+        let store = Attachments::new(&Paths::new(base.path()));
+        let session = SessionId::new();
+        let dir = Directory::session(base.path(), session).unwrap();
+        let sent = dir.path.join(STAGED);
+        fs::write(&sent, b"sent file").unwrap();
+        store
+            .staged_uploads(session, None)
+            .await
+            .expect("discard returned an error for a sent file named staged");
+        assert_eq!(fs::read(sent).unwrap(), b"sent file");
+    }
 
     #[tokio::test]
     async fn staged_paths_are_checked_under_the_send_lock() {
