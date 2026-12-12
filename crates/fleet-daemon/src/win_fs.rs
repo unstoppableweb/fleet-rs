@@ -59,20 +59,24 @@ impl Drop for LocalMem {
     }
 }
 
+fn open_current_token() -> io::Result<OwnedHandle> {
+    let mut raw: wf::HANDLE = null_mut();
+    // SAFETY: `GetCurrentProcess` returns the current process pseudo-handle.
+    if unsafe { wth::OpenProcessToken(wth::GetCurrentProcess(), ws::TOKEN_QUERY, &raw mut raw) }
+        == 0
+        || raw.is_null()
+    {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `OpenProcessToken` succeeded with an owned handle.
+    Ok(unsafe { OwnedHandle::from_raw_handle(raw.cast()) })
+}
+
 struct UserSid(Vec<usize>);
 
 impl UserSid {
     fn from_current_token(class: ws::TOKEN_INFORMATION_CLASS, min: usize) -> io::Result<Self> {
-        let mut raw: wf::HANDLE = null_mut();
-        // SAFETY: `GetCurrentProcess` returns the current process pseudo-handle.
-        if unsafe { wth::OpenProcessToken(wth::GetCurrentProcess(), ws::TOKEN_QUERY, &raw mut raw) }
-            == 0
-            || raw.is_null()
-        {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: `OpenProcessToken` succeeded with an owned handle.
-        let tok = unsafe { OwnedHandle::from_raw_handle(raw.cast()) };
+        let tok = open_current_token()?;
         let (h, mut need, mut got) = (tok.as_raw_handle().cast(), 0u32, 0u32);
         // SAFETY: Querying required byte length with a null buffer.
         if unsafe { ws::GetTokenInformation(h, class, null_mut(), 0, &raw mut need) } == 0 {
@@ -115,6 +119,23 @@ fn current_owner_sid() -> io::Result<UserSid> {
     )
 }
 
+fn current_token_is_elevated() -> io::Result<bool> {
+    let tok = open_current_token()?;
+    let (mut elev, mut got) = (MaybeUninit::<ws::TOKEN_ELEVATION>::zeroed(), 0u32);
+    let len = u32::try_from(size_of::<ws::TOKEN_ELEVATION>()).unwrap_or(0);
+    let (h, p) = (tok.as_raw_handle().cast(), elev.as_mut_ptr().cast());
+    // SAFETY: `h` has `TOKEN_QUERY` and `elev` is writable storage for `TOKEN_ELEVATION`.
+    let ok = unsafe { ws::GetTokenInformation(h, ws::TokenElevation, p, len, &raw mut got) };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if usize::try_from(got).unwrap_or(0) < size_of::<ws::TOKEN_ELEVATION>() {
+        return Err(io::Error::other("short TOKEN_ELEVATION"));
+    }
+    // SAFETY: `GetTokenInformation` succeeded and initialized `TOKEN_ELEVATION`.
+    Ok(unsafe { elev.assume_init() }.TokenIsElevated != 0)
+}
+
 /// Builds a self-relative security descriptor pinning explicit owner and protected DACL.
 ///
 /// # Errors
@@ -123,6 +144,7 @@ pub(crate) fn owner_only_sd(is_dir: bool) -> io::Result<OwnerOnlySd> {
     OwnerOnlySd::for_user_ace(if is_dir { "A;OICI;FA" } else { "A;;FA" })
 }
 
+#[cfg(test)]
 fn dacl_ptr(sd: ws::PSECURITY_DESCRIPTOR) -> io::Result<*mut ws::ACL> {
     let (mut p, mut d, mut acl) = (0i32, 0i32, null_mut::<ws::ACL>());
     // SAFETY: `sd` is a valid self-relative security descriptor.
@@ -136,23 +158,12 @@ fn apply_protected_dacl(
     handle: BorrowedHandle<'_>,
     sd: ws::PSECURITY_DESCRIPTOR,
 ) -> io::Result<()> {
-    let (acl, h) = (dacl_ptr(sd)?, handle.as_raw_handle().cast());
-    let info = ws::DACL_SECURITY_INFORMATION | ws::PROTECTED_DACL_SECURITY_INFORMATION;
-    // SAFETY: `h` has `WRITE_DAC` and `acl` stays alive inside `sd`.
-    let st = unsafe {
-        wsa::SetSecurityInfo(
-            h,
-            wsa::SE_FILE_OBJECT,
-            info,
-            null_mut(),
-            null_mut(),
-            acl,
-            null_mut(),
-        )
-    };
-    (st == wf::ERROR_SUCCESS)
-        .then_some(())
-        .ok_or_else(|| os_err(st))
+    let h = handle.as_raw_handle().cast();
+    // SAFETY: `h` has `WRITE_DAC` and `sd` is a valid self-relative security descriptor carrying
+    // `SE_DACL_PROTECTED`; `SetKernelObjectSecurity` updates only this handle's DACL without
+    // walking or propagating to pre-existing descendants.
+    let ok = unsafe { ws::SetKernelObjectSecurity(h, ws::DACL_SECURITY_INFORMATION, sd) };
+    (ok != 0).then_some(()).ok_or_else(io::Error::last_os_error)
 }
 
 type SecInfo = (ws::PSECURITY_DESCRIPTOR, ws::PSID, *mut ws::ACL, LocalMem);
@@ -180,21 +191,24 @@ fn query_security(file: &File) -> io::Result<SecInfo> {
     Ok((sd, own, dacl, LocalMem(sd)))
 }
 
-fn verify_owner_sid(
-    owner: ws::PSID,
+#[derive(Clone, Copy)]
+struct CallerToken {
     user: ws::PSID,
-    tok_owner: ws::PSID,
-    strict: bool,
-) -> io::Result<ws::PSID> {
+    owner: ws::PSID,
+    is_elevated: bool,
+}
+
+fn verify_owner_sid(owner: ws::PSID, caller: CallerToken, strict: bool) -> io::Result<ws::PSID> {
     if owner.is_null() {
         return Err(denied("missing owner SID"));
     }
     // SAFETY: All three SID pointers remain valid for the duration of the call.
     let ok = unsafe {
-        ws::EqualSid(owner, user) != 0
+        ws::EqualSid(owner, caller.user) != 0
             || (!strict
-                && ws::EqualSid(tok_owner, user) == 0
-                && ws::EqualSid(owner, tok_owner) != 0)
+                && caller.is_elevated
+                && ws::EqualSid(caller.owner, caller.user) == 0
+                && ws::EqualSid(owner, caller.owner) != 0)
     };
     ok.then_some(owner)
         .ok_or_else(|| denied("owned by another principal"))
@@ -286,12 +300,11 @@ fn verify_private_sd(
     sd: ws::PSECURITY_DESCRIPTOR,
     owner: ws::PSID,
     dacl: *mut ws::ACL,
-    user: ws::PSID,
-    tok_owner: ws::PSID,
+    caller: CallerToken,
     is_dir: bool,
     strict: bool,
 ) -> io::Result<()> {
-    let verified_owner = verify_owner_sid(owner, user, tok_owner, strict)?;
+    let verified_owner = verify_owner_sid(owner, caller, strict)?;
     if sd.is_null() || dacl.is_null() {
         return Err(denied("missing security descriptor or null DACL"));
     }
@@ -308,9 +321,9 @@ fn verify_private_sd(
         let Some((flags, mask, sid)) = read_allowed_ace(dacl, i, !strict)? else {
             continue;
         };
-        // SAFETY: `sid` is validated within ACE bounds; `user` and `verified_owner` are valid.
+        // SAFETY: `sid` is validated within ACE bounds; `caller.user` and `verified_owner` are valid.
         let (is_user, is_owner) = unsafe {
-            let u = ws::EqualSid(sid, user) != 0;
+            let u = ws::EqualSid(sid, caller.user) != 0;
             (u, u || (!strict && ws::EqualSid(sid, verified_owner) != 0))
         };
         if is_owner {
@@ -342,8 +355,7 @@ fn verify_private_sd_for(
     sd: ws::PSECURITY_DESCRIPTOR,
     is_dir: bool,
     strict: bool,
-    user: ws::PSID,
-    tok_owner: ws::PSID,
+    caller: CallerToken,
 ) -> io::Result<()> {
     let (mut owner, mut def) = (null_mut::<c_void>(), 0i32);
     // SAFETY: `sd` is a valid self-relative security descriptor.
@@ -351,7 +363,7 @@ fn verify_private_sd_for(
         return Err(io::Error::last_os_error());
     }
     let dacl = dacl_ptr(sd)?;
-    verify_private_sd(sd, owner, dacl, user, tok_owner, is_dir, strict)
+    verify_private_sd(sd, owner, dacl, caller, is_dir, strict)
 }
 
 /// Verifies an open handle is non-reparse, matches `is_dir`, has a valid `StableFileId`, and is private.
@@ -365,8 +377,18 @@ pub fn verify_private_handle(file: &File, is_dir: bool, strict: bool) -> io::Res
     }
     let _ = id.stable_id()?;
     let (user, owner) = (current_user_sid()?, current_owner_sid()?);
+    let is_elevated = if strict {
+        false
+    } else {
+        current_token_is_elevated()?
+    };
+    let caller = CallerToken {
+        user: user.psid(),
+        owner: owner.psid(),
+        is_elevated,
+    };
     let (sd, osid, dacl, _guard) = query_security(file)?;
-    verify_private_sd(sd, osid, dacl, user.psid(), owner.psid(), is_dir, strict)
+    verify_private_sd(sd, osid, dacl, caller, is_dir, strict)
 }
 
 /// Opens an existing private directory read-only without following reparse points. Never mutates.
@@ -393,6 +415,7 @@ pub fn open_existing_private_child_dir(parent: &File, name: &OsStr) -> io::Resul
 fn create_private_child_dir_checked(
     parent: &File,
     name: &OsStr,
+    allow_tighten: bool,
     verify_new: impl FnOnce(&File) -> io::Result<()>,
 ) -> io::Result<File> {
     let (sd, a, s, d) = (
@@ -434,31 +457,52 @@ fn create_private_child_dir_checked(
         Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
         Err(err) => return Err(err),
     }
+    if !allow_tighten {
+        return open_existing_private_child_dir(parent, name);
+    }
     let ro = open_child_no_follow(parent, name, a, s, FILE_OPEN, d)?;
     let initial = file_identity(&ro)?.stable_id()?;
     if verify_private_handle(&ro, true, true).is_ok() {
         return Ok(ro);
     }
     let user = current_user_sid()?;
+    let strict_caller = CallerToken {
+        user: user.psid(),
+        owner: user.psid(),
+        is_elevated: false,
+    };
     let (_, ro_owner, ro_dacl, _g1) = query_security(&ro)?;
-    let _ = verify_owner_sid(ro_owner, user.psid(), user.psid(), true)?;
+    let _ = verify_owner_sid(ro_owner, strict_caller, true)?;
     verify_safe_to_tighten(ro_dacl, user.psid())?;
 
-    let rw = open_child_no_follow(parent, name, wfs::WRITE_DAC | a, s, FILE_OPEN, d)?;
+    let rw = open_child_no_follow(
+        parent,
+        name,
+        wfs::WRITE_DAC | a,
+        SHARE_NO_DELETE,
+        FILE_OPEN,
+        d,
+    )?;
     if file_identity(&rw)?.stable_id()? != initial {
         return Err(denied("directory changed before ACL update"));
     }
     let (_, rw_owner, rw_dacl, _g2) = query_security(&rw)?;
-    let _ = verify_owner_sid(rw_owner, user.psid(), user.psid(), true)?;
+    let _ = verify_owner_sid(rw_owner, strict_caller, true)?;
     verify_safe_to_tighten(rw_dacl, user.psid())?;
     apply_protected_dacl(rw.as_handle(), sd.raw_descriptor())?;
     verify_private_handle(&rw, true, true)?;
-    drop(rw);
     let final_ro = open_existing_private_child_dir(parent, name)?;
     if file_identity(&final_ro)?.stable_id()? != initial {
         return Err(denied("directory changed after ACL update"));
     }
+    drop(rw);
     Ok(final_ro)
+}
+
+fn create_private_intermediate_dir(parent: &File, name: &OsStr) -> io::Result<File> {
+    create_private_child_dir_checked(parent, name, false, |d| {
+        verify_private_handle(d, true, true)
+    })
 }
 
 /// Creates a private child directory relative to `parent`, or verifies/tightens an existing one.
@@ -466,7 +510,7 @@ fn create_private_child_dir_checked(
 /// # Errors
 /// Fails on reparse points, foreign ownership, identity change during ACL update, or OS errors.
 pub fn create_private_child_dir(parent: &File, name: &OsStr) -> io::Result<File> {
-    create_private_child_dir_checked(parent, name, |d| verify_private_handle(d, true, true))
+    create_private_child_dir_checked(parent, name, true, |d| verify_private_handle(d, true, true))
 }
 
 /// Walks existing ancestors without following reparse points and creates each missing
@@ -476,10 +520,13 @@ pub fn create_private_child_dir(parent: &File, name: &OsStr) -> io::Result<File>
 /// Fails on reparse points, foreign ownership, invalid paths, or OS errors.
 pub fn create_private_dir(path: &Path) -> io::Result<File> {
     let (mut cur, tail) = walk_existing_prefix_no_follow(path)?;
-    for comp in tail {
-        cur = create_private_child_dir(&cur, &comp)?;
+    let Some((leaf, intermediates)) = tail.split_last() else {
+        return Err(io::Error::new(ErrorKind::InvalidInput, "path has no leaf"));
+    };
+    for comp in intermediates {
+        cur = create_private_intermediate_dir(&cur, comp)?;
     }
-    Ok(cur)
+    create_private_child_dir(&cur, leaf)
 }
 
 fn create_private_file_new_in_checked(
@@ -568,6 +615,7 @@ pub fn unlink_child_verified(
 #[cfg(test)]
 mod tests {
     use std::io::Write as _;
+    use std::path::PathBuf;
 
     use fleet_core::win_ipc_acl::{current_user_sid_string, encode_wide_nul};
 
@@ -617,24 +665,29 @@ mod tests {
         let ba_sd = sd_from_sddl("O:BAD:P(A;;FA;;;BA)").unwrap();
         let ba_owner = sd_owner(ba_sd.0);
         let mk = |b: &str| format!("O:{us}D:{b}");
-        let chk = |sddl: String, elev: bool, dir: bool, strict: bool, exp: bool| {
+        let chk = |sddl: String, tok_ba: bool, elev: bool, dir: bool, strict: bool, exp: bool| {
             let sd = sd_from_sddl(&sddl).unwrap();
             let u = user.psid();
-            let tok = if elev { ba_owner } else { u };
+            let caller = CallerToken {
+                user: u,
+                owner: if tok_ba { ba_owner } else { u },
+                is_elevated: elev,
+            };
             assert_eq!(
-                verify_private_sd_for(sd.0, dir, strict, u, tok).is_ok(),
+                verify_private_sd_for(sd.0, dir, strict, caller).is_ok(),
                 exp,
-                "{sddl} dir={dir} strict={strict}"
+                "{sddl} tok_ba={tok_ba} elev={elev} dir={dir} strict={strict}"
             );
         };
         let fa_dir = format!("(A;OICI;FA;;;{us})");
         let fa_file = format!("(A;;FA;;;{us})");
         let ba_base = format!("O:BAD:P{fa_file}(A;;FA;;;SY)(A;;FA;;;BA)");
         let ba_only = "O:BAD:(A;;FA;;;BA)(A;;FA;;;SY)";
-        chk(mk(&format!("P{fa_dir}")), false, true, true, true);
-        chk(mk(&fa_dir), false, true, true, false);
+        chk(mk(&format!("P{fa_dir}")), false, false, true, true, true);
+        chk(mk(&fa_dir), false, false, true, true, false);
         chk(
             mk(&format!("P{fa_dir}(A;IOOI;FR;;;WD)")),
+            false,
             false,
             true,
             true,
@@ -642,6 +695,7 @@ mod tests {
         );
         chk(
             mk(&format!("P{fa_dir}(A;IOOI;FR;;;WD)")),
+            false,
             false,
             true,
             false,
@@ -650,37 +704,64 @@ mod tests {
         chk(
             mk(&format!("P{fa_dir}(A;IOOI;FR;;;BA)")),
             false,
+            false,
             true,
             true,
             false,
         );
-        chk(mk(&format!("P{fa_file}")), false, true, true, false);
+        chk(mk(&format!("P{fa_file}")), false, false, true, true, false);
         chk(
             mk(&format!("P(A;OICINP;FA;;;{us})")),
             false,
+            false,
             true,
             true,
             false,
         );
-        chk(format!("O:BAD:P{fa_dir}"), true, true, true, false);
-        chk(format!("O:BAD:P{fa_file}"), true, false, true, false);
-        chk(ba_only.to_owned(), true, false, false, true);
-        chk(ba_only.to_owned(), true, false, true, false);
-        chk(ba_only.to_owned(), false, false, false, false);
-        chk(format!("{ba_only}(A;;FR;;;WD)"), true, false, false, false);
-        chk(ba_base.clone(), true, false, false, true);
-        chk(format!("{ba_base}(A;;FW;;;WD)"), true, false, false, false);
+        chk(format!("O:BAD:P{fa_dir}"), true, true, true, true, false);
+        chk(format!("O:BAD:P{fa_file}"), true, true, false, true, false);
+        chk(
+            "O:BAD:P(A;;FA;;;BA)".to_owned(),
+            true,
+            true,
+            false,
+            true,
+            false,
+        );
+        chk(ba_only.to_owned(), true, false, false, false, false);
+        chk(ba_only.to_owned(), true, true, false, false, true);
+        chk(ba_only.to_owned(), true, true, false, true, false);
+        chk(ba_only.to_owned(), false, true, false, false, false);
+        chk(
+            format!("{ba_only}(A;;FR;;;WD)"),
+            true,
+            true,
+            false,
+            false,
+            false,
+        );
+        chk(ba_base.clone(), true, true, false, false, true);
+        chk(
+            format!("{ba_base}(A;;FW;;;WD)"),
+            true,
+            true,
+            false,
+            false,
+            false,
+        );
         chk(
             format!("{ba_base}(A;;FA;;;S-1-5-21-0-0-0-1001)"),
             true,
+            true,
             false,
             false,
             false,
         );
-        chk(mk(&format!("P{fa_file}")), false, false, true, true);
-        chk(mk(&fa_file), false, false, true, false);
+        chk(mk(&format!("P{fa_file}")), false, false, false, true, true);
+        chk(mk(&fa_file), false, false, false, true, false);
         chk(
             mk(&format!("P(D;;FW;;;{us}){fa_dir}")),
+            false,
             false,
             true,
             true,
@@ -690,11 +771,13 @@ mod tests {
             mk(&format!("P(D;;FW;;;{us}){fa_file}")),
             false,
             false,
+            false,
             true,
             false,
         );
         chk(
             mk(&format!("P(D;;FW;;;WD){fa_file}")),
+            false,
             false,
             false,
             false,
@@ -720,17 +803,96 @@ mod tests {
         open_existing_private_dir(&nested_c).unwrap();
         assert!(open_existing_private_dir(root.path()).is_err());
 
+        // Trailing separator accepted by `create_private_dir`, rejected by `create_private_file_new`.
+        let trail_dir = PathBuf::from(format!(r"{}\", root.path().join("trail-ok").display()));
+        let _ = create_private_dir(&trail_dir).unwrap();
+        assert_eq!(
+            create_private_file_new(&PathBuf::from(format!(
+                r"{}\",
+                root.path().join("bad-f").display()
+            )))
+            .unwrap_err()
+            .kind(),
+            ErrorKind::InvalidInput
+        );
+
+        // Tightening updates only the directory handle (`SetKernelObjectSecurity`): pre-existing
+        // inheriting child keeps its inherited DACL untouched while a brand-new child inherits
+        // only the tightened owner-only DACL.
         let priv_dir = root.path().join("priv");
         let id1 = sid_of(&create_private_dir(&priv_dir).unwrap());
         assert_eq!(sid_of(&create_private_dir(&priv_dir).unwrap()), id1);
         set_dacl(&priv_dir, &format!("P{fa_dir}(A;OICI;FR;;;WD)"));
+        let pre_child = priv_dir.join("pre.txt");
+        std::fs::write(&pre_child, b"old").unwrap();
+        let pre_before = fleet_core::win_fs::open_file_walk_no_follow(
+            &pre_child,
+            fleet_core::win_fs::FILE_GENERIC_READ | READ_CONTROL,
+            SHARE_ALL,
+        )
+        .unwrap();
+        assert!(verify_private_handle(&pre_before, false, false).is_err());
+        drop(pre_before);
         assert!(open_existing_private_dir(&priv_dir).is_err());
+
+        // Holding an external `DELETE` handle blocks tightening (`SHARE_NO_DELETE`) without mutating DACL.
+        let root_h = open_dir_walk_no_follow(root.path()).unwrap();
+        let held_del = open_child_no_follow(
+            &root_h,
+            OsStr::new("priv"),
+            DELETE,
+            SHARE_ALL,
+            FILE_OPEN,
+            FILE_DIRECTORY_FILE,
+        )
+        .unwrap();
+        assert_eq!(
+            create_private_child_dir(&root_h, OsStr::new("priv"))
+                .unwrap_err()
+                .raw_os_error(),
+            Some(32)
+        );
+        assert!(open_existing_private_child_dir(&root_h, OsStr::new("priv")).is_err());
+        drop(held_del);
 
         let tightened = create_private_dir(&priv_dir).unwrap();
         assert_eq!(sid_of(&tightened), id1);
         verify_private_handle(&tightened, true, true).unwrap();
         drop(tightened);
         open_existing_private_dir(&priv_dir).unwrap();
+        let pre_h = fleet_core::win_fs::open_file_walk_no_follow(
+            &pre_child,
+            fleet_core::win_fs::FILE_GENERIC_READ | READ_CONTROL,
+            SHARE_ALL,
+        )
+        .unwrap();
+        assert!(verify_private_handle(&pre_h, false, false).is_err());
+        drop(pre_h);
+        let new_child = priv_dir.join("new.txt");
+        std::fs::write(&new_child, b"fresh").unwrap();
+        let new_h = fleet_core::win_fs::open_file_walk_no_follow(
+            &new_child,
+            fleet_core::win_fs::FILE_GENERIC_READ | READ_CONTROL,
+            SHARE_ALL,
+        )
+        .unwrap();
+        verify_private_handle(&new_h, false, false).unwrap();
+        let (_, _, new_dacl, _ng) = query_security(&new_h).unwrap();
+        assert_eq!(acl_ace_count(new_dacl).unwrap(), 1);
+        drop(new_h);
+
+        // Intermediate directory creation refuses non-strict `AlreadyExists` without mutating DACL.
+        let mid = root.path().join("mid-nonstrict");
+        let _ = create_private_dir(&mid).unwrap();
+        set_dacl(&mid, &format!("P{fa_dir}(A;OICI;FR;;;WD)"));
+        assert_eq!(
+            create_private_intermediate_dir(&root_h, OsStr::new("mid-nonstrict"))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::PermissionDenied
+        );
+        assert!(open_existing_private_dir(&mid).is_err());
+        create_private_intermediate_dir(&root_h, OsStr::new("priv")).unwrap();
 
         let deny_dir = root.path().join("deny-owner");
         let _ = create_private_dir(&deny_dir).unwrap();
@@ -842,7 +1004,7 @@ mod tests {
         assert!(dp.join("retry.bin").exists());
 
         let retry_dir = OsStr::new("retry-dir");
-        let err = create_private_child_dir_checked(&dir, retry_dir, |_| {
+        let err = create_private_child_dir_checked(&dir, retry_dir, true, |_| {
             Err(denied("forced dir verify fail"))
         })
         .unwrap_err();
