@@ -34,7 +34,7 @@ pub enum MessageSource {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session: Option<SessionId>,
     },
-    /// The management MCP (`fleet mcp`, stdio or HTTP).
+    /// The management MCP (`fleet serve mcp`, stdio or HTTP).
     Mcp {
         /// The agent session that made the call, when an agent did.
         #[serde(default, skip_serializing_if = "Option::is_none")]

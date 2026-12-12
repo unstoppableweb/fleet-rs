@@ -132,7 +132,7 @@ impl EnvScope {
 /// may be credentials.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct SpawnProfile {
-    binary: OsString,
+    pub(crate) binary: OsString,
     mode: PermissionMode,
     config_overrides: Vec<(String, String)>,
     env: Vec<(String, Option<String>)>,
@@ -349,7 +349,7 @@ impl Connector for SpawnConnector {
         let mut spec = SpawnSpec::new(profile.binary())
             .arg("app-server")
             .label(APP_SERVER_LABEL)
-            .env(profile.env_scope().base_policy());
+            .env(profile.env_scope().base_policy().with_harness_path());
         for (key, value) in profile.config_overrides() {
             spec = spec.arg("-c").arg(format!("{key}={value}"));
         }

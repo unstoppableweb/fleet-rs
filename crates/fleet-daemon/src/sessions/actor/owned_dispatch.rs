@@ -331,6 +331,7 @@ impl Actor {
         input: &TurnInput,
         conditions: InputConditions,
         dispatch: &Dispatch,
+        retry_cancel: Option<tokio_util::sync::CancellationToken>,
     ) -> Result<(), StartFailed> {
         #[cfg(test)]
         self.env.before_owned_input_commit.pause(self.id).await;
@@ -357,6 +358,9 @@ impl Actor {
             move || {
                 !shutdown.is_cancelled()
                     && cancel.as_ref().is_none_or(|token| !token.is_cancelled())
+                    && retry_cancel
+                        .as_ref()
+                        .is_none_or(|token| !token.is_cancelled())
             },
             self.env.deps.shutdown.cancelled(),
         )

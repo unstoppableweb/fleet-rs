@@ -65,11 +65,9 @@ pub(crate) async fn documented_aliases(
     removals: Option<&fleet_harness::endpoint::GatewayEnvNames>,
 ) -> Option<Vec<String>> {
     let mut cmd = Command::new(binary);
-    cmd.env_clear().envs(
-        super::launch::minimal_env_names()
-            .into_iter()
-            .filter_map(|name| std::env::var_os(&name).map(|value| (name, value))),
-    );
+    fleet_proc::EnvPolicy::allowlist(super::launch::minimal_env_names())
+        .with_harness_path()
+        .apply(&mut cmd);
     cmd.arg("--help")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -186,6 +184,51 @@ Options:
             assert_eq!(
                 documented_aliases(&binary, TIMEOUT, None).await.unwrap(),
                 ["fable", "opus", "sonnet"]
+            );
+        }
+
+        #[tokio::test]
+        async fn help_probe_uses_harness_fallback_path() {
+            const FIXTURE: &str = "FLEET_HELP_PATH_FIXTURE";
+            if std::env::var_os(FIXTURE).is_none() {
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "help::tests::run::help_probe_uses_harness_fallback_path",
+                    ])
+                    .env_clear()
+                    .env(FIXTURE, "1")
+                    .env("PATH", "/fixture/bin")
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&output.stdout)
+                );
+                return;
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let binary = script(
+                dir.path(),
+                r#"
+                [ "$1" = "--help" ] || exit 1
+                case "$PATH" in
+                    /fixture/bin:/opt/homebrew/bin:/usr/local/bin) echo "--model <model> 'fallback'" ;;
+                    *:/opt/homebrew/bin:/usr/local/bin) exit 1 ;;
+                    *) echo "--model <model> 'no-fallback'" ;;
+                esac
+            "#,
+            );
+            let only_path =
+                std::sync::Arc::new(parking_lot::RwLock::new(["PATH".to_owned()].into()));
+            assert_eq!(
+                documented_aliases(&binary, TIMEOUT, Some(&only_path)).await,
+                Some(vec!["no-fallback".to_owned()])
+            );
+            assert_eq!(
+                documented_aliases(&binary, TIMEOUT, None).await,
+                Some(vec!["fallback".to_owned()])
             );
         }
 

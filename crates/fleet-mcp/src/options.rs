@@ -119,7 +119,7 @@ impl McpOptions {
         }
     }
 
-    /// Options for the stdio server (`fleet mcp`).
+    /// Options for the stdio server (`fleet serve mcp`).
     #[must_use]
     pub fn stdio(paths: Paths) -> Self {
         Self::with_kind(paths, ClientKind::McpStdio, "fleet-mcp")

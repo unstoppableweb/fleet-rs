@@ -18,13 +18,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use compact_str::CompactString;
+use fleet_core::SessionId;
 use fleet_core::attachment::{
     AttachmentKind, MAX_FILE_BYTES, MAX_MESSAGE_BYTES, MAX_PER_MESSAGE, MAX_STAGED_BYTES,
     SNIFF_BYTES, Size, classify,
 };
 
 /// Where an attachment's bytes come from.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum Source {
     /// A file on disk (dropped, pasted from Finder, picked): the daemon
     /// copies it when the message is sent.
@@ -36,8 +37,29 @@ pub enum Source {
         /// A key for the decoded thumbnail the view keeps (the clipboard
         /// image's content hash).
         key: u64,
+        /// The staged path and its session, shared with an in-flight send.
+        staged: Arc<parking_lot::Mutex<Option<(SessionId, PathBuf)>>>,
     },
 }
+
+impl PartialEq for Source {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Path(path), Self::Path(other_path)) => path == other_path,
+            (
+                Self::Pasted { bytes, key, .. },
+                Self::Pasted {
+                    bytes: other_bytes,
+                    key: other_key,
+                    ..
+                },
+            ) => key == other_key && bytes == other_bytes,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for Source {}
 
 /// One file in the tray.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -222,7 +244,16 @@ impl Tray {
         self.pasted += 1;
         let name = CompactString::from(format!("Pasted image {}.{ext}", self.pasted));
         let (kind, _) = classify(&name, &bytes[..bytes.len().min(SNIFF_BYTES)]);
-        self.push(name, kind, size, Source::Pasted { bytes, key });
+        self.push(
+            name,
+            kind,
+            size,
+            Source::Pasted {
+                bytes,
+                key,
+                staged: Arc::default(),
+            },
+        );
         true
     }
 

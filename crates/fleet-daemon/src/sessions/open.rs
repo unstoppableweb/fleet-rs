@@ -280,9 +280,11 @@ async fn open_session_inner(
         handoff,
     } = p;
 
-    env.check_harness_launch(&session.harness, origin)?;
+    env.check_harness_launch(&session.harness, origin)
+        .map_err(ServiceError::not_sent)?;
     if !is_new {
-        env.require_managed_stdio_exit(session.id)?;
+        env.require_managed_stdio_exit(session.id)
+            .map_err(ServiceError::not_sent)?;
     }
 
     if let Some(existing) = &existing_acp {
@@ -957,6 +959,8 @@ async fn open_session_inner(
             let mut error = ServiceError::from(e);
             if provider_refusal {
                 error = error.unsent(UnsentCause::WakeOpenRefused);
+            } else if known_refusal && first_turn.is_some() {
+                error = error.not_sent();
             }
             error.harness_open = true;
             record_failed_open_model_choice(

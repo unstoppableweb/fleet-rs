@@ -28,6 +28,8 @@ use fleet_proc::{ShutdownLadder, Supervisor};
 #[path = "../../../tests/support/inline_attachment.rs"]
 mod inline_attachment;
 
+const APPEND: &str = "-fleet test marker\nélan";
+
 const RECORD_LAUNCH: &str = r#"printf '%s\n' "$@" > "$FAKE_DIR/args.txt"
 env > "$FAKE_DIR/env.txt"
 pwd > "$FAKE_DIR/cwd.txt"
@@ -43,9 +45,10 @@ reply_ok() {
 const ECHO_LOOP: &str = r#"
 while IFS= read -r line; do
   case "$line" in
-    *'"subtype":"initialize"'*) reply_ok "$line" ;;
+    *'"subtype":"initialize"'*) printf '%s\n' "$line" > "$FAKE_DIR/initialize.txt"; reply_ok "$line" ;;
     *'"type":"user"'*)
       if [ -n "${FAKE_ATTACHMENT_FRAME:-}" ]; then printf '%s\n' "$line" > "$FAKE_ATTACHMENT_FRAME"; fi
+      printf '{"type":"system","subtype":"init"}\n'
       printf '{"type":"system","subtype":"session_state_changed","state":"running"}\n'
       printf '{"type":"assistant","message":{"id":"m1","content":[{"type":"text","text":"pong"}]}}\n'
       printf '{"type":"result","subtype":"success","is_error":false,"result":"pong","total_cost_usd":0.001,"usage":{"input_tokens":1,"output_tokens":1}}\n'
@@ -153,6 +156,20 @@ async fn until(
     }
 }
 
+fn check_append(fx: &Fixture) {
+    let frame: serde_json::Value = serde_json::from_str(&fx.read("initialize.txt")).unwrap();
+    assert_eq!(
+        (
+            fx.read("args.txt").contains("-fleet test marker"),
+            fx.read("env.txt").contains("-fleet test marker"),
+            frame["request"]["appendSystemPrompt"]
+                .as_str()
+                .map(str::as_bytes),
+        ),
+        (false, false, Some(APPEND.as_bytes()))
+    );
+}
+
 fn is_exit(e: &HarnessEvent) -> bool {
     matches!(e, HarnessEvent::Exited { .. })
 }
@@ -167,7 +184,7 @@ async fn launches_with_the_researched_argv_env_and_cwd() {
     spec.credential = Some(credential);
     spec.model = Some("haiku".into());
     spec.permission_mode = PermissionMode::AcceptEdits;
-    spec.system_prompt_append = Some("Be terse.".into());
+    spec.system_prompt_append = Some(APPEND.into());
     spec.plugin_roots = vec!["/plugins/one".into()];
     spec.endpoint = Some(ResolvedEndpoint {
         name: "gw".into(),
@@ -182,6 +199,7 @@ async fn launches_with_the_researched_argv_env_and_cwd() {
     let (sink, mut stream) = channel(64);
     let session = driver.open(spec, sink).await.unwrap();
 
+    check_append(&fx);
     let args = fx.read("args.txt");
     let args: Vec<&str> = args.lines().collect();
     let session_id = session.native_ref().id.unwrap();
@@ -201,7 +219,6 @@ async fn launches_with_the_researched_argv_env_and_cwd() {
             "--strict-mcp-config",
             "--model=haiku",
             "--permission-mode=acceptEdits",
-            "--append-system-prompt=Be terse.",
             &format!("--session-id={session_id}"),
             "--plugin-dir",
             "/plugins/one",
@@ -228,12 +245,14 @@ async fn launches_with_the_researched_argv_env_and_cwd() {
 async fn resume_and_fork_use_the_right_flags_and_ids() {
     let (fx, driver) = Fixture::new(ECHO_LOOP);
     let mut spec = fx.spec();
+    spec.system_prompt_append = Some(APPEND.into());
     spec.resume = Some(NativeRef {
         id: Some("11111111-1111-4111-8111-111111111111".into()),
         extra: serde_json::Value::Null,
     });
     let (sink, _s) = channel(64);
     let session = driver.open(spec.clone(), sink).await.unwrap();
+    check_append(&fx);
     assert_eq!(
         session.native_ref().id.as_deref(),
         Some("11111111-1111-4111-8111-111111111111")
@@ -251,6 +270,7 @@ async fn resume_and_fork_use_the_right_flags_and_ids() {
     };
     let (sink, _s) = channel(64);
     let session = driver.open(spec, sink).await.unwrap();
+    check_append(&fx);
     let new_id = session.native_ref().id.unwrap();
     assert_ne!(new_id, "11111111-1111-4111-8111-111111111111");
     let args = fx.read("args.txt");
@@ -398,7 +418,9 @@ async fn inline_attachment_delivers_prepared_bytes() {
 async fn a_turn_runs_end_to_end_and_close_reaps_the_process() {
     let (fx, driver) = Fixture::new(ECHO_LOOP);
     let (sink, mut stream) = channel(256);
-    let session = driver.open(fx.spec(), sink).await.unwrap();
+    let mut spec = fx.spec();
+    spec.system_prompt_append = Some(APPEND.into());
+    let session = driver.open(spec, sink).await.unwrap();
     assert_eq!(fx.supervisor.live_count(), 1);
     assert_eq!(driver.open_sessions(), 1);
 
@@ -472,6 +494,27 @@ async fn startup_failure_surfaces_stderr_in_the_launch_error() {
     );
     assert_eq!(fx.supervisor.live_count(), 0);
     assert_eq!(driver.open_sessions(), 0);
+}
+
+#[tokio::test]
+async fn a_session_with_an_append_discards_stderr() {
+    const MARKER: &str = "fleet-stderr-marker";
+    let body = format!(
+        r#"IFS= read -r line
+case "$line" in *'{MARKER}'*) ;; *) exit 2 ;; esac
+echo '{MARKER}' >&2
+printf yes > "$FAKE_DIR/wrote-stderr.txt"
+exit 1
+"#
+    );
+    let (fx, driver) = Fixture::new(&body);
+    let mut spec = fx.spec();
+    spec.system_prompt_append = Some(MARKER.into());
+    let (sink, _stream) = channel(8);
+    let error = driver.open(spec, sink).await.unwrap_err();
+    assert_eq!(fx.read("wrote-stderr.txt"), "yes");
+    assert!(matches!(&error, HarnessError::Launch { .. }), "{error:?}");
+    assert!(!format!("{error:?}").contains(MARKER));
 }
 
 #[tokio::test]

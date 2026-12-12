@@ -156,6 +156,7 @@ pub use state::ResumeAttempt;
 use state::{GrantedJob, Job, State};
 
 pub(crate) struct FollowupDispatch {
+    pub(crate) retry_cancel: Option<tokio_util::sync::CancellationToken>,
     owner: Weak<Inner>,
     pub(crate) attempt: ResumeAttempt,
     pub(crate) deadline: Option<tokio::time::Instant>,
@@ -256,6 +257,7 @@ pub(crate) struct Inner {
 #[cfg(test)]
 #[derive(Default)]
 pub(crate) struct Gates {
+    pub(crate) retry_reopen_checks: std::sync::atomic::AtomicUsize,
     /// A reopen, right after it marked the parent and before it loads.
     pub(crate) load: crate::test_gate::Gate,
     /// A reopen, after reading an unread page but before applying it.
@@ -279,6 +281,7 @@ pub(crate) struct Gates {
     /// An overdue listing, after reading the dropped-report evidence.
     pub(crate) overdue_read: crate::test_gate::Gate,
     pub(crate) background_expiring: crate::test_gate::Gate,
+    pub(crate) before_wake_undo: crate::test_gate::Gate,
     #[cfg(feature = "test-support")]
     pub(crate) background_observed: crate::test_gate::Gate,
     #[cfg(feature = "test-support")]
@@ -640,12 +643,16 @@ impl SessionHooks for Hooks {
         session: SessionId,
         turn: TurnId,
         owner: fleet_store::broker_delivery::InputOwner,
+        person: bool,
     ) {
         if let Some(inner) = self.0.upgrade()
             && let Some(run) = inner.state.lock().runs.get_mut(&session)
             && run.matches_owner(owner)
         {
             run.owned_wait = None;
+            if person {
+                run.retries = 0;
+            }
             run.submit_turn(turn, None);
         }
     }
@@ -712,6 +719,31 @@ impl SessionHooks for Hooks {
                 None
             };
             let _ = inner.events.send(HookEvent::Turn(event, stamp));
+        }
+    }
+
+    fn cancel_delegate_retry(&self, session: SessionId, turn: TurnId) {
+        let Some(inner) = self.0.upgrade() else {
+            return;
+        };
+        let mut st = inner.state.lock();
+        if let Some(run) = st.runs.get_mut(&session)
+            && run.observed_turn().is_some_and(|stamp| stamp.turn == turn)
+            && let Some(wait) = run.cancel_retry()
+        {
+            let root = run.rec.root;
+            st.remove_retry(root, session, wait);
+            inner.reconcile_retry(session);
+            inner.publish_waits(&mut st);
+        }
+    }
+
+    fn session_hidden(&self, session: SessionId) {
+        if let Some(inner) = self.0.upgrade() {
+            let mut st = inner.state.lock();
+            if st.kids_of(session) > 0 {
+                inner.cancel_child_retries(&mut st, session);
+            }
         }
     }
 

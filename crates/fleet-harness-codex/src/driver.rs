@@ -95,6 +95,9 @@ pub enum ToolInjection {
 pub struct CodexConfig {
     /// The `codex` executable.
     pub binary: PathBuf,
+    /// Directory for Fleet shell shims, if enabled.
+    #[cfg(unix)]
+    pub patch_bin: Option<PathBuf>,
     /// Extra `-c key=value` overrides for every process (values are TOML
     /// literals). Part of the spawn profile.
     pub extra_config_overrides: Vec<(String, String)>,
@@ -157,6 +160,8 @@ impl Default for CodexConfig {
     fn default() -> Self {
         Self {
             binary: PathBuf::from("codex"),
+            #[cfg(unix)]
+            patch_bin: None,
             extra_config_overrides: Vec::new(),
             extra_env: Vec::new(),
             max_threads_per_process: 64,
@@ -414,6 +419,16 @@ impl HarnessDriver for CodexDriver {
         spec: SessionSpec,
         sink: EventSink,
     ) -> Result<Arc<dyn HarnessSession>, HarnessError> {
+        #[cfg(unix)]
+        let plan = if self.cfg.patch_bin.is_some() {
+            let (cfg, spec) = (Arc::clone(&self.cfg), spec.clone());
+            tokio::task::spawn_blocking(move || plan_open(&cfg, &spec))
+                .await
+                .map_err(|err| HarnessError::Unavailable(format!("Codex open: {err}")))??
+        } else {
+            plan_open(&self.cfg, &spec)?
+        };
+        #[cfg(not(unix))]
         let plan = plan_open(&self.cfg, &spec)?;
         // The thread must not load here while an earlier process may still
         // hold it (two writers of one rollout). Waited for before taking a
@@ -435,7 +450,7 @@ impl HarnessDriver for CodexDriver {
         let lease = self
             .pool
             .acquire_checked(
-                &plan.process.profile(&self.cfg, &spec),
+                &plan.profile,
                 plan.kind.loads_thread(),
                 plan.build_check.as_ref(),
             )
@@ -975,7 +990,7 @@ impl OpenKind {
 
 /// Everything derived from `(config, spec)` before touching a process.
 pub(crate) struct OpenPlan {
-    process: ProcessInputs,
+    profile: SpawnProfile,
     build_check: Option<OpenCheck>,
     pub kind: OpenKind,
     pub model: Option<String>,
@@ -994,24 +1009,7 @@ pub(crate) struct OpenPlan {
     pub native_extra: Value,
 }
 
-#[derive(Default)]
-struct ProcessInputs {
-    overrides: Vec<(String, String)>,
-    env: Vec<(String, Option<String>)>,
-}
-
-impl ProcessInputs {
-    fn profile(&self, cfg: &CodexConfig, spec: &SessionSpec) -> SpawnProfile {
-        cfg.app_server_profile(
-            spec.permission_mode,
-            self.overrides.clone(),
-            self.env.clone(),
-            EnvScope::from(&spec.env_inherit),
-        )
-    }
-}
-
-/// Pure planning step: process inputs, thread parameters, tool projection.
+/// Plans the process, thread parameters, and tool projection.
 pub(crate) fn plan_open(cfg: &CodexConfig, spec: &SessionSpec) -> Result<OpenPlan, HarnessError> {
     let mut overrides = Vec::new();
     let mut env = spec.env.clone();
@@ -1271,8 +1269,58 @@ pub(crate) fn plan_open(cfg: &CodexConfig, spec: &SessionSpec) -> Result<OpenPla
         }
     }
 
+    let mode = spec.permission_mode;
+    let scope = (&spec.env_inherit).into();
+    let profile = cfg.app_server_profile(mode, overrides, env, scope);
+    #[cfg(unix)]
+    let profile = {
+        use fleet_proc::harness_path;
+        use std::ffi::{OsStr, OsString};
+        use std::{env, fs::Metadata, os::unix::fs::MetadataExt as _, path::Path};
+        let mut profile = profile;
+        if let Some(dir) = &cfg.patch_bin {
+            const PATH_KEY: &str = "shell_environment_policy.set.PATH";
+            let path = profile.env().iter().find(|(name, _)| name == "PATH");
+            let inherited = || env::var_os("PATH").map(|path| harness_path(&path).unwrap_or(path));
+            let path = path.map_or_else(inherited, |(_, path)| path.as_ref().map(Into::into));
+            let search_path = path.as_deref().unwrap_or(OsStr::new("/usr/bin:/bin"));
+            let name = Path::new(profile.binary());
+            let bare = name.file_name() == Some(name.as_os_str());
+            let empty = OsStr::new("");
+            let search = if bare { search_path } else { empty };
+            let display = name.display();
+            let missing = || HarnessError::Unavailable(format!("cannot execute Codex: {display}"));
+            let mut files = env::split_paths(search).map(|dir| dir.join(name));
+            let executable = |meta: Metadata| meta.is_file() && meta.mode() & 0o111 != 0;
+            let file = files.find(|file| file.metadata().is_ok_and(executable));
+            let binary = std::path::absolute(file.ok_or_else(missing)?).map_err(|_| missing())?;
+            let target = binary.to_str().ok_or_else(missing)?;
+            let shim = publish_patch_shim(dir, target)?;
+            let policy = config.0.get("shell_environment_policy");
+            let shell_path = config
+                .0
+                .get(PATH_KEY)
+                .or_else(|| config.0.get("shell_environment_policy.set")?.get("PATH"))
+                .or_else(|| policy?.pointer("/set/PATH"))
+                .and_then(Value::as_str)
+                .map(OsStr::new);
+            if let Some(base) = shell_path.or(path.as_deref()) {
+                let entries = std::iter::once(shim).chain(env::split_paths(base));
+                let Ok(Ok(joined)) = env::join_paths(entries).map(OsString::into_string) else {
+                    return Err(HarnessError::Unavailable("invalid Codex PATH".into()));
+                };
+                if shell_path.is_some() {
+                    config.set(PATH_KEY, joined);
+                } else {
+                    profile = profile.with_session_env(vec![("PATH".into(), Some(joined))]);
+                }
+            }
+            profile.binary = binary.into_os_string();
+        }
+        profile
+    };
     Ok(OpenPlan {
-        process: ProcessInputs { overrides, env },
+        profile,
         build_check: spec.check_open.clone(),
         kind,
         model,
@@ -1288,6 +1336,40 @@ pub(crate) fn plan_open(cfg: &CodexConfig, spec: &SessionSpec) -> Result<OpenPla
         plugin_roots,
         native_extra,
     })
+}
+
+#[cfg(unix)]
+fn publish_patch_shim(root: &std::path::Path, target: &str) -> Result<PathBuf, HarnessError> {
+    use sha2::{Digest as _, Sha256};
+    use std::{fs, io::Write as _, os::unix::fs::PermissionsExt as _};
+    use std::{fs::DirBuilder, os::unix::fs::DirBuilderExt as _};
+    let quoted = target.replace('\'', "'\\''");
+    let script = format!("#!/bin/sh\nexec '{quoted}' --codex-run-as-apply-patch \"$@\"\n");
+    let dir = root.join(data_encoding::HEXLOWER.encode(&Sha256::digest(script.as_bytes())));
+    let destination = dir.join("apply_patch");
+    for path in [root, &dir] {
+        DirBuilder::new().recursive(true).mode(0o700).create(path)?;
+        if !fs::symlink_metadata(path)?.is_dir() {
+            let message = format!("Not a real Codex shim directory: {}", path.display());
+            return Err(HarnessError::Unavailable(message));
+        }
+    }
+    fs::set_permissions(root, fs::Permissions::from_mode(0o700))?;
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+    if fs::symlink_metadata(&destination)
+        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o7777 == 0o700)
+        && fs::read(&destination).is_ok_and(|bytes| bytes == script.as_bytes())
+    {
+        return Ok(dir);
+    }
+    let mut file = shim_tempfile::NamedTempFile::new_in(&dir)?;
+    file.write_all(script.as_bytes())?;
+    file.as_file()
+        .set_permissions(fs::Permissions::from_mode(0o700))?;
+    file.into_temp_path()
+        .persist(destination)
+        .map_err(|err| err.error)?;
+    Ok(dir)
 }
 
 fn discovery_profile(

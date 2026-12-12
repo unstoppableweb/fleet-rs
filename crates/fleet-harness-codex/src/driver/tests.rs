@@ -20,6 +20,174 @@ fn spec() -> SessionSpec {
     SessionSpec::new(SessionId::new(), HarnessKind::Codex, "/work/tree".into())
 }
 
+#[cfg(unix)]
+mod patch_shim {
+    use super::*;
+    use pretty_assertions::assert_eq;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::path::{Path, PathBuf};
+    use std::{env, fs};
+
+    const PATH_KEY: &str = "shell_environment_policy.set.PATH";
+
+    fn config(root: &Path) -> CodexConfig {
+        CodexConfig {
+            binary: "/bin/sh".into(),
+            patch_bin: Some(root.to_owned()),
+            ..CodexConfig::default()
+        }
+    }
+
+    fn session_with_path(path: &str) -> SessionSpec {
+        let mut session = spec();
+        session.env.push(("PATH".into(), Some(path.into())));
+        session
+    }
+
+    fn process_path(profile: &SpawnProfile) -> Vec<PathBuf> {
+        let path = profile
+            .env()
+            .iter()
+            .find(|(name, _)| name == "PATH")
+            .unwrap();
+        env::split_paths(path.1.as_ref().unwrap()).collect()
+    }
+
+    #[test]
+    fn patch_shim_fallback_changes_only_process_path() {
+        const FIXTURE: &str = "FLEET_CODEX_SHIM_PATH_FIXTURE";
+        if env::var_os(FIXTURE).is_none() {
+            let output = std::process::Command::new(env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "driver::tests::patch_shim::patch_shim_fallback_changes_only_process_path",
+                ])
+                .env_clear()
+                .env(FIXTURE, "1")
+                .env("PATH", "/fixture/bin")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let plan = plan_open(&config(temp.path()), &spec()).unwrap();
+        let paths = process_path(&plan.profile);
+        assert!(paths[0].starts_with(temp.path()) && paths[0].join("apply_patch").is_file());
+        assert_eq!(
+            paths[1..],
+            ["/fixture/bin", "/opt/homebrew/bin", "/usr/local/bin"].map(Path::new),
+            "inherited process PATH must keep the fixed fallback directories"
+        );
+        assert!(!plan.config.0.contains_key(PATH_KEY));
+        for policy in [json!({"inherit": "none"}), json!({"exclude": ["PATH"]})] {
+            let mut cfg = config(temp.path());
+            cfg.extra_thread_config
+                .push(("shell_environment_policy".into(), policy.clone()));
+            let plan = plan_open(&cfg, &session_with_path("/fixture/bin")).unwrap();
+            assert!(
+                !plan.config.0.contains_key(PATH_KEY),
+                "fallback must not set the shell PATH"
+            );
+            assert_eq!(plan.config.0.get("shell_environment_policy"), Some(&policy));
+            assert!(!plan.config.0.contains_key("allow_login_shell"));
+            let paths = process_path(&plan.profile);
+            assert!(paths[0].starts_with(temp.path()) && paths[0].join("apply_patch").is_file());
+            assert_eq!(paths[1..], [Path::new("/fixture/bin")]);
+        }
+        let mut session = spec();
+        session.env.push(("PATH".into(), None));
+        let plan = plan_open(&config(temp.path()), &session).unwrap();
+        assert!(
+            plan.profile
+                .env()
+                .iter()
+                .any(|(name, value)| name == "PATH" && value.is_none())
+        );
+        assert!(!plan.config.0.contains_key(PATH_KEY));
+    }
+
+    #[tokio::test]
+    async fn patch_shim_pool_separates_distinct_targets() {
+        let temp = tempfile::tempdir().unwrap();
+        let first_cfg = config(temp.path());
+        let second_cfg = CodexConfig {
+            binary: "/bin/cat".into(),
+            ..first_cfg.clone()
+        };
+        let session = session_with_path("/fixture/bin");
+        let first = plan_open(&first_cfg, &session).unwrap().profile;
+        let second = plan_open(&second_cfg, &session).unwrap().profile;
+        let first_path = process_path(&first);
+        let second_path = process_path(&second);
+        assert!(
+            first_path[0] != second_path[0],
+            "pooled targets must have distinct shim directories on process PATH"
+        );
+        let driver = CodexDriver::with_connector(
+            first_cfg,
+            Arc::new(crate::pool::tests::FakeConnector::default()),
+        );
+        let first_lease = driver.pool.acquire(&first).await.unwrap();
+        let same_lease = driver.pool.acquire(&first).await.unwrap();
+        assert_eq!(driver.pool.stats().spawned_total, 1);
+        let second_lease = driver.pool.acquire(&second).await.unwrap();
+        assert_eq!(driver.pool.stats().spawned_total, 2);
+        drop((first_lease, same_lease, second_lease));
+        driver.pool.shutdown().await;
+    }
+
+    #[test]
+    fn patch_shim_reuses_matching_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("run/codex-bin");
+        let target = "/bin/sh";
+        let dir = publish_patch_shim(&root, target).unwrap();
+        let modes = || [&root, &dir].map(|path| path.metadata().unwrap().mode() & 0o7777);
+        assert_eq!(modes(), [0o700; 2], "shim directory modes");
+        let shim = dir.join("apply_patch");
+        let first = fs::File::open(&shim).unwrap();
+        let expected = fs::read(&shim).unwrap();
+        for path in [&root, &dir] {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        publish_patch_shim(&root, target).unwrap();
+        assert_eq!(modes(), [0o700; 2], "reused shim directory modes");
+        assert_eq!(
+            first.metadata().unwrap().ino(),
+            shim.metadata().unwrap().ino(),
+            "equal shim was replaced"
+        );
+        fs::write(&shim, b"different").unwrap();
+        publish_patch_shim(&root, target).unwrap();
+        assert_eq!(fs::read(&shim).unwrap(), expected);
+        fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+        publish_patch_shim(&root, target).unwrap();
+        assert_eq!(shim.metadata().unwrap().mode() & 0o777, 0o700);
+    }
+
+    #[test]
+    fn patch_shim_refuses_symlinked_target_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("codex-bin");
+        let target = "/bin/sh";
+        let dir = publish_patch_shim(&root, target).unwrap();
+        let outside = temp.path().join("outside");
+        fs::rename(&dir, &outside).unwrap();
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink(&outside, &dir).unwrap();
+
+        let result = publish_patch_shim(&root, target);
+        assert_eq!(outside.metadata().unwrap().mode() & 0o7777, 0o755);
+        assert!(result.is_err(), "the shim accepted a symlinked directory");
+    }
+}
+
 fn endpoint(base_url: &str, secret: &str) -> ResolvedEndpoint {
     ResolvedEndpoint {
         name: "proxy".into(),
@@ -78,10 +246,7 @@ async fn open_reads_gateway_policy_after_the_thread_wait() {
         id: Some("th-1".into()),
         extra: Value::Null,
     });
-    let profile = plan_open(&driver.cfg, &session)
-        .unwrap()
-        .process
-        .profile(&driver.cfg, &session);
+    let profile = plan_open(&driver.cfg, &session).unwrap().profile;
     let warm = driver.pool.acquire(&profile).await.unwrap();
     drop(warm);
     let reused = driver.pool.acquire(&profile).await.unwrap();
@@ -218,7 +383,7 @@ fn defaults_disable_ambient_mcp_and_map_the_permission_mode() {
     assert_eq!(plan.developer_instructions.as_deref(), Some("Be terse."));
     assert_eq!(plan.config.0["features.plugins"], false);
     assert_eq!(plan.config.0["features.apps"], false);
-    let profile = plan.process.profile(&cfg, &s);
+    let profile = &plan.profile;
     assert_eq!(profile.config_overrides().len(), 0);
     assert_eq!(profile.binary(), "codex");
 }
@@ -274,7 +439,7 @@ fn extra_overrides_env_and_thread_config_land_in_the_right_place() {
         ),
     ];
     let plan = plan_open(&cfg, &s).unwrap();
-    let profile = plan.process.profile(&cfg, &s);
+    let profile = &plan.profile;
     assert_eq!(
         profile.config_overrides(),
         [("analytics.enabled".to_owned(), "false".to_owned())]
@@ -305,9 +470,8 @@ fn thread_scoped_endpoint_keeps_one_process_profile_for_every_endpoint() {
         plan_open(&cfg, &b).unwrap(),
         plan_open(&cfg, &plain).unwrap(),
     );
-    let profile = pa.process.profile(&cfg, &a);
-    assert_eq!(profile, pb.process.profile(&cfg, &b));
-    assert_eq!(profile, pp.process.profile(&cfg, &plain));
+    assert_eq!(pa.profile, pb.profile);
+    assert_eq!(pa.profile, pp.profile);
 
     let c = &pa.config.0;
     assert_eq!(c["model_provider"], "fleet_endpoint");
@@ -326,7 +490,7 @@ fn thread_scoped_endpoint_keeps_one_process_profile_for_every_endpoint() {
         "Bearer tok-a"
     );
     assert!(!c.contains_key("model_providers.fleet_endpoint.env_key"));
-    assert_eq!(profile.env().len(), 0);
+    assert_eq!(pa.profile.env().len(), 0);
     assert_eq!(
         c["model_providers.fleet_endpoint.http_headers.X-Session-ID"],
         fleet_harness::endpoint::opaque_session_id(a.session).as_str()
@@ -360,8 +524,8 @@ fn process_scoped_endpoint_splits_the_pool_by_endpoint() {
     let mut b = spec();
     b.endpoint = Some(endpoint("http://127.0.0.1:1/r/b", "tok-b"));
     let (pa, pb) = (plan_open(&cfg, &a).unwrap(), plan_open(&cfg, &b).unwrap());
-    let profile = pa.process.profile(&cfg, &a);
-    assert_ne!(profile, pb.process.profile(&cfg, &b));
+    let profile = &pa.profile;
+    assert_ne!(profile, &pb.profile);
     assert!(
         profile
             .config_overrides()
@@ -432,8 +596,7 @@ fn env_inherit_is_part_of_the_process_identity() {
     use crate::process::EnvScope;
     let cfg = CodexConfig::default();
     let mut s = spec();
-    let profile_for =
-        |spec: &SessionSpec| plan_open(&cfg, spec).unwrap().process.profile(&cfg, spec);
+    let profile_for = |spec: &SessionSpec| plan_open(&cfg, spec).unwrap().profile;
     let minimal = profile_for(&s);
     assert_eq!(minimal.env_scope(), &EnvScope::Minimal);
 

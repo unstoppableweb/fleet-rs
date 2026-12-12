@@ -194,12 +194,20 @@ pub(crate) struct RestartContinuation {
 }
 
 pub(crate) struct ResumeJob {
+    pub(super) retry: Option<RetryWait>,
     pub(crate) restart: Option<RestartContinuation>,
     pub(crate) child: SessionId,
     /// Who sent it (the follow-up's author).
     pub(crate) from: SessionId,
     pub(crate) text: String,
     pub(crate) authority: Option<QueuedAuthority>,
+}
+
+#[derive(Clone)]
+pub(super) struct RetryWait {
+    pub(super) id: Uuid,
+    pub(super) cancel: CancellationToken,
+    pub(super) reopening: bool,
 }
 
 /// Work waiting for a slot of its tree, in FIFO order.
@@ -238,6 +246,10 @@ impl Job {
             Self::Person(j) => j.bytes,
             Self::Wake { .. } => 0,
         }
+    }
+
+    fn is_retry_for(&self, child: SessionId, wait: Uuid) -> bool {
+        matches!(self, Self::Resume(resume) if resume.child == child && resume.retry.as_ref().is_some_and(|retry| retry.id == wait))
     }
 }
 
@@ -314,6 +326,9 @@ pub(crate) struct Run {
     pub(super) turn_life: Uuid,
     pub(super) reopen_revision: u64,
     pub(super) turn: Option<TurnStamp>,
+    pub(super) retries: u8,
+    pub(super) pending_retry: Option<TurnStamp>,
+    pub(super) retry_wait: Option<RetryWait>,
     pub(super) submitting: Option<TurnStamp>,
     pub(super) wait_completion: Option<(TurnStamp, super::settle::Outcome)>,
     pub(super) owned_wait: Option<crate::sessions::OwnedEnd>,
@@ -427,6 +442,9 @@ impl Run {
             turn_life: Uuid::now_v7(),
             reopen_revision: 0,
             turn: None,
+            retries: 0,
+            pending_retry: None,
+            retry_wait: None,
             submitting: None,
             wait_completion: None,
             owned_wait: None,
@@ -444,6 +462,13 @@ impl Run {
 
     pub(super) fn observed_turn(&self) -> Option<TurnStamp> {
         self.submitting.or(self.turn)
+    }
+
+    pub(super) fn cancel_retry(&mut self) -> Option<Uuid> {
+        self.pending_retry = None;
+        let retry = self.retry_wait.as_ref()?;
+        retry.cancel.cancel();
+        Some(retry.id)
     }
 
     pub(super) fn installed_timed_wait(&self) -> Option<(crate::sessions::OwnedEnd, u64)> {
@@ -518,6 +543,8 @@ impl Run {
                 .unwrap_or_else(|| self.stamp(turn)),
         );
         self.wait_completion = None;
+        self.pending_retry = None;
+        self.retry_wait = None;
         self.background_wait = None;
     }
 
@@ -526,6 +553,7 @@ impl Run {
         self.delivery_teardown = None;
         self.turn = None;
         self.submitting = None;
+        self.pending_retry = None;
         if keep_wait {
             if let Some((stamp, _)) = &self.wait_completion {
                 self.turn = Some(*stamp);
@@ -544,6 +572,9 @@ impl Run {
     /// Adds `text` to the follow-up held for the end of the current run.
     /// Returns how many bytes the hold grew by.
     fn hold(&mut self, from: SessionId, text: &str, authority: Option<QueuedAuthority>) -> usize {
+        if let Some(retry) = &self.retry_wait {
+            retry.cancel.cancel();
+        }
         if let Some((_, held, recorded)) = &mut self.queued_followup {
             merge_authority(recorded, authority);
             held.push_str("\n\n");
@@ -1386,7 +1417,18 @@ impl State {
 
     /// Whether `extra` more queued bytes stay within `limit`.
     pub(crate) fn bytes_fit(&self, extra: usize, limit: u64) -> bool {
-        u64::try_from(self.queued_bytes.saturating_add(extra)).is_ok_and(|n| n <= limit)
+        self.bytes_fit_replacing(extra, limit, 0)
+    }
+
+    pub(super) fn bytes_fit_replacing(&self, extra: usize, limit: u64, replaced: usize) -> bool {
+        let held = self.queued_bytes.saturating_sub(replaced);
+        u64::try_from(held.saturating_add(extra)).is_ok_and(|n| n <= limit)
+    }
+
+    pub(super) fn queue_full(&self, root: SessionId, cap: usize, replacing: bool) -> bool {
+        self.trees
+            .get(&root)
+            .is_some_and(|tree| tree.queue.len().saturating_sub(usize::from(replacing)) >= cap)
     }
 
     /// The refusal for work that would exceed the daemon-wide budget.
@@ -1448,6 +1490,14 @@ impl State {
 
     /// Puts `job` in the tree's queue (at the head for `front`).
     pub(crate) fn push_job(&mut self, root: SessionId, job: Job, front: bool) {
+        if !matches!(&job, Job::Resume(resume) if resume.retry.is_some())
+            && let Some(retry) = self
+                .runs
+                .get(&job.owner())
+                .and_then(|run| run.retry_wait.as_ref())
+        {
+            retry.cancel.cancel();
+        }
         self.set_waiting(job.owner(), Some(DelegationWait::TreeConcurrency));
         self.queued_bytes += job.bytes();
         let queue = &mut self.trees.entry(root).or_default().queue;
@@ -1477,16 +1527,18 @@ impl State {
         authority: Option<QueuedAuthority>,
     ) -> Result<bool, ToolError> {
         let held = self.queued_bytes;
-        let over_budget =
-            || u64::try_from(held.saturating_add(text.len() + 2)).map_or(true, |n| n > caps.budget);
+        let over_budget = |replaced| {
+            u64::try_from(held.saturating_sub(replaced).saturating_add(text.len() + 2))
+                .map_or(true, |n| n > caps.budget)
+        };
         let Some(tree) = self.trees.get_mut(&root) else {
             return Ok(false);
         };
-        if let Some(job) = tree
-            .queue
-            .iter_mut()
-            .find(|j| matches!(j, Job::Spawn(_) | Job::Resume(_)) && j.owner() == child)
-        {
+        if let Some(job) = tree.queue.iter_mut().find(|j| {
+            j.owner() == child
+                && (matches!(j, Job::Spawn(_))
+                    || matches!(j, Job::Resume(resume) if resume.retry.is_none()))
+        }) {
             let target = match job {
                 Job::Spawn(j) => &mut j.plan.prompt,
                 Job::Resume(j) if j.restart.is_some() => {
@@ -1500,7 +1552,7 @@ impl State {
             if target.len() + text.len() + 2 > caps.prompt {
                 return Err(ToolError::invalid("the queued task is too large to add to"));
             }
-            if over_budget() {
+            if over_budget(0) {
                 return Err(Self::budget_error());
             }
             target.push_str("\n\n");
@@ -1516,19 +1568,21 @@ impl State {
         if let Some(job) = tree
             .queue
             .iter_mut()
-            .find(|j| matches!(j, Job::Wake { .. }) && j.owner() == child)
+            .find(|job| matches!(job, Job::Wake { .. }) && job.owner() == child)
         {
-            if over_budget() {
+            let replaced = job.bytes();
+            if over_budget(replaced) {
                 return Err(Self::budget_error());
             }
             *job = Job::Resume(Box::new(ResumeJob {
+                retry: None,
                 restart: None,
                 child,
                 from,
                 text: text.to_owned(),
                 authority,
             }));
-            self.queued_bytes += text.len();
+            self.queued_bytes = held.saturating_sub(replaced) + text.len();
             if let Some(run) = self.runs.get_mut(&child) {
                 run.wake_queued = false;
             }
@@ -1557,6 +1611,7 @@ impl State {
             self.push_job(
                 root,
                 Job::Resume(Box::new(ResumeJob {
+                    retry: None,
                     child,
                     from,
                     text,
@@ -1602,11 +1657,12 @@ impl State {
             if tree.running >= cap {
                 break;
             }
-            let Some(position) = tree
-                .queue
-                .iter()
-                .position(|job| !self.uncharged_turns.contains_key(&job.owner()))
-            else {
+            let Some(position) = tree.queue.iter().position(|job| {
+                !self.uncharged_turns.contains_key(&job.owner())
+                    && !matches!(job, Job::Resume(job) if job.retry.as_ref().is_some_and(|retry|
+                            self.runs.get(&job.child).and_then(|run| run.retry_wait.as_ref())
+                                .is_some_and(|wait| wait.id == retry.id && wait.reopening)))
+            }) else {
                 break;
             };
             if let Some(Job::Person(send)) = tree.queue.get(position)
@@ -1631,6 +1687,20 @@ impl State {
                 self.waiting.remove(&owner);
             }
             let run = self.runs.get_mut(&owner);
+            if let Job::Resume(resume) = &job
+                && let Some(retry) = &resume.retry
+                && (retry.cancel.is_cancelled()
+                    || !run.as_ref().is_some_and(|run| {
+                        run.reservation.is_none()
+                            && !run.settling
+                            && run.owned_wait.is_some_and(|end| {
+                                end.evidence
+                                    == fleet_store::broker_delivery::EndEvidence::Waiting(retry.id)
+                            })
+                    }))
+            {
+                continue;
+            }
             if let Job::Person(send) = &job
                 && !run.as_ref().is_some_and(|run| {
                     super::person_send::matches_generation(run, send)
@@ -1689,6 +1759,42 @@ impl State {
                 .iter()
                 .any(|job| matches!(job, Job::Person(send) if send.generation.child == child))
         })
+    }
+
+    pub(super) fn retry_blocked(&self, root: SessionId, child: SessionId) -> bool {
+        let run = &self.runs[&child];
+        run.reservation.is_some()
+            || run.wake_queued
+            || run.queued_followup.is_some()
+            || self
+                .trees
+                .get(&root)
+                .is_some_and(|tree| tree.queue.iter().any(|job| job.owner() == child))
+    }
+
+    pub(super) fn queued_retry(&self, root: SessionId, child: SessionId) -> Option<(Uuid, usize)> {
+        let wait = self.runs.get(&child)?.retry_wait.as_ref()?.id;
+        self.trees
+            .get(&root)?
+            .queue
+            .iter()
+            .find(|job| job.is_retry_for(child, wait))
+            .map(|job| (wait, job.bytes()))
+    }
+
+    pub(super) fn remove_retry(&mut self, root: SessionId, child: SessionId, wait: Uuid) {
+        if let Some(tree) = self.trees.get_mut(&root)
+            && let Some(index) = tree
+                .queue
+                .iter()
+                .position(|job| job.is_retry_for(child, wait))
+            && let Some(job) = tree.queue.remove(index)
+        {
+            self.queued_bytes = self.queued_bytes.saturating_sub(job.bytes());
+            if !tree.queue.iter().any(|job| job.owner() == child) {
+                self.set_waiting(child, None);
+            }
+        }
     }
 
     pub(super) fn cancel_waiting_person_sends(&mut self, child: SessionId) {
@@ -2094,6 +2200,7 @@ mod tests {
 
     fn resume(child: SessionId, text: &str) -> Job {
         Job::Resume(Box::new(ResumeJob {
+            retry: None,
             restart: None,
             authority: None,
             child,
