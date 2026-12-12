@@ -16,7 +16,7 @@ use fleet_core::win_fs::{
     FILE_READ_ATTRIBUTES, READ_CONTROL, SHARE_ALL, SHARE_NO_DELETE, SYNCHRONIZE, StableFileId,
     delete_handle, file_identity, open_child_no_follow, open_child_no_follow_sd,
     open_dir_walk_no_follow, open_parent_and_leaf_no_follow, rename_handle_to,
-    walk_existing_prefix_no_follow,
+    walk_existing_prefix_pinned_no_follow,
 };
 use fleet_core::win_ipc_acl::OwnerOnlySd;
 use windows_sys::Win32::Foundation as wf;
@@ -437,6 +437,18 @@ fn create_private_child_dir_checked(
         )
     } {
         Ok(dir) => {
+            if !allow_tighten {
+                let ok = file_identity(&dir)
+                    .and_then(|id| id.stable_id())
+                    .and_then(|_| verify_new(&dir));
+                return match ok {
+                    Ok(()) => Ok(dir),
+                    Err(err) => {
+                        let _ = delete_handle(&dir);
+                        Err(err)
+                    }
+                };
+            }
             let checked = (|| {
                 let initial = file_identity(&dir)?.stable_id()?;
                 verify_new(&dir)?;
@@ -458,7 +470,9 @@ fn create_private_child_dir_checked(
         Err(err) => return Err(err),
     }
     if !allow_tighten {
-        return open_existing_private_child_dir(parent, name);
+        let ro = open_child_no_follow(parent, name, a, SHARE_NO_DELETE, FILE_OPEN, d)?;
+        verify_private_handle(&ro, true, true)?;
+        return Ok(ro);
     }
     let ro = open_child_no_follow(parent, name, a, s, FILE_OPEN, d)?;
     let initial = file_identity(&ro)?.stable_id()?;
@@ -519,14 +533,18 @@ pub fn create_private_child_dir(parent: &File, name: &OsStr) -> io::Result<File>
 /// # Errors
 /// Fails on reparse points, foreign ownership, invalid paths, or OS errors.
 pub fn create_private_dir(path: &Path) -> io::Result<File> {
-    let (mut cur, tail) = walk_existing_prefix_no_follow(path)?;
+    let (mut pinned, tail) = walk_existing_prefix_pinned_no_follow(path)?;
     let Some((leaf, intermediates)) = tail.split_last() else {
         return Err(io::Error::new(ErrorKind::InvalidInput, "path has no leaf"));
     };
     for comp in intermediates {
-        cur = create_private_intermediate_dir(&cur, comp)?;
+        let parent = pinned.last().ok_or_else(|| io::Error::other("no parent"))?;
+        pinned.push(create_private_intermediate_dir(parent, comp)?);
     }
-    create_private_child_dir(&cur, leaf)
+    let parent = pinned.last().ok_or_else(|| io::Error::other("no parent"))?;
+    let leaf_dir = create_private_child_dir(parent, leaf)?;
+    drop(pinned);
+    Ok(leaf_dir)
 }
 
 fn create_private_file_new_in_checked(
@@ -880,6 +898,30 @@ mod tests {
         let (_, _, new_dacl, _ng) = query_security(&new_h).unwrap();
         assert_eq!(acl_ace_count(new_dacl).unwrap(), 1);
         drop(new_h);
+
+        // Holding a `DELETE` handle on an existing ancestor blocks `create_private_dir` tighten.
+        let anc = root.path().join("anc");
+        let anc_leaf = anc.join("leaf");
+        std::fs::create_dir(&anc).unwrap();
+        let _ = create_private_dir(&anc_leaf).unwrap();
+        set_dacl(&anc_leaf, &format!("P{fa_dir}(A;OICI;FR;;;WD)"));
+        let anc_del = open_child_no_follow(
+            &root_h,
+            OsStr::new("anc"),
+            DELETE,
+            SHARE_ALL,
+            FILE_OPEN,
+            FILE_DIRECTORY_FILE,
+        )
+        .unwrap();
+        assert_eq!(
+            create_private_dir(&anc_leaf).unwrap_err().raw_os_error(),
+            Some(32)
+        );
+        assert!(open_existing_private_dir(&anc_leaf).is_err());
+        drop(anc_del);
+        let _ = create_private_dir(&anc_leaf).unwrap();
+        open_existing_private_dir(&anc_leaf).unwrap();
 
         // Intermediate directory creation refuses non-strict `AlreadyExists` without mutating DACL.
         let mid = root.path().join("mid-nonstrict");

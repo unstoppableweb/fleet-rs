@@ -499,17 +499,59 @@ pub fn open_parent_and_leaf_no_follow(path: &Path) -> io::Result<(File, OsString
     let leaf = parts
         .pop()
         .ok_or_else(|| err_k(ErrorKind::InvalidInput, "path has no leaf"))?;
+    let traverse = FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
     Ok((
         walk_dirs(
             &root_w,
             &parts,
-            DIR_READ_ACCESS,
+            traverse,
             SHARE_ALL,
             FILE_OPEN,
             OBJ_CASE_INSENSITIVE,
         )?,
         leaf,
     ))
+}
+
+fn walk_existing_prefix_inner(
+    path: &Path,
+    share: u32,
+    pin_all: bool,
+) -> io::Result<(Vec<File>, Vec<OsString>)> {
+    let (root_w, mut parts) = parse_walk_path(path)?;
+    if parts.is_empty() {
+        return Err(err_k(ErrorKind::InvalidInput, "path has no leaf"));
+    }
+    let mid = FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+    let mut pinned = vec![open_root_no_follow(&root_w, mid, share)?];
+    let parent_count = parts.len() - 1;
+    for i in 0..parent_count {
+        let spec = (
+            mid,
+            share,
+            FILE_OPEN,
+            FILE_DIRECTORY_FILE,
+            OBJ_CASE_INSENSITIVE,
+        );
+        let cur = pinned.last().ok_or_else(|| io::Error::other("no root"))?;
+        // SAFETY: Null security descriptor is always valid for `open_child_raw`.
+        match unsafe { open_child_raw(cur, &parts[i], spec, null_mut()) } {
+            Ok(next) => {
+                if pin_all {
+                    pinned.push(next);
+                } else {
+                    pinned[0] = next;
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                let tail = parts.split_off(i);
+                return Ok((pinned, tail));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    let tail = parts.split_off(parent_count);
+    Ok((pinned, tail))
 }
 
 /// Walks existing parent components from root without following reparse points or creating
@@ -519,33 +561,21 @@ pub fn open_parent_and_leaf_no_follow(path: &Path) -> io::Result<(File, OsString
 /// Fails on root-only/relative/device paths, any reparse point (`PermissionDenied`),
 /// non-directory ancestors (`NotADirectory`), or OS errors.
 pub fn walk_existing_prefix_no_follow(path: &Path) -> io::Result<(File, Vec<OsString>)> {
-    let (root_w, mut parts) = parse_walk_path(path)?;
-    if parts.is_empty() {
-        return Err(err_k(ErrorKind::InvalidInput, "path has no leaf"));
-    }
-    let mid = FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
-    let mut cur = open_root_no_follow(&root_w, mid, SHARE_ALL)?;
-    let parent_count = parts.len() - 1;
-    for i in 0..parent_count {
-        let spec = (
-            mid,
-            SHARE_ALL,
-            FILE_OPEN,
-            FILE_DIRECTORY_FILE,
-            OBJ_CASE_INSENSITIVE,
-        );
-        // SAFETY: Null security descriptor is always valid for `open_child_raw`.
-        match unsafe { open_child_raw(&cur, &parts[i], spec, null_mut()) } {
-            Ok(next) => cur = next,
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                let tail = parts.split_off(i);
-                return Ok((cur, tail));
-            }
-            Err(e) => return Err(e),
-        }
-    }
-    let tail = parts.split_off(parent_count);
+    let (mut handles, tail) = walk_existing_prefix_inner(path, SHARE_ALL, false)?;
+    let cur = handles.pop().ok_or_else(|| io::Error::other("no root"))?;
     Ok((cur, tail))
+}
+
+/// Walks existing parent components from root without following reparse points, pinning every
+/// opened ancestor handle with `SHARE_NO_DELETE`, and returning `(pinned_ancestors, tail)`.
+///
+/// # Errors
+/// Fails on root-only/relative/device paths, any reparse point (`PermissionDenied`),
+/// non-directory ancestors (`NotADirectory`), sharing violations, or OS errors.
+pub fn walk_existing_prefix_pinned_no_follow(
+    path: &Path,
+) -> io::Result<(Vec<File>, Vec<OsString>)> {
+    walk_existing_prefix_inner(path, SHARE_NO_DELETE, true)
 }
 
 /// Opens a regular file by walking parent directories and opening the leaf without following reparse points.
@@ -1409,11 +1439,14 @@ mod tests {
             open_dir_walk_no_follow(tp).unwrap();
         }
 
-        // Traverse-only directory (no `FILE_LIST_DIRECTORY`) still passes containment check.
+        // Traverse-only directory (no `FILE_LIST_DIRECTORY` or `READ_CONTROL`) still passes
+        // containment checks and allows relative file opens by name.
         let trav = root.path().join("trav_only");
         std::fs::create_dir(&trav).unwrap();
+        let trav_child = trav.join("known.txt");
+        std::fs::write(&trav_child, b"ok").unwrap();
         let sid = crate::win_ipc_acl::current_user_sid_string().unwrap();
-        let sddl = format!("O:{sid}D:P(A;;0x001200A0;;;{sid})");
+        let sddl = format!("O:{sid}D:P(A;;0x001000A0;;;{sid})");
         let sw = crate::win_ipc_acl::encode_wide_nul(OsStr::new(&sddl)).unwrap();
         let tw = crate::win_ipc_acl::encode_wide_nul(trav.as_os_str()).unwrap();
         let full_sd = crate::win_ipc_acl::OwnerOnlySd::for_user_ace("A;OICI;FA").unwrap();
@@ -1443,6 +1476,11 @@ mod tests {
             assert_ne!(SetKernelObjectSecurity(rw_h.as_raw_handle(), 4, raw_sd), 0);
             LocalFree(raw_sd);
             let rd_res = std::fs::read_dir(&trav);
+            let child_res = open_file_walk_no_follow(&trav_child, r, s).and_then(|ch| {
+                let mut buf = [0u8; 2];
+                read_exact_at(&ch, &mut buf, 0)?;
+                Ok(buf)
+            });
             let ro = CreateFileW(
                 tw.as_ptr(),
                 FILE_READ_ATTRIBUTES | SYNCHRONIZE,
@@ -1463,6 +1501,7 @@ mod tests {
                 SetKernelObjectSecurity(rw_h.as_raw_handle(), 4, full_sd.raw_descriptor());
             assert_ne!(restored, 0);
             assert_eq!(rd_res.unwrap_err().kind(), ErrorKind::PermissionDenied);
+            assert_eq!(child_res.unwrap(), *b"ok");
             assert!(check_res.unwrap().unwrap());
             ro_f.unwrap()
         };
@@ -1521,7 +1560,8 @@ mod tests {
     #[test]
     fn is_within_dir_handle_excludes_concurrent_rename_and_fails_closed_on_delete_handle() {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-        use std::sync::{Arc, Barrier};
+        use std::sync::{Arc, mpsc};
+        use std::time::{Duration, Instant};
 
         let (root, outside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let sub = root.path().join("sub");
@@ -1588,69 +1628,105 @@ mod tests {
         drop(sub_del);
         assert!(is_within_dir_handle(&file_ro, &root_h).unwrap());
 
-        // Barrier-synchronized mover guarantees deterministic outside/inside observations plus toggle loop.
-        let bar = Arc::new(Barrier::new(2));
+        // Bounded channel handshakes guarantee deterministic outside/inside checks without hangs.
+        let (done_tx, done_rx) = mpsc::channel::<io::Result<()>>();
+        let (go_tx, go_rx) = mpsc::channel::<()>();
         let stop = Arc::new(AtomicBool::new(false));
         let phase = Arc::new(AtomicUsize::new(0));
-        let (bar_m, stop_m, phase_m) = (Arc::clone(&bar), Arc::clone(&stop), Arc::clone(&phase));
+        let (stop_m, phase_m) = (Arc::clone(&stop), Arc::clone(&phase));
         let (fi_m, fo_m, di_m, do_m) = (
             file_in.clone(),
             file_out.clone(),
             dir_in.clone(),
             dir_out.clone(),
         );
-        let mover = std::thread::spawn(move || {
-            std::fs::rename(&fi_m, &fo_m).unwrap();
-            std::fs::rename(&di_m, &do_m).unwrap();
-            bar_m.wait(); // main checks strictly outside
-            bar_m.wait();
-            std::fs::rename(&fo_m, &fi_m).unwrap();
-            std::fs::rename(&do_m, &di_m).unwrap();
-            bar_m.wait(); // main checks strictly inside
-            bar_m.wait();
+        let timeout = Duration::from_secs(10);
+        let mover = std::thread::spawn(move || -> io::Result<()> {
             let try_move = |src: &Path, dst: &Path| match std::fs::rename(src, dst) {
-                Ok(()) => true,
-                Err(e) if matches!(e.raw_os_error(), Some(5 | 32)) => false,
-                Err(e) => panic!("unexpected rename error: {e}"),
+                Ok(()) => Ok(true),
+                Err(e) if matches!(e.raw_os_error(), Some(5 | 32)) => Ok(false),
+                Err(e) => Err(e),
             };
+            let restore = |src: &Path, dst: &Path, st: &AtomicBool| -> io::Result<()> {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                for n in 0..200u32 {
+                    if try_move(src, dst)? {
+                        return Ok(());
+                    }
+                    if st.load(Ordering::Acquire) || Instant::now() >= deadline {
+                        break;
+                    }
+                    if n < 32 {
+                        std::thread::yield_now();
+                    } else {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+                std::fs::rename(src, dst)
+            };
+            let r1 = std::fs::rename(&fi_m, &fo_m).and_then(|()| std::fs::rename(&di_m, &do_m));
+            let ok1 = r1.is_ok();
+            let _ = done_tx.send(r1);
+            if !ok1 || go_rx.recv_timeout(timeout).is_err() {
+                return Ok(());
+            }
+            let r2 = std::fs::rename(&fo_m, &fi_m).and_then(|()| std::fs::rename(&do_m, &di_m));
+            let ok2 = r2.is_ok();
+            let _ = done_tx.send(r2);
+            if !ok2 || go_rx.recv_timeout(timeout).is_err() {
+                return Ok(());
+            }
             for iter in 0..40usize {
-                if stop_m.load(Ordering::Relaxed) {
+                if stop_m.load(Ordering::Acquire) {
                     break;
                 }
                 let base = iter * 4;
                 phase_m.store(base + 1, Ordering::Release);
-                let moved_f = try_move(&fi_m, &fo_m);
-                let moved_d = try_move(&di_m, &do_m);
+                let moved_f = try_move(&fi_m, &fo_m)?;
+                let moved_d = try_move(&di_m, &do_m)?;
                 if moved_f && moved_d {
                     phase_m.store(base + 2, Ordering::Release);
                     std::thread::yield_now();
                 }
                 phase_m.store(base + 3, Ordering::Release);
                 if moved_f {
-                    while !try_move(&fo_m, &fi_m) {
-                        std::thread::yield_now();
-                    }
+                    restore(&fo_m, &fi_m, &stop_m)?;
                 }
                 if moved_d {
-                    while !try_move(&do_m, &di_m) {
-                        std::thread::yield_now();
-                    }
+                    restore(&do_m, &di_m, &stop_m)?;
                 }
                 phase_m.store(base + 4, Ordering::Release);
             }
+            Ok(())
         });
 
         let (mut saw_outside, mut saw_inside) = (0usize, 0usize);
-        bar.wait();
+        let mut mover = Some(mover);
+        let mut go_tx = Some(go_tx);
+        let wait_step =
+            |rx: &mpsc::Receiver<io::Result<()>>,
+             gt: &mut Option<mpsc::Sender<()>>,
+             mv: &mut Option<std::thread::JoinHandle<io::Result<()>>>| {
+                let res = rx.recv_timeout(timeout).map_err(io::Error::other).flatten();
+                if let Err(err) = res {
+                    stop.store(true, Ordering::Release);
+                    let _ = gt.take();
+                    if let Some(h) = mv.take() {
+                        let _ = h.join();
+                    }
+                    panic!("mover handshake failed: {err}");
+                }
+            };
+        wait_step(&done_rx, &mut go_tx, &mut mover);
         assert!(!is_within_dir_handle(&file_ro, &root_h).unwrap());
         assert!(!is_within_dir_handle(&dir_ro, &root_h).unwrap());
         saw_outside += 1;
-        bar.wait();
-        bar.wait();
+        go_tx.as_ref().unwrap().send(()).unwrap();
+        wait_step(&done_rx, &mut go_tx, &mut mover);
         assert!(is_within_dir_handle(&file_ro, &root_h).unwrap());
         assert!(is_within_dir_handle(&dir_ro, &root_h).unwrap());
         saw_inside += 1;
-        bar.wait();
+        go_tx.as_ref().unwrap().send(()).unwrap();
 
         for _ in 0..100 {
             let before = phase.load(Ordering::Acquire);
@@ -1660,12 +1736,16 @@ mod tests {
             if before == after && before % 4 == 2 {
                 assert!(!f_in && !d_in, "false positive containment while outside");
             }
-            if mover.is_finished() {
+            if mover
+                .as_ref()
+                .is_some_and(std::thread::JoinHandle::is_finished)
+            {
                 break;
             }
         }
         stop.store(true, Ordering::Release);
-        mover.join().unwrap();
+        drop(go_tx);
+        mover.take().unwrap().join().unwrap().unwrap();
         assert!(contention >= 3 && saw_outside >= 1 && saw_inside >= 1);
         assert!(is_within_dir_handle(&file_ro, &root_h).unwrap());
         assert!(is_within_dir_handle(&dir_ro, &root_h).unwrap());
