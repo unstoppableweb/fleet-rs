@@ -785,10 +785,10 @@ pub struct EndpointService {
     /// How long an account-proxy check waits.
     proxy_timeout: Duration,
     #[cfg_attr(
-        all(not(unix), not(test)),
+        all(not(any(unix, windows)), not(test)),
         expect(
             dead_code,
-            reason = "account labels are only read by the Unix socket writer"
+            reason = "account labels are only read by the local socket/pipe writer"
         )
     )]
     labels: labels::Labels,

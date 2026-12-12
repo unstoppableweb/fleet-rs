@@ -3006,9 +3006,14 @@ that harness is gone or at its usage limit and costs no model call.
 ## 4. Wire protocol (`fleet-protocol`)
 
 - Transport: Unix domain socket `$FLEET_HOME/run/fleetd.sock` (0700 dir);
-  Windows named pipe later (transport trait; in-memory pair for tests).
+  Windows named pipe `\\.\pipe\fleetd-<16-hex>` with an owner-only protected
+  DACL and mutual `TokenUser` SID checks on accept and connect (plus
+  `discovery.pid` server-PID verification on discovered connects, matching
+  Unix same-user trust parity; transport trait; in-memory pair for tests).
 - Discovery: `$FLEET_HOME/run/daemon.json` `{pid, started_at, protocol:
-  {min,max}, build, socket, mcp_http?}`; auth token in `$FLEET_HOME/run/token` (0600).
+  {min,max}, build, socket, mcp_http?}`; auth token in `$FLEET_HOME/run/token`
+  (0600 on Unix; owner-only protected DACL on Windows for the run dir and
+  private files, plus file-based startup/instance locks).
 - Handshake: client `Hello{protocol range, codec, client_kind}` → server
   `Challenge{nonce}` → client `Auth{proof: hmac_sha256(token, nonce),
   session?: {session, proof: hmac_sha256(session secret, nonce)}}` → server
@@ -3060,7 +3065,19 @@ that harness is gone or at its usage limit and costs no model call.
     Every non-read remote request, and every remote refusal, is audited
     with its device and kind.
   - *Process tree (authority).* From the peer pid (`LOCAL_PEERPID` /
-    `SO_PEERCRED`), `server::peer::classify` decides:
+    `SO_PEERCRED` on Unix; `GetNamedPipeClientProcessId` with a pinned peer
+    handle on Windows, where `agents_job` Job Object membership establishes
+    `Agent` and a complete handle-pinned `NtQueryInformationProcess` ancestry
+    walk to a kernel root — or `ParentGone` only when the daemon is detached
+    (`Leads`) with no current or prior shared console (`shared-session` empty)
+    and no wall-clock reliance — establishes `Outside`, while `ParentGone`
+    under any current or prior shared console, `ERROR_ACCESS_DENIED` hops,
+    reversed-clock or reused parents, incomplete walks, and indeterminate or
+    agent-started daemon sessions fail closed to `Uncertain`; Windows clients
+    verify the server's `TokenUser` SID, discovery PID, and
+    `Welcome.daemon.pid`, matching Unix same-UID parity while wire-protocol
+    mutual proof in `Welcome` remains a tracked follow-up),
+    `server::peer::classify` decides:
     - **InProcess:** the daemon itself. Tests are the person; the external
       HTTP MCP bridge is `Unverified`.
 
@@ -3083,11 +3100,17 @@ that harness is gone or at its usage limit and costs no model call.
       still sees its whole subtree as an agent), and when it was run directly
       (`cargo run`, a test spawning `fleetd`, `fleetd --foreground`, which keep
       terminal signals). Only a proof tells the creator apart from anything
-      else there: the inherited credential's proof makes it the person, and
-      everything else is `Unverified`. fleetd warns about this at start. It
+      else there: on Unix, the inherited credential's proof makes it the
+      person, and everything else is `Unverified`; on Windows, an
+      agent-started daemon returns `Unknown` for its session (because Windows
+      lacks Unix session IDs to bound an agent's subtree across process-tree
+      detachment), so an outside caller fails closed to `Uncertain`
+      (`Unverified` in handshake) even with a valid inherited credential.
+      fleetd warns about this at start. It
       also adds that
       session to `run/shared-session` (one line per terminal, with the leader
-      pid and start time, replaced atomically). Every later fleetd keeps each
+      pid and start time, replaced atomically; on Windows, one line per
+      verified console member). Every later fleetd keeps each
       recorded session's members Uncertain while its leader may still be the
       recorded process, because the earlier daemons' agents may have outlived
       them there. An entry goes only when its leader is provably gone or
@@ -11812,10 +11835,11 @@ private configuration/build-guard internals. The agent test loop selects
 ## 13. Platforms
 
 macOS Apple Silicon first. Linux: daemon + CLI must build and pass tests
-(CI). Windows: headless libraries and binaries compile for ARM64 and x64.
-Windows runtime support is outside this change, including named-pipe
-transport, process supervision, file vaults, and Windows-specific path
-handling.
+(CI). Windows: headless libraries and binaries compile for ARM64 and x64, with
+process supervision (`fleet-proc`), named-pipe IPC with owner-only protected
+DACLs and mutual `TokenUser` SID checks, file-based startup/instance locks,
+and fail-closed Windows caller classification. Windows `FileVault` and
+attachment storage follow in the next Windows change.
 
 **Secure storage needs an OS keychain** (owner decision, 2026-11-10).
 - The vault's key-encryption key lives in the macOS login Keychain or the

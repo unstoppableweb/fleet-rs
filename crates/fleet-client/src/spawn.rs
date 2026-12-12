@@ -23,7 +23,9 @@
 //! "already running" and callers just connect to the first.)
 
 use std::ffi::OsString;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
+#[cfg(not(windows))]
+use std::fs::OpenOptions;
 use std::io;
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
@@ -42,6 +44,13 @@ use crate::paths::Paths;
 
 /// Environment variable naming the `fleetd` binary.
 pub const FLEETD_BIN_ENV: &str = "FLEETD_BIN";
+
+/// Platform executable filename for `fleetd`.
+const FLEETD_BIN_NAME: &str = if cfg!(windows) {
+    "fleetd.exe"
+} else {
+    "fleetd"
+};
 
 /// How long a spawned daemon that already exited is given to be replaced by
 /// a sibling that is winning the race (or to leave a useful error).
@@ -86,7 +95,7 @@ fn resolve_from(
     let siblings = dir
         .into_iter()
         .chain(in_deps.then(|| dir.and_then(Path::parent)).flatten())
-        .map(|d| d.join("fleetd"));
+        .map(|d| d.join(FLEETD_BIN_NAME));
     for candidate in siblings {
         if is_executable(&candidate) {
             return Ok(candidate);
@@ -96,7 +105,7 @@ fn resolve_from(
     match path {
         Some(path) => {
             for dir in std::env::split_paths(&path) {
-                let candidate = dir.join("fleetd");
+                let candidate = dir.join(FLEETD_BIN_NAME);
                 if is_executable(&candidate) {
                     return Ok(candidate);
                 }
@@ -152,7 +161,24 @@ impl SpawnLock {
         }
     }
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    fn try_acquire(paths: &Paths) -> Result<Option<Self>, SpawnError> {
+        use fleet_core::win_ipc_acl as acl;
+        let lock_err = |source| SpawnError::Lock {
+            path: paths.spawn_lock.clone(),
+            source,
+        };
+        acl::ensure_private_dir(&paths.home).map_err(lock_err)?;
+        acl::ensure_private_dir(&paths.run_dir).map_err(lock_err)?;
+        let file = acl::open_private_file(&paths.spawn_lock, true).map_err(lock_err)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(Self { _file: file })),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(error)) => Err(lock_err(error)),
+        }
+    }
+
+    #[cfg(not(any(unix, windows)))]
     fn try_acquire(paths: &Paths) -> Result<Option<Self>, SpawnError> {
         Err(SpawnError::Lock {
             path: paths.spawn_lock.clone(),
@@ -168,6 +194,20 @@ fn stderr_path(paths: &Paths) -> PathBuf {
     paths.run_dir.join("fleetd.stderr")
 }
 
+fn truncate_stderr(paths: &Paths) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        fleet_core::win_ipc_acl::open_private_file(&stderr_path(paths), false)?.set_len(0)
+    }
+    #[cfg(not(windows))]
+    {
+        OpenOptions::new()
+            .append(true)
+            .open(stderr_path(paths))
+            .and_then(|f| f.set_len(0))
+    }
+}
+
 /// Opens (and truncates) the daemon's stderr file. Append mode, so a later
 /// `set_len(0)` really empties it while the daemon keeps writing.
 #[cfg(unix)]
@@ -181,7 +221,14 @@ fn open_stderr(paths: &Paths) -> io::Result<File> {
     Ok(file)
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn open_stderr(paths: &Paths) -> io::Result<File> {
+    let file = fleet_core::win_ipc_acl::open_private_file(&stderr_path(paths), true)?;
+    file.set_len(0)?;
+    Ok(file)
+}
+
+#[cfg(not(any(unix, windows)))]
 fn open_stderr(_paths: &Paths) -> io::Result<File> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
@@ -206,6 +253,36 @@ fn read_tail(path: &Path) -> String {
     String::from_utf8_lossy(&buf).into_owned()
 }
 
+#[cfg(windows)]
+fn launch(bin: &Path, paths: &Paths, args: &[OsString], detach: bool) -> Result<Child, SpawnError> {
+    use std::os::windows::process::CommandExt as _;
+    const BASE: u32 = 0x0800_0200; // CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+    let err = |source| SpawnError::Launch {
+        bin: bin.to_owned(),
+        source,
+    };
+    let run = |flags: u32| {
+        let stderr = open_stderr(paths).map_or_else(|_| Stdio::null(), Stdio::from);
+        let mut cmd = Command::new(bin);
+        cmd.arg("--home").arg(&paths.home).args(args);
+        if detach {
+            cmd.arg("--detach");
+        }
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(stderr);
+        cmd.creation_flags(flags).spawn()
+    };
+    if detach {
+        match run(BASE | 0x0100_0000) {
+            Err(e) if e.raw_os_error() == Some(5) => {}
+            other => return other.map_err(err),
+        }
+    }
+    run(BASE).map_err(err)
+}
+
+#[cfg(not(windows))]
 fn launch(bin: &Path, paths: &Paths, args: &[OsString], detach: bool) -> Result<Child, SpawnError> {
     let launch_err = |source| SpawnError::Launch {
         bin: bin.to_owned(),
@@ -253,14 +330,32 @@ pub(crate) async fn connect_or_spawn(
             log: read_tail(&stderr_path(paths)),
         })
     };
-    match tokio::time::timeout_at(deadline, connector.connect()).await {
-        Err(_) => return Err(timeout_error()),
-        Ok(Ok(client)) => return Ok(client),
-        Ok(Err(ClientError::NotRunning(path))) if connector.is_session_home() => {
-            return Err(ClientError::NotRunningForSessionHome(path));
+    #[cfg(windows)]
+    let mut retry_delay = POLL_START;
+    #[cfg_attr(
+        not(windows),
+        expect(clippy::never_loop, reason = "Windows retries stale discovery")
+    )]
+    loop {
+        match tokio::time::timeout_at(deadline, connector.connect()).await {
+            Err(_) => return Err(timeout_error()),
+            Ok(Ok(client)) => return Ok(client),
+            Ok(Err(ClientError::NotRunning(path))) if connector.is_session_home() => {
+                return Err(ClientError::NotRunningForSessionHome(path));
+            }
+            Ok(Err(error)) if error.is_not_running() => break,
+            #[cfg(windows)]
+            Ok(Err(ClientError::Io { source, .. }))
+                if source.kind() == io::ErrorKind::ConnectionAborted =>
+            {
+                if Instant::now() >= deadline {
+                    return Err(timeout_error());
+                }
+                tokio::time::sleep_until((Instant::now() + retry_delay).min(deadline)).await;
+                retry_delay = (retry_delay * 3 / 2).min(POLL_MAX);
+            }
+            Ok(Err(error)) => return Err(error),
         }
-        Ok(Err(error)) if error.is_not_running() => {}
-        Ok(Err(error)) => return Err(error),
     }
 
     // Serialize spawners; whoever waits keeps an eye out for the daemon.
@@ -300,10 +395,7 @@ pub(crate) async fn connect_or_spawn(
     drop(lock);
     if result.is_ok() {
         // Startup chatter is not interesting once we are up.
-        let _ = OpenOptions::new()
-            .append(true)
-            .open(stderr_path(paths))
-            .and_then(|f| f.set_len(0));
+        let _ = truncate_stderr(paths);
     }
     if let Some(child) = child {
         reap(child);
@@ -389,6 +481,11 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    const EXPECTED_BIN: &str = "fleetd.exe";
+    #[cfg(not(windows))]
+    const EXPECTED_BIN: &str = "fleetd";
+
     #[test]
     fn explicit_beats_env_beats_sibling_beats_path() {
         let dir = tempfile::tempdir().unwrap();
@@ -396,8 +493,8 @@ mod tests {
         let path_dir = dir.path().join("pathdir");
         std::fs::create_dir_all(&bin_dir).unwrap();
         std::fs::create_dir_all(&path_dir).unwrap();
-        touch_exe(&bin_dir.join("fleetd"));
-        touch_exe(&path_dir.join("fleetd"));
+        touch_exe(&bin_dir.join(EXPECTED_BIN));
+        touch_exe(&path_dir.join(EXPECTED_BIN));
         let exe = bin_dir.join("fleet");
 
         let explicit = Path::new("/x/explicit");
@@ -426,7 +523,7 @@ mod tests {
             Some(path_dir.clone().into_os_string()),
         )
         .unwrap();
-        assert_eq!(got, bin_dir.join("fleetd"));
+        assert_eq!(got, bin_dir.join(EXPECTED_BIN));
 
         let other_exe = dir.path().join("elsewhere").join("fleet");
         let got = resolve_from(
@@ -436,7 +533,7 @@ mod tests {
             Some(path_dir.clone().into_os_string()),
         )
         .unwrap();
-        assert_eq!(got, path_dir.join("fleetd"));
+        assert_eq!(got, path_dir.join(EXPECTED_BIN));
     }
 
     #[test]
@@ -444,9 +541,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let deps = dir.path().join("deps");
         std::fs::create_dir_all(&deps).unwrap();
-        touch_exe(&dir.path().join("fleetd"));
+        touch_exe(&dir.path().join(EXPECTED_BIN));
         let got = resolve_from(None, None, Some(&deps.join("test-abc")), None).unwrap();
-        assert_eq!(got, dir.path().join("fleetd"));
+        assert_eq!(got, dir.path().join(EXPECTED_BIN));
     }
 
     #[test]
@@ -458,6 +555,7 @@ mod tests {
         assert!(text.contains("PATH"), "{text}");
     }
 
+    #[cfg(unix)]
     #[test]
     fn non_executable_files_are_skipped() {
         let dir = tempfile::tempdir().unwrap();
@@ -469,10 +567,51 @@ mod tests {
     #[test]
     fn spawn_lock_is_exclusive_and_released_on_drop() {
         let dir = tempfile::tempdir().unwrap();
+        #[cfg(windows)]
+        let paths = Paths::new(dir.path().join("home"));
+        #[cfg(not(windows))]
         let paths = Paths::new(dir.path());
         let first = SpawnLock::try_acquire(&paths).unwrap().expect("first lock");
         assert!(SpawnLock::try_acquire(&paths).unwrap().is_none());
         drop(first);
         assert!(SpawnLock::try_acquire(&paths).unwrap().is_some());
+
+        #[cfg(windows)]
+        {
+            let pd = io::ErrorKind::PermissionDenied;
+            fleet_core::win_ipc_acl::ensure_private_dir(&paths.home).unwrap();
+            fleet_core::win_ipc_acl::ensure_private_dir(&paths.run_dir).unwrap();
+            let bad = Paths::new(dir.path().join("unsafe-home"));
+            std::fs::create_dir(&bad.home).unwrap();
+            let err = SpawnLock::try_acquire(&bad).unwrap_err();
+            assert!(matches!(err, SpawnError::Lock { ref source, .. } if source.kind() == pd));
+            assert!(!bad.run_dir.exists() && !bad.spawn_lock.exists());
+            drop(open_stderr(&paths).unwrap());
+            truncate_stderr(&paths).unwrap();
+            let chk = |p: &Paths| {
+                assert_eq!(
+                    (
+                        open_stderr(p).unwrap_err().kind(),
+                        truncate_stderr(p).unwrap_err().kind()
+                    ),
+                    (pd, pd)
+                );
+            };
+            let (victim, sp) = (dir.path().join("victim.txt"), stderr_path(&paths));
+            std::fs::write(&victim, b"keep").unwrap();
+            std::fs::remove_file(&sp).unwrap();
+            if std::os::windows::fs::symlink_file(&victim, &sp).is_ok() {
+                chk(&paths);
+                assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
+                std::fs::remove_file(&sp).unwrap();
+            }
+            std::fs::create_dir(&sp).unwrap();
+            chk(&paths);
+            std::fs::create_dir_all(&bad.run_dir).unwrap();
+            let bsp = stderr_path(&bad);
+            std::fs::write(&bsp, b"keep").unwrap();
+            chk(&bad);
+            assert_eq!(std::fs::read(&bsp).unwrap(), b"keep");
+        }
     }
 }

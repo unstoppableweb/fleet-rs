@@ -93,10 +93,25 @@ pub use child::{Child, ShutdownLadder, ShutdownOutcome, ShutdownStage};
 pub fn claim_sigchld() -> std::io::Result<()> {
     sys::claim_sigchld()
 }
+/// Creates an unnamed daemon-wide Windows Job Object configured with
+/// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` for passing to
+/// [`Supervisor::with_outer_job`].
+///
+/// # Errors
+///
+/// Returns an I/O error if the Job Object cannot be created or configured.
+#[cfg(windows)]
+pub fn create_agents_job() -> std::io::Result<std::sync::Arc<std::os::windows::io::OwnedHandle>> {
+    win_job::JobHandle::create(None).map(|job| std::sync::Arc::new(job.into_owned_handle()))
+}
+
 pub use error::{ProcError, Result};
 pub use exit::ExitKind;
 #[cfg(windows)]
-pub use identity::ProcessSnapshot;
+pub use identity::{
+    ParentChain, ParentChainStop, handle_is_alive, live_process_start_time,
+    walk_parent_chain_current, walk_parent_chain_from_handle,
+};
 pub use identity::{
     StartTime, parent_pid, parent_pid_async, process_exists, process_is_zombie, process_start_time,
     session_id, start_time_unix_secs,

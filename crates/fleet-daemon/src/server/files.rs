@@ -6,12 +6,17 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write as _};
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use rand::RngExt as _;
+#[cfg(unix)]
 use rustix::fs::{FlockOperation, flock};
+#[cfg(unix)]
 use tokio::net::UnixStream;
 
 use super::ServerError;
@@ -21,9 +26,11 @@ const LOCK_FILE: &str = "fleetd.lock";
 
 /// How long a probe connect may take before the socket counts as live (a
 /// wedged daemon that does not `accept` still owns the socket).
+#[cfg(unix)]
 const PROBE_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Creates `dir` (and parents) and forces mode 0700 on it.
+#[cfg(unix)]
 pub(super) fn ensure_run_dir(dir: &Path) -> Result<(), ServerError> {
     let io = |source| ServerError::io("prepare run dir", dir, source);
     fs::DirBuilder::new()
@@ -35,11 +42,19 @@ pub(super) fn ensure_run_dir(dir: &Path) -> Result<(), ServerError> {
     fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(io)
 }
 
+/// Creates `dir` (and parents) with a protected owner-only DACL on Windows.
+#[cfg(windows)]
+pub(super) fn ensure_run_dir(dir: &Path) -> Result<(), ServerError> {
+    fleet_core::win_ipc_acl::ensure_private_dir(dir)
+        .map_err(|source| ServerError::io("prepare run dir", dir, source))
+}
+
 /// Takes the exclusive, advisory single-instance lock for `dir`. The lock is
 /// released when the returned file is dropped (or the process dies), so a
 /// crashed daemon never leaves a stale lock behind.
 pub(super) async fn acquire_lock(dir: &Path, socket: &Path) -> Result<File, ServerError> {
     let path = dir.join(LOCK_FILE);
+    #[cfg(unix)]
     let file = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -47,14 +62,29 @@ pub(super) async fn acquire_lock(dir: &Path, socket: &Path) -> Result<File, Serv
         .mode(0o600)
         .open(&path)
         .map_err(|e| ServerError::io("open lock file", &path, e))?;
-    // Clients briefly take this flock to observe whether an owner exists.
+    #[cfg(windows)]
+    let file = fleet_core::win_ipc_acl::open_private_file(&path, true)
+        .map_err(|e| ServerError::io("open lock file", &path, e))?;
+    // Clients briefly take this lock to observe whether an owner exists.
     // A probe must not reject the actual starter. Keep the retry bounded for
     // real competing daemons, and yield instead of blocking a runtime worker.
     let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
     loop {
-        match flock(&file, FlockOperation::NonBlockingLockExclusive) {
+        #[cfg(unix)]
+        let attempt = match flock(&file, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => Ok(()),
+            Err(rustix::io::Errno::WOULDBLOCK) => Err(None),
+            Err(e) => Err(Some(io::Error::from(e))),
+        };
+        #[cfg(windows)]
+        let attempt = match file.try_lock() {
+            Ok(()) => Ok(()),
+            Err(std::fs::TryLockError::WouldBlock) => Err(None),
+            Err(std::fs::TryLockError::Error(e)) => Err(Some(e)),
+        };
+        match attempt {
             Ok(()) => return Ok(file),
-            Err(rustix::io::Errno::WOULDBLOCK) => {
+            Err(None) => {
                 if tokio::time::Instant::now() >= deadline {
                     return Err(ServerError::AlreadyRunning {
                         socket: socket.to_owned(),
@@ -65,12 +95,13 @@ pub(super) async fn acquire_lock(dir: &Path, socket: &Path) -> Result<File, Serv
                 )
                 .await;
             }
-            Err(e) => return Err(ServerError::io("lock run dir", &path, e.into())),
+            Err(Some(e)) => return Err(ServerError::io("lock run dir", &path, e)),
         }
     }
 }
 
-/// Whether something is accepting connections on the socket at `path`.
+/// Whether something is accepting connections on the Unix socket at `path`.
+#[cfg(unix)]
 pub(super) async fn socket_is_live(path: &Path) -> bool {
     match tokio::time::timeout(PROBE_TIMEOUT, UnixStream::connect(path)).await {
         Ok(Ok(_stream)) => true,
@@ -80,8 +111,19 @@ pub(super) async fn socket_is_live(path: &Path) -> bool {
     }
 }
 
+/// Whether a same-user server is accepting connections on the Windows named pipe at `path`.
+#[cfg(windows)]
+pub(super) async fn socket_is_live(path: &Path) -> Result<bool, ServerError> {
+    let owned = path.to_owned();
+    let res = tokio::task::spawn_blocking(move || super::win_pipe::probe_pipe_is_live(&owned))
+        .await
+        .map_err(|e| ServerError::io("probe named pipe", path, io::Error::other(e)))?;
+    res.map_err(|e| ServerError::io("probe named pipe", path, e))
+}
+
 /// Removes a leftover socket file (refuses to delete anything that is not a
 /// socket).
+#[cfg(unix)]
 pub(super) fn remove_socket_file(path: &Path) -> Result<(), ServerError> {
     use std::os::unix::fs::FileTypeExt as _;
     match fs::symlink_metadata(path) {
@@ -103,6 +145,7 @@ pub(super) fn remove_socket_file(path: &Path) -> Result<(), ServerError> {
 
 /// Writes `bytes` to `path` atomically (temp file in the same directory,
 /// created with `mode`, then renamed over the target).
+#[cfg(unix)]
 pub(super) fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), ServerError> {
     let io = |source| ServerError::io("write file", path, source);
     let mut tmp = path.as_os_str().to_owned();
@@ -126,6 +169,35 @@ pub(super) fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), S
     result.map_err(io)
 }
 
+#[cfg(windows)]
+pub(super) fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), ServerError> {
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let (mut tmp, p, n) = (
+        path.as_os_str().to_owned(),
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed),
+    );
+    tmp.push(format!(".{p}.{n}.tmp"));
+    let tmp = PathBuf::from(tmp);
+    let _ = fs::remove_file(&tmp);
+    #[expect(clippy::verbose_bit_mask, reason = "octal permission mask is clearer")]
+    let res = (|| {
+        let mut f = if (mode & 0o077) == 0 {
+            fleet_core::win_ipc_acl::create_private_file_new(&tmp)?
+        } else {
+            OpenOptions::new().write(true).create_new(true).open(&tmp)?
+        };
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        super::win_pipe::atomic_replace_file(&tmp, path)
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    res.map_err(|source| ServerError::io("write file", path, source))
+}
+
 /// A fresh 256-bit token as 64 lowercase hex characters.
 pub(super) fn new_token() -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -139,7 +211,7 @@ pub(super) fn new_token() -> String {
     out
 }
 
-/// Owns the daemon's on-disk presence: removes the socket and discovery
+/// Owns the daemon's on-disk presence: removes the socket (Unix) and discovery
 /// files when dropped (also when the `run` future is cancelled or panics) and
 /// holds the single-instance lock until then.
 #[derive(Debug)]
@@ -152,12 +224,46 @@ pub(super) struct FilesGuard {
 
 impl Drop for FilesGuard {
     fn drop(&mut self) {
-        for path in [&self.socket, &self.discovery, &self.mcp_token] {
+        #[cfg(unix)]
+        let paths = [&self.socket, &self.discovery, &self.mcp_token];
+        // On Windows `self.socket` is a kernel named pipe (`\\.\pipe\...`), not
+        // a filesystem path.
+        #[cfg(windows)]
+        let paths = [&self.discovery, &self.mcp_token];
+        for path in paths {
             if let Err(e) = fs::remove_file(path)
                 && e.kind() != io::ErrorKind::NotFound
             {
                 tracing::warn!(path = %path.display(), error = %e, "failed to remove runtime file");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Paths;
+    use crate::server::InstanceLock;
+
+    #[tokio::test]
+    async fn instance_lock_and_write_atomic_contract() {
+        let dir = crate::test_tempdir::tempdir().expect("tempdir");
+        let paths = Paths::new(dir.path());
+        let first = InstanceLock::acquire(&paths).await.expect("first lock");
+        let marker = paths.run_dir.join("starting.json");
+        assert!(marker.is_file());
+        let second = InstanceLock::acquire(&paths).await.expect_err("second");
+        assert!(matches!(second, ServerError::AlreadyRunning { .. }));
+        drop(first);
+        assert!(!marker.exists());
+        drop(InstanceLock::acquire(&paths).await.expect("reacquire"));
+        let path = dir.path().join("daemon.json");
+        for b in [&b"first"[..], &b"second"[..]] {
+            write_atomic(&path, b, 0o600).expect("write");
+            assert_eq!(fs::read(&path).expect("read"), b);
+        }
+        #[cfg(windows)]
+        fleet_core::win_ipc_acl::verify_private_handle(&File::open(&path).unwrap(), false).unwrap();
     }
 }

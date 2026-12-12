@@ -1,0 +1,270 @@
+//! Windows named-pipe listener, peer/job verification, console membership, and atomic replace.
+
+use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle};
+use std::path::{Path, PathBuf};
+use std::{io, mem::size_of, ptr, sync::OnceLock, time::Duration};
+
+use fleet_core::win_ipc_acl::{
+    OwnerOnlySd, current_user_sid_string, encode_wide_nul, verify_pipe_server_same_user,
+    verify_process_same_user_access,
+};
+use sha2::{Digest, Sha256};
+#[cfg(test)]
+use tokio::net::windows::named_pipe::ClientOptions;
+use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
+use windows_sys::Win32::Foundation::{GetLastError, INVALID_HANDLE_VALUE, SetLastError};
+use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+use windows_sys::Win32::Storage::FileSystem::{CreateFileW, MoveFileExW};
+use windows_sys::Win32::System::Console::{GetConsoleProcessList, GetConsoleWindow};
+use windows_sys::Win32::System::JobObjects::IsProcessInJob;
+use windows_sys::Win32::System::Pipes::{GetNamedPipeClientProcessId, WaitNamedPipeW};
+
+fn os_err(code: u32) -> io::Error {
+    io::Error::from_raw_os_error(i32::try_from(code).unwrap_or(0))
+}
+fn denied(msg: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, msg)
+}
+
+/// Deterministic Windows named-pipe path: `\\.\pipe\fleetd-<16-hex-sha256(sid || 0 || home)>`.
+pub(crate) fn pipe_path_for_home(home: &Path) -> PathBuf {
+    static SID: OnceLock<Option<String>> = OnceLock::new();
+    let sid = SID
+        .get_or_init(|| current_user_sid_string().ok())
+        .as_deref()
+        .unwrap_or("unknown");
+    let resolved = canonicalize_best_effort(home);
+    let text = resolved.to_string_lossy();
+    let norm = match text.strip_prefix(r"\\?\UNC\") {
+        Some(rest) => format!(r"\\{rest}"),
+        None => text.strip_prefix(r"\\?\").unwrap_or(&text).to_owned(),
+    };
+    let mut sha = Sha256::new();
+    for chunk in [sid.as_bytes(), &[0], norm.to_ascii_lowercase().as_bytes()] {
+        sha.update(chunk);
+    }
+    let digest = u64::from_be_bytes(sha.finalize()[..8].try_into().unwrap_or([0; 8]));
+    PathBuf::from(format!(r"\\.\pipe\fleetd-{digest:016x}"))
+}
+fn canonicalize_best_effort(path: &Path) -> PathBuf {
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let (mut tail, mut cur) = (Vec::new(), abs.as_path());
+    loop {
+        if !cur.as_os_str().is_empty()
+            && let Ok(mut base) = std::fs::canonicalize(cur)
+        {
+            tail.into_iter().rev().for_each(|p| base.push(p));
+            return base;
+        }
+        let (Some(name), Some(parent)) = (cur.file_name(), cur.parent()) else {
+            return abs;
+        };
+        tail.push(name.to_os_string());
+        cur = parent;
+    }
+}
+/// Listens on a local Windows named pipe for the current user account.
+#[derive(Debug)]
+pub(super) struct WinPipeListener(PathBuf, OwnerOnlySd, Option<NamedPipeServer>);
+impl WinPipeListener {
+    pub(super) fn bind(pipe: PathBuf) -> io::Result<Self> {
+        let sd = OwnerOnlySd::for_user_ace("A;;GA")?;
+        let next = Some(mk_pipe(&pipe, &sd, true)?);
+        Ok(Self(pipe, sd, next))
+    }
+    pub(super) async fn accept(&mut self) -> io::Result<NamedPipeServer> {
+        let srv = match &mut self.2 {
+            Some(s) => s,
+            None => self.2.insert(mk_pipe(&self.0, &self.1, false)?),
+        };
+        if let Err(err) = srv.connect().await {
+            self.2 = mk_pipe(&self.0, &self.1, false).ok();
+            return Err(err);
+        }
+        let conn = self.2.take().ok_or_else(|| io::Error::other("no pipe"))?;
+        if let Err(error) = mk_pipe(&self.0, &self.1, false).map(|r| self.2 = Some(r)) {
+            tracing::debug!(%error, "deferred next named-pipe instance");
+        }
+        Ok(conn)
+    }
+}
+fn mk_pipe(pipe: &Path, sd: &OwnerOnlySd, first: bool) -> io::Result<NamedPipeServer> {
+    let mut sa = SECURITY_ATTRIBUTES {
+        nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).unwrap_or(0),
+        lpSecurityDescriptor: sd.raw_descriptor(),
+        bInheritHandle: 0,
+    };
+    let mut opts = ServerOptions::new();
+    opts.first_pipe_instance(first).reject_remote_clients(true);
+    // SAFETY: `sa` points to a valid `SECURITY_ATTRIBUTES` for the synchronous `CreateNamedPipeW` call.
+    unsafe { opts.create_with_security_attributes_raw(pipe, (&raw mut sa).cast()) }
+}
+
+/// Reads the client process ID connected to `pipe`.
+pub(super) fn pipe_client_pid(pipe: &NamedPipeServer) -> io::Result<u32> {
+    let mut pid = 0u32;
+    // SAFETY: `pipe` is a valid connected named-pipe server handle and `pid` is writable.
+    let ok = unsafe { GetNamedPipeClientProcessId(pipe.as_raw_handle().cast(), &raw mut pid) };
+    (ok != 0)
+        .then_some(pid)
+        .ok_or_else(io::Error::last_os_error)
+}
+/// Verifies `peer_pid` runs under the current user's SID and checks `agents_job` membership.
+pub(super) fn verify_peer_and_job(
+    peer_pid: u32,
+    job: Option<&OwnedHandle>,
+) -> io::Result<(bool, OwnedHandle)> {
+    let ph = verify_process_same_user_access(peer_pid, 0x0010_1000)?;
+    let Some(job) = job else {
+        return Ok((false, ph));
+    };
+    let (mut in_job, p, j) = (0i32, ph.as_raw_handle().cast(), job.as_raw_handle().cast());
+    // SAFETY: Both handles are valid kernel handles and `in_job` is writable.
+    let ok = unsafe { IsProcessInJob(p, j, &raw mut in_job) } != 0;
+    ok.then_some((in_job != 0, ph))
+        .ok_or_else(io::Error::last_os_error)
+}
+/// Returns PIDs attached to the current console (`Some(vec![])` only when verified headless).
+pub(super) fn console_process_ids() -> Option<Vec<u32>> {
+    let mut buf = vec![0u32; 32];
+    for _ in 0..4 {
+        let cap = u32::try_from(buf.len()).unwrap_or(u32::MAX);
+        // SAFETY: Clears thread-local last error before querying `buf` (`cap` `u32` entries).
+        let count = unsafe {
+            SetLastError(0);
+            GetConsoleProcessList(buf.as_mut_ptr(), cap)
+        };
+        if count == 0 {
+            // SAFETY: Reads thread-local error (`ERROR_INVALID_HANDLE` = 6) and console window handle.
+            return unsafe { GetLastError() == 6 && GetConsoleWindow().is_null() }.then(Vec::new);
+        }
+        let n = usize::try_from(count).ok()?;
+        if n <= buf.len() {
+            buf.truncate(n);
+            return Some(buf);
+        }
+        buf.resize(n.saturating_add(8), 0);
+    }
+    None
+}
+/// Probes whether a same-user server owns `path`, retrying `ERROR_PIPE_BUSY` briefly.
+pub(super) fn probe_pipe_is_live(path: &Path) -> io::Result<bool> {
+    let wide = encode_wide_nul(path.as_os_str())?;
+    let busy = || io::Error::new(io::ErrorKind::WouldBlock, "pipe busy; owner unverified");
+    let (wp, nul, z) = (wide.as_ptr(), ptr::null(), ptr::null_mut());
+    for attempt in 0..5 {
+        // SAFETY: `wp` is NUL-terminated UTF-16 (`FILE_READ_ATTRIBUTES` = 0x80, `IDENTIFICATION`).
+        let raw = unsafe { CreateFileW(wp, 0x80, 0, nul, 3, 0x0011_0000, z) };
+        if raw != INVALID_HANDLE_VALUE {
+            // SAFETY: `CreateFileW` succeeded and returned an owned pipe handle.
+            let h = unsafe { OwnedHandle::from_raw_handle(raw.cast()) };
+            return verify_pipe_server_same_user(h.as_handle(), None).map(|_| true);
+        }
+        // SAFETY: Reads thread-local Win32 error (`NOT_FOUND` = 2, `DENIED` = 5, `PIPE_BUSY` = 231).
+        match unsafe { GetLastError() } {
+            2 => return Ok(false),
+            5 => return Err(denied("named pipe belongs to another user")),
+            231 if attempt < 4 => {
+                // SAFETY: `wp` is a valid NUL-terminated UTF-16 pipe name; next loop re-opens.
+                let _ = unsafe { WaitNamedPipeW(wp, 20) };
+            }
+            231 => return Err(busy()),
+            err => return Err(os_err(err)),
+        }
+    }
+    Err(busy())
+}
+/// Atomically replaces `dst` with `src` using `MoveFileExW` with bounded retry.
+pub(super) fn atomic_replace_file(src: &Path, dst: &Path) -> io::Result<()> {
+    let enc = |p: &Path| encode_wide_nul(p.as_os_str());
+    let (sw, dw) = (enc(src)?, enc(dst)?);
+    for attempt in 0..10 {
+        // SAFETY: Both path buffers are valid NUL-terminated UTF-16 (`REPLACE_EXISTING | WRITE_THROUGH` = 9).
+        if unsafe { MoveFileExW(sw.as_ptr(), dw.as_ptr(), 9) } != 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if attempt < 9 && matches!(err.raw_os_error(), Some(5 | 32)) {
+            std::thread::sleep(Duration::from_millis(5));
+            continue;
+        }
+        return Err(err);
+    }
+    Err(io::Error::other("atomic replace retries exhausted"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use io::ErrorKind as K;
+    use std::fs::OpenOptions;
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use std::os::windows::io::IntoRawHandle as _;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    #[tokio::test]
+    async fn named_pipe_path_console_exclusivity_busy_recovery_and_peer_sid() {
+        let (dir, dir_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let pipe = pipe_path_for_home(dir.path());
+        let verb = PathBuf::from(format!(r"\\?\{}", dir.path().display()));
+        assert_eq!(pipe, pipe_path_for_home(&verb));
+        assert_ne!(pipe, pipe_path_for_home(dir_b.path()));
+        let rel = Path::new("nonexistent-fleet-home-rel");
+        let abs = std::env::current_dir().unwrap().join(rel);
+        assert_eq!(pipe_path_for_home(rel), pipe_path_for_home(&abs));
+        let ps = pipe.to_string_lossy();
+        assert!(ps.starts_with(r"\\.\pipe\fleetd-") && ps.len() == 32);
+        let pids = console_process_ids().expect("determinate console");
+        assert!(pids.is_empty() || pids.contains(&std::process::id()));
+        assert!(!probe_pipe_is_live(&pipe).unwrap());
+        let mut listener = WinPipeListener::bind(pipe.clone()).unwrap();
+        assert!(probe_pipe_is_live(&pipe).unwrap());
+        let _ = listener.accept().await;
+        let dup = WinPipeListener::bind(pipe.clone()).unwrap_err();
+        assert_eq!(dup.kind(), K::PermissionDenied);
+        let busy = ClientOptions::new().open(&pipe).unwrap();
+        assert_eq!(probe_pipe_is_live(&pipe).unwrap_err().kind(), K::WouldBlock);
+        let pp = pipe.clone();
+        let probe = tokio::task::spawn_blocking(move || probe_pipe_is_live(&pp));
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        drop(busy);
+        let _ = listener.accept().await;
+        assert!(probe.await.unwrap().unwrap());
+        let _ = listener.accept().await;
+        let mut o = OpenOptions::new();
+        o.create(true)
+            .read(true)
+            .write(true)
+            .truncate(true)
+            .custom_flags(0x4000_0000);
+        let dummy = o.open(dir.path().join("x")).unwrap();
+        // SAFETY: Valid overlapped handle used solely to trigger a deterministic connect error.
+        let brk = unsafe { NamedPipeServer::from_raw_handle(dummy.into_raw_handle()) }.unwrap();
+        let keep = listener.2.replace(brk);
+        assert!(
+            listener
+                .accept()
+                .await
+                .unwrap_err()
+                .raw_os_error()
+                .is_some()
+        );
+        drop(keep);
+        let srv = tokio::spawn(async move {
+            let mut s = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4];
+            s.read_exact(&mut buf).await.unwrap();
+            s.write_all(b"pong").await.unwrap();
+            (pipe_client_pid(&s).unwrap(), buf)
+        });
+        let mut cli = ClientOptions::new().open(&pipe).unwrap();
+        let z_err = verify_pipe_server_same_user(cli.as_handle(), Some(0)).unwrap_err();
+        assert_eq!(z_err.kind(), K::InvalidData);
+        cli.write_all(b"ping").await.unwrap();
+        let mut resp = [0u8; 4];
+        cli.read_exact(&mut resp).await.unwrap();
+        let (pid, got) = srv.await.unwrap();
+        assert_eq!((pid, &got, &resp), (std::process::id(), b"ping", b"pong"));
+        let res = tokio::task::spawn_blocking(move || verify_peer_and_job(pid, None)).await;
+        assert!(!res.unwrap().unwrap().0);
+    }
+}
