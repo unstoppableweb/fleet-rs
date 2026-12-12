@@ -221,7 +221,11 @@ impl HarnessDriver for ClaudeDriver {
                 self.gateway_env
                     .spawn_session(&self.supervisor, process, &[], &launch.env);
             let missing = matches!(&result, Err(ProcError::Spawn { source, .. }) if source.kind() == std::io::ErrorKind::NotFound);
-            if retried || !missing || !spec.cwd.is_dir() {
+            let retry = !retried && missing && {
+                let metadata = tokio::fs::metadata(&spec.cwd).await;
+                metadata.is_ok_and(|m| m.is_dir())
+            };
+            if !retry {
                 break result.map_err(|error| launch_error(cfg, &error))?;
             }
             retried = true;
