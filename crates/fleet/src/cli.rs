@@ -2062,9 +2062,10 @@ pub(crate) enum SessionCommand {
     /// (`--in 15m`). Attached files are read when it is sent; `--if-state`
     /// and `--steer` are checked then too.
     Schedule(ScheduleArgs),
-    /// Add guidance to a running Claude or Codex turn. Direct steering of a running ACP
-    /// turn is unsupported (exit 5). Wait for the turn to end or interrupt it, then use
-    /// `fleet session send`.
+    /// Add guidance to a running Claude or Codex turn. Direct steering of a
+    /// running ACP turn is unsupported (exit 5), except that a raw `/compact`
+    /// steer to Antigravity ACP is refused with exit 1. Wait for the turn to
+    /// end or interrupt it, then use `fleet session send`.
     Steer {
         /// Session id.
         session: String,

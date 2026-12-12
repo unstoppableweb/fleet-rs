@@ -571,9 +571,7 @@ async fn acp_steer_advertisement_does_not_enable_dispatch() {
         let (session, _events, mut peer, ..) = steer_fixture(STEER_CAP, legacy).await;
         let shared = &session.shared;
         assert!(shared.caps.steer);
-        if !legacy {
-            assert!(!capabilities_for(&shared.agent, Some(&shared.caps)).steer_mid_turn);
-        }
+        assert!(!capabilities_for(&shared.agent, Some(&shared.caps)).steer_mid_turn);
         let direct = session.steer(TurnInput::text("steer")).await;
         let checked = session.steer_checked(TurnInput::text("steer"), None).await;
         for result in [direct, checked] {
@@ -581,6 +579,18 @@ async fn acp_steer_advertisement_does_not_enable_dispatch() {
         }
         assert_eq!(peer.drain(&session).await, [] as [Value; 0]);
     }
+}
+
+#[cfg(not(debug_assertions))]
+#[tokio::test(start_paused = true)]
+async fn acp_legacy_steer_is_unsupported_in_a_release_build() {
+    let (session, _events, mut peer, ..) = steer_fixture("{}", true).await;
+    let mut steer = std::pin::pin!(session.steer(TurnInput::text("steer")));
+    assert!(matches!(
+        futures::poll!(&mut steer),
+        std::task::Poll::Ready(Err(HarnessError::Unsupported("steer")))
+    ));
+    assert_eq!(peer.drain(&session).await, [] as [Value; 0]);
 }
 
 #[tokio::test(start_paused = true)]
