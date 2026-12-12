@@ -1713,8 +1713,8 @@ daemon restart without a persisted counter or deleted-child records.
     returns `Conflict` ("a turn is already running; interrupt it, or steer it
     if the harness supports that"). The daemon hands back any delegate reports
     that it claimed for a refused send. Clients keep the message:
-    the GUI steers where the harness reports `steer_mid_turn` (Codex, Claude,
-    and ACP agents that opt in). Otherwise it leaves the
+    the GUI steers where the harness reports `steer_mid_turn` (Codex and
+    Claude). Otherwise it leaves the
     text in the composer as a draft with Send disabled until the turn ends or is
     interrupted; it clears the box only once the daemon has accepted the
     message, and a refusal leaves the text and shows the reason.
@@ -6648,15 +6648,19 @@ interrupts and ends the turn as `Interrupted` even if the agent never answers
 the prompt.
 Agents without the capability keep their text fallback.
 
-ACP agents can opt in to steering with a concurrent `session/prompt`
-(`steer_by_prompt`). Fleet accepts up to eight prompts per turn, including
-the original. The actor admits steers in inbox order and refuses them after
-it handles the final prompt reply. The latest submitted prompt supplies the
-outcome and cumulative usage, regardless of reply order. Steers do not split
-an open assistant message. The adapter consumes prompt echoes in send order.
+Fleet records whether the ACP peer advertises the JSON boolean `true`
+at `agentCapabilities._meta.fleet.steer` in its `initialize` result.
+Fleet refuses live ACP steering before reserving or sending a steer.
+The broker can queue messages for later delivery.
+
+Only tests send a marked `session/prompt` with `_meta.fleet.steer: true`
+and read its receipt. The tests cover acceptance, explicit refusal, and
+unknown delivery without replay. The legacy unmarked prompt overlap is
+also limited to tests.
+
 An accepted interrupt immediately revokes pending approvals and sends one
-`session/cancel`. The actor ends a steered turn as interrupted when the
-replies arrive or the cancel grace expires. On grace expiry, the session
+`session/cancel`. In the legacy prompt-overlap tests, the actor ends a steered turn as interrupted
+when the replies arrive or the cancel grace expires. On grace expiry, the session
 releases the turn slot. Late replies cannot end a newer turn.
 The prompt-bound driver test waits for the mock to register the first prompt
 before steering. The mock shares that prompt's cancellation token with later
@@ -7719,8 +7723,8 @@ A process-free daemon config test checks that omitting `telemetry` adds
   without HTTP MCP gets neither on any session. The `antigravity` preset
   declares both before launch. The advertised `_meta` key is kept only up to 64 bytes.
 - **Known before launch:** `resume`, `mcp_http`, `model_select` (so the
-  model can change after open), `system_prompt`, `steer_mid_turn` and `compact`.
-  The preset also sets `require_model`. So an open `agy` session reports
+  model can change after open), `system_prompt` and `compact`.
+  The preset also sets `require_model`. An open `agy` session reports
   `steer_mid_turn` false and refuses a steer (see *No mid-turn message*
   below).
   The preset enables both prompt switches above. Each active session uses
@@ -7775,7 +7779,7 @@ A process-free daemon config test checks that omitting `telemetry` adds
   - *No mid-turn message.* A guarded session reports `steer_mid_turn`
     false: a steer could not be confirmed when sent. The daemon refuses a
     steer with `Unsupported` with `unsupported_feature: steer_mid_turn`. The harness also refuses
-    it (`HarnessError::Unavailable`) as a second guard. The caller must send the message again when the
+    it (`HarnessError::Unsupported`) as a second guard. The caller must send the message again when the
     turn ends; it is not kept.
   - *Compaction.* Before a guarded compaction the daemon applies the row's
     current choice in place, so the compaction confirms it; a choice that
@@ -8851,7 +8855,6 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   ACP checks authority and cancellation before adding a new turn prompt to the writer queue.
   A successful enqueue confirms that the writer queue accepted the prompt.
   A timeout alone leaves queue acceptance unknown.
-  For an ACP steer, the commit point is the handoff to the SDK's `send_request`. ACP checks authority before that handoff. The writer-queue check described above applies to new turn prompts.
   Writers never drop queued bytes. The residual:
   bytes queued before a lowering are still
   written when the writer is back-pressured (the agent does not read), so
