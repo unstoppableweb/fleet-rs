@@ -1713,8 +1713,8 @@ daemon restart without a persisted counter or deleted-child records.
     returns `Conflict` ("a turn is already running; interrupt it, or steer it
     if the harness supports that"). The daemon hands back any delegate reports
     that it claimed for a refused send. Clients keep the message:
-    the GUI steers where the harness reports `steer_mid_turn` (Codex, Claude,
-    and ACP agents that opt in). Otherwise it leaves the
+    the GUI steers where the harness reports `steer_mid_turn` (Codex and
+    Claude). Otherwise it leaves the
     text in the composer as a draft with Send disabled until the turn ends or is
     interrupted; it clears the box only once the daemon has accepted the
     message, and a refusal leaves the text and shows the reason.
@@ -7723,8 +7723,8 @@ A process-free daemon config test checks that omitting `telemetry` adds
   without HTTP MCP gets neither on any session. The `antigravity` preset
   declares both before launch. The advertised `_meta` key is kept only up to 64 bytes.
 - **Known before launch:** `resume`, `mcp_http`, `model_select` (so the
-  model can change after open), `system_prompt`, `steer_mid_turn` and `compact`.
-  The preset also sets `require_model`. So an open `agy` session reports
+  model can change after open), `system_prompt` and `compact`.
+  The preset also sets `require_model`. An open `agy` session reports
   `steer_mid_turn` false and refuses a steer (see *No mid-turn message*
   below).
   The preset enables both prompt switches above. Each active session uses
@@ -7779,7 +7779,7 @@ A process-free daemon config test checks that omitting `telemetry` adds
   - *No mid-turn message.* A guarded session reports `steer_mid_turn`
     false: a steer could not be confirmed when sent. The daemon refuses a
     steer with `Unsupported` with `unsupported_feature: steer_mid_turn`. The harness also refuses
-    it (`HarnessError::Unavailable`) as a second guard. The caller must send the message again when the
+    it (`HarnessError::Unsupported`) as a second guard. The caller must send the message again when the
     turn ends; it is not kept.
   - *Compaction.* Before a guarded compaction the daemon applies the row's
     current choice in place, so the compaction confirms it; a choice that
