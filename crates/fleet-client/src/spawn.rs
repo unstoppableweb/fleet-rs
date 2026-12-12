@@ -165,13 +165,9 @@ impl SpawnLock {
             path: paths.spawn_lock.clone(),
             source,
         };
+        fleet_core::win_ipc_acl::ensure_private_dir(&paths.home).map_err(lock_err)?;
         fleet_core::win_ipc_acl::ensure_private_dir(&paths.run_dir).map_err(lock_err)?;
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(&paths.spawn_lock)
+        let file = fleet_core::win_ipc_acl::open_private_lock_file(&paths.spawn_lock, true)
             .map_err(lock_err)?;
         match file.try_lock() {
             Ok(()) => Ok(Some(Self { _file: file })),
@@ -196,20 +192,13 @@ fn stderr_path(paths: &Paths) -> PathBuf {
     paths.run_dir.join("fleetd.stderr")
 }
 
-#[cfg(windows)]
 fn truncate_stderr(paths: &Paths) -> io::Result<()> {
-    OpenOptions::new()
-        .write(true)
-        .open(stderr_path(paths))
-        .and_then(|f| f.set_len(0))
-}
-
-#[cfg(not(windows))]
-fn truncate_stderr(paths: &Paths) -> io::Result<()> {
-    OpenOptions::new()
-        .append(true)
-        .open(stderr_path(paths))
-        .and_then(|f| f.set_len(0))
+    let mut opts = OpenOptions::new();
+    #[cfg(windows)]
+    opts.write(true);
+    #[cfg(not(windows))]
+    opts.append(true);
+    opts.open(stderr_path(paths)).and_then(|f| f.set_len(0))
 }
 
 /// Opens (and truncates) the daemon's stderr file. Append mode, so a later
@@ -227,16 +216,14 @@ fn open_stderr(paths: &Paths) -> io::Result<File> {
 
 #[cfg(windows)]
 fn open_stderr(paths: &Paths) -> io::Result<File> {
-    let path = stderr_path(paths);
-    // Truncate via a separate write handle first because Windows `.append(true)`
-    // omits `FILE_WRITE_DATA`, then return an append-mode handle so later
-    // `truncate_stderr` calls never leave subsequent child writes past EOF.
+    let p = stderr_path(paths);
+    // Truncate with write access first because `.append(true)` omits `FILE_WRITE_DATA`.
     OpenOptions::new()
         .create(true)
         .write(true)
         .truncate(true)
-        .open(&path)?;
-    OpenOptions::new().append(true).open(&path)
+        .open(&p)?;
+    OpenOptions::new().append(true).open(&p)
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -264,75 +251,66 @@ fn read_tail(path: &Path) -> String {
     String::from_utf8_lossy(&buf).into_owned()
 }
 
+#[cfg(windows)]
+fn launch(bin: &Path, paths: &Paths, args: &[OsString], detach: bool) -> Result<Child, SpawnError> {
+    use std::os::windows::process::CommandExt as _;
+    use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
+    use windows_sys::Win32::System::Threading::{
+        CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW,
+    };
+    let err = |source| SpawnError::Launch {
+        bin: bin.to_owned(),
+        source,
+    };
+    let base = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP;
+    let run = |flags: u32| -> io::Result<Child> {
+        let stderr = open_stderr(paths).map_or_else(|_| Stdio::null(), Stdio::from);
+        let mut cmd = Command::new(bin);
+        cmd.arg("--home").arg(&paths.home).args(args);
+        if detach {
+            cmd.arg("--detach");
+        }
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(stderr)
+            .creation_flags(flags)
+            .spawn()
+    };
+    if detach {
+        return match run(base | CREATE_BREAKAWAY_FROM_JOB) {
+            Err(e) if e.raw_os_error().map(i32::cast_unsigned) == Some(ERROR_ACCESS_DENIED) => {
+                run(base).map_err(err)
+            }
+            other => other.map_err(err),
+        };
+    }
+    run(base).map_err(err)
+}
+
+#[cfg(not(windows))]
 fn launch(bin: &Path, paths: &Paths, args: &[OsString], detach: bool) -> Result<Child, SpawnError> {
     let launch_err = |source| SpawnError::Launch {
         bin: bin.to_owned(),
         source,
     };
-    #[cfg(not(windows))]
-    {
-        let stderr = open_stderr(paths).map_or_else(|_| Stdio::null(), Stdio::from);
-        let mut command = Command::new(bin);
-        command.arg("--home").arg(&paths.home).args(args);
-        if detach {
-            command.arg("--detach");
-        }
-        command
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(stderr)
-            // No process group of its own here: with `--detach`, fleetd calls
-            // `setsid()` first thing (which a group leader cannot), and so leads a
-            // new session and group; Ctrl-C in the caller's terminal does not
-            // reach it, and its children share its session id (the caller check,
-            // ARCHITECTURE §4 "Callers"). Without it (a daemon an agent starts), it
-            // stays in the caller's session on purpose.
-            .spawn()
-            .map_err(launch_err)
+    let stderr = open_stderr(paths).map_or_else(|_| Stdio::null(), Stdio::from);
+    let mut command = Command::new(bin);
+    command.arg("--home").arg(&paths.home).args(args);
+    if detach {
+        command.arg("--detach");
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt as _;
-        use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
-        use windows_sys::Win32::System::Threading::{
-            CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW,
-        };
-
-        let base_flags = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP;
-        let spawn_with_flags = |flags: u32| -> io::Result<Child> {
-            let stderr = open_stderr(paths).map_or_else(|_| Stdio::null(), Stdio::from);
-            let mut command = Command::new(bin);
-            command.arg("--home").arg(&paths.home).args(args);
-            if detach {
-                command.arg("--detach");
-            }
-            command
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(stderr)
-                .creation_flags(flags)
-                .spawn()
-        };
-
-        if detach {
-            match spawn_with_flags(base_flags | CREATE_BREAKAWAY_FROM_JOB) {
-                Ok(child) => Ok(child),
-                Err(error)
-                    if error.raw_os_error().map(i32::cast_unsigned)
-                        == Some(ERROR_ACCESS_DENIED) =>
-                {
-                    tracing::debug!(
-                        %error,
-                        "CREATE_BREAKAWAY_FROM_JOB denied by caller job; retrying without breakaway"
-                    );
-                    spawn_with_flags(base_flags).map_err(launch_err)
-                }
-                Err(error) => Err(launch_err(error)),
-            }
-        } else {
-            spawn_with_flags(base_flags).map_err(launch_err)
-        }
-    }
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(stderr)
+        // No process group of its own here: with `--detach`, fleetd calls
+        // `setsid()` first thing (which a group leader cannot), and so leads a
+        // new session and group; Ctrl-C in the caller's terminal does not
+        // reach it, and its children share its session id (the caller check,
+        // ARCHITECTURE §4 "Callers"). Without it (a daemon an agent starts), it
+        // stays in the caller's session on purpose.
+        .spawn()
+        .map_err(launch_err)
 }
 
 /// Waits for the child on a helper thread so that a daemon exiting while
@@ -357,14 +335,24 @@ pub(crate) async fn connect_or_spawn(
             log: read_tail(&stderr_path(paths)),
         })
     };
-    match tokio::time::timeout_at(deadline, connector.connect()).await {
-        Err(_) => return Err(timeout_error()),
-        Ok(Ok(client)) => return Ok(client),
-        Ok(Err(ClientError::NotRunning(path))) if connector.is_session_home() => {
-            return Err(ClientError::NotRunningForSessionHome(path));
+    let mut retry_delay = POLL_START;
+    loop {
+        match tokio::time::timeout_at(deadline, connector.connect()).await {
+            Err(_) => return Err(timeout_error()),
+            Ok(Ok(client)) => return Ok(client),
+            Ok(Err(ClientError::NotRunning(path))) if connector.is_session_home() => {
+                return Err(ClientError::NotRunningForSessionHome(path));
+            }
+            Ok(Err(error)) if error.is_not_running() => break,
+            Ok(Err(error)) if error.is_retryable_connect() => {
+                if Instant::now() >= deadline {
+                    return Err(timeout_error());
+                }
+                tokio::time::sleep_until((Instant::now() + retry_delay).min(deadline)).await;
+                retry_delay = (retry_delay * 3 / 2).min(POLL_MAX);
+            }
+            Ok(Err(error)) => return Err(error),
         }
-        Ok(Err(error)) if error.is_not_running() => {}
-        Ok(Err(error)) => return Err(error),
     }
 
     // Serialize spawners; whoever waits keeps an eye out for the daemon.
@@ -571,6 +559,9 @@ mod tests {
     #[test]
     fn spawn_lock_is_exclusive_and_released_on_drop() {
         let dir = tempfile::tempdir().unwrap();
+        #[cfg(windows)]
+        let paths = Paths::new(dir.path().join("home"));
+        #[cfg(not(windows))]
         let paths = Paths::new(dir.path());
         let first = SpawnLock::try_acquire(&paths).unwrap().expect("first lock");
         assert!(SpawnLock::try_acquire(&paths).unwrap().is_none());
@@ -579,19 +570,14 @@ mod tests {
 
         #[cfg(windows)]
         {
-            let fresh = Paths::new(dir.path().join("fresh-home"));
-            let lock = SpawnLock::try_acquire(&fresh).unwrap().expect("fresh lock");
-            fleet_core::win_ipc_acl::ensure_private_dir(&fresh.home).expect("protected home");
-            fleet_core::win_ipc_acl::ensure_private_dir(&fresh.run_dir).expect("protected run");
-            drop(lock);
-
-            let unsafe_home = Paths::new(dir.path().join("unsafe-home"));
-            std::fs::create_dir_all(&unsafe_home.run_dir).unwrap();
-            let err = SpawnLock::try_acquire(&unsafe_home).unwrap_err();
-            assert!(matches!(
-                err,
-                SpawnError::Lock { ref source, .. } if source.kind() == io::ErrorKind::PermissionDenied
-            ));
+            fleet_core::win_ipc_acl::ensure_private_dir(&paths.home).expect("protected home");
+            fleet_core::win_ipc_acl::ensure_private_dir(&paths.run_dir).expect("protected run");
+            let bad = Paths::new(dir.path().join("unsafe-home"));
+            std::fs::create_dir(&bad.home).unwrap();
+            let err = SpawnLock::try_acquire(&bad).unwrap_err();
+            let pd = io::ErrorKind::PermissionDenied;
+            assert!(matches!(err, SpawnError::Lock { ref source, .. } if source.kind() == pd));
+            assert!(!bad.run_dir.exists() && !bad.spawn_lock.exists());
         }
     }
 }

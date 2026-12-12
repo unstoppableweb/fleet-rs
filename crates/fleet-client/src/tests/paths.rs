@@ -75,13 +75,16 @@ fn windows_daemon_lock_and_starting_pid_contract() {
     let (marker, pid) = (paths.run_dir.join("starting.json"), std::process::id());
     std::fs::write(&marker, format!(r#"{{"pid":{pid},"state":"starting"}}"#)).unwrap();
     assert_eq!(paths.starting_pid(), None);
-    let lock = std::fs::OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .open(paths.run_dir.join("fleetd.lock"))
-        .unwrap();
+    let lp = paths.run_dir.join("fleetd.lock");
+    std::fs::write(&lp, b"").unwrap();
+    let denied = matches!(
+        paths.daemon_is_locked().unwrap_err(),
+        crate::ClientError::Io { ref source, .. }
+            if source.kind() == std::io::ErrorKind::PermissionDenied
+    );
+    assert!(denied);
+    std::fs::remove_file(&lp).unwrap();
+    let lock = fleet_core::win_ipc_acl::open_private_lock_file(&lp, true).unwrap();
     lock.try_lock().unwrap();
     assert!(paths.daemon_is_locked().unwrap());
     assert_eq!(paths.starting_pid(), Some(pid));

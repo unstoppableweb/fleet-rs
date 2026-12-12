@@ -44,6 +44,8 @@ pub(crate) struct Script {
     pub(crate) build: Option<compact_str::CompactString>,
     pub(crate) token: Vec<u8>,
     pub(crate) session: Option<(SessionId, [u8; fleet_protocol::auth::AUTH_LEN])>,
+    #[cfg(windows)]
+    pub(crate) daemon_pid: Option<u32>,
 }
 
 impl Default for Script {
@@ -54,6 +56,8 @@ impl Default for Script {
             build: None,
             token: TOKEN.to_vec(),
             session: None,
+            #[cfg(windows)]
+            daemon_pid: None,
         }
     }
 }
@@ -102,6 +106,9 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Fake<T> {
             protocol: 1,
             epoch: script.epoch,
             daemon: DaemonInfo {
+                #[cfg(windows)]
+                pid: script.daemon_pid.unwrap_or(4242),
+                #[cfg(not(windows))]
                 pid: 4242,
                 version: "fake".into(),
                 started_at: Timestamp(0),

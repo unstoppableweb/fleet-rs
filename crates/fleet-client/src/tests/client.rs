@@ -215,6 +215,9 @@ async fn session_home_spawn_policy(mode: &str) {
         _ => {
             let other = directory.path().join("target-home");
             std::fs::create_dir_all(&session_home).unwrap();
+            #[cfg(windows)]
+            fleet_core::win_ipc_acl::ensure_private_dir(&other).unwrap();
+            #[cfg(not(windows))]
             std::fs::create_dir_all(&other).unwrap();
             other
         }

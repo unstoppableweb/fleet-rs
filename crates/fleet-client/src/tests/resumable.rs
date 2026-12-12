@@ -29,6 +29,15 @@ type Stream = UnixStream;
 #[cfg(windows)]
 type Stream = NamedPipeServer;
 
+#[cfg(windows)]
+fn mk_pipe(p: &std::path::Path, first: bool) -> NamedPipeServer {
+    let mut o = ServerOptions::new();
+    o.first_pipe_instance(first)
+        .reject_remote_clients(true)
+        .create(p)
+        .unwrap()
+}
+
 struct FakeDaemon {
     _dir: TempDir,
     #[cfg(unix)]
@@ -58,16 +67,9 @@ impl FakeDaemon {
         #[cfg(windows)]
         let (pipe_name, next, socket_path) = {
             static COUNTER: AtomicU64 = AtomicU64::new(0);
-            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let pipe = PathBuf::from(format!(
-                r"\\.\pipe\fleet-client-test-{}-{n}",
-                std::process::id()
-            ));
-            let first = ServerOptions::new()
-                .first_pipe_instance(true)
-                .reject_remote_clients(true)
-                .create(&pipe)
-                .unwrap();
+            let (pid, n) = (std::process::id(), COUNTER.fetch_add(1, Ordering::Relaxed));
+            let pipe = PathBuf::from(format!(r"\\.\pipe\fleet-client-test-{pid}-{n}"));
+            let first = mk_pipe(&pipe, true);
             (pipe.clone(), tokio::sync::Mutex::new(Some(first)), pipe)
         };
         let discovery = Discovery {
@@ -92,6 +94,17 @@ impl FakeDaemon {
     }
 
     async fn accept(&self) -> Fake<Stream> {
+        #[cfg(windows)]
+        let script = Script {
+            daemon_pid: Some(std::process::id()),
+            ..Script::default()
+        };
+        #[cfg(not(windows))]
+        let script = Script::default();
+        self.accept_with(&script).await
+    }
+
+    async fn accept_with(&self, script: &Script) -> Fake<Stream> {
         #[cfg(unix)]
         let stream = {
             let (stream, _) = tokio::time::timeout(Duration::from_secs(5), self.listener.accept())
@@ -102,24 +115,15 @@ impl FakeDaemon {
         };
         #[cfg(windows)]
         let stream = {
-            let mut guard = self.next.lock().await;
-            let mk = || {
-                ServerOptions::new()
-                    .reject_remote_clients(true)
-                    .create(&self.pipe_name)
-                    .unwrap()
-            };
-            let server = guard.take().unwrap_or_else(mk);
-            tokio::time::timeout(Duration::from_secs(5), server.connect())
-                .await
-                .expect("timed out waiting for the client to connect")
+            let mut g = self.next.lock().await;
+            let server = g.take().unwrap_or_else(|| mk_pipe(&self.pipe_name, false));
+            let t = tokio::time::timeout(Duration::from_secs(5), server.connect()).await;
+            t.expect("timed out waiting for the client to connect")
                 .unwrap();
-            *guard = Some(mk());
+            *g = Some(mk_pipe(&self.pipe_name, false));
             server
         };
-        Fake::accept(stream, &Script::default())
-            .await
-            .expect("handshake")
+        Fake::accept(stream, script).await.expect("handshake")
     }
 
     fn connector(&self) -> Connector {
@@ -163,6 +167,9 @@ async fn connector_reads_discovery_and_token_files() {
     let connector = daemon.connector();
     let (client, _fake) = tokio::join!(connector.connect(), daemon.accept());
     let client = client.unwrap();
+    #[cfg(windows)]
+    assert_eq!(client.daemon().pid, std::process::id());
+    #[cfg(not(windows))]
     assert_eq!(client.daemon().pid, 4242);
     assert!(client.connector().is_some());
 }
@@ -304,27 +311,30 @@ async fn gives_up_after_max_attempts_and_says_why() {
 #[cfg(windows)]
 #[tokio::test]
 async fn connector_rejects_remote_unc_pipe_paths() {
-    let dir = tempfile::tempdir().unwrap();
-    let paths = Paths::new(dir.path());
-    std::fs::create_dir_all(&paths.run_dir).unwrap();
-    let tok = format!("{}\n", String::from_utf8_lossy(TOKEN));
-    std::fs::write(&paths.token, tok).unwrap();
-    for bad in [r"\\server\pipe\test", r"\\.\pipe\", r"C:\Temp\not-a-pipe"] {
+    use std::io::ErrorKind as K;
+    let io_kind = |e| match e {
+        ClientError::Io { source, .. } => source.kind(),
+        other => panic!("expected io error, got {other:?}"),
+    };
+    let daemon = FakeDaemon::start();
+    let real_pid = std::process::id();
+    let write_disc = |pid, sock: PathBuf| {
         let d = Discovery {
-            pid: 1,
+            pid,
             started_at: Timestamp(0),
             version: "fake".into(),
             protocol: ProtocolRange::CURRENT,
-            socket: PathBuf::from(bad),
+            socket: sock,
             mcp_http: None,
         };
-        std::fs::write(&paths.discovery, serde_json::to_vec(&d).unwrap()).unwrap();
-        let err = Connector::new(paths.clone(), ConnectOptions::default())
-            .connect()
-            .await
-            .unwrap_err();
-        let is_invalid = matches!(err, ClientError::Io { ref source, .. } if source.kind() == std::io::ErrorKind::InvalidInput);
-        assert!(is_invalid, "{bad:?}: {err:?}");
+        std::fs::write(&daemon.paths.discovery, serde_json::to_vec(&d).unwrap()).unwrap();
+    };
+    for bad in [r"\\server\pipe\test", r"\\.\pipe\", r"C:\Temp\not-a-pipe"] {
+        write_disc(1, PathBuf::from(bad));
+        assert_eq!(
+            io_kind(daemon.connector().connect().await.unwrap_err()),
+            K::InvalidInput
+        );
     }
     for ok in [
         r"\\.\pipe\fleetd-0123456789abcdef",
@@ -332,13 +342,30 @@ async fn connector_rejects_remote_unc_pipe_paths() {
     ] {
         assert!(crate::client::validate_local_pipe_path(std::path::Path::new(ok)).is_ok());
     }
-    // Discovery PID mismatch fails closed with PermissionDenied on connect.
-    let daemon = FakeDaemon::start();
-    let raw = std::fs::read(&daemon.paths.discovery).unwrap();
-    let mut d: Discovery = serde_json::from_slice(&raw).unwrap();
-    d.pid = std::process::id().wrapping_add(4);
-    std::fs::write(&daemon.paths.discovery, serde_json::to_vec(&d).unwrap()).unwrap();
+    write_disc(real_pid.wrapping_add(4), daemon.pipe_name.clone());
     let err = daemon.connector().connect().await.unwrap_err();
-    let is_denied = matches!(err, ClientError::Io { ref source, .. } if source.kind() == std::io::ErrorKind::PermissionDenied);
-    assert!(is_denied, "{err:?}");
+    assert!(err.is_retryable_connect());
+    assert_eq!(io_kind(err), K::ConnectionAborted);
+    *daemon.next.lock().await = Some(mk_pipe(&daemon.pipe_name, false));
+    let opts = crate::SpawnOptions {
+        timeout: Duration::from_secs(3),
+        ..Default::default()
+    };
+    let conn = daemon.connector();
+    let (client, _fake) = tokio::join!(conn.connect_or_spawn(&opts), async {
+        let stale = daemon.next.lock().await.take().unwrap();
+        let t = tokio::time::timeout(Duration::from_secs(3), stale.connect()).await;
+        t.unwrap().unwrap();
+        *daemon.next.lock().await = Some(mk_pipe(&daemon.pipe_name, false));
+        drop(stale);
+        write_disc(real_pid, daemon.pipe_name.clone());
+        daemon.accept().await
+    });
+    assert_eq!(client.unwrap().daemon().pid, real_pid);
+    let bad = Script {
+        daemon_pid: Some(real_pid.wrapping_add(8)),
+        ..Script::default()
+    };
+    let (res, _fake) = tokio::join!(conn.connect(), daemon.accept_with(&bad));
+    assert!(matches!(res, Err(ClientError::Protocol(_))), "{res:?}");
 }

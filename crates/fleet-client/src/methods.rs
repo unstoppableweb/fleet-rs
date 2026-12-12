@@ -334,10 +334,23 @@ impl Client {
     /// exit, so a following start finds the data root free.
     pub async fn shutdown_and_wait(&self, timeout: Duration) -> Result<()> {
         let pid = self.daemon().pid;
+        #[cfg(windows)]
+        let fallback_handle = if self.server_process().is_some() {
+            None
+        } else {
+            crate::process::open_exit_handle(pid)
+        };
         self.shutdown().await?;
         // The daemon says Goodbye once it starts stopping; the process is
         // gone some time after.
         let _ = tokio::time::timeout(timeout, self.closed()).await;
+        #[cfg(windows)]
+        if let Some(handle) = self.server_process().or_else(|| {
+            use std::os::windows::io::AsHandle;
+            fallback_handle.as_ref().map(AsHandle::as_handle)
+        }) {
+            return crate::process::wait_for_exit_handle(handle, timeout).await;
+        }
         crate::process::wait_for_exit(pid, timeout).await
     }
 

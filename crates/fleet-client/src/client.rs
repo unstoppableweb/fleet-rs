@@ -127,7 +127,7 @@ impl Connector {
         }
         #[cfg(windows)]
         {
-            let stream = connect_named_pipe(
+            let (stream, server_pid, server_handle) = connect_named_pipe(
                 &discovery.socket,
                 self.inner.options.handshake_timeout,
                 Some(discovery.pid),
@@ -138,6 +138,7 @@ impl Connector {
                 token.as_deref(),
                 &self.inner.options,
                 Some(self.clone()),
+                Some((server_pid, server_handle)),
             )
             .await
         }
@@ -165,75 +166,65 @@ impl Connector {
 #[cfg(windows)]
 pub(crate) fn validate_local_pipe_path(path: &std::path::Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt as _;
-    const PREFIX: &[u8] = br"\\.\pipe\";
+    const PFX: &[u8] = br"\\.\pipe\";
     let invalid = |m| std::io::Error::new(std::io::ErrorKind::InvalidInput, m);
-    let units: Vec<u16> = path.as_os_str().encode_wide().collect();
-    if units.contains(&0) {
+    let u: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if u.contains(&0) {
         return Err(invalid("named pipe path contains embedded NUL"));
     }
-    let ok = units.len() > PREFIX.len()
-        && units[..PREFIX.len()]
+    let ok = u.len() > PFX.len()
+        && u[..PFX.len()]
             .iter()
-            .zip(PREFIX)
+            .zip(PFX)
             .all(|(&a, &e)| u8::try_from(a).is_ok_and(|b| b.to_ascii_lowercase() == e));
     ok.then_some(())
         .ok_or_else(|| invalid(r"expected local named pipe path under \\.\pipe\"))
 }
 
-/// Connects to a local Windows named pipe. It retries for a bounded time on
-/// `ERROR_PIPE_BUSY`, uses identification-level security quality of service,
-/// and verifies that the server process belongs to the current user SID (and
-/// matches `expected_pid` when discovered).
+/// Connects to a local Windows named pipe with identification `QoS` and server SID/PID verification.
 #[cfg(windows)]
 async fn connect_named_pipe(
     path: &std::path::Path,
     timeout: Duration,
     expected_pid: Option<u32>,
-) -> Result<tokio::net::windows::named_pipe::NamedPipeClient> {
+) -> Result<(
+    tokio::net::windows::named_pipe::NamedPipeClient,
+    u32,
+    std::os::windows::io::OwnedHandle,
+)> {
     use std::os::windows::io::AsHandle as _;
     use tokio::net::windows::named_pipe::ClientOptions;
     use windows_sys::Win32::Foundation::ERROR_PIPE_BUSY;
     use windows_sys::Win32::Storage::FileSystem::{SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT};
-
-    if let Err(error) = validate_local_pipe_path(path) {
-        return Err(ClientError::io(
-            format!("connect {}", path.display()),
-            error,
-        ));
-    }
-    let deadline = tokio::time::Instant::now() + timeout;
-    let mut delay = Duration::from_millis(5);
+    let io_err = |op, error| ClientError::io(format!("{op} {}", path.display()), error);
+    validate_local_pipe_path(path).map_err(|e| io_err("connect", e))?;
+    let (deadline, mut delay) = (
+        tokio::time::Instant::now() + timeout,
+        Duration::from_millis(5),
+    );
+    let mut opts = ClientOptions::new();
+    opts.security_qos_flags(SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION);
     loop {
-        let mut opts = ClientOptions::new();
-        opts.security_qos_flags(SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION);
         match opts.open(path) {
-            Ok(client) => {
-                fleet_core::win_ipc_acl::verify_pipe_server_same_user(
-                    client.as_handle(),
+            Ok(cli) => {
+                let (pid, h) = fleet_core::win_ipc_acl::verify_pipe_server_same_user(
+                    cli.as_handle(),
                     expected_pid,
                 )
-                .map_err(|error| ClientError::io(format!("verify {}", path.display()), error))?;
-                return Ok(client);
+                .map_err(|e| io_err("verify", e))?;
+                return Ok((cli, pid, h));
             }
-            Err(error) if error.raw_os_error().map(i32::cast_unsigned) == Some(ERROR_PIPE_BUSY) => {
+            Err(e) if e.raw_os_error().map(i32::cast_unsigned) == Some(ERROR_PIPE_BUSY) => {
                 if tokio::time::Instant::now() >= deadline {
-                    return Err(ClientError::io(
-                        format!("connect {}", path.display()),
-                        error,
-                    ));
+                    return Err(io_err("connect", e));
                 }
                 tokio::time::sleep_until((tokio::time::Instant::now() + delay).min(deadline)).await;
                 delay = (delay * 2).min(Duration::from_millis(25));
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return Err(ClientError::NotRunning(path.to_owned()));
             }
-            Err(error) => {
-                return Err(ClientError::io(
-                    format!("connect {}", path.display()),
-                    error,
-                ));
-            }
+            Err(e) => return Err(io_err("connect", e)),
         }
     }
 }
@@ -257,6 +248,8 @@ struct Core {
     codec: Codec,
     subscription_queue: usize,
     connector: Option<Connector>,
+    #[cfg(windows)]
+    server_process: Option<std::os::windows::io::OwnedHandle>,
 }
 
 /// What an opened session's subscription carries besides durable events
@@ -343,7 +336,15 @@ impl Client {
     where
         T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        Self::start(io, Some(token), options, None).await
+        Self::start(
+            io,
+            Some(token),
+            options,
+            None,
+            #[cfg(windows)]
+            None,
+        )
+        .await
     }
 
     async fn start<T>(
@@ -351,6 +352,7 @@ impl Client {
         token: Option<&[u8]>,
         options: &ConnectOptions,
         connector: Option<Connector>,
+        #[cfg(windows)] server: Option<(u32, std::os::windows::io::OwnedHandle)>,
     ) -> Result<Self>
     where
         T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -362,6 +364,15 @@ impl Client {
                 method: "handshake",
                 after: limit,
             })??;
+        #[cfg(windows)]
+        if let Some((expected_pid, _)) = &server
+            && welcome.daemon.pid != *expected_pid
+        {
+            return Err(ClientError::Protocol(format!(
+                "welcome daemon pid {} does not match pipe server pid {expected_pid}",
+                welcome.daemon.pid
+            )));
+        }
 
         // Nothing follows `Welcome` until we speak, so the read buffer is
         // normally empty; carry it over anyway.
@@ -399,9 +410,17 @@ impl Client {
                 codec: options.codec,
                 subscription_queue: options.subscription_queue.max(1),
                 connector,
+                #[cfg(windows)]
+                server_process: server.map(|(_, handle)| handle),
             }),
             timeout: options.request_timeout,
         })
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn server_process(&self) -> Option<std::os::windows::io::BorrowedHandle<'_>> {
+        use std::os::windows::io::AsHandle;
+        self.core.server_process.as_ref().map(AsHandle::as_handle)
     }
 
     // -- connection facts -----------------------------------------------------

@@ -99,12 +99,7 @@ impl Paths {
         #[cfg(windows)]
         {
             let path = self.run_dir.join("fleetd.lock");
-            // Windows `LockFileEx` exclusive locks require write access.
-            let file = match std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&path)
-            {
+            let file = match fleet_core::win_ipc_acl::open_private_lock_file(&path, false) {
                 Ok(file) => file,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
                 Err(error) => return Err(ClientError::io("open daemon lock", error)),
@@ -186,30 +181,20 @@ impl Paths {
     #[cfg(windows)]
     pub fn starting_pid(&self) -> Option<u32> {
         use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
-        use windows_sys::Win32::Storage::FileSystem::{
-            FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
-        };
-
         const MAX_MARKER: u64 = 4096;
         #[derive(Deserialize)]
         struct Starting {
             pid: u32,
             state: String,
         }
-
-        let path = self.run_dir.join("starting.json");
-        // Open the entry itself without following symlinks/junctions, then
-        // inspect attributes on the opened handle to avoid TOCTOU races.
+        // `FILE_FLAG_OPEN_REPARSE_POINT` = 0x0020_0000; `FILE_ATTRIBUTE_REPARSE_POINT` = 0x0400.
         let file = std::fs::OpenOptions::new()
             .read(true)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(&path)
+            .custom_flags(0x0020_0000)
+            .open(self.run_dir.join("starting.json"))
             .ok()?;
         let meta = file.metadata().ok()?;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-            || !meta.is_file()
-            || meta.len() > MAX_MARKER
-        {
+        if (meta.file_attributes() & 0x0400) != 0 || !meta.is_file() || meta.len() > MAX_MARKER {
             return None;
         }
         let mut bytes = Vec::new();
@@ -217,13 +202,10 @@ impl Paths {
         if bytes.len() > usize::try_from(MAX_MARKER).ok()? {
             return None;
         }
-        let status = serde_json::from_slice::<Starting>(&bytes)
+        let st = serde_json::from_slice::<Starting>(&bytes)
             .ok()
             .filter(|s| s.state == "starting")?;
-        if !crate::process::is_alive(status.pid) {
-            return None;
-        }
-        self.daemon_is_locked().ok()?.then_some(status.pid)
+        (crate::process::is_alive(st.pid) && self.daemon_is_locked().ok()?).then_some(st.pid)
     }
 
     /// Best-effort PID of a daemon in startup, including backup/migration.

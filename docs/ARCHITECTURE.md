@@ -3055,11 +3055,16 @@ that harness is gone or at its usage limit and costs no model call.
     Every non-read remote request, and every remote refusal, is audited
     with its device and kind.
   - *Process tree (authority).* From the peer pid (`LOCAL_PEERPID` /
-    `SO_PEERCRED` on Unix; `GetNamedPipeClientProcessId` plus `agents_job`
-    membership and lazy `ProcessSnapshot` ancestry on Windows, failing closed
-    to `Uncertain` on incomplete walks, unreadable live parents such as
-    elevated or `SYSTEM`-hosted ancestors, or indeterminate/agent-started
-    daemon sessions), `server::peer::classify` decides:
+    `SO_PEERCRED` on Unix; `GetNamedPipeClientProcessId` with a pinned peer
+    handle on Windows, where `agents_job` Job Object membership establishes
+    `Agent` and handle-pinned `NtQueryInformationProcess` ancestry to a root
+    or verified parent departure older than the daemon and shared ancestors
+    establishes `Outside`, failing closed to `Uncertain` on `ERROR_ACCESS_DENIED`
+    hops, reversed-clock or reused parents, incomplete walks, or
+    indeterminate/agent-started daemon sessions; Windows clients verify the
+    server's `TokenUser` SID, discovery PID, and `Welcome.daemon.pid`,
+    matching Unix same-UID parity while wire-protocol mutual proof in
+    `Welcome` remains a tracked follow-up), `server::peer::classify` decides:
     - **InProcess:** the daemon itself. Tests are the person; the external
       HTTP MCP bridge is `Unverified`.
 
