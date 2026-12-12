@@ -568,6 +568,8 @@ async fn acp_steer_requires_live_capability_and_exact_receipt() {
 #[tokio::test(start_paused = true)]
 async fn acp_steer_advertisement_enables_one_dispatch() {
     let (session, _events, mut peer, _, orig) = steer_fixture(STEER_CAP, true).await;
+    // The session, not the driver, advertises live steering.
+    assert!(!capabilities_for(&session.shared.agent, Some(&session.shared.caps)).steer_mid_turn);
     let mut first = session.steer(TurnInput::text("first"));
     assert!(futures::poll!(&mut first).is_pending());
     let frame = peer.recv().await;
@@ -679,6 +681,18 @@ async fn acp_steer_ends_turn_once_and_drains_pending_replies() {
             matches!(end, Some(HarnessEvent::Event(EventKind::TurnEnded { turn, .. })) if turn == next)
         );
     }
+}
+
+#[cfg(not(debug_assertions))]
+#[tokio::test(start_paused = true)]
+async fn acp_legacy_steer_is_unsupported_in_a_release_build() {
+    let (session, _events, mut peer, ..) = steer_fixture("{}", true).await;
+    let mut steer = std::pin::pin!(session.steer(TurnInput::text("steer")));
+    assert!(matches!(
+        futures::poll!(&mut steer),
+        std::task::Poll::Ready(Err(HarnessError::Unsupported("steer")))
+    ));
+    assert_eq!(peer.drain(&session).await, [] as [Value; 0]);
 }
 
 #[tokio::test(start_paused = true)]

@@ -450,6 +450,7 @@ fn target() -> Value {
 /// the agent took it: a steer that was acknowledged and queued settles
 /// nothing until then; an error response, or one whose stop reason is
 /// `cancelled`, settles it as not taken.
+#[cfg_attr(not(debug_assertions), ignore = "legacy steering is debug-only")]
 #[tokio::test(start_paused = true)]
 async fn only_the_agents_response_to_its_prompt_settles_an_input() {
     let mut agent =
@@ -1342,6 +1343,7 @@ async fn permission_stays_manual_when_the_prompt_was_not_admitted_to_the_writer(
     .await;
 }
 
+#[cfg_attr(not(debug_assertions), ignore = "legacy steering is debug-only")]
 #[tokio::test(start_paused = true)]
 async fn committed_close_seals_ingress_while_a_permission_is_queued() {
     run(async |peer| {

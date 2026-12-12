@@ -2065,7 +2065,8 @@ pub(crate) enum SessionCommand {
     /// Add guidance to a running turn. Claude and Codex support it. An ACP agent that
     /// advertises steering takes one steer per running turn. Other ACP agents, and the
     /// Antigravity preset, return `Unsupported` (exit 5): wait for the turn to end or
-    /// interrupt it, then use `fleet session send`.
+    /// interrupt it, then use `fleet session send`. A raw `/compact` steer to
+    /// Antigravity ACP is refused with exit 1.
     Steer {
         /// Session id.
         session: String,

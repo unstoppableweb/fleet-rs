@@ -478,7 +478,7 @@ For Antigravity ACP, a raw `/compact` prompt is refused with
 and compaction checks pass. A locally refused prompt sends nothing and does
 not apply a deferred permission-mode restart. The CLI returns exit 1 for this
 refusal. Earlier errors keep their existing exit codes, including exit 5 for
-unsupported steering.
+unsupported steering. A raw `/compact` steer to an Antigravity ACP session is refused the same way, before the steering check, so the CLI also returns exit 1.
 
 An ACP steer adds input to a running turn. An acceptance receipt confirms
 that the peer accepted the input into that turn. Model processing is a
