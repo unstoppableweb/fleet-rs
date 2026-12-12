@@ -13,32 +13,99 @@
 //! the group takes down whatever the leader left behind (MCP servers,
 //! background shells).
 
+#[cfg(windows)]
+use std::sync::Arc;
+
 use parking_lot::Mutex;
 
+#[cfg(windows)]
+use crate::error::ProcError;
 use crate::error::Result;
-use crate::sys::{self, ChildState, Sig, Target};
+use crate::sys::Sig;
+#[cfg(any(not(windows), test))]
+use crate::sys::{self, ChildState, Target};
 
 /// See the module docs.
+#[cfg(not(windows))]
 #[derive(Debug)]
 pub(crate) struct Gate {
     /// The child's pid while it is unreaped; `None` once closed.
     leader: Mutex<Option<u32>>,
 }
 
+#[cfg(windows)]
+#[derive(Debug)]
+struct WinGateState {
+    pid: u32,
+    job: Option<Arc<crate::win_job::JobHandle>>,
+}
+
+/// See the module docs. On Windows, holds the child's Job Object handle while
+/// the leader is unreaped; closing the gate drops the handle so no later signal
+/// can act on it.
+#[cfg(windows)]
+#[derive(Debug)]
+pub(crate) struct Gate {
+    state: Mutex<Option<WinGateState>>,
+}
+
 impl Gate {
     /// An open gate for the freshly spawned child `pid`.
+    #[cfg(any(not(windows), test))]
     pub(crate) fn new(pid: u32) -> Self {
+        #[cfg(not(windows))]
+        {
+            Self {
+                leader: Mutex::new(Some(pid)),
+            }
+        }
+        #[cfg(windows)]
+        {
+            Self {
+                state: Mutex::new(Some(WinGateState { pid, job: None })),
+            }
+        }
+    }
+
+    /// An open gate for a Windows child bound to `job`.
+    #[cfg(windows)]
+    pub(crate) fn with_job(pid: u32, job: Arc<crate::win_job::JobHandle>) -> Self {
         Self {
-            leader: Mutex::new(Some(pid)),
+            state: Mutex::new(Some(WinGateState {
+                pid,
+                job: Some(job),
+            })),
         }
     }
 
     /// Signals the child's process group (only the child when it left that
     /// group) while the child is unreaped. Does nothing once the gate is
     /// closed.
+    #[cfg(not(windows))]
     pub(crate) fn signal(&self, sig: Sig) -> Result<()> {
         let mut leader = self.leader.lock();
         send(&mut leader, sig)
+    }
+
+    /// Terminates the child's Job Object on [`Sig::Kill`] while the gate is
+    /// open. [`Sig::Term`] is a no-op on Windows (the shutdown ladder closes
+    /// stdin first and escalates to [`Sig::Kill`]). Does nothing once closed.
+    #[cfg(windows)]
+    pub(crate) fn signal(&self, sig: Sig) -> Result<()> {
+        let guard = self.state.lock();
+        let Some(state) = guard.as_ref() else {
+            return Ok(());
+        };
+        match sig {
+            Sig::Term => Ok(()),
+            Sig::Kill => match &state.job {
+                Some(job) => job.terminate(1).map_err(|source| ProcError::Signal {
+                    pid: state.pid,
+                    source,
+                }),
+                None => Ok(()),
+            },
+        }
     }
 
     /// The leader has exited and is not reaped yet: SIGKILL what is left of
@@ -52,10 +119,31 @@ impl Gate {
         *leader = None;
     }
 
+    /// The leader has exited (or the reaper is tearing down): close the gate
+    /// and terminate its Job Object so no descendants survive.
+    #[cfg(windows)]
+    pub(crate) fn sweep_and_close(&self) {
+        let Some(state) = self.state.lock().take() else {
+            return;
+        };
+        if let Some(job) = state.job
+            && let Err(error) = job.terminate(1)
+        {
+            tracing::debug!(pid = state.pid, %error, "job sweep at the leader's exit failed");
+        }
+    }
+
     /// Whether signals may still pass (the leader is unreaped).
     #[cfg(test)]
     pub(crate) fn is_open(&self) -> bool {
-        self.leader.lock().is_some()
+        #[cfg(not(windows))]
+        {
+            self.leader.lock().is_some()
+        }
+        #[cfg(windows)]
+        {
+            self.state.lock().is_some()
+        }
     }
 
     /// Runtime teardown or a last resort: SIGKILL the group (per the usual
@@ -82,8 +170,16 @@ impl Gate {
         leads: impl FnOnce(u32) -> bool,
         sink: impl FnOnce(Target),
     ) -> bool {
-        let mut leader = self.leader.lock();
-        let Some(pid) = leader.take() else {
+        #[cfg(not(windows))]
+        let mut guard = self.leader.lock();
+        #[cfg(windows)]
+        let mut guard = self.state.lock();
+        #[cfg(not(windows))]
+        let Some(pid) = guard.take() else {
+            return false;
+        };
+        #[cfg(windows)]
+        let Some(WinGateState { pid, .. }) = guard.take() else {
             return false;
         };
         let state = probe(pid);
@@ -94,6 +190,7 @@ impl Gate {
 
     /// Closes the gate without a signal: for a leader whose state is not
     /// known (it may already be reaped).
+    #[cfg(not(windows))]
     pub(crate) fn close(&self) {
         *self.leader.lock() = None;
     }
@@ -102,6 +199,7 @@ impl Gate {
 /// Signals `leader` per [`sys::decide`], after a non-reaping look at the
 /// child right before the signal. The caller holds the gate lock. An exit
 /// seen by another path (`ECHILD`) closes the gate here, with no signal.
+#[cfg(not(windows))]
 fn send(leader: &mut Option<u32>, sig: Sig) -> Result<()> {
     let Some(pid) = *leader else {
         return Ok(());
@@ -121,6 +219,7 @@ fn send(leader: &mut Option<u32>, sig: Sig) -> Result<()> {
 }
 
 /// Sends `sig` to `target` (the one place the gate signals).
+#[cfg(not(windows))]
 fn deliver(target: Target, sig: Sig) -> Result<()> {
     match target {
         Target::Group(pgid) => sys::kill_group(pgid, sig),

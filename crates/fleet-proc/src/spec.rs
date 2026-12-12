@@ -15,7 +15,7 @@ pub const HARNESS_FALLBACK_DIRS: [&str; 2] = ["/opt/homebrew/bin", "/usr/local/b
 
 /// Where the child's environment starts from.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-enum EnvBase {
+pub(crate) enum EnvBase {
     /// Everything the parent has (default).
     #[default]
     Inherit,
@@ -26,7 +26,7 @@ enum EnvBase {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum EnvOp {
+pub(crate) enum EnvOp {
     Set(OsString, OsString),
     Remove(OsString),
 }
@@ -142,6 +142,16 @@ impl EnvPolicy {
                 }
             }
         }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn base(&self) -> &EnvBase {
+        &self.base
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn ops(&self) -> &[EnvOp] {
+        &self.ops
     }
 }
 

@@ -93,6 +93,25 @@ impl OrphanRecord {
         }
     }
 
+    /// Build a record using a start time already captured at spawn.
+    #[cfg(windows)]
+    #[must_use]
+    pub(crate) fn with_start_time(
+        pid: u32,
+        pgid: u32,
+        start_time: Option<StartTime>,
+        label: impl Into<String>,
+    ) -> Self {
+        Self {
+            pid,
+            pgid,
+            start_time,
+            label: label.into(),
+            program: String::new(),
+            spawned_at: now_ms(),
+        }
+    }
+
     /// The same record with the program that was started.
     #[must_use]
     pub fn with_program(mut self, program: impl Into<String>) -> Self {
@@ -198,6 +217,8 @@ struct Inherited {
 
 struct Inner {
     path: PathBuf,
+    #[cfg(windows)]
+    job_scope: String,
     /// The file could not be read or parsed at open: it is never written
     /// over (see [`SweepReport::registry_problem`]).
     problem: Option<String>,
@@ -273,9 +294,13 @@ impl OrphanRegistry {
                  process of an earlier fleetd runs, remove this file by hand to clear it"
             );
         }
+        #[cfg(windows)]
+        let job_scope = crate::win_job::job_scope_hex(&path);
         Ok(Self {
             inner: Arc::new(Inner {
                 path,
+                #[cfg(windows)]
+                job_scope,
                 problem,
                 coalesce,
                 live: Mutex::new(HashMap::new()),
@@ -290,6 +315,12 @@ impl OrphanRegistry {
     /// Open `<run_dir>/children.json`.
     pub fn in_run_dir(run_dir: impl AsRef<Path>) -> Result<Self> {
         Self::open(run_dir.as_ref().join("children.json"))
+    }
+
+    /// Deterministic scope hash used to name per-child Windows Job Objects.
+    #[cfg(windows)]
+    pub(crate) fn job_scope(&self) -> &str {
+        &self.inner.job_scope
     }
 
     /// Path of the registry file.
@@ -414,7 +445,13 @@ impl OrphanRegistry {
     }
 
     fn check(&self, log: bool) -> SweepReport {
-        self.check_with(log, &Os)
+        #[cfg(windows)]
+        let os = Os {
+            job_scope: &self.inner.job_scope,
+        };
+        #[cfg(not(windows))]
+        let os = Os;
+        self.check_with(log, &os)
     }
 
     /// [`Self::check`] over `os`. It scans a copy: writers keep seeing the
@@ -536,12 +573,19 @@ trait Reads {
     fn start_time(&self, pid: u32) -> Option<StartTime>;
     fn exists(&self, pid: u32) -> Option<bool>;
     fn zombie(&self, pid: u32) -> Option<bool>;
-    fn group_members(&self, pgid: u32) -> Option<Vec<u32>>;
+    fn group_members(&self, rec: &OrphanRecord) -> Option<Vec<u32>>;
 }
 
 /// The real process table.
+#[cfg(not(windows))]
 struct Os;
 
+#[cfg(windows)]
+struct Os<'a> {
+    job_scope: &'a str,
+}
+
+#[cfg(not(windows))]
 impl Reads for Os {
     fn start_time(&self, pid: u32) -> Option<StartTime> {
         process_start_time(pid)
@@ -552,8 +596,24 @@ impl Reads for Os {
     fn zombie(&self, pid: u32) -> Option<bool> {
         crate::identity::process_is_zombie(pid)
     }
-    fn group_members(&self, pgid: u32) -> Option<Vec<u32>> {
-        crate::identity::group_members(pgid)
+    fn group_members(&self, rec: &OrphanRecord) -> Option<Vec<u32>> {
+        crate::identity::group_members(rec.pgid)
+    }
+}
+
+#[cfg(windows)]
+impl Reads for Os<'_> {
+    fn start_time(&self, pid: u32) -> Option<StartTime> {
+        process_start_time(pid)
+    }
+    fn exists(&self, pid: u32) -> Option<bool> {
+        crate::identity::process_exists(pid)
+    }
+    fn zombie(&self, pid: u32) -> Option<bool> {
+        crate::identity::process_is_zombie(pid)
+    }
+    fn group_members(&self, rec: &OrphanRecord) -> Option<Vec<u32>> {
+        crate::win_job::query_named_job_members(self.job_scope, rec.pgid, rec.start_time)
     }
 }
 
@@ -581,9 +641,14 @@ fn discover(rec: &OrphanRecord, os: &impl Reads) -> Discovery {
             Some(live) => live,
             None => return Discovery::Unknown("the leader's state cannot be read"),
         },
-        // The pid names another process: while the record's group had
-        // members the pid could not be reused, so none are left.
+        // On Unix, while the record's group has members the pid cannot be
+        // reused, so another process at `rec.pid` proves none are left.
+        // On Windows a leader's pid can be reused while descendants still run
+        // in its named Job Object, so we still check the job below.
+        #[cfg(not(windows))]
         Some(_) => return Discovery::Stale,
+        #[cfg(windows)]
+        Some(_) => false,
         None => match os.exists(rec.pid) {
             Some(false) => false,
             _ => return Discovery::Unknown("the leader's state cannot be read"),
@@ -629,7 +694,7 @@ fn group_running(
     // Every member seen in the first pass: its pid, its start time, and
     // whether it runs as a descendant of the leader.
     let mut seen = Vec::new();
-    for member in os.group_members(rec.pgid)? {
+    for member in os.group_members(rec)? {
         if member == own_pid || member == rec.pid {
             continue;
         }
@@ -644,7 +709,7 @@ fn group_running(
         }
     }
     let mut running = Vec::new();
-    for member in os.group_members(rec.pgid)? {
+    for member in os.group_members(rec)? {
         if member == own_pid || member == rec.pid {
             continue;
         }
@@ -1124,11 +1189,14 @@ mod decision_tests {
                 .copied()
                 .or(self.start.get(&pid).map(|_| false))
         }
-        fn group_members(&self, pgid: u32) -> Option<Vec<u32>> {
+        fn group_members(&self, rec: &OrphanRecord) -> Option<Vec<u32>> {
             if let Some(listing) = self.listings.borrow_mut().pop_front() {
                 return listing;
             }
-            self.groups.get(&pgid).cloned().unwrap_or(Some(Vec::new()))
+            self.groups
+                .get(&rec.pgid)
+                .cloned()
+                .unwrap_or(Some(Vec::new()))
         }
     }
 
@@ -1160,6 +1228,23 @@ mod decision_tests {
         os.start.insert(500, 9);
         os.exists.insert(500, Some(true));
         assert_eq!(discover(&record(Some(7)), &os), Discovery::Stale);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_pid_reuse_still_detects_surviving_named_job_member() {
+        let mut os = Fake::default();
+        // Leader PID 500 was reused by an unrelated process with start_time 9,
+        // while grandchild 501 still runs inside the leader's named Job Object.
+        os.start.insert(500, 9);
+        os.exists.insert(500, Some(true));
+        os.groups.insert(500, Some(vec![501]));
+        os.start.insert(501, 8);
+        os.exists.insert(501, Some(true));
+        assert_eq!(
+            discover(&record(Some(7)), &os),
+            Discovery::Survivor(vec![(501, 8)])
+        );
     }
 
     #[test]
@@ -1486,8 +1571,8 @@ mod decision_tests {
         fn zombie(&self, pid: u32) -> Option<bool> {
             self.inner.zombie(pid)
         }
-        fn group_members(&self, pgid: u32) -> Option<Vec<u32>> {
-            self.inner.group_members(pgid)
+        fn group_members(&self, rec: &OrphanRecord) -> Option<Vec<u32>> {
+            self.inner.group_members(rec)
         }
     }
 

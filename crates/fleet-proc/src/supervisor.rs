@@ -9,7 +9,9 @@ use std::time::{Duration, Instant};
 
 use parking_lot::{Mutex, RwLock};
 use tokio::io::AsyncReadExt;
-use tokio::process::{ChildStderr, Command};
+use tokio::process::ChildStderr;
+#[cfg(any(not(windows), test))]
+use tokio::process::Command;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
@@ -53,6 +55,7 @@ fn retry_busy<T>(
     spawn()
 }
 
+#[cfg(any(not(windows), test))]
 fn start_with_retry<T, U>(
     cmd: &mut Command,
     removals: Option<&RwLock<BTreeSet<String>>>,
@@ -76,6 +79,28 @@ fn start_with_retry<T, U>(
             let generation = names.as_ref().map_or(0, |names| names.len());
             drop(names);
             register(child).map(|registered| (registered, generation))
+        },
+        backoff,
+    )
+}
+
+#[cfg(windows)]
+fn start_windows_with_retry(
+    spec: &SpawnSpec,
+    removals: Option<&RwLock<BTreeSet<String>>>,
+    protected_env: &[&str],
+    job_scope: Option<&str>,
+    outer_job: Option<std::os::windows::io::BorrowedHandle<'_>>,
+    backoff: impl FnMut(Duration),
+) -> io::Result<(reaper::Spawned, usize)> {
+    retry_busy(
+        || {
+            let names = removals.map(RwLock::read);
+            let child =
+                crate::win_job::start(spec, names.as_deref(), protected_env, job_scope, outer_job)?;
+            let generation = names.as_ref().map_or(0, |names| names.len());
+            drop(names);
+            crate::win_job::register(child).map(|registered| (registered, generation))
         },
         backoff,
     )
@@ -147,6 +172,8 @@ pub struct ShutdownAllReport {
 #[derive(Debug)]
 struct Inner {
     config: SupervisorConfig,
+    #[cfg(windows)]
+    outer_job: Option<Arc<std::os::windows::io::OwnedHandle>>,
     children: Mutex<HashMap<u64, Arc<ChildShared>>>,
     spawned_total: AtomicU64,
     closing: AtomicBool,
@@ -179,6 +206,27 @@ impl Supervisor {
         Self {
             inner: Arc::new(Inner {
                 config,
+                #[cfg(windows)]
+                outer_job: None,
+                children: Mutex::new(HashMap::new()),
+                spawned_total: AtomicU64::new(0),
+                closing: AtomicBool::new(false),
+            }),
+        }
+    }
+
+    /// A supervisor with explicit configuration and an outer Windows Job
+    /// Object passed via `PROC_THREAD_ATTRIBUTE_JOB_LIST` on every spawn.
+    #[cfg(windows)]
+    #[must_use]
+    pub fn with_outer_job(
+        config: SupervisorConfig,
+        outer_job: Arc<std::os::windows::io::OwnedHandle>,
+    ) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                config,
+                outer_job: Some(outer_job),
                 children: Mutex::new(HashMap::new()),
                 spawned_total: AtomicU64::new(0),
                 closing: AtomicBool::new(false),
@@ -258,21 +306,7 @@ impl Supervisor {
             source,
         })?;
 
-        let mut cmd = tokio::process::Command::new(&spec.program);
-        cmd.args(&spec.args)
-            .stdin(spec.stdin)
-            .stdout(spec.stdout)
-            .stderr(spec.stderr)
-            .kill_on_drop(true);
-        if let Some(cwd) = &spec.cwd {
-            cmd.current_dir(cwd);
-        }
-        spec.env.apply(&mut cmd);
-        #[cfg(unix)]
-        configure_unix_spawn(&mut cmd);
-        #[cfg(windows)]
-        cmd.creation_flags(0x0000_0200); // CREATE_NEW_PROCESS_GROUP
-
+        #[cfg(not(windows))]
         let (
             reaper::Spawned {
                 pid,
@@ -283,18 +317,67 @@ impl Supervisor {
                 stderr,
             },
             removal_generation,
-        ) = start_with_retry(
-            &mut cmd,
-            removals,
-            protected_env,
-            reaper::start,
-            |child| reaper::register(child, self.inner.config.reaper),
-            std::thread::sleep,
-        )
-        .map_err(|source| ProcError::Spawn {
-            program: spec.program.to_string_lossy().into_owned(),
-            source,
-        })?;
+        ) = {
+            let mut cmd = tokio::process::Command::new(&spec.program);
+            cmd.args(&spec.args)
+                .stdin(spec.stdin)
+                .stdout(spec.stdout)
+                .stderr(spec.stderr)
+                .kill_on_drop(true);
+            if let Some(cwd) = &spec.cwd {
+                cmd.current_dir(cwd);
+            }
+            spec.env.apply(&mut cmd);
+            #[cfg(unix)]
+            configure_unix_spawn(&mut cmd);
+
+            start_with_retry(
+                &mut cmd,
+                removals,
+                protected_env,
+                reaper::start,
+                |child| reaper::register(child, self.inner.config.reaper),
+                std::thread::sleep,
+            )
+            .map_err(|source| ProcError::Spawn {
+                program: spec.program.to_string_lossy().into_owned(),
+                source,
+            })?
+        };
+        #[cfg(windows)]
+        let (
+            reaper::Spawned {
+                pid,
+                start_time,
+                gate,
+                leader,
+                stdin,
+                stdout,
+                stderr,
+            },
+            removal_generation,
+        ) = {
+            use std::os::windows::io::AsHandle;
+            let job_scope = self
+                .inner
+                .config
+                .orphans
+                .as_ref()
+                .map(OrphanRegistry::job_scope);
+            let outer_job = self.inner.outer_job.as_deref().map(AsHandle::as_handle);
+            start_windows_with_retry(
+                &spec,
+                removals,
+                protected_env,
+                job_scope,
+                outer_job,
+                std::thread::sleep,
+            )
+            .map_err(|source| ProcError::Spawn {
+                program: spec.program.to_string_lossy().into_owned(),
+                source,
+            })?
+        };
         // We asked for a fresh group with the child as leader.
         let pgid = pid;
         let label: Arc<str> = Arc::from(spec.resolved_label());
@@ -326,10 +409,14 @@ impl Supervisor {
         // never precede insertion.
         self.inner.children.lock().insert(id, Arc::clone(&shared));
         if let Some(orphans) = &self.inner.config.orphans {
-            orphans.record(
-                OrphanRecord::for_pid(pid, pgid, label.to_string())
-                    .with_program(spec.program.to_string_lossy()),
-            );
+            #[cfg(windows)]
+            let record =
+                OrphanRecord::with_start_time(pid, pgid, Some(start_time), label.to_string())
+                    .with_program(spec.program.to_string_lossy());
+            #[cfg(not(windows))]
+            let record = OrphanRecord::for_pid(pid, pgid, label.to_string())
+                .with_program(spec.program.to_string_lossy());
+            orphans.record(record);
         }
         tracing::debug!(%label, pid, "spawned child");
 

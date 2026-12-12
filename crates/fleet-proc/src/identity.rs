@@ -11,6 +11,10 @@
 //!   `KERN_PROC_PID` supplies `kp_proc.p_starttime` in the same encoding.
 //!   Parent pids come from `KERN_PROC_PID`, which is readable across users.
 //! - Linux parent pids come from field 4 of `/proc/<pid>/stat`.
+//! - Windows: `GetProcessTimes` creation time (`FILETIME` 100-ns ticks since
+//!   1601-01-01 UTC). Parent pids come from `CreateToolhelp32Snapshot` with a
+//!   `creation_time(parent) <= creation_time(child)` check to reject recycled
+//!   parent pids.
 //! - Other targets: `None` (the orphan sweep then refuses to kill, which is
 //!   the safe failure mode).
 //!
@@ -47,9 +51,22 @@ pub fn process_exists(pid: u32) -> Option<bool> {
 }
 
 /// Parent process id of `pid`, or `None` if it cannot be read.
+///
+/// On Windows this takes a `CreateToolhelp32Snapshot` and enforces
+/// `creation_time(parent) <= creation_time(child)` to prevent PID-reuse
+/// misattribution. Prefer [`parent_pid_async`] inside async Tokio tasks.
 #[must_use]
 pub fn parent_pid(pid: u32) -> Option<u32> {
     imp::parent_pid(pid)
+}
+
+/// Async version of [`parent_pid`] that offloads blocking OS queries (such as
+/// Windows `CreateToolhelp32Snapshot`) onto Tokio's blocking pool.
+pub async fn parent_pid_async(pid: u32) -> Option<u32> {
+    tokio::task::spawn_blocking(move || parent_pid(pid))
+        .await
+        .ok()
+        .flatten()
 }
 
 /// Unix session id of `pid`, or `None` if it cannot be read.
@@ -169,6 +186,7 @@ fn zombie_from(state: &str, threads: impl FnOnce() -> Option<u32>) -> Option<boo
 /// a process could not be read for a reason other than having exited (so it
 /// might be a member). Callers treat `None` as "unknown", never as "none".
 /// Always `None` on platforms that cannot enumerate.
+#[cfg(not(windows))]
 pub(crate) fn group_members(pgid: u32) -> Option<Vec<u32>> {
     imp::group_members(pgid)
 }
@@ -593,7 +611,304 @@ mod imp {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(windows)]
+mod imp {
+    use std::mem::size_of;
+    use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle};
+
+    use windows_sys::Win32::Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, GetLastError, INVALID_HANDLE_VALUE,
+        STILL_ACTIVE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    };
+    use windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE;
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, WaitForSingleObject,
+    };
+
+    /// Seconds between the Windows FILETIME epoch (1601-01-01) and the Unix
+    /// epoch (1970-01-01).
+    const WINDOWS_TO_UNIX_EPOCH_SECS: i64 = 11_644_473_600;
+    /// Number of 100-nanosecond FILETIME intervals in one second.
+    const TICKS_PER_SEC: u64 = 10_000_000;
+
+    fn open_process(pid: u32, access: u32) -> Result<OwnedHandle, u32> {
+        if pid == 0 {
+            return Err(ERROR_INVALID_PARAMETER);
+        }
+        // SAFETY: `OpenProcess` takes integer arguments and returns either null
+        // or a fresh owned process handle.
+        let raw = unsafe { OpenProcess(access, 0, pid) };
+        if raw.is_null() {
+            // SAFETY: Reads thread-local Win32 error set by `OpenProcess`.
+            return Err(unsafe { GetLastError() });
+        }
+        // SAFETY: `OpenProcess` succeeded and returned a non-null owned handle.
+        Ok(unsafe { OwnedHandle::from_raw_handle(raw.cast()) })
+    }
+
+    pub(super) fn start_time(pid: u32) -> Option<u64> {
+        let handle = open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION).ok()?;
+        crate::win_job::process_creation_time(handle.as_handle()).ok()
+    }
+
+    pub(super) fn start_unix_secs(start: u64) -> Option<i64> {
+        i64::try_from(start / TICKS_PER_SEC)
+            .ok()?
+            .checked_sub(WINDOWS_TO_UNIX_EPOCH_SECS)
+    }
+
+    pub(super) fn exists(pid: u32) -> Option<bool> {
+        if pid == 0 {
+            return None;
+        }
+        // On Windows, system components (such as antivirus or CSRSS) may keep
+        // a kernel handle open to a terminated process after exit, so
+        // `OpenProcess` alone succeeds on dead processes. Checking
+        // `WaitForSingleObject(h, 0)` distinguishes live processes
+        // (`WAIT_TIMEOUT`) from exited ones (`WAIT_OBJECT_0`).
+        match open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE) {
+            Ok(handle) => {
+                // SAFETY: `handle` is a valid process handle with `SYNCHRONIZE`.
+                let wait = unsafe { WaitForSingleObject(handle.as_raw_handle().cast(), 0) };
+                match wait {
+                    WAIT_TIMEOUT => Some(true),
+                    WAIT_OBJECT_0 => Some(false),
+                    _ => None,
+                }
+            }
+            Err(ERROR_INVALID_PARAMETER) => Some(false),
+            Err(ERROR_ACCESS_DENIED) => {
+                match open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION) {
+                    Ok(handle) => {
+                        let mut code: u32 = 0;
+                        // SAFETY: `handle` is a valid process handle with
+                        // `PROCESS_QUERY_LIMITED_INFORMATION` and `code` is a valid local.
+                        let ok = unsafe {
+                            GetExitCodeProcess(handle.as_raw_handle().cast(), &raw mut code)
+                        };
+                        if ok == 0 {
+                            return None;
+                        }
+                        // Without `SYNCHRONIZE`, an exited process whose exit code
+                        // equals `STILL_ACTIVE` (259) is conservatively treated as
+                        // live.
+                        let still_active = u32::from_ne_bytes(STILL_ACTIVE.to_ne_bytes());
+                        Some(code == still_active)
+                    }
+                    Err(ERROR_INVALID_PARAMETER) => Some(false),
+                    Err(ERROR_ACCESS_DENIED) => Some(true),
+                    Err(_) => None,
+                }
+            }
+            Err(_) => None,
+        }
+    }
+
+    pub(super) fn zombie(pid: u32) -> Option<bool> {
+        if pid == 0 {
+            return None;
+        }
+        match open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE) {
+            Ok(handle) => {
+                // SAFETY: `handle` is a valid process handle with `SYNCHRONIZE`.
+                let wait = unsafe { WaitForSingleObject(handle.as_raw_handle().cast(), 0) };
+                match wait {
+                    WAIT_TIMEOUT => Some(false),
+                    WAIT_OBJECT_0 => Some(true),
+                    _ => None,
+                }
+            }
+            Err(ERROR_ACCESS_DENIED) => {
+                let handle = open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION).ok()?;
+                let mut code: u32 = 0;
+                // SAFETY: `handle` is a valid process handle with
+                // `PROCESS_QUERY_LIMITED_INFORMATION` and `code` is a valid local.
+                let ok =
+                    unsafe { GetExitCodeProcess(handle.as_raw_handle().cast(), &raw mut code) };
+                if ok == 0 {
+                    return None;
+                }
+                // Without `SYNCHRONIZE`, an exited process whose exit code
+                // equals `STILL_ACTIVE` (259) is conservatively treated as
+                // live.
+                let still_active = u32::from_ne_bytes(STILL_ACTIVE.to_ne_bytes());
+                Some(code != still_active)
+            }
+            Err(_) => None,
+        }
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    pub(super) struct SnapshotEntry {
+        pub(super) ppid: u32,
+        pub(super) child_start: u64,
+    }
+
+    pub(super) fn capture_parent_map() -> Option<std::collections::HashMap<u32, SnapshotEntry>> {
+        // SAFETY: `CreateToolhelp32Snapshot` takes integer flags and returns
+        // either `INVALID_HANDLE_VALUE` or a fresh owned snapshot handle.
+        let raw_snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        if raw_snap == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        // SAFETY: `raw_snap` is a valid owned handle returned by Toolhelp32.
+        let snap = unsafe { OwnedHandle::from_raw_handle(raw_snap.cast()) };
+
+        let mut entry = PROCESSENTRY32W {
+            dwSize: u32::try_from(size_of::<PROCESSENTRY32W>()).ok()?,
+            ..Default::default()
+        };
+        let mut raw_edges = Vec::new();
+        // SAFETY: `snap` is a valid Toolhelp32 handle and `entry.dwSize` is set
+        // to `size_of::<PROCESSENTRY32W>()`.
+        let mut ok = unsafe { Process32FirstW(snap.as_raw_handle().cast(), &raw mut entry) };
+        while ok != 0 {
+            if entry.th32ProcessID != 0 {
+                raw_edges.push((entry.th32ProcessID, entry.th32ParentProcessID));
+            }
+            // SAFETY: `snap` and `entry` remain valid for the iteration.
+            ok = unsafe { Process32NextW(snap.as_raw_handle().cast(), &raw mut entry) };
+        }
+        drop(snap);
+
+        let mut entries = std::collections::HashMap::with_capacity(raw_edges.len());
+        for (pid, ppid) in raw_edges {
+            // Fail closed: omit any process whose creation time cannot be
+            // captured at snapshot time so lookups never validate against a
+            // post-capture incarnation.
+            if let Some(child_start) = start_time(pid) {
+                entries.insert(pid, SnapshotEntry { ppid, child_start });
+            }
+        }
+        Some(entries)
+    }
+
+    pub(super) fn verify_parent(
+        pid: u32,
+        ppid: u32,
+        child_start: u64,
+        expected_parent_start: Option<u64>,
+    ) -> Option<u32> {
+        if ppid == 0 || ppid == pid {
+            return None;
+        }
+        let parent_start = start_time(ppid)?;
+        if let Some(expected) = expected_parent_start
+            && parent_start != expected
+        {
+            return None;
+        }
+        // Confirm the live child still matches the captured creation time
+        // (rejecting PID reuse between capture and lookup) and that the parent
+        // started no later than the child (rejecting parent PID reuse).
+        if start_time(pid) != Some(child_start) || parent_start > child_start {
+            return None;
+        }
+        // Re-confirm the parent creation time did not change across the child
+        // check.
+        if start_time(ppid) != Some(parent_start) {
+            return None;
+        }
+        Some(ppid)
+    }
+
+    pub(super) fn parent_pid(pid: u32) -> Option<u32> {
+        let child_start = start_time(pid)?;
+        // SAFETY: `CreateToolhelp32Snapshot` takes integer flags and returns
+        // either `INVALID_HANDLE_VALUE` or a fresh owned snapshot handle.
+        let raw_snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        if raw_snap == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        // SAFETY: `raw_snap` is a valid owned handle returned by Toolhelp32.
+        let snap = unsafe { OwnedHandle::from_raw_handle(raw_snap.cast()) };
+
+        let mut entry = PROCESSENTRY32W {
+            dwSize: u32::try_from(size_of::<PROCESSENTRY32W>()).ok()?,
+            ..Default::default()
+        };
+        // SAFETY: `snap` is a valid Toolhelp32 handle and `entry.dwSize` is set
+        // to `size_of::<PROCESSENTRY32W>()`.
+        let mut ok = unsafe { Process32FirstW(snap.as_raw_handle().cast(), &raw mut entry) };
+        let mut found_ppid = None;
+        while ok != 0 {
+            if entry.th32ProcessID == pid {
+                found_ppid = Some(entry.th32ParentProcessID);
+                break;
+            }
+            // SAFETY: `snap` and `entry` remain valid for the iteration.
+            ok = unsafe { Process32NextW(snap.as_raw_handle().cast(), &raw mut entry) };
+        }
+        verify_parent(pid, found_ppid?, child_start, None)
+    }
+}
+
+/// Reusable single-snapshot Windows process table for ancestor walks.
+///
+/// Capturing one `CreateToolhelp32Snapshot` along with each process's creation
+/// time avoids taking a new OS-wide snapshot on every hop while verifying both
+/// the captured child incarnation and
+/// `creation_time(parent) <= creation_time(child)` on each hop.
+#[cfg(windows)]
+#[derive(Debug)]
+pub struct ProcessSnapshot {
+    entries: std::collections::HashMap<u32, imp::SnapshotEntry>,
+}
+
+#[cfg(windows)]
+impl ProcessSnapshot {
+    /// Captures a single Toolhelp32 process snapshot synchronously.
+    #[must_use]
+    pub fn capture() -> Option<Self> {
+        Some(Self {
+            entries: imp::capture_parent_map()?,
+        })
+    }
+
+    /// Captures a single Toolhelp32 process snapshot on Tokio's blocking pool.
+    pub async fn capture_async() -> Option<Self> {
+        tokio::task::spawn_blocking(Self::capture)
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// Returns the verified parent PID of `pid` from this snapshot, requiring
+    /// the live child's creation time to match the captured snapshot and
+    /// enforcing `creation_time(parent) <= creation_time(child)` to prevent
+    /// Windows PID reuse misattribution.
+    #[must_use]
+    pub fn parent_pid(&self, pid: u32) -> Option<u32> {
+        let entry = self.entries.get(&pid)?;
+        let expected_parent_start = self.entries.get(&entry.ppid).map(|p| p.child_start);
+        imp::verify_parent(pid, entry.ppid, entry.child_start, expected_parent_start)
+    }
+
+    /// Walks up to `max_depth` verified ancestors of `pid` using this single
+    /// snapshot, stopping on an unverified hop or cycle.
+    #[must_use]
+    pub fn parent_chain(&self, pid: u32, max_depth: usize) -> Vec<u32> {
+        let mut chain = Vec::new();
+        let mut current = pid;
+        for _ in 0..max_depth {
+            let Some(parent) = self.parent_pid(current) else {
+                break;
+            };
+            if parent == pid || chain.contains(&parent) {
+                break;
+            }
+            chain.push(parent);
+            current = parent;
+        }
+        chain
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 mod imp {
     pub(super) fn group_members(_pgid: u32) -> Option<Vec<u32>> {
         None
@@ -641,11 +956,26 @@ mod tests {
         assert_eq!(process_exists(std::process::id()), Some(true));
         // A child this test started, which exits by itself and is reaped:
         // nothing is signalled.
+        #[cfg(unix)]
         let mut child = std::process::Command::new("true")
             .spawn()
             .expect("spawn a child");
+        #[cfg(windows)]
+        let mut child = {
+            use std::os::windows::process::CommandExt as _;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            std::process::Command::new(std::env::current_exe().expect("current_exe"))
+                .args(["--exact", "identity::tests::converts_session_id_result"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()
+                .expect("spawn a child")
+        };
         let pid = child.id();
         child.wait().expect("child exits");
+        drop(child);
         assert_eq!(process_exists(pid), Some(false));
     }
 
@@ -666,7 +996,7 @@ mod tests {
 
     /// The wall-clock start of this test process is a recent second.
     #[test]
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     fn this_processs_start_is_a_recent_wall_clock_second() {
         let start = process_start_time(std::process::id()).expect("own start time");
         let secs = start_time_unix_secs(start).expect("own wall-clock start");
@@ -775,7 +1105,7 @@ mod tests {
         assert_eq!(process_exists(1), Some(true));
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[test]
     fn own_start_time_is_stable_and_nonzero() {
         let a = process_start_time(std::process::id()).expect("own start time");
@@ -784,10 +1114,130 @@ mod tests {
         assert!(a > 0);
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[test]
     fn missing_pid_has_no_start_time() {
         // pid_max is far below this on every supported OS.
         assert_eq!(process_start_time(0x7fff_fff0), None);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_zombie_and_parent_pid_respect_creation_time() {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const PHASE: &str = "FLEET_PROC_IDENTITY_HELPER";
+
+        if std::env::var(PHASE).as_deref() == Ok("wait-eof") {
+            let mut buf = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut std::io::stdin(), &mut buf);
+            return;
+        }
+
+        let me = std::process::id();
+        assert_eq!(process_is_zombie(me), Some(false));
+
+        let mut child = std::process::Command::new(std::env::current_exe().expect("current_exe"))
+            .args([
+                "--exact",
+                "identity::tests::windows_zombie_and_parent_pid_respect_creation_time",
+            ])
+            .env(PHASE, "wait-eof")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .expect("spawn child");
+        let pid = child.id();
+        assert_eq!(process_is_zombie(pid), Some(false));
+        assert_eq!(parent_pid(pid), Some(me));
+        assert_eq!(parent_pid_async(pid).await, Some(me));
+
+        let snap = ProcessSnapshot::capture_async()
+            .await
+            .expect("capture single snapshot");
+        assert_eq!(snap.parent_pid(pid), Some(me));
+        assert_eq!(snap.parent_chain(pid, 8).first().copied(), Some(me));
+
+        // Close stdin so the child exits while `child` still holds its OS
+        // process handle (Windows equivalent of an unreaped exited process).
+        drop(child.stdin.take());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while process_is_zombie(pid) == Some(false) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(process_is_zombie(pid), Some(true));
+        assert_eq!(process_exists(pid), Some(false));
+
+        // Closing the child handle via `wait` + `drop` finishes cleanup; the
+        // process remains reported non-existent and never live.
+        child.wait().expect("wait");
+        drop(child);
+        assert_eq!(process_exists(pid), Some(false));
+        assert_ne!(process_is_zombie(pid), Some(false));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn process_snapshot_rejects_mismatched_captured_start_times() {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const PHASE: &str = "FLEET_PROC_SNAPSHOT_STALE_HELPER";
+
+        if std::env::var(PHASE).as_deref() == Ok("wait-eof") {
+            let mut buf = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut std::io::stdin(), &mut buf);
+            return;
+        }
+
+        let me = std::process::id();
+        let mut child = std::process::Command::new(std::env::current_exe().expect("current_exe"))
+            .args([
+                "--exact",
+                "identity::tests::process_snapshot_rejects_mismatched_captured_start_times",
+            ])
+            .env(PHASE, "wait-eof")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .expect("spawn child");
+        let pid = child.id();
+
+        let snap = ProcessSnapshot::capture().expect("capture snapshot");
+        assert_eq!(snap.parent_pid(pid), Some(me));
+        assert_eq!(snap.parent_chain(pid, 4).first().copied(), Some(me));
+
+        // Simulate child PID reuse between snapshot capture and lookup: the
+        // snapshot holds an earlier creation time for `pid` than the live
+        // process now occupying `pid`.
+        let mut stale_child_snap = ProcessSnapshot {
+            entries: snap.entries.clone(),
+        };
+        let child_entry = stale_child_snap
+            .entries
+            .get_mut(&pid)
+            .expect("child entry present in snapshot");
+        child_entry.child_start = child_entry.child_start.saturating_sub(1);
+        assert_eq!(stale_child_snap.parent_pid(pid), None);
+        assert_eq!(stale_child_snap.parent_chain(pid, 4), Vec::<u32>::new());
+
+        // Simulate parent PID reuse between snapshot capture and lookup: the
+        // snapshot holds a stale creation time for `me`.
+        let mut stale_parent_snap = ProcessSnapshot {
+            entries: snap.entries,
+        };
+        let parent_entry = stale_parent_snap
+            .entries
+            .get_mut(&me)
+            .expect("parent entry present in snapshot");
+        parent_entry.child_start = parent_entry.child_start.saturating_sub(1);
+        assert_eq!(stale_parent_snap.parent_pid(pid), None);
+        assert_eq!(stale_parent_snap.parent_chain(pid, 4), Vec::<u32>::new());
+
+        drop(child.stdin.take());
+        child.wait().expect("wait child");
     }
 }
