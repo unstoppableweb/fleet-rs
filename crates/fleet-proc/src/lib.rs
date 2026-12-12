@@ -109,8 +109,8 @@ pub use error::{ProcError, Result};
 pub use exit::ExitKind;
 #[cfg(windows)]
 pub use identity::{
-    ParentChain, ParentChainStop, handle_is_alive, walk_parent_chain_current,
-    walk_parent_chain_from_handle,
+    ParentChain, ParentChainStop, handle_is_alive, live_process_start_time,
+    walk_parent_chain_current, walk_parent_chain_from_handle,
 };
 pub use identity::{
     StartTime, parent_pid, parent_pid_async, process_exists, process_is_zombie, process_start_time,

@@ -222,11 +222,12 @@ impl ResumableSubscription {
 }
 
 /// Errors that retrying cannot fix.
-fn is_fatal(error: &ClientError) -> bool {
+pub(crate) fn is_fatal(error: &ClientError) -> bool {
     match error {
         ClientError::VersionMismatch { .. }
         | ClientError::Unsupported { .. }
         | ClientError::NamedForceUnsupported
+        | ClientError::ServerIdentity(_)
         | ClientError::Spawn(SpawnError::NotFound { .. } | SpawnError::Launch { .. }) => true,
         ClientError::Rejected(reason) | ClientError::SessionCredentialOnlyRejected(reason) => {
             matches!(

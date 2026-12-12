@@ -192,38 +192,44 @@ async fn connect_named_pipe(
     u32,
     std::os::windows::io::OwnedHandle,
 )> {
+    use std::io::ErrorKind as K;
     use std::os::windows::io::AsHandle as _;
-    use tokio::net::windows::named_pipe::ClientOptions;
-    use windows_sys::Win32::Foundation::ERROR_PIPE_BUSY;
-    use windows_sys::Win32::Storage::FileSystem::{SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT};
-    let io_err = |op, error| ClientError::io(format!("{op} {}", path.display()), error);
+    let io_err = |op, err| ClientError::io(format!("{op} {}", path.display()), err);
+    let id_err =
+        |e: std::io::Error| ClientError::ServerIdentity(format!("{}: {e}", path.display()));
     validate_local_pipe_path(path).map_err(|e| io_err("connect", e))?;
-    let (deadline, mut delay) = (
+    let (dl, mut delay) = (
         tokio::time::Instant::now() + timeout,
         Duration::from_millis(5),
     );
-    let mut opts = ClientOptions::new();
-    opts.security_qos_flags(SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION);
+    let mut opts = tokio::net::windows::named_pipe::ClientOptions::new();
+    opts.security_qos_flags(0x0011_0000); // SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION
     loop {
         match opts.open(path) {
             Ok(cli) => {
-                let (pid, h) = fleet_core::win_ipc_acl::verify_pipe_server_same_user(
+                let r = fleet_core::win_ipc_acl::verify_pipe_server_same_user(
                     cli.as_handle(),
                     expected_pid,
-                )
-                .map_err(|e| io_err("verify", e))?;
+                );
+                let map = |e: std::io::Error| {
+                    if e.kind() == K::PermissionDenied {
+                        id_err(e)
+                    } else {
+                        io_err("verify", e)
+                    }
+                };
+                let (pid, h) = r.map_err(map)?;
                 return Ok((cli, pid, h));
             }
-            Err(e) if e.raw_os_error().map(i32::cast_unsigned) == Some(ERROR_PIPE_BUSY) => {
-                if tokio::time::Instant::now() >= deadline {
+            Err(e) if e.raw_os_error() == Some(231) => {
+                if tokio::time::Instant::now() >= dl {
                     return Err(io_err("connect", e));
                 }
-                tokio::time::sleep_until((tokio::time::Instant::now() + delay).min(deadline)).await;
+                tokio::time::sleep_until((tokio::time::Instant::now() + delay).min(dl)).await;
                 delay = (delay * 2).min(Duration::from_millis(25));
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Err(ClientError::NotRunning(path.to_owned()));
-            }
+            Err(e) if e.kind() == K::NotFound => return Err(ClientError::NotRunning(path.into())),
+            Err(e) if e.kind() == K::PermissionDenied => return Err(id_err(e)),
             Err(e) => return Err(io_err("connect", e)),
         }
     }

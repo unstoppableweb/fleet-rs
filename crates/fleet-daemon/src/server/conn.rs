@@ -112,27 +112,25 @@ async fn serve_inner(shared: Arc<Shared>, stream: Stream, id: u64, _guard: ConnG
     };
     #[cfg(windows)]
     let (peer, uid) = {
-        let peer_pid = match super::win_pipe::pipe_client_pid(&stream) {
-            Ok(pid) => pid,
-            Err(error) => {
-                tracing::warn!(%error, "named-pipe peer pid unavailable; rejecting");
-                return;
-            }
+        let Ok(peer_pid) = super::win_pipe::pipe_client_pid(&stream) else {
+            tracing::warn!("named-pipe peer pid unavailable; rejecting");
+            return;
         };
-        let (job, sessions) = (
+        let (job, sess) = (
             shared.kernel.deps.supervisor.outer_job().cloned(),
             shared.sessions.clone(),
         );
         let verified = tokio::task::spawn_blocking(move || {
             use std::os::windows::io::AsHandle as _;
-            let (in_job, h) = super::win_pipe::verify_peer_and_job(peer_pid, job.as_deref())?;
-            Ok::<_, std::io::Error>(super::peer::classify_windows_blocking(
+            let (j, h) = super::win_pipe::verify_peer_and_job(peer_pid, job.as_deref())?;
+            let c = super::peer::classify_windows_blocking(
                 Some(peer_pid),
                 Some(h.as_handle()),
                 me,
-                in_job,
-                &sessions,
-            ))
+                j,
+                &sess,
+            );
+            Ok::<_, std::io::Error>(c)
         })
         .await;
         match verified {

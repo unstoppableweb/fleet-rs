@@ -63,7 +63,7 @@ pub(super) async fn acquire_lock(dir: &Path, socket: &Path) -> Result<File, Serv
         .open(&path)
         .map_err(|e| ServerError::io("open lock file", &path, e))?;
     #[cfg(windows)]
-    let file = fleet_core::win_ipc_acl::open_private_lock_file(&path, true)
+    let file = fleet_core::win_ipc_acl::open_private_file(&path, true)
         .map_err(|e| ServerError::io("open lock file", &path, e))?;
     // Clients briefly take this lock to observe whether an owner exists.
     // A probe must not reject the actual starter. Keep the retry bounded for
@@ -173,8 +173,11 @@ pub(super) fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), S
 pub(super) fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), ServerError> {
     static SEQ: AtomicU64 = AtomicU64::new(1);
     let mut tmp = path.as_os_str().to_owned();
-    let (pid, seq) = (std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed));
-    tmp.push(format!(".{pid}.{seq}.tmp"));
+    tmp.push(format!(
+        ".{}.{}.tmp",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
     let tmp = PathBuf::from(tmp);
     let _ = fs::remove_file(&tmp);
     #[expect(clippy::verbose_bit_mask, reason = "octal permission mask is clearer")]
@@ -248,20 +251,18 @@ mod tests {
         let dir = crate::test_tempdir::tempdir().expect("tempdir");
         let paths = Paths::new(dir.path());
         let first = InstanceLock::acquire(&paths).await.expect("first lock");
-        assert!(paths.run_dir.join("starting.json").is_file());
-        let second = InstanceLock::acquire(&paths)
-            .await
-            .expect_err("second lock");
+        let marker = paths.run_dir.join("starting.json");
+        assert!(marker.is_file());
+        let second = InstanceLock::acquire(&paths).await.expect_err("second");
         assert!(matches!(second, ServerError::AlreadyRunning { .. }));
         drop(first);
-        assert!(!paths.run_dir.join("starting.json").exists());
+        assert!(!marker.exists());
         drop(InstanceLock::acquire(&paths).await.expect("reacquire"));
-
         let path = dir.path().join("daemon.json");
-        write_atomic(&path, b"first", 0o600).expect("write first");
-        assert_eq!(fs::read(&path).expect("read first"), b"first");
-        write_atomic(&path, b"second", 0o600).expect("write second");
-        assert_eq!(fs::read(&path).expect("read second"), b"second");
+        for b in [&b"first"[..], &b"second"[..]] {
+            write_atomic(&path, b, 0o600).expect("write");
+            assert_eq!(fs::read(&path).expect("read"), b);
+        }
         #[cfg(windows)]
         fleet_core::win_ipc_acl::verify_private_handle(&File::open(&path).unwrap(), false).unwrap();
     }

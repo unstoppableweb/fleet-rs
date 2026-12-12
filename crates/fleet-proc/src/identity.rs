@@ -772,7 +772,7 @@ mod imp {
     }
 
     pub(super) fn read_handle_info(
-        expected_pid: u32,
+        expected: u32,
         h: BorrowedHandle<'_>,
     ) -> Option<(u64, u32, bool)> {
         let start = crate::win_job::process_creation_time(h)
@@ -795,7 +795,7 @@ mod imp {
         }
         // SAFETY: `NtQueryInformationProcess` succeeded and wrote a full `ProcessBasicInformation`.
         let pbi = unsafe { pbi.assume_init() };
-        if u32::try_from(pbi.unique_process_id).ok() != Some(expected_pid) {
+        if u32::try_from(pbi.unique_process_id).ok() != Some(expected) {
             return None;
         }
         Some((
@@ -827,13 +827,16 @@ mod imp {
         super::walk_parent_chain_from_handle(std::process::id(), cur, max_depth)
     }
 
+    pub(super) fn live_start_time(pid: u32) -> Option<u64> {
+        let h = open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION).ok()?;
+        let (start, _, alive) = read_handle_info(pid, h.as_handle())?;
+        alive.then_some(start)
+    }
+
     pub(super) fn parent_pid(pid: u32) -> Option<u32> {
         let h = open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION).ok()?;
-        super::walk_parent_chain_from_handle(pid, h.as_handle(), 1)?
-            .1
-            .chain
-            .first()
-            .map(|&(p, _)| p)
+        let (_, w) = super::walk_parent_chain_from_handle(pid, h.as_handle(), 1)?;
+        w.chain.first().map(|&(p, _)| p)
     }
 }
 
@@ -846,10 +849,7 @@ pub enum ParentChainStop {
     /// Encountered an unreadable live parent (`ERROR_ACCESS_DENIED`).
     AccessDenied,
     /// Reached a verified ancestor whose parent is absent or exited.
-    ParentGone {
-        /// Win32 creation `FILETIME` of the oldest verified ancestor reached.
-        oldest_start: u64,
-    },
+    ParentGone,
     /// Stopped early due to identity mismatch, PID reuse or reversed clock, cycle, error, or depth cap.
     Incomplete,
 }
@@ -896,7 +896,7 @@ fn walk_with_stepper(
                 (cp, cs, pp) = (pp, ps, ppid);
             }
             StepResult::Live(..) | StepResult::Incomplete => return done(chain, S::Incomplete),
-            StepResult::Gone => return done(chain, S::ParentGone { oldest_start: cs }),
+            StepResult::Gone => return done(chain, S::ParentGone),
             StepResult::AccessDenied => return done(chain, S::AccessDenied),
         }
     }
@@ -908,6 +908,13 @@ fn walk_with_stepper(
 #[must_use]
 pub fn handle_is_alive(handle: std::os::windows::io::BorrowedHandle<'_>) -> bool {
     imp::handle_is_alive(handle)
+}
+
+/// Returns the handle-verified creation `FILETIME` of live process `pid`.
+#[cfg(windows)]
+#[must_use]
+pub fn live_process_start_time(pid: u32) -> Option<u64> {
+    imp::live_start_time(pid)
 }
 
 /// Walks up to `max_depth` verified `(pid, start_time)` ancestors from a pinned handle.
@@ -1216,10 +1223,9 @@ mod tests {
         assert_eq!(run(0, 4, |_, _| panic!("no step")).stop, S::Root);
         assert_eq!(run(10, 4, |_, _| panic!("no step")).stop, S::Root);
         assert_eq!(run(20, 4, |_, _| AccessDenied).stop, S::AccessDenied);
-        assert_eq!(
-            run(20, 4, |_, _| Gone),
-            pc(vec![], S::ParentGone { oldest_start: 500 })
-        );
+        assert_eq!(run(20, 4, |_, _| Gone), pc(vec![], S::ParentGone));
+        assert_eq!(live_process_start_time(me), Some(me_st));
+        assert_eq!(live_process_start_time(0x7fff_fff0), None);
         let cyc = |p, _| match p {
             20 => Live(400, 30),
             30 => Live(300, 20),
