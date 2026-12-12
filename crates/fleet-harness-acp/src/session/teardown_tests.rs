@@ -520,8 +520,8 @@ async fn acp_steer_requires_live_capability_and_exact_receipt() {
         r#"{"_meta":{"fleet":{"steer":false}}}"#,
         r#"{"_meta":{"fleet":{"steer":"true"}}}"#,
     ] {
-        let (session, _events, mut peer, turn, _) = steer_fixture(caps, false).await;
-        let result = session.dispatch_steer(TurnInput::text("steer"), turn).await;
+        let (session, _events, mut peer, ..) = steer_fixture(caps, false).await;
+        let result = session.steer(TurnInput::text("steer")).await;
         assert!(matches!(result, Err(Unsupported(_))));
         assert_eq!(peer.drain(&session).await, [] as [Value; 0]);
     }
@@ -537,8 +537,8 @@ async fn acp_steer_requires_live_capability_and_exact_receipt() {
         (json!(false), -32000, "late"),
         (json!(true), -32001, "late"),
     ] {
-        let (session, _events, mut peer, turn, orig) = steer_fixture(STEER_CAP, false).await;
-        let mut steer = Box::pin(session.dispatch_steer(TurnInput::text("steer"), turn));
+        let (session, _events, mut peer, _, orig) = steer_fixture(STEER_CAP, false).await;
+        let mut steer = session.steer(TurnInput::text("steer"));
         assert!(futures::poll!(&mut steer).is_pending());
         let frame = peer.recv().await;
         let id = &frame["id"];
@@ -566,18 +566,120 @@ async fn acp_steer_requires_live_capability_and_exact_receipt() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn acp_steer_advertisement_does_not_enable_dispatch() {
-    for legacy in [false, true] {
-        let (session, _events, mut peer, ..) = steer_fixture(STEER_CAP, legacy).await;
-        let shared = &session.shared;
-        assert!(shared.caps.steer);
-        assert!(!capabilities_for(&shared.agent, Some(&shared.caps)).steer_mid_turn);
-        let direct = session.steer(TurnInput::text("steer")).await;
-        let checked = session.steer_checked(TurnInput::text("steer"), None).await;
-        for result in [direct, checked] {
-            assert!(matches!(result, Err(HarnessError::Unsupported("steer"))));
+async fn acp_steer_advertisement_enables_one_dispatch() {
+    let (session, _events, mut peer, _, orig) = steer_fixture(STEER_CAP, true).await;
+    // The session, not the driver, advertises live steering.
+    assert!(!capabilities_for(&session.shared.agent, Some(&session.shared.caps)).steer_mid_turn);
+    let mut first = session.steer(TurnInput::text("first"));
+    assert!(futures::poll!(&mut first).is_pending());
+    let frame = peer.recv().await;
+    assert_eq!(frame["params"]["_meta"]["fleet"]["steer"], true);
+    assert_ne!(frame["id"], orig);
+    peer.send(json!({"jsonrpc":"2.0","id":frame["id"],"result":{"stopReason":"end_turn","_meta":{"fleet":{"steerAccepted":true}}}})).await;
+    first.await.unwrap();
+    let mut second = session.steer(TurnInput::text("second"));
+    let outcome = futures::poll!(&mut second);
+    assert!(
+        peer.drain(&session).await.is_empty(),
+        "second steer reached writer"
+    );
+    let outcome = match outcome {
+        Poll::Ready(outcome) => outcome,
+        Poll::Pending => second.await,
+    };
+    assert!(matches!(outcome, Err(HarnessError::NotDispatched(_))));
+}
+
+#[tokio::test(start_paused = true)]
+async fn acp_steer_rechecks_the_turn_at_writer_commit() {
+    let (session, _events, mut peer, _, orig) = steer_fixture(STEER_CAP, false).await;
+    let (entered, release) = hold_prompt(&session, false);
+    let mut steer = session.steer(TurnInput::text("steer"));
+    let _ = futures::poll!(&mut steer);
+    tokio::time::timeout(STALL, entered).await.unwrap().unwrap();
+    let bridge = session.shared.conn.publications.as_ref().unwrap();
+    let waiting = &bridge.pause_sdk_until_response;
+    waiting.store(true, Ordering::Release);
+    peer.send(json!({"jsonrpc":"2.0","id":orig,"result":{"stopReason":"end_turn"}}))
+        .await;
+    for _ in 0..100 {
+        if !waiting.load(Ordering::Acquire) {
+            break;
         }
-        assert_eq!(peer.drain(&session).await, [] as [Value; 0]);
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        !waiting.load(Ordering::Acquire),
+        "ingress did not claim the original reply"
+    );
+    assert!(session.shared.turns.lock().active.is_some());
+    release.send(()).unwrap();
+    let frames = peer.drain(&session).await;
+    assert!(frames.is_empty(), "late steer reached writer");
+    assert!(matches!(steer.await, Err(HarnessError::NotDispatched(_))));
+}
+
+#[tokio::test(start_paused = true)]
+async fn acp_steer_ends_turn_once_and_drains_pending_replies() {
+    for steer_first in [true, false] {
+        let (session, mut events, mut peer, turn, orig) = steer_fixture(STEER_CAP, false).await;
+        for _ in 0..2 {
+            tokio::time::timeout(STALL, events.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        let mut steer = session.steer(TurnInput::text("steer"));
+        let _ = futures::poll!(&mut steer);
+        let id = peer.recv().await["id"].clone();
+        let ack = json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn","_meta":{"fleet":{"steerAccepted":true}},"usage":{"inputTokens":9,"outputTokens":1,"totalTokens":10}}});
+        if steer_first {
+            peer.send(ack.clone()).await;
+            (&mut steer).await.unwrap();
+            let event = tokio::time::timeout(STALL, events.recv()).await.unwrap();
+            assert!(
+                matches!(event, Some(HarnessEvent::Event(EventKind::ItemUpserted { item })) if item.turn == Some(turn)),
+                "the steer reply ended the original turn"
+            );
+        }
+        let done = json!({"jsonrpc":"2.0","id":orig,"result":{"stopReason":"end_turn","usage":{"inputTokens":1,"outputTokens":1,"totalTokens":2}}});
+        peer.send(done).await;
+        let end = tokio::time::timeout(STALL, events.recv()).await.unwrap();
+        assert!(
+            matches!(end, Some(HarnessEvent::Event(EventKind::TurnEnded { turn: ended, usage: Some(usage), .. })) if ended == turn && usage.input_tokens == 1)
+        );
+        let next = TurnId::new();
+        let start = || session.start_turn(next, TurnInput::text("next"));
+        if !steer_first {
+            let result = start().await;
+            assert!(
+                matches!(result, Err(HarnessError::Busy)),
+                "next prompt passed undrained steer: {result:?}"
+            );
+            peer.send(ack.clone()).await;
+            steer.await.unwrap();
+            let event = tokio::time::timeout(STALL, events.recv()).await.unwrap();
+            assert!(
+                matches!(event, Some(HarnessEvent::Event(EventKind::ItemUpserted { item })) if item.turn == Some(turn))
+            );
+        }
+        start().await.unwrap();
+        let next_id = peer.recv().await["id"].clone();
+        peer.send(ack).await;
+        let started = tokio::time::timeout(STALL, events.recv()).await.unwrap();
+        assert!(
+            matches!(started, Some(HarnessEvent::Event(EventKind::TurnStarted { turn, .. })) if turn == next)
+        );
+        peer.send(json!({"jsonrpc":"2.0","id":next_id,"result":{"stopReason":"end_turn"}}))
+            .await;
+        tokio::time::timeout(STALL, events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let end = tokio::time::timeout(STALL, events.recv()).await.unwrap();
+        assert!(
+            matches!(end, Some(HarnessEvent::Event(EventKind::TurnEnded { turn, .. })) if turn == next)
+        );
     }
 }
 
@@ -612,8 +714,8 @@ async fn acp_unsupported_steer_skips_the_model_guard() {
 async fn acp_steer_unknown_delivery_does_not_retry() {
     use HarnessError::{Closed, Timeout};
     for eof in [false, true] {
-        let (session, _events, mut peer, turn, _) = steer_fixture(STEER_CAP, false).await;
-        let mut steer = Box::pin(session.dispatch_steer(TurnInput::text("steer"), turn));
+        let (session, _events, mut peer, ..) = steer_fixture(STEER_CAP, false).await;
+        let mut steer = session.steer(TurnInput::text("steer"));
         assert!(futures::poll!(&mut steer).is_pending());
         assert_eq!(peer.drain(&session).await.len(), 1);
         if eof {
