@@ -140,3 +140,4 @@ expression: "lines.join(\"\\n\")"
 {"type":"request","data":{"id":134,"body":{"method":"get_dispatch_repair_outcome","params":{"session":"ses_0000000000000000000000030c","turn":"turn_0000000000000000000000040g","attempt":"req_0000000000000000000000060o"}}}}
 {"type":"request","data":{"id":135,"body":{"method":"repair_acp_binding","params":{"id":"ses_0000000000000000000000030c"}}}}
 {"type":"request","data":{"id":136,"body":{"method":"acp_fences","params":{}}}}
+{"type":"request","data":{"id":139,"body":{"method":"discard_staged_uploads","params":{"session":"ses_0000000000000000000000030c"}}}}

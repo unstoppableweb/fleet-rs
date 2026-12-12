@@ -37,6 +37,7 @@ use std::time::{Duration, SystemTime};
 
 use compact_str::CompactString;
 use fleet_core::SessionId;
+use fleet_core::attachment::paths::SourceLocation;
 use fleet_core::attachment::{
     Attachment, AttachmentRequest, MAX_FILE_BYTES, MAX_MESSAGE_BYTES, MAX_NAME_BYTES,
     MAX_PER_MESSAGE, MAX_STAGED_BYTES, MAX_STAGED_PER_SESSION, SNIFF_BYTES, Size, classify,
@@ -473,7 +474,7 @@ impl Attachments {
                     "cannot attach {shown}: the path must be absolute"
                 )));
             }
-            let location = fleet_core::attachment::paths::SourceLocation::resolve(&request.path)
+            let location = SourceLocation::resolve(&request.path)
                 .map_err(|_| read_failure(io::ErrorKind::PermissionDenied.into()))?;
             if let Some((index, scope)) = receiver {
                 index.reference_checkout(location.path(), scope.owner, &scope.cwd)?;
@@ -615,6 +616,7 @@ impl Attachments {
         let home = self.home.clone();
         tokio::task::spawn_blocking(move || {
             let parent = Directory::session(&home, session).map_err(|e| internal("create the uploads folder", &e))?;
+            parent.fd.try_lock_shared().map_err(|error| ServiceError::conflict(format!("could not lock the uploads folder: {error}")))?;
             let dir = parent.child(STAGED).map_err(|e| internal("create the uploads folder", &e))?;
             let waiting = dir.count().map_err(|e| internal("list the uploads folder", &e))?;
             if waiting >= MAX_STAGED_PER_SESSION {
@@ -655,6 +657,59 @@ impl Attachments {
             )
         })
         .await;
+    }
+
+    pub(crate) async fn staged_uploads(
+        &self,
+        session: SessionId,
+        send: Option<Vec<AttachmentRequest>>,
+    ) -> ServiceResult<Option<Arc<File>>> {
+        if matches!(&send, Some(files) if files.is_empty()) {
+            return Ok(None);
+        }
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Some(files) = send {
+                let dir = match store
+                    .cleanup_root()
+                    .and_then(|root| root.dir.existing(session.to_string().as_ref()))
+                {
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+                    dir => dir?,
+                };
+                dir.fd.try_lock_shared()?;
+                let staged = dir.path.join(STAGED);
+                let mut used = false;
+                for file in files {
+                    match file.path.canonicalize() {
+                        Ok(path) => used |= path.parent() == Some(staged.as_path()),
+                        Err(_)
+                            if file.path.starts_with(&staged)
+                                || SourceLocation::resolve(&file.path)
+                                    .is_ok_and(|source| source.path().starts_with(&staged)) =>
+                        {
+                            return Err(io::ErrorKind::InvalidInput.into());
+                        }
+                        Err(_) => {}
+                    }
+                }
+                return Ok(used.then_some(dir.fd));
+            }
+            let folder = match store.cleanup_root().and_then(|root| root.folder(session)) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+                folder => folder?,
+            };
+            folder.dir.fd.try_lock()?;
+            folder.stop()?;
+            Ok(None)
+        })
+        .await
+        .map_err(|error| ServiceError::internal(format!("attachment task: {error}")))?
+        .map_err(|error: io::Error| match error.kind() {
+            io::ErrorKind::WouldBlock => ServiceError::conflict("staged uploads are in use"),
+            io::ErrorKind::InvalidInput => ServiceError::invalid("staged upload gone").not_sent(),
+            _ => internal("access staged uploads", &error),
+        })
     }
 
     fn cleanup_root(&self) -> io::Result<Arc<cleanup::Root>> {
@@ -983,6 +1038,26 @@ fn copy_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn staged_paths_are_checked_under_the_send_lock() {
+        use fleet_protocol::error::ErrorCode;
+
+        let base = tempfile::tempdir().unwrap();
+        let store = Attachments::new(&Paths::new(base.path()));
+        let session = SessionId::new();
+        let upload = store.stage(session, "note".into(), vec![1]).await.unwrap();
+        let folder = store.cleanup_root().unwrap().folder(session).unwrap();
+        folder.dir.fd.try_lock().unwrap();
+        folder.stop().unwrap();
+        let files = || Some(vec![AttachmentRequest::new(&upload.path)]);
+        let busy = store.staged_uploads(session, files()).await.unwrap_err();
+        assert_eq!(busy.code, ErrorCode::Conflict);
+        drop(folder);
+        let missing = store.staged_uploads(session, files()).await.unwrap_err();
+        assert_eq!(missing.code, ErrorCode::InvalidRequest);
+        assert!(missing.not_sent);
+    }
 
     #[cfg(unix)]
     #[tokio::test]

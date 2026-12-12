@@ -394,6 +394,20 @@ async fn attached_files_are_copied_and_the_transcript_keeps_their_metadata() {
 }
 
 #[tokio::test]
+async fn a_sent_file_named_staged_does_not_block_later_sends() {
+    let r = rig().await;
+    let session = r.create(None).await.id;
+    for name in ["staged", "note"] {
+        let path = r.file(name, name.as_bytes());
+        r.send(session, "send a file", [AttachmentRequest::new(path)])
+            .await
+            .expect("sent");
+        r.wait_idle(session).await;
+    }
+    assert_eq!(r.stored(session), ["note", "staged"]);
+}
+
+#[tokio::test]
 async fn files_that_cannot_be_attached_are_refused_and_nothing_is_left() {
     let r = rig().await;
     let s = r.create(None).await;
@@ -743,6 +757,42 @@ async fn uploads_are_staged_then_moved_when_sent() {
 }
 
 #[tokio::test]
+async fn discard_refuses_during_a_steer_and_the_upload_rolls_back() {
+    let r = rig().await;
+    let session = r.create(None).await.id;
+    let upload = r.stage(session, "note", vec![1]).await.unwrap();
+    let ctx = RequestCtx::internal();
+    r.kernel.test_gate_next_steer();
+    let steer = r.kernel.handle(
+        &ctx,
+        RequestBody::Steer {
+            session,
+            input: TurnInput::text("note").with_attachments([AttachmentRequest::new(&upload.path)]),
+            source_label: None,
+        },
+    );
+    let discard = async {
+        r.kernel.test_wait_steer_authorized().await;
+        assert_eq!(std::fs::read(r.dir(session).join("note")).unwrap(), [1]);
+        let result = r
+            .kernel
+            .handle(&ctx, RequestBody::DiscardStagedUploads { session })
+            .await;
+        r.kernel.test_release_steer_authorized();
+        result
+    };
+    let (steered, discarded) = tokio::time::timeout(WAIT, async { tokio::join!(steer, discard) })
+        .await
+        .expect("steer and discard finish");
+    let conflict = discarded.expect_err("discard must refuse during steer");
+    assert_eq!(conflict.code, ErrorCode::Conflict);
+    assert_eq!(conflict.message, "staged uploads are in use");
+    assert!(steered.unwrap_err().not_sent);
+    assert_eq!(std::fs::read(upload.path).unwrap(), [1]);
+    assert_eq!(r.stored(session), Vec::<String>::new());
+}
+
+#[tokio::test]
 async fn a_refused_turn_undoes_its_copies_and_keeps_its_uploads() {
     let r = rig().await;
     let s = r.create(Some(BUSY)).await;
@@ -970,6 +1020,20 @@ async fn stopping_discards_unsent_uploads_but_keeps_sent_files() {
         .await
         .unwrap();
     r.wait_idle(s.id).await;
+    r.stage(s.id, "never-sent.png", PNG.to_vec()).await.unwrap();
+    let other = r.create(None).await;
+    let untouched = r.stage(other.id, "keep.png", PNG.to_vec()).await.unwrap();
+    let discard = RequestBody::DiscardStagedUploads { session: s.id };
+    assert_eq!(
+        r.kernel
+            .handle(&RequestCtx::internal(), discard)
+            .await
+            .unwrap(),
+        ResponseBody::Ok
+    );
+    assert_eq!(r.staged(s.id), 0);
+    assert_eq!(r.stored(s.id), ["keep.txt"]);
+    assert_eq!(std::fs::read(untouched.path).unwrap(), PNG);
     r.stage(s.id, "never-sent.png", PNG.to_vec()).await.unwrap();
     r.kernel
         .handle(

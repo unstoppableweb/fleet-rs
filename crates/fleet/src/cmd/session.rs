@@ -648,6 +648,12 @@ pub(crate) async fn run(ctx: &Ctx, command: SessionCommand) -> Result<ExitCode> 
                 .context("stop")?;
             done(ctx, id, if tree { "tree stopped" } else { "stopped" })?;
         }
+        SessionCommand::DiscardStagedUploads { session } => {
+            let session = session_id(&session)?;
+            let request = RequestBody::DiscardStagedUploads { session };
+            client.request(request).await?;
+            done(ctx, session, "discarded staged uploads")?;
+        }
         SessionCommand::Rename { session, title } => {
             let id = session_id(&session)?;
             let updated = client

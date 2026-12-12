@@ -2179,6 +2179,8 @@ pub(crate) enum SessionCommand {
         #[arg(long)]
         tree: bool,
     },
+    /// Discard unsent uploads for one session (person only).
+    DiscardStagedUploads { session: String },
     /// Rename a session (its tab).
     Rename {
         /// Session id.

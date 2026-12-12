@@ -430,6 +430,9 @@ impl Env {
         let restart_continuation = plan.restart_continuation;
         let continuation = options.is_some() && plan.dispatch_fence.is_some();
         self.check_open().map_err(ServiceError::not_sent)?;
+        let files = Some(input.attachments.clone());
+        let staged = self.attachments.staged_uploads(id, files).await;
+        let _staged = staged.map_err(ServiceError::not_sent)?;
         if !plan.interactive_person {
             self.source_uses
                 .check_priority(id)
