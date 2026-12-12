@@ -415,7 +415,7 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
 | Move, edit or cancel one | `fleet scheduled update <sch> --in 30m --text -`, `fleet scheduled cancel <sch>` |
 | Who is doing what | `fleet session list [--state running] [--worktree W]` |
 | Sessions interrupted by a shutdown, a crash or a usage limit | `fleet session interrupted [list] [--cause CAUSE]`, then `resume (<ses>... | --all)` or `dismiss (<ses>... | --all)` |
-| Read what happened | `fleet session transcript <ses> [--all]`, `fleet session attach <ses>` (a focused response, the agent's reply for Focus Mode, shows as an assistant line that starts with `**Focused Response**`) |
+| Read what happened | `fleet session transcript <ses> [--all]`, `fleet session attach <ses>` (a live viewer that does not end by itself; add `--until-settled` to exit when the session parks, stops or fails; a focused response, the agent's reply for Focus Mode, shows as an assistant line that starts with `**Focused Response**`) |
 | Answer a permission prompt | `fleet session approve <ses> <req>`, `fleet session deny <ses> <req>` |
 | Answer an agent's questions | `fleet session answer <ses> <req> --choice 1=2 --text 2="..."` |
 | Stop a running turn | `fleet session interrupt <ses>` |
@@ -1487,10 +1487,7 @@ fleet harnesses set claude --setting-sources default         # forget the choice
   For eligible Codex stream disconnects, transcript JSON shows `retryable: true` and wait output marks the failure retryable; Fleet does not resend the turn.
   Codex todo updates include the provider's explanation when present; they are not
   proposed plans.
-- `fleet session attach <ses> [--tail N]` prints the last N items (default 50, max 500)
-  and then follows live until you kill it. A usage limit's warning prints as
-  `[Warning] <message>`, and a window that resets prints `[Info] usage limit reset
-  (<window>)` on the same stream (`fleet session send --wait` shows these too).
+- `fleet session attach <ses> [--tail N]` prints the last N items (default 50, max 500) and then follows live until you kill it. It is a live viewer, not a wait: it does not end when the session parks. To wait for a session to settle, add `--until-settled`. The command then exits with code 0 when the session is Parked or Stopped, and with code 1 when it is Failed. It checks the first snapshot too, so a session that is already parked exits at once. With `--json` it prints the event that settled the session before it exits; a session that is already settled prints only the tail. If the subscription is lost, or events may have been missed, the command fails and says to attach again. A usage limit's warning prints as `[Warning] <message>`, and a window that resets prints `[Info] usage limit reset (<window>)` on the same stream (`fleet session send --wait` shows these too).
 - `fleet watch [--session S] [--project P] [--deltas]` streams daemon events; add
   `--json` for one JSON event per line. Deltas (token chunks) are off unless asked.
   Without `--session` it also prints catalog changes, whoever made them (another
