@@ -159,7 +159,7 @@ pub(super) fn probe_pipe_is_live(path: &Path) -> io::Result<bool> {
             5 => {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
-                    "other user",
+                    "named pipe belongs to another user",
                 ));
             }
             231 if attempt < 4 => {

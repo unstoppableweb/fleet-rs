@@ -387,6 +387,9 @@ async fn connector_rejects_remote_unc_pipe_paths() {
     let (res, _fake) = tokio::join!(conn.connect(), daemon.accept_with(&bad));
     assert!(matches!(res, Err(ClientError::ServerIdentity(_))));
     let sub_f = ResumableSubscription::connect(&conn, SubscriptionFilter::default(), None, quick());
-    let (sub, _f2) = tokio::join!(tokio::time::timeout(t3, sub_f), daemon.accept_with(&bad));
+    let (sub, _f2) = tokio::join!(
+        tokio::time::timeout(Duration::from_secs(2), sub_f),
+        daemon.accept_with(&bad)
+    );
     assert!(matches!(sub.unwrap(), Err(ClientError::ServerIdentity(_))));
 }
