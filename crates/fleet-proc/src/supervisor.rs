@@ -331,19 +331,18 @@ impl Supervisor {
         })?;
 
         #[cfg(all(test, unix))]
-        let test_admission = self.inner.test_admission.lock().take();
+        let mut test_admission = self.inner.test_admission.lock().take();
         #[cfg(all(test, unix))]
-        let test_start = test_admission.is_some_and(|admission| {
-            admission.pause();
-            true
-        });
+        let test_start = test_admission
+            .take_if(|admission| !admission.after_check)
+            .map(crate::tests::SpawnAdmission::pause);
 
         let admission = self.inner.closing.read();
         if *admission {
             return Err(ProcError::ShuttingDown);
         }
         #[cfg(all(test, unix))]
-        if test_start {
+        if test_start.is_some() {
             return Err(ProcError::Unsupported("test process start"));
         }
 
@@ -358,7 +357,12 @@ impl Supervisor {
                 stderr,
             },
             removal_generation,
-        ) = {
+        ) = 'start: {
+            #[cfg(all(test, unix))]
+            if let Some(test) = test_admission {
+                test.pause();
+                break 'start (reaper::spawn_fixture(), 0);
+            }
             let mut cmd = tokio::process::Command::new(&spec.program);
             cmd.args(&spec.args)
                 .stdin(spec.stdin)
@@ -372,14 +376,14 @@ impl Supervisor {
             #[cfg(unix)]
             configure_unix_spawn(&mut cmd);
 
-            start_with_retry(
+            break 'start start_with_retry(
                 &mut cmd,
                 removals,
                 protected_env,
                 reaper::start,
                 |child| reaper::register(child, self.inner.config.reaper),
                 std::thread::sleep,
-            )?
+            )?;
         };
         #[cfg(windows)]
         let (
@@ -432,28 +436,21 @@ impl Supervisor {
 
         // Register before the reaper can possibly finish, so removal can
         // never precede insertion.
+        let mut deregister = Deregister {
+            inner: Arc::clone(&self.inner),
+            id,
+            pid,
+            orphan_token: None,
+        };
         self.inner.children.lock().insert(id, Arc::clone(&shared));
-        let orphan_token = self.inner.config.orphans.as_ref().map(|orphans| {
+        drop(admission);
+        deregister.orphan_token = self.inner.config.orphans.as_ref().map(|orphans| {
             let record = OrphanRecord::for_pid(pid, pgid, label.to_string())
                 .with_program(spec.program.to_string_lossy());
             orphans.record_tracked(record)
         });
-        tracing::debug!(%label, pid, "spawned child");
-
-        runtime.spawn(run_child(
-            leader,
-            stderr,
-            buf,
-            tx,
-            Deregister {
-                inner: Arc::clone(&self.inner),
-                id,
-                pid,
-                orphan_token,
-            },
-            label,
-        ));
-        drop(admission);
+        runtime.spawn(run_child(leader, stderr, buf, tx, deregister, label));
+        tracing::debug!(label = %shared.label, pid, "spawned child");
         Ok(Child {
             shared,
             stdout,
@@ -666,6 +663,22 @@ mod spawn_tests {
     use std::process::Command;
     use std::ptr;
 
+    #[tokio::test]
+    async fn stop_snapshot_includes_an_admitted_child() {
+        let supervisor = super::Supervisor::new();
+        let (resume, spawn) = crate::tests::pause_spawn(&supervisor, true).await;
+        let snapshot = tokio::task::spawn_blocking(move || {
+            let ready = supervisor.inner.closing.try_write().is_some();
+            let before_resume = ready.then(|| supervisor.close_and_snapshot());
+            resume.send(()).unwrap();
+            before_resume.unwrap_or_else(|| supervisor.close_and_snapshot())
+        })
+        .await
+        .unwrap();
+        let child = spawn.await.unwrap().unwrap();
+        assert_eq!(snapshot.len(), 1, "expected one admitted child");
+        assert_eq!(snapshot[0].pid, child.pid());
+    }
     #[expect(unsafe_code, reason = "read signal dispositions with sigaction")]
     fn assert_dispositions(expected: libc::sighandler_t) {
         for signal in [libc::SIGHUP, libc::SIGINT, libc::SIGQUIT] {

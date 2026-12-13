@@ -496,6 +496,7 @@ async fn kill_all_now_kills_every_group_synchronously_and_refuses_new_spawns() {
 
 #[derive(Debug)]
 pub(crate) struct SpawnAdmission {
+    pub(crate) after_check: bool,
     arrived: tokio::sync::oneshot::Sender<()>,
     resume: mpsc::Receiver<()>,
 }
@@ -519,18 +520,7 @@ async fn emergency_stop_closes_admission_before_start() {
 
 async fn assert_stop_closes_admission(emergency: bool) {
     let supervisor = Supervisor::new();
-    let (arrived, reached_admission) = tokio::sync::oneshot::channel();
-    let (resume, suspended) = mpsc::channel();
-    supervisor.set_test_admission(SpawnAdmission {
-        arrived,
-        resume: suspended,
-    });
-    let spawning = supervisor.clone();
-    let spawn = tokio::task::spawn_blocking(move || spawning.spawn(SpawnSpec::new("test-start")));
-    tokio::time::timeout(Duration::from_secs(5), reached_admission)
-        .await
-        .unwrap()
-        .unwrap();
+    let (resume, spawn) = pause_spawn(&supervisor, false).await;
 
     if emergency {
         assert_eq!(supervisor.kill_all_now(), 0);
@@ -547,6 +537,30 @@ async fn assert_stop_closes_admission(emergency: bool) {
     );
     assert_eq!(supervisor.spawned_total(), 0);
     assert_eq!(supervisor.live_count(), 0);
+}
+
+pub(crate) async fn pause_spawn(
+    supervisor: &Supervisor,
+    after_check: bool,
+) -> (
+    mpsc::Sender<()>,
+    tokio::task::JoinHandle<crate::Result<crate::Child>>,
+) {
+    let (arrived, reached_admission) = tokio::sync::oneshot::channel();
+    let (resume, suspended) = mpsc::channel();
+    supervisor.set_test_admission(SpawnAdmission {
+        after_check,
+        arrived,
+        resume: suspended,
+    });
+    let spawning = supervisor.clone();
+    let spawn = tokio::task::spawn_blocking(move || spawning.spawn(SpawnSpec::new("test-start")));
+    tokio::time::timeout(Duration::from_secs(5), reached_admission)
+        .await
+        .unwrap()
+        .unwrap();
+
+    (resume, spawn)
 }
 
 // ---- reapers (kqueue on macOS, tokio everywhere) ----------------------------------------

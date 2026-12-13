@@ -73,8 +73,24 @@ pub(crate) struct Spawned {
     pub(crate) stderr: Option<ChildStderr>,
 }
 
+#[cfg(all(test, unix))]
+pub(crate) fn spawn_fixture() -> Spawned {
+    let gate = Arc::new(Gate::new(0));
+    gate.close();
+    Spawned {
+        pid: 0,
+        gate,
+        leader: Leader::Fixture,
+        stdin: None,
+        stdout: None,
+        stderr: None,
+    }
+}
+
 /// Waits for the leader to exit (and reaps it).
 pub(crate) enum Leader {
+    #[cfg(all(test, unix))]
+    Fixture,
     #[cfg(unix)]
     Polled(PolledLeader),
     #[cfg(windows)]
@@ -89,6 +105,8 @@ impl Leader {
     /// Resolves with the exit status once the leader was reaped. Cancel-safe.
     pub(crate) async fn wait(&mut self) -> io::Result<ExitStatus> {
         match self {
+            #[cfg(all(test, unix))]
+            Self::Fixture => std::future::pending().await,
             #[cfg(unix)]
             Self::Polled(leader) => leader.wait().await,
             #[cfg(windows)]
