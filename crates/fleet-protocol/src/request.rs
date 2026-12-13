@@ -1298,6 +1298,8 @@ pub enum RequestBody {
         #[serde(with = "serde_bytes")]
         data: Vec<u8>,
     },
+    /// Removes unsent uploads for one session. Person-only and manifest-gated.
+    DiscardStagedUploads { session: SessionId },
     /// Where Claude Code sessions read settings, memory (`CLAUDE.md`) and
     /// skills from (`--setting-sources`): the sources in force, where they
     /// come from, and what `config.toml` says. Read-only. Answered with
@@ -1922,6 +1924,7 @@ impl RequestBody {
         "get_dispatch_repair_outcome",
         "repair_acp_binding",
         "acp_fences",
+        "discard_staged_uploads",
     ];
 
     /// Whether `method` names a request this build knows.
@@ -2018,6 +2021,7 @@ impl RequestBody {
             Self::RepairCompactionMarker { .. } => "repair_compaction_marker",
             Self::UpdateWorktree { .. } => "update_worktree",
             Self::StageAttachment { .. } => "stage_attachment",
+            Self::DiscardStagedUploads { .. } => "discard_staged_uploads",
             Self::GetClaudeSettingSources => "get_claude_setting_sources",
             Self::SetClaudeSettingSources { .. } => "set_claude_setting_sources",
             Self::GetLimits => "get_limits",

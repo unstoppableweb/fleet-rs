@@ -10,7 +10,7 @@ use compact_str::CompactString;
 use fleet_core::acp_lifecycle::{BINDING_CONFLICT, Namespace, NativeKey, NativeStore};
 use fleet_core::capabilities::{ModelInfo, UsageReporting};
 use fleet_core::endpoint::EndpointApi;
-use fleet_core::model::HarnessKind;
+use fleet_core::model::{HarnessKind, PermissionMode};
 use fleet_core::{Capabilities, EndpointId, OperationId, Timestamp};
 use fleet_harness::acp::{AcpFailure, ForkDiscard};
 use fleet_harness::agent_build::{retired_path_edit, valid_path_entry};
@@ -378,6 +378,7 @@ impl AcpDriver {
             .acquire_checked(
                 Placement {
                     agent,
+                    routed: endpoint.is_some(),
                     mode: source.reopen_mode(),
                     env: launch_env(agent, endpoint, launch.env)?,
                     inherited: InheritedEnv::resolve(launch.env_inherit, &agent.env_inherit),
@@ -412,7 +413,9 @@ pub(crate) fn capabilities_for(
 ) -> Capabilities {
     Capabilities {
         interrupt: true,
-        steer_mid_turn: config.steer_by_prompt,
+        steer_mid_turn: !config.require_model
+            && config.legacy_steer()
+            && !learned.is_some_and(|caps| caps.steer),
         compact: config.compact_by_command,
         resume: learned.map_or(config.known.resume, AgentCaps::can_resume),
         fork: learned.is_some_and(|c| c.fork),
@@ -446,6 +449,16 @@ pub(crate) fn launch_env(
     let mut env = Vec::new();
     let gemini = agent.env_from_endpoint == Some(EndpointEnvMapping::Gemini);
     if !gemini && let Some(endpoint) = endpoint {
+        if agent.ri_fleet_home.is_some() && endpoint.api != EndpointApi::OpenAiChat {
+            return Err(HarnessError::Unsupported(
+                "ri requires an OpenAI Chat endpoint",
+            ));
+        }
+        if agent.ri_fleet_home.is_some() && !endpoint.headers.is_empty() {
+            return Err(HarnessError::Unsupported(
+                "ri requires a gateway route for OpenAI Chat endpoints with static headers.",
+            ));
+        }
         // Starting an unrouted process for a session that asked for routing
         // would silently use the wrong account.
         let mapping = agent
@@ -507,7 +520,7 @@ impl HarnessDriver for AcpDriver {
 
     async fn retry_acp_close(
         &self,
-        spec: SessionSpec,
+        mut spec: SessionSpec,
         key: NativeKey,
         previous: OperationId,
     ) -> Result<(), HarnessError> {
@@ -520,6 +533,11 @@ impl HarnessDriver for AcpDriver {
             return Err(HarnessError::Unavailable(BINDING_CONFLICT.into()));
         }
         let agent = routed.unwrap_or(configured);
+        if agent.ri_fleet_home.is_some() && spec.permission_mode != PermissionMode::FullAccess {
+            return Err(HarnessError::Unsupported("ri requires Full Access"));
+        }
+        let launch = agent.ri_launch(&mut spec.cwd).await?.map(Arc::new);
+        let agent = launch.as_ref().unwrap_or(agent);
         let journal = spec
             .acp_journal
             .as_ref()
@@ -531,6 +549,7 @@ impl HarnessDriver for AcpDriver {
             .acquire_checked(
                 Placement {
                     agent,
+                    routed: spec.endpoint.is_some(),
                     mode: spec.permission_mode,
                     env,
                     inherited,
@@ -760,12 +779,17 @@ impl HarnessDriver for AcpDriver {
 
     async fn open(
         &self,
-        spec: SessionSpec,
+        mut spec: SessionSpec,
         sink: EventSink,
     ) -> Result<Arc<dyn HarnessSession>, HarnessError> {
         let configured = self.resolve(spec.harness.agent.as_deref())?;
         let routed = spec.endpoint.as_ref().and(configured.routed.as_ref());
         let agent = routed.unwrap_or(configured);
+        if agent.ri_fleet_home.is_some() && spec.permission_mode != PermissionMode::FullAccess {
+            return Err(HarnessError::Unsupported("ri requires Full Access"));
+        }
+        let launch = agent.ri_launch(&mut spec.cwd).await?.map(Arc::new);
+        let agent = launch.as_ref().unwrap_or(agent);
         let namespace = Namespace {
             agent: configured.id.to_string(),
             store: NativeStore::for_route(&configured.id, routed.is_some()),
@@ -840,6 +864,7 @@ impl HarnessDriver for AcpDriver {
                 .acquire_checked(
                     Placement {
                         agent,
+                        routed: spec.endpoint.is_some(),
                         mode: spec.permission_mode,
                         env: env.clone(),
                         inherited: inherited.clone(),
@@ -850,13 +875,19 @@ impl HarnessDriver for AcpDriver {
                             && spec.model_hold.as_ref().is_some_and(|hold| hold.chosen))
                         .then_some(&sink),
                     },
-                    spec.check_open.as_ref(),
+                    spec.launch_check().as_ref(),
                 )
                 .await?;
             let conn = slot.connection();
             tokio::time::timeout_at(open_deadline, conn.wait_ready())
                 .await
                 .map_err(|_| HarnessError::Timeout("initialize ACP connection"))??;
+            if let Some((_, committed)) = &spec.open_authority {
+                committed.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            if agent.ri_fleet_home.is_some() {
+                spec.ensure_can_open()?;
+            }
             if claim.is_some() {
                 let work = conn.router.work_until(open_deadline).await?;
                 break (slot, None, Some(work));
@@ -979,6 +1010,33 @@ mod close_retry_tests {
     };
     use serde_json::{Value, json};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    #[tokio::test]
+    async fn ri_refuses_an_ask_mode_cold_close_retry() {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let agent = AcpAgentConfig::ri(home.path().join("ri"), home.path());
+        let driver = AcpDriver::new(AcpDriverConfig::new().agent(agent));
+        let mut spec =
+            SessionSpec::new(SessionId::new(), HarnessKind::Acp, workspace.path().into());
+        spec.permission_mode = PermissionMode::Ask;
+        let key = NativeKey {
+            namespace: Namespace {
+                agent: "ri".into(),
+                store: NativeStore::Primary,
+            },
+            native_id: "synthetic-close-retry".into(),
+        };
+        let error = driver
+            .retry_acp_close(spec, key, OperationId::new())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, HarnessError::Unsupported("ri requires Full Access")),
+            "{error}"
+        );
+        assert!(!home.path().join("acp").exists());
+    }
 
     struct RetryJournal {
         store: Store,

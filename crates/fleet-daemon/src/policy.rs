@@ -188,6 +188,7 @@ pub fn authority(body: &RequestBody) -> Authority {
         | R::ApplyImport { .. }
         | R::SetClaudeSettingSources { .. } => Authority::Person(PersonOnly::Code),
         R::Shutdown
+        | R::DiscardStagedUploads { .. }
         | R::RepairCompactionMarker { .. }
         | R::SetOnRestart { .. }
         | R::SetUsageResume { .. }
@@ -504,6 +505,9 @@ fn refusal(method: &str, why: PersonOnly, caller: &Caller) -> String {
         PersonOnly::AccountAccess => "hands out access to the person's account",
         PersonOnly::Routing => "changes credentials or where model traffic goes",
         PersonOnly::Code => "changes code or settings that load into the person's sessions",
+        PersonOnly::Lifecycle if method == "discard_staged_uploads" => {
+            "removes unsent staged uploads"
+        }
         PersonOnly::Lifecycle => "stops the daemon, or changes how it resumes sessions on its own",
         PersonOnly::NativeBinding => "confirms a saved ACP native binding",
         PersonOnly::DeliveryInspection => {

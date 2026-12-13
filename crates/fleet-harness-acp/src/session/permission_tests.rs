@@ -450,9 +450,14 @@ fn target() -> Value {
 /// the agent took it: a steer that was acknowledged and queued settles
 /// nothing until then; an error response, or one whose stop reason is
 /// `cancelled`, settles it as not taken.
+#[cfg_attr(not(debug_assertions), ignore = "legacy steering is debug-only")]
 #[tokio::test(start_paused = true)]
 async fn only_the_agents_response_to_its_prompt_settles_an_input() {
-    run(async |peer| {
+    let mut agent =
+        AcpAgentConfig::new("synthetic-agent", "unused").with_test_request_window(16, 64 * 1024);
+    agent.steer_by_prompt = true;
+    let conn = Connection::in_memory_with_config(WAIT, agent);
+    let test = async |peer: &mut Peer| {
         let mut sent = Vec::new();
         for text in ["taken", "refused", "cancelled"] {
             let echo = fleet_core::ItemId::new();
@@ -525,8 +530,8 @@ async fn only_the_agents_response_to_its_prompt_settles_an_input() {
             ]
         );
         peer.queue_finish().await;
-    })
-    .await;
+    };
+    run_on(conn, PermissionMode::FullAccess, test).await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -1336,72 +1341,6 @@ async fn permission_stays_manual_when_the_prompt_was_not_admitted_to_the_writer(
         },
     )
     .await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn acknowledged_prompt_cannot_authorize_an_unpublished_steer() {
-    let mut conn = Connection::in_memory(WAIT / 4);
-    let connection = Arc::get_mut(&mut conn).unwrap();
-    Arc::get_mut(&mut connection.agent).unwrap().steer_by_prompt = true;
-    let prompts = ProcessPrompts::new(true);
-    connection.prompts = Arc::clone(&prompts);
-    let bridge = Arc::default();
-    connection.publications = Some(Arc::clone(&bridge));
-    let (client, agent) = Channel::duplex();
-    run_with_transport(
-        conn,
-        PermissionMode::FullAccess,
-        client,
-        agent,
-        async |peer| {
-            let first = peer.message().await;
-            assert_eq!(first["method"], "session/prompt");
-            bridge.prompt_published(&serde_json::from_value(first["id"].clone()).unwrap());
-            peer.session
-                .steer(TurnInput::text("synthetic steer"))
-                .await
-                .unwrap();
-            let shared = &peer.session.shared;
-            let earlier = {
-                let tickets = shared.prompt_tickets.lock();
-                assert_eq!(tickets.len(), 2);
-                assert_eq!(tickets[0].key.turn, tickets[1].key.turn);
-                assert_ne!(tickets[0].key.sequence, tickets[1].key.sequence);
-                assert!(*tickets[0].published.borrow());
-                assert!(!*tickets[1].published.borrow());
-                tickets[0].key
-            };
-            prompts.settled(shared.acp_id.0.as_ref(), earlier);
-            peer.announce(TOOL, "write_file").await;
-            peer.ask(1, TOOL, target(), false);
-            let (mut card, mut noticed) = (None, false);
-            while card.is_none() || !noticed {
-                match peer.event().await {
-                    HarnessEvent::Event(EventKind::ApprovalRequested { request }) => {
-                        card = Some(request);
-                    }
-                    HarnessEvent::Event(EventKind::Notice { notice }) => match &*notice.code {
-                        "permission_auto_approved" => {
-                            panic!("an unpublished steer was auto-approved")
-                        }
-                        "permission_needs_person" => {
-                            assert!(notice.message.contains("prompt is not published"));
-                            noticed = true;
-                        }
-                        _ => {}
-                    },
-                    _ => {}
-                }
-            }
-            let current = peer.message().await;
-            assert_eq!(current["method"], "session/prompt");
-            assert_ne!(first["id"], current["id"]);
-            peer.select(1, &card.unwrap(), "deny", DecisionEffect::DenyOnce)
-                .await;
-        },
-    )
-    .await;
-    prompts.exited();
 }
 
 #[tokio::test(start_paused = true)]

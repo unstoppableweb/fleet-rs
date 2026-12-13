@@ -63,7 +63,7 @@ fn start_with_retry<T, U>(
     mut start: impl FnMut(&mut Command) -> io::Result<T>,
     mut register: impl FnMut(T) -> io::Result<U>,
     backoff: impl FnMut(Duration),
-) -> io::Result<(U, usize)> {
+) -> Result<(U, usize)> {
     retry_busy(
         || {
             let names = removals.map(RwLock::read);
@@ -78,10 +78,18 @@ fn start_with_retry<T, U>(
             let child = start(cmd)?;
             let generation = names.as_ref().map_or(0, |names| names.len());
             drop(names);
-            register(child).map(|registered| (registered, generation))
+            Ok(register(child).map(|registered| (registered, generation)))
         },
         backoff,
     )
+    .map_err(|source| ProcError::Spawn {
+        program: cmd.as_std().get_program().to_string_lossy().into_owned(),
+        source,
+    })?
+    .map_err(|source| ProcError::Io {
+        context: "could not register the child process",
+        source,
+    })
 }
 
 #[cfg(windows)]
@@ -92,7 +100,7 @@ fn start_windows_with_retry(
     job_scope: Option<&str>,
     outer_job: Option<std::os::windows::io::BorrowedHandle<'_>>,
     backoff: impl FnMut(Duration),
-) -> io::Result<(reaper::Spawned, usize)> {
+) -> Result<(reaper::Spawned, usize)> {
     retry_busy(
         || {
             let names = removals.map(RwLock::read);
@@ -100,10 +108,18 @@ fn start_windows_with_retry(
                 crate::win_job::start(spec, names.as_deref(), protected_env, job_scope, outer_job)?;
             let generation = names.as_ref().map_or(0, |names| names.len());
             drop(names);
-            crate::win_job::register(child).map(|registered| (registered, generation))
+            Ok(crate::win_job::register(child).map(|registered| (registered, generation)))
         },
         backoff,
     )
+    .map_err(|source| ProcError::Spawn {
+        program: spec.program.to_string_lossy().into_owned(),
+        source,
+    })?
+    .map_err(|source| ProcError::Io {
+        context: "could not register the child process",
+        source,
+    })
 }
 
 /// Default per-child stderr ring capacity.
@@ -338,11 +354,7 @@ impl Supervisor {
                 reaper::start,
                 |child| reaper::register(child, self.inner.config.reaper),
                 std::thread::sleep,
-            )
-            .map_err(|source| ProcError::Spawn {
-                program: spec.program.to_string_lossy().into_owned(),
-                source,
-            })?
+            )?
         };
         #[cfg(windows)]
         let (
@@ -372,11 +384,7 @@ impl Supervisor {
                 job_scope,
                 outer_job,
                 std::thread::sleep,
-            )
-            .map_err(|source| ProcError::Spawn {
-                program: spec.program.to_string_lossy().into_owned(),
-                source,
-            })?
+            )?
         };
         // We asked for a fresh group with the child as leader.
         let pgid = pid;
@@ -748,6 +756,21 @@ mod spawn_tests {
 #[cfg(test)]
 mod busy_tests {
     use super::*;
+
+    #[test]
+    fn registration_not_found_is_not_a_spawn_failure() {
+        let error = start_with_retry(
+            &mut Command::new("fake-app-server"),
+            None,
+            &[],
+            |_| Ok(()),
+            |()| Err::<(), _>(io::ErrorKind::NotFound.into()),
+            |_| {},
+        )
+        .unwrap_err();
+        let error: &dyn std::error::Error = &error;
+        assert!(matches!(error.downcast_ref(), Some(ProcError::Io { .. })));
+    }
 
     #[test]
     fn app_server_policy_is_locked_only_for_start_and_refreshed_after_backoff() {
