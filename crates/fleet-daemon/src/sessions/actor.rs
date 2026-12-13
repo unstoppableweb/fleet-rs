@@ -3859,9 +3859,12 @@ impl Actor {
             self.settle_plugins().await?;
             self.settle_settings().await?;
             // After the reopen decisions: a reopen starts the current install.
+            // A lookup that does not answer in time gives no warning on this send.
+            let handle = Arc::clone(&self.live.handle);
+            let lookup = async move { Ok(handle.install_changed().await) };
             if std::mem::take(&mut self.install_check)
                 && !self.install_warned
-                && self.live.handle.install_changed().await
+                && matches!(self.drive(lookup, CALL_TIMEOUT).await, Ok(true))
             {
                 let notice = Notice {
                     severity: Severity::Warning,

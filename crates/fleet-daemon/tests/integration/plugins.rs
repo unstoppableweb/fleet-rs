@@ -119,6 +119,7 @@ struct LogInner {
     turns: Vec<TurnRec>,
     install: u64,
     install_checks: usize,
+    install_hangs: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -242,9 +243,15 @@ impl HarnessSession for RecSession {
     }
 
     async fn install_changed(&self) -> bool {
-        let mut log = self.log.0.lock();
-        log.install_checks += 1;
-        log.install != self.install
+        let (hangs, changed) = {
+            let mut log = self.log.0.lock();
+            log.install_checks += 1;
+            (log.install_hangs, log.install != self.install)
+        };
+        if hangs {
+            std::future::pending::<()>().await;
+        }
+        changed
     }
 }
 
@@ -3328,5 +3335,27 @@ async fn an_answer_to_an_idle_question_goes_through_on_a_stale_install() {
     // A busy send is refused before the check, so retry until the answer's turn ends.
     let turn = wait::wait_for("a plain send", || async { rig.send(session.id).await.ok() }).await;
     turn_ended(&rig.kernel, session.id, turn).await;
+    assert_eq!(count_notices(&mut sub, "harness_install_stale"), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lookup_that_never_answers_lets_the_send_go_on_without_a_warning() {
+    let rig = rig().await;
+    let mut sub = rig.subscribe();
+    let session = rig.create(None, &[]).await;
+    rig.turn(session.id).await;
+    rig.log.0.lock().install += 1;
+    rig.log.0.lock().install_hangs = true;
+
+    let sent = tokio::time::timeout(WAIT, rig.send(session.id)).await;
+    let turn = sent
+        .expect("the send does not wait for the lookup")
+        .unwrap();
+    turn_ended(&rig.kernel, session.id, turn).await;
+    rig.wait_idle(session.id).await;
+    assert_eq!(count_notices(&mut sub, "harness_install_stale"), 0);
+
+    rig.log.0.lock().install_hangs = false;
+    rig.turn(session.id).await;
     assert_eq!(count_notices(&mut sub, "harness_install_stale"), 1);
 }
