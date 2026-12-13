@@ -691,8 +691,7 @@ impl EndpointService {
             state.current().map(|c| self.proxy_view(c, state.cached(c)))
         };
         tracing::info!(url = %row.url, models = check.models.len(), "account proxy saved");
-        self.catalogs.announce(Catalog::Endpoints);
-        self.catalogs.announce(Catalog::Harnesses);
+        self.endpoint_catalog_changed();
         Ok(AccountProxyResult { check, proxy })
     }
 
@@ -829,8 +828,7 @@ impl EndpointService {
         }
         if had {
             tracing::info!("account proxy removed");
-            self.catalogs.announce(Catalog::Endpoints);
-            self.catalogs.announce(Catalog::Harnesses);
+            self.endpoint_catalog_changed();
         }
         Ok(())
     }

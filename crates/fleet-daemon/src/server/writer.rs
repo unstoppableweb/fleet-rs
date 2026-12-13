@@ -22,8 +22,9 @@ use fleet_protocol::{
 };
 use serde::Serialize;
 use tokio::io::AsyncWriteExt as _;
-use tokio::net::unix::OwnedWriteHalf;
 use tokio::sync::{mpsc, watch};
+
+use super::StreamWriteHalf;
 
 /// Most messages encoded into the buffer before it is written out.
 const BATCH_MESSAGES: usize = 64;
@@ -227,7 +228,7 @@ fn encode_or_substitute(buf: &mut BytesMut, codec: Codec, msg: &Outbound) {
     }
 }
 
-async fn flush(sock: &mut OwnedWriteHalf, buf: &mut BytesMut, limit: Duration) -> io::Result<()> {
+async fn flush(sock: &mut StreamWriteHalf, buf: &mut BytesMut, limit: Duration) -> io::Result<()> {
     if buf.is_empty() {
         return Ok(());
     }
@@ -249,7 +250,7 @@ async fn flush(sock: &mut OwnedWriteHalf, buf: &mut BytesMut, limit: Duration) -
 /// Writes one standalone message (used during the handshake, before the
 /// writer task exists).
 pub(super) async fn write_message(
-    sock: &mut OwnedWriteHalf,
+    sock: &mut StreamWriteHalf,
     codec: Codec,
     msg: &ServerMessage,
     limit: Duration,
@@ -265,7 +266,7 @@ pub(super) async fn write_message(
 /// Returns `Err` only for transport failures (including the write timeout);
 /// the connection task treats any return as "writer finished".
 pub(super) async fn run_writer(
-    mut sock: OwnedWriteHalf,
+    mut sock: StreamWriteHalf,
     mut rx: mpsc::Receiver<Outbound>,
     mut close: watch::Receiver<Option<CloseMode>>,
     codec: Codec,
@@ -329,6 +330,7 @@ pub(super) async fn run_writer(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::test_tempdir as tempfile;
     use fleet_core::ProjectId;
     use fleet_protocol::{Epoch, EventEnvelope};
@@ -453,6 +455,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn account_labels_are_local_gui_only_and_never_expose_credentials() {
         use fleet_core::EventKind;

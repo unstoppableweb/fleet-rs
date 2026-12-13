@@ -169,6 +169,10 @@ project   a repository fleet knows (it keeps its own bare mirror)
   `routed_catalogs` when endpoint routing is available. The unqualified model
   list is for native sign-in. Claude agents read no `CLAUDE.md` or project skills unless
   `fleet harnesses show claude` says so (see "What Claude agents read from your files").
+  In `fleet harnesses --json`, an ACP agent or endpoint route can include `select_options`.
+  Each option lists its choices and can include a default.
+  Fleet omits `select_options` when the list is empty.
+  Fleet can omit learned route rows or select options near the wire frame limit.
   **Native Antigravity terms.** Section 6 of Google's
   [Antigravity terms](https://antigravity.google/terms) permits running
   unmodified `agy` through ACP. `agy` signs in directly; Fleet never handles
@@ -241,7 +245,11 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
 
 - Every command starts the daemon if it is not running, except
   `fleet daemon status` (exit 3 when down) and `fleet daemon stop`. `fleet daemon start`
-  starts it explicitly (`--foreground` keeps it in your terminal).
+  starts it explicitly (`--foreground` keeps it in your terminal; on Windows,
+  `fleet` wires the foreground launcher with scoped Ctrl+C handling and `u8`
+  exit-code forwarding—codes `0`–`255` pass through and other non-zero exit
+  codes map to `1`—while full `fleetd.exe` startup remains blocked until
+  Windows attachment-root and file-vault support land).
   `fleet daemon status` reports `state: starting` and the PID (exit 0) during
   initialization. `fleet status` starts it and prints counters, who the daemon takes the connection for (`connected as:`), and warnings when fleetd does not lead its own Unix session (run directly or with `--foreground`) or when earlier daemons shared terminal sessions: other callers in those sessions are treated as unverified. If a crashed earlier fleetd left processes that may still be running (or its child registry `run/children.json` is damaged), fleet treats no caller outside its own processes as the person until every one is gone: `fleet status` prints `warning:` lines saying so, one per leftover (`still running: pid …, started <time>` for a process whose pid and start time fleet confirmed in both passes of its last check, with its start time as `ps -o lstart=` shows it; `cannot be confirmed: a record of pid …` otherwise; the first 50, then how many more; control characters escaped), and the recovery. `--json` has `outside_callers_limited`, `earlier_children` (each with `pid`, `program`, `label`, `reason` = `survivor` or `unknown`, `started_unix_secs` for a survivor, and `why`), `earlier_children_total` and `earlier_registry_problem`. **If you are an agent:** report the leftovers to your person or lead and never stop any process yourself. The person's recovery, the same as the status and a refusal print: (1) for each `still running` row, check that `ps -o lstart=,command= -p <pid>` shows exactly the start time and the program that the row shows, then stop it yourself; never stop a row that cannot be confirmed. The limit lifts by itself within about 10 seconds once every row is gone. Only if a row that cannot be confirmed, or a damaged registry, remains: (2) send SIGTERM once to fleetd's own pid: `kill -TERM <fleetd pid>` (`fleet daemon stop` is refused during the limit); (3) wait until that fleetd process has exited (`ps -p <fleetd pid>` lists nothing): fleetd closes its socket before it writes the registry, so `fleet daemon status` saying it is not running is too early; (4) only then remove `<home>/run/children.json` (the status prints the resolved path). Removing it does not prove that the leftovers are gone, so do it only after step 1; (5) run `fleet --home <home> daemon start` with the same home (the status prints it). Connections opened during the limit must reconnect after it lifts (each fleet command does). fleet never signals a saved process id. `fleet daemon restart` stops it gracefully (every session that can
   resume is parked and continues on its next message; a running turn is interrupted and
@@ -1547,7 +1555,8 @@ fleet harnesses set claude --setting-sources default         # forget the choice
   catalog), `endpoints`, `claude_setting_sources`, `harnesses` (a harness's model
   list), `limits` (the agent limits), `project_plugins of <prj>` (a project's
   defaults; `--project` keeps only that project's). Each is a notice, not the new list: the line names the command
-  that reads it again. Changes in quick succession (a loop of `fleet plugin
+  that reads it again. Changed endpoint saves and removals also emit a
+  `harnesses` event. Changes in quick succession (a loop of `fleet plugin
   add`, an import of small items) come as one line, about a quarter of a second
   after the last; a long run with slower steps (each cloning a repository) can
   still arrive as several lines. In JSON the body is

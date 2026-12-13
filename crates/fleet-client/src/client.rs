@@ -75,7 +75,7 @@ impl Connector {
     /// Connects to a running daemon. [`ClientError::NotRunning`] if there is
     /// none.
     #[cfg_attr(
-        not(unix),
+        not(any(unix, windows)),
         expect(
             clippy::unused_async,
             clippy::unused_async_trait_impl,
@@ -125,7 +125,24 @@ impl Connector {
             )
             .await
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            let (stream, server_pid, server_handle) = connect_named_pipe(
+                &discovery.socket,
+                self.inner.options.handshake_timeout,
+                Some(discovery.pid),
+            )
+            .await?;
+            Client::start(
+                stream,
+                token.as_deref(),
+                &self.inner.options,
+                Some(self.clone()),
+                Some((server_pid, server_handle)),
+            )
+            .await
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = token;
             Err(ClientError::io(
@@ -142,6 +159,81 @@ impl Connector {
     /// [`SpawnOptions`] and the crate docs for the spawn protocol.
     pub async fn connect_or_spawn(&self, spawn: &SpawnOptions) -> Result<Client> {
         crate::spawn::connect_or_spawn(self, spawn).await
+    }
+}
+
+/// Validates that the discovery file specifies a local Windows named-pipe path.
+#[cfg(windows)]
+pub(crate) fn validate_local_pipe_path(path: &std::path::Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt as _;
+    const PFX: &[u8] = br"\\.\pipe\";
+    let invalid = |m| std::io::Error::new(std::io::ErrorKind::InvalidInput, m);
+    let u: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if u.contains(&0) {
+        return Err(invalid("named pipe path contains embedded NUL"));
+    }
+    let ok = u.len() > PFX.len()
+        && u[..PFX.len()]
+            .iter()
+            .zip(PFX)
+            .all(|(&a, &e)| u8::try_from(a).is_ok_and(|b| b.to_ascii_lowercase() == e));
+    ok.then_some(())
+        .ok_or_else(|| invalid(r"expected local named pipe path under \\.\pipe\"))
+}
+
+#[cfg(windows)]
+type PipeConn = (
+    tokio::net::windows::named_pipe::NamedPipeClient,
+    u32,
+    std::os::windows::io::OwnedHandle,
+);
+
+/// Connects to a local Windows named pipe with identification `QoS` and server SID/PID verification.
+#[cfg(windows)]
+async fn connect_named_pipe(
+    path: &std::path::Path,
+    timeout: Duration,
+    expected: Option<u32>,
+) -> Result<PipeConn> {
+    use std::io::ErrorKind as K;
+    use std::os::windows::io::AsHandle as _;
+    let io_err = |op, err| ClientError::io(format!("{op} {}", path.display()), err);
+    let id_err =
+        |e: std::io::Error| ClientError::ServerIdentity(format!("{}: {e}", path.display()));
+    validate_local_pipe_path(path).map_err(|e| io_err("connect", e))?;
+    let (dl, mut delay) = (
+        tokio::time::Instant::now() + timeout,
+        Duration::from_millis(5),
+    );
+    let mut opts = tokio::net::windows::named_pipe::ClientOptions::new();
+    opts.security_qos_flags(0x0011_0000); // SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION
+    loop {
+        match opts.open(path) {
+            Ok(cli) => {
+                let r = fleet_core::win_ipc_acl::verify_pipe_server_same_user(
+                    cli.as_handle(),
+                    expected,
+                );
+                let (pid, h) = r.map_err(|e| {
+                    if e.kind() == K::PermissionDenied {
+                        id_err(e)
+                    } else {
+                        io_err("verify", e)
+                    }
+                })?;
+                return Ok((cli, pid, h));
+            }
+            Err(e) if e.raw_os_error() == Some(231) => {
+                if tokio::time::Instant::now() >= dl {
+                    return Err(io_err("connect", e));
+                }
+                tokio::time::sleep_until((tokio::time::Instant::now() + delay).min(dl)).await;
+                delay = (delay * 2).min(Duration::from_millis(25));
+            }
+            Err(e) if e.kind() == K::NotFound => return Err(ClientError::NotRunning(path.into())),
+            Err(e) if e.kind() == K::PermissionDenied => return Err(id_err(e)),
+            Err(e) => return Err(io_err("connect", e)),
+        }
     }
 }
 
@@ -164,6 +256,8 @@ struct Core {
     codec: Codec,
     subscription_queue: usize,
     connector: Option<Connector>,
+    #[cfg(windows)]
+    server_process: Option<std::os::windows::io::OwnedHandle>,
 }
 
 /// What an opened session's subscription carries besides durable events
@@ -250,7 +344,15 @@ impl Client {
     where
         T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        Self::start(io, Some(token), options, None).await
+        Self::start(
+            io,
+            Some(token),
+            options,
+            None,
+            #[cfg(windows)]
+            None,
+        )
+        .await
     }
 
     async fn start<T>(
@@ -258,6 +360,7 @@ impl Client {
         token: Option<&[u8]>,
         options: &ConnectOptions,
         connector: Option<Connector>,
+        #[cfg(windows)] server: Option<(u32, std::os::windows::io::OwnedHandle)>,
     ) -> Result<Self>
     where
         T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -269,6 +372,15 @@ impl Client {
                 method: "handshake",
                 after: limit,
             })??;
+        #[cfg(windows)]
+        if let Some((expected_pid, _)) = &server
+            && welcome.daemon.pid != *expected_pid
+        {
+            return Err(ClientError::ServerIdentity(format!(
+                "welcome daemon pid {} does not match pipe server pid {expected_pid}",
+                welcome.daemon.pid
+            )));
+        }
 
         // Nothing follows `Welcome` until we speak, so the read buffer is
         // normally empty; carry it over anyway.
@@ -306,9 +418,17 @@ impl Client {
                 codec: options.codec,
                 subscription_queue: options.subscription_queue.max(1),
                 connector,
+                #[cfg(windows)]
+                server_process: server.map(|(_, handle)| handle),
             }),
             timeout: options.request_timeout,
         })
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn server_process(&self) -> Option<std::os::windows::io::BorrowedHandle<'_>> {
+        use std::os::windows::io::AsHandle;
+        self.core.server_process.as_ref().map(AsHandle::as_handle)
     }
 
     // -- connection facts -----------------------------------------------------

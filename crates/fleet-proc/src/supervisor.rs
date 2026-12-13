@@ -262,6 +262,13 @@ impl Supervisor {
         *self.inner.test_admission.lock() = Some(admission);
     }
 
+    /// The configured outer Windows Job Object handle, if any.
+    #[cfg(windows)]
+    #[must_use]
+    pub fn outer_job(&self) -> Option<&Arc<std::os::windows::io::OwnedHandle>> {
+        self.inner.outer_job.as_ref()
+    }
+
     /// Children spawned and not yet reaped.
     #[must_use]
     pub fn live_count(&self) -> usize {
