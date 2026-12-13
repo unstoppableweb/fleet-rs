@@ -243,7 +243,6 @@ pub(super) struct Live {
     pub(super) fleet_tools: bool,
     tx: mpsc::Sender<Command>,
     pub(super) handle: Arc<dyn HarnessSession>,
-    pub(super) mail_writer_failed: AtomicBool,
     /// Process identities served by this open and the current floor callbacks
     /// use when they arrive after the live actor is constructed.
     process_bindings: Arc<ProcessBindings>,
@@ -483,7 +482,6 @@ impl Live {
             fleet_tools: false,
             tx,
             handle,
-            mail_writer_failed: AtomicBool::new(false),
             process_bindings,
             phase: AtomicU8::new(Phase::Starting as u8),
             acp_close: Mutex::default(),

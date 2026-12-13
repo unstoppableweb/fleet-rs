@@ -1141,14 +1141,6 @@ pub(crate) enum Away {
     Reopening(ReopenId),
 }
 
-#[derive(Default)]
-pub(super) struct MailReadiness {
-    pub(super) sequence: u64,
-    pub(super) ended: Option<TurnId>,
-    pub(super) blocked: bool,
-    pub(super) rechecked: bool,
-}
-
 /// Everything under the broker's mutex.
 #[derive(Default)]
 pub(crate) struct State {
@@ -1165,8 +1157,6 @@ pub(crate) struct State {
     pub(super) startup_wakes: Option<HashSet<SessionId>>,
     pub(super) fresh_scans: BTreeMap<SessionId, super::settle::FreshScan>,
     pub(crate) mail: HashMap<SessionId, VecDeque<Mail>>,
-    pub(super) mail_in_flight: HashSet<SessionId>,
-    pub(super) mail_readiness: HashMap<SessionId, MailReadiness>,
     /// Parents that cannot take a notice now (see [`Away`]).
     pub(crate) away: HashMap<SessionId, Away>,
     /// The last [`Life`] handed out.

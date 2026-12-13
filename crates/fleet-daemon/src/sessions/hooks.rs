@@ -60,7 +60,6 @@ pub enum TurnEndSource {
     Provider,
     AdapterLocal,
     DefinitelyUnsent,
-    MailUnsent,
 }
 
 /// A turn that ended.
@@ -118,31 +117,7 @@ pub struct SessionEnd {
 
 /// Input held back for a session, claimed by [`SessionHooks::prepare_turn`]
 /// until the turn it was prepended to is known to have started or not.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum TurnDelivery {
-    NotAttempted,
-    Sent(fleet_core::TurnId),
-    WriterRefused,
-    Deferred(MailDeferral),
-    Refused,
-    Ambiguous,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum MailDeferral {
-    Busy,
-    Capacity,
-    Opening,
-}
-
-pub(super) type MailReceipt = Arc<parking_lot::Mutex<TurnDelivery>>;
-
 pub trait TurnClaim: Send {
-    fn mail_delivery(&mut self, _delivery: TurnDelivery) {}
-    fn has_mail(&self) -> bool {
-        false
-    }
-
     /// The exact slot owned by a broker wake, if this claim supplies it.
     fn reservation(&self) -> Option<crate::broker::ResumeAttempt> {
         None
@@ -206,17 +181,21 @@ impl PendingTurnClaim {
             fleet_store::broker_delivery::InputOwner,
             fleet_store::broker_delivery::InputConditions,
         )>,
-    ) -> crate::error::ServiceResult<(Box<dyn TurnClaim>, bool)> {
+    ) -> crate::error::ServiceResult<Option<Box<dyn TurnClaim>>> {
         let claim = self.state.claim.lock().take();
         let Some(mut claim) = claim else {
             return Err(crate::error::ServiceError::conflict(
                 "turn input no longer belongs to this attempt",
             ));
         };
-        let committed = claim
+        if claim
             .accept_before_dispatch(turn, input, &self.cancel, attempt, deadline, owner)
-            .await?;
-        Ok((claim, committed))
+            .await?
+        {
+            Ok(None)
+        } else {
+            Ok(Some(claim))
+        }
     }
 
     pub(super) fn reservation(&self) -> Option<crate::broker::ResumeAttempt> {

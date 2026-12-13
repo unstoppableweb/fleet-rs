@@ -562,13 +562,15 @@ async fn bridge_sdk(
     ingress: Option<&Mutex<SdkIngress>>,
 ) -> Result<SdkOutputDrained, Error> {
     while let Some(mut frame) = sdk_output.next().await {
-        let prompt = match &frame {
+        let (prompt, marked) = match &frame {
             TransportFrame::Single(RawJsonRpcMessage::Request(request))
                 if request.method.as_ref() == "session/prompt" =>
             {
-                Some(request.id.clone())
+                let marked = matches!(&request.params, Some(RawJsonRpcParams::Object(params))
+                    if params.get("_meta").is_some_and(|meta| meta["fleet"]["steer"] == true));
+                (Some(request.id.clone()), marked)
             }
-            _ => None,
+            _ => (None, false),
         };
         let cancel = Publications::take_cancel(&mut frame);
         #[cfg(test)]
@@ -606,6 +608,10 @@ async fn bridge_sdk(
             }) {
                 suppress_sdk_request(claims, ingress, id);
             }
+            continue;
+        }
+        if marked && let Some(id) = &prompt {
+            suppress_sdk_request(claims, ingress, id);
             continue;
         }
         if let Some((publications, id)) =

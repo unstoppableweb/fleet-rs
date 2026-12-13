@@ -942,7 +942,8 @@ async fn open_session_inner(
             let known_refusal = matches!(
                 e,
                 HarnessError::Launch { .. } | HarnessError::Unsupported(_) | HarnessError::Auth(_)
-            ) || refused_restore;
+            ) || refused_restore
+                || matches!(e, HarnessError::MissingStartFile(_));
             let unchanged_history = known_refusal
                 || matches!(
                     e,

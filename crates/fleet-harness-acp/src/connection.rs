@@ -146,6 +146,7 @@ pub struct AgentCaps {
     pub resume: bool,
     /// `session/close` is supported.
     pub close: bool,
+    pub(crate) steer: bool,
     /// `session/fork` is supported (unstable ACP).
     pub fork: bool,
     /// `session/list` is supported.
@@ -1192,6 +1193,11 @@ async fn initialize(
         load_session: caps.load_session,
         resume: caps.session_capabilities.resume.is_some(),
         close: caps.session_capabilities.close.is_some(),
+        steer: caps
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.get("fleet"))
+            .is_some_and(|fleet| fleet["steer"] == true),
         fork: caps.session_capabilities.fork.is_some(),
         list: caps.session_capabilities.list.is_some(),
         additional_directories: caps.session_capabilities.additional_directories.is_some(),

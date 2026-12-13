@@ -58,6 +58,14 @@ project   a repository fleet knows (it keeps its own bare mirror)
   `stopped`, `failed`. `parked` = agent process released, resumable by the next send.
   `stopped` = agent ended; `fleet session send` or `fleet session resume` brings it back
   (see "Lifecycle").
+  During session start or resume, Fleet can retry a Claude or Codex spawn once
+  if the program file is missing.
+  If the file is still missing after the retry, Codex returns an internal
+  error (`a file needed to start ... was missing`).
+  After its retry, Claude returns an internal error (`failed to launch ...`)
+  if the file is still missing.
+  If Codex cannot find the program before the first spawn, it returns a
+  retryable `unavailable` error without a retry.
 - The `fleet status` running count can be zero before an accepted turn starts.
   Use `fleet session send --wait` to wait for the turn that the send accepts.
 - **`idle+bg` (and `running+bg`)** in a STATE column: the agent has background work it
@@ -415,7 +423,7 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
 | Move, edit or cancel one | `fleet scheduled update <sch> --in 30m --text -`, `fleet scheduled cancel <sch>` |
 | Who is doing what | `fleet session list [--state running] [--worktree W]` |
 | Sessions interrupted by a shutdown, a crash or a usage limit | `fleet session interrupted [list] [--cause CAUSE]`, then `resume (<ses>... | --all)` or `dismiss (<ses>... | --all)` |
-| Read what happened | `fleet session transcript <ses> [--all]`, `fleet session attach <ses>` (a focused response, the agent's reply for Focus Mode, shows as an assistant line that starts with `**Focused Response**`) |
+| Read what happened | `fleet session transcript <ses> [--all]`, `fleet session attach <ses>` (a live viewer that does not end by itself; add `--until-settled` to exit when the session parks, stops or fails; a focused response, the agent's reply for Focus Mode, shows as an assistant line that starts with `**Focused Response**`) |
 | Answer a permission prompt | `fleet session approve <ses> <req>`, `fleet session deny <ses> <req>` |
 | Answer an agent's questions | `fleet session answer <ses> <req> --choice 1=2 --text 2="..."` |
 | Stop a running turn | `fleet session interrupt <ses>` |
@@ -470,23 +478,19 @@ stopped. `--if-state` takes a comma-separated list: `starting`, `idle`, `parked`
 operation; it does not make a starting or failed session sendable. An empty list
 is invalid. A pending accepted turn counts as running even before its first event.
 
-For a guarded Antigravity root, use `--if-state idle,parked` and omit `--steer`.
-Adding `running` requires `--steer`. The Antigravity model guard refuses live steering.
-
 Steering is opt-in. Plain send still refuses an active turn (`Conflict`, exit 1).
 `fleet session steer <ses> <text|-> [--attach PATH] [--json]` injects guidance into
-that turn and reports `status: "steered"` when accepted. Claude, Codex and
-ACP agents with steering support it. The Antigravity preset's model guard
-refuses it: send the message again when the turn ends.
-ACP agents without steering return `Unsupported` (exit 5).
-For Antigravity ACP, a raw `/compact` prompt or steer is refused with
+that turn and reports `status: "steered"` when accepted. Claude and Codex support steering.
+For Antigravity ACP, a raw `/compact` prompt is refused with
 `Unsupported` after earlier session, capability, attachment (when present),
 and compaction checks pass. A locally refused prompt sends nothing and does
 not apply a deferred permission-mode restart. The CLI returns exit 1 for this
 refusal. Earlier errors keep their existing exit codes, including exit 5 for
-unsupported steering.
-An ACP agent that steers by prompt sends another prompt within the same fleet turn. It accepts up to
-eight prompts per turn, including the original. Claude writes the message
+unsupported steering. A raw `/compact` steer to an Antigravity ACP session is refused the same way, before the steering check, so the CLI also returns exit 1.
+
+Fleet refuses live ACP steering even when the agent advertises support. Except for that raw `/compact` refusal, a direct steer returns `Unsupported` (exit 5).
+
+Claude writes the message
 into its running CLI input: it folds into the next tool boundary or
 becomes the next turn if no boundary remains. Acceptance does not mean the model
 has consumed it yet.
@@ -923,14 +927,8 @@ fleet session new --harness claude --worktree app/fix-x \
 `fleet session send <ses> "text"` starts a turn on an idle or parked session (parked
 resumes, and so does a **stopped** one that can resume: the prompt runs as its turn, with any
 delegate reports it missed in front, marked `[delegate update]`; one that cannot resume is
-refused with the reason). On a **running**
-session it normally fails with a Conflict, with a hint to use
-`fleet session steer <ses> -` or `fleet session send <ses> - --steer`.
-Claude, Codex and ACP agents with steering can steer (not the Antigravity
-preset: its model guard refuses a steer). For the others, interrupt or wait.
-
-If a provider-side timer keeps an Antigravity root's turn open, its queued peer messages wait until that turn ends.
-For checkpoints, use `fleet session schedule` and let the current turn end.
+refused with the reason).
+Claude and Codex support `fleet session steer <ses> -` and `fleet session send <ses> - --steer` during a running turn. Direct steering of a running ACP turn returns `Unsupported` (exit 5), even when the agent advertises steering, except that a raw `/compact` steer to an Antigravity ACP session is refused first and returns exit 1. Wait for the ACP turn to end or interrupt it, then send the message. Separately, the broker can queue eligible peer messages for delivery after the turn ends.
 
 Without `--wait`, a held send to a top-level Antigravity session prints an acceptance message, or `status: "held"` and the turn ID in JSON.
 Fleet sends a held message when its turn can start. If the turn cannot start,
@@ -1497,10 +1495,7 @@ fleet harnesses set claude --setting-sources default         # forget the choice
   For eligible Codex stream disconnects, transcript JSON shows `retryable: true` and wait output marks the failure retryable; Fleet does not resend the turn.
   Codex todo updates include the provider's explanation when present; they are not
   proposed plans.
-- `fleet session attach <ses> [--tail N]` prints the last N items (default 50, max 500)
-  and then follows live until you kill it. A usage limit's warning prints as
-  `[Warning] <message>`, and a window that resets prints `[Info] usage limit reset
-  (<window>)` on the same stream (`fleet session send --wait` shows these too).
+- `fleet session attach <ses> [--tail N]` prints the last N items (default 50, max 500) and then follows live until you kill it. It is a live viewer, not a wait: it does not end when the session parks. To wait for a session to settle, add `--until-settled`. The command then exits with code 0 when the session is Parked or Stopped, and with code 1 when it is Failed. It checks the first snapshot too, so a session that is already parked exits at once. With `--json` it prints the event that settled the session before it exits; a session that is already settled prints only the tail. If the subscription is lost, or events may have been missed, the command fails and says to attach again. A usage limit's warning prints as `[Warning] <message>`, and a window that resets prints `[Info] usage limit reset (<window>)` on the same stream (`fleet session send --wait` shows these too).
 - `fleet watch [--session S] [--project P] [--deltas]` streams daemon events; add
   `--json` for one JSON event per line. Deltas (token chunks) are off unless asked.
   Without `--session` it also prints catalog changes, whoever made them (another

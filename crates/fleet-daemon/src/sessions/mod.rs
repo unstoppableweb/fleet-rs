@@ -123,7 +123,6 @@ use actor::{CallError, Command, ReportSteerCmd, SteerCmd};
 pub(crate) use actor::{REPORT_STEER_BUDGET, ReportSteer, ReportSteerOutcome};
 use env::Env;
 pub(crate) use hooks::OwnedEnd;
-pub use hooks::{MailDeferral, TurnDelivery};
 pub use hooks::{
     OpenGrant, PreparedTurn, Reopen, ReopenId, SessionEnd, SessionHooks, SharedHooks, TurnClaim,
     TurnEnd, TurnEndSource, TurnFrom, TurnRider, UsageLimitHit,
@@ -855,51 +854,6 @@ impl SessionManager {
             .await
     }
 
-    pub(crate) async fn send_queued_mail(
-        &self,
-        ctx: &RequestCtx,
-        id: SessionId,
-        input: TurnInput,
-        provenance: Provenance,
-        guard: Option<crate::reach::SendGuard>,
-    ) -> TurnDelivery {
-        let receipt = hooks::MailReceipt::new(parking_lot::Mutex::new(TurnDelivery::NotAttempted));
-        let origin = OpenOrigin::from_turn(&ctx.caller, &provenance);
-        let sent = self
-            .env
-            .send_turn_inner(
-                id,
-                input,
-                provenance,
-                OpenRequest::new(&create::wait_of(ctx), &ctx.cancel, origin),
-                None,
-                ops::TurnPlan {
-                    guard,
-                    mail_receipt: Some(Arc::clone(&receipt)),
-                    ..ops::TurnPlan::default()
-                },
-            )
-            .await;
-        let verdict = *receipt.lock();
-        match (verdict, sent) {
-            (TurnDelivery::NotAttempted, Err(error)) if error.not_sent => {
-                use crate::error::UnsentCause;
-                use fleet_protocol::error::ErrorCode;
-                match (error.unsent_cause, error.code) {
-                    (Some(UnsentCause::Busy), _) => TurnDelivery::Deferred(MailDeferral::Busy),
-                    (Some(UnsentCause::OpeningInProgress), _) => {
-                        TurnDelivery::Deferred(MailDeferral::Opening)
-                    }
-                    (_, ErrorCode::ResourceExhausted) => {
-                        TurnDelivery::Deferred(MailDeferral::Capacity)
-                    }
-                    _ => TurnDelivery::Refused,
-                }
-            }
-            _ => verdict,
-        }
-    }
-
     #[expect(clippy::too_many_arguments, reason = "guard, fence and explicit flag")]
     pub(crate) async fn send_turn_with_dispatch_fence(
         &self,
@@ -1062,7 +1016,6 @@ impl SessionManager {
                     guard,
                     dispatch_fence: None,
                     usage_stop,
-                    mail_receipt: None,
                     riders: Vec::new(),
                     delivery: None,
                     restart_continuation: None,
@@ -2114,18 +2067,8 @@ impl SessionManager {
     pub(crate) fn accepts_idle_mail(&self, id: SessionId) -> bool {
         self.env.index.live(id).is_some_and(|live| {
             let row = live.row.lock();
-            !row.hidden
-                && row.state == SessionState::Idle
-                && live.phase() == index::Phase::Idle
-                && !live.mail_writer_failed.load(Ordering::Acquire)
+            !row.hidden && row.state == SessionState::Idle
         })
-    }
-
-    pub(crate) fn mail_writer_failed(&self, id: SessionId) -> bool {
-        self.env
-            .index
-            .live(id)
-            .is_some_and(|live| live.mail_writer_failed.load(Ordering::Acquire))
     }
 
     /// Whether any session holds `worktree`'s checkout: queued for

@@ -1135,7 +1135,6 @@ impl Env {
                     }
                 }
                 FirstTurn {
-                    mail_receipt: None,
                     initial_copies: initial_copies.clone(),
                     turn: TurnId::new(),
                     input,
