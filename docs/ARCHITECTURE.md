@@ -6667,19 +6667,33 @@ reason of `late`, `cancelled`, `full`, or `not_started` confirms that
 the peer refused the input. A missing or malformed receipt, a timeout,
 or EOF after possible dispatch leaves delivery unknown. Fleet skips
 replay when delivery is unknown.
-An accepted steer keeps its original input and sender record for a late
-acceptance, and its turn keeps the history checkpoint until the accepted input
-is stored. If the caller timed out before the acceptance, the checkpoint can
-stay held after a late acceptance.
+An accepted steer keeps its original input and sender record. The ACP actor
+buffers the accepted input item and its `InputSettled` event before it reports
+success, and flushes both together. A link loss after the acceptance does not
+discard the buffered output, but the flush can still fail if the daemon sink is
+gone, and the daemon can fail to store the input. The turn keeps its history
+checkpoint until the accepted input is stored. A definite refusal leaves a clean
+turn history intact. A receipt that arrives after the route has closed (after
+Park or Stop) releases its prompt key and publishes no input to the closed
+route; receipts already in the inbox can still be processed during the close.
+The daemon keeps the next send queued until the matching `InputSettled` arrives
+or the call budget ends. If the receipt times out, or the budget ends while the
+route stays live, the daemon marks the history failed, and a later
+`InputSettled` can store the input without clearing that failure.
 
 Only the original prompt's reply supplies the peer's turn outcome and
 usage. Fleet can end the turn on that reply while the steer reply is
 still pending. Fleet drains the steer request separately, and the actor
-settles steer receipts in the order it receives them. The next prompt or
-compaction waits for the matching reply, or for Fleet to confirm that the route
-has stopped. Stop does not wait for a pending steer reply, but it can still
-wait for the native close. After the cancel grace, an unanswered original
-prompt alone does not block the next send.
+settles steer receipts in the order it receives them, and each receipt
+releases its own prompt key. The proof drain stops at the matching event and
+leaves later events queued. The next prompt waits for the matching
+`InputSettled` until the call budget ends, or until Fleet confirms that the
+route has stopped. The daemon queues a compaction request during that hold and
+starts it when the hold clears and the session is idle. A daemon Stop can wait
+behind an active steer call. An ACP Stop can close with a steer reply pending.
+When the peer supports native close and Fleet can send it, Stop waits for the
+native close reply, up to the reply deadline. After the cancel grace, an
+unanswered original prompt alone does not block the next send.
 
 An accepted interrupt immediately revokes pending approvals and sends one
 `session/cancel`. After an accepted interrupt, the actor ends a steered turn as interrupted

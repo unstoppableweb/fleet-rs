@@ -571,28 +571,110 @@ async fn acp_steer_keeps_permission_order() {
 
 #[tokio::test(start_paused = true)]
 async fn acp_stop_confirms_native_close_with_pending_input() {
-    let (session, mut events, mut peer, ..) =
+    close_with_steer_receipt(CloseMode::Stop, None).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn acp_steer_receipt_settles_across_close() {
+    use CloseMode::{Park, Stop};
+    for (mode, first) in [(Stop, true), (Stop, false), (Park, false)] {
+        close_with_steer_receipt(mode, Some(first)).await;
+    }
+}
+
+async fn close_with_steer_receipt(mode: CloseMode, receipt_first: Option<bool>) {
+    use HarnessEvent::{Event, Exited, UnconfirmedExit};
+    let (session, mut events, mut peer, _, orig) =
         steer_fixture_in(STEER_CAP, false, true, PermissionMode::Ask).await;
     let mut steer = session.steer(TurnInput::text("guidance"));
-    let _ = futures::poll!(&mut steer);
-    peer.recv().await;
-    session.close(CloseMode::Stop).await.unwrap();
-    let mut confirmed = false;
-    while !session.shared.closed.load(Ordering::Acquire) {
-        tokio::select! {
-            Ok(Some(line)) = peer.input.next_line() => {
-                let frame: Value = serde_json::from_str(&line).unwrap();
-                if frame["method"] == "session/close" {
-                    peer.send(json!({"jsonrpc":"2.0","id":frame["id"],"result":{}})).await;
-                }
-            }
-            Some(event) = events.recv() => confirmed |= matches!(event, HarnessEvent::Exited { error: None }),
-            () = tokio::time::sleep(Duration::from_millis(1)) => {}
+    assert!(futures::poll!(&mut steer).is_pending());
+    let id = peer.recv().await["id"].clone();
+    let ack = json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn","_meta":{"fleet":{"steerAccepted":true}}}});
+    if let Some(first) = receipt_first {
+        peer.send(json!({"jsonrpc":"2.0","id":orig,"result":{"stopReason":"end_turn"}}))
+            .await;
+        for _ in 0..2 {
+            events.recv().await.unwrap();
+        }
+        let end = events.recv().await.unwrap();
+        assert!(matches!(end, Event(EventKind::TurnEnded { .. })));
+        if first {
+            peer.send(ack.clone()).await;
+            (&mut steer).await.unwrap();
+            let item = events.recv().await.unwrap();
+            assert!(matches!(item, Event(EventKind::ItemUpserted { .. })));
         }
     }
-    confirmed |= std::iter::from_fn(|| events.try_recv())
-        .any(|event| matches!(event, HarnessEvent::Exited { error: None }));
-    assert!(confirmed, "native close did not publish exit");
+    session.close(mode).await.unwrap();
+    let mut close = Value::Null;
+    if mode == CloseMode::Stop {
+        while close["method"] != "session/close" {
+            close = peer.recv().await;
+        }
+    } else {
+        assert!(matches!(events.recv().await, Some(UnconfirmedExit { .. })));
+    }
+    if receipt_first == Some(false) {
+        peer.send(ack).await;
+        tokio::time::sleep(STALL / 10).await;
+        let pending = session.shared.conn.prompts.pending("synthetic-session");
+        assert!(!pending, "receipt left the prompt key pending");
+    }
+    if mode == CloseMode::Park {
+        assert!(events.try_recv().is_none(), "late receipt emitted an event");
+        return;
+    }
+    peer.send(json!({"jsonrpc":"2.0","id":close["id"],"result":{}}))
+        .await;
+    while let Some(event) = events.recv().await {
+        if matches!(event, Exited { error: None }) {
+            return;
+        }
+        assert_ne!(receipt_first, Some(false), "late receipt emitted {event:?}");
+    }
+    panic!("native close did not publish exit");
+}
+
+#[tokio::test(start_paused = true)]
+async fn acp_steer_stores_input_after_link_loss() {
+    use HarnessEvent::{Event, Exited, InputSettled, UnconfirmedExit};
+
+    let (session, mut events, mut peer, ..) = steer_fixture(STEER_CAP, false).await;
+    for _ in 0..2 {
+        events.recv().await.unwrap();
+    }
+    let echo = ItemId::new();
+    let mut input = TurnInput::text("guidance");
+    input.meta.set_echo(echo);
+    let mut steer = session.steer(input);
+    assert!(futures::poll!(&mut steer).is_pending());
+    let id = peer.recv().await["id"].clone();
+    let sink = &session.shared.sink;
+    let native = session.shared.native_ref();
+    while sink.try_send(HarnessEvent::NativeRef(native.clone())) {}
+    peer.send(json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn","_meta":{"fleet":{"steerAccepted":true}}}})).await;
+    steer.await.unwrap();
+    session.shared.conn.lose_in_memory(Lost::Shutdown);
+    let proof = async {
+        session.tx.closed().await;
+        let mut published = false;
+        let mut settled = Vec::new();
+        while let Some(event) = events.recv().await {
+            match event {
+                Event(EventKind::ItemUpserted { item }) => published |= item.id == echo,
+                InputSettled { echo, item } => settled.push((echo, item)),
+                Exited { .. } | UnconfirmedExit { .. } => break,
+                _ => {}
+            }
+        }
+        (published, settled)
+    };
+    let received = tokio::time::timeout(STALL * 2, proof).await.ok();
+    let expected = Some((true, vec![(echo, Some(echo))]));
+    assert_eq!(
+        received, expected,
+        "accepted input was not published after link loss"
+    );
 }
 
 #[tokio::test(start_paused = true)]

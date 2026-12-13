@@ -192,7 +192,7 @@ pub(crate) enum Cmd {
         reply: oneshot::Sender<Result<(), HarnessError>>,
     },
     SteerReceipt {
-        key: PromptKey,
+        settlement: PromptSettlement,
         turn: TurnId,
         content: (Option<ItemId>, Vec<ContentBlock>),
         outcome: Result<(), HarnessError>,
@@ -5416,13 +5416,11 @@ impl AcpSession {
             if turns.busy() {
                 return Err(HarnessError::Busy);
             }
-            if shared.guard.as_ref().is_some_and(|guard| {
-                if shared.caps.steer {
-                    guard.pending_steer(&shared.acp_id.0)
-                } else {
-                    guard.pending_previous_steer(&shared.acp_id.0)
-                }
-            }) {
+            if shared
+                .guard
+                .as_ref()
+                .is_some_and(|guard| guard.pending_steer(&shared.acp_id.0, shared.caps.steer))
+            {
                 return Err(HarnessError::Busy);
             }
             // Serialize the snapshot and prompt enqueue with setting requests.
@@ -5556,6 +5554,7 @@ impl AcpSession {
             let id = prepared.raw_id().clone();
             let published = shared.prompt_ack(Some(key));
             let router = Arc::clone(&shared.conn.router);
+            let process = Arc::clone(&shared.conn.prompts);
             let session = Arc::clone(&shared.acp_id.0);
             if prepared
                 .on_receiving_result(move |result| async move {
@@ -5568,7 +5567,11 @@ impl AcpSession {
                                 .route_prompt_done(
                                     &session,
                                     Inbound::Cmd(Cmd::SteerReceipt {
-                                        key,
+                                        settlement: PromptSettlement {
+                                            process,
+                                            session: Arc::clone(&session),
+                                            key,
+                                        },
                                         turn,
                                         content: (input.meta.echo(), input.content),
                                         outcome,
@@ -7029,40 +7032,40 @@ impl Actor {
                 self.then_flush().await
             }
             Cmd::SteerReceipt {
-                key,
+                settlement,
                 turn,
                 content,
                 outcome,
                 reply,
             } => {
-                if key.route != self.shared.route_token.load(Ordering::Acquire) {
+                if settlement.key.route != self.shared.route_token.load(Ordering::Acquire) {
                     return Flow::Continue;
                 }
-                self.shared.conn.prompts.settled(&self.shared.acp_id.0, key);
+                drop(settlement);
                 let accepted = outcome.is_ok();
                 let refused = matches!(outcome, Err(HarnessError::Unavailable(_)));
-                let _ = reply.send(outcome);
                 let echo = content.0;
-                let flow = if accepted {
+                if accepted {
                     self.record_prompt(turn, content);
-                    self.then_flush().await
-                } else {
-                    Flow::Continue
-                };
+                }
                 if let Some(echo) = echo
                     && (accepted || refused)
-                    && self
-                        .sink
-                        .send(HarnessEvent::InputSettled {
-                            echo,
-                            item: accepted.then_some(echo),
-                        })
-                        .await
-                        .is_err()
                 {
-                    return Flow::SinkGone;
+                    self.out.raw.push(HarnessEvent::InputSettled {
+                        echo,
+                        item: accepted.then_some(echo),
+                    });
                 }
-                flow
+                let _ = reply.send(outcome);
+                #[cfg(feature = "test-support")]
+                if accepted {
+                    let gate = self.shared.agent.steer_input_gate.lock().take();
+                    if let Some((entered, release)) = gate {
+                        let _ = entered.send(());
+                        let _ = tokio::time::timeout(Duration::from_secs(2), release).await;
+                    }
+                }
+                self.then_flush().await
             }
             Cmd::Compact {
                 check,

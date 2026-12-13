@@ -1431,7 +1431,6 @@ pub(super) struct Actor {
     compaction_exit_received: bool,
     history_items_lost: bool,
     native_write_inflight: bool,
-    steer_history: Option<(ItemId, TurnId)>,
     buffered_history: Option<super::source_use::SourceHold>,
     buffered_history_checkpoint: bool,
     installed_reservation: Option<Box<broker_delivery::InputOwner>>,
@@ -1736,7 +1735,6 @@ impl Actor {
             compaction_exit_received: false,
             history_items_lost: false,
             native_write_inflight: false,
-            steer_history: None,
             buffered_history: None,
             buffered_history_checkpoint: false,
             handoff_run: None,
@@ -1862,7 +1860,7 @@ impl Actor {
                     None => self.route_notices = None,
                 },
                 event = self.stream.recv() => match event {
-                    Some(event) => self.on_events(event).await,
+                    Some(event) => self.on_events(event, &mut None).await,
                     None => Box::pin(self.on_exited(Some("event stream closed".into()), false)).await,
                 },
                 () = sleep_until_opt(self.model_choice_retry.as_ref().map(|retry| retry.at)) => {
@@ -3473,7 +3471,7 @@ impl Actor {
         // Checked before it is queued too, so a caller learns now, not from a
         // skipped compaction later; checked again when it starts.
         self.check_compact_pending(compact.confirm)?;
-        if self.is_busy() {
+        if self.is_busy() || self.native_write_inflight {
             self.compact_instructions(compact.instructions.clone())
                 .await?;
             self.queued_compact = Some(compact);
@@ -3606,6 +3604,7 @@ impl Actor {
     /// A queued compaction may start: the session is idle and not closing.
     fn compact_due(&self) -> bool {
         self.queued_compact.is_some()
+            && !self.native_write_inflight
             && self.closing.is_none()
             && !self.is_busy()
             && self.state == SessionState::Idle
@@ -4084,11 +4083,7 @@ impl Actor {
     }
 
     async fn settle_history(&mut self, turn: TurnId) {
-        if self.native_write_inflight
-            || self
-                .steer_history
-                .is_some_and(|(_, pending)| pending == turn)
-        {
+        if self.native_write_inflight {
             return;
         }
         if self.history_quiet == Some(turn)
@@ -5978,45 +5973,56 @@ impl Actor {
                 self.expect_echo(turn, &mut input, provenance, EchoKind::Steer);
             }
             let was_inflight = std::mem::replace(&mut self.native_write_inflight, true);
+            let now = Instant::now();
+            let mut proof = acp.then_some(echo);
+            let call = async move { handle.steer_checked(input, epoch).await };
             let steered = self
-                .drive(
-                    async move { handle.steer_checked(input, epoch).await },
-                    CALL_TIMEOUT,
-                )
+                .drive_until(call, Some(now + CALL_TIMEOUT), &mut proof)
                 .await;
+            if acp && steered.is_ok() {
+                let deadline = now + HANDLE_CALL_BUDGET;
+                while proof.is_some() && !self.finished && Instant::now() < deadline {
+                    let Ok(Some(event)) =
+                        tokio::time::timeout_at(deadline, self.stream.recv()).await
+                    else {
+                        break;
+                    };
+                    self.on_events(event, &mut proof).await;
+                }
+                if proof.is_some() {
+                    self.fail_history_write_for(turn).await;
+                } else if !self.finished {
+                    self.flush_items().await;
+                }
+            }
             self.native_write_inflight = was_inflight;
-            if steered.is_err()
-                && !(acp
-                    && matches!(
-                        steered,
-                        Err(HarnessError::Timeout(_) | HarnessError::Protocol(_))
-                    ))
-            {
+            let refused = matches!(
+                steered,
+                Err(HarnessError::Busy
+                    | HarnessError::Unsupported(_)
+                    | HarnessError::NotDispatched(_)
+                    | HarnessError::Auth(_)
+                    | HarnessError::Unavailable(_)
+                    | HarnessError::LaunchCancelled)
+            );
+            let unknown = acp
+                && matches!(
+                    steered,
+                    Err(HarnessError::Timeout(_) | HarnessError::Protocol(_))
+                );
+            if steered.is_err() && !unknown {
                 self.forget_echo(echo);
             }
-            let preserve_history = acp && steered.is_ok();
-            if preserve_history
-                && self.requires_history_checkpoint
-                && let Some(owed) = self
-                    .echoes_owed
-                    .iter()
-                    .find(|owed| owed.record.echo == echo)
+            let ended = turn.filter(|turn| !self.has_turn(*turn));
+            if !matches!(steered, Err(HarnessError::AuthorityChanged))
+                && (steered.is_err() && !(acp && refused) || !acp && ended.is_some())
             {
-                self.steer_history = Some((echo, owed.record.turn));
-            }
-            if steered
-                .as_ref()
-                .is_err_and(|error| !matches!(error, HarnessError::AuthorityChanged))
-            {
+                if ended.is_some() {
+                    self.history_quiet = None;
+                }
                 self.fail_history();
             }
-            if let Some(turn) = turn
-                && !self.has_turn(turn)
-            {
-                if !preserve_history && !matches!(steered, Err(HarnessError::AuthorityChanged)) {
-                    self.history_quiet = None;
-                    self.fail_history();
-                }
+            if let Some(turn) = ended {
                 self.settle_history(turn).await;
             }
             match steered {
@@ -6027,16 +6033,7 @@ impl Actor {
                 Err(HarnessError::AuthorityChanged) => {
                     return Err(authority_unsettled().not_sent().into());
                 }
-                Err(
-                    error @ (HarnessError::Busy
-                    | HarnessError::Unsupported(_)
-                    | HarnessError::NotDispatched(_)
-                    | HarnessError::Auth(_)
-                    | HarnessError::Unavailable(_)
-                    | HarnessError::LaunchCancelled),
-                ) => {
-                    return Err(ServiceError::from(error).not_sent().into());
-                }
+                Err(error) if refused => return Err(ServiceError::from(error).not_sent().into()),
                 Err(error) => return Err(error.into()),
             }
         }
@@ -7393,7 +7390,7 @@ impl Actor {
         while self.is_busy() && !self.finished {
             tokio::select! {
                 event = self.stream.recv() => match event {
-                    Some(event) => self.on_events(event).await,
+                    Some(event) => self.on_events(event, &mut None).await,
                     None => break,
                 },
                 () = tokio::time::sleep_until(give_up) => {
@@ -7413,7 +7410,8 @@ impl Actor {
         fut: impl Future<Output = Result<T, HarnessError>>,
         limit: Duration,
     ) -> Result<T, HarnessError> {
-        self.drive_until(fut, Some(Instant::now() + limit)).await
+        self.drive_until(fut, Some(Instant::now() + limit), &mut None)
+            .await
     }
 
     async fn drive_approval<T>(
@@ -7437,7 +7435,7 @@ impl Actor {
             .or_else(|| self.pending_turn.as_ref().map(|(turn, _)| *turn));
         let _history = self.env.source_uses.invalidate(self.id).await;
         let was_inflight = std::mem::replace(&mut self.native_write_inflight, true);
-        let result = self.drive_until(fut, deadline).await;
+        let result = self.drive_until(fut, deadline, &mut None).await;
         self.native_write_inflight = was_inflight;
         if matches!(
             &result,
@@ -7458,6 +7456,7 @@ impl Actor {
         &mut self,
         fut: impl Future<Output = Result<T, HarnessError>>,
         deadline: Option<Instant>,
+        proof: &mut Option<ItemId>,
     ) -> Result<T, HarnessError> {
         let mut fut = std::pin::pin!(fut);
         let mut timeout = std::pin::pin!(sleep_until_opt(deadline));
@@ -7472,7 +7471,7 @@ impl Actor {
                     return Err(HarnessError::Timeout("harness did not answer in time"));
                 }
                 Some(event) = self.stream.recv(), if !self.finished => {
-                    self.on_events(event).await;
+                    self.on_events(event, proof).await;
                 }
                 () = sleep_until_opt(self.pending.deadline()) => self.flush_items_timed().await,
             }
@@ -7530,8 +7529,13 @@ impl Actor {
         ))
     }
 
-    /// Handles `first` plus whatever else is already queued (one batch).
-    async fn on_events(&mut self, first: HarnessEvent) {
+    /// Handles one event while a steer waits for proof, otherwise a batch.
+    async fn on_events(&mut self, first: HarnessEvent, proof: &mut Option<ItemId>) {
+        let waiting_for_proof = proof.is_some();
+        if matches!(&first, HarnessEvent::InputSettled { echo, item: Some(_) } if *proof == Some(*echo))
+        {
+            *proof = None;
+        }
         if let HarnessEvent::ToolApprovalDisplay(item) = first {
             self.on_tool_approval_display(item);
             return;
@@ -7543,6 +7547,9 @@ impl Actor {
             return;
         }
         self.stamp_activity();
+        if waiting_for_proof {
+            return;
+        }
         let mut more = Vec::new();
         if self.stream.drain_into(&mut more, EVENT_BATCH - 1) == 0 {
             return;
@@ -7691,15 +7698,6 @@ impl Actor {
                         || (id != echo && self.focus_originals.contains(id))
                     {
                         Box::pin(self.correct_item(id, late_echo)).await;
-                    }
-                }
-                if let Some((expected, turn)) = self.steer_history
-                    && expected == echo
-                {
-                    self.steer_history = None;
-                    if !self.has_turn(turn) {
-                        self.flush_items().await;
-                        self.settle_history(turn).await;
                     }
                 }
             }
@@ -11399,13 +11397,7 @@ impl Actor {
             ]);
         }
         let ended = match &lead {
-            Some(EventKind::TurnEnded { turn, .. })
-                if idle
-                    && !self.native_write_inflight
-                    && self
-                        .steer_history
-                        .is_none_or(|(_, pending)| pending != *turn) =>
-            {
+            Some(EventKind::TurnEnded { turn, .. }) if idle && !self.native_write_inflight => {
                 Some(*turn)
             }
             _ => None,

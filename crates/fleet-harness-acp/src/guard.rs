@@ -165,15 +165,10 @@ impl PromptGuard {
         self.current.pending(session) || self.pending_previous(session)
     }
 
-    pub(crate) fn pending_steer(&self, session: &str) -> bool {
+    pub(crate) fn pending_steer(&self, session: &str, include_current: bool) -> bool {
         std::iter::once(&self.current)
+            .filter(|_| include_current)
             .chain(&self.previous)
-            .any(|process| Self::has_steer(process, session))
-    }
-
-    pub(crate) fn pending_previous_steer(&self, session: &str) -> bool {
-        self.previous
-            .iter()
             .any(|process| Self::has_steer(process, session))
     }
 
