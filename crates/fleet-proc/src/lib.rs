@@ -15,11 +15,16 @@
 //!   ([`Child::stderr_tail`]); a child can never block on a full pipe.
 //! - [`OrphanRegistry`] records `{pid, pgid, start_time}` of live children in
 //!   a file so a restarted daemon can [`sweep`](OrphanRegistry::sweep) groups a
-//!   crashed predecessor left behind, with pid-reuse protection. Groups whose
-//!   leader is already gone are found by enumerating their members.
+//!   crashed predecessor left behind, with pid-reuse protection. Unix
+//!   enumerates group members; Windows fails closed on crash-left records.
 //!
-//! Unix (Linux, macOS) is fully supported. Other targets compile with stubs
-//! that return [`ProcError::Unsupported`] for group signalling.
+//! Unix (Linux, macOS) and Windows are supported. On Windows, each child is
+//! spawned suspended via `CreateProcessW` with `CREATE_NO_WINDOW` and assigned
+//! to an anonymous non-inheritable Job Object (`KILL_ON_JOB_CLOSE`) before
+//! resume. Fleet registers for exit notification with
+//! `RegisterWaitForSingleObject`. Other targets
+//! compile with stubs that return [`ProcError::Unsupported`] for group
+//! signalling.
 //!
 //! # Reaping cost
 //!
@@ -28,7 +33,7 @@
 //! *all* outstanding children, which is O(children) per child exit, so
 //! macOS uses a dedicated kqueue `EVFILT_PROC | NOTE_EXIT` reaper instead
 //! (see [`ReaperKind`] and `docs/perf/scale.md` for the numbers).
-//! `FLEET_PROC_REAPER=tokio` forces tokio everywhere.
+//! `FLEET_PROC_REAPER=tokio` forces tokio on Unix (ignored on Windows).
 //!
 //! This crate is a generic leaf: it knows nothing about agents or sessions.
 //!
@@ -50,6 +55,13 @@
         reason = "macOS process inspection and kqueue reaping require OS calls"
     )
 )]
+#![cfg_attr(
+    windows,
+    expect(
+        unsafe_code,
+        reason = "Windows process supervision and inspection require OS FFI calls"
+    )
+)]
 
 mod capture;
 mod child;
@@ -64,6 +76,8 @@ mod ring;
 mod spec;
 mod supervisor;
 mod sys;
+#[cfg(windows)]
+mod win_job;
 
 pub use child::{Child, ShutdownLadder, ShutdownOutcome, ShutdownStage};
 
@@ -81,9 +95,11 @@ pub fn claim_sigchld() -> std::io::Result<()> {
 }
 pub use error::{ProcError, Result};
 pub use exit::ExitKind;
+#[cfg(windows)]
+pub use identity::ProcessSnapshot;
 pub use identity::{
-    StartTime, parent_pid, process_exists, process_is_zombie, process_start_time, session_id,
-    start_time_unix_secs,
+    StartTime, parent_pid, parent_pid_async, process_exists, process_is_zombie, process_start_time,
+    session_id, start_time_unix_secs,
 };
 pub use orphan::{Incomplete, OrphanRecord, OrphanRegistry, RunningProcess, SweepReport};
 pub use reaper::ReaperKind;
@@ -97,3 +113,5 @@ pub use supervisor::{
 
 #[cfg(all(test, unix))]
 mod tests;
+#[cfg(all(test, windows))]
+mod win_tests;
