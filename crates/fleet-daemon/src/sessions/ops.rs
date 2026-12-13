@@ -546,8 +546,7 @@ impl Env {
                         Err(CallError::Rejected(error)) if plan.scheduled => {
                             Some(classify_scheduled_send(DeliveryEvidence::Error(error)))
                         }
-                        Err(CallError::Reopen)
-                        | Ok(StartTurnOutcome::Handoff(_) | StartTurnOutcome::InstallPark) => {
+                        Err(CallError::Reopen) | Ok(StartTurnOutcome::Handoff(_)) => {
                             Some(classify_scheduled_send(DeliveryEvidence::Reopen))
                         }
                         _ => None,
@@ -586,10 +585,9 @@ impl Env {
                         // The harness cannot take the new plugin selection in
                         // place: park it, then the retry resumes it with the
                         // selection in its spec (restart + resume).
-                        reopen @ (Err(CallError::Reopen)
-                        | Ok(
-                            StartTurnOutcome::Handoff(_) | StartTurnOutcome::InstallPark,
-                        )) if restart == Some(DeliveryOutcome::Restartable) => {
+                        reopen @ (Err(CallError::Reopen) | Ok(StartTurnOutcome::Handoff(_)))
+                            if restart == Some(DeliveryOutcome::Restartable) =>
+                        {
                             if matches!(reopen, Ok(StartTurnOutcome::Handoff(_)))
                                 && options.is_some_and(|o| o.if_state.is_some())
                             {
@@ -600,10 +598,9 @@ impl Env {
                             // parks the old harness also with background work
                             // or no resume; any other reopen (a plugin or
                             // settings restart) parks only an idle one.
-                            #[cfg(feature = "test-support")]
-                            self.handoff_park_pause.pause(id).await;
-                            let install = matches!(reopen, Ok(StartTurnOutcome::InstallPark));
                             let parked = if let Ok(StartTurnOutcome::Handoff(pending)) = reopen {
+                                #[cfg(feature = "test-support")]
+                                self.handoff_park_pause.pause(id).await;
                                 // The send's checks again, in the actor's
                                 // order at the park itself: the sender's
                                 // reach, the same pending handoff, its
@@ -633,7 +630,7 @@ impl Env {
                                 self.close_session(
                                     id,
                                     CloseMode::Park,
-                                    ClosePolicy::RequestPark(request.origin, install),
+                                    ClosePolicy::RequestPark(request.origin),
                                     false,
                                     None,
                                     None,
@@ -651,8 +648,7 @@ impl Env {
                                 Err(e) => return Err(e.not_sent()),
                             }
                         }
-                        Err(CallError::Reopen)
-                        | Ok(StartTurnOutcome::Handoff(_) | StartTurnOutcome::InstallPark) => {
+                        Err(CallError::Reopen) | Ok(StartTurnOutcome::Handoff(_)) => {
                             return Err(CallError::Reopen.into_service(id).not_sent());
                         }
                     }
@@ -1247,7 +1243,7 @@ impl Env {
             .close_session(
                 id,
                 CloseMode::Park,
-                ClosePolicy::RequestPark(request.origin, false),
+                ClosePolicy::RequestPark(request.origin),
                 false,
                 None,
                 None,

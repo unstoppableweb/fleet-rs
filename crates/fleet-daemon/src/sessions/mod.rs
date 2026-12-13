@@ -1108,8 +1108,8 @@ impl SessionManager {
             .store(n, std::sync::atomic::Ordering::SeqCst);
     }
 
-    /// Pauses a send between the actor's `Reopen` (a handoff, a plugin, settings
-    /// or install restart) and the park.
+    /// Pauses a send that applies a handoff between the actor's `Reopen` and
+    /// the park of the old harness.
     #[cfg(feature = "test-support")]
     pub fn handoff_park_pause(&self) -> &env::TestPause {
         &self.env.handoff_park_pause
@@ -1575,7 +1575,7 @@ impl SessionManager {
                     .close_session(
                         id,
                         mode,
-                        actor::ClosePolicy::RequestPark(ctx.caller.open_origin(), false),
+                        actor::ClosePolicy::RequestPark(ctx.caller.open_origin()),
                         false,
                         None,
                         admission,

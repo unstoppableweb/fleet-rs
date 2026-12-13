@@ -125,8 +125,7 @@ use super::pending::{PendingItems, stretched};
 use super::tabs::RowPatch;
 use super::usage::UsageWatch;
 
-const INSTALL_STALE: &str = "The program of this session changed, and Fleet cannot park the session now. It keeps the earlier install, and Fleet tries again at a later turn.";
-const INSTALL_PARKED: &str = "The program of this session changed. Fleet parks the session and resumes it on the current install before it sends the message.";
+const INSTALL_STALE: &str = "This session still uses the previous Codex install. Restart or resume the session to use the current install.";
 pub(super) const MODEL_CHOICE_REQUIRED: &str =
     "Choose a model or reasoning effort again before sending a prompt.";
 use super::{EndedTurn, IngestProvider, IngestStatus, TurnSignalTap, clip_model};
@@ -259,8 +258,7 @@ pub(super) enum ClosePolicy {
     /// Only an idle, parkable, resumable session may be parked (eviction,
     /// idle parking, `park`).
     IdleOnly,
-    /// A park request; `true` when a send parks for a changed install.
-    RequestPark(OpenOrigin, bool),
+    RequestPark(OpenOrigin),
     /// Idle timeout: the same validation, counted before Parked is announced.
     IdleTimeout,
     /// Park the old harness of a harness handoff: an idle session only, but
@@ -319,8 +317,6 @@ pub(super) enum StartTurnOutcome {
     Held(TurnId),
     Handoff(ItemId),
     RetryAfterUnsentEnd(ServiceError),
-    /// Nothing was sent: park this idle session for its changed install.
-    InstallPark,
 }
 
 /// Adds a later interruption observation without losing the first time the
@@ -1558,11 +1554,8 @@ pub(super) struct Actor {
     /// (fleet set it again, or the harness withdrew it mid-connection): the
     /// agent is restarted before its next turn when nothing blocks that.
     full_access_restart: bool,
-    /// The install changed and the session could not park; said once.
+    /// The harness install changed under this process; said once.
     install_warned: bool,
-    /// The Close command being handled is a send's install park: set for
-    /// that one close and cleared when it returns.
-    install_close: bool,
     /// The harness's own withdrawal (`HarnessEvent::AutomaticWithdrawn`, or
     /// `automatic_withdrawal`) was handled; it is handled once.
     harness_withdrawal_seen: bool,
@@ -1775,7 +1768,6 @@ impl Actor {
             automatic_withdrawn: !full_access_allowed,
             full_access_restart: false,
             install_warned: false,
-            install_close: false,
             harness_withdrawal_seen: false,
             approval_mode: None,
             interrupted_turn: None,
@@ -2659,7 +2651,7 @@ impl Actor {
                 tree_stop,
                 guard,
             } => {
-                let (policy, install) = if let ClosePolicy::RequestPark(origin, install) = policy {
+                let policy = if let ClosePolicy::RequestPark(origin) = policy {
                     if let Err(error) = self
                         .env
                         .check_harness_launch(&self.live.row.lock().harness, origin)
@@ -2667,9 +2659,9 @@ impl Actor {
                         let _ = reply.send(Err(error.into()));
                         return;
                     }
-                    (ClosePolicy::IdleOnly, install)
+                    ClosePolicy::IdleOnly
                 } else {
-                    (policy, false)
+                    policy
                 };
                 if ancestor {
                     self.closing_ancestor = true;
@@ -2678,10 +2670,8 @@ impl Actor {
                         "an ancestor session was stopped",
                     );
                 }
-                self.install_close = install;
                 self.close(mode, policy, reply, tree_stop.as_deref(), guard.as_ref())
                     .await;
-                self.install_close = false;
                 if ancestor && !self.finished && self.closing.is_none() {
                     self.closing_ancestor = false;
                 }
@@ -3325,15 +3315,26 @@ impl Actor {
                 return Err(error.into());
             }
         }
-        // Only an ordinary person send renews a changed install.
+        // A person's plain send warns once that the install changed under the
+        // process; the session renews only when it is restarted or resumed.
         if hands_off
             && !handoff_pending
             && !steering
             && !continuation
+            && !self.install_warned
             && matches!(provenance, Provenance::Human)
-            && self.install_park_wanted().await
+            && self.live.handle.install_changed().await
         {
-            return Ok(StartTurnOutcome::InstallPark);
+            self.install_warned = true;
+            self.emitter.emit(EventKind::Notice {
+                notice: Notice {
+                    severity: Severity::Warning,
+                    code: "harness_install_stale".into(),
+                    message: INSTALL_STALE.into(),
+                    limit: None,
+                    compaction: None,
+                },
+            });
         }
         // The old harness is live, so this is no interrupted apply: a park
         // that failed after marking `applying` leaves no mark behind.
@@ -5087,34 +5088,6 @@ impl Actor {
                 Ok(())
             }
         }
-    }
-
-    /// Whether this idle session must park before the send, so that its
-    /// resume starts the changed install. A session that cannot park keeps
-    /// its process, says so once, and tries again at a later send.
-    async fn install_park_wanted(&mut self) -> bool {
-        if !self.live.handle.install_changed().await {
-            return false;
-        }
-        if self.can_restart_for_plugins() {
-            return true;
-        }
-        if !std::mem::replace(&mut self.install_warned, true) {
-            self.emit_install_notice(Severity::Warning, "harness_install_stale", INSTALL_STALE);
-        }
-        false
-    }
-
-    fn emit_install_notice(&mut self, severity: Severity, code: &str, message: &str) {
-        self.emitter.emit(EventKind::Notice {
-            notice: Notice {
-                severity,
-                code: code.into(),
-                message: message.into(),
-                limit: None,
-                compaction: None,
-            },
-        });
     }
 
     fn can_restart_for_plugins(&self) -> bool {
@@ -7167,17 +7140,6 @@ impl Actor {
         if reach.is_some_and(|at| !self.env.deps.credentials.authority_settled(at)) {
             let _ = reply.send(Err(crate::credentials::authority_unsettled().into()));
             return;
-        }
-        if self.install_close {
-            // The awaited checks above can let in a turn, a request or a delegate.
-            let drained = self.apply_queued_events().await;
-            if drained.is_err() || self.is_busy() || !self.can_restart_for_plugins() {
-                let busy =
-                    ServiceError::conflict("the session became busy before its install park");
-                let _ = reply.send(Err(busy.into()));
-                return;
-            }
-            self.emit_install_notice(Severity::Info, "harness_install_parked", INSTALL_PARKED);
         }
         self.close_started = Some(started);
         self.closing = Some(Closing {

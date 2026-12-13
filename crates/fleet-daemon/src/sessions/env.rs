@@ -257,7 +257,7 @@ pub(super) struct Env {
     /// How many handoff commits (the target row and its transition) to fail.
     #[cfg(feature = "test-support")]
     pub(crate) fail_handoff_commit: std::sync::atomic::AtomicUsize,
-    /// Pauses a send between the actor's `Reopen` and the park.
+    /// Pauses a send between the actor's `Reopen` for a handoff and the park.
     #[cfg(feature = "test-support")]
     pub(crate) handoff_park_pause: TestPause,
     #[cfg(feature = "test-support")]
