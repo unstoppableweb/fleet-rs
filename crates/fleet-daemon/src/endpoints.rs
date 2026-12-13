@@ -1738,9 +1738,17 @@ impl EndpointService {
         id: EndpointId,
         harness: &HarnessRef,
         model: Option<&str>,
+        required: Option<EndpointApi>,
     ) -> ServiceResult<Prepared> {
         let profile = self.get_for_use(id).await?;
         check_suits(&profile, harness)?;
+        if let Some(api) = required
+            && (profile.api != api
+                || profile.via != EndpointVia::Gateway
+                || self.connection_of(id).is_none())
+        {
+            return Err(ServiceError::invalid("incompatible account-proxy endpoint"));
+        }
         let auth = match &profile.auth {
             EndpointAuth::None => ResolvedAuth::None,
             EndpointAuth::Bearer { secret } => ResolvedAuth::Bearer(self.resolve(secret).await?),

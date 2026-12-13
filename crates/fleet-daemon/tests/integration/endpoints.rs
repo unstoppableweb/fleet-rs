@@ -40,6 +40,7 @@ use fleet_daemon::config::Limits;
 use fleet_daemon::ctx::{Caller, Evidence, RequestCtx, SessionCaller};
 use fleet_daemon::endpoints::{
     AccountProxyConfig, EndpointConfig, EndpointDefaults, RoutingConfig,
+    config_profile_id as profile_id,
 };
 use fleet_daemon::reach::{CallerAuthority, OwnSessions};
 use fleet_daemon::scheduled::Clock;
@@ -254,6 +255,14 @@ impl HarnessSession for RecordedSession {
 
 #[async_trait]
 impl HarnessDriver for Recorder {
+    fn required_account_proxy(&self, agent: Option<&str>) -> Option<(EndpointApi, Option<&str>)> {
+        match agent? {
+            "required" => Some((EndpointApi::Anthropic, None)),
+            "required-default" => Some((EndpointApi::Anthropic, Some("cpa-claude"))),
+            _ => None,
+        }
+    }
+
     fn set_gateway_env_names(
         &self,
         names: fleet_harness::endpoint::GatewayEnvNames,
@@ -1396,6 +1405,86 @@ async fn rig_for(routing: RoutingConfig, kind: HarnessKind) -> Rig {
     rig_with_recorder(routing, recorder).await
 }
 
+async fn required_proxy_rig() -> Rig {
+    let url = "http://127.0.0.1:1";
+    let direct = config_profile("direct", url, EndpointAuth::None, EndpointVia::Direct);
+    let proxy = serde_json::json!({ "name": "cpa", "url": url });
+    let routing = RoutingConfig {
+        endpoints: vec![direct],
+        account_proxies: vec![serde_json::from_value(proxy).unwrap()],
+        ..RoutingConfig::default()
+    };
+    rig_for(routing, HarnessKind::Acp).await
+}
+async fn create_routed(rig: &Rig, agent: &str, profile: &str) -> Result<Session, ServiceError> {
+    rig.create(|req| {
+        req.harness = proxy_test_agent(agent);
+        req.endpoint = (!matches!(profile, "" | "native")).then(|| profile_id(profile));
+        req.no_endpoint = profile == "native";
+    })
+    .await
+}
+fn proxy_test_agent(agent: &str) -> HarnessRef {
+    let mut harness = HarnessRef::new(HarnessKind::Acp);
+    harness.agent = Some(agent.into());
+    harness
+}
+#[tokio::test]
+async fn required_proxy_create_rejects_direct_opt_out_and_missing_default() {
+    let rig = required_proxy_rig().await;
+    for (agent, profile) in [
+        ("required", "direct"),
+        ("required-default", "native"),
+        ("required", ""),
+        ("required", "cpa-codex"),
+    ] {
+        let result = create_routed(&rig, agent, profile).await;
+        assert!(result.is_err(), "accepted {agent} with {profile:?}");
+        assert!(rig.opened.lock().is_empty());
+    }
+    for (agent, profile) in [("required", "cpa-claude"), ("required-default", "")] {
+        let row = create_routed(&rig, agent, profile).await.unwrap();
+        assert_eq!(row.endpoint, Some(profile_id("cpa-claude")));
+    }
+    rig.kernel.shutdown().await;
+}
+#[tokio::test]
+async fn required_proxy_route_change_refuses_without_mutation() {
+    let rig = required_proxy_rig().await;
+    let row = create_routed(&rig, "required", "cpa-claude").await.unwrap();
+    let sessions = &rig.kernel.sessions;
+    for endpoint in [None, Some(profile_id("direct"))] {
+        assert!(sessions.update_endpoint(row.id, endpoint).await.is_err());
+        let current = sessions.get(row.id).await.unwrap();
+        assert_eq!(current.endpoint, row.endpoint);
+        assert_eq!(current.state, row.state);
+        assert_eq!(rig.opened.lock().len(), 1);
+    }
+    rig.kernel.shutdown().await;
+}
+#[tokio::test]
+async fn required_proxy_handoff_refuses_before_target_open() {
+    use fleet_core::Change::Keep;
+    let rig = required_proxy_rig().await;
+    let row = create_routed(&rig, "native", "native").await.unwrap();
+    let sessions = &rig.kernel.sessions;
+    let change = fleet_protocol::HandoffChange::Queue {
+        harness: proxy_test_agent("required-default"),
+        force: false,
+        covers: None,
+    };
+    sessions
+        .queue_handoff(true, row.id, change, Keep, Keep)
+        .await
+        .unwrap();
+    let result = sessions
+        .send_turn(&RequestCtx::internal(), row.id, TurnInput::text("go"))
+        .await;
+    assert!(result.unwrap_err().message.ends_with("could not sign in"));
+    assert_eq!(rig.opened.lock().len(), 1);
+    rig.kernel.shutdown().await;
+}
+
 async fn rig_with_recorder(routing: RoutingConfig, recorder: Recorder) -> Rig {
     rig_with_config(routing, recorder, DaemonConfig::default()).await
 }
@@ -1872,7 +1961,7 @@ async fn a_stored_profile_that_fails_validation_is_refused_before_its_secret_is_
         rig.kernel
             .deps
             .endpoints
-            .prepare(id, &harness, None)
+            .prepare(id, &harness, None, None)
             .await
             .unwrap_err(),
         "prepare",
@@ -2524,7 +2613,7 @@ async fn gemini_cooldown_survives_model_listing_until_a_generation_succeeds() {
     let probe = endpoints.test(id).await.unwrap();
     assert!(probe.ok);
     assert_eq!(probe.path, "/v1beta/models");
-    let prepared = endpoints.prepare(id, &harness, None).await.unwrap();
+    let prepared = endpoints.prepare(id, &harness, None, None).await.unwrap();
     let session = SessionId::new();
     let active = endpoints.activate(prepared, session, None).await.unwrap();
     let endpoint = &active.endpoint;
@@ -2815,7 +2904,7 @@ async fn agy_routed_limit_retiring_route_discards_captured_429() {
     let row = rig.kernel.sessions.get(session).await.unwrap();
     let endpoints = &rig.kernel.deps.endpoints;
     let prepared = endpoints
-        .prepare(row.endpoint.unwrap(), &row.harness, None)
+        .prepare(row.endpoint.unwrap(), &row.harness, None, None)
         .await
         .unwrap();
     let replacement = endpoints.activate(prepared, session, None).await.unwrap();

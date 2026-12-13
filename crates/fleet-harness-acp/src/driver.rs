@@ -448,6 +448,7 @@ pub(crate) fn launch_env(
 ) -> Result<Vec<(String, Option<String>)>, HarnessError> {
     let mut env = Vec::new();
     let gemini = agent.env_from_endpoint == Some(EndpointEnvMapping::Gemini);
+    let mut route_edits = Vec::new();
     if !gemini && let Some(endpoint) = endpoint {
         if agent.ri_fleet_home.is_some() && endpoint.api != EndpointApi::OpenAiChat {
             return Err(HarnessError::Unsupported(
@@ -467,7 +468,10 @@ pub(crate) fn launch_env(
             .ok_or(HarnessError::Unsupported(
                 "this ACP agent has no endpoint mapping",
             ))?;
-        env.extend(mapping.env_edits(endpoint));
+        route_edits = mapping.env_edits(endpoint);
+    }
+    if agent.required_account_proxy.is_none() {
+        env.append(&mut route_edits);
     }
     let agent_path = agent.env.iter().find(|(k, _)| k == "PATH").map(|(_, v)| v);
     let ferric_bin = edits
@@ -509,6 +513,7 @@ pub(crate) fn launch_env(
         }
         env.extend(EndpointEnvMapping::Gemini.env_edits(endpoint));
     }
+    env.extend(route_edits);
     Ok(env)
 }
 
@@ -680,6 +685,12 @@ impl HarnessDriver for AcpDriver {
 
     fn kind(&self) -> HarnessKind {
         HarnessKind::Acp
+    }
+
+    fn required_account_proxy(&self, agent: Option<&str>) -> Option<(EndpointApi, Option<&str>)> {
+        let config = self.configured_agent(agent).ok()?;
+        let (api, default) = config.required_account_proxy.as_ref()?;
+        Some((*api, default.as_deref()))
     }
 
     fn capabilities(&self, agent: Option<&str>) -> Capabilities {

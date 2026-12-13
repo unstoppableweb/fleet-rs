@@ -329,13 +329,25 @@ pub(super) async fn prepare(
     model: Option<&str>,
 ) -> ServiceResult<Option<Prepared>> {
     let endpoints = &env.deps.endpoints;
-    let id = match requested {
-        Some(id) => id,
-        None if opt_out => return Ok(None),
-        None => match endpoints.default_for(harness).await? {
-            Some(id) => id,
-            None => return Ok(None),
-        },
+    let driver = env.driver_for(harness.kind)?;
+    let required = driver.required_account_proxy(harness.agent.as_deref());
+    let id = match (requested, opt_out, required) {
+        (Some(id), _, _) => Some(id),
+        (None, false, Some((_, Some(name)))) => endpoints
+            .find_by_name(name)
+            .await?
+            .map(|info| info.profile.id),
+        (None, false, None) => endpoints.default_for(harness).await?,
+        _ => None,
     };
-    endpoints.prepare(id, harness, model).await.map(Some)
+    match id {
+        Some(id) => endpoints
+            .prepare(id, harness, model, required.map(|(api, _)| api))
+            .await
+            .map(Some),
+        None if required.is_some() => Err(ServiceError::invalid(
+            "this agent requires an account-proxy endpoint",
+        )),
+        None => Ok(None),
+    }
 }
