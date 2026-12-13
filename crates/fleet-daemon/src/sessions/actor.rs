@@ -125,6 +125,7 @@ use super::pending::{PendingItems, stretched};
 use super::tabs::RowPatch;
 use super::usage::UsageWatch;
 
+const INSTALL_STALE: &str = "This session still uses the previous Codex install. Park the session, then send a message or resume it to use the current install.";
 pub(super) const MODEL_CHOICE_REQUIRED: &str =
     "Choose a model or reasoning effort again before sending a prompt.";
 use super::{EndedTurn, IngestProvider, IngestStatus, TurnSignalTap, clip_model};
@@ -1553,6 +1554,10 @@ pub(super) struct Actor {
     /// (fleet set it again, or the harness withdrew it mid-connection): the
     /// agent is restarted before its next turn when nothing blocks that.
     full_access_restart: bool,
+    /// The harness install changed under this process; said once.
+    install_warned: bool,
+    /// The turn being started is a person's plain send: check the install.
+    install_check: bool,
     /// The harness's own withdrawal (`HarnessEvent::AutomaticWithdrawn`, or
     /// `automatic_withdrawal`) was handled; it is handled once.
     harness_withdrawal_seen: bool,
@@ -1764,6 +1769,8 @@ impl Actor {
             // Granted only to a session opened in full access.
             automatic_withdrawn: !full_access_allowed,
             full_access_restart: false,
+            install_warned: false,
+            install_check: false,
             harness_withdrawal_seen: false,
             approval_mode: None,
             interrupted_turn: None,
@@ -3402,6 +3409,10 @@ impl Actor {
                 debug_assert!(additions.delivery.is_none());
                 additions.delivery = Some(super::hooks::PendingTurnClaim::new(claim, cancel));
             }
+            self.install_check = hands_off
+                && !handoff_pending
+                && !continuation
+                && matches!(provenance, Provenance::Human);
             let started = self
                 .start_turn(
                     turn,
@@ -3427,6 +3438,7 @@ impl Actor {
                         CallError::from(failed)
                     }
                 });
+            self.install_check = false;
             started.map(|()| turn)
         };
         if result.is_err()
@@ -3846,6 +3858,28 @@ impl Actor {
             )?;
             self.settle_plugins().await?;
             self.settle_settings().await?;
+            // After the reopen decisions: a reopen starts the current install.
+            // A lookup that does not answer in time gives no warning on this send.
+            let handle = Arc::clone(&self.live.handle);
+            let lookup = async move { Ok(handle.install_changed().await) };
+            if std::mem::take(&mut self.install_check)
+                && !self.install_warned
+                && matches!(self.drive(lookup, CALL_TIMEOUT).await, Ok(true))
+            {
+                let notice = Notice {
+                    severity: Severity::Warning,
+                    code: "harness_install_stale".into(),
+                    message: INSTALL_STALE.into(),
+                    limit: None,
+                    compaction: None,
+                };
+                match self.emitter.retain_notice(self.env.store(), notice).await {
+                    Ok(()) => self.install_warned = true,
+                    Err(error) => {
+                        tracing::warn!(session = %self.id, %error, "install warning not kept");
+                    }
+                }
+            }
             Some(hold)
         } else {
             // A compaction applies the current model and effort or is refused.
