@@ -11891,8 +11891,11 @@ private configuration/build-guard internals. The agent test loop selects
 
 macOS Apple Silicon first. Linux: daemon + CLI must build and pass tests
 (CI). Windows: headless libraries and binaries compile for ARM64 and x64;
-`fleet-proc` uses anonymous `KILL_ON_JOB_CLOSE` Job Objects (assigned while
-suspended) and `RegisterWaitForSingleObject` (no restart orphan recovery).
+`fleet-proc` uses anonymous `KILL_ON_JOB_CLOSE` Job Objects and
+`RegisterWaitForSingleObject`. A child is created suspended and resumes
+after job assignment. If the supervisor ends between creation and
+assignment, the suspended child stays suspended and runs no user code.
+Windows does not recover named jobs after a supervisor restart.
 Named-pipe transport, caller classification, vaults, and paths follow later.
 
 **Secure storage needs an OS keychain** (owner decision, 2026-11-10).
