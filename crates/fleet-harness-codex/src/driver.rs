@@ -518,7 +518,7 @@ impl HarnessDriver for CodexDriver {
         let model = plan.model.clone().or(response.thread.model.clone());
         let session = CodexSession::spawn(SessionParts {
             #[cfg(unix)]
-            install: Arc::new((plan.profile.clone(), lease.profile().clone())),
+            install: Arc::new((plan.configured, lease.profile().clone())),
             build_check: spec.check_open,
             lease,
             inbox,
@@ -1010,6 +1010,10 @@ impl OpenKind {
 /// Everything derived from `(config, spec)` before touching a process.
 pub(crate) struct OpenPlan {
     profile: SpawnProfile,
+    /// The profile before the shim rewrites its program: the install check
+    /// resolves the configured name and search path again.
+    #[cfg(unix)]
+    configured: SpawnProfile,
     build_check: Option<OpenCheck>,
     pub kind: OpenKind,
     pub model: Option<String>,
@@ -1292,6 +1296,8 @@ pub(crate) fn plan_open(cfg: &CodexConfig, spec: &SessionSpec) -> Result<OpenPla
     let scope = (&spec.env_inherit).into();
     let profile = cfg.app_server_profile(mode, overrides, env, scope);
     #[cfg(unix)]
+    let configured = profile.clone();
+    #[cfg(unix)]
     let profile = {
         use fleet_proc::harness_path;
         use std::ffi::{OsStr, OsString};
@@ -1341,6 +1347,8 @@ pub(crate) fn plan_open(cfg: &CodexConfig, spec: &SessionSpec) -> Result<OpenPla
     };
     Ok(OpenPlan {
         profile,
+        #[cfg(unix)]
+        configured,
         build_check: spec.check_open.clone(),
         kind,
         model,

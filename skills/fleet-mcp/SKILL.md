@@ -353,6 +353,7 @@ Create and change things:
   install; the message is sent once. A session that cannot park keeps its
   process, shows one `harness_install_stale` warning and tries again at a later
   turn.
+  Fleet parks the session for this renewal only when it has no active delegates.
   A load-only ACP adapter must confirm the saved conversation exists before
   loading it. A refusal leaves the saved binding and prior state in place.
   `next` gives the next step for a guarded model choice. Wait for agent confirmation,

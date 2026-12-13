@@ -1575,7 +1575,7 @@ impl SessionManager {
                     .close_session(
                         id,
                         mode,
-                        actor::ClosePolicy::RequestPark(ctx.caller.open_origin()),
+                        actor::ClosePolicy::RequestPark(ctx.caller.open_origin(), false),
                         false,
                         None,
                         admission,

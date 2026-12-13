@@ -165,6 +165,17 @@ impl SpawnProfile {
 
     #[cfg(unix)]
     pub(crate) fn with_install_key(mut self) -> Self {
+        if let Some((path, file)) = self.install_key() {
+            self.install_file = file;
+            self.binary = path.into_os_string();
+        }
+        self
+    }
+
+    /// The program file this profile resolves to now, as a fresh open
+    /// resolves it: the canonical path, and the file's device and inode.
+    #[cfg(unix)]
+    fn install_key(&self) -> Option<(std::path::PathBuf, Option<(u64, u64)>)> {
         use rustix::fs::{self, Access};
         use std::{env, os::unix::fs::MetadataExt as _};
         let explicit = self.binary.as_encoded_bytes().contains(&b'/');
@@ -173,24 +184,23 @@ impl SpawnProfile {
             Some((_, path)) => path.as_ref().map(OsString::from),
             None => env::var_os("PATH").map(|path| fleet_proc::harness_path(&path).unwrap_or(path)),
         };
-        if let Some(path) = env::split_paths(&search.unwrap_or_else(|| "/usr/bin:/bin".into()))
+        let path = env::split_paths(&search.unwrap_or_else(|| "/usr/bin:/bin".into()))
             .map(|dir| dir.join(&self.binary))
-            .find(|path| explicit || path.is_file() && fs::access(path, Access::EXEC_OK).is_ok())
-            .and_then(|path| path.canonicalize().ok())
-        {
-            self.install_file = path.metadata().ok().map(|meta| (meta.dev(), meta.ino()));
-            self.binary = path.into_os_string();
-        }
-        self
+            .find(|path| explicit || path.is_file() && fs::access(path, Access::EXEC_OK).is_ok())?
+            .canonicalize()
+            .ok()?;
+        let file = path.metadata().ok().map(|meta| (meta.dev(), meta.ino()));
+        Some((path, file))
     }
 
-    /// Whether this configured profile now resolves to another program file
-    /// than `key`, a pool key. A missing program is no change.
+    /// Whether this configured profile (taken before a launch rewrites it)
+    /// now resolves to another program file than `key`, a pool key. A missing
+    /// program is no change.
     #[cfg(unix)]
     pub(crate) fn install_moved(&self, key: &Self) -> bool {
-        let now = self.clone().with_install_key();
-        now.install_file.is_some()
-            && (now.binary != key.binary || now.install_file != key.install_file)
+        self.install_key().is_some_and(|(path, file)| {
+            file.is_some() && (path.as_os_str() != key.binary || file != key.install_file)
+        })
     }
 
     /// Sets how much of the daemon's environment the process inherits.

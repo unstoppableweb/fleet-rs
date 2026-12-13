@@ -72,6 +72,7 @@ project   a repository fleet knows (it keeps its own bare mirror)
   install; the message is sent once. A session that cannot park keeps its
   process, shows one `harness_install_stale` warning and tries again at a later
   turn. A missing or unreadable program counts as no change.
+  Fleet parks the session for this renewal only when it has no active delegates.
 - The `fleet status` running count can be zero before an accepted turn starts.
   Use `fleet session send --wait` to wait for the turn that the send accepts.
 - **`idle+bg` (and `running+bg`)** in a STATE column: the agent has background work it
