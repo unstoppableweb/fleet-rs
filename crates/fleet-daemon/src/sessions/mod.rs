@@ -479,7 +479,14 @@ impl SessionManager {
         req: CreateSession,
         authority: &CallerAuthority,
     ) -> ServiceResult<Session> {
-        self.create_with_authority_for_method(ctx, req, authority, None, "create_session")
+        self.env
+            .create_session_with_authority(
+                ctx,
+                req,
+                create::CreateAuthority::Fixed(authority),
+                None,
+                "create_session",
+            )
             .await
             .map(|receipt| receipt.session)
     }
@@ -488,12 +495,18 @@ impl SessionManager {
         &self,
         ctx: &RequestCtx,
         req: CreateSession,
-        authority: &CallerAuthority,
+        reach: &Arc<Reach>,
         create_id: Option<SessionId>,
         method: &'static str,
     ) -> ServiceResult<fleet_protocol::response::SessionCreateReceipt> {
         self.env
-            .create_session_with_authority(ctx, req, authority, create_id, method)
+            .create_session_with_authority(
+                ctx,
+                req,
+                create::CreateAuthority::Current(reach),
+                create_id,
+                method,
+            )
             .await
     }
 

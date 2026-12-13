@@ -22,7 +22,8 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use fleet_core::event::{ContentBlock, ItemBody, Role, TurnInput};
 use fleet_core::model::{
-    DelegationPhase, DelegationStatus, HarnessKind, HarnessRef, ProjectSource, SessionState,
+    DelegationPhase, DelegationStatus, HarnessKind, HarnessRef, PermissionMode, ProjectSource,
+    SessionState,
 };
 use fleet_core::{SessionId, Timestamp, TurnId, WorktreeId};
 use fleet_harness::fake::FakeDriver;
@@ -114,6 +115,59 @@ async fn cutover_provider_start_is_fenced_until_its_exact_end() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn provider_turn_end_wakes_queued_peer_mail() {
+    use super::state::{Caps, Mail};
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let rig = Rig::with_policy(quiet(), None, false).await;
+        enable_cutover(&rig).await;
+        let root = rig
+            .root_with_harness(HarnessKind::Acp, "fake:chunks=1")
+            .await;
+        let peer = rig.root().await;
+        let turn = native_start(&rig, root).await;
+        let inner = rig.inner();
+        let message = "queued peer mail";
+        {
+            let mut state = inner.state.lock();
+            let caps = Caps {
+                mail: 1,
+                ..Caps::UNBOUNDED
+            };
+            let mail = || Mail {
+                from: peer,
+                text: message.into(),
+                authority: None,
+            };
+            state.push_mail(root, mail(), caps).unwrap();
+            let blocked = state.push_mail(root, mail(), caps).unwrap_err();
+            assert_eq!(blocked.code, "capacity_exceeded");
+            inner.interest_changed(&state, root);
+        }
+
+        let (mut wake, _release) = inner.gates.mail_spawned.arm(root);
+        native_end(&rig, root, turn).await;
+        let barrier = rig.kernel.sessions.queue_active_turn_read(root).await;
+        barrier.await.unwrap();
+        assert!(
+            wake.try_recv().is_ok(),
+            "provider turn end did not wake queued peer mail"
+        );
+        wait_for("the queued peer mail arrives", || async {
+            rig.user_texts(root)
+                .await
+                .iter()
+                .any(|text| text.contains(message))
+                .then_some(())
+        })
+        .await;
+        rig.kernel.shutdown().await;
+    })
+    .await
+    .expect("provider turn and mail delivery exceeded the test bound");
 }
 
 #[tokio::test]
@@ -1623,6 +1677,7 @@ struct ControlledFake {
     sinks: Mutex<HashMap<SessionId, EventSink>>,
     probe_env: Mutex<Vec<String>>,
     fail_open: Mutex<Option<SessionId>>,
+    open_floor_change: Mutex<Option<(Arc<crate::credentials::Credentials>, bool)>>,
     refuse_open_launch: Mutex<Option<SessionId>>,
     stage_timeout: Arc<Mutex<Option<SessionId>>>,
     refuse_open_auth: Mutex<Option<SessionId>>,
@@ -1659,6 +1714,14 @@ impl HarnessDriver for ControlledFake {
         spec: SessionSpec,
         sink: EventSink,
     ) -> Result<Arc<dyn HarnessSession>, HarnessError> {
+        if let Some((credentials, started)) = self.open_floor_change.lock().take() {
+            let check = spec.launch_check().unwrap();
+            if started {
+                check()?;
+            }
+            credentials.floor_lowered();
+            check()?;
+        }
         if self
             .fail_open
             .lock()
@@ -11032,25 +11095,108 @@ async fn a_follow_up_whose_end_record_is_gone_still_settles() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn stopping_a_delegate_whose_session_is_still_opening_succeeds_and_says_why() {
-    // Two live sessions: the root and a busy blocker. The delegate waits for
-    // a live session, then is held right after its row reads `starting`;
-    // the parent's stop lands in that window.
+async fn a_delegated_open_checks_the_parents_current_mode() {
+    let (rig, parent, child, release) =
+        delegate_waiting_to_open(Some(PermissionMode::FullAccess)).await;
+    *rig.probe.fail_open.lock() = Some(child);
+    narrow_peer(&rig, parent).await;
+    release.send(()).unwrap();
+    wait_for("settled", || async {
+        rig.delegation_settled(parent, child).await.then_some(())
+    })
+    .await;
+    assert_eq!(*rig.probe.fail_open.lock(), Some(child));
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_delegate_rechecks_authority_only_before_launch_or_reservation() {
+    for committed in [false, true] {
+        let (rig, parent) = delegate_open_fixture(None).await;
+        *rig.probe.open_floor_change.lock() =
+            Some((rig.kernel.deps.credentials.clone(), committed));
+        let broker = &rig.kernel.broker;
+        let host = broker.tool_host(parent);
+        let args = delegate_open_args(None);
+        let reply = host
+            .call(ToolCallCtx::default(), "fleet_delegate", args)
+            .await;
+        assert_eq!(
+            reply.is_error, committed,
+            "committed={committed}: {}",
+            reply.text
+        );
+        if committed {
+            let row = broker.list(parent, PageRequest::first(1)).await.unwrap();
+            assert!(matches!(
+                rig.state(row.items[0].child).await,
+                SessionState::Failed { .. }
+            ));
+        }
+        rig.kernel.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn a_refused_delegate_open_reports_its_reason() {
+    let (rig, parent) = delegate_open_fixture(Some(PermissionMode::FullAccess)).await;
+    let (reached, release) = rig.kernel.sessions.starting_gate().arm_any();
+    let host = rig.kernel.broker.tool_host(parent);
+    let args = delegate_open_args(Some(PermissionMode::FullAccess));
+    let reply = host.call(ToolCallCtx::default(), "fleet_delegate", args);
+    let (reply, child) = tokio::join!(reply, async {
+        reached.await.unwrap();
+        let child = *rig.inner().state.lock().runs.keys().next().unwrap();
+        narrow_peer(&rig, parent).await;
+        release.send(()).unwrap();
+        child
+    });
+    assert!(reply.is_error);
+    let output = rig
+        .tool(parent, "fleet_delegate_output", json!({"delegate": child}))
+        .await;
+    assert_eq!(output["result_status"], "failed");
+    let reason = output["reason"].as_str().unwrap();
+    assert!(reason.contains("more than you have now"));
+    let delivered = rig.inner().deliver_now(parent).await;
+    assert_eq!(delivered, Some(Delivery::Delivered));
+    wait_for("notice turn ended", || async {
+        rig.kernel.sessions.get(parent).await.unwrap().last_turn
+    })
+    .await;
+    let notice = rig.user_texts(parent).await.concat();
+    assert!(notice.contains(&format!("finished: failed ({reason})")));
+    rig.kernel.shutdown().await;
+}
+
+async fn delegate_open_fixture(mode: Option<PermissionMode>) -> (Rig, SessionId) {
     let rig = Rig::with(Limits {
         max_live_sessions: 2,
         idle_park_after: Duration::from_hours(1),
         ..quiet()
     })
     .await;
-    let root = rig.root().await;
+    let root = rig
+        .root_with_mode(HarnessKind::Fake, "fake:chunks=1", mode)
+        .await;
+    (rig, root)
+}
+
+fn delegate_open_args(mode: Option<PermissionMode>) -> Value {
+    json!({"prompt": "work", "agent": LONG, "permission_mode": mode})
+}
+
+async fn delegate_waiting_to_open(
+    mode: Option<fleet_core::model::PermissionMode>,
+) -> (Rig, SessionId, SessionId, tokio::sync::oneshot::Sender<()>) {
+    // Two live sessions: the root and a busy blocker. The delegate waits for
+    // a live session, then is held right after its row reads `starting`;
+    // the parent's stop lands in that window.
+    let (rig, root) = delegate_open_fixture(mode).await;
     let blocker = rig.root_with(LONG).await;
     rig.send(blocker, "keep busy").await;
     let out = rig
-        .tool(
-            root,
-            "fleet_delegate",
-            json!({"prompt": "work", "agent": LONG}),
-        )
+        .tool(root, "fleet_delegate", delegate_open_args(mode))
         .await;
     assert_eq!(out["waiting_on"], "max_live_sessions", "{out}");
     let child: SessionId = out["delegate"].as_str().unwrap().parse().unwrap();
@@ -11061,7 +11207,12 @@ async fn stopping_a_delegate_whose_session_is_still_opening_succeeds_and_says_wh
         rig.kernel.sessions.get(child).await.is_ok(),
         "its row exists"
     );
+    (rig, root, child, release)
+}
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stopping_a_delegate_whose_session_is_still_opening_succeeds_and_says_why() {
+    let (rig, root, child, release) = delegate_waiting_to_open(None).await;
     let out = rig
         .tool(root, "fleet_delegate_stop", json!({"delegate": child}))
         .await;

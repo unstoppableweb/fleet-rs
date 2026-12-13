@@ -302,13 +302,36 @@ Create and change things:
   the tool returns an error before any prompt.
   A keyed create requires a verified caller. Only the original caller and request
   can replay a stored result. A session credential alone does not verify the caller.
-- `fleet_session_send` - send a message to an idle, parked or stopped (if it can resume) session; `wait` to get the reply; `attachments` to attach files by absolute path. `if_state` restricts delivery atomically. For Claude and Codex, `steer: true` adds guidance to the running turn. A send from an agent (and a scheduled send an agent made) is not the user's: it does not reopen a stopped session (`Conflict`; use `fleet_session_resume`) and does not settle the target's open questions or plan.
+
+  The enabled ri preset (`harness: "acp", agent: "ri"`) supports only
+  `permission_mode: "full_access"`. Fleet uses that mode when the field is
+  omitted, subject to the caller's permission floor.
+
+  To enable the ri preset, set `[ri].binary` to the absolute path of the ri
+  executable and restart `fleetd`. Fleet launches the preset from that path and
+  passes endpoint credentials only to the configured executable. ri requires a
+  gateway route for OpenAI Chat endpoints with static headers.
+  The ri preset is experimental. Do not set `[ri].binary` for a routed endpoint yet.
+
+  Setting `[ri].binary` adds ri to the configured ACP agents. If a request
+  omits its agent, Fleet uses `[acp].default_agent`. If `[acp].default_agent`
+  names an unknown agent, `fleetd` warns and ignores it in two cases: no ACP
+  agent is registered and `[ri].binary` is unset, or `[acp].agents` is unset
+  and no custom ACP agent is configured (the Antigravity preset does not count
+  in the second case). In every other case `fleetd` refuses to start.
+  Fleet ignores a default that names the
+  automatically registered Antigravity preset; list Antigravity in `[acp].agents`
+  to make it the default. Without an explicit default, Fleet uses the sole
+  configured agent, excluding the automatically registered Antigravity preset.
+  When adding ri creates multiple choices, name the agent
+  in the request or set `[acp].default_agent` to keep your previous default.
+- `fleet_session_send` - send a message to an idle, parked or stopped (if it can resume) session; `wait` to get the reply; `attachments` to attach files by absolute path. `if_state` restricts delivery atomically. For Claude, Codex, and ACP agents that advertise steering, `steer: true` adds guidance to the running turn. A send from an agent (and a scheduled send an agent made) is not the user's: it does not reopen a stopped session (`Conflict`; use `fleet_session_resume`) and does not settle the target's open questions or plan.
   The first prompt and later sends use the same file checks. Protected stores cannot be attachments or local file references. Linux attachments must be on a supported data filesystem.
   File attachments and local references must not name a multiply linked regular file. An external attachment cannot come from another registered checkout.
   Claude and ACP sessions read the image bytes that Fleet checked.
   A Codex session gets an image by file path, so an image that is swapped after the check can be read.
   Configured credential stores are protected too. A refusal for a protected source does not identify the file or say whether it exists.
-- `fleet_session_steer` - add guidance to a running Claude or Codex turn. Direct steering of a running ACP turn returns `Unsupported`, even when the agent advertises steering. Wait with `fleet_session_wait` or interrupt with `fleet_session_interrupt`, then use `fleet_session_send`. The broker can queue eligible peer messages through `fleet_send_message` for delivery after the turn ends.
+- `fleet_session_steer` - add guidance to a running turn. Claude and Codex support it. An ACP agent that advertises steering support at initialization takes one steer per running turn. Other ACP agents, and the Antigravity preset, return `Unsupported`. For them, wait with `fleet_session_wait` or interrupt with `fleet_session_interrupt`, then use `fleet_session_send`. The broker can queue eligible peer messages through `fleet_send_message` for delivery after the turn ends.
 - `fleet_schedule_send` - send a message to a session later (`at` or `in_s`); it goes
   through `fleet_session_send`'s path when due. See "Scheduled sends".
 - `fleet_scheduled_sends`, `fleet_scheduled_send` - list scheduled sends (pending, or
@@ -542,7 +565,10 @@ one-time allow (Claude, Codex and ACP). Fleet logs daemon-handled allows as
 Questions still go to the person. Claude and Codex cancel requests that have no allow
 option (`permission_auto_cancelled`). For agents other than Antigravity, ACP requests with
 only reject options go to the person (`fleet_session_approve`). For those agents, requests
-that offer only a persistent allow also wait.
+that offer only a persistent allow also wait. While a steer receipt is pending, Fleet
+cancels a permission request in any mode, including `full_access`. Fleet also cancels a
+late permission request from an interrupted turn, and an ambiguous request in the next
+turn while the old prompt stays outstanding.
 Automatic approval belongs to the requesting session: it starts only when that session opens
 or restarts in `full_access`. A lowering, a mode the agent reports below full access, or a
 mode switch that fails or waits turns it off until the next restart, and requests go to the
@@ -858,8 +884,13 @@ and compaction checks pass. A locally refused prompt sends nothing and does
 not apply a deferred permission-mode restart. Earlier errors keep their
 existing results.
 
-Fleet refuses live ACP steering even when the agent advertises support.
-A direct steer returns `Unsupported`.
+An ACP steer adds input to a running turn. An acceptance receipt confirms
+that the peer accepted the input into that turn. Model processing is a
+separate event. Fleet submits at most one text-only steer per turn to an
+ACP agent that advertises steering.
+Agents that require a named model, such as the Antigravity preset, still refuse steering.
+If Fleet reports unknown delivery,
+avoid resending the same input until you can confirm the peer refused it.
 
 Claude may consume guidance at its next tool boundary or in its next turn. A send with `steer: true` returns
 `status: "accepted"` and the new or steered turn id; `wait` follows that turn.

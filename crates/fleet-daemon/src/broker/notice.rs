@@ -306,9 +306,15 @@ impl Inner {
             tokio::spawn(async move { inner.try_deliver(session).await });
         }
         if mail {
-            let inner = Arc::clone(self);
-            tokio::spawn(async move { inner.deliver_mail(session).await });
+            self.spawn_mail(session);
         }
+    }
+
+    pub(super) fn spawn_mail(self: &Arc<Self>, session: SessionId) {
+        let inner = Arc::clone(self);
+        tokio::spawn(async move { inner.deliver_mail(session).await });
+        #[cfg(test)]
+        self.gates.mail_spawned.signal(session);
     }
 
     /// `session`'s running turn just entered its native wait: a notice that

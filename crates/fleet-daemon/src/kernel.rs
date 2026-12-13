@@ -1621,11 +1621,13 @@ impl Kernel {
                         "this create requires a connection subscription",
                     ));
                 }
-                let auth = self.reach.authority(&ctx.caller).await;
-                let receipt = Box::pin(
-                    self.sessions
-                        .create_with_authority_for_method(ctx, req, &auth, create_id, method),
-                )
+                let receipt = Box::pin(self.sessions.create_with_authority_for_method(
+                    ctx,
+                    req,
+                    &self.reach,
+                    create_id,
+                    method,
+                ))
                 .await?;
                 Ok(if create_with_turn {
                     S::SessionCreated(receipt)
@@ -1697,6 +1699,12 @@ impl Kernel {
                 let auth = self.reach.authority(&ctx.caller).await;
                 self.reach.check_reach(&auth, session).await?;
                 let guard = request_send_guard(&self.reach, &ctx.caller, session);
+                let _staged = self
+                    .attachments
+                    .staged_uploads(session, Some(input.attachments.clone()))
+                    .await
+                    .map_err(ServiceError::not_sent)?;
+                let (input, undo) = self.attach(session, input).await?.into_parts();
                 #[cfg(feature = "test-support")]
                 let test_gate = self
                     .steer_test_gate
@@ -1707,7 +1715,6 @@ impl Kernel {
                     self.steer_test_gate.authorized.notify_one();
                     self.steer_test_gate.proceed.notified().await;
                 }
-                let (input, undo) = self.attach(session, input).await?.into_parts();
                 let before = self.scheduled.usage_mark(session);
                 let provenance = ctx.caller.provenance();
                 let steered = self
@@ -1731,6 +1738,11 @@ impl Kernel {
                     .stage(session, name, data)
                     .await
                     .map(S::AttachmentStaged)
+            }
+            R::DiscardStagedUploads { session } => {
+                self.sessions.get(session).await?;
+                self.attachments.staged_uploads(session, None).await?;
+                Ok(S::Ok)
             }
             R::Interrupt { session, scope } => self
                 .sessions

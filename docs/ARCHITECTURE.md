@@ -1810,9 +1810,10 @@ daemon restart without a persisted counter or deleted-child records.
   refuses (busy, hidden, cannot resume) undoes its copies and puts uploads
   back. **Lifetime:** as long as the transcript can show them, per session
   where Canopy keeps them per worktree. Unsent uploads go when the session is
-  stopped and after a day; a session's folder goes when the session row or
-  its worktree is gone (a sweep after `remove_worktree`, `detach_worktree`,
-  `remove_project`, and at start). The blob store is not used: its collector
+  stopped and after a day. The person can remove the unsent uploads of one
+  session with `discard_staged_uploads`. A session's folder goes when the
+  session row or its worktree is gone (a sweep after `remove_worktree`,
+  `detach_worktree`, `remove_project`, and at start). The blob store is not used: its collector
   removes any blob no item column points at within an hour, and agents need a
   named file with its extension.
 
@@ -3463,9 +3464,10 @@ that harness is gone or at its usage limit and costs no model call.
   nothing existing moved.
 - **Not events** (each a deliberate exception to the rule above):
   `test_endpoint` (a probe: it stores nothing, its result goes to the caller),
-  `stage_attachment` (an upload is private to the composer that sent it until
-  its turn, which is announced; nobody else can show it), `daemon_status` and
-  `get_session_route` (live counters that change continuously: a gauge is
+  `stage_attachment` and `discard_staged_uploads` (an upload is private to the
+  composer that sent it until its turn, which is announced; nobody else can
+  show it, so adding or removing an unsent upload is not announced),
+  `daemon_status` and `get_session_route` (live counters that change continuously: a gauge is
   polled, an event per increment would be the cost the mandate forbids),
   `list_plugin_usage` (derived from project defaults, session selections and
   liveness, each of which has its event: `project_plugins`, `session_plugins`,
@@ -3668,8 +3670,11 @@ that harness is gone or at its usage limit and costs no model call.
 - A keyed session create binds every ledger outcome to the verified caller,
   method, and request with SHA-256. A session credential alone does not verify
   the caller. A keyed create without a verified caller returns a conflict.
-  So does a replay with a missing or different binding. A session row alone
-  does not prove that the effort was confirmed or the prompt was dispatched.
+  So does a replay with a missing or different binding. Fleet replays a keyed
+  create receipt only for the same verified caller and matching request, and
+  checks the current permission floor before a new create or launch. A session
+  row alone does not prove that the effort was confirmed or the prompt was
+  dispatched.
   If the ledger cannot prove the startup outcome, the retry returns a conflict
   and does not send the prompt again.
 - `create_session_with_turn` uses the same create path as `create_session`.
@@ -4162,6 +4167,7 @@ One SQLite database `$FLEET_HOME/fleet.db`, WAL mode, `synchronous=NORMAL`.
   not support an in-place downgrade. To return to an older daemon, restore a
   compatible backup. Restoring it may discard all writes after the backup.
   Do not change the store's schema version to bypass the check.
+  A database backup does not restore the staged-upload folder, so a downgrade can leave staged files that the older build counts against its limit. Before the person switches to an older build that lacks `discard_staged_uploads`, they run `fleet session discard-staged-uploads <session>` while a daemon that supports the request still runs.
 - Backup ownership uses a trusted private namespace, `<db>.fleet-backup-state/`,
   verified as owned by the current user with mode 0700. On macOS, extended ACLs
   are also refused when validating private directories/files: their grants can
@@ -6648,20 +6654,59 @@ interrupts and ends the turn as `Interrupted` even if the agent never answers
 the prompt.
 Agents without the capability keep their text fallback.
 
-Fleet records whether the ACP peer advertises the JSON boolean `true`
-at `agentCapabilities._meta.fleet.steer` in its `initialize` result.
-Fleet refuses live ACP steering before reserving or sending a steer.
-The broker can queue messages for later delivery.
+An ACP steer adds input to a running turn. An acceptance receipt confirms
+that the peer accepted the input into that turn. Model processing is a
+separate event. Fleet enables generic steering only when the ACP peer
+advertises the JSON boolean `true` at `agentCapabilities._meta.fleet.steer`
+in the session's `initialize` result.
+Agents that require a named model, such as the Antigravity preset, still refuse steering.
+Fleet submits at most one text-only
+steer per turn. It sends a `session/prompt` request with a fresh ID and
+`_meta.fleet.steer: true`. The peer must apply a marked request only to
+the running turn.
 
-Only tests send a marked `session/prompt` with `_meta.fleet.steer: true`
-and read its receipt. The tests cover acceptance, explicit refusal, and
-unknown delivery without replay. The legacy unmarked prompt overlap is
-also limited to tests.
+The matching reply confirms acceptance only with
+`result._meta.fleet.steerAccepted: true`. The steer reply's
+`stopReason: "end_turn"` applies only to the steer request. A matching
+`-32000` error with `error.data._meta.fleet.steerRefused: true` and a
+reason of `late`, `cancelled`, `full`, or `not_started` confirms that
+the peer refused the input. A missing or malformed receipt, a timeout,
+or EOF after possible dispatch leaves delivery unknown. Fleet skips
+replay when delivery is unknown.
+An accepted steer keeps its original input and sender record. The ACP actor
+buffers the accepted input item and its `InputSettled` event before it reports
+success, and flushes both together. A link loss after the acceptance does not
+discard the buffered output, but the flush can still fail if the daemon sink is
+gone, and the daemon can fail to store the input. The turn keeps its history
+checkpoint until the accepted input is stored. A definite refusal leaves a clean
+turn history intact. A receipt that arrives after the route has closed (after
+Park or Stop) releases its prompt key and publishes no input to the closed
+route; receipts already in the inbox can still be processed during the close.
+The daemon keeps the next send queued until the matching `InputSettled` arrives
+or the call budget ends. If the receipt times out, or the budget ends while the
+route stays live, the daemon marks the history failed, and a later
+`InputSettled` can store the input without clearing that failure.
+
+Only the original prompt's reply supplies the peer's turn outcome and
+usage. Fleet can end the turn on that reply while the steer reply is
+still pending. Fleet drains the steer request separately, and the actor
+settles steer receipts in the order it receives them, and each receipt
+releases its own prompt key. The proof drain stops at the matching event and
+leaves later events queued. The next prompt waits for the matching
+`InputSettled` until the call budget ends, or until Fleet confirms that the
+route has stopped. The daemon queues a compaction request during that hold and
+starts it when the hold clears and the session is idle. A daemon Stop can wait
+behind an active steer call. An ACP Stop can close with a steer reply pending.
+When the peer supports native close and Fleet can send it, Stop waits for the
+native close reply, up to the reply deadline. After the cancel grace, an
+unanswered original prompt alone does not block the next send.
 
 An accepted interrupt immediately revokes pending approvals and sends one
-`session/cancel`. In the legacy prompt-overlap tests, the actor ends a steered turn as interrupted
+`session/cancel`. After an accepted interrupt, the actor ends a steered turn as interrupted
 when the replies arrive or the cancel grace expires. On grace expiry, the session
 releases the turn slot. Late replies cannot end a newer turn.
+If the original reply arrives after a cancel, the turn keeps the interrupted
+outcome.
 The prompt-bound driver test waits for the mock to register the first prompt
 before steering. The mock shares that prompt's cancellation token with later
 prompts.
@@ -6675,9 +6720,10 @@ A daemon response with `queued: true` does not confirm ACP acceptance.
 Fleet registers the `/compact` prompt before it reports ACP acceptance.
 It reports acceptance only after the writer queue accepts the prompt.
 Writer acceptance does not mean that compaction is complete.
-For agents with either switch, the turn's permission policy applies only
-when exactly one outstanding prompt belongs to the active, uncancelled
-ordinary turn. The actor orders permission responses with prompt replies.
+For agents with either switch, and for every agent that advertises steering and
+does not require a named model, the turn's permission policy applies only when
+exactly one outstanding prompt belongs to the active, uncancelled ordinary turn.
+The actor orders permission responses with prompt replies.
 The guard keeps the prompt ledger locked through the response commit. An
 answer must be claimed before it can commit. A deadline abandons an
 unclaimed answer. A claimed answer returns the decision sent, even if the
@@ -7370,6 +7416,22 @@ and Park retirement. Check collision rollback, an unbound orphan across
 restart, ordered idle-neighbor updates, all three staging caps at cutover,
 and one-session process isolation. Check visible recovery guidance, binding
 repair and that dispatch-block repair cannot clear the native fence.
+
+**ri preset (`ri`).** Setting `[ri].binary` registers the built-in ri
+preset unless a custom agent already uses the `ri` ID. When an ACP request
+omits the agent, Fleet uses `[acp].default_agent`. If `[acp].default_agent`
+names an unknown agent, `fleetd` warns and ignores it in two cases: no ACP
+agent is registered and `[ri].binary` is unset, or `[acp].agents` is unset
+and no custom ACP agent is configured (the Antigravity preset does not count
+in the second case). In every other case `fleetd` refuses to start.
+Fleet ignores a default that names the
+automatically registered Antigravity preset; list Antigravity in `[acp].agents`
+to make it the default. Without an explicit default, Fleet uses the sole
+configured agent, excluding the automatically registered Antigravity preset.
+If multiple agents count
+toward the implicit default, the request must name an agent. Set
+`[acp].default_agent` to keep an existing default when adding ri.
+The ri preset is experimental. Do not set `[ri].binary` for a routed endpoint yet.
 
 **Antigravity preset (`antigravity`).** The daemon registers the
 preset by default. An explicit `[acp].agents` list replaces the default list.
@@ -8783,6 +8845,12 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   Queued sends check this rule in their delivery guard. Spawns check before
   launch and guard the child's initial turn after admission and opening; a
   refused first turn stops the child and settles its delegation `failed`.
+  Fleet retries a delegate open when the permission check moves, but only
+  before a launch, a native request or a durable ACP reservation. A
+  permission lowering after ACP initialization, or after a reservation,
+  ends the attempt. For a delegate with a session row, Fleet records
+  `Failed` and gives the parent the reason. The first-turn permission check
+  still applies.
   Mail merged into another turn first passes a cheap synchronous filter
   (recorded process floors only, with no OS probe under the broker lock),
   then travels as separate text blocks with independent queued guards. The
@@ -8855,6 +8923,13 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   ACP checks authority and cancellation before adding a new turn prompt to the writer queue.
   A successful enqueue confirms that the writer queue accepted the prompt.
   A timeout alone leaves queue acceptance unknown.
+  For an ACP steer, Fleet reserves writer capacity, then rechecks authority,
+  the caller's deadline and continued interest, and the steer reservation
+  for the same open route and active turn. The turn must be free of
+  cancellation and compaction, and the original prompt must still await a
+  reply. Fleet performs these checks synchronously with enqueue. Enqueue
+  commits the request to the writer queue. The matching peer receipt
+  confirms acceptance into the turn.
   Writers never drop queued bytes. The residual:
   bytes queued before a lowering are still
   written when the writer is back-pressured (the agent does not read), so

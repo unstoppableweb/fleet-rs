@@ -193,6 +193,28 @@ project   a repository fleet knows (it keeps its own bare mirror)
   out of the default route. If the user records an opt-out on an ancestor
   later, already-running descendants keep their route until they end or the
   user stops them.
+
+  To enable the ri preset, set `[ri].binary` to the absolute path of the ri
+  executable and restart `fleetd`. Fleet launches the preset from that path and
+  passes endpoint credentials only to the configured executable. Select ri
+  with `--harness acp --agent ri`. The preset defaults to Full Access. To set
+  the mode explicitly, use `--mode full-access`. For routed sessions, select an
+  OpenAI Chat endpoint. ri requires a gateway route for OpenAI Chat endpoints
+  with static headers.
+  The ri preset is experimental. Do not set `[ri].binary` for a routed endpoint yet.
+
+  Setting `[ri].binary` adds ri to the configured ACP agents. If a request
+  omits its agent, Fleet uses `[acp].default_agent`. If `[acp].default_agent`
+  names an unknown agent, `fleetd` warns and ignores it in two cases: no ACP
+  agent is registered and `[ri].binary` is unset, or `[acp].agents` is unset
+  and no custom ACP agent is configured (the Antigravity preset does not count
+  in the second case). In every other case `fleetd` refuses to start.
+  Fleet ignores a default that names the
+  automatically registered Antigravity preset; list Antigravity in `[acp].agents`
+  to make it the default. Without an explicit default, Fleet uses the sole
+  configured agent, excluding the automatically registered Antigravity preset.
+  When adding ri creates multiple choices, name the agent
+  in the request or set `[acp].default_agent` to keep your previous default.
 - Modes (`--mode`): `ask` (default), `accept-edits`, `plan`, `full-access`. fleet
   never raises a session above the mode it was created with.
 
@@ -354,6 +376,11 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
   `fleet_delegate_message`, `fleet_send_message`), including what they queue: a message
   held for a later turn is dropped if its sender was narrowed by then, and a delegate
   still waiting for its first slot is not started (its delegation fails).
+  Fleet retries a delegate's open when the permission check moves, but only
+  before a launch, a native request or a durable ACP reservation. A
+  permission lowering after that point ends the attempt: the delegate's
+  session is recorded as failed and the parent gets the reason. The
+  first-turn permission check still applies.
 - Data root: `--home DIR` or `$FLEET_HOME` (default `~/.fleet`). The daemon and its
   socket are per data root. A different root is a different, independent fleet.
   Unix socket paths have a length limit: keep the root short (`/tmp/fl-x`).
@@ -434,6 +461,7 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
 | Answer an agent's questions | `fleet session answer <ses> <req> --choice 1=2 --text 2="..."` |
 | Stop a running turn | `fleet session interrupt <ses>` |
 | Free its process, keep it | `fleet session park <ses>` (next `send` resumes) |
+| Remove unsent uploads (person only) | `fleet session discard-staged-uploads <session>`. It removes the unsent staged uploads of that one session (`attachments/<session>/staged`). It keeps sent files and the files of other sessions. It refuses while an upload, another discard, or a send (direct or queued) or an explicit steer that names a staged upload is using that session's staged uploads. A send or an explicit steer that attaches only ordinary local files can proceed while a discard runs. On this refusal, it prints `staged uploads are in use` and exits with code 1. It returns an error if the removal fails. It removes all staged uploads of the session: there is no choice per file and no MCP tool. Use it when a full staged folder (32 files) blocks new uploads for up to 24 hours. A full folder does not block text sends or sends of files that are already staged. |
 | End it | `fleet session stop <ses> [--tree]` |
 | Bring a stopped one back | `fleet session resume <ses> [--tree]` (nothing sent; reports any model choice still needed); or just `send` to it |
 | Try another direction from here | `fleet session fork <ses>` (new tab beside it, same history and settings) |
@@ -494,7 +522,13 @@ not apply a deferred permission-mode restart. The CLI returns exit 1 for this
 refusal. Earlier errors keep their existing exit codes, including exit 5 for
 unsupported steering. A raw `/compact` steer to an Antigravity ACP session is refused the same way, before the steering check, so the CLI also returns exit 1.
 
-Fleet refuses live ACP steering even when the agent advertises support. Except for that raw `/compact` refusal, a direct steer returns `Unsupported` (exit 5).
+An ACP steer adds input to a running turn. An acceptance receipt confirms
+that the peer accepted the input into that turn. Model processing is a
+separate event. Fleet submits at most one text-only steer per turn to an
+ACP agent that advertises steering.
+Agents that require a named model, such as the Antigravity preset, still refuse steering.
+If Fleet reports unknown delivery,
+avoid resending the same input until you can confirm the peer refused it.
 
 Claude writes the message
 into its running CLI input: it folds into the next tool boundary or
@@ -934,7 +968,7 @@ fleet session new --harness claude --worktree app/fix-x \
 resumes, and so does a **stopped** one that can resume: the prompt runs as its turn, with any
 delegate reports it missed in front, marked `[delegate update]`; one that cannot resume is
 refused with the reason).
-Claude and Codex support `fleet session steer <ses> -` and `fleet session send <ses> - --steer` during a running turn. Direct steering of a running ACP turn returns `Unsupported` (exit 5), even when the agent advertises steering, except that a raw `/compact` steer to an Antigravity ACP session is refused first and returns exit 1. Wait for the ACP turn to end or interrupt it, then send the message. Separately, the broker can queue eligible peer messages for delivery after the turn ends.
+Claude and Codex support `fleet session steer <ses> -` and `fleet session send <ses> - --steer` during a running turn. An ACP agent that advertises steering support at initialization takes one steer per running turn. Other ACP agents, and the Antigravity preset, return `Unsupported` (exit 5). For them, wait for the ACP turn to end or interrupt it, then send the message. A raw `/compact` steer to an Antigravity ACP session is refused first and returns exit 1. Separately, the broker can queue eligible peer messages for delivery after the turn ends.
 
 Without `--wait`, a held send to a top-level Antigravity session prints an acceptance message, or `status: "held"` and the turn ID in JSON.
 Fleet sends a held message when its turn can start. If the turn cannot start,
@@ -1010,7 +1044,10 @@ fleet session approve <ses> <req> <option> --effect allow-once   # journal no lo
   events. Claude and Codex cancel requests that have no allow option
   (`permission_auto_cancelled`). For agents other than Antigravity,
   ACP requests with only reject options go to the person (`approve`). For those agents,
-  requests that offer only a persistent allow also wait.
+  requests that offer only a persistent allow also wait. While a steer receipt is
+  pending, Fleet cancels a permission request in any mode, including `full-access`.
+  Fleet also cancels a late permission request from an interrupted turn, and an
+  ambiguous request in the next turn while the old prompt stays outstanding.
   Interruption cancels late permissions; it never grants them. Requests with a
   response already in flight are not answered a second time after a mode switch.
   Questions (including Claude `AskUserQuestion`) still need the person. `accept-edits`

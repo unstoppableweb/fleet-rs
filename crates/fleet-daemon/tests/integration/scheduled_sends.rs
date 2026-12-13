@@ -662,6 +662,42 @@ async fn final_record(kernel: &Kernel, id: ScheduledSendId) -> ScheduledSend {
     .await
 }
 
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scheduled_send_with_a_disk_file_runs_during_discard() {
+    let (home, cwd) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let clock = ManualClock::new(T0);
+    let kernel = open(home.path(), Arc::clone(&clock)).await;
+    let session = session(&kernel, cwd.path()).await;
+    let attachment = cwd.path().canonicalize().unwrap().join("note.txt");
+    std::fs::write(&attachment, b"ordinary file").unwrap();
+    let input = TurnInput::text("see note")
+        .with_attachments([fleet_core::attachment::AttachmentRequest::new(attachment)]);
+    let send = kernel
+        .scheduled
+        .schedule(
+            &RequestCtx::internal(),
+            session,
+            input,
+            SendOptions::default(),
+            Timestamp(T0.0 + 60_000),
+            None,
+        )
+        .await
+        .unwrap();
+    let folder = Paths::new(home.path())
+        .attachments
+        .join(session.to_string());
+    std::fs::create_dir_all(folder.join("staged")).unwrap();
+    let discard = std::fs::File::open(folder).unwrap();
+    discard.try_lock().unwrap();
+    clock.advance(MINUTE);
+    let outcome = final_record(&kernel, send.id).await;
+    assert_eq!(outcome.state, ScheduledState::Sent, "{outcome:?}");
+    drop(discard);
+    kernel.shutdown().await;
+}
+
 #[tokio::test]
 async fn review5_restart_uses_only_the_exact_reserved_turns_native_end() {
     use fleet_core::event::TurnOutcome;
