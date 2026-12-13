@@ -69,10 +69,11 @@ use wire::Publications;
 
 pub(crate) fn spawn_spec(
     agent: &AcpAgentConfig,
+    command: &std::path::Path,
     inherited: &InheritedEnv,
     env: &[(String, Option<String>)],
 ) -> SpawnSpec {
-    let mut spec = SpawnSpec::new(&agent.command)
+    let mut spec = SpawnSpec::new(command)
         .args(&agent.args)
         .env(inherited.policy().with_harness_path())
         .label(format!("acp:{}", agent.id));
@@ -506,7 +507,12 @@ impl Connection {
             on_dead,
         } = params;
 
-        let spec = spawn_spec(&agent, &inherited, &env);
+        let spec = spawn_spec(&agent, agent.launch_command()?, &inherited, &env);
+        let spec = if key.routed {
+            spec.stderr(fleet_proc::StdioMode::Null)
+        } else {
+            spec
+        };
         let mut child = gateway_env
             .spawn_session(&supervisor, spec, &agent.env, &env)
             .map_err(|e| HarnessError::Launch {
@@ -964,19 +970,19 @@ impl Task {
                     }
                 };
                 let init = tokio::select! {
-                    init = initialize(&cx, init_timeout, elicitation_form) => init,
+                    init = initialize(&cx, init_timeout, elicitation_form, conn.key.routed) => init,
                     _ = stop_init.wait_for(|s| *s) => Err(ConnectError::Closed),
                     fatal = &mut form_work => {
                         reject_connection(fatal);
                         return Ok(());
                     }
                 };
-                match init.and_then(|caps| admit(&agent, caps)) {
+                match init.and_then(|caps| admit(&agent, caps, conn.key.routed)) {
                     Ok(caps) => {
                         if caps.steer && !agent.require_model {
                             conn.prompts.enable_reattach();
                         }
-                        tracing::debug!(agent = %agent_id, ?caps, "ACP agent initialized");
+                        tracing::debug!(agent = %agent_id, caps = ?(!conn.key.routed).then_some(&caps), "ACP agent initialized");
                         let _ = state.send(ConnState::Ready(Arc::new(Up {
                             cx: cx.clone(),
                             caps,
@@ -1131,6 +1137,9 @@ fn crash_message(
         Some(ExitKind::Unknown) => msg.push_str("exited (unknown status)"),
         None => msg.push_str("connection closed"),
     }
+    if conn.key.routed {
+        return fleet_core::private_paths::hide(&msg);
+    }
     if let Some(error) = error {
         let _ = write!(msg, "; transport error: {}", error.message);
     }
@@ -1165,6 +1174,7 @@ async fn initialize(
     cx: &Cx,
     timeout: Duration,
     elicitation_form: bool,
+    routed: bool,
 ) -> Result<AgentCaps, ConnectError> {
     let mut capabilities = ClientCapabilities::default();
     if elicitation_form {
@@ -1177,6 +1187,7 @@ async fn initialize(
     let response = match tokio::time::timeout(timeout, cx.send_request(request).block_task()).await
     {
         Err(_) => return Err(ConnectError::Timeout("initialize")),
+        Ok(Err(_)) if routed => return Err(ConnectError::Protocol("initialize failed".into())),
         Ok(Err(error)) => {
             return Err(ConnectError::Protocol(format!(
                 "initialize failed: {}",
@@ -1224,19 +1235,21 @@ async fn initialize(
 
 /// Applies the agent config to what the agent advertised: the version gate,
 /// the forced HTTP MCP support and the sign-in hint.
-fn admit(agent: &AcpAgentConfig, mut caps: AgentCaps) -> Result<AgentCaps, ConnectError> {
+fn admit(agent: &AcpAgentConfig, caps: AgentCaps, routed: bool) -> Result<AgentCaps, ConnectError> {
     if let Some((major, minor)) = agent.min_version {
         let found = caps.agent_version.as_deref().and_then(major_minor);
         if found.is_none_or(|v| v < (major, minor)) {
+            let reported = caps.agent_version.as_deref().filter(|_| !routed);
             return Err(ConnectError::Launch {
                 program: agent.command.display().to_string(),
                 message: format!(
                     "agent version {} is not supported; fleet needs {major}.{minor} or later",
-                    caps.agent_version.as_deref().unwrap_or("(not reported)")
+                    reported.unwrap_or("(not reported)")
                 ),
             });
         }
     }
+    let mut caps = caps;
     caps.mcp_http |= agent.force_mcp_http;
     caps.login_hint.clone_from(&agent.login_hint);
     Ok(caps)
@@ -1626,6 +1639,7 @@ pub(crate) mod tests {
                 );
                 let held = pool.acquire(Placement {
                     agent: &conn.agent,
+                    routed: false,
                     mode: PermissionMode::Ask,
                     env: Vec::new(),
                     inherited: InheritedEnv::Vars(Vec::new()),
@@ -2529,12 +2543,12 @@ pub(crate) mod tests {
             ..AgentCaps::default()
         };
 
-        let error = admit(&agent, caps("1.4.99")).expect_err("agy 1.4 must not be admitted");
+        let error = admit(&agent, caps("1.4.99"), false).expect_err("agy 1.4 must not be admitted");
         assert!(matches!(error, ConnectError::Launch { program, message }
             if program == "agy" && message == "agent version 1.4.99 is not supported; fleet needs 1.5 or later"));
         for version in ["1.5.0", "1.5.13"] {
             assert!(
-                admit(&agent, caps(version)).is_ok(),
+                admit(&agent, caps(version), false).is_ok(),
                 "refused agy {version}"
             );
         }

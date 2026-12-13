@@ -12,6 +12,7 @@ pub(crate) enum UnsentCause {
     AutomaticResumeDisabled,
     AntigravityLaunchDisabled,
     WakeOpenRefused,
+    OpenFailed,
     OpeningInProgress,
     StartupEffortRefused,
     WaitExpiryCheck,

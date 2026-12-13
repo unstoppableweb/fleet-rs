@@ -16,7 +16,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use compact_str::CompactString;
@@ -164,6 +164,8 @@ pub struct SessionSpec {
     pub on_process: Option<ProcessHook>,
     /// Rechecks a daemon prerequisite after an adapter waits to open or send.
     pub check_open: Option<OpenCheck>,
+    /// Authority for the open in progress.
+    pub open_authority: Option<(AuthorityEpoch, Arc<AtomicBool>)>,
     /// How much of the daemon's own environment the harness process inherits.
     pub env_inherit: EnvInherit,
     /// How `resume` is applied (continue the conversation or fork it).
@@ -258,7 +260,20 @@ impl std::fmt::Debug for SessionSpec {
 impl SessionSpec {
     /// Rechecks the daemon prerequisite immediately before a launch or open request.
     pub fn ensure_can_open(&self) -> Result<(), HarnessError> {
+        AuthorityEpoch::check(self.open_authority.as_ref().map(|(epoch, _)| epoch))?;
         check_admission(self.check_open.as_ref())
+    }
+
+    /// The check for a spawn or native open that may wait for admission.
+    pub fn launch_check(&self) -> Option<OpenCheck> {
+        let build = self.check_open.clone();
+        let Some((epoch, committed)) = self.open_authority.clone() else {
+            return build;
+        };
+        Some(Arc::new(move || {
+            AuthorityEpoch::check(Some(&epoch))?;
+            check_admission(build.as_ref()).map(|()| committed.store(true, Ordering::Relaxed))
+        }))
     }
 
     /// A minimal spec for tests: new session in `cwd`.
@@ -282,6 +297,7 @@ impl SessionSpec {
             credential: None,
             on_process: None,
             check_open: None,
+            open_authority: None,
             env_inherit: EnvInherit::default(),
             resume_mode: ResumeMode::default(),
             reasoning_effort: None,

@@ -1621,11 +1621,13 @@ impl Kernel {
                         "this create requires a connection subscription",
                     ));
                 }
-                let auth = self.reach.authority(&ctx.caller).await;
-                let receipt = Box::pin(
-                    self.sessions
-                        .create_with_authority_for_method(ctx, req, &auth, create_id, method),
-                )
+                let receipt = Box::pin(self.sessions.create_with_authority_for_method(
+                    ctx,
+                    req,
+                    &self.reach,
+                    create_id,
+                    method,
+                ))
                 .await?;
                 Ok(if create_with_turn {
                     S::SessionCreated(receipt)

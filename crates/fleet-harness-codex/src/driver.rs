@@ -489,6 +489,7 @@ impl HarnessDriver for CodexDriver {
             && matches!(plan.kind, OpenKind::Resume { .. } | OpenKind::Fork { .. })
             && !config.0.contains_key("model_provider");
         if self.cfg.disable_ambient_mcp || native_provider {
+            check_admission(plan.build_check.as_ref())?;
             self.prepare_thread_config(&conn, &plan.cwd, &mut config, native_provider)
                 .await?;
         }
@@ -1339,7 +1340,7 @@ pub(crate) fn plan_open(cfg: &CodexConfig, spec: &SessionSpec) -> Result<OpenPla
     };
     Ok(OpenPlan {
         profile,
-        build_check: spec.check_open.clone(),
+        build_check: spec.launch_check(),
         kind,
         model,
         cwd: spec.cwd.to_string_lossy().into_owned(),

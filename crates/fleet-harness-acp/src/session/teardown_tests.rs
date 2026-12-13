@@ -24,6 +24,7 @@ async fn test_slot(
 ) -> Result<Slot, HarnessError> {
     pool.acquire(crate::pool::Placement {
         agent: &conn.agent,
+        routed: false,
         mode,
         env: Vec::new(),
         inherited: crate::env::InheritedEnv::Vars(Vec::new()),
@@ -353,6 +354,7 @@ fn launch_in_mode(
     let launch = Launch {
         owner: fleet_core::SessionId::new(),
         build_check: None,
+        open_check: None,
         cx,
         agent: Arc::clone(&conn.agent),
         conn,

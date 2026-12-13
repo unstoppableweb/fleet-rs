@@ -3670,8 +3670,11 @@ that harness is gone or at its usage limit and costs no model call.
 - A keyed session create binds every ledger outcome to the verified caller,
   method, and request with SHA-256. A session credential alone does not verify
   the caller. A keyed create without a verified caller returns a conflict.
-  So does a replay with a missing or different binding. A session row alone
-  does not prove that the effort was confirmed or the prompt was dispatched.
+  So does a replay with a missing or different binding. Fleet replays a keyed
+  create receipt only for the same verified caller and matching request, and
+  checks the current permission floor before a new create or launch. A session
+  row alone does not prove that the effort was confirmed or the prompt was
+  dispatched.
   If the ledger cannot prove the startup outcome, the retry returns a conflict
   and does not send the prompt again.
 - `create_session_with_turn` uses the same create path as `create_session`.
@@ -7414,6 +7417,22 @@ restart, ordered idle-neighbor updates, all three staging caps at cutover,
 and one-session process isolation. Check visible recovery guidance, binding
 repair and that dispatch-block repair cannot clear the native fence.
 
+**ri preset (`ri`).** Setting `[ri].binary` registers the built-in ri
+preset unless a custom agent already uses the `ri` ID. When an ACP request
+omits the agent, Fleet uses `[acp].default_agent`. If `[acp].default_agent`
+names an unknown agent, `fleetd` warns and ignores it in two cases: no ACP
+agent is registered and `[ri].binary` is unset, or `[acp].agents` is unset
+and no custom ACP agent is configured (the Antigravity preset does not count
+in the second case). In every other case `fleetd` refuses to start.
+Fleet ignores a default that names the
+automatically registered Antigravity preset; list Antigravity in `[acp].agents`
+to make it the default. Without an explicit default, Fleet uses the sole
+configured agent, excluding the automatically registered Antigravity preset.
+If multiple agents count
+toward the implicit default, the request must name an agent. Set
+`[acp].default_agent` to keep an existing default when adding ri.
+The ri preset is experimental. Do not set `[ri].binary` for a routed endpoint yet.
+
 **Antigravity preset (`antigravity`).** The daemon registers the
 preset by default. An explicit `[acp].agents` list replaces the default list.
 Set `[antigravity] enabled = false` to disable the built-in preset, even if
@@ -8826,6 +8845,12 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   Queued sends check this rule in their delivery guard. Spawns check before
   launch and guard the child's initial turn after admission and opening; a
   refused first turn stops the child and settles its delegation `failed`.
+  Fleet retries a delegate open when the permission check moves, but only
+  before a launch, a native request or a durable ACP reservation. A
+  permission lowering after ACP initialization, or after a reservation,
+  ends the attempt. For a delegate with a session row, Fleet records
+  `Failed` and gives the parent the reason. The first-turn permission check
+  still applies.
   Mail merged into another turn first passes a cheap synchronous filter
   (recorded process floors only, with no OS probe under the broker lock),
   then travels as separate text blocks with independent queued guards. The

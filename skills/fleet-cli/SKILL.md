@@ -187,6 +187,28 @@ project   a repository fleet knows (it keeps its own bare mirror)
   out of the default route. If the user records an opt-out on an ancestor
   later, already-running descendants keep their route until they end or the
   user stops them.
+
+  To enable the ri preset, set `[ri].binary` to the absolute path of the ri
+  executable and restart `fleetd`. Fleet launches the preset from that path and
+  passes endpoint credentials only to the configured executable. Select ri
+  with `--harness acp --agent ri`. The preset defaults to Full Access. To set
+  the mode explicitly, use `--mode full-access`. For routed sessions, select an
+  OpenAI Chat endpoint. ri requires a gateway route for OpenAI Chat endpoints
+  with static headers.
+  The ri preset is experimental. Do not set `[ri].binary` for a routed endpoint yet.
+
+  Setting `[ri].binary` adds ri to the configured ACP agents. If a request
+  omits its agent, Fleet uses `[acp].default_agent`. If `[acp].default_agent`
+  names an unknown agent, `fleetd` warns and ignores it in two cases: no ACP
+  agent is registered and `[ri].binary` is unset, or `[acp].agents` is unset
+  and no custom ACP agent is configured (the Antigravity preset does not count
+  in the second case). In every other case `fleetd` refuses to start.
+  Fleet ignores a default that names the
+  automatically registered Antigravity preset; list Antigravity in `[acp].agents`
+  to make it the default. Without an explicit default, Fleet uses the sole
+  configured agent, excluding the automatically registered Antigravity preset.
+  When adding ri creates multiple choices, name the agent
+  in the request or set `[acp].default_agent` to keep your previous default.
 - Modes (`--mode`): `ask` (default), `accept-edits`, `plan`, `full-access`. fleet
   never raises a session above the mode it was created with.
 
@@ -348,6 +370,11 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
   `fleet_delegate_message`, `fleet_send_message`), including what they queue: a message
   held for a later turn is dropped if its sender was narrowed by then, and a delegate
   still waiting for its first slot is not started (its delegation fails).
+  Fleet retries a delegate's open when the permission check moves, but only
+  before a launch, a native request or a durable ACP reservation. A
+  permission lowering after that point ends the attempt: the delegate's
+  session is recorded as failed and the parent gets the reason. The
+  first-turn permission check still applies.
 - Data root: `--home DIR` or `$FLEET_HOME` (default `~/.fleet`). The daemon and its
   socket are per data root. A different root is a different, independent fleet.
   Unix socket paths have a length limit: keep the root short (`/tmp/fl-x`).

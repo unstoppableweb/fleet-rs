@@ -209,6 +209,12 @@ does not start, and that run ends `failed`; a delegate still queued for its firs
 not started, and its delegation ends `failed`. The same holds for `fleet_send_message` mail held for a busy or parked
 recipient: it is dropped from the recipient's next turn instead of delivered.
 
+Fleet retries a delegate's open when the permission check moves, but only
+before a launch, a native request or a durable ACP reservation. If your level
+is lowered after that point, the open ends, the delegate's session is
+recorded as failed, and the parent gets the reason. The first-turn check
+still applies.
+
 `fleet_delegate_stop`: `delegate`*, `scope` (`session` default: only this delegate;
 `tree`: it and everything below). Stopping is idempotent and, for
 you, final: only a user can reopen it (`fleet session resume`). A
