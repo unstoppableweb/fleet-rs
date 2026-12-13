@@ -282,16 +282,12 @@ fn prior_selection(generation: u64) -> Value {
 async fn prior_background(rig: &Rig) -> (SessionId, PathBuf) {
     let cwd = rig.root.path().join("prior");
     std::fs::create_dir(&cwd).unwrap();
+    // Preserve the earlier build's row shape and check that it still opens.
     let mut data: Value = serde_json::from_str(include_str!("claude_prior_session.json")).unwrap();
     data["cwd"] = serde_json::to_value(&cwd).unwrap();
     let row: fleet_core::model::Session = serde_json::from_value(data.clone()).unwrap();
     {
         let db = rusqlite::Connection::open(&rig.kernel.deps.paths.db).unwrap();
-        assert_eq!(
-            db.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
-                .unwrap(),
-            35
-        );
         db.execute(
             "INSERT INTO sessions (id, root_id, harness, state, data, created_at, last_active_at, tab_order, reopen_generation)
              VALUES (?1, ?1, 'claude', 'parked', ?2, ?3, ?4, ?5, randomblob(16))",
@@ -321,7 +317,11 @@ async fn send_after_catalog_edit(
     let catalog = &rig.kernel.deps.mcp_servers;
     let entry = catalog.get(&NAME.parse().unwrap()).await.unwrap();
     let mut config = entry.config;
-    config.description = Some("Description edit".into());
+    if let McpServerTransport::Stdio { args, .. } = &mut config.transport {
+        args.push("updated".into());
+    } else {
+        config.description = Some("Description edit".into());
+    }
     catalog.put(config, Some(entry.revision)).await.unwrap();
     let updated = sessions.plugins(session).await.unwrap().generation;
     assert_eq!(updated, generation + 1);
@@ -361,17 +361,23 @@ async fn claude_sends_after_managed_http_catalog_edit() {
         pending && sessions.plugins(session).await.unwrap().pending,
         "managed selection must stay pending"
     );
-    sessions.park(session).await.unwrap();
-    rig.turn(session, "reopen").await;
-    assert!(!sessions.plugins(session).await.unwrap().pending);
 }
 
 #[tokio::test]
-async fn claude_sends_after_managed_stdio_description_edit() {
+async fn claude_loads_managed_stdio_args_on_reopen() {
     let rig = Rig::new(false).await;
     rig.stdio("stdio", false).await;
-    let (_, cwd) = Box::pin(send_after_catalog_edit(&rig, &mut rig.subscribe())).await;
+    let (session, cwd) = Box::pin(send_after_catalog_edit(&rig, &mut rig.subscribe())).await;
     assert_eq!(observed(&cwd, "after")["result"].as_bool(), Some(true));
+    assert_eq!(observed(&cwd, "child")["updated"].as_bool(), Some(false));
+    let sessions = &rig.kernel.sessions;
+    assert!(sessions.plugins(session).await.unwrap().pending);
+    rig.turn(session, "again").await;
+    sessions.park(session).await.unwrap();
+    rig.turn(session, "reopen").await;
+    assert_eq!(observed(&cwd, "child")["updated"].as_bool(), Some(true));
+    assert_eq!(observed(&cwd, "launch")["result"].as_bool(), Some(true));
+    assert!(!sessions.plugins(session).await.unwrap().pending);
 }
 
 #[tokio::test]

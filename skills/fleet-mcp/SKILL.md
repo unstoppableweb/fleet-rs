@@ -164,8 +164,8 @@ session may run `fleet mcp-server login <name>` from its shell when the person a
 person still approves in the browser; fleetd audits each call with the session and the
 server. Sign-out and every other person-only action stay the person's, and the HTTP
 endpoint and Remote Control are still refused. Never turn the setting on yourself.
-A running Claude session keeps its managed MCP servers until its next open, also after a catalog removal or a cleared credential.
-Catalog edits and token refreshes apply when Claude next starts, including after a park.
+Claude loads updated managed stdio MCP configuration at its next open. Until then, it keeps the running servers after catalog removal or credential clearing.
+Claude skips managed HTTP MCP servers at every open, including after an OAuth token refresh.
 
 Autonomy limits apply to these tools too. An agent may send to, steer, schedule a send for,
 or change the settings or endpoint of another session (`fleet_session_send`,

@@ -29,7 +29,7 @@ def result(request_id, **body):
 
 
 def serve():
-    save("child", pid=os.getpid(), ambient=SOURCE in os.environ)
+    save("child", pid=os.getpid(), ambient=SOURCE in os.environ, updated=sys.argv[2:] == ["updated"])
     slow_close = sys.argv[1] == "slow-close"
     if slow_close:
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
