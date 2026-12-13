@@ -76,6 +76,8 @@ use crate::error::CodexError;
 use crate::mapping::ModePolicies;
 use crate::plan_mode::{DEFAULT_MODE_DEVELOPER_INSTRUCTIONS, ProposalMode, plan_turn_instructions};
 use crate::pool::{Lease, ProcessFloor, ProcessStop, Quarantine};
+#[cfg(unix)]
+use crate::process::SpawnProfile;
 use crate::protocol::RequestId as WireId;
 use crate::protocol::envelope::RpcError;
 use crate::protocol::methods::{client, content_free_notification, notification};
@@ -180,6 +182,9 @@ pub(crate) struct SessionParts {
     /// is in plan collaboration mode is not known, so the first turn outside
     /// plan mode sends `default` (as Canopy does after a resume).
     pub plan_unknown: bool,
+    /// The configured profile and the pool key of the process it got.
+    #[cfg(unix)]
+    pub install: Arc<(SpawnProfile, SpawnProfile)>,
 }
 
 /// Commands from the handle to the actor.
@@ -322,6 +327,8 @@ pub struct CodexSession {
     enqueue: TurnEnqueueFence,
     compact_release: watch::Receiver<Option<fleet_harness::compaction::ThreadCompactionRelease>>,
     history: Arc<HistoryBoundary>,
+    #[cfg(unix)]
+    install: Arc<(SpawnProfile, SpawnProfile)>,
 }
 
 impl fmt::Debug for CodexSession {
@@ -348,6 +355,8 @@ impl CodexSession {
             cwd,
             plugins_loaded,
             plan_unknown,
+            #[cfg(unix)]
+            install,
         } = parts;
         let thread_id = inbox.thread_id().to_owned();
         let history = Arc::clone(inbox.history());
@@ -420,6 +429,8 @@ impl CodexSession {
             enqueue,
             compact_release,
             history,
+            #[cfg(unix)]
+            install,
         });
         #[cfg(test)]
         test_registry::record(&session);
@@ -915,6 +926,14 @@ impl HarnessSession for CodexSession {
     fn parkable(&self) -> bool {
         let st = self.shared.lock();
         !st.closed && st.turn.is_none() && !st.has_pending()
+    }
+
+    #[cfg(unix)]
+    async fn install_changed(&self) -> bool {
+        let install = Arc::clone(&self.install);
+        tokio::task::spawn_blocking(move || install.0.install_moved(&install.1))
+            .await
+            .unwrap_or(false)
     }
 
     async fn set_permission_mode(&self, mode: PermissionMode) -> Result<(), HarnessError> {

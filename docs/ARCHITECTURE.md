@@ -5532,7 +5532,7 @@ the sender's floor, and a delegate's mode is capped at its parent's floor.
 | Harness | Process model |
 |---|---|
 | Claude Code | 1 `claude` process per *active* session (stream-json in/out). Idle sessions are **parked** after an idle timeout (process exits; resume via `--resume <id>`), unless they hold pending approvals/background tasks. |
-| Codex | `codex app-server` pool keyed by immutable spawn profile (binary, resolved to its install path on Unix, permission mode, env, endpoint, config overrides). Many threads share one process. Park unloads with `thread/archive`. If the unload is not confirmed, the thread is quarantined and the process drains (other threads keep running). Fleet retires the process if the connection closes, the unload and the session's turn end are both unconfirmed, or Fleet cannot safely quarantine the thread. Resume reloads the conversation and unarchives it when needed. A process drains if its floor falls below its mode (§4 *Reach*). |
+| Codex | `codex app-server` pool keyed by immutable spawn profile (binary, resolved to its install path on Unix, permission mode, env, endpoint, config overrides). Many threads share one process. Park unloads with `thread/archive`. If the unload is not confirmed, the thread is quarantined and the process drains (other threads keep running). Fleet retires the process if the connection closes, the unload and the session's turn end are both unconfirmed, or Fleet cannot safely quarantine the thread. Resume reloads the conversation and unarchives it when needed. A process drains if its floor falls below its mode (§4 *Reach*). Before each turn, Fleet checks whether the session's configured program now resolves to another program file (path, device or inode). If the session is idle and can park, Fleet parks the thread before the message goes out, resumes it on the current install and sends the message once. Other threads on the old process keep running, and the old process stops after its last lease ends. A session that cannot park keeps its process, warns once per live generation (`harness_install_stale`) and tries again at a later turn. A missing or unreadable program counts as no change. A compaction does not make this check. |
 | ACP | Adapter process pool keyed by `(agent, version, permission mode, env, endpoint)`; one active session per process; `session/load`/`resume` when supported. A process whose floor falls below its mode drains (§4 *Reach*). |
 
 **SessionManager** enforces admission control: global cap on live child
@@ -10207,6 +10207,10 @@ when the harness answers `Unsupported`, park + resume with the new set in the
 `SessionSpec` (restart + resume). A session that is busy with background work
 or cannot resume keeps its old plugins and says so (`plugins_deferred`); any
 failure is a warning notice and a still-pending selection, never a failed turn.
+The same boundary also checks the Codex install: a session whose program now
+resolves to another file is parked and resumed on the current install before
+the turn goes out (see the Codex pooling row), and a session that cannot park
+keeps its process and warns once.
 The one thing that does *not* wait for the boundary is the list of skills and
 commands the composer offers (§7): it follows the stored selection at once, so
 a skill switched off disappears from the `/` menu when it is clicked, not when

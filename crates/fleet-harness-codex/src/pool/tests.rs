@@ -452,11 +452,21 @@ async fn codex_pool_rechecks_retargeted_launcher() {
     });
     let pool = pool(&connector, 64, Duration::from_secs(300));
     let old_lease = pool.acquire(&profile).await.unwrap();
+    let sibling = pool.acquire(&profile).await.unwrap();
+    assert!(!profile.install_moved(old_lease.profile()));
 
     fs::rename(&alias, &launcher).unwrap();
-    let _new = pool.acquire(&profile).await.unwrap();
+    assert!(profile.install_moved(old_lease.profile()));
+    drop(old_lease);
+    let new = pool.acquire(&profile).await.unwrap();
     assert_eq!(connector.connects.load(Ordering::SeqCst), 2);
-    assert!(!old_lease.connection().is_closed());
+    assert!(!sibling.connection().is_closed());
+
+    fs::rename(&launcher, dir.path().join("gone")).unwrap();
+    assert!(
+        !profile.install_moved(new.profile()),
+        "no replacement resolves"
+    );
 }
 
 #[cfg(unix)]

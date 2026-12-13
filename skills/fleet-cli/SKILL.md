@@ -66,6 +66,12 @@ project   a repository fleet knows (it keeps its own bare mirror)
   if the file is still missing.
   If Codex cannot find the program before the first spawn, it returns a
   retryable `unavailable` error without a retry.
+  Before each Codex turn, Fleet checks whether the session's configured program
+  now resolves to another program file. If the session is idle and can park,
+  Fleet parks it before the message goes out and resumes it on the current
+  install; the message is sent once. A session that cannot park keeps its
+  process, shows one `harness_install_stale` warning and tries again at a later
+  turn. A missing or unreadable program counts as no change.
 - The `fleet status` running count can be zero before an accepted turn starts.
   Use `fleet session send --wait` to wait for the turn that the send accepts.
 - **`idle+bg` (and `running+bg`)** in a STATE column: the agent has background work it

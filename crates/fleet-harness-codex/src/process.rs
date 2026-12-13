@@ -184,6 +184,15 @@ impl SpawnProfile {
         self
     }
 
+    /// Whether this configured profile now resolves to another program file
+    /// than `key`, a pool key. A missing program is no change.
+    #[cfg(unix)]
+    pub(crate) fn install_moved(&self, key: &Self) -> bool {
+        let now = self.clone().with_install_key();
+        now.install_file.is_some()
+            && (now.binary != key.binary || now.install_file != key.install_file)
+    }
+
     /// Sets how much of the daemon's environment the process inherits.
     #[must_use]
     pub fn with_env_scope(mut self, scope: EnvScope) -> Self {

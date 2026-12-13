@@ -598,9 +598,9 @@ impl Env {
                             // parks the old harness also with background work
                             // or no resume; any other reopen (a plugin or
                             // settings restart) parks only an idle one.
+                            #[cfg(feature = "test-support")]
+                            self.handoff_park_pause.pause(id).await;
                             let parked = if let Ok(StartTurnOutcome::Handoff(pending)) = reopen {
-                                #[cfg(feature = "test-support")]
-                                self.handoff_park_pause.pause(id).await;
                                 // The send's checks again, in the actor's
                                 // order at the park itself: the sender's
                                 // reach, the same pending handoff, its

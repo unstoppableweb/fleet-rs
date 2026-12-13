@@ -4116,6 +4116,8 @@ fn with_command_mailbox(
         compact_release: handle.compact_release.clone(),
         history: Arc::clone(&handle.history),
         build_check: handle.build_check.clone(),
+        #[cfg(unix)]
+        install: Arc::clone(&handle.install),
     }
 }
 

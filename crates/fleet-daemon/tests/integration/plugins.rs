@@ -117,6 +117,8 @@ struct LogInner {
     opens: Vec<OpenRec>,
     applies: Vec<ApplyRec>,
     turns: Vec<TurnRec>,
+    install: u64,
+    unparkable: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -180,6 +182,7 @@ impl HarnessDriver for RecDriver {
         let roots = Mutex::new(spec.plugin_roots.clone());
         let inner = self.inner.open(spec, sink).await?;
         Ok(Arc::new(RecSession {
+            install: self.log.0.lock().install,
             inner,
             roots,
             log: self.log.clone(),
@@ -190,6 +193,7 @@ impl HarnessDriver for RecDriver {
 
 #[derive(Debug)]
 struct RecSession {
+    install: u64,
     inner: Arc<dyn HarnessSession>,
     roots: Mutex<Vec<PathBuf>>,
     log: Log,
@@ -235,6 +239,14 @@ impl HarnessSession for RecSession {
 
     async fn close(&self, mode: CloseMode) -> Result<fleet_core::model::NativeRef, HarnessError> {
         self.inner.close(mode).await
+    }
+
+    fn parkable(&self) -> bool {
+        !self.log.0.lock().unparkable
+    }
+
+    async fn install_changed(&self) -> bool {
+        self.log.0.lock().install != self.install
     }
 }
 
@@ -522,6 +534,12 @@ fn opens_report(opens: &[OpenRec], sub: &mut Subscription) -> String {
         }
     }
     out
+}
+
+fn count_notices(sub: &mut Subscription, code: &str) -> usize {
+    std::iter::from_fn(|| sub.next().now_or_never().flatten())
+        .filter(|d| matches!(d, Delivery::Event(e) if notice_code(&e.body) == Some(code)))
+        .count()
 }
 
 fn names(view: &[String]) -> Vec<&str> {
@@ -3246,4 +3264,58 @@ async fn builtin_fleet_skills_are_verbatim_and_off_by_default() {
         "built-ins require explicit selection"
     );
     rig.kernel.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_idle_send_resumes_a_stale_session_once_and_a_busy_one_waits() {
+    let rig = rig().await;
+    let mut sub = rig.subscribe();
+    let session = rig.create_slow(None, &[]).await;
+    rig.send(session.id).await.unwrap();
+    rig.wait_running(session.id).await;
+    rig.log.0.lock().install += 1;
+    let err = rig.send(session.id).await.unwrap_err();
+    assert_eq!(err.code, ErrorCode::Conflict);
+    rig.wait_idle(session.id).await;
+    assert_eq!(
+        rig.log.opens().len(),
+        1,
+        "the running turn keeps its install"
+    );
+
+    rig.turn(session.id).await;
+    let opens = rig.log.opens();
+    assert_eq!(opens.len(), 2, "{}", opens_report(&opens, &mut sub));
+    assert!(opens[1].resumed);
+    assert_eq!(rig.log.turns().len(), 2, "the message arrives once");
+    assert_eq!(count_notices(&mut sub, "harness_install_parked"), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_that_turns_unparkable_before_the_park_keeps_its_install() {
+    let rig = rig().await;
+    let mut sub = rig.subscribe();
+    let session = rig.create(None, &[]).await;
+    rig.turn(session.id).await;
+    rig.log.0.lock().install += 1;
+
+    let (reached, release) = rig.kernel.sessions.handoff_park_pause().arm(session.id);
+    let send = rig.send(session.id);
+    tokio::pin!(send);
+    tokio::select! {
+        sent = &mut send => panic!("the send ended before the park: {sent:?}"),
+        _ = reached => {}
+    }
+    rig.log.0.lock().unparkable = true;
+    release.send(()).unwrap();
+    turn_ended(&rig.kernel, session.id, send.await.unwrap()).await;
+    rig.wait_idle(session.id).await;
+    rig.turn(session.id).await;
+    assert_eq!((rig.log.opens().len(), rig.log.turns().len()), (1, 3));
+    assert_eq!(count_notices(&mut sub, "harness_install_stale"), 1);
+
+    rig.log.0.lock().unparkable = false;
+    rig.turn(session.id).await;
+    assert_eq!((rig.log.opens().len(), rig.log.turns().len()), (2, 4));
+    assert_eq!(count_notices(&mut sub, "harness_install_parked"), 1);
 }

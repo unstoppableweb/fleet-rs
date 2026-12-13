@@ -1290,6 +1290,13 @@ pub trait HarnessSession: Send + Sync + std::fmt::Debug {
         true
     }
 
+    /// Whether the configured program now resolves to another install than
+    /// the process this session runs on. Asked before each turn; the daemon
+    /// then parks an idle session so its resume starts the current install.
+    async fn install_changed(&self) -> bool {
+        false
+    }
+
     /// Whether a compaction whose turn the adapter ended itself (a start
     /// that timed out, a deadline, the interrupt watchdog) may still run in
     /// the harness. The conversation may then still be rewritten, so the

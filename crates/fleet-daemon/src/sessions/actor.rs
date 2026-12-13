@@ -125,6 +125,8 @@ use super::pending::{PendingItems, stretched};
 use super::tabs::RowPatch;
 use super::usage::UsageWatch;
 
+const INSTALL_STALE: &str = "The program of this session changed, and Fleet cannot park the session now. It keeps the earlier install, and Fleet tries again at a later turn.";
+const INSTALL_PARKED: &str = "The program of this session changed. Fleet parks the session and resumes it on the current install before it sends the message.";
 pub(super) const MODEL_CHOICE_REQUIRED: &str =
     "Choose a model or reasoning effort again before sending a prompt.";
 use super::{EndedTurn, IngestProvider, IngestStatus, TurnSignalTap, clip_model};
@@ -1553,6 +1555,11 @@ pub(super) struct Actor {
     /// (fleet set it again, or the harness withdrew it mid-connection): the
     /// agent is restarted before its next turn when nothing blocks that.
     full_access_restart: bool,
+    /// A turn asked for a park because the install changed; the accepted
+    /// park says so.
+    install_park: bool,
+    /// The install changed and the session could not park; said once.
+    install_warned: bool,
     /// The harness's own withdrawal (`HarnessEvent::AutomaticWithdrawn`, or
     /// `automatic_withdrawal`) was handled; it is handled once.
     harness_withdrawal_seen: bool,
@@ -1764,6 +1771,8 @@ impl Actor {
             // Granted only to a session opened in full access.
             automatic_withdrawn: !full_access_allowed,
             full_access_restart: false,
+            install_park: false,
+            install_warned: false,
             harness_withdrawal_seen: false,
             approval_mode: None,
             interrupted_turn: None,
@@ -3845,6 +3854,7 @@ impl Actor {
             )?;
             self.settle_plugins().await?;
             self.settle_settings().await?;
+            self.settle_install().await?;
             Some(hold)
         } else {
             // A compaction applies the current model and effort or is refused.
@@ -5063,6 +5073,35 @@ impl Actor {
                 Ok(())
             }
         }
+    }
+
+    /// Parks an idle session whose harness install changed, before the turn
+    /// goes out, so the resume starts the current install. A session that
+    /// cannot park keeps its process, says so once, and tries at a later turn.
+    async fn settle_install(&mut self) -> Result<(), CallError> {
+        if !self.live.handle.install_changed().await {
+            return Ok(());
+        }
+        if self.can_restart_for_plugins() {
+            self.install_park = true;
+            return Err(CallError::Reopen);
+        }
+        if !std::mem::replace(&mut self.install_warned, true) {
+            self.emit_install_notice(Severity::Warning, "harness_install_stale", INSTALL_STALE);
+        }
+        Ok(())
+    }
+
+    fn emit_install_notice(&mut self, severity: Severity, code: &str, message: &str) {
+        self.emitter.emit(EventKind::Notice {
+            notice: Notice {
+                severity,
+                code: code.into(),
+                message: message.into(),
+                limit: None,
+                compaction: None,
+            },
+        });
     }
 
     fn can_restart_for_plugins(&self) -> bool {
@@ -7115,6 +7154,9 @@ impl Actor {
         if reach.is_some_and(|at| !self.env.deps.credentials.authority_settled(at)) {
             let _ = reply.send(Err(crate::credentials::authority_unsettled().into()));
             return;
+        }
+        if self.install_park && mode == CloseMode::Park && policy == ClosePolicy::IdleOnly {
+            self.emit_install_notice(Severity::Info, "harness_install_parked", INSTALL_PARKED);
         }
         self.close_started = Some(started);
         self.closing = Some(Closing {

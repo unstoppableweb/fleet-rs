@@ -517,6 +517,8 @@ impl HarnessDriver for CodexDriver {
 
         let model = plan.model.clone().or(response.thread.model.clone());
         let session = CodexSession::spawn(SessionParts {
+            #[cfg(unix)]
+            install: Arc::new((plan.profile.clone(), lease.profile().clone())),
             build_check: spec.check_open,
             lease,
             inbox,
