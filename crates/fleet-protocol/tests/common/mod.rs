@@ -1113,6 +1113,9 @@ pub(crate) fn all_requests() -> Vec<RequestBody> {
             after: None,
             retry: None,
         },
+        RequestBody::DiscardStagedUploads {
+            session: session_id(),
+        },
     ]
 }
 
