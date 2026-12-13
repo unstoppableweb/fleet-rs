@@ -134,6 +134,8 @@ def peer():
                 inner = (response.get("response") or {}).get("mcp_response") or {}
                 save(f"reply-{request_id}", error=(inner.get("error") or {}).get("message") or response.get("error"))
         if frame["type"] == "control_request":
+            if frame["request"]["subtype"] == "reload_plugins" and frame["request"].get("add_plugins"):
+                Path("plugin-reloaded").touch()
             send(type="control_response", response=dict(subtype="success", request_id=frame["request_id"], response={}))
         if frame["type"] != "user":
             continue

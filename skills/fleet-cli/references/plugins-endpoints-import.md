@@ -86,8 +86,8 @@ creation, independently of `--plugin`.
 
 - A project default only affects **new** sessions; existing sessions are untouched.
 - Fleet stores a session change at once. A running turn continues with its current configuration.
-  Claude keeps its managed MCP servers until restart, including after a park.
-  `fleet session plugins` shows `pending: applies at the next turn`
+  Claude managed MCP changes apply at the next restart or park, also after a catalog removal or a cleared credential.
+  `fleet session plugins` reports a pending ordinary plugin selection
   until the harness has caught up. The composer's command list
   (`fleet session commands <ses>`) follows the stored selection immediately and
   overlays only plugins that the harness can load.

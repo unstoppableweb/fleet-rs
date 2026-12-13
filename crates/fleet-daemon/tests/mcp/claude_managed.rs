@@ -8,7 +8,7 @@ use fleet_core::{
     event::{EventKind, TurnInput},
     mcp_servers::{McpAuth, McpServerConfig, McpServerSource, McpServerTransport, SecretSlot},
     model::{HarnessKind, HarnessRef, SessionState},
-    plugins::PluginPatch,
+    plugins::{PluginPatch, PluginSource},
 };
 use fleet_daemon::{DaemonConfig, DriverRegistry, Kernel, Paths, bus::Delivery, ctx::RequestCtx};
 use fleet_harness_claude::{ClaudeConfig, ClaudeDriver};
@@ -163,6 +163,13 @@ impl Rig {
         })
         .await;
     }
+
+    fn subscribe(&self) -> fleet_daemon::bus::Subscription {
+        self.kernel
+            .bus()
+            .subscribe(SubscriptionFilter::default(), None)
+            .unwrap()
+    }
 }
 
 fn observed(cwd: &std::path::Path, file: &str) -> Value {
@@ -302,7 +309,7 @@ async fn prior_background(rig: &Rig) -> (SessionId, PathBuf) {
     (session, cwd)
 }
 
-async fn send_after_catalog_edit(rig: &Rig) {
+async fn send_after_catalog_edit(rig: &Rig) -> (SessionId, PathBuf) {
     let (session, cwd) = prior_background(rig).await;
     let before = observed(&cwd, "submissions");
     let catalog = &rig.kernel.deps.mcp_servers;
@@ -314,7 +321,7 @@ async fn send_after_catalog_edit(rig: &Rig) {
     let after = observed(&cwd, "submissions");
     assert_eq!(after["pid"], before["pid"], "Claude must not restart");
     assert_eq!(after["count"], 2);
-    assert!(rig.kernel.sessions.plugins(session).await.unwrap().pending);
+    (session, cwd)
 }
 
 #[tokio::test]
@@ -329,14 +336,23 @@ async fn claude_sends_after_managed_http_catalog_edit() {
         McpAuth::None,
     )
     .await;
-    Box::pin(send_after_catalog_edit(&rig)).await;
+    let mut sub = rig.subscribe();
+    let (session, _) = Box::pin(send_after_catalog_edit(&rig)).await;
+    assert!(has_notice(&mut sub, session, HTTP_NOTICE));
+    rig.turn(session, "again").await;
+    assert!(
+        !has_notice(&mut sub, session, HTTP_NOTICE),
+        "repeated managed HTTP notice"
+    );
+    assert!(!rig.kernel.sessions.plugins(session).await.unwrap().pending);
 }
 
 #[tokio::test]
 async fn claude_sends_after_managed_stdio_description_edit() {
     let rig = Rig::new(false).await;
     rig.stdio("stdio", false).await;
-    Box::pin(send_after_catalog_edit(&rig)).await;
+    let (_, cwd) = Box::pin(send_after_catalog_edit(&rig)).await;
+    assert_eq!(observed(&cwd, "after")["result"].as_bool(), Some(true));
 }
 
 #[tokio::test]
@@ -386,11 +402,7 @@ async fn claude_managed_diagnostics_use_fixed_text() {
     let logs = crate::logs();
     let rig = Rig::new(false).await;
     rig.stdio("unavailable", false).await;
-    let mut sub = rig
-        .kernel
-        .bus()
-        .subscribe(SubscriptionFilter::default(), None)
-        .unwrap();
+    let mut sub = rig.subscribe();
     let (session, cwd) = rig.open("first", &[NAME]).await;
     rig.turn(session, "check").await;
     let result = rig
@@ -457,6 +469,15 @@ fn has_notice(sub: &mut fleet_daemon::bus::Subscription, session: SessionId, tex
 async fn claude_managed_http_stays_unavailable() {
     let rig = Rig::new(false).await;
     let _stub = super::oauth_injection::signed_in_claude_http(&rig.kernel, &rig.root).await;
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../fleet-plugins/tests/fixtures/agent-plugins/claude-plugins/ud-perf");
+    let (plugin, _) = rig
+        .kernel
+        .deps
+        .plugins
+        .add(PluginSource::Path { path, root: None })
+        .await
+        .unwrap();
     let path = rig.root.path().join("value");
     std::fs::write(&path, VALUE).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -476,28 +497,20 @@ async fn claude_managed_http_stays_unavailable() {
         .await;
     }
     let before = rig.kernel.deps.endpoints.route_counters();
-    let mut sub = rig
-        .kernel
-        .bus()
-        .subscribe(SubscriptionFilter::default(), None)
-        .unwrap();
+    let mut sub = rig.subscribe();
     let (session, cwd) = rig.open("first", &["static", "bearer", "docs"]).await;
     rig.turn(session, "check").await;
     assert_eq!(observed(&cwd, "launch")["native"].as_bool(), Some(false));
     assert!(has_notice(&mut sub, session, HTTP_NOTICE));
     for enable in [false, true] {
         let names = vec!["static".into(), "bearer".into(), "docs".into()];
-        let patch = if enable {
-            PluginPatch {
-                enable_mcp: names,
-                ..PluginPatch::default()
-            }
+        let mut patch = PluginPatch::default();
+        if enable {
+            patch.enable_mcp = names;
         } else {
-            PluginPatch {
-                disable_mcp: names,
-                ..PluginPatch::default()
-            }
-        };
+            patch.disable_mcp = names;
+            patch.enable.push(plugin.name.clone());
+        }
         rig.kernel
             .sessions
             .change_plugins(
@@ -507,21 +520,16 @@ async fn claude_managed_http_stays_unavailable() {
             .await
             .unwrap();
         rig.turn(session, "check").await;
+        assert!(
+            enable || cwd.join("plugin-reloaded").is_file(),
+            "ordinary plugin update did not reload"
+        );
     }
     assert!(has_notice(&mut sub, session, HTTP_NOTICE));
     assert!(observed(&cwd, "launch")["native"] == false && observed(&cwd, "launch")["sdk"] == 0);
     assert_eq!(rig.kernel.deps.endpoints.route_counters(), before);
-    assert_eq!(
-        rig.kernel
-            .sessions
-            .plugins(session)
-            .await
-            .unwrap()
-            .selection
-            .mcp_servers
-            .len(),
-        3
-    );
+    let info = rig.kernel.sessions.plugins(session).await.unwrap();
+    assert_eq!(info.selection.mcp_servers.len(), 3);
 }
 
 #[cfg(feature = "live")]
@@ -572,11 +580,7 @@ async fn claude_runs_managed_stdio_with_scoped_environment() {
     assert!(native_sign_in);
     let rig = Rig::new(true).await;
     rig.stdio("stdio", true).await;
-    let mut sub = rig
-        .kernel
-        .bus()
-        .subscribe(SubscriptionFilter::default(), None)
-        .unwrap();
+    let mut sub = rig.subscribe();
     let (session, _) = rig.open("first", &[NAME]).await;
     let prompt = format!(
         "Use Bash to run exactly this command: {BASH}\nThen call mcp__managed-test__check with no arguments."

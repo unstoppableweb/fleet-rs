@@ -10398,8 +10398,8 @@ the project defaults and per-session selection. `fleet project plugins` and
 `fleet session plugins` patch them with `--enable-mcp` and `--disable-mcp`;
 `fleet session new --mcp-server` supplies an independent session override, and
 without it the project default applies. Fleet configures Claude's managed servers separately from plugin MCP servers.
-After a catalog edit or token refresh, Claude keeps its current managed MCP servers.
-Changes apply when Claude next starts, including after a park.
+A running Claude session keeps its managed MCP servers until its next open, also after a catalog removal or a cleared credential.
+Catalog edits and token refreshes apply when Claude next starts, including after a park.
 If Fleet cannot read the selection, it refuses the send and asks for a restart.
 For revoked admission, Fleet restarts Claude if teardown succeeds and the session can restart. Otherwise Fleet refuses the send.
 Fleet starts each admitted managed stdio server with a minimal safe environment and that server's configured assignments.

@@ -58,7 +58,6 @@ pub(super) struct PluginState {
     pub(super) applied: AtomicU64,
     /// Fingerprint of the set the harness runs (plugins and managed MCP).
     pub(super) fingerprint: Mutex<Option<String>>,
-    managed_fingerprint: Option<String>,
     /// Active managed OAuth identities admitted by the harness. No allocation
     /// is kept when the selection has no signed-in OAuth servers.
     pub(super) auth_sign_in_ids: Mutex<Option<Vec<(compact_str::CompactString, McpSignInId)>>>,
@@ -79,7 +78,6 @@ impl PluginState {
             desired: AtomicU64::new(0),
             applied: AtomicU64::new(0),
             fingerprint: Mutex::new(None),
-            managed_fingerprint: None,
             auth_sign_in_ids: Mutex::new(None),
             loads_plugins: AtomicBool::new(false),
             command_selection: None,
@@ -190,19 +188,6 @@ fn combined_fingerprint(
     Some(HEXLOWER.encode(&hasher.finalize()))
 }
 
-fn managed_fingerprint(
-    names: &[compact_str::CompactString],
-    managed: &crate::mcp_servers::ManagedMcpSpecs,
-) -> Option<String> {
-    combined_fingerprint(
-        None,
-        names,
-        &managed.revisions,
-        &managed.auth_states,
-        managed.auth_sign_in_ids.as_deref(),
-    )
-}
-
 /// Fingerprint only whether a usable sign-in exists. Token rotation, scopes,
 /// expiry updates, and transient refresh failures keep the same harness spec.
 fn auth_state_fingerprint(state: &McpAuthState) -> u8 {
@@ -270,7 +255,6 @@ impl Env {
                 desired: AtomicU64::new(generation),
                 applied: AtomicU64::new(generation),
                 fingerprint: Mutex::new(None),
-                managed_fingerprint: None,
                 auth_sign_in_ids: Mutex::new(None),
                 loads_plugins: AtomicBool::new(false),
                 command_selection: None,
@@ -352,17 +336,17 @@ impl Env {
         };
         let mcp_fingerprint = combined_fingerprint(
             plugin_fingerprint,
-            &record.selection.mcp_servers,
+            if claude {
+                &[]
+            } else {
+                &record.selection.mcp_servers
+            },
             &managed.revisions,
             &managed.auth_states,
             managed.auth_sign_in_ids.as_deref(),
         );
-        if claude {
-            out.state.managed_fingerprint =
-                managed_fingerprint(&record.selection.mcp_servers, &managed);
-            if out.managed_env_names.is_some() {
-                out.managed_env_names = Some(managed.env_names);
-            }
+        if claude && out.managed_env_names.is_some() {
+            out.managed_env_names = Some(managed.env_names);
         }
         out.fingerprint.clone_from(&mcp_fingerprint);
         *out.state.fingerprint.lock() = mcp_fingerprint;
@@ -666,9 +650,6 @@ pub(super) async fn prepare(
     let managed_revoked = admitted
         .and_then(|admitted| admitted.managed_stdio.as_ref())
         .is_some_and(|stdio| stdio.cancel.is_cancelled());
-    let managed_changed = harness == HarnessKind::Claude
-        && managed_fingerprint(&record.selection.mcp_servers, &managed)
-            != live.plugins.managed_fingerprint;
     notices.extend(managed.notices);
     if harness == HarnessKind::Claude && managed_revoked {
         return Prepared::ManagedRestart {
@@ -676,19 +657,25 @@ pub(super) async fn prepare(
             notices,
         };
     }
-    // Claude keeps its managed configuration until the next open.
-    if managed_changed || plugin_failed {
+    if plugin_failed {
         return Prepared::Skip {
             generation,
             mark_applied: false,
             notices,
         };
     }
-    let auth_changed = *live.plugins.auth_sign_in_ids.lock() != managed.auth_sign_in_ids;
+    // Claude loads managed MCP at open. Its live switch compares ordinary plugins.
+    let claude = harness == HarnessKind::Claude;
+    let managed_names: &[_] = if claude {
+        &[]
+    } else {
+        &record.selection.mcp_servers
+    };
+    let auth_changed = !claude && *live.plugins.auth_sign_in_ids.lock() != managed.auth_sign_in_ids;
     mcp.extend(managed.specs);
     let fingerprint = combined_fingerprint(
         plugin_fingerprint,
-        &record.selection.mcp_servers,
+        managed_names,
         &managed.revisions,
         &managed.auth_states,
         managed.auth_sign_in_ids.as_deref(),
@@ -702,11 +689,7 @@ pub(super) async fn prepare(
     let current = live.plugins.fingerprint.lock().clone();
     let same = match &current {
         Some(fp) => *fp == set.fingerprint,
-        None => {
-            set.roots.is_empty()
-                && set.mcp_servers.is_empty()
-                && record.selection.mcp_servers.is_empty()
-        }
+        None => set.roots.is_empty() && set.mcp_servers.is_empty() && managed_names.is_empty(),
     };
     if same && !auth_changed {
         return if notices.is_empty() {
