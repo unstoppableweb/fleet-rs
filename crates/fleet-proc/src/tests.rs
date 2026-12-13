@@ -494,9 +494,16 @@ async fn kill_all_now_kills_every_group_synchronously_and_refuses_new_spawns() {
     assert_eq!(sup.kill_all_now(), 0);
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum SpawnPause {
+    BeforeStart,
+    Registration,
+    OrphanRecord,
+}
+
 #[derive(Debug)]
 pub(crate) struct SpawnAdmission {
-    pub(crate) after_check: bool,
+    pub(crate) point: SpawnPause,
     arrived: tokio::sync::oneshot::Sender<()>,
     resume: mpsc::Receiver<()>,
 }
@@ -520,7 +527,7 @@ async fn emergency_stop_closes_admission_before_start() {
 
 async fn assert_stop_closes_admission(emergency: bool) {
     let supervisor = Supervisor::new();
-    let (resume, spawn) = pause_spawn(&supervisor, false).await;
+    let (resume, spawn) = pause_spawn(&supervisor, SpawnPause::BeforeStart).await;
 
     if emergency {
         assert_eq!(supervisor.kill_all_now(), 0);
@@ -541,7 +548,7 @@ async fn assert_stop_closes_admission(emergency: bool) {
 
 pub(crate) async fn pause_spawn(
     supervisor: &Supervisor,
-    after_check: bool,
+    point: SpawnPause,
 ) -> (
     mpsc::Sender<()>,
     tokio::task::JoinHandle<crate::Result<crate::Child>>,
@@ -549,7 +556,7 @@ pub(crate) async fn pause_spawn(
     let (arrived, reached_admission) = tokio::sync::oneshot::channel();
     let (resume, suspended) = mpsc::channel();
     supervisor.set_test_admission(SpawnAdmission {
-        after_check,
+        point,
         arrived,
         resume: suspended,
     });

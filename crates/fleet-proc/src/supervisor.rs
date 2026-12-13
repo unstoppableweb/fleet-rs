@@ -334,7 +334,7 @@ impl Supervisor {
         let mut test_admission = self.inner.test_admission.lock().take();
         #[cfg(all(test, unix))]
         let test_start = test_admission
-            .take_if(|admission| !admission.after_check)
+            .take_if(|test| test.point == crate::tests::SpawnPause::BeforeStart)
             .map(crate::tests::SpawnAdmission::pause);
 
         let admission = self.inner.closing.read();
@@ -359,8 +359,7 @@ impl Supervisor {
             removal_generation,
         ) = 'start: {
             #[cfg(all(test, unix))]
-            if let Some(test) = test_admission {
-                test.pause();
+            if test_admission.is_some() {
                 break 'start (reaper::spawn_fixture(), 0);
             }
             let mut cmd = tokio::process::Command::new(&spec.program);
@@ -442,9 +441,25 @@ impl Supervisor {
             pid,
             orphan_token: None,
         };
-        self.inner.children.lock().insert(id, Arc::clone(&shared));
+        {
+            #[cfg(all(test, unix))]
+            if let Some(test) =
+                test_admission.take_if(|test| test.point == crate::tests::SpawnPause::Registration)
+            {
+                test.pause();
+            }
+            &self.inner.children
+        }
+        .lock()
+        .insert(id, Arc::clone(&shared));
         drop(admission);
         deregister.orphan_token = self.inner.config.orphans.as_ref().map(|orphans| {
+            #[cfg(all(test, unix))]
+            if let Some(test) =
+                test_admission.take_if(|test| test.point == crate::tests::SpawnPause::OrphanRecord)
+            {
+                test.pause();
+            }
             let record = OrphanRecord::for_pid(pid, pgid, label.to_string())
                 .with_program(spec.program.to_string_lossy());
             orphans.record_tracked(record)
@@ -663,10 +678,12 @@ mod spawn_tests {
     use std::process::Command;
     use std::ptr;
 
+    use crate::tests::{SpawnPause, pause_spawn};
+
     #[tokio::test]
     async fn stop_snapshot_includes_an_admitted_child() {
         let supervisor = super::Supervisor::new();
-        let (resume, spawn) = crate::tests::pause_spawn(&supervisor, true).await;
+        let (resume, spawn) = pause_spawn(&supervisor, SpawnPause::Registration).await;
         let snapshot = tokio::task::spawn_blocking(move || {
             let ready = supervisor.inner.closing.try_write().is_some();
             let before_resume = ready.then(|| supervisor.close_and_snapshot());
@@ -679,6 +696,25 @@ mod spawn_tests {
         assert_eq!(snapshot.len(), 1, "expected one admitted child");
         assert_eq!(snapshot[0].pid, child.pid());
     }
+
+    #[tokio::test]
+    async fn stop_snapshot_proceeds_during_orphan_recording() {
+        let dir = tempfile::tempdir().unwrap();
+        let orphans = crate::OrphanRegistry::in_run_dir(dir.path()).unwrap();
+        let supervisor = super::Supervisor::with_config(crate::SupervisorConfig {
+            orphans: Some(orphans),
+            ..crate::SupervisorConfig::default()
+        });
+        let (resume, spawn) = pause_spawn(&supervisor, SpawnPause::OrphanRecord).await;
+        let ready = supervisor.inner.closing.try_write().is_some();
+        let snapshot = ready.then(|| supervisor.close_and_snapshot());
+        resume.send(()).unwrap();
+        let child = spawn.await.unwrap().unwrap();
+        let snapshot = snapshot.expect("expected stop snapshot during orphan recording");
+        assert_eq!(snapshot.len(), 1);
+        assert_eq!(snapshot[0].pid, child.pid());
+    }
+
     #[expect(unsafe_code, reason = "read signal dispositions with sigaction")]
     fn assert_dispositions(expected: libc::sighandler_t) {
         for signal in [libc::SIGHUP, libc::SIGINT, libc::SIGQUIT] {
