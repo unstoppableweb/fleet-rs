@@ -488,7 +488,7 @@ fn bound_harness_selects(harnesses: &mut [HarnessInfo]) {
         for agent in harnesses.iter_mut().flat_map(|h| &mut h.agents) {
             if let Some(catalog) = &mut agent.routed_catalogs {
                 catalog.routes.clear();
-                if catalog.default_endpoint.is_none() {
+                if catalog.shared_models && catalog.default_endpoint.is_none() {
                     agent.routed_catalogs = None;
                 }
             }
@@ -2891,15 +2891,27 @@ mod harness_catalog_tests {
         harnesses[0].agents[0].models[0]
             .description
             .push_str(&"x".repeat(MAX_FRAME_LEN - size - 2));
-        bound_harness_selects(&mut harnesses);
-        assert_eq!(harnesses[0].agents[0].models[0].id, "shared");
-        assert!(harnesses[0].agents[0].routed_catalogs.is_none());
-        let response = Response::ok(u64::MAX, ResponseBody::Harnesses(harnesses));
-        for codec in [Codec::Json, Codec::MessagePack] {
-            assert!(
-                Frame::encode_message(codec, &response)
-                    .is_ok_and(|frame| frame.payload.len() < MAX_FRAME_LEN)
+        let mut shared = harnesses.clone();
+        if let Some(catalog) = &mut shared[0].agents[0].routed_catalogs {
+            catalog.shared_models = true;
+        }
+        let model = &mut harnesses[0].agents[0].models[0];
+        model.description.truncate(model.description.len() - 128);
+        for (mut list, shared_models) in [(harnesses, false), (shared, true)] {
+            bound_harness_selects(&mut list);
+            assert_eq!(list[0].agents[0].models[0].id, "shared");
+            let catalog = list[0].agents[0].routed_catalogs.as_ref();
+            assert_eq!(
+                catalog.map(|catalog| catalog.routes.len()),
+                (!shared_models).then_some(0)
             );
+            let response = Response::ok(u64::MAX, ResponseBody::Harnesses(list));
+            for codec in [Codec::Json, Codec::MessagePack] {
+                assert!(
+                    Frame::encode_message(codec, &response)
+                        .is_ok_and(|frame| frame.payload.len() < MAX_FRAME_LEN)
+                );
+            }
         }
     }
 }

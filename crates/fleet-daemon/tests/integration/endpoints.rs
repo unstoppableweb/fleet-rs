@@ -1495,7 +1495,7 @@ async fn endpoint_changes_discard_learned_and_late_selects() {
     let home = TempDir::new().unwrap();
     let cwd = TempDir::new().unwrap();
     let script = r#"
-        select='{"id":"compaction_model","name":"Compaction","type":"select","currentValue":"fast","options":[{"value":"fast","name":"Fast"}]}'
+        select='{"id":"compaction_model","name":"Compaction","category":"model","type":"select","currentValue":"fast","options":[{"value":"fast","name":"Fast"}]}'
         respond() { printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$1" "$2"; }
         while IFS= read -r line; do
             id=$(printf '%s\n' "$line" | /usr/bin/sed -En 's/.*"id":[ ]*([0-9]+|"[^"]+").*/\1/p')

@@ -7512,6 +7512,7 @@ A process-free daemon config test checks that omitting `telemetry` adds
   native sign-in. Cache model and effort catalogs separately for each endpoint
   profile and for native sign-in. `list_harnesses` returns routed catalogs
   separately. An unknown route never falls back to the native model list.
+  ACP catalogs list only the model and thought level selects.
   The Settings sign-in row uses only native sessions as evidence. Damaged
   routed settings log a warning and disable routing without preventing native
   startup. Native and routed conversations cannot cross homes.

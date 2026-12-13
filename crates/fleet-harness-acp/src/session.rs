@@ -4397,12 +4397,10 @@ fn advertised_selects(
         .iter()
         .filter_map(|option| {
             let id = option.id.0.as_ref();
-            if matches!(
+            if !matches!(
                 option.category.as_ref(),
                 Some(
-                    SessionConfigOptionCategory::Model
-                        | SessionConfigOptionCategory::ThoughtLevel
-                        | SessionConfigOptionCategory::Mode
+                    SessionConfigOptionCategory::Model | SessionConfigOptionCategory::ThoughtLevel
                 )
             ) || matches!(
                 id,
@@ -8937,6 +8935,24 @@ mod tests {
                 &[("low", "Low"), ("high", "High")],
             ),
         ]
+    }
+
+    #[test]
+    fn advertised_selects_keep_only_model_and_thought_choices() {
+        use SessionConfigOptionCategory::{Model, ThoughtLevel};
+
+        let mut options = agent_options();
+        let choices = &[("example", "Example")];
+        let mut account = select("account", Model, "example", choices);
+        account.category = None;
+        options.extend([
+            account,
+            select("compaction_model", Model, "example", choices),
+            select("review_depth", ThoughtLevel, "example", choices),
+        ]);
+        let catalog = advertised_selects(&options, true);
+        let ids: Vec<_> = catalog.iter().map(|option| option.id.as_str()).collect();
+        assert_eq!(ids, ["compaction_model", "review_depth"]);
     }
 
     #[test]
