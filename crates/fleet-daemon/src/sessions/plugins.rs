@@ -56,6 +56,9 @@ pub(super) struct PluginState {
     pub(super) desired: AtomicU64,
     /// Generation the harness runs ([`NEVER`] if none).
     pub(super) applied: AtomicU64,
+    pub(super) evaluated: AtomicU64,
+    managed_at_open: Vec<(compact_str::CompactString, u64)>,
+    managed_pending: AtomicBool,
     /// Fingerprint of the set the harness runs (plugins and managed MCP).
     pub(super) fingerprint: Mutex<Option<String>>,
     /// Active managed OAuth identities admitted by the harness. No allocation
@@ -77,6 +80,9 @@ impl PluginState {
         Self {
             desired: AtomicU64::new(0),
             applied: AtomicU64::new(0),
+            evaluated: AtomicU64::new(0),
+            managed_at_open: Vec::new(),
+            managed_pending: AtomicBool::new(false),
             fingerprint: Mutex::new(None),
             auth_sign_in_ids: Mutex::new(None),
             loads_plugins: AtomicBool::new(false),
@@ -254,6 +260,9 @@ impl Env {
             state: PluginState {
                 desired: AtomicU64::new(generation),
                 applied: AtomicU64::new(generation),
+                evaluated: AtomicU64::new(generation),
+                managed_at_open: Vec::new(),
+                managed_pending: AtomicBool::new(false),
                 fingerprint: Mutex::new(None),
                 auth_sign_in_ids: Mutex::new(None),
                 loads_plugins: AtomicBool::new(false),
@@ -347,6 +356,7 @@ impl Env {
         );
         if claude && out.managed_env_names.is_some() {
             out.managed_env_names = Some(managed.env_names);
+            out.state.managed_at_open = managed.revisions;
         }
         out.fingerprint.clone_from(&mcp_fingerprint);
         *out.state.fingerprint.lock() = mcp_fingerprint;
@@ -363,6 +373,7 @@ impl Env {
         out.route_guards = managed.route_guards;
         if failed {
             out.state.applied.store(NEVER, Ordering::Release);
+            out.state.evaluated.store(NEVER, Ordering::Release);
         }
         out
     }
@@ -666,6 +677,10 @@ pub(super) async fn prepare(
     }
     // Claude loads managed MCP at open. Its live switch compares ordinary plugins.
     let claude = harness == HarnessKind::Claude;
+    live.plugins.managed_pending.store(
+        claude && managed.revisions != live.plugins.managed_at_open,
+        Ordering::Relaxed,
+    );
     let managed_names: &[_] = if claude {
         &[]
     } else {
@@ -718,7 +733,10 @@ pub(super) fn mark_applied(
     fingerprint: Option<String>,
 ) {
     *live.plugins.fingerprint.lock() = fingerprint;
-    live.plugins.applied.store(generation, Ordering::Release);
+    if !live.plugins.managed_pending.load(Ordering::Relaxed) {
+        live.plugins.applied.store(generation, Ordering::Release);
+    }
+    live.plugins.evaluated.store(generation, Ordering::Release);
 }
 
 /// The `plugins_applied` notice: the switch happened before this turn.

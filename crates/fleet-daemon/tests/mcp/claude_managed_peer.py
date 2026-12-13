@@ -147,6 +147,8 @@ def peer():
             send(type="system", subtype="background_tasks_changed", tasks=[dict(task_id="test", task_type="local_bash")])
             if NAME in servers:
                 threading.Thread(target=background_probes, daemon=True).start()
+        elif '"again"' in content:
+            send(type="system", subtype="background_tasks_changed", tasks=[])
         elif NAME in servers and '"cancel"' in content:
             ask("tools/call", "hold", name="check", arguments={"probe": "hold"})
             deadline = time.monotonic() + 10

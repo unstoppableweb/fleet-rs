@@ -10399,8 +10399,8 @@ the project defaults and per-session selection. `fleet project plugins` and
 `fleet session new --mcp-server` supplies an independent session override, and
 without it the project default applies. Fleet configures Claude's managed servers separately from plugin MCP servers.
 A running Claude session keeps its managed MCP servers until its next open, also after a catalog removal or a cleared credential.
-Catalog edits and token refreshes apply when Claude next starts, including after a park.
-If Fleet cannot read the selection, it refuses the send and asks for a restart.
+If Claude already inherited a variable, an added `env:` credential reference for it takes effect at the next open.
+Fleet reads the selection at open or settlement. If settlement cannot read it, Fleet refuses the send. The send fast path skips this read.
 For revoked admission, Fleet restarts Claude if teardown succeeds and the session can restart. Otherwise Fleet refuses the send.
 Fleet starts each admitted managed stdio server with a minimal safe environment and that server's configured assignments.
 Fleet checks a 60-second deadline for managed stdio calls. Managed servers in a session share capacity for calls and cancellations. A stalled pipe write can delay completion in that session, including cancellation on another server, until the write times out and Fleet closes the connection. Other sessions are unaffected.

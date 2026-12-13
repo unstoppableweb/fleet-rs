@@ -309,14 +309,22 @@ async fn prior_background(rig: &Rig) -> (SessionId, PathBuf) {
     (session, cwd)
 }
 
-async fn send_after_catalog_edit(rig: &Rig) -> (SessionId, PathBuf) {
+async fn send_after_catalog_edit(
+    rig: &Rig,
+    sub: &mut fleet_daemon::bus::Subscription,
+) -> (SessionId, PathBuf) {
     let (session, cwd) = prior_background(rig).await;
+    has_notice(sub, session, HTTP_NOTICE);
+    let sessions = &rig.kernel.sessions;
+    let generation = sessions.plugins(session).await.unwrap().generation;
     let before = observed(&cwd, "submissions");
     let catalog = &rig.kernel.deps.mcp_servers;
     let entry = catalog.get(&NAME.parse().unwrap()).await.unwrap();
     let mut config = entry.config;
     config.description = Some("Description edit".into());
     catalog.put(config, Some(entry.revision)).await.unwrap();
+    let updated = sessions.plugins(session).await.unwrap().generation;
+    assert_eq!(updated, generation + 1);
     rig.turn(session, "after").await;
     let after = observed(&cwd, "submissions");
     assert_eq!(after["pid"], before["pid"], "Claude must not restart");
@@ -337,21 +345,32 @@ async fn claude_sends_after_managed_http_catalog_edit() {
     )
     .await;
     let mut sub = rig.subscribe();
-    let (session, _) = Box::pin(send_after_catalog_edit(&rig)).await;
-    assert!(has_notice(&mut sub, session, HTTP_NOTICE));
+    let (session, _) = Box::pin(send_after_catalog_edit(&rig, &mut sub)).await;
+    assert!(
+        has_notice(&mut sub, session, HTTP_NOTICE),
+        "missing post-edit HTTP notice"
+    );
+    let sessions = &rig.kernel.sessions;
+    let pending = sessions.plugins(session).await.unwrap().pending;
     rig.turn(session, "again").await;
     assert!(
         !has_notice(&mut sub, session, HTTP_NOTICE),
         "repeated managed HTTP notice"
     );
-    assert!(!rig.kernel.sessions.plugins(session).await.unwrap().pending);
+    assert!(
+        pending && sessions.plugins(session).await.unwrap().pending,
+        "managed selection must stay pending"
+    );
+    sessions.park(session).await.unwrap();
+    rig.turn(session, "reopen").await;
+    assert!(!sessions.plugins(session).await.unwrap().pending);
 }
 
 #[tokio::test]
 async fn claude_sends_after_managed_stdio_description_edit() {
     let rig = Rig::new(false).await;
     rig.stdio("stdio", false).await;
-    let (_, cwd) = Box::pin(send_after_catalog_edit(&rig)).await;
+    let (_, cwd) = Box::pin(send_after_catalog_edit(&rig, &mut rig.subscribe())).await;
     assert_eq!(observed(&cwd, "after")["result"].as_bool(), Some(true));
 }
 
