@@ -372,6 +372,7 @@ impl AcpDriver {
             ));
         }
         let _claim = self.lifecycle.created(key)?;
+        let required = agent.required_account_proxy.is_some();
         let agent = endpoint.and(agent.routed.as_ref()).unwrap_or(agent);
         let slot = self
             .pool
@@ -380,7 +381,7 @@ impl AcpDriver {
                     agent,
                     routed: endpoint.is_some(),
                     mode: source.reopen_mode(),
-                    env: launch_env(agent, endpoint, launch.env)?,
+                    env: launch_env(agent, endpoint, launch.env, required)?,
                     inherited: InheritedEnv::resolve(launch.env_inherit, &agent.env_inherit),
                     plugins: None,
                     native: Some(id),
@@ -445,7 +446,28 @@ pub(crate) fn launch_env(
     agent: &AcpAgentConfig,
     endpoint: Option<&ResolvedEndpoint>,
     edits: &[(String, Option<String>)],
+    required: bool,
 ) -> Result<Vec<(String, Option<String>)>, HarnessError> {
+    if required
+        && (endpoint.is_none()
+            || match &agent.env_from_endpoint {
+                None => true,
+                Some(EndpointEnvMapping::Vars {
+                    base_url,
+                    bearer,
+                    api_key,
+                }) => {
+                    base_url.as_ref().is_none_or(String::is_empty)
+                        || base_url == bearer
+                        || base_url == api_key
+                }
+                _ => false,
+            })
+    {
+        return Err(HarnessError::Unsupported(
+            "required proxy needs an endpoint URL mapping",
+        ));
+    }
     let mut env = Vec::new();
     let gemini = agent.env_from_endpoint == Some(EndpointEnvMapping::Gemini);
     let mut route_edits = Vec::new();
@@ -470,7 +492,7 @@ pub(crate) fn launch_env(
             ))?;
         route_edits = mapping.env_edits(endpoint);
     }
-    if agent.required_account_proxy.is_none() {
+    if !required {
         env.append(&mut route_edits);
     }
     let agent_path = agent.env.iter().find(|(k, _)| k == "PATH").map(|(_, v)| v);
@@ -547,7 +569,8 @@ impl HarnessDriver for AcpDriver {
             .acp_journal
             .as_ref()
             .ok_or(HarnessError::Unsupported("ACP native close recovery"))?;
-        let env = launch_env(agent, spec.endpoint.as_ref(), &spec.env)?;
+        let required = configured.required_account_proxy.is_some();
+        let env = launch_env(agent, spec.endpoint.as_ref(), &spec.env, required)?;
         let inherited = InheritedEnv::resolve(&spec.env_inherit, &agent.env_inherit);
         let slot = self
             .pool
@@ -856,7 +879,8 @@ impl HarnessDriver for AcpDriver {
                 });
             }
         }
-        let env = launch_env(agent, spec.endpoint.as_ref(), &spec.env)?;
+        let required = configured.required_account_proxy.is_some();
+        let env = launch_env(agent, spec.endpoint.as_ref(), &spec.env, required)?;
         let inherited = InheritedEnv::resolve(&spec.env_inherit, &agent.env_inherit);
         // `agy` reads plugins per workspace folder set: the folder is
         // prepared first, and one process serves sessions that send the same

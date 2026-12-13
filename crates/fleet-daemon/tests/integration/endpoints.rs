@@ -1500,7 +1500,106 @@ async fn required_proxy_refuses_same_native_route() {
 }
 
 #[tokio::test]
+async fn same_route_native_choice_without_driver() {
+    let rig = rig_for(RoutingConfig::default(), HarnessKind::Acp).await;
+    let row = create_routed(&rig, "legacy", "").await.unwrap();
+    rig.kernel.sessions.park(row.id).await.unwrap();
+    rig.kernel.shutdown().await;
+    let kernel = Kernel::open_with(
+        Paths::new(rig.home.path()),
+        DaemonConfig::default(),
+        DriverRegistry::new(),
+        Supervisor::new(),
+        RoutingConfig::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        kernel.sessions.get(row.id).await.unwrap().native_sign_in,
+        Some(false)
+    );
+    assert_eq!(
+        kernel
+            .sessions
+            .update_endpoint(row.id, None)
+            .await
+            .unwrap()
+            .native_sign_in,
+        Some(true)
+    );
+    assert_eq!(
+        kernel.sessions.get(row.id).await.unwrap().native_sign_in,
+        Some(true)
+    );
+    kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn required_proxy_activation_during_health_probe() {
+    for stored in [false, true] {
+        let stub = Stub::start().await;
+        let routing = RoutingConfig {
+            account_proxies: if stored {
+                vec![]
+            } else {
+                vec![proxy(&stub, false)]
+            },
+            ..RoutingConfig::default()
+        };
+        let rig = rig_for(routing, HarnessKind::Acp).await;
+        let endpoints = &rig.kernel.deps.endpoints;
+        if stored {
+            stub.reply_body(200, r#"{"data":[]}"#, false);
+            assert!(
+                endpoints
+                    .set_account_proxy(&stub.url(), None)
+                    .await
+                    .unwrap()
+                    .check
+                    .ok
+            );
+        }
+        let release = Arc::new(tokio::sync::Notify::new());
+        stub.replies.lock().push_back(Canned {
+            body: r#"{"data":[]}"#.into(),
+            release: Some(Arc::clone(&release)),
+            ..Canned::new(200, "probe")
+        });
+        let count = stub.seen().len();
+        let probe = endpoints.test_account_proxy();
+        tokio::pin!(probe);
+        tokio::select! {
+            result = &mut probe => panic!("probe finished early: {result:?}"),
+            () = crate::wait::wait_for("health probe request", || async { (stub.seen().len() > count).then_some(()) }) => {}
+        }
+        let create = tokio::time::timeout(
+            Duration::from_secs(5),
+            create_routed(&rig, "required", "cpa-claude"),
+        );
+        let result = tokio::select! {
+            result = &mut probe => panic!("probe finished during activation: {result:?}"),
+            result = create => result,
+        };
+        release.notify_one();
+        assert!(probe.await.unwrap().check.ok);
+        result
+            .expect("activation waited for the health probe")
+            .unwrap();
+        rig.kernel.shutdown().await;
+    }
+}
+
+#[tokio::test]
 async fn required_proxy_refuses_removed_proxy_at_activation() {
+    assert_removed_proxy_refused(false).await;
+}
+
+#[tokio::test]
+async fn required_proxy_refuses_removal_before_registration() {
+    assert_removed_proxy_refused(true).await;
+}
+
+async fn assert_removed_proxy_refused(at_registration: bool) {
     let rig = rig_for(RoutingConfig::default(), HarnessKind::Acp).await;
     let stub = Stub::start().await;
     stub.reply_body(200, r#"{"data":[]}"#, false);
@@ -1517,7 +1616,11 @@ async fn required_proxy_refuses_removed_proxy_at_activation() {
     let sessions = &rig.kernel.sessions;
     sessions.park(row.id).await.unwrap();
     rig.opened.lock().clear();
-    let (prepared, release) = sessions.reopen_prepared_pause().arm(row.id);
+    let (prepared, release) = if at_registration {
+        fleet_daemon::endpoints::pause_before_proxy_register(row.id)
+    } else {
+        sessions.reopen_prepared_pause().arm(row.id)
+    };
     let reopen = rig.call(RequestBody::ResumeSession {
         id: row.id,
         scope: StopScope::Session,
@@ -1527,11 +1630,13 @@ async fn required_proxy_refuses_removed_proxy_at_activation() {
         result = &mut reopen => panic!("reopened before the pause: {result:?}"),
         result = prepared => result.unwrap(),
     }
+    let registered = endpoints.route_counters().registered;
     endpoints.remove_account_proxy().await.unwrap();
     release.send(()).unwrap();
     assert!(reopen.await.is_err());
     assert!(rig.opened.lock().is_empty());
     assert!(endpoints.route_stats(row.id).is_none());
+    assert_eq!(endpoints.route_counters().registered, registered);
     rig.kernel.shutdown().await;
 }
 #[tokio::test]

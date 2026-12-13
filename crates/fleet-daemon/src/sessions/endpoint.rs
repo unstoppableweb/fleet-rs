@@ -247,9 +247,10 @@ impl Env {
         row: &Session,
         endpoint: Option<EndpointId>,
     ) -> ServiceResult<()> {
-        let driver = self.driver_for(row.harness.kind)?;
-        if driver
-            .required_account_proxy(row.harness.agent.as_deref())
+        if self
+            .drivers
+            .get(row.harness.kind)
+            .and_then(|driver| driver.required_account_proxy(row.harness.agent.as_deref()))
             .is_some()
         {
             self.validate_endpoint(row, endpoint).await?;
