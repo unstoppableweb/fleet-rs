@@ -3384,7 +3384,8 @@ that harness is gone or at its usage limit and costs no model call.
   capabilities or offers learned at open; Codex's model list refreshed in the
   background. Drivers report the last two through the harness SPI,
   `HarnessDriver::on_list_changed`, only when the answer really differs; the
-  harness crates know nothing of the daemon), `limits` (`set_limits`, when a
+  harness crates know nothing of the daemon. Endpoint profile changes also
+  invalidate learned routed offers and emit a harnesses event), `limits` (`set_limits`, when a
   stored value was set or forgotten; §9 "Limits"), `mcp_servers` (managed MCP
   catalog changes; §10a), `on_restart` (`set_on_restart`, when the stored
   choice of what a start does with interrupted sessions changed), `canopy`
@@ -7593,6 +7594,7 @@ A process-free daemon config test checks that omitting `telemetry` adds
   native sign-in. Cache model and effort catalogs separately for each endpoint
   profile and for native sign-in. `list_harnesses` returns routed catalogs
   separately. An unknown route never falls back to the native model list.
+  ACP catalogs list only the model and thought level selects.
   The Settings sign-in row uses only native sessions as evidence. Damaged
   routed settings log a warning and disable routing without preventing native
   startup. Native and routed conversations cannot cross homes.
@@ -11892,10 +11894,13 @@ private configuration/build-guard internals. The agent test loop selects
 ## 13. Platforms
 
 macOS Apple Silicon first. Linux: daemon + CLI must build and pass tests
-(CI). Windows: headless libraries and binaries compile for ARM64 and x64.
-Windows runtime support is outside this change, including named-pipe
-transport, process supervision, file vaults, and Windows-specific path
-handling.
+(CI). Windows: headless libraries and binaries compile for ARM64 and x64;
+`fleet-proc` uses anonymous `KILL_ON_JOB_CLOSE` Job Objects and
+`RegisterWaitForSingleObject`. A child is created suspended and resumes
+after job assignment. If the supervisor ends between creation and
+assignment, the suspended child stays suspended and runs no user code.
+Windows does not recover named jobs after a supervisor restart.
+Named-pipe transport, caller classification, vaults, and paths follow later.
 
 **Secure storage needs an OS keychain** (owner decision, 2026-11-10).
 - The vault's key-encryption key lives in the macOS login Keychain or the

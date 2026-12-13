@@ -370,18 +370,20 @@ async fn plugin_catalog_and_project_default_changes_are_announced_once_each() {
 async fn endpoint_and_setting_source_changes_are_announced() {
     let mut rig = rig().await;
     let id = EndpointId::new();
+    // Endpoint changes also invalidate the learned harness catalogs.
+    let changed = [Catalog::Endpoints, Catalog::Harnesses];
     rig.expect(
         R::PutEndpoint {
             profile: profile(id, "http://127.0.0.1:1"),
         },
-        &[Catalog::Endpoints],
+        &changed,
     )
     .await;
     rig.expect(
         R::PutEndpoint {
             profile: profile(id, "http://127.0.0.1:2"),
         },
-        &[Catalog::Endpoints],
+        &changed,
     )
     .await;
     // Saving the same profile again changes nothing.
@@ -395,8 +397,7 @@ async fn endpoint_and_setting_source_changes_are_announced() {
     // A test changes nothing stored.
     rig.expect(R::TestEndpoint { id }, &[]).await;
     rig.expect(R::ListEndpoints, &[]).await;
-    rig.expect(R::RemoveEndpoint { id }, &[Catalog::Endpoints])
-        .await;
+    rig.expect(R::RemoveEndpoint { id }, &changed).await;
 
     let user: SettingSources = "user".parse().unwrap();
     rig.expect(

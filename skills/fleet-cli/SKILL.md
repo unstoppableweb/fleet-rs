@@ -169,6 +169,10 @@ project   a repository fleet knows (it keeps its own bare mirror)
   `routed_catalogs` when endpoint routing is available. The unqualified model
   list is for native sign-in. Claude agents read no `CLAUDE.md` or project skills unless
   `fleet harnesses show claude` says so (see "What Claude agents read from your files").
+  In `fleet harnesses --json`, an ACP agent or endpoint route can include `select_options`.
+  Each option lists its choices and can include a default.
+  Fleet omits `select_options` when the list is empty.
+  Fleet can omit learned route rows or select options near the wire frame limit.
   **Native Antigravity terms.** Section 6 of Google's
   [Antigravity terms](https://antigravity.google/terms) permits running
   unmodified `agy` through ACP. `agy` signs in directly; Fleet never handles
@@ -1547,7 +1551,8 @@ fleet harnesses set claude --setting-sources default         # forget the choice
   catalog), `endpoints`, `claude_setting_sources`, `harnesses` (a harness's model
   list), `limits` (the agent limits), `project_plugins of <prj>` (a project's
   defaults; `--project` keeps only that project's). Each is a notice, not the new list: the line names the command
-  that reads it again. Changes in quick succession (a loop of `fleet plugin
+  that reads it again. Changed endpoint saves and removals also emit a
+  `harnesses` event. Changes in quick succession (a loop of `fleet plugin
   add`, an import of small items) come as one line, about a quarter of a second
   after the last; a long run with slower steps (each cloning a repository) can
   still arrive as several lines. In JSON the body is

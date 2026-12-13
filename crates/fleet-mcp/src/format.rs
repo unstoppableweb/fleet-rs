@@ -99,6 +99,8 @@ pub(crate) struct HarnessView {
     pub speed: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub models: Vec<ModelView>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub select_options: Vec<fleet_core::capabilities::SelectOptionInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub routed_catalogs: Option<fleet_protocol::response::RoutedCatalogs>,
 }
@@ -129,6 +131,7 @@ pub(crate) fn harness_views(harnesses: Vec<fleet_protocol::HarnessInfo>) -> Vec<
             reasoning_effort: h.capabilities.reasoning_effort,
             speed: h.capabilities.speed,
             models: model_views(h.models),
+            select_options: Vec::new(),
             routed_catalogs: None,
         });
         for agent in h.agents {
@@ -140,6 +143,7 @@ pub(crate) fn harness_views(harnesses: Vec<fleet_protocol::HarnessInfo>) -> Vec<
                 reasoning_effort: agent.capabilities.reasoning_effort,
                 speed: agent.capabilities.speed,
                 models: model_views(agent.models),
+                select_options: agent.select_options,
                 routed_catalogs: agent.routed_catalogs,
             });
         }
@@ -1194,6 +1198,7 @@ impl ItemView {
 
 #[cfg(test)]
 mod tests {
+    use fleet_core::Capabilities;
     use fleet_core::event::{ToolKind, ToolStatus};
     use fleet_core::model::Worktree;
     use fleet_core::pull_request::{MergeQueuePhase, PullRequestState};
@@ -1201,6 +1206,25 @@ mod tests {
     use fleet_protocol::{DaemonCounters, DaemonInfo, Epoch, GithubAuth, RateLimit};
 
     use super::*;
+
+    #[test]
+    fn harness_view_keeps_native_and_routed_selects() {
+        let select = serde_json::json!({"id": "extra", "name": "Extra", "values": [{"id": "only", "name": "Only"}]});
+        let harnesses = serde_json::from_value(serde_json::json!([{
+            "kind": "acp", "capabilities": Capabilities::default(), "agents": [{
+                "id": "example", "display_name": "Example", "capabilities": Capabilities::default(),
+                "select_options": [select],
+                "routed_catalogs": {"routes": [{"endpoint": fleet_core::EndpointId::new(), "reasoning_effort": false, "select_options": [select]}]}
+            }]
+        }])).unwrap();
+        let views = serde_json::to_value(harness_views(harnesses)).unwrap();
+        assert!(views[0].get("select_options").is_none());
+        assert_eq!(views[1]["select_options"][0], select);
+        assert_eq!(
+            views[1]["routed_catalogs"]["routes"][0]["select_options"][0],
+            select
+        );
+    }
 
     fn pull_request() -> PullRequest {
         PullRequest {

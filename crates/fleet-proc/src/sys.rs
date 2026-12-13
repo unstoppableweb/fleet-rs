@@ -4,7 +4,9 @@
 //! [`ProcError::Unsupported`]. Every signal goes through `pid_of`, which
 //! refuses anything that is not a positive pid greater than 1.
 
-use crate::error::{ProcError, Result};
+#[cfg(not(windows))]
+use crate::error::ProcError;
+use crate::error::Result;
 
 /// The two signals the ladder uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -14,6 +16,7 @@ pub(crate) enum Sig {
 }
 
 /// Where a signal for a supervised child may go.
+#[cfg(any(not(windows), test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Target {
     /// The child's own process group (the group id is the child's pid).
@@ -30,6 +33,7 @@ pub(crate) enum Target {
 /// `unreaped` is the child's pid while it is still unreaped (`None` once the
 /// reap path closed its gate); `leads_group` is whether, checked right
 /// before the signal, the child's process group id equals its pid.
+#[cfg(any(not(windows), test))]
 pub(crate) fn target(unreaped: Option<u32>, leads_group: bool) -> Target {
     match unreaped {
         Some(pid) if valid_pid(pid) && leads_group => Target::Group(pid),
@@ -40,9 +44,10 @@ pub(crate) fn target(unreaped: Option<u32>, leads_group: bool) -> Target {
 
 /// What a non-reaping look (`waitid(WEXITED | WNOHANG | WNOWAIT)`) says about
 /// a child whose gate is open.
+#[cfg(any(not(windows), test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(
-    all(not(unix), not(test)),
+    all(not(unix), not(windows), not(test)),
     expect(
         dead_code,
         reason = "Unix waitid child states are only constructed on Unix"
@@ -62,6 +67,7 @@ pub(crate) enum ChildState {
 }
 
 /// What [`decide`] tells the gate to do.
+#[cfg(any(not(windows), test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Decision {
     /// Where the signal goes.
@@ -74,6 +80,7 @@ pub(crate) struct Decision {
 /// nothing. Only a child that is unreaped and seen running or as an
 /// unreaped zombie is signalled; `NotOurs` closes the gate; an unknown state
 /// sends nothing and leaves the gate as it is.
+#[cfg(any(not(windows), test))]
 pub(crate) fn decide(unreaped: Option<u32>, state: ChildState, leads_group: bool) -> Decision {
     match (unreaped, state) {
         (Some(_), ChildState::NotOurs) => Decision {
@@ -103,6 +110,7 @@ pub(crate) fn owned_by_handle(state: ChildState) -> bool {
 /// A pid that may be signalled: greater than 1 and a positive `pid_t`.
 /// 0 would mean "our own group", 1 is init, and anything above `i32::MAX`
 /// would turn into a negative (group or broadcast) target.
+#[cfg(any(not(windows), test))]
 fn valid_pid(raw: u32) -> bool {
     i32::try_from(raw).is_ok_and(|p| p > 1)
 }
@@ -244,17 +252,23 @@ mod imp {
 
 #[cfg(not(unix))]
 mod imp {
-    use super::{ProcError, Result, Sig};
+    use super::Result;
+    #[cfg(not(windows))]
+    use super::{ProcError, Sig};
 
+    #[cfg(not(windows))]
     pub(crate) fn kill_group(_pgid: u32, _sig: Sig) -> Result<()> {
         Err(ProcError::Unsupported("process-group signalling"))
     }
+    #[cfg(not(windows))]
     pub(crate) fn kill_pid(_pid: u32, _sig: Sig) -> Result<()> {
         Err(ProcError::Unsupported("signalling"))
     }
+    #[cfg(not(windows))]
     pub(crate) fn leads_own_group(_pid: u32) -> bool {
         false
     }
+    #[cfg(not(windows))]
     pub(crate) fn child_state(_pid: u32) -> super::ChildState {
         super::ChildState::Unknown
     }
@@ -280,9 +294,9 @@ mod imp {
 
 #[cfg(all(unix, test))]
 pub(crate) use imp::group_exists;
-pub(crate) use imp::{
-    child_state, claim_sigchld, is_own_group, kill_group, kill_pid, leads_own_group, set_group_nice,
-};
+#[cfg(not(windows))]
+pub(crate) use imp::{child_state, kill_group, kill_pid, leads_own_group};
+pub(crate) use imp::{claim_sigchld, is_own_group, set_group_nice};
 
 #[cfg(test)]
 mod target_tests {
