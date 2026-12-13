@@ -1492,8 +1492,9 @@ fleet session deny <ses> <req>                       # keep planning, send nothi
 - `fleet session plugins <ses> [--enable P] [--disable P] [--enable-skill P:S]
   [--disable-skill P:S] [--enable-mcp NAME] [--disable-mcp NAME]
   [--none | --only P1,P2]` shows (no flags) or changes the selection. A change
-  applies at the next turn and never interrupts a running one. Human and JSON
-  output include enabled managed MCP servers and whether the session is pending.
+  applies at the next turn. A running Claude session keeps its managed MCP servers until
+  its next open, also after a catalog removal, a cleared credential, or a per-session disable. Human and JSON
+  output show enabled managed MCP servers and whether the session is pending.
 - `fleet session new --mcp-server NAME` repeats to override the project's
   managed MCP defaults for that session; without it, the project defaults apply.
 
@@ -1748,7 +1749,7 @@ short version:
 
 - `fleet plugin add <dir-or-git-url>` / `fleet plugin add-marketplace <src> [--preview | --only NAME]`
   put plugins in the catalog; `fleet project plugins <p> --enable X` makes them a
-  project default; `fleet session plugins` is per session; changes apply next turn.
+  project default; `fleet session plugins` is per session.
   Both plugin-selection commands accept repeatable `--enable-mcp NAME` and
   `--disable-mcp NAME` flags for managed servers. Plugin-only `--none` and
   `--only` replacements keep the managed-server selection.
