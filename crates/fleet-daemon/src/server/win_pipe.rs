@@ -19,13 +19,6 @@ use windows_sys::Win32::System::Console::{GetConsoleProcessList, GetConsoleWindo
 use windows_sys::Win32::System::JobObjects::IsProcessInJob;
 use windows_sys::Win32::System::Pipes::{GetNamedPipeClientProcessId, WaitNamedPipeW};
 
-fn os_err(code: u32) -> io::Error {
-    io::Error::from_raw_os_error(i32::try_from(code).unwrap_or(0))
-}
-fn denied(msg: &'static str) -> io::Error {
-    io::Error::new(io::ErrorKind::PermissionDenied, msg)
-}
-
 /// Deterministic Windows named-pipe path: `\\.\pipe\fleetd-<16-hex-sha256(sid || 0 || home)>`.
 pub(crate) fn pipe_path_for_home(home: &Path) -> PathBuf {
     static SID: OnceLock<Option<String>> = OnceLock::new();
@@ -163,13 +156,18 @@ pub(super) fn probe_pipe_is_live(path: &Path) -> io::Result<bool> {
         // SAFETY: Reads thread-local Win32 error (`NOT_FOUND` = 2, `DENIED` = 5, `PIPE_BUSY` = 231).
         match unsafe { GetLastError() } {
             2 => return Ok(false),
-            5 => return Err(denied("named pipe belongs to another user")),
+            5 => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "other user",
+                ));
+            }
             231 if attempt < 4 => {
                 // SAFETY: `wp` is a valid NUL-terminated UTF-16 pipe name; next loop re-opens.
                 let _ = unsafe { WaitNamedPipeW(wp, 20) };
             }
             231 => return Err(busy()),
-            err => return Err(os_err(err)),
+            e => return Err(io::Error::from_raw_os_error(i32::try_from(e).unwrap_or(0))),
         }
     }
     Err(busy())
@@ -198,8 +196,7 @@ mod tests {
     use super::*;
     use io::ErrorKind as K;
     use std::fs::OpenOptions;
-    use std::os::windows::fs::OpenOptionsExt as _;
-    use std::os::windows::io::IntoRawHandle as _;
+    use std::os::windows::{fs::OpenOptionsExt as _, io::IntoRawHandle as _};
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     #[tokio::test]
     async fn named_pipe_path_console_exclusivity_busy_recovery_and_peer_sid() {
@@ -231,27 +228,19 @@ mod tests {
         assert!(probe.await.unwrap().unwrap());
         let _ = listener.accept().await;
         let mut o = OpenOptions::new();
-        o.create(true)
-            .read(true)
-            .write(true)
-            .truncate(true)
-            .custom_flags(0x4000_0000);
-        let dummy = o.open(dir.path().join("x")).unwrap();
+        o.create(true).read(true).write(true).truncate(true);
+        let dummy = o
+            .custom_flags(0x4000_0000)
+            .open(dir.path().join("x"))
+            .unwrap();
         // SAFETY: Valid overlapped handle used solely to trigger a deterministic connect error.
         let brk = unsafe { NamedPipeServer::from_raw_handle(dummy.into_raw_handle()) }.unwrap();
         let keep = listener.2.replace(brk);
-        assert!(
-            listener
-                .accept()
-                .await
-                .unwrap_err()
-                .raw_os_error()
-                .is_some()
-        );
+        let err = listener.accept().await.unwrap_err();
+        assert!(err.raw_os_error().is_some());
         drop(keep);
         let srv = tokio::spawn(async move {
-            let mut s = listener.accept().await.unwrap();
-            let mut buf = [0u8; 4];
+            let (mut s, mut buf) = (listener.accept().await.unwrap(), [0u8; 4]);
             s.read_exact(&mut buf).await.unwrap();
             s.write_all(b"pong").await.unwrap();
             (pipe_client_pid(&s).unwrap(), buf)

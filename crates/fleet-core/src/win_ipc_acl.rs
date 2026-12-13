@@ -135,8 +135,8 @@ fn map_server_sid_err(err: &io::Error) -> io::Error {
 }
 fn verify_server_pid_and_sid(pid: u32, expected: Option<u32>) -> io::Result<(u32, OwnedHandle)> {
     let err = |k, m| Err(io::Error::new(k, m));
-    let r = verify_process_same_user_access(pid, 0x0010_1000);
-    let h = r.map_err(|e| map_server_sid_err(&e))?;
+    let h =
+        verify_process_same_user_access(pid, 0x0010_1000).map_err(|e| map_server_sid_err(&e))?;
     match expected {
         Some(0) => err(io::ErrorKind::InvalidData, "invalid expected pid 0"),
         Some(exp) if pid != exp => err(io::ErrorKind::ConnectionAborted, "daemon pid changed"),
@@ -172,10 +172,7 @@ impl OwnerOnlySd {
         let (wide, mut raw) = (encode_wide_nul(OsStr::new(sddl))?, ptr::null_mut());
         // SAFETY: `wide` is NUL-terminated UTF-16 (`SDDL_REVISION_1` = 1); freed by `LocalMem`.
         let ok = unsafe { sddl_to_sd(wide.as_ptr(), 1, &raw mut raw, ptr::null_mut()) } != 0;
-        let valid = ok && !raw.is_null();
-        valid
-            .then(|| Self(LocalMem(raw)))
-            .ok_or_else(io::Error::last_os_error)
+        nz(ok && !raw.is_null()).map(|()| Self(LocalMem(raw)))
     }
     /// Raw pointer to the underlying Win32 self-relative security descriptor.
     #[must_use]
@@ -261,8 +258,9 @@ fn verify_ancestors_no_reparse(path: &Path) -> io::Result<()> {
 /// Ensures `dir` exists as a non-reparse owner-only directory (`O:{sid}D:P(A;OICI;FA;;;{sid})`).
 pub fn ensure_private_dir(dir: &Path) -> io::Result<()> {
     let (abs, mut opts) = (std::path::absolute(dir)?, OpenOptions::new());
-    opts.read(true).access_mode(0x0002_0080);
-    opts.custom_flags(0x0220_0000);
+    opts.read(true)
+        .access_mode(0x0002_0080)
+        .custom_flags(0x0220_0000);
     let (mut missing, mut cur) = (Vec::new(), abs.as_path());
     loop {
         match std::fs::symlink_metadata(cur) {
@@ -315,9 +313,7 @@ fn open_raw(path: &Path, acc: u32, sh: u32, disp: u32, sd_on: bool, rm: bool) ->
     let file = unsafe { File::from_raw_handle(raw) };
     if let Err(err) = verify_private_handle(&file, false) {
         drop(file);
-        if rm {
-            let _ = std::fs::remove_file(path);
-        }
+        let _ = rm.then(|| std::fs::remove_file(path));
         return Err(err);
     }
     Ok(file)
@@ -359,14 +355,10 @@ mod tests {
         let canon = std::fs::canonicalize(target)?;
         let raw = canon.to_string_lossy();
         let tr = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
-        let (sub, prt): (Vec<u16>, Vec<u16>) = (
-            format!(r"\??\{tr}").encode_utf16().collect(),
-            tr.encode_utf16().collect(),
-        );
-        let (sb, pb) = (
-            u16::try_from(sub.len() * 2).unwrap_or(0),
-            u16::try_from(prt.len() * 2).unwrap_or(0),
-        );
+        let enc16 = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+        let (sub, prt) = (enc16(&format!(r"\??\{tr}")), enc16(tr));
+        let b2 = |v: &[u16]| u16::try_from(v.len() * 2).unwrap_or(0);
+        let (sb, pb) = (b2(&sub), b2(&prt));
         let mut hdr = vec![0x0003u16, 0xA000, 12 + sb + pb, 0, 0, sb, sb + 2, pb];
         hdr.extend(sub.into_iter().chain([0]).chain(prt).chain([0]));
         let mut buf: Vec<u8> = hdr.into_iter().flat_map(u16::to_le_bytes).collect();
@@ -377,10 +369,8 @@ mod tests {
     }
     #[test]
     fn owner_only_sd_and_private_dir_enforce_strict_owner_dacl() {
-        let (sid, sd) = (
-            current_user_sid_string().unwrap(),
-            OwnerOnlySd::for_user_ace("A;;GA").unwrap(),
-        );
+        let sid = current_user_sid_string().unwrap();
+        let sd = OwnerOnlySd::for_user_ace("A;;GA").unwrap();
         let (mut po, mut len, rsd) = (ptr::null_mut::<u16>(), 0u32, sd.raw_descriptor());
         // SAFETY: `rsd` is valid (`SDDL_REVISION_1` = 1, `OWNER | DACL` = 5).
         let ok = unsafe { sd_to_sddl(rsd, 1, 5, &raw mut po, &raw mut len) };
@@ -394,9 +384,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
         let nested = base.join("fresh-home").join("run");
-        for _ in 0..2 {
-            ensure_private_dir(&nested).unwrap();
-        }
+        ensure_private_dir(&nested).unwrap();
+        ensure_private_dir(&nested).unwrap();
         let tok = create_private_file_new(&nested.join("token")).unwrap();
         verify_private_handle(&tok, false).unwrap();
         let lk = open_private_file(&nested.join("fleetd.lock"), true).unwrap();
@@ -407,19 +396,14 @@ mod tests {
         let lk_err = |p: &Path, c| open_private_file(p, c).unwrap_err().kind();
         let sp_err = |pid, exp| verify_server_pid_and_sid(pid, exp).unwrap_err().kind();
         let (ab, mp) = (K::ConnectionAborted, |e| map_server_sid_err(&e).kind());
-        assert_eq!(
-            (lk_err(&hl, false), lk_err(&nested.join("no"), false)),
-            (pd, K::NotFound)
-        );
+        let (no, nx) = (nested.join("no"), me.wrapping_add(4));
+        assert_eq!((lk_err(&hl, false), lk_err(&no, false)), (pd, K::NotFound));
         std::fs::remove_file(&hl).unwrap();
         assert_eq!(
             (sp_err(0x7fff_fff0, None), sp_err(me, Some(0))),
             (ab, K::InvalidData)
         );
-        assert_eq!(
-            (sp_err(me, Some(me.wrapping_add(4))), sp_err(0, None)),
-            (ab, pd)
-        );
+        assert_eq!((sp_err(me, Some(nx)), sp_err(0, None)), (ab, pd));
         assert_eq!((mp(os_err(5)), mp(denied("m"))), (pd, pd));
         assert_eq!(verify_server_pid_and_sid(me, Some(me)).unwrap().0, me);
         let bad_lk = base.join("unsafe.lock");
@@ -430,9 +414,8 @@ mod tests {
             let _ = std::fs::remove_dir_all(&rr);
             let rel = rr.join("run");
             assert!(!rel.is_absolute());
-            for _ in 0..2 {
-                ensure_private_dir(&rel).unwrap();
-            }
+            ensure_private_dir(&rel).unwrap();
+            ensure_private_dir(&rel).unwrap();
             let _ = std::fs::remove_dir_all(&rr);
         }
         let deny = |p: &Path| assert_eq!(ensure_private_dir(p).unwrap_err().kind(), pd);

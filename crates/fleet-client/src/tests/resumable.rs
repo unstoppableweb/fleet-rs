@@ -2,11 +2,12 @@
 //! Windows named pipe (the client reconnects by itself, so it needs a
 //! discoverable daemon).
 
-#[cfg(windows)]
-use std::path::PathBuf;
-#[cfg(windows)]
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+#[cfg(windows)]
+use std::{
+    path::PathBuf,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use fleet_core::Timestamp;
 use fleet_protocol::{
@@ -36,6 +37,18 @@ fn mk_pipe(p: &std::path::Path, first: bool) -> NamedPipeServer {
         .reject_remote_clients(true)
         .create(p)
         .unwrap()
+}
+
+fn mk_disc(pid: u32, socket: std::path::PathBuf) -> Vec<u8> {
+    let d = Discovery {
+        pid,
+        started_at: Timestamp(0),
+        version: "fake".into(),
+        protocol: ProtocolRange::CURRENT,
+        socket,
+        mcp_http: None,
+    };
+    serde_json::to_vec(&d).unwrap()
 }
 
 struct FakeDaemon {
@@ -70,15 +83,7 @@ impl FakeDaemon {
             let first = mk_pipe(&p, true);
             ((p.clone(), tokio::sync::Mutex::new(Some(first))), p)
         };
-        let discovery = Discovery {
-            pid: std::process::id(),
-            started_at: Timestamp(0),
-            version: "fake".into(),
-            protocol: ProtocolRange::CURRENT,
-            socket: socket_path,
-            mcp_http: None,
-        };
-        std::fs::write(&paths.discovery, serde_json::to_vec(&discovery).unwrap()).unwrap();
+        std::fs::write(&paths.discovery, mk_disc(std::process::id(), socket_path)).unwrap();
         Self {
             _dir: dir,
             #[cfg(unix)]
@@ -347,48 +352,31 @@ async fn connector_rejects_remote_unc_pipe_paths() {
         other => panic!("expected io error, got {other:?}"),
     };
     let (daemon, real_pid) = (FakeDaemon::start(), std::process::id());
-    let write_disc = |pid, socket: PathBuf| {
-        let d = Discovery {
-            pid,
-            started_at: Timestamp(0),
-            version: "fake".into(),
-            protocol: ProtocolRange::CURRENT,
-            socket,
-            mcp_http: None,
-        };
-        std::fs::write(&daemon.paths.discovery, serde_json::to_vec(&d).unwrap()).unwrap();
-    };
+    let (conn, t3) = (daemon.connector(), Duration::from_secs(3));
+    let wr = |pid, sock| std::fs::write(&daemon.paths.discovery, mk_disc(pid, sock)).unwrap();
     for bad in [r"\\server\pipe\test", r"\\.\pipe\", r"C:\Temp\not-a-pipe"] {
-        write_disc(1, PathBuf::from(bad));
-        assert_eq!(
-            io_kind(daemon.connector().connect().await.unwrap_err()),
-            K::InvalidInput
-        );
+        wr(1, PathBuf::from(bad));
+        assert_eq!(io_kind(conn.connect().await.unwrap_err()), K::InvalidInput);
     }
-    for ok in [
-        r"\\.\pipe\fleetd-0123456789abcdef",
-        r"\\.\PIPE\fleetd-0123456789abcdef",
-    ] {
-        assert!(crate::client::validate_local_pipe_path(std::path::Path::new(ok)).is_ok());
-    }
-    write_disc(real_pid.wrapping_add(4), daemon.pipe.0.clone());
-    let err = daemon.connector().connect().await.unwrap_err();
+    let ok_p = |s| crate::client::validate_local_pipe_path(std::path::Path::new(s)).is_ok();
+    assert!(ok_p(r"\\.\pipe\fleetd-0123456789abcdef") && ok_p(r"\\.\PIPE\fleetd-0123456789abcdef"));
+    wr(real_pid.wrapping_add(4), daemon.pipe.0.clone());
+    let err = conn.connect().await.unwrap_err();
     assert!(err.is_retryable_connect() && io_kind(err) == K::ConnectionAborted);
     *daemon.pipe.1.lock().await = Some(mk_pipe(&daemon.pipe.0, false));
     let opts = crate::SpawnOptions {
-        timeout: Duration::from_secs(3),
+        timeout: t3,
         ..Default::default()
     };
-    let conn = daemon.connector();
     let (client, _fake) = tokio::join!(conn.connect_or_spawn(&opts), async {
         let stale = daemon.pipe.1.lock().await.take().unwrap();
-        tokio::time::timeout(Duration::from_secs(3), stale.connect())
+        tokio::time::timeout(t3, stale.connect())
             .await
             .unwrap()
             .unwrap();
         *daemon.pipe.1.lock().await = Some(mk_pipe(&daemon.pipe.0, false));
         drop(stale);
-        write_disc(real_pid, daemon.pipe.0.clone());
+        wr(real_pid, daemon.pipe.0.clone());
         daemon.accept().await
     });
     assert_eq!(client.unwrap().daemon().pid, real_pid);
@@ -399,9 +387,6 @@ async fn connector_rejects_remote_unc_pipe_paths() {
     let (res, _fake) = tokio::join!(conn.connect(), daemon.accept_with(&bad));
     assert!(matches!(res, Err(ClientError::ServerIdentity(_))));
     let sub_f = ResumableSubscription::connect(&conn, SubscriptionFilter::default(), None, quick());
-    let (sub, _f2) = tokio::join!(
-        tokio::time::timeout(Duration::from_secs(2), sub_f),
-        daemon.accept_with(&bad)
-    );
+    let (sub, _f2) = tokio::join!(tokio::time::timeout(t3, sub_f), daemon.accept_with(&bad));
     assert!(matches!(sub.unwrap(), Err(ClientError::ServerIdentity(_))));
 }

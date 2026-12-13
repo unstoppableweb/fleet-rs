@@ -892,12 +892,12 @@ mod tests {
 
 #[cfg(all(test, windows))]
 mod win_tests {
-    use std::os::windows::io::AsHandle as _;
-    use std::sync::Arc;
-    use std::time::Duration;
+    use std::{os::windows::io::AsHandle as _, sync::Arc, time::Duration};
 
-    use fleet_proc::{ParentChain, ParentChainStop as S, SpawnSpec, StdioMode, Supervisor};
-    use fleet_proc::{SupervisorConfig, process_start_time};
+    use fleet_proc::{
+        ParentChain, ParentChainStop as S, SpawnSpec, StdioMode, Supervisor, SupervisorConfig,
+        process_start_time,
+    };
 
     use super::{DaemonSession as D, PeerClass as P, Sessions, *};
     use crate::ctx::ProcessIdentity;
@@ -930,13 +930,8 @@ mod win_tests {
         assert_eq!(c0(Some(me)), P::InProcess);
         assert_eq!((c0(None), c0(Some(0))), (P::Uncertain, P::Uncertain));
 
-        let (mp, ch, ld, uk, sh) = (
-            100u32,
-            [(200, 22), (300, 33), (400, 44)],
-            D::Leads(100),
-            D::Unknown,
-            D::Shares(300),
-        );
+        let (mp, ld, uk, sh) = (100u32, D::Leads(100), D::Unknown, D::Shares(300));
+        let ch = [(200, 22), (300, 33), (400, 44)];
         let run_st = |d, a, c: Option<&[u32]>| {
             let ls = |p| (p == 500).then_some(55);
             resolve_windows_startup(mp, d, a, c, || Some((11, ch.to_vec())), ls)
@@ -962,10 +957,8 @@ mod win_tests {
         );
         let bad_con = run_st(false, false, Some(&[mp, 300, 999]));
         assert_eq!((bad_con.0, bad_con.3), (uk, true));
-        assert_eq!(
-            resolve_windows_startup(mp, false, false, Some(&[mp, 300]), || None, |_| None).0,
-            uk
-        );
+        let no_wk = resolve_windows_startup(mp, false, false, Some(&[mp, 300]), || None, |_| None);
+        assert_eq!(no_wk.0, uk);
 
         let job = fleet_proc::create_agents_job().unwrap();
         let sup = Supervisor::with_outer_job(SupervisorConfig::default(), Arc::clone(&job));
@@ -1005,10 +998,8 @@ mod win_tests {
             pid: cpid,
             start_time: cst,
         });
-        assert_eq!(
-            (live(me, in_job, &det), live(other, true, &olead)),
-            (P::Agent { root }, P::Agent { root: None })
-        );
+        let (a1, a2) = (live(me, in_job, &det), live(other, true, &olead));
+        assert_eq!((a1, a2), (P::Agent { root }, P::Agent { root: None }));
         assert_eq!(live(other, false, &mshar), P::SharedSession);
         assert_eq!(
             (live(other, false, &pme), live(other, false, &punk)),

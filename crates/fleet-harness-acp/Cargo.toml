@@ -20,6 +20,7 @@ fleet-proc.workspace = true
 agent-client-protocol = { workspace = true, features = ["unstable_end_turn_token_usage", "unstable_session_fork"] }
 async-trait.workspace = true
 compact_str.workspace = true
+data-encoding.workspace = true
 futures.workspace = true
 jiff.workspace = true
 iri-string = "0.7.14"

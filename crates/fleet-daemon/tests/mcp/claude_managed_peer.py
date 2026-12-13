@@ -29,7 +29,7 @@ def result(request_id, **body):
 
 
 def serve():
-    save("child", pid=os.getpid(), ambient=SOURCE in os.environ)
+    save("child", pid=os.getpid(), ambient=SOURCE in os.environ, updated=sys.argv[2:] == ["updated"])
     slow_close = sys.argv[1] == "slow-close"
     if slow_close:
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
@@ -124,6 +124,7 @@ def peer():
     save("launch", registered=NAME in servers, sdk=len(servers), result=positive, ambient=ambient, initialized_ack=initialized_ack,
          native=bool(config.get("mcpServers")), assignments=assigned, argv=any(VALUE in arg for arg in sys.argv), registration=VALUE in json.dumps(registration))
     send(type="control_response", response=dict(subtype="success", request_id=init["request_id"], response={}))
+    submissions = 0
     for line in sys.stdin:
         frame = json.loads(line)
         if frame["type"] == "control_response":
@@ -133,14 +134,21 @@ def peer():
                 inner = (response.get("response") or {}).get("mcp_response") or {}
                 save(f"reply-{request_id}", error=(inner.get("error") or {}).get("message") or response.get("error"))
         if frame["type"] == "control_request":
+            if frame["request"]["subtype"] == "reload_plugins" and frame["request"].get("add_plugins"):
+                Path("plugin-reloaded").touch()
             send(type="control_response", response=dict(subtype="success", request_id=frame["request_id"], response={}))
         if frame["type"] != "user":
             continue
+        submissions += 1
+        save("submissions", count=submissions, pid=os.getpid())
         send(type="system", subtype="session_state_changed", state="running")
         content = json.dumps(frame["message"]["content"])
-        if NAME in servers and '"background"' in content:
+        if '"background"' in content:
             send(type="system", subtype="background_tasks_changed", tasks=[dict(task_id="test", task_type="local_bash")])
-            threading.Thread(target=background_probes, daemon=True).start()
+            if NAME in servers:
+                threading.Thread(target=background_probes, daemon=True).start()
+        elif '"again"' in content:
+            send(type="system", subtype="background_tasks_changed", tasks=[])
         elif NAME in servers and '"cancel"' in content:
             ask("tools/call", "hold", name="check", arguments={"probe": "hold"})
             deadline = time.monotonic() + 10

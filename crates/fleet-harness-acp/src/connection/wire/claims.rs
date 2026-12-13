@@ -749,6 +749,7 @@ impl Claims {
         id: &RawJsonRpcId,
         session: &str,
         token: u64,
+        original: Option<&RawJsonRpcId>,
         run: impl FnOnce() -> Result<(), HarnessError>,
     ) -> Result<(), HarnessError> {
         let mut live = self.live.lock();
@@ -757,7 +758,17 @@ impl Claims {
         }) {
             return Err(HarnessError::Closed);
         }
+        if let Some(original) = original
+            && !live.outbound_requests.get(original).is_some_and(|request| {
+                request.state == OutboundState::Writing && request.route == Some(token)
+            })
+        {
+            return Err(HarnessError::Busy);
+        }
         let route = live.route(session, token).ok_or(HarnessError::Closed)?;
+        if original.is_some() && route.state != RouteState::Open {
+            return Err(HarnessError::Busy);
+        }
         run()?;
         if route.state == RouteState::Interrupted {
             route.state = RouteState::Open;

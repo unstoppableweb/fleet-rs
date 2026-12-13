@@ -28,7 +28,6 @@ libc = { workspace = true }
 rustix = { workspace = true, features = ["param"] }
 
 [target.'cfg(windows)'.dependencies]
-sha2 = { workspace = true }
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Storage_FileSystem",

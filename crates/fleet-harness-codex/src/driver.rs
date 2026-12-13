@@ -419,42 +419,59 @@ impl HarnessDriver for CodexDriver {
         spec: SessionSpec,
         sink: EventSink,
     ) -> Result<Arc<dyn HarnessSession>, HarnessError> {
-        #[cfg(unix)]
-        let plan = if self.cfg.patch_bin.is_some() {
-            let (cfg, spec) = (Arc::clone(&self.cfg), spec.clone());
-            tokio::task::spawn_blocking(move || plan_open(&cfg, &spec))
+        let mut retry_error = None;
+        let (plan, _thread_lock, lease) = loop {
+            #[cfg(unix)]
+            let plan = if self.cfg.patch_bin.is_some() {
+                let (cfg, spec) = (Arc::clone(&self.cfg), spec.clone());
+                tokio::task::spawn_blocking(move || plan_open(&cfg, &spec))
+                    .await
+                    .map_err(|err| HarnessError::Unavailable(format!("Codex open: {err}")))?
+            } else {
+                plan_open(&self.cfg, &spec)
+            };
+            #[cfg(not(unix))]
+            let plan = plan_open(&self.cfg, &spec);
+            let plan = match plan {
+                Err(HarnessError::MissingStartFile(program)) => {
+                    let message = format!("cannot execute Codex: {program}");
+                    return Err(retry_error.unwrap_or(HarnessError::Unavailable(message)));
+                }
+                plan => plan?,
+            };
+            // The thread must not load here while an earlier process may still
+            // hold it (two writers of one rollout). Waited for before taking a
+            // lease, so the wait holds no pool slot. The thread lock is held
+            // through the load: no other open of the thread runs in between.
+            let _thread_lock = match plan.kind.loads_thread() {
+                Some(thread_id) => {
+                    let lock = self
+                        .pool
+                        .lock_thread(thread_id, self.cfg.release_wait)
+                        .await?;
+                    self.pool
+                        .await_release(thread_id, self.cfg.release_wait)
+                        .await?;
+                    Some(lock)
+                }
+                None => None,
+            };
+            match self
+                .pool
+                .acquire_checked(
+                    &plan.profile,
+                    plan.kind.loads_thread(),
+                    plan.build_check.as_ref(),
+                )
                 .await
-                .map_err(|err| HarnessError::Unavailable(format!("Codex open: {err}")))??
-        } else {
-            plan_open(&self.cfg, &spec)?
-        };
-        #[cfg(not(unix))]
-        let plan = plan_open(&self.cfg, &spec)?;
-        // The thread must not load here while an earlier process may still
-        // hold it (two writers of one rollout). Waited for before taking a
-        // lease, so the wait holds no pool slot. The thread lock is held
-        // through the load: no other open of the thread runs in between.
-        let _thread_lock = match plan.kind.loads_thread() {
-            Some(thread_id) => {
-                let lock = self
-                    .pool
-                    .lock_thread(thread_id, self.cfg.release_wait)
-                    .await?;
-                self.pool
-                    .await_release(thread_id, self.cfg.release_wait)
-                    .await?;
-                Some(lock)
+            {
+                Ok(lease) => break (plan, _thread_lock, lease),
+                Err(error @ HarnessError::MissingStartFile(_)) if retry_error.is_none() => {
+                    retry_error = Some(error);
+                }
+                Err(error) => return Err(error),
             }
-            None => None,
         };
-        let lease = self
-            .pool
-            .acquire_checked(
-                &plan.profile,
-                plan.kind.loads_thread(),
-                plan.build_check.as_ref(),
-            )
-            .await?;
         spec.ensure_can_open()?;
         let conn = lease.connection().clone();
         if let Some(on_process) = &spec.on_process
@@ -472,6 +489,7 @@ impl HarnessDriver for CodexDriver {
             && matches!(plan.kind, OpenKind::Resume { .. } | OpenKind::Fork { .. })
             && !config.0.contains_key("model_provider");
         if self.cfg.disable_ambient_mcp || native_provider {
+            check_admission(plan.build_check.as_ref())?;
             self.prepare_thread_config(&conn, &plan.cwd, &mut config, native_provider)
                 .await?;
         }
@@ -500,6 +518,8 @@ impl HarnessDriver for CodexDriver {
 
         let model = plan.model.clone().or(response.thread.model.clone());
         let session = CodexSession::spawn(SessionParts {
+            #[cfg(unix)]
+            install: Arc::new((plan.configured, lease.profile().clone())),
             build_check: spec.check_open,
             lease,
             inbox,
@@ -991,6 +1011,10 @@ impl OpenKind {
 /// Everything derived from `(config, spec)` before touching a process.
 pub(crate) struct OpenPlan {
     profile: SpawnProfile,
+    /// The profile before the shim rewrites its program: the install check
+    /// resolves the configured name and search path again.
+    #[cfg(unix)]
+    configured: SpawnProfile,
     build_check: Option<OpenCheck>,
     pub kind: OpenKind,
     pub model: Option<String>,
@@ -1273,6 +1297,8 @@ pub(crate) fn plan_open(cfg: &CodexConfig, spec: &SessionSpec) -> Result<OpenPla
     let scope = (&spec.env_inherit).into();
     let profile = cfg.app_server_profile(mode, overrides, env, scope);
     #[cfg(unix)]
+    let configured = profile.clone();
+    #[cfg(unix)]
     let profile = {
         use fleet_proc::harness_path;
         use std::ffi::{OsStr, OsString};
@@ -1293,7 +1319,8 @@ pub(crate) fn plan_open(cfg: &CodexConfig, spec: &SessionSpec) -> Result<OpenPla
             let mut files = env::split_paths(search).map(|dir| dir.join(name));
             let executable = |meta: Metadata| meta.is_file() && meta.mode() & 0o111 != 0;
             let file = files.find(|file| file.metadata().is_ok_and(executable));
-            let binary = std::path::absolute(file.ok_or_else(missing)?).map_err(|_| missing())?;
+            let file = file.ok_or_else(|| HarnessError::MissingStartFile(display.to_string()))?;
+            let binary = std::path::absolute(file).map_err(|_| missing())?;
             let target = binary.to_str().ok_or_else(missing)?;
             let shim = publish_patch_shim(dir, target)?;
             let policy = config.0.get("shell_environment_policy");
@@ -1321,7 +1348,9 @@ pub(crate) fn plan_open(cfg: &CodexConfig, spec: &SessionSpec) -> Result<OpenPla
     };
     Ok(OpenPlan {
         profile,
-        build_check: spec.check_open.clone(),
+        #[cfg(unix)]
+        configured,
+        build_check: spec.launch_check(),
         kind,
         model,
         cwd: spec.cwd.to_string_lossy().into_owned(),

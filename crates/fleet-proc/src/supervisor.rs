@@ -63,7 +63,7 @@ fn start_with_retry<T, U>(
     mut start: impl FnMut(&mut Command) -> io::Result<T>,
     mut register: impl FnMut(T) -> io::Result<U>,
     backoff: impl FnMut(Duration),
-) -> io::Result<(U, usize)> {
+) -> Result<(U, usize)> {
     retry_busy(
         || {
             let names = removals.map(RwLock::read);
@@ -78,10 +78,18 @@ fn start_with_retry<T, U>(
             let child = start(cmd)?;
             let generation = names.as_ref().map_or(0, |names| names.len());
             drop(names);
-            register(child).map(|registered| (registered, generation))
+            Ok(register(child).map(|registered| (registered, generation)))
         },
         backoff,
     )
+    .map_err(|source| ProcError::Spawn {
+        program: cmd.as_std().get_program().to_string_lossy().into_owned(),
+        source,
+    })?
+    .map_err(|source| ProcError::Io {
+        context: "could not register the child process",
+        source,
+    })
 }
 
 #[cfg(windows)]
@@ -89,21 +97,27 @@ fn start_windows_with_retry(
     spec: &SpawnSpec,
     removals: Option<&RwLock<BTreeSet<String>>>,
     protected_env: &[&str],
-    job_scope: Option<&str>,
     outer_job: Option<std::os::windows::io::BorrowedHandle<'_>>,
     backoff: impl FnMut(Duration),
-) -> io::Result<(reaper::Spawned, usize)> {
+) -> Result<(reaper::Spawned, usize)> {
     retry_busy(
         || {
             let names = removals.map(RwLock::read);
-            let child =
-                crate::win_job::start(spec, names.as_deref(), protected_env, job_scope, outer_job)?;
+            let child = crate::win_job::start(spec, names.as_deref(), protected_env, outer_job)?;
             let generation = names.as_ref().map_or(0, |names| names.len());
             drop(names);
-            crate::win_job::register(child).map(|registered| (registered, generation))
+            Ok(crate::win_job::register(child).map(|registered| (registered, generation)))
         },
         backoff,
     )
+    .map_err(|source| ProcError::Spawn {
+        program: spec.program.to_string_lossy().into_owned(),
+        source,
+    })?
+    .map_err(|source| ProcError::Io {
+        context: "could not register the child process",
+        source,
+    })
 }
 
 /// Default per-child stderr ring capacity.
@@ -216,7 +230,8 @@ impl Supervisor {
     }
 
     /// A supervisor with explicit configuration and an outer Windows Job
-    /// Object passed via `PROC_THREAD_ATTRIBUTE_JOB_LIST` on every spawn.
+    /// Object assigned to every spawned child while suspended
+    /// (`CREATE_SUSPENDED` + `AssignProcessToJobObject` + resume).
     #[cfg(windows)]
     #[must_use]
     pub fn with_outer_job(
@@ -345,17 +360,12 @@ impl Supervisor {
                 reaper::start,
                 |child| reaper::register(child, self.inner.config.reaper),
                 std::thread::sleep,
-            )
-            .map_err(|source| ProcError::Spawn {
-                program: spec.program.to_string_lossy().into_owned(),
-                source,
-            })?
+            )?
         };
         #[cfg(windows)]
         let (
             reaper::Spawned {
                 pid,
-                start_time,
                 gate,
                 leader,
                 stdin,
@@ -365,25 +375,14 @@ impl Supervisor {
             removal_generation,
         ) = {
             use std::os::windows::io::AsHandle;
-            let job_scope = self
-                .inner
-                .config
-                .orphans
-                .as_ref()
-                .map(OrphanRegistry::job_scope);
             let outer_job = self.inner.outer_job.as_deref().map(AsHandle::as_handle);
             start_windows_with_retry(
                 &spec,
                 removals,
                 protected_env,
-                job_scope,
                 outer_job,
                 std::thread::sleep,
-            )
-            .map_err(|source| ProcError::Spawn {
-                program: spec.program.to_string_lossy().into_owned(),
-                source,
-            })?
+            )?
         };
         // We asked for a fresh group with the child as leader.
         let pgid = pid;
@@ -415,16 +414,11 @@ impl Supervisor {
         // Register before the reaper can possibly finish, so removal can
         // never precede insertion.
         self.inner.children.lock().insert(id, Arc::clone(&shared));
-        if let Some(orphans) = &self.inner.config.orphans {
-            #[cfg(windows)]
-            let record =
-                OrphanRecord::with_start_time(pid, pgid, Some(start_time), label.to_string())
-                    .with_program(spec.program.to_string_lossy());
-            #[cfg(not(windows))]
+        let orphan_token = self.inner.config.orphans.as_ref().map(|orphans| {
             let record = OrphanRecord::for_pid(pid, pgid, label.to_string())
                 .with_program(spec.program.to_string_lossy());
-            orphans.record(record);
-        }
+            orphans.record_tracked(record)
+        });
         tracing::debug!(%label, pid, "spawned child");
 
         runtime.spawn(run_child(
@@ -436,6 +430,7 @@ impl Supervisor {
                 inner: Arc::clone(&self.inner),
                 id,
                 pid,
+                orphan_token,
             },
             label,
         ));
@@ -516,13 +511,14 @@ struct Deregister {
     inner: Arc<Inner>,
     id: u64,
     pid: u32,
+    orphan_token: Option<u64>,
 }
 
 impl Drop for Deregister {
     fn drop(&mut self) {
         self.inner.children.lock().remove(&self.id);
-        if let Some(orphans) = &self.inner.config.orphans {
-            orphans.remove(self.pid);
+        if let (Some(orphans), Some(token)) = (&self.inner.config.orphans, self.orphan_token) {
+            orphans.remove_tracked(self.pid, token);
         }
     }
 }
@@ -755,6 +751,21 @@ mod spawn_tests {
 #[cfg(test)]
 mod busy_tests {
     use super::*;
+
+    #[test]
+    fn registration_not_found_is_not_a_spawn_failure() {
+        let error = start_with_retry(
+            &mut Command::new("fake-app-server"),
+            None,
+            &[],
+            |_| Ok(()),
+            |()| Err::<(), _>(io::ErrorKind::NotFound.into()),
+            |_| {},
+        )
+        .unwrap_err();
+        let error: &dyn std::error::Error = &error;
+        assert!(matches!(error.downcast_ref(), Some(ProcError::Io { .. })));
+    }
 
     #[test]
     fn app_server_policy_is_locked_only_for_start_and_refreshed_after_backoff() {

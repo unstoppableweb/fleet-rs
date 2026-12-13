@@ -186,7 +186,6 @@ fn zombie_from(state: &str, threads: impl FnOnce() -> Option<u32>) -> Option<boo
 /// a process could not be read for a reason other than having exited (so it
 /// might be a member). Callers treat `None` as "unknown", never as "none".
 /// Always `None` on platforms that cannot enumerate.
-#[cfg(not(windows))]
 pub(crate) fn group_members(pgid: u32) -> Option<Vec<u32>> {
     imp::group_members(pgid)
 }
@@ -663,6 +662,10 @@ mod imp {
         }
         // SAFETY: `OpenProcess` succeeded and returned a non-null owned handle.
         Ok(unsafe { OwnedHandle::from_raw_handle(raw.cast()) })
+    }
+
+    pub(super) fn group_members(_pgid: u32) -> Option<Vec<u32>> {
+        None
     }
 
     pub(super) fn start_time(pid: u32) -> Option<u64> {

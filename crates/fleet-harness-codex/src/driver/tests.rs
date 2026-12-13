@@ -143,6 +143,25 @@ mod patch_shim {
     }
 
     #[test]
+    fn codex_install_check_follows_the_configured_search_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = [temp.path().join("a"), temp.path().join("b")];
+        for dir in &dirs {
+            fs::create_dir(dir).unwrap();
+            fs::copy("/bin/sh", dir.join("codex")).unwrap();
+        }
+        let mut cfg = config(temp.path());
+        cfg.binary = "codex".into();
+        let search = env::join_paths(&dirs).unwrap().into_string().unwrap();
+        let plan = plan_open(&cfg, &session_with_path(&search)).unwrap();
+        let key = plan.profile.with_install_key();
+        assert!(!plan.configured.install_moved(&key));
+        fs::rename(dirs[0].join("codex"), temp.path().join("gone")).unwrap();
+        let moved = plan.configured.install_moved(&key);
+        assert!(moved, "the configured search now finds b/codex");
+    }
+
+    #[test]
     fn patch_shim_reuses_matching_file() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("run/codex-bin");

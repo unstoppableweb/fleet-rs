@@ -114,11 +114,11 @@ pub(super) async fn socket_is_live(path: &Path) -> bool {
 /// Whether a same-user server is accepting connections on the Windows named pipe at `path`.
 #[cfg(windows)]
 pub(super) async fn socket_is_live(path: &Path) -> Result<bool, ServerError> {
-    let owned = path.to_owned();
-    let res = tokio::task::spawn_blocking(move || super::win_pipe::probe_pipe_is_live(&owned))
+    let p = path.to_owned();
+    tokio::task::spawn_blocking(move || super::win_pipe::probe_pipe_is_live(&p))
         .await
-        .map_err(|e| ServerError::io("probe named pipe", path, io::Error::other(e)))?;
-    res.map_err(|e| ServerError::io("probe named pipe", path, e))
+        .unwrap_or_else(|e| Err(io::Error::other(e)))
+        .map_err(|e| ServerError::io("probe named pipe", path, e))
 }
 
 /// Removes a leftover socket file (refuses to delete anything that is not a
@@ -172,12 +172,12 @@ pub(super) fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), S
 #[cfg(windows)]
 pub(super) fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), ServerError> {
     static SEQ: AtomicU64 = AtomicU64::new(1);
-    let (mut tmp, p, n) = (
-        path.as_os_str().to_owned(),
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(format!(
+        ".{}.{}.tmp",
         std::process::id(),
-        SEQ.fetch_add(1, Ordering::Relaxed),
-    );
-    tmp.push(format!(".{p}.{n}.tmp"));
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
     let tmp = PathBuf::from(tmp);
     let _ = fs::remove_file(&tmp);
     #[expect(clippy::verbose_bit_mask, reason = "octal permission mask is clearer")]
