@@ -196,16 +196,12 @@ fn stderr_path(paths: &Paths) -> PathBuf {
 
 fn truncate_stderr(paths: &Paths) -> io::Result<()> {
     #[cfg(windows)]
-    {
-        fleet_core::win_ipc_acl::open_private_file(&stderr_path(paths), false)?.set_len(0)
-    }
+    return fleet_core::win_ipc_acl::open_private_file(&stderr_path(paths), false)?.set_len(0);
     #[cfg(not(windows))]
-    {
-        OpenOptions::new()
-            .append(true)
-            .open(stderr_path(paths))
-            .and_then(|f| f.set_len(0))
-    }
+    OpenOptions::new()
+        .append(true)
+        .open(stderr_path(paths))
+        .and_then(|f| f.set_len(0))
 }
 
 /// Opens (and truncates) the daemon's stderr file. Append mode, so a later
@@ -588,14 +584,9 @@ mod tests {
             assert!(!bad.run_dir.exists() && !bad.spawn_lock.exists());
             drop(open_stderr(&paths).unwrap());
             truncate_stderr(&paths).unwrap();
-            let chk = |p: &Paths| {
-                assert_eq!(
-                    (
-                        open_stderr(p).unwrap_err().kind(),
-                        truncate_stderr(p).unwrap_err().kind()
-                    ),
-                    (pd, pd)
-                );
+            let chk = |p| {
+                assert_eq!(open_stderr(p).unwrap_err().kind(), pd);
+                assert_eq!(truncate_stderr(p).unwrap_err().kind(), pd);
             };
             let (victim, sp) = (dir.path().join("victim.txt"), stderr_path(&paths));
             std::fs::write(&victim, b"keep").unwrap();

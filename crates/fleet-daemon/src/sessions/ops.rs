@@ -430,6 +430,9 @@ impl Env {
         let restart_continuation = plan.restart_continuation;
         let continuation = options.is_some() && plan.dispatch_fence.is_some();
         self.check_open().map_err(ServiceError::not_sent)?;
+        let files = Some(input.attachments.clone());
+        let staged = self.attachments.staged_uploads(id, files).await;
+        let _staged = staged.map_err(ServiceError::not_sent)?;
         if !plan.interactive_person {
             self.source_uses
                 .check_priority(id)
@@ -1552,7 +1555,9 @@ impl Env {
         let driver = self
             .driver_for(session.harness.kind)
             .map_err(refuse_preflight)?;
-        endpoint::resolve_agent(&mut session.harness, &*driver);
+        if handoff.as_ref().is_none_or(|open| open.way_back) {
+            endpoint::resolve_agent(&mut session.harness, &*driver);
+        }
         self.validate_reopen_endpoint(&session)
             .await
             .map_err(refuse_preflight)?;

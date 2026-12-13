@@ -15,8 +15,8 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use crate::win_job::JobHandle;
 use crate::{
-    EnvPolicy, ExitKind, OrphanRegistry, ShutdownLadder, ShutdownStage, SpawnSpec, StdioMode,
-    Supervisor, SupervisorConfig, process_exists,
+    EnvPolicy, ExitKind, ShutdownLadder, ShutdownStage, SpawnSpec, StdioMode, Supervisor,
+    SupervisorConfig, process_exists,
 };
 
 const HELPER_ENV: &str = "FLEET_PROC_WIN_TEST_HELPER";
@@ -134,6 +134,21 @@ fn win_helper() {
             }
             std::io::stdout().flush().expect("flush stdout");
             std::process::exit(0);
+        }
+        "supervisor-owner" => {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("rt")
+                .block_on(async {
+                    let sup = Supervisor::new();
+                    let mut child = sup.spawn(helper_spec("grandchild-wait")).expect("spawn");
+                    let mut r = BufReader::new(child.take_stdout().expect("stdout"));
+                    let gc = read_tagged_line(&mut r, "GRANDCHILD_PID=").await;
+                    println!("OWNER_PIDS={} {gc}", child.pid());
+                    std::io::stdout().flush().expect("flush");
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                });
         }
         other => panic!("unknown helper mode: {other}"),
     }
@@ -346,60 +361,40 @@ async fn dropping_child_kills_leader_and_grandchild() {
 }
 
 #[tokio::test]
-async fn orphan_sweep_detects_live_named_job_and_stale_after_exit() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let path = dir.path().join("children.json");
-    let first_reg = OrphanRegistry::open(&path).expect("open registry");
-    let sup = Supervisor::with_config(SupervisorConfig {
-        orphans: Some(first_reg.clone()),
-        ..SupervisorConfig::default()
-    });
+async fn hard_killing_supervisor_owner_terminates_leader_and_grandchild() {
+    use std::os::windows::io::AsRawHandle as _;
+    use windows_sys::Win32::System::Threading::TerminateProcess;
 
-    let mut child = sup.spawn(helper_spec("grandchild-wait")).expect("spawn");
-    let leader_pid = child.pid();
-    let mut reader = BufReader::new(child.take_stdout().expect("stdout"));
-    let gc_pid: u32 = read_tagged_line(&mut reader, "GRANDCHILD_PID=")
-        .await
-        .parse()
-        .expect("parse grandchild pid");
-    first_reg.flush().await;
-
-    // Simulate a restarted daemon reading the same registry file.
-    let second_reg = OrphanRegistry::open(&path).expect("reopen registry");
-    let report = second_reg.sweep();
-    assert!(report.may_be_alive(), "{report:?}");
-    assert_eq!(report.survivors.len(), 1, "{report:?}");
-    assert_eq!(report.survivors[0].pid, leader_pid);
-    let running_pids: Vec<u32> = report.running.iter().map(|p| p.pid).collect();
-    assert!(
-        running_pids.contains(&leader_pid) && running_pids.contains(&gc_pid),
-        "expected leader {leader_pid} and grandchild {gc_pid} in {running_pids:?}"
-    );
-    // Sweep never signals: both leader and grandchild remain alive.
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    let mut owner = std::process::Command::new(std::env::current_exe().expect("exe"))
+        .args(["--exact", HELPER_TEST, "--nocapture"])
+        .env(HELPER_ENV, "supervisor-owner")
+        .stdout(std::process::Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .expect("spawn owner");
+    let out = owner.stdout.take().expect("stdout");
+    let mut r = BufReader::new(tokio::process::ChildStdout::from_std(out).expect("wrap"));
+    let pids = read_tagged_line(&mut r, "OWNER_PIDS=").await;
+    let mut parts = pids.split_whitespace();
+    let leader_pid: u32 = parts.next().expect("leader").parse().expect("parse");
+    let gc_pid: u32 = parts.next().expect("gc").parse().expect("parse");
     assert_eq!(process_exists(leader_pid), Some(true));
     assert_eq!(process_exists(gc_pid), Some(true));
 
-    // Terminate the child tree; the named Job Object closes and disappears.
-    child.kill_tree().expect("kill_tree");
-    let _ = child.wait().await.expect("wait");
+    // Hard-kill the supervising process (no Drop): Windows closes its anonymous
+    // KILL_ON_JOB_CLOSE handle and must terminate both leader and grandchild.
+    // SAFETY: `owner` holds a valid owned process handle.
+    let ok = unsafe { TerminateProcess(owner.as_raw_handle().cast(), 1) };
+    assert_ne!(ok, 0);
+    let _ = owner.wait().expect("reap owner");
+    drop(owner);
     wait_for_pid_gone("leader", leader_pid, Duration::from_secs(5)).await;
     wait_for_pid_gone("grandchild", gc_pid, Duration::from_secs(5)).await;
-
-    // Recheck sees `ERROR_FILE_NOT_FOUND` on the named job and proves cessation.
-    let after = second_reg.recheck();
-    assert!(!after.may_be_alive(), "{after:?}");
-    assert_eq!(after.stale, 1);
-    assert!(
-        after.gone.iter().any(|&(pid, _)| pid == leader_pid),
-        "expected cessation proof for {leader_pid} in {:?}",
-        after.gone
-    );
 }
 
 #[tokio::test]
 async fn outer_job_attribute_contains_and_terminates_children() {
-    let outer = JobHandle::create(None).expect("create outer job");
+    let outer = JobHandle::create().expect("create outer job");
     let outer_handle = Arc::new(outer.into_owned_handle());
     let sup = Supervisor::with_outer_job(SupervisorConfig::default(), Arc::clone(&outer_handle));
 

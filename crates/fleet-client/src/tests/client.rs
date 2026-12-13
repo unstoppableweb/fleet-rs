@@ -1347,11 +1347,8 @@ async fn the_account_proxy_is_read_set_tested_and_removed_and_gated_on_the_manif
 }
 
 fn abs_work(name: &str) -> std::path::PathBuf {
-    if cfg!(windows) {
-        std::path::PathBuf::from(format!(r"C:\work\{name}"))
-    } else {
-        std::path::PathBuf::from(format!("/work/{name}"))
-    }
+    let root = if cfg!(windows) { r"C:\work\" } else { "/work/" };
+    std::path::PathBuf::from(format!("{root}{name}"))
 }
 
 /// More paths than one request may carry are sent as several, in order, and

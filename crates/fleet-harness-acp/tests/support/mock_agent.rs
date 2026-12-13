@@ -248,6 +248,17 @@ fn model_option(current: &str) -> SessionConfigOption {
 
 fn config_options(model: &str, effort: &str, mode: &str) -> Vec<SessionConfigOption> {
     let mut options = vec![model_option(model)];
+    if let Ok(value) = std::env::var("MOCK_SELECT_VALUE") {
+        options.push(
+            SessionConfigOption::select(
+                "compaction_model",
+                "Compaction model",
+                std::env::var("MOCK_SELECT_CURRENT").unwrap_or_else(|_| "unavailable".into()),
+                vec![SessionConfigSelectOption::new(value, "Compact")],
+            )
+            .category(SessionConfigOptionCategory::Model),
+        );
+    }
     if flag("MOCK_CONFIG_MODES") {
         let ids = std::env::var("MOCK_MODE_IDS")
             .unwrap_or_else(|_| "default,acceptEdits,plan,bypassPermissions".to_owned());
@@ -324,6 +335,38 @@ fn config_change(
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    if flag("MOCK_RI_ENDPOINT") {
+        let args: Vec<_> = std::env::args_os().skip(1).collect();
+        let base = std::env::var_os("RI_OPENAI_BASE_URL");
+        let bearer = std::env::var_os("RI_OPENAI_BEARER_TOKEN");
+        if args
+            .iter()
+            .any(|arg| arg.to_string_lossy().contains("synthetic-ri-bearer"))
+        {
+            log("ri endpoint in argv");
+        } else if base.as_deref() == Some("http://127.0.0.1:1/v1".as_ref())
+            && bearer.as_deref() == Some("synthetic-ri-bearer".as_ref())
+        {
+            log("ri typed endpoint");
+        } else if base.is_none() && bearer.is_none() {
+            log("ri no endpoint");
+        }
+        if let [command, workspace_flag, workspace, state_flag, state] = args.as_slice() {
+            let workspace = std::path::Path::new(workspace);
+            let state = std::path::Path::new(state);
+            if command == "acp"
+                && workspace_flag == "--workspace"
+                && state_flag == "--state-dir"
+                && workspace.is_absolute()
+                && workspace.ends_with("a workspace")
+                && state.is_absolute()
+                && state.is_dir()
+                && !state.starts_with(workspace)
+            {
+                log("ri launch paths");
+            }
+        }
+    }
     if let Some(path) = std::env::var_os("MOCK_REPLAY") {
         replay(std::path::Path::new(&path));
     }
@@ -359,6 +402,13 @@ async fn main() -> Result<()> {
         .name("fleet-acp-mock-agent")
         .on_receive_request(
             async move |req: InitializeRequest, responder, _cx| {
+                if flag("MOCK_INIT_ERROR") {
+                    return responder.respond_with_error(agent_client_protocol::Error::new(
+                        -32603,
+                        std::env::var("MOCK_ROUTE_VALUE")
+                            .unwrap_or_else(|_| panic!("route fixture")),
+                    ));
+                }
                 let mut sessions = SessionCapabilities::new();
                 if !flag("MOCK_NO_CLOSE") {
                     sessions = sessions.close(SessionCloseCapabilities::new());
@@ -766,11 +816,16 @@ async fn main() -> Result<()> {
                         return responder
                             .respond_with_error(agent_client_protocol::Error::auth_required());
                     }
-                    if text == "failpath" {
-                        let home = std::env::var("HOME").unwrap_or_default();
+                    if matches!(text.as_str(), "failpath" | "failroute") {
+                        let message = if text == "failroute" {
+                            std::env::var("MOCK_ROUTE_VALUE")
+                                .unwrap_or_else(|_| panic!("route fixture"))
+                        } else {
+                            let home = std::env::var("HOME").unwrap_or_default();
+                            format!("bad {home}/secret/y")
+                        };
                         return responder.respond_with_error(agent_client_protocol::Error::new(
-                            -32603,
-                            format!("bad {home}/secret/y"),
+                            -32603, message,
                         ));
                     }
                     if text == "/compact" && flag("MOCK_COMPACT_429") {
@@ -1679,6 +1734,12 @@ async fn script(
             }
         },
         "crash" => std::process::exit(17),
+        "crashroute" => {
+            if let Ok(value) = std::env::var("MOCK_ROUTE_VALUE") {
+                eprintln!("{value}");
+            }
+            std::process::exit(17);
+        }
         "crashpath" => {
             let home = std::env::var("HOME").unwrap_or_default();
             eprintln!("failed at {home}/secret/x");

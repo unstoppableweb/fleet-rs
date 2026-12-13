@@ -16,11 +16,11 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use compact_str::CompactString;
-use fleet_core::capabilities::ModelInfo;
+use fleet_core::capabilities::{ModelInfo, SelectOptionInfo};
 use fleet_core::commands::CommandSyntax;
 use fleet_core::event::{Decision, ItemBody, Notice, TurnInput};
 use fleet_core::model::{HarnessKind, HarnessRef, NativeRef, PermissionMode, Session};
@@ -138,6 +138,8 @@ pub struct SessionSpec {
     pub endpoint: Option<ResolvedEndpoint>,
     /// Stable endpoint profile id for route-specific catalogs, never a route token.
     pub endpoint_id: Option<EndpointId>,
+    /// Cancelled when the daemon changes its endpoint profiles.
+    pub endpoint_catalog: Option<CancellationToken>,
     /// Fleet tools to expose to the agent (delegation, messaging).
     pub tools: Option<InjectedTools>,
     /// Plugin roots to load, already in the layout this harness reads
@@ -164,6 +166,8 @@ pub struct SessionSpec {
     pub on_process: Option<ProcessHook>,
     /// Rechecks a daemon prerequisite after an adapter waits to open or send.
     pub check_open: Option<OpenCheck>,
+    /// Authority for the open in progress.
+    pub open_authority: Option<(AuthorityEpoch, Arc<AtomicBool>)>,
     /// How much of the daemon's own environment the harness process inherits.
     pub env_inherit: EnvInherit,
     /// How `resume` is applied (continue the conversation or fork it).
@@ -258,7 +262,20 @@ impl std::fmt::Debug for SessionSpec {
 impl SessionSpec {
     /// Rechecks the daemon prerequisite immediately before a launch or open request.
     pub fn ensure_can_open(&self) -> Result<(), HarnessError> {
+        AuthorityEpoch::check(self.open_authority.as_ref().map(|(epoch, _)| epoch))?;
         check_admission(self.check_open.as_ref())
+    }
+
+    /// The check for a spawn or native open that may wait for admission.
+    pub fn launch_check(&self) -> Option<OpenCheck> {
+        let build = self.check_open.clone();
+        let Some((epoch, committed)) = self.open_authority.clone() else {
+            return build;
+        };
+        Some(Arc::new(move || {
+            AuthorityEpoch::check(Some(&epoch))?;
+            check_admission(build.as_ref()).map(|()| committed.store(true, Ordering::Relaxed))
+        }))
     }
 
     /// A minimal spec for tests: new session in `cwd`.
@@ -275,6 +292,7 @@ impl SessionSpec {
             system_prompt_append: None,
             endpoint: None,
             endpoint_id: None,
+            endpoint_catalog: None,
             tools: None,
             plugin_roots: Vec::new(),
             plugin_fingerprint: None,
@@ -282,6 +300,7 @@ impl SessionSpec {
             credential: None,
             on_process: None,
             check_open: None,
+            open_authority: None,
             env_inherit: EnvInherit::default(),
             resume_mode: ResumeMode::default(),
             reasoning_effort: None,
@@ -374,6 +393,9 @@ impl ChosenSettings {
 /// Errors surfaced by drivers and sessions.
 #[derive(Debug, thiserror::Error)]
 pub enum HarnessError {
+    /// The OS could not start the child because a file was missing.
+    #[error("a file needed to start {0} was missing")]
+    MissingStartFile(String),
     /// The harness binary could not be found or launched.
     #[error("failed to launch {program}: {message}")]
     Launch {
@@ -644,10 +666,24 @@ pub trait HarnessDriver: Send + Sync + 'static {
         self.models(agent).await
     }
 
+    /// Advertised selects for this exact route. An unknown route has no offers.
+    fn select_options_for_route(
+        &self,
+        _agent: Option<&str>,
+        _endpoint: Option<EndpointId>,
+    ) -> Vec<SelectOptionInfo> {
+        Vec::new()
+    }
+
     /// Learned endpoint catalogs for `agent`. `None` means all routes use
     /// the native catalog. `Some` with no ids means no catalog is known yet.
     fn catalog_routes(&self, _agent: &str) -> Option<Vec<EndpointId>> {
         None
+    }
+
+    /// Whether an unlearned endpoint uses the native model and effort lists.
+    fn shares_route_models(&self, _agent: &str) -> bool {
+        false
     }
 
     /// Account model facts used to admit a speed selection. Unlike picker
@@ -786,7 +822,8 @@ pub trait HarnessDriver: Send + Sync + 'static {
 ///   commit or refuse the input, so they may wait for that decision (a
 ///   Codex steer waits for the Codex turn id), but never longer than
 ///   [`HANDLE_CALL_BUDGET`]; past it they return a timeout and the input
-///   is never sent.
+///   is never sent. A checked ACP steer can time out after enqueue while it
+///   waits for the peer receipt. Then delivery is unknown; do not replay it.
 /// - **Claimed approvals.** An adapter with its own approval deadline may
 ///   wait beyond the admission budget to report the outcome of a claimed
 ///   response. See [`HarnessSession::approval_has_own_deadline`].
@@ -1285,6 +1322,13 @@ pub trait HarnessSession: Send + Sync + std::fmt::Debug {
     /// knows about). The daemon only parks idle sessions that return true.
     fn parkable(&self) -> bool {
         true
+    }
+
+    /// Whether the configured program now resolves to another install than
+    /// the process this session runs on. Asked before a person's plain send;
+    /// the daemon only warns once per live generation and never parks.
+    async fn install_changed(&self) -> bool {
+        false
     }
 
     /// Whether a compaction whose turn the adapter ended itself (a start

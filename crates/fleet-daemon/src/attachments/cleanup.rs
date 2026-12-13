@@ -25,9 +25,29 @@ impl Root {
     }
 
     pub(super) fn folder(self: &Arc<Self>, id: SessionId) -> io::Result<Folder> {
+        self.pin_folder(id, false)
+    }
+
+    pub(super) fn folder_for_discard(self: &Arc<Self>, id: SessionId) -> io::Result<Folder> {
+        self.pin_folder(id, true)
+    }
+
+    fn pin_folder(self: &Arc<Self>, id: SessionId, for_discard: bool) -> io::Result<Folder> {
         let name = id.to_string();
         let dir = self.dir.existing(name.as_ref())?;
-        let staged = optional_directory(&dir, STAGED)?;
+        if for_discard {
+            dir.fd.try_lock()?;
+        }
+        let staged = match optional_directory(&dir, STAGED) {
+            Err(error)
+                if for_discard
+                    && error.kind() == io::ErrorKind::NotADirectory
+                    && dir.entry(STAGED.as_ref()).is_ok() =>
+            {
+                None
+            }
+            result => result?,
+        };
         Ok(Folder {
             root: Arc::clone(self),
             name,
@@ -51,6 +71,21 @@ impl Folder {
     }
 
     pub(super) fn expire(&self, before: SystemTime) -> io::Result<()> {
+        self.staged_files(|file| Ok(file.metadata()?.modified()? < before))
+    }
+
+    pub(super) fn empty_staged(&self) -> io::Result<()> {
+        self.verify()?;
+        self.staged_files(|_| Ok(true))?;
+        if let Some(staged) = &self.staged
+            && staged.count()? != 0
+        {
+            return Err(io::ErrorKind::DirectoryNotEmpty.into());
+        }
+        Ok(())
+    }
+
+    fn staged_files(&self, eligible: impl Fn(&File) -> io::Result<bool>) -> io::Result<()> {
         let Some(staged) = &self.staged else {
             return Ok(());
         };
@@ -59,11 +94,7 @@ impl Folder {
             self.dir.verify_child(STAGED.as_ref(), staged)
         };
         bound()?;
-        self.files(
-            staged,
-            |file| Ok(file.metadata()?.modified()? < before),
-            bound,
-        )
+        self.files(staged, eligible, bound)
     }
 
     pub(super) fn stop(&self) -> io::Result<()> {

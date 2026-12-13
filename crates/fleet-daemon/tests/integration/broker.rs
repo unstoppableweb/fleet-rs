@@ -7371,7 +7371,7 @@ async fn a_delegate_that_cannot_start_fails_cleanly_and_frees_its_slot() {
     .await;
     assert_eq!(d.status, DelegationStatus::Failed);
     assert!(d.reason.as_deref().unwrap().starts_with("launch_failed"));
-    assert!(d.notified, "the parent already knows from its tool call");
+    rig.reported(root.id, d.child).await;
     let stats = rig.kernel.broker.tree_stats(root.id);
     assert_eq!((stats.running, stats.queued, stats.active), (0, 0, 0));
     assert!(
@@ -8052,13 +8052,22 @@ async fn a_follow_up_that_meets_a_busy_delegate_continues_after_its_turn_instead
     let mut ctx = RequestCtx::internal();
     ctx.meta = RequestMeta::idempotent("person-before-follow-up");
     ctx.queued_turn_replies = true;
+    let staged = rig
+        .kernel
+        .attachments
+        .stage(d, "waiting.txt".into(), vec![b'x'])
+        .await
+        .unwrap()
+        .path;
     let queued = rig
         .kernel
         .handle(
             &ctx,
             RequestBody::SendTurn {
                 session: d,
-                input: TurnInput::text(held_prompt("a human talks to D")),
+                input: TurnInput::text(held_prompt("a human talks to D")).with_attachments(vec![
+                    fleet_core::attachment::AttachmentRequest::new(&staged),
+                ]),
                 options: SendOptions::default(),
                 if_busy: SendTurnIfBusy::Queue,
                 source_label: None,
@@ -8073,6 +8082,10 @@ async fn a_follow_up_that_meets_a_busy_delegate_continues_after_its_turn_instead
     else {
         panic!("the person is first in the queue: {queued:?}");
     };
+    let discard = RequestBody::DiscardStagedUploads { session: d };
+    let error = rig.kernel.handle(&ctx, discard).await.unwrap_err();
+    assert_eq!(error.code, fleet_protocol::ErrorCode::Conflict);
+    assert!(staged.is_file());
     let (m, failed) = rig
         .host_call(
             root.id,
@@ -8470,11 +8483,11 @@ async fn live_admitted_rowless_messages_check_planned_mode_before_retuning() {
     assert!(rig.kernel.sessions.get(ask).await.is_err());
     assert_eq!(rig.kernel.broker.tree_stats(parent.id), stats);
 
-    // This spawn passed spawn_reach before waiting for live admission.
-    // Its initial turn must check the parent's newly lowered authority.
+    // Check the parent's authority after live admission.
+    // The Full Access delegate fails before it opens a session.
     rig.kernel.sessions.stop(hog.id).await.unwrap();
     wait_for_within(
-        "full-access first turn is refused",
+        "full-access launch is refused",
         Duration::from_secs(10),
         || async {
             rig.delegation(parent.id, full_access)
@@ -8488,9 +8501,10 @@ async fn live_admitted_rowless_messages_check_planned_mode_before_retuning() {
     let refused = rig.delegation(parent.id, full_access).await;
     assert_eq!(refused.status, DelegationStatus::Failed, "{refused:?}");
     assert_eq!(refused.generation, 1);
+    assert!(refused.reason.unwrap().contains("more than you have now"));
     assert!(matches!(
         rig.session(full_access).await.state,
-        SessionState::Stopped
+        SessionState::Failed { .. }
     ));
     assert!(
         rig.user_texts(full_access).await.is_empty(),

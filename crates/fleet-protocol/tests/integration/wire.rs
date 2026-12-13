@@ -2065,7 +2065,7 @@ fn golden_json_requests() {
     // The Remote Control methods are appended at the end and also get fresh
     // ids so the earlier method ids stay stable.
     let mut canopy_id = u64::try_from(
-        reqs.len() - 9 - fresh_canopy_count - group_count - remote_count - repair_count,
+        reqs.len() - 10 - fresh_canopy_count - group_count - remote_count - repair_count,
     )
     .unwrap();
     let refresh_canopy_id = canopy_id + u64::try_from(existing_canopy_count).unwrap();
@@ -2117,6 +2117,8 @@ fn golden_json_requests() {
                 acp_binding_id + 2
             } else if matches!(&body, RequestBody::CreateSessionWithTurnAndSubscribe(_)) {
                 acp_binding_id + 3
+            } else if matches!(&body, RequestBody::DiscardStagedUploads { .. }) {
+                acp_binding_id + 4
             } else if is_existing_canopy_method(&body) {
                 let id = canopy_id;
                 canopy_id += 1;
@@ -2192,6 +2194,27 @@ fn canopy_signal_counters_are_namespaced_optional_and_old_statuses_decode() {
     assert_eq!(value["canopy.ingest_sent"], 5);
     assert_eq!(value["canopy.ingest_dropped"], 6);
     assert_eq!(value["canopy.ingest_failed"], 7);
+}
+
+#[test]
+fn select_catalog_keeps_the_second_select_on_the_advertising_route() {
+    use fleet_protocol::response::RoutedCatalogs;
+    use serde_json::json;
+
+    let endpoint = fleet_core::EndpointId::new();
+    let catalog = json!({
+        "default_endpoint": endpoint,
+        "routes": [{
+            "endpoint": endpoint,
+            "reasoning_effort": false,
+            "select_options": [{
+                "id": "compaction_model", "name": "Compaction model",
+                "values": [{"id": "route-model", "name": "Route model"}]
+            }]
+        }]
+    });
+    let decoded: RoutedCatalogs = serde_json::from_value(catalog.clone()).unwrap();
+    assert_eq!(serde_json::to_value(decoded).unwrap(), catalog);
 }
 
 #[test]

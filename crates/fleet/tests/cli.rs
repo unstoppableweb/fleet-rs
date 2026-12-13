@@ -2793,6 +2793,39 @@ async fn session_resume_reports_pending_model_confirmation() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn session_discard_staged_uploads_json_and_exit_codes() {
+    use serde_json::json;
+
+    let session = fleet_core::SessionId::new();
+    let id = session.to_string();
+    let args = ["--json", "session", "discard-staged-uploads", &id];
+    let request = fleet_protocol::RequestBody::DiscardStagedUploads { session };
+    let ok = run_model_guard_cli(&args, request.clone(), json!({"ok": {"type": "ok"}})).await;
+    assert_eq!(ok.status.code(), Some(0));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&ok.stdout).unwrap(),
+        json!({"session": session, "status": "discarded staged uploads"})
+    );
+    let refused = run_model_guard_cli(
+        &args,
+        request,
+        json!({"err": {"code": "conflict", "message": "staged uploads are in use"}}),
+    )
+    .await;
+    assert_eq!(refused.status.code(), Some(1));
+    assert_eq!(refused.stdout, [] as [u8; 0]);
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("staged uploads are in use"));
+    let mut old = fleet_protocol::Manifest::current();
+    old.methods
+        .retain(|method| method != "discard_staged_uploads");
+    let gated =
+        run_with_contract_daemon(&args, old, [], async |mut cmd| cmd.output().await.unwrap()).await;
+    assert_eq!(gated.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&gated.stderr).contains("discard_staged_uploads"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn session_repair_acp_binding_json_and_refusal_exit_code() {
     let help = Command::new(env!("CARGO_BIN_EXE_fleet"))
         .args(["session", "repair-acp-binding", "--help"])
@@ -3840,6 +3873,7 @@ fn watch_shows_catalog_changes_made_by_other_commands() {
     let want: std::collections::BTreeSet<(String, Option<String>)> = [
         ("plugins", None),
         ("endpoints", None),
+        ("harnesses", None),
         ("claude_setting_sources", None),
         ("project_plugins", Some(project_id.clone())),
     ]
@@ -3848,7 +3882,9 @@ fn watch_shows_catalog_changes_made_by_other_commands() {
     .collect();
     let mut seen = std::collections::BTreeSet::new();
     while !want.is_subset(&seen) {
-        let line = next_line(&json_lines);
+        let line = json_lines
+            .recv_timeout(Duration::from_secs(60))
+            .unwrap_or_else(|err| panic!("JSON watch: {err}; catalogs read: {seen:?}"));
         let value: Value = serde_json::from_str(&line).unwrap();
         let body = &value["data"]["body"];
         if body["type"] != "catalog_changed" {
@@ -3864,6 +3900,7 @@ fn watch_shows_catalog_changes_made_by_other_commands() {
     let expected_lines = [
         "catalog changed: plugins (read it again: fleet plugin list)".to_owned(),
         "catalog changed: endpoints (read it again: fleet endpoint list)".to_owned(),
+        "catalog changed: harnesses (read it again: fleet harnesses)".to_owned(),
         "catalog changed: claude_setting_sources (read it again: fleet harnesses show claude)"
             .to_owned(),
         format!(
@@ -3876,7 +3913,10 @@ fn watch_shows_catalog_changes_made_by_other_commands() {
         .iter()
         .all(|line| text.iter().any(|l| l.contains(line.as_str())))
     {
-        text.push(next_line(&text_lines));
+        let line = text_lines
+            .recv_timeout(Duration::from_secs(60))
+            .unwrap_or_else(|err| panic!("human watch: {err}; lines read: {text:?}"));
+        text.push(line);
     }
     let text = text.join("\n");
     for expected in &expected_lines {
@@ -4089,6 +4129,102 @@ fn attach_shows_the_tail_then_follows_new_turns() {
     );
     child.kill().unwrap();
     let _ = child.wait();
+}
+
+#[test]
+fn attach_until_settled_exits_after_park() {
+    check_attach_settlement("park", "parked", false);
+}
+
+#[test]
+fn attach_until_settled_exits_when_already_parked() {
+    check_attach_settlement("park", "parked", true);
+}
+
+#[test]
+fn attach_until_settled_exits_after_stop() {
+    check_attach_settlement("stop", "stopped", false);
+}
+
+#[test]
+fn attach_until_settled_cancel_exits_nonzero() {
+    check_attach_settlement("cancel", "", false);
+}
+
+fn check_attach_settlement(action: &str, state: &str, already_settled: bool) {
+    let fleet = Fleet::new();
+    let cwd = tempfile::tempdir().unwrap();
+    let session = fleet.json(&[
+        "session",
+        "new",
+        "--harness",
+        "fake",
+        "--cwd",
+        cwd.path().to_str().unwrap(),
+    ]);
+    let id = session["id"].as_str().unwrap();
+    if already_settled {
+        fleet.ok(&["session", action, id]);
+    }
+    let mut child = fleet
+        .cmd(&[
+            "session",
+            "attach",
+            id,
+            "--json",
+            "--tail",
+            "1",
+            "--until-settled",
+        ])
+        .stdout(Stdio::piped())
+        .spawn()
+        .map(ChildGuard)
+        .unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let bound = Duration::from_secs(10);
+    let first: Value = serde_json::from_str(&rx.recv_timeout(bound).unwrap()).unwrap();
+    assert_eq!(first["id"], id);
+    if already_settled {
+        assert_eq!(first["state"]["state"], state);
+    } else if action == "cancel" {
+        // A live event proves attach has started polling its signal handler.
+        fleet.ok(&["session", "send", id, "ready", "--wait"]);
+        while !rx.recv_timeout(bound).unwrap().contains("turn_ended") {}
+        let pid = rustix::process::Pid::from_raw(i32::try_from(child.id()).unwrap()).unwrap();
+        rustix::process::kill_process(pid, rustix::process::Signal::INT).unwrap();
+    } else {
+        fleet.ok(&["session", action, id]);
+    }
+    let deadline = Instant::now() + bound;
+    let mut last = first;
+    loop {
+        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(line) => last = serde_json::from_str(&line).unwrap(),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(err) => panic!("attach did not exit after {state}: {err}"),
+        }
+    }
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            assert_eq!(status.code(), Some(i32::from(action == "cancel")));
+            break;
+        }
+        assert!(Instant::now() < deadline, "attach process did not exit");
+        thread::sleep(Duration::from_millis(10));
+    }
+    if !already_settled && action != "cancel" {
+        assert_eq!(last["data"]["body"]["type"], "session_upserted");
+        assert_eq!(last["data"]["body"]["data"]["id"], id);
+        assert_eq!(last["data"]["body"]["data"]["state"]["state"], state);
+    }
 }
 
 #[test]

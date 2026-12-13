@@ -112,10 +112,12 @@ mod win {
             let mut cmd = Command::new(std::env::current_exe().unwrap());
             cmd.args(["--exact", "nonexistent_noop_test_name"])
                 .creation_flags(0x0800_0000);
-            cmd.stdin(Stdio::null())
+            let mut child = cmd
+                .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            let mut child = cmd.spawn().unwrap();
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
             let _ = child.wait().unwrap();
             wait_for_exit_handle(child.as_handle(), Duration::from_secs(1))
                 .await

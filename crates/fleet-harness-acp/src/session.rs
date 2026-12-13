@@ -191,6 +191,13 @@ pub(crate) enum Cmd {
         epoch: Option<AuthorityEpoch>,
         reply: oneshot::Sender<Result<(), HarnessError>>,
     },
+    SteerReceipt {
+        settlement: PromptSettlement,
+        turn: TurnId,
+        content: (Option<ItemId>, Vec<ContentBlock>),
+        outcome: Result<(), HarnessError>,
+        reply: oneshot::Sender<Result<(), HarnessError>>,
+    },
     Compact {
         check: CheckedPrompt,
         prompt: Vec<acp::ContentBlock>,
@@ -975,12 +982,14 @@ impl TurnState {
     fn begin(&mut self, compacting: bool) -> u64 {
         let sequence = self.next_sequence;
         self.next_sequence += 1;
-        self.activate(sequence, compacting);
+        self.activate(TurnId::new(), sequence, compacting);
         sequence
     }
 
-    fn activate(&mut self, sequence: u64, compacting: bool) {
+    fn activate(&mut self, id: TurnId, sequence: u64, compacting: bool) {
         self.active = Some(ActiveTurn {
+            id,
+            steered: false,
             first_sequence: sequence,
             compacting,
             outstanding: 1,
@@ -995,6 +1004,8 @@ impl TurnState {
 }
 
 struct ActiveTurn {
+    id: TurnId,
+    steered: bool,
     first_sequence: u64,
     compacting: bool,
     outstanding: u64,
@@ -1023,8 +1034,7 @@ struct PendingPrompt {
     held: Option<HeldSettings>,
     deadline: Instant,
     compact_deadline: Option<oneshot::Sender<Instant>>,
-    start: Cmd,
-    permit: mpsc::OwnedPermit<Inbound>,
+    start: Option<(Cmd, mpsc::OwnedPermit<Inbound>)>,
     refused: Arc<Refused>,
 }
 
@@ -1089,6 +1099,45 @@ impl CheckedPrompt {
             if Instant::now() >= pending.deadline {
                 return Err(HarnessError::Timeout("harness did not answer in time"));
             }
+            let claims = &shared.conn.permission_claims;
+            let session = &shared.acp_id.0;
+            let key = self.key;
+            let Some((start, permit)) = pending.start else {
+                let active = turns
+                    .active
+                    .as_mut()
+                    .filter(|active| {
+                        active.first_sequence == key.turn
+                            && !active.cancelled
+                            && !active.compacting
+                            && !active.steered
+                            && key.route == shared.route_token.load(Ordering::Acquire)
+                    })
+                    .ok_or(HarnessError::Busy)?;
+                let original = shared
+                    .prompt_tickets
+                    .lock()
+                    .iter()
+                    .find(|ticket| {
+                        ticket.key.route == key.route
+                            && ticket.key.sequence == key.turn
+                            && *ticket.published.borrow()
+                    })
+                    .map(|ticket| ticket.id.clone())
+                    .ok_or(HarnessError::Busy)?;
+                check_admission(shared.build_check.as_ref())?;
+                shared.conn.prompts.sent(session, key);
+                return claims.commit_prompt(id, session, key.route, Some(&original), || {
+                    AuthorityEpoch::check(pending.epoch.as_ref())?;
+                    if Instant::now() >= pending.deadline {
+                        return Err(HarnessError::Timeout("ACP steer writer"));
+                    }
+                    enqueue()?;
+                    active.steered = true;
+                    published.send_replace(true);
+                    Ok(())
+                });
+            };
             let mut options = shared.options.lock();
             let modes = pending.held.as_ref().map(|_| shared.modes.lock());
             if let (Some(held), Some(modes)) = (&pending.held, &modes)
@@ -1100,12 +1149,9 @@ impl CheckedPrompt {
             {
                 return Err(HarnessError::AuthorityChanged);
             }
-            let claims = &shared.conn.permission_claims;
-            let session = &shared.acp_id.0;
-            let key = self.key;
             shared.sink.enqueue_turn(pending.turn, || {
                 pending.refused.with_generation(|generation| {
-                    claims.commit_prompt(id, session, key.route, || {
+                    claims.commit_prompt(id, session, key.route, None, || {
                         AuthorityEpoch::check(pending.epoch.as_ref())?;
                         #[cfg(test)]
                         teardown_tests::expire_prompt_at_enqueue();
@@ -1114,15 +1160,15 @@ impl CheckedPrompt {
                         }
                         enqueue()?;
                         let accepted = pending.compact_deadline.as_ref().map(|_| Instant::now());
-                        turns.activate(key.turn, pending.compacting);
+                        turns.activate(pending.turn, key.turn, pending.compacting);
                         *generation = Some(key.turn);
-                        if let Cmd::StartTurn { attribution, .. } = &pending.start {
+                        if let Cmd::StartTurn { attribution, .. } = &start {
                             options.applied_turn_model =
                                 attribution.0.clone().map(|model| (pending.turn, model));
                         }
                         shared.resume_forms();
                         published.send_replace(true);
-                        pending.permit.send(Inbound::Cmd(pending.start));
+                        permit.send(Inbound::Cmd(start));
                         if let Some((reply, accepted)) = pending.compact_deadline.zip(accepted) {
                             let _ = reply.send(accepted + shared.tuning.compact_timeout);
                         }
@@ -1166,7 +1212,9 @@ impl Shared {
         self.prompt_tickets
             .lock()
             .retain(|ticket| ticket.key != key);
-        self.turn_reserved.store(false, Ordering::Release);
+        if key.turn == key.sequence {
+            self.turn_reserved.store(false, Ordering::Release);
+        }
     }
 
     fn register_prompt(
@@ -1542,9 +1590,14 @@ impl Shared {
         prompt: Vec<acp::ContentBlock>,
         check: Option<CheckedPrompt>,
     ) -> Option<PreparedRequest<acp::PromptResponse, V1>> {
-        let request = self
-            .cx
-            .prepare_request(PromptRequest::new(self.acp_id.clone(), prompt));
+        let mut request = PromptRequest::new(self.acp_id.clone(), prompt);
+        if check.is_some() && key.sequence != key.turn {
+            request = request.meta(serde_json::Map::from_iter([(
+                "fleet".into(),
+                serde_json::json!({"steer":true}),
+            )]));
+        }
+        let request = self.cx.prepare_request(request);
         if let Some(bridge) = &self.conn.publications {
             let ticket = bridge.track(request.raw_id(), key, check)?;
             let mut tickets = self.prompt_tickets.lock();
@@ -2221,7 +2274,6 @@ async fn rpc_with_variants<R: serde::de::DeserializeOwned>(
     request: &impl serde::Serialize,
     mut restore: Option<RestoreRequest<'_>>,
 ) -> Result<(R, Vec<String>), HarnessError> {
-    check_admission(launch.build_check.as_ref())?;
     let message = agent_client_protocol::UntypedMessage::new(method, request)
         .map_err(|e| HarnessError::Protocol(format!("{method}: {}", e.message)))?;
     let request = launch.cx.prepare_request(message);
@@ -2246,6 +2298,7 @@ async fn rpc_with_variants<R: serde::de::DeserializeOwned>(
     } else {
         None
     };
+    check_admission(launch.open_check.as_ref())?;
     let reply: serde_json::Value = rpc(
         launch.tuning.new_session_timeout,
         method,
@@ -2277,6 +2330,7 @@ async fn rpc_with_variants<R: serde::de::DeserializeOwned>(
 struct Launch {
     owner: fleet_core::SessionId,
     build_check: Option<OpenCheck>,
+    open_check: Option<OpenCheck>,
     conn: Arc<Connection>,
     cx: Cx,
     caps: AgentCaps,
@@ -2355,10 +2409,7 @@ impl Launch {
             caps: self.caps.clone(),
             native,
             prompted: AtomicBool::new(false),
-            guard: self
-                .conn
-                .prompts
-                .reattachable()
+            guard: (self.conn.prompts.reattachable() || PromptGuard::has_snapshot(resume))
                 .then(|| PromptGuard::new(&self.conn.prompts, resume)),
             prompt_tickets: Mutex::default(),
             pending: OpenRequests::default(),
@@ -2594,6 +2645,7 @@ pub(crate) async fn open(
     let launch = Launch {
         owner: spec.session,
         build_check: spec.check_open.clone(),
+        open_check: spec.launch_check(),
         cx: up.cx.clone(),
         caps: up.caps.clone(),
         agent: Arc::clone(&conn.agent),
@@ -2644,7 +2696,7 @@ pub(crate) async fn open(
     // A new session shows the agent's own defaults; a loaded or forked one
     // shows the selection it carries over.
     let defaults_known = matches!(origin, Origin::New);
-    let (session, close_remote, variants, plan) = match origin {
+    let (session, close_remote, variants, plan, selects_known) = match origin {
         Origin::New | Origin::Fork(_) => {
             // No id until the response: early updates are staged and handed
             // over at registration.
@@ -2925,10 +2977,11 @@ pub(crate) async fn open(
                 },
             )?;
             ingress = Some(guard);
+            let selects_known = opened.config_options.is_some();
             session
                 .shared
                 .set_surface(opened.modes.as_ref(), opened.config_options);
-            (session, true, opened.variants, opened.plan)
+            (session, true, opened.variants, opened.plan, selects_known)
         }
         Origin::Continue(id) => {
             if chosen {
@@ -3053,12 +3106,13 @@ pub(crate) async fn open(
                     return Err(HarnessError::RestoreRefused(Box::new(error)));
                 }
             }
-            let (variants, plan) = match restored {
+            let (variants, plan, selects_known) = match restored {
                 Ok(opened) if session.with_live_restore_route(|| ()).is_some() => {
+                    let selects_known = opened.config_options.is_some();
                     session
                         .shared
                         .set_surface(opened.modes.as_ref(), opened.config_options);
-                    (opened.variants, opened.plan)
+                    (opened.variants, opened.plan, selects_known)
                 }
                 result => {
                     let error = result.err().unwrap_or_else(restore_route_error);
@@ -3066,16 +3120,20 @@ pub(crate) async fn open(
                     return Err(restore_attach_error(&session, error));
                 }
             };
-            (session, false, variants, plan)
+            (session, false, variants, plan, selects_known)
         }
     };
 
     // Settings. Failing here ends the session before anyone saw it.
-    let _ = session.shared.opened.set(Advertised::of(
+    let mut advertised = Advertised::of(
         &session.shared.options.lock().values,
         &variants,
         defaults_known,
-    ));
+    );
+    if !selects_known {
+        advertised.selects = None;
+    }
+    let _ = session.shared.opened.set(advertised);
     let native = session.native_ref();
     events.insert(0, HarnessEvent::NativeRef(native));
     let mut live_caps = capabilities_for(&launch.agent, Some(&launch.caps));
@@ -3085,6 +3143,8 @@ pub(crate) async fn open(
     // the turn.
     if required {
         live_caps.steer_mid_turn = false;
+    } else if launch.caps.steer {
+        live_caps.steer_mid_turn = true;
     }
     live_caps.account_plan = plan;
     events.insert(1, HarnessEvent::Capabilities(live_caps));
@@ -3268,6 +3328,7 @@ async fn new_session(
             // An agent-type method that needs no human (API key in env, ...):
             // authenticate once and retry.
             let method = agent.auth_method.clone().unwrap_or_default();
+            check_admission(launch.open_check.as_ref())?;
             rpc(
                 tuning.new_session_timeout,
                 "authenticate",
@@ -4208,21 +4269,22 @@ fn find_effort(options: &[SessionConfigOption], effort: &str) -> Option<ModelCho
 
 /// The `(value id, display name)` choices of a select option.
 fn select_choices(select: &acp::SessionConfigSelect) -> Vec<(String, String)> {
-    match &select.options {
-        SessionConfigSelectOptions::Ungrouped(list) => list
-            .iter()
-            .map(|o| (o.value.to_string(), o.name.clone()))
-            .collect(),
-        SessionConfigSelectOptions::Grouped(groups) => groups
-            .iter()
-            .flat_map(|g| {
-                g.options
-                    .iter()
-                    .map(|o| (o.value.to_string(), o.name.clone()))
-            })
-            .collect(),
-        _ => Vec::new(),
-    }
+    select_entries(select)
+        .map(|entry| (entry.value.to_string(), entry.name.clone()))
+        .collect()
+}
+
+fn select_entries(
+    select: &acp::SessionConfigSelect,
+) -> impl Iterator<Item = &acp::SessionConfigSelectOption> {
+    let (values, groups) = match &select.options {
+        SessionConfigSelectOptions::Ungrouped(list) => (list.as_slice(), &[][..]),
+        SessionConfigSelectOptions::Grouped(groups) => (&[][..], groups.as_slice()),
+        _ => (&[][..], &[][..]),
+    };
+    values
+        .iter()
+        .chain(groups.iter().flat_map(|group| &group.options))
 }
 
 /// Finds the select option of `category` and the value id matching `wanted`
@@ -4331,6 +4393,7 @@ pub(crate) fn catalog_of(
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Advertised {
     pub(crate) models: Vec<fleet_core::capabilities::ModelInfo>,
+    pub(crate) selects: Option<Vec<fleet_core::capabilities::SelectOptionInfo>>,
     /// The agent has a reasoning-effort selector.
     pub(crate) effort: bool,
     /// The marks name the agent's defaults, which only a new session shows:
@@ -4355,10 +4418,65 @@ impl Advertised {
         }
         Self {
             models,
+            selects: Some(advertised_selects(options, defaults_known)),
             effort: offers_effort(options),
             defaults_known,
         }
     }
+}
+
+fn advertised_selects(
+    options: &[SessionConfigOption],
+    defaults_known: bool,
+) -> Vec<fleet_core::capabilities::SelectOptionInfo> {
+    use fleet_core::capabilities::{SelectOptionInfo, SelectValueInfo};
+    const MAX_OPTIONS: usize = 8;
+    const MAX_CHOICES: usize = 32;
+    const MAX_TEXT_BYTES: usize = 256;
+
+    options
+        .iter()
+        .filter_map(|option| {
+            let id = option.id.0.as_ref();
+            if !matches!(
+                option.category.as_ref(),
+                Some(
+                    SessionConfigOptionCategory::Model | SessionConfigOptionCategory::ThoughtLevel
+                )
+            ) || matches!(
+                id,
+                "model" | "effort" | "thought_level" | "mode" | "permission_mode"
+            ) {
+                return None;
+            }
+            let SessionConfigKind::Select(select) = &option.kind else {
+                return None;
+            };
+            if id.len() > MAX_TEXT_BYTES || option.name.len() > MAX_TEXT_BYTES {
+                return None;
+            }
+            let values: Vec<_> = select_entries(select)
+                .take(MAX_CHOICES + 1)
+                .map(|entry| {
+                    (entry.value.0.len() <= MAX_TEXT_BYTES && entry.name.len() <= MAX_TEXT_BYTES)
+                        .then(|| SelectValueInfo {
+                            id: entry.value.to_string(),
+                            name: entry.name.clone(),
+                        })
+                })
+                .collect::<Option<_>>()?;
+            let current = select.current_value.0.as_ref();
+            let default_value = (defaults_known && values.iter().any(|value| value.id == current))
+                .then(|| current.to_owned());
+            (!values.is_empty() && values.len() <= MAX_CHOICES).then(|| SelectOptionInfo {
+                id: id.to_owned(),
+                name: option.name.clone(),
+                values,
+                default_value,
+            })
+        })
+        .take(MAX_OPTIONS)
+        .collect()
 }
 
 /// Whether an agent's config options include a reasoning-effort selector.
@@ -5364,6 +5482,13 @@ impl AcpSession {
             if turns.busy() {
                 return Err(HarnessError::Busy);
             }
+            if shared
+                .guard
+                .as_ref()
+                .is_some_and(|guard| guard.pending_steer(&shared.acp_id.0, shared.caps.steer))
+            {
+                return Err(HarnessError::Busy);
+            }
             // Serialize the snapshot and prompt enqueue with setting requests.
             // An unresolved change leaves attribution unknown for this whole turn.
             let options = shared.options.lock();
@@ -5401,8 +5526,7 @@ impl AcpSession {
                 held: input.meta.held_settings().cloned(),
                 deadline,
                 compact_deadline,
-                start,
-                permit,
+                start: Some((start, permit)),
                 refused: Arc::clone(&self.refused),
             };
             let receipt = PromptReceipt {
@@ -5442,6 +5566,128 @@ impl AcpSession {
             _ = tokio::time::timeout_at(deadline, accepted) => HarnessError::Timeout("harness did not answer in time"),
         };
         wait.settle(error).unwrap_or(Err(HarnessError::Closed))
+    }
+
+    async fn dispatch_steer(
+        &self,
+        input: TurnInput,
+        epoch: Option<AuthorityEpoch>,
+    ) -> Result<(), HarnessError> {
+        let deadline = Instant::now() + HANDLE_CALL_BUDGET;
+        self.refuse_steer()?;
+        refuse_compact_prompt(&input)?;
+        let text = input
+            .content
+            .iter()
+            .map(|block| match block {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Option<String>>()
+            .filter(|text| !text.is_empty() && input.attachments.is_empty())
+            .ok_or(HarnessError::Unsupported("ACP steer requires text only"))?;
+        let shared = &self.shared;
+        let (wake, writer) = oneshot::channel();
+        let (reply, peer) = oneshot::channel();
+        let wait = {
+            let mut turns = shared.turns.lock();
+            shared.check_open().map_err(HarnessError::not_dispatched)?;
+            let active = turns
+                .active
+                .as_ref()
+                .filter(|active| !active.steered && turns.prompt.is_none())
+                .ok_or_else(|| HarnessError::Busy.not_dispatched())?;
+            let turn = active.id;
+            let key = PromptKey {
+                route: shared.route_token.load(Ordering::Acquire),
+                turn: active.first_sequence,
+                sequence: turns.next_sequence,
+            };
+            turns.next_sequence += 1;
+            let weak = Arc::downgrade(shared);
+            let check = CheckedPrompt {
+                shared: Arc::new(move || weak.upgrade()),
+                key,
+            };
+            let bridge = shared
+                .conn
+                .publications
+                .as_ref()
+                .ok_or_else(|| HarnessError::Closed.not_dispatched())?;
+            let prepared = shared
+                .prepare_prompt(key, vec![text.as_str().into()], Some(check.clone()))
+                .ok_or_else(|| HarnessError::Busy.not_dispatched())?;
+            let id = prepared.raw_id().clone();
+            let published = shared.prompt_ack(Some(key));
+            let router = Arc::clone(&shared.conn.router);
+            let process = Arc::clone(&shared.conn.prompts);
+            let session = Arc::clone(&shared.acp_id.0);
+            if prepared
+                .on_receiving_result(move |result| async move {
+                    if published.is_some_and(|published| *published.borrow()) {
+                        let outcome = steer_receipt(&result);
+                        if prompt_transport_lost(&result) {
+                            let _ = reply.send(outcome);
+                        } else {
+                            router
+                                .route_prompt_done(
+                                    &session,
+                                    Inbound::Cmd(Cmd::SteerReceipt {
+                                        settlement: PromptSettlement {
+                                            process,
+                                            session: Arc::clone(&session),
+                                            key,
+                                        },
+                                        turn,
+                                        content: (input.meta.echo(), input.content),
+                                        outcome,
+                                        reply,
+                                    }),
+                                )
+                                .await;
+                        }
+                    }
+                    Ok(())
+                })
+                .is_err()
+            {
+                bridge.take_checked(&id);
+                shared.discard_prompt(key);
+                return Err(HarnessError::Closed.not_dispatched());
+            }
+            let pending = PendingPrompt {
+                key,
+                turn,
+                epoch,
+                deadline,
+                compacting: false,
+                cancel: None,
+                held: None,
+                compact_deadline: None,
+                start: None,
+                refused: Arc::clone(&self.refused),
+            };
+            let verdict = PromptVerdict::default();
+            turns.prompt = Some((
+                pending,
+                PromptReceipt {
+                    verdict: Arc::clone(&verdict),
+                    wake,
+                },
+            ));
+            PromptWait {
+                check,
+                verdict,
+                hook: None,
+            }
+        };
+        let _ = tokio::time::timeout_at(deadline, writer).await;
+        wait.settle(HarnessError::Timeout("ACP steer writer"))
+            .unwrap_or_else(|| Err(HarnessError::Closed.not_dispatched()))?;
+        tokio::time::timeout_at(deadline, peer)
+            .await
+            .map_err(|_| HarnessError::Timeout("ACP steer receipt; delivery unknown"))?
+            .unwrap_or_else(|_| Err(steer_unknown()))
     }
 }
 
@@ -5571,8 +5817,14 @@ impl HarnessSession for AcpSession {
         input: TurnInput,
         epoch: Option<AuthorityEpoch>,
     ) -> Result<(), HarnessError> {
-        if !self.shared.agent.steer_by_prompt {
+        if self.shared.caps.steer {
+            return self.dispatch_steer(input, epoch).await;
+        }
+        if !self.shared.agent.legacy_steer() {
             return Err(HarnessError::Unsupported("steer"));
+        }
+        if self.shared.agent.require_model {
+            self.refuse_steer()?;
         }
         self.shared
             .check_open()
@@ -6218,6 +6470,45 @@ fn prompt_transport_lost(result: &PromptResult) -> bool {
     })
 }
 
+fn steer_unknown() -> HarnessError {
+    HarnessError::Protocol("ACP steer delivery unknown".into())
+}
+
+fn steer_receipt(result: &PromptResult) -> Result<(), HarnessError> {
+    match result {
+        Ok(response)
+            if response
+                .meta
+                .as_ref()
+                .and_then(|meta| meta.get("fleet"))
+                .is_some_and(|fleet| fleet["steerAccepted"] == true) =>
+        {
+            return Ok(());
+        }
+        Err(error)
+            if i32::from(error.code) == -32000
+                && let Some(fleet) = error
+                    .data
+                    .as_ref()
+                    .and_then(|data| data.pointer("/_meta/fleet"))
+                && fleet["steerRefused"] == true =>
+        {
+            let message = match fleet["reason"].as_str() {
+                Some("late") => {
+                    "The turn ended before the steer could enter another model request."
+                }
+                Some("not_started") => "The turn had not started when the steer arrived.",
+                Some("cancelled") => "The turn was cancelled.",
+                Some("full") => "The steer queue was full.",
+                _ => return Err(steer_unknown()),
+            };
+            return Err(HarnessError::Unavailable(message.into()));
+        }
+        _ => {}
+    }
+    Err(steer_unknown())
+}
+
 pub(crate) fn send_tracked_prompt(
     prepared: PreparedRequest<acp::PromptResponse, V1>,
     router: Arc<crate::router::Router>,
@@ -6806,6 +7097,43 @@ impl Actor {
                 self.on_steer(first_sequence, prompt, content, echo, epoch.as_ref(), reply);
                 self.then_flush().await
             }
+            Cmd::SteerReceipt {
+                settlement,
+                turn,
+                content,
+                outcome,
+                reply,
+            } => {
+                if settlement.key.route != self.shared.route_token.load(Ordering::Acquire) {
+                    return Flow::Continue;
+                }
+                drop(settlement);
+                let accepted = outcome.is_ok();
+                let refused = matches!(outcome, Err(HarnessError::Unavailable(_)));
+                let echo = content.0;
+                if accepted {
+                    self.record_prompt(turn, content);
+                }
+                if let Some(echo) = echo
+                    && (accepted || refused)
+                {
+                    self.out.raw.push(HarnessEvent::InputSettled {
+                        echo,
+                        item: accepted.then_some(echo),
+                    });
+                }
+                let _ = reply.send(outcome);
+                #[cfg(feature = "test-support")]
+                if accepted {
+                    let gate = self.shared.agent.steer_input_gate.lock().take();
+                    if let Some((entered, release)) = gate {
+                        let _ = entered.send(());
+                        let limit = HANDLE_CALL_BUDGET + Duration::from_secs(2);
+                        let _ = tokio::time::timeout(limit, release).await;
+                    }
+                }
+                self.then_flush().await
+            }
             Cmd::Compact {
                 check,
                 prompt,
@@ -7107,6 +7435,10 @@ impl Actor {
         epoch: Option<&AuthorityEpoch>,
         reply: oneshot::Sender<Result<(), HarnessError>>,
     ) {
+        if self.shared.caps.steer || !self.shared.agent.legacy_steer() {
+            let _ = reply.send(Err(HarnessError::Unsupported("steer")));
+            return;
+        }
         let turn = {
             let mut turns = self.shared.turns.lock();
             let sequence = turns.next_sequence;
@@ -7886,7 +8218,9 @@ impl Actor {
         let (outcome, usage) = match result {
             Ok(response) => (
                 if active.cancelled
-                    && (active.interrupted_on_form || last_sequence != first_sequence)
+                    && (active.steered
+                        || active.interrupted_on_form
+                        || last_sequence != first_sequence)
                 {
                     TurnOutcome::Interrupted
                 } else {
@@ -7922,6 +8256,8 @@ impl Actor {
                         Some(hint) => format!("the agent requires authentication; {hint}"),
                         None => "the agent requires authentication".to_owned(),
                     }
+                } else if self.shared.conn.key.routed {
+                    "session/prompt failed".to_owned()
                 } else {
                     format!("session/prompt failed: {}", error.message)
                 };
@@ -8023,6 +8359,7 @@ impl Actor {
             self.shared.acp_id.0.as_ref(),
             self.shared.route_token.load(Ordering::Acquire),
             first_sequence,
+            self.shared.caps.steer,
         ) {
             self.local_ends.insert(turn);
         }
@@ -8113,7 +8450,7 @@ impl Actor {
                     Inbound::PermissionRefused(refusal) => {
                         self.account_refusal(refusal);
                     }
-                    msg @ Inbound::PromptDone { .. } => {
+                    msg @ (Inbound::PromptDone { .. } | Inbound::Cmd(Cmd::SteerReceipt { .. })) => {
                         let _ = self.on_inbound(msg, &mut false).await;
                     }
                     Inbound::Cmd(cmd) => match cmd {
@@ -8131,6 +8468,7 @@ impl Actor {
                         }
                         Cmd::StartTurn { .. }
                         | Cmd::Steer { .. }
+                        | Cmd::SteerReceipt { .. }
                         | Cmd::Compact { .. }
                         | Cmd::Respond { .. }
                         | Cmd::Abort { .. }
@@ -8451,6 +8789,12 @@ impl Actor {
             if let Some(mut published) = cancel {
                 let _ = tokio::time::timeout_at(deadline, published.wait_for(|done| *done)).await;
             }
+        }
+        if close_confirmed {
+            self.shared.conn.prompts.close_route(
+                &self.shared.acp_id.0,
+                self.shared.route_token.load(Ordering::Acquire),
+            );
         }
         if let Some(reason) = &error {
             self.shared.fail_claim(reason.clone());
@@ -8912,6 +9256,24 @@ mod tests {
                 &[("low", "Low"), ("high", "High")],
             ),
         ]
+    }
+
+    #[test]
+    fn advertised_selects_keep_only_model_and_thought_choices() {
+        use SessionConfigOptionCategory::{Model, ThoughtLevel};
+
+        let mut options = agent_options();
+        let choices = &[("example", "Example")];
+        let mut account = select("account", Model, "example", choices);
+        account.category = None;
+        options.extend([
+            account,
+            select("compaction_model", Model, "example", choices),
+            select("review_depth", ThoughtLevel, "example", choices),
+        ]);
+        let catalog = advertised_selects(&options, true);
+        let ids: Vec<_> = catalog.iter().map(|option| option.id.as_str()).collect();
+        assert_eq!(ids, ["compaction_model", "review_depth"]);
     }
 
     #[test]

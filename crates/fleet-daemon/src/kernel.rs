@@ -9,6 +9,7 @@ use std::fmt;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
+use fleet_core::capabilities::SelectOptionInfo;
 use fleet_core::event::TurnInput;
 use fleet_core::model::{HarnessKind, HarnessRef, WorktreeState};
 use fleet_core::plugins::PluginSelection;
@@ -436,6 +437,66 @@ fn bounded_text(text: &str) -> String {
         out.push(c);
     }
     out
+}
+
+fn harness_select_lists(
+    harnesses: &mut [HarnessInfo],
+) -> impl Iterator<Item = &mut Vec<SelectOptionInfo>> {
+    harnesses
+        .iter_mut()
+        .flat_map(|harness| &mut harness.agents)
+        .flat_map(|agent| {
+            std::iter::once(&mut agent.select_options).chain(
+                agent
+                    .routed_catalogs
+                    .iter_mut()
+                    .flat_map(|catalog| &mut catalog.routes)
+                    .map(|route| &mut route.select_options),
+            )
+        })
+}
+
+fn bound_harness_selects(harnesses: &mut [HarnessInfo]) {
+    use fleet_protocol::{Codec, Frame, MAX_FRAME_LEN};
+    const SELECT_BUDGET: usize = MAX_FRAME_LEN / 8;
+    let mut remaining = SELECT_BUDGET;
+    for selects in harness_select_lists(harnesses) {
+        let mut route_remaining = 128 * 1024;
+        selects.retain(|option| {
+            let cost = serde_json::to_vec(option).map_or(usize::MAX, |encoded| encoded.len() + 32);
+            if cost > route_remaining.min(remaining) {
+                return false;
+            }
+            route_remaining -= cost;
+            remaining -= cost;
+            true
+        });
+    }
+    let oversized = |harnesses: &[HarnessInfo]| {
+        [Codec::Json, Codec::MessagePack].into_iter().any(|codec| {
+            Frame::encode_message(codec, harnesses)
+                .map_or(true, |frame| frame.payload.len() >= MAX_FRAME_LEN - 128)
+        })
+    };
+    if (remaining != SELECT_BUDGET
+        || harnesses
+            .iter()
+            .flat_map(|h| &h.agents)
+            .any(|agent| agent.routed_catalogs.is_some()))
+        && oversized(harnesses)
+    {
+        for agent in harnesses.iter_mut().flat_map(|h| &mut h.agents) {
+            if let Some(catalog) = &mut agent.routed_catalogs {
+                catalog.routes.clear();
+                if catalog.shared_models && catalog.default_endpoint.is_none() {
+                    agent.routed_catalogs = None;
+                }
+            }
+        }
+        if remaining != SELECT_BUDGET && oversized(harnesses) {
+            harness_select_lists(harnesses).for_each(Vec::clear);
+        }
+    }
 }
 
 impl Kernel {
@@ -1114,6 +1175,8 @@ impl Kernel {
                             let mut routes = Vec::with_capacity(ids.len());
                             for endpoint in ids {
                                 routes.push(RoutedCatalog {
+                                    select_options: driver
+                                        .select_options_for_route(Some(&agent.id), Some(endpoint)),
                                     endpoint,
                                     models: driver
                                         .models_for_route(Some(&agent.id), Some(endpoint))
@@ -1124,6 +1187,7 @@ impl Kernel {
                                 });
                             }
                             Some(RoutedCatalogs {
+                                shared_models: driver.shares_route_models(&agent.id),
                                 default_endpoint,
                                 routes,
                             })
@@ -1133,6 +1197,7 @@ impl Kernel {
                         let mut capabilities = driver.capabilities(Some(&agent.id));
                         capabilities.reasoning_effort |= agent.antigravity_preset.is_some();
                         HarnessAgentInfo {
+                            select_options: driver.select_options_for_route(Some(&agent.id), None),
                             capabilities,
                             models: driver.models(Some(&agent.id)).await,
                             effort_levels: effort_levels(driver.effort_levels(Some(&agent.id))),
@@ -1177,6 +1242,7 @@ impl Kernel {
             HarnessKind::Acp => 2,
             HarnessKind::Fake => 3,
         });
+        bound_harness_selects(&mut out);
         out
     }
 
@@ -1621,11 +1687,13 @@ impl Kernel {
                         "this create requires a connection subscription",
                     ));
                 }
-                let auth = self.reach.authority(&ctx.caller).await;
-                let receipt = Box::pin(
-                    self.sessions
-                        .create_with_authority_for_method(ctx, req, &auth, create_id, method),
-                )
+                let receipt = Box::pin(self.sessions.create_with_authority_for_method(
+                    ctx,
+                    req,
+                    &self.reach,
+                    create_id,
+                    method,
+                ))
                 .await?;
                 Ok(if create_with_turn {
                     S::SessionCreated(receipt)
@@ -1697,6 +1765,12 @@ impl Kernel {
                 let auth = self.reach.authority(&ctx.caller).await;
                 self.reach.check_reach(&auth, session).await?;
                 let guard = request_send_guard(&self.reach, &ctx.caller, session);
+                let _staged = self
+                    .attachments
+                    .staged_uploads(session, Some(input.attachments.clone()))
+                    .await
+                    .map_err(ServiceError::not_sent)?;
+                let (input, undo) = self.attach(session, input).await?.into_parts();
                 #[cfg(feature = "test-support")]
                 let test_gate = self
                     .steer_test_gate
@@ -1707,7 +1781,6 @@ impl Kernel {
                     self.steer_test_gate.authorized.notify_one();
                     self.steer_test_gate.proceed.notified().await;
                 }
-                let (input, undo) = self.attach(session, input).await?.into_parts();
                 let before = self.scheduled.usage_mark(session);
                 let provenance = ctx.caller.provenance();
                 let steered = self
@@ -1731,6 +1804,11 @@ impl Kernel {
                     .stage(session, name, data)
                     .await
                     .map(S::AttachmentStaged)
+            }
+            R::DiscardStagedUploads { session } => {
+                self.sessions.get(session).await?;
+                self.attachments.staged_uploads(session, None).await?;
+                Ok(S::Ok)
             }
             R::Interrupt { session, scope } => self
                 .sessions
@@ -2774,6 +2852,79 @@ impl Kernel {
             )
             .await
             .map(ResponseBody::Session)
+    }
+}
+
+#[cfg(test)]
+mod harness_catalog_tests {
+    use super::{
+        HarnessAgentInfo, HarnessInfo, RoutedCatalog, RoutedCatalogs, bound_harness_selects,
+    };
+    use fleet_core::{Capabilities, EndpointId, capabilities::ModelInfo, model::HarnessKind};
+    use fleet_protocol::{Codec, Frame, MAX_FRAME_LEN, Response, ResponseBody};
+
+    #[test]
+    fn routed_models_do_not_overflow_list_harnesses() {
+        let models = vec![ModelInfo::new("shared", "Shared").describe("x".repeat(1024 * 1024))];
+        let mut harnesses = vec![HarnessInfo {
+            kind: HarnessKind::Acp,
+            agents: vec![HarnessAgentInfo {
+                id: "scripted".into(),
+                display_name: "Scripted".into(),
+                unavailable_reason: None,
+                antigravity_preset: None,
+                capabilities: Capabilities::default(),
+                models: models.clone(),
+                effort_levels: vec![],
+                select_options: vec![],
+                routed_catalogs: Some(RoutedCatalogs {
+                    shared_models: false,
+                    default_endpoint: None,
+                    routes: (0..8)
+                        .map(|_| RoutedCatalog {
+                            endpoint: EndpointId::new(),
+                            models: models.clone(),
+                            reasoning_effort: true,
+                            select_options: vec![],
+                        })
+                        .collect(),
+                }),
+            }],
+            default_agent: None,
+            capabilities: Capabilities::default(),
+            models: vec![],
+            effort_levels: vec![],
+        }];
+
+        let routes = harnesses[0].agents[0].routed_catalogs.take();
+        let native = Response::ok(u64::MAX, ResponseBody::Harnesses(harnesses.clone()));
+        let size = serde_json::to_vec(&native).map_or(0, |bytes| bytes.len());
+        harnesses[0].agents[0].routed_catalogs = routes;
+        harnesses[0].agents[0].models[0]
+            .description
+            .push_str(&"x".repeat(MAX_FRAME_LEN - size - 2));
+        let mut shared = harnesses.clone();
+        if let Some(catalog) = &mut shared[0].agents[0].routed_catalogs {
+            catalog.shared_models = true;
+        }
+        let model = &mut harnesses[0].agents[0].models[0];
+        model.description.truncate(model.description.len() - 128);
+        for (mut list, shared_models) in [(harnesses, false), (shared, true)] {
+            bound_harness_selects(&mut list);
+            assert_eq!(list[0].agents[0].models[0].id, "shared");
+            let catalog = list[0].agents[0].routed_catalogs.as_ref();
+            assert_eq!(
+                catalog.map(|catalog| catalog.routes.len()),
+                (!shared_models).then_some(0)
+            );
+            let response = Response::ok(u64::MAX, ResponseBody::Harnesses(list));
+            for codec in [Codec::Json, Codec::MessagePack] {
+                assert!(
+                    Frame::encode_message(codec, &response)
+                        .is_ok_and(|frame| frame.payload.len() < MAX_FRAME_LEN)
+                );
+            }
+        }
     }
 }
 

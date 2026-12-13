@@ -256,16 +256,12 @@ impl HarnessCatalog {
                     effort_levels: agent.effort_levels,
                 };
                 if let Some(catalogs) = agent.routed_catalogs {
-                    let mut unknown = HarnessEntry {
-                        harness: entry.harness.clone(),
-                        label: entry.label.clone(),
-                        unavailable_reason: entry.unavailable_reason.clone(),
-                        antigravity_preset: entry.antigravity_preset,
-                        caps: entry.caps.clone(),
-                        models: Vec::new(),
-                        effort_levels: Vec::new(),
-                    };
-                    unknown.caps.reasoning_effort = false;
+                    let mut unknown = entry.clone();
+                    if !catalogs.shared_models {
+                        unknown.models.clear();
+                        unknown.effort_levels.clear();
+                        unknown.caps.reasoning_effort = false;
+                    }
                     routed.push(RoutedEntries {
                         default_endpoint: catalogs.default_endpoint,
                         entries: catalogs
@@ -449,6 +445,30 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn cold_select_route_keeps_shared_models_and_effort() {
+        let mut harnesses = list();
+        let agent = &mut harnesses[1].agents[0];
+        agent.capabilities.reasoning_effort = true;
+        agent.routed_catalogs = serde_json::from_value(serde_json::json!({
+            "shared_models": true,
+            "routes": [{"endpoint": EndpointId::new(), "reasoning_effort": true, "select_options": [
+                {"id": "extra", "name": "Extra", "values": [{"id": "small", "name": "Small"}]}
+            ]}]
+        }))
+        .expect("valid routed catalog");
+        let harness = HarnessRef {
+            kind: HarnessKind::Acp,
+            agent: Some("gemini".into()),
+        };
+        let catalog = HarnessCatalog::from_list(harnesses, true);
+        let entry = catalog
+            .entry_for_session(&harness, Some(EndpointId::new()))
+            .expect("known harness");
+        assert_eq!(entry.models[0].id, "flash");
+        assert!(entry.caps.reasoning_effort);
+    }
+
     fn caps(model: bool, effort: bool) -> Capabilities {
         Capabilities {
             model_select: model,
@@ -477,6 +497,7 @@ mod tests {
                 kind: HarnessKind::Acp,
                 agents: vec![
                     HarnessAgentInfo {
+                        select_options: Vec::new(),
                         unavailable_reason: None,
                         antigravity_preset: None,
                         id: "gemini".into(),
@@ -487,6 +508,7 @@ mod tests {
                         routed_catalogs: None,
                     },
                     HarnessAgentInfo {
+                        select_options: Vec::new(),
                         unavailable_reason: None,
                         antigravity_preset: None,
                         id: "other".into(),

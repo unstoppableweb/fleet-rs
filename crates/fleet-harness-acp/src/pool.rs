@@ -61,6 +61,7 @@ pub(crate) struct PoolKey {
     command: PathBuf,
     args: Vec<String>,
     env_sig: [u8; 32],
+    pub(crate) routed: bool,
     /// The plugin folder the sessions send, for an agent that reads plugins
     /// from a workspace folder (`agy`): its processes serve one folder only.
     plugins: Option<[u8; 32]>,
@@ -105,6 +106,7 @@ impl PoolKey {
             command: agent.command.clone(),
             args: agent.args.clone(),
             env_sig: hasher.finalize().into(),
+            routed: false,
             plugins: None,
         }
     }
@@ -350,6 +352,7 @@ pub(crate) struct Pool {
 
 pub(crate) struct Placement<'a> {
     pub(crate) agent: &'a Arc<AcpAgentConfig>,
+    pub(crate) routed: bool,
     pub(crate) mode: PermissionMode,
     pub(crate) env: Vec<(String, Option<String>)>,
     pub(crate) inherited: InheritedEnv,
@@ -577,6 +580,7 @@ impl Pool {
     ) -> Result<Slot, HarnessError> {
         let Placement {
             agent,
+            routed,
             mode,
             env,
             inherited,
@@ -586,7 +590,8 @@ impl Pool {
             model_choice,
         } = placement;
         let inner = &self.inner;
-        let key = PoolKey::new(agent, mode, &env, &inherited).with_plugins(plugins);
+        let mut key = PoolKey::new(agent, mode, &env, &inherited).with_plugins(plugins);
+        key.routed = routed;
         let max = agent.effective_sessions_per_process();
         let deadline = deadline.min(Instant::now() + inner.config.stall_timeout);
         let settings_deadline = deadline.min(Instant::now() + CONFIRM_BUDGET);
@@ -900,6 +905,7 @@ mod tests {
     ) -> Placement<'a> {
         Placement {
             agent,
+            routed: false,
             mode: PermissionMode::Ask,
             env: Vec::new(),
             inherited: none(),

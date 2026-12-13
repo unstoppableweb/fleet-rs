@@ -1,10 +1,6 @@
 //! Startup metadata must never block a readiness timeout.
 #[cfg(unix)]
-use std::io::Write as _;
-#[cfg(unix)]
-use std::sync::mpsc;
-#[cfg(unix)]
-use std::time::Duration;
+use std::{io::Write as _, sync::mpsc, time::Duration};
 
 use crate::Paths;
 
@@ -74,13 +70,12 @@ fn oversized_startup_marker_is_ignored() {
 #[cfg(windows)]
 #[test]
 fn windows_daemon_lock_and_starting_pid_contract() {
-    let home = tempfile::Builder::new().prefix("fl.").tempdir().unwrap();
-    let paths = Paths::new(home.path());
+    let home = tempfile::tempdir().unwrap();
+    let (paths, pid) = (Paths::new(home.path()), std::process::id());
     std::fs::create_dir_all(&paths.run_dir).unwrap();
     assert!(!paths.daemon_is_locked().unwrap() && paths.starting_pid().is_none());
-    let (marker, pid, lp) = (
+    let (marker, lp) = (
         paths.run_dir.join("starting.json"),
-        std::process::id(),
         paths.run_dir.join("fleetd.lock"),
     );
     let wr = |p| std::fs::write(&marker, format!(r#"{{"pid":{p},"state":"starting"}}"#)).unwrap();
