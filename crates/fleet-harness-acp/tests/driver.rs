@@ -4544,6 +4544,8 @@ async fn ri_uses_typed_endpoint_env_without_setting_mode() {
     let mut states = std::fs::read_dir(home.path().join("acp/ri")).unwrap();
     let state = states.next().unwrap().unwrap();
     assert!(states.next().is_none());
+    #[cfg(not(unix))]
+    let _ = state;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;

@@ -59,6 +59,14 @@
 //! `SnapshotRequired(Lagged)` instead of growing a queue, and delta batches
 //! (lossy by contract) are dropped first.
 
+#![cfg_attr(
+    windows,
+    expect(
+        unsafe_code,
+        reason = "Windows process liveness wait requires Win32 FFI"
+    )
+)]
+
 pub mod spawn;
 pub mod when;
 

@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use crate::BUILD_ID;
 use anyhow::{Context as _, Result, bail};
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use fleet_client::resolve_fleetd;
 use fleet_client::{BuildMatch, Client};
 use fleet_protocol::{
@@ -57,6 +57,34 @@ fn refuse_if_session_home(ctx: &Ctx, what: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
+mod win_ctrl {
+    #![expect(unsafe_code, reason = "scoped foreground Ctrl+C console handler")]
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetConsoleCtrlHandler(h: Option<unsafe extern "system" fn(u32) -> i32>, add: i32)
+        -> i32;
+    }
+    unsafe extern "system" fn ignore(ctrl_type: u32) -> i32 {
+        i32::from(matches!(ctrl_type, 0 | 1))
+    }
+    pub(super) struct ConsoleCtrlGuard(bool);
+    impl ConsoleCtrlGuard {
+        pub(super) fn install() -> Self {
+            // SAFETY: Registers a valid `extern "system"` callback for the guard lifetime.
+            Self(unsafe { SetConsoleCtrlHandler(Some(ignore), 1) } != 0)
+        }
+    }
+    impl Drop for ConsoleCtrlGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                // SAFETY: Unregisters the callback installed in `Self::install`.
+                unsafe { SetConsoleCtrlHandler(Some(ignore), 0) };
+            }
+        }
+    }
+}
+
 async fn start(ctx: &Ctx, foreground: bool) -> Result<ExitCode> {
     // Inside an agent session, the daemon that issued the session's
     // credential is the person's to start, in the foreground or not (the
@@ -72,7 +100,24 @@ async fn start(ctx: &Ctx, foreground: bool) -> Result<ExitCode> {
             let error = Command::new(&bin).arg("--home").arg(&ctx.paths.home).exec();
             bail!("failed to exec {}: {error}", bin.display());
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            let bin = resolve_fleetd(ctx.spawn.fleetd_bin.as_deref())?;
+            let _ctrl = win_ctrl::ConsoleCtrlGuard::install();
+            let mut cmd = tokio::process::Command::new(&bin);
+            cmd.arg("--home").arg(&ctx.paths.home);
+            let status = cmd
+                .status()
+                .await
+                .with_context(|| format!("failed to start {}", bin.display()))?;
+            let fallback = u8::from(!status.success());
+            let code = status
+                .code()
+                .and_then(|c| u8::try_from(c).ok())
+                .unwrap_or(fallback);
+            return Ok(ExitCode::from(code));
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             bail!("--foreground is not implemented on this platform");
         }
@@ -143,7 +188,7 @@ pub(crate) async fn status(ctx: &Ctx, spawn: bool) -> Result<ExitCode> {
         ctx.running_client().await?
     };
     let Some(client) = client else {
-        if let Some(pid) = ctx.paths.starting_pid() {
+        if let Some(pid) = ctx.starting_pid_async().await {
             if ctx.json {
                 json(&serde_json::json!({ "running": false, "state": "starting", "pid": pid }))?;
             } else {

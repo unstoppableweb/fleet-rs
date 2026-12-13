@@ -8,6 +8,14 @@
 //! - [`broker`]: the delegation broker and the fleet tool family.
 //! - [`attachments`]: files attached to messages.
 
+#![cfg_attr(
+    windows,
+    expect(
+        unsafe_code,
+        reason = "Windows named-pipe DACL, peer SID verification, job check, and atomic file replace require Win32 FFI"
+    )
+)]
+
 pub mod attachments;
 pub mod blobs;
 pub mod broker;

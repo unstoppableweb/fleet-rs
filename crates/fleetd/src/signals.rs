@@ -1,7 +1,7 @@
 //! Signal handling: graceful shutdown, and an emergency exit that still does
 //! not leave agents running.
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use anyhow::Context as _;
 use fleet_proc::Supervisor;
 #[cfg(unix)]
@@ -9,7 +9,7 @@ use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio_util::sync::CancellationToken;
 
 /// Exit status after a second signal (the shell's 128 + SIGINT).
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 const EXIT_FORCED: i32 = 130;
 
 /// Installs the handlers. The first SIGTERM, SIGINT or SIGHUP (a closed
@@ -39,7 +39,38 @@ pub(crate) fn spawn(stop: CancellationToken, supervisor: Supervisor) -> anyhow::
     Ok(())
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+pub(crate) fn spawn(stop: CancellationToken, supervisor: Supervisor) -> anyhow::Result<()> {
+    use tokio::signal::windows::{ctrl_break, ctrl_c, ctrl_close, ctrl_shutdown};
+
+    let mut sig_c = ctrl_c().context("install CTRL_C handler")?;
+    let (mut sig_b, mut sig_cl, mut sig_s) =
+        (ctrl_break().ok(), ctrl_close().ok(), ctrl_shutdown().ok());
+    tokio::spawn(async move {
+        let mut next = async || {
+            tokio::select! {
+                _ = sig_c.recv() => "CTRL_C",
+                Some(()) = async { match sig_b.as_mut() { Some(s) => s.recv().await, None => None } } => "CTRL_BREAK",
+                Some(()) = async { match sig_cl.as_mut() { Some(s) => s.recv().await, None => None } } => "CTRL_CLOSE",
+                Some(()) = async { match sig_s.as_mut() { Some(s) => s.recv().await, None => None } } => "CTRL_SHUTDOWN",
+            }
+        };
+        let first = next().await;
+        tracing::info!(signal = first, "shutting down");
+        stop.cancel();
+        let second = next().await;
+        let killed = emergency_stop(&supervisor);
+        tracing::warn!(
+            signal = second,
+            killed,
+            "second signal; exiting immediately"
+        );
+        std::process::exit(EXIT_FORCED);
+    });
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
 pub(crate) fn spawn(_stop: CancellationToken, _supervisor: Supervisor) -> anyhow::Result<()> {
     anyhow::bail!("signal handling is not implemented on this platform")
 }
@@ -54,7 +85,7 @@ async fn next(term: &mut Signal, int: &mut Signal, hup: &mut Signal) -> &'static
 }
 
 /// SIGKILLs every supervised process group; returns how many.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn emergency_stop(supervisor: &Supervisor) -> usize {
     supervisor.kill_all_now()
 }

@@ -107,6 +107,14 @@ async fn run(args: Args) -> anyhow::Result<()> {
     let paths = Paths::resolve(args.home.as_deref());
     // Before anything writes under the root (logs, database, mirrors): the
     // root and its subdirectories are private to this user.
+    #[cfg(windows)]
+    paths.create_private_dirs().with_context(|| {
+        format!(
+            "create {} (Windows daemon startup requires Windows attachment-root and file-vault support)",
+            paths.home.display()
+        )
+    })?;
+    #[cfg(not(windows))]
     paths
         .create_private_dirs()
         .with_context(|| format!("create {}", paths.home.display()))?;
@@ -159,10 +167,17 @@ async fn run(args: Args) -> anyhow::Result<()> {
         );
     }
 
-    let supervisor = Supervisor::with_config(SupervisorConfig {
+    let sup_cfg = SupervisorConfig {
         orphans: Some(orphans.clone()),
         ..SupervisorConfig::default()
-    });
+    };
+    #[cfg(not(windows))]
+    let supervisor = Supervisor::with_config(sup_cfg);
+    #[cfg(windows)]
+    let supervisor = Supervisor::with_outer_job(
+        sup_cfg,
+        fleet_proc::create_agents_job().context("create daemon agents Job Object")?,
+    );
     // Codex app-servers of the previous run may still be exiting (on their
     // stdin EOF; the sweep signals nothing): Codex thread loads wait for
     // them, and for any the sweep could not prove gone.

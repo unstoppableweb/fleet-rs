@@ -53,8 +53,12 @@ impl Paths {
     pub fn new(home: impl Into<PathBuf>) -> Self {
         let home = home.into();
         let run_dir = home.join("run");
+        #[cfg(windows)]
+        let socket = crate::server::win_pipe::pipe_path_for_home(&home);
+        #[cfg(not(windows))]
+        let socket = run_dir.join("fleetd.sock");
         Self {
-            socket: run_dir.join("fleetd.sock"),
+            socket,
             discovery: run_dir.join("daemon.json"),
             token: run_dir.join("token"),
             mcp_token: run_dir.join("mcp.token"),
@@ -146,7 +150,11 @@ fn create_private_dir(dir: &Path) -> std::io::Result<()> {
         }
         Ok(())
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        fleet_core::win_ipc_acl::ensure_private_dir(dir)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         std::fs::create_dir_all(dir)
     }
