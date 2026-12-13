@@ -20,6 +20,7 @@ use fleet_harness::{
 };
 use fleet_proc::{ShutdownLadder, Supervisor};
 use parking_lot::Mutex;
+use tokio_util::sync::CancellationToken;
 
 use crate::agents::{AcpAgentConfig, EndpointEnvMapping};
 use crate::connection::AgentCaps;
@@ -202,8 +203,9 @@ impl Changed {
 }
 
 /// What an agent's session said it can choose between.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Debug, Default)]
 struct Offers {
+    catalog: CancellationToken,
     models: Vec<ModelInfo>,
     effort: bool,
     selects: Vec<SelectOptionInfo>,
@@ -222,6 +224,7 @@ impl AcpDriver {
         &self,
         agent: &AcpAgentConfig,
         endpoint: Option<EndpointId>,
+        catalog: CancellationToken,
         advertised: Advertised,
     ) -> bool {
         let Advertised {
@@ -232,9 +235,17 @@ impl AcpDriver {
         } = advertised;
         let key = offer_key(agent, endpoint);
         let mut offers = self.offers.lock();
+        if catalog.is_cancelled() {
+            return false;
+        }
+        offers.retain(|_, offers| !offers.catalog.is_cancelled());
         let mut changed = false;
         if !models.is_empty() || effort {
+            let routed = key.1.is_some();
             let current = offers.entry(key).or_default();
+            if routed {
+                current.catalog = catalog.clone();
+            }
             if !models.is_empty() && (defaults_known || current.models.is_empty()) {
                 changed = current.models != models || current.effort != effort;
                 current.models = models;
@@ -249,6 +260,7 @@ impl AcpDriver {
             && (!selects.is_empty() || offers.contains_key(&key))
         {
             let current = offers.entry(key).or_default();
+            current.catalog = catalog;
             if !defaults_known {
                 for option in &mut selects {
                     option.default_value = current
@@ -705,7 +717,7 @@ impl HarnessDriver for AcpDriver {
             .offers
             .lock()
             .get(&offer_key(config, endpoint))
-            .is_some_and(|offers| offers.effort);
+            .is_some_and(|offers| !offers.catalog.is_cancelled() && offers.effort);
         caps
     }
 
@@ -724,6 +736,7 @@ impl HarnessDriver for AcpDriver {
         self.offers
             .lock()
             .get(&offer_key(config, endpoint))
+            .filter(|offers| !offers.catalog.is_cancelled())
             .map(|offers| offers.models.clone())
             .unwrap_or_default()
     }
@@ -739,6 +752,7 @@ impl HarnessDriver for AcpDriver {
         self.offers
             .lock()
             .get(&(config.id.clone(), endpoint))
+            .filter(|offers| !offers.catalog.is_cancelled())
             .map(|offers| offers.selects.clone())
             .unwrap_or_default()
     }
@@ -748,9 +762,9 @@ impl HarnessDriver for AcpDriver {
         let mut routes: Vec<_> = self
             .offers
             .lock()
-            .keys()
-            .filter(|(id, _)| id == agent)
-            .filter_map(|(_, endpoint)| *endpoint)
+            .iter()
+            .filter(|((id, _), offers)| id == agent && !offers.catalog.is_cancelled())
+            .filter_map(|((_, endpoint), _)| *endpoint)
             .collect();
         routes.sort_unstable();
         (config.env_from_endpoint == Some(EndpointEnvMapping::Gemini) || !routes.is_empty())
@@ -914,6 +928,7 @@ impl HarnessDriver for AcpDriver {
             on_process(conn.pid());
         }
         let endpoint = spec.endpoint_id;
+        let catalog = spec.endpoint_catalog.clone().unwrap_or_default();
         let result = tokio::time::timeout_at(
             open_deadline,
             session::open(
@@ -943,7 +958,7 @@ impl HarnessDriver for AcpDriver {
             changed |= before.as_ref() != Some(&caps);
         }
         if let Ok(session) = &result {
-            changed |= self.record_offers(agent, endpoint, session.advertised());
+            changed |= self.record_offers(agent, endpoint, catalog, session.advertised());
         }
         if changed {
             self.changed.notify();

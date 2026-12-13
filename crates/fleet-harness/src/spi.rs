@@ -138,6 +138,8 @@ pub struct SessionSpec {
     pub endpoint: Option<ResolvedEndpoint>,
     /// Stable endpoint profile id for route-specific catalogs, never a route token.
     pub endpoint_id: Option<EndpointId>,
+    /// Cancelled when the daemon changes its endpoint profiles.
+    pub endpoint_catalog: Option<CancellationToken>,
     /// Fleet tools to expose to the agent (delegation, messaging).
     pub tools: Option<InjectedTools>,
     /// Plugin roots to load, already in the layout this harness reads
@@ -275,6 +277,7 @@ impl SessionSpec {
             system_prompt_append: None,
             endpoint: None,
             endpoint_id: None,
+            endpoint_catalog: None,
             tools: None,
             plugin_roots: Vec::new(),
             plugin_fingerprint: None,

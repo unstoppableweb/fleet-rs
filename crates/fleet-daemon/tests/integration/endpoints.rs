@@ -1487,6 +1487,94 @@ fn profile(name: &str, base_url: &str, via: EndpointVia) -> EndpointProfile {
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn endpoint_changes_discard_learned_and_late_selects() {
+    use fleet_harness_acp::{AcpDriver, AcpDriverConfig, EndpointEnvMapping};
+
+    let home = TempDir::new().unwrap();
+    let cwd = TempDir::new().unwrap();
+    let script = r#"
+        select='{"id":"compaction_model","name":"Compaction","type":"select","currentValue":"fast","options":[{"value":"fast","name":"Fast"}]}'
+        respond() { printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$1" "$2"; }
+        while IFS= read -r line; do
+            id=$(printf '%s\n' "$line" | /usr/bin/sed -En 's/.*"id":[ ]*([0-9]+|"[^"]+").*/\1/p')
+            case "$line" in
+                *'"initialize"'*) respond "$id" '{"protocolVersion":1}' ;;
+                *'"session/new"'*)
+                    if [ -f "$1/block" ]; then
+                        : > "$1/entered"
+                        tries=0
+                        while [ ! -f "$1/release" ] && [ "$tries" -lt 500 ]; do /bin/sleep 0.02; tries=$((tries + 1)); done
+                    fi
+                    respond "$id" '{"sessionId":"fixture-'"$$"'","configOptions":['"$select"']}' ;;
+            esac
+        done
+    "#;
+    let agent = AcpAgentConfig::new("scripted", "/bin/sh")
+        .args(["-c", script, "fixture", cwd.path().to_str().unwrap()])
+        .endpoint_mapping(EndpointEnvMapping::Claude);
+    let driver = Arc::new(AcpDriver::new(AcpDriverConfig::new().agent(agent)));
+    let kernel = fleet_daemon::test_support::open(
+        Paths::new(home.path()),
+        DaemonConfig::default(),
+        DriverRegistry::new().with(driver.clone()),
+        Supervisor::new(),
+    )
+    .await
+    .unwrap();
+    let mut profile = profile("ruta", "http://127.0.0.1:9/old", EndpointVia::Direct);
+    let id = profile.id;
+    kernel.deps.endpoints.put(profile.clone()).await.unwrap();
+    let open = async || {
+        let mut request = create_req(cwd.path());
+        request.harness.kind = HarnessKind::Acp;
+        request.harness.agent = Some("scripted".into());
+        request.endpoint = Some(id);
+        let session = kernel
+            .sessions
+            .create(&RequestCtx::internal(), request)
+            .await
+            .unwrap();
+        eventually("scripted ACP idle", async || {
+            matches!(
+                kernel.sessions.get(session.id).await.unwrap().state,
+                SessionState::Idle
+            )
+        })
+        .await;
+    };
+    let selects = || driver.select_options_for_route(Some("scripted"), Some(id));
+    open().await;
+    assert_eq!(selects()[0].values[0].id, "fast");
+    std::fs::write(cwd.path().join("block"), "").unwrap();
+    let edit = async {
+        eventually("old profile open", async || {
+            cwd.path().join("entered").is_file()
+        })
+        .await;
+        profile.base_url = "http://127.0.0.1:9/new".into();
+        kernel.deps.endpoints.put(profile).await.unwrap();
+        let empty = selects().is_empty();
+        std::fs::write(cwd.path().join("release"), "").unwrap();
+        empty
+    };
+    let ((), cleared) = tokio::join!(open(), edit);
+    assert!(cleared, "editing the profile must discard learned selects");
+    assert!(
+        selects().is_empty(),
+        "a late old open must not publish selects"
+    );
+    open().await;
+    assert_eq!(selects()[0].values[0].id, "fast");
+    kernel.deps.endpoints.remove(id).await.unwrap();
+    assert!(
+        selects().is_empty(),
+        "removing the profile must discard learned selects"
+    );
+    assert_eq!(driver.catalog_routes("scripted"), None);
+}
+
 async fn eventually(what: &str, mut check: impl AsyncFnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {

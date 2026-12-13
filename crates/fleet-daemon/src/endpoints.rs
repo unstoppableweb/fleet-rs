@@ -320,6 +320,7 @@ pub fn config_profile_id(name: &str) -> EndpointId {
 #[derive(Debug)]
 pub struct Prepared {
     profile: EndpointProfile,
+    pub(crate) catalog: tokio_util::sync::CancellationToken,
     /// The profile with real values (credential resolved in direct mode).
     base: ResolvedEndpoint,
 }
@@ -782,6 +783,7 @@ pub struct EndpointService {
     proxy: Mutex<account_proxy::ProxyState>,
     /// Serializes stored endpoint writes and account proxy operations.
     proxy_writing: Arc<tokio::sync::Mutex<()>>,
+    acp_catalog: Mutex<tokio_util::sync::CancellationToken>,
     /// How long an account-proxy check waits.
     proxy_timeout: Duration,
     #[cfg_attr(
@@ -1078,6 +1080,7 @@ impl EndpointService {
             rejected_keys: rejected_keys::RejectedKeys::default(),
             proxy: Mutex::new(proxy),
             proxy_writing: Arc::new(tokio::sync::Mutex::new(())),
+            acp_catalog: Mutex::default(),
             proxy_timeout: routing
                 .proxy_check_timeout
                 .unwrap_or(account_proxy::DEFAULT_CHECK_TIMEOUT),
@@ -1635,8 +1638,14 @@ impl EndpointService {
                 }
                 err => err,
             })?;
-        self.catalogs.announce(fleet_protocol::Catalog::Endpoints);
+        self.endpoint_catalog_changed();
         Ok(self.info(redacted(profile), EndpointSource::Store, false))
+    }
+
+    fn endpoint_catalog_changed(&self) {
+        std::mem::take(&mut *self.acp_catalog.lock()).cancel();
+        self.catalogs.announce(fleet_protocol::Catalog::Endpoints);
+        self.catalogs.announce(fleet_protocol::Catalog::Harnesses);
     }
 
     /// A client that read a profile back (listings carry [`REDACTED_HEADER`]
@@ -1690,7 +1699,7 @@ impl EndpointService {
         self.store
             .write(WriteCmd::DeleteEndpointProfile(id))
             .await?;
-        self.catalogs.announce(fleet_protocol::Catalog::Endpoints);
+        self.endpoint_catalog_changed();
         Ok(())
     }
 
@@ -1739,6 +1748,7 @@ impl EndpointService {
         harness: &HarnessRef,
         model: Option<&str>,
     ) -> ServiceResult<Prepared> {
+        let catalog = self.acp_catalog.lock().clone();
         let profile = self.get_for_use(id).await?;
         check_suits(&profile, harness)?;
         let auth = match &profile.auth {
@@ -1756,7 +1766,11 @@ impl EndpointService {
             compat: profile.compat.clone(),
             model_override,
         };
-        Ok(Prepared { profile, base })
+        Ok(Prepared {
+            profile,
+            catalog,
+            base,
+        })
     }
 
     /// Whether profile `id` suits `harness`: its wire API is one `harness`
@@ -3811,6 +3825,7 @@ printf '%s:%s:%s\n' "$(kind "${{{client}-absent}}")" "$(kind "${{{management}-ab
             endpoints.activate(
                 Prepared {
                     profile: profile.clone(),
+                    catalog: tokio_util::sync::CancellationToken::new(),
                     base: ResolvedEndpoint {
                         name: profile.name.clone(),
                         api: profile.api,

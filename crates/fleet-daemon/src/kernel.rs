@@ -472,13 +472,29 @@ fn bound_harness_selects(harnesses: &mut [HarnessInfo]) {
             true
         });
     }
-    if remaining != SELECT_BUDGET
-        && [Codec::Json, Codec::MessagePack].into_iter().any(|codec| {
-            Frame::encode_message(codec, &harnesses)
+    let oversized = |harnesses: &[HarnessInfo]| {
+        [Codec::Json, Codec::MessagePack].into_iter().any(|codec| {
+            Frame::encode_message(codec, harnesses)
                 .map_or(true, |frame| frame.payload.len() >= MAX_FRAME_LEN - 128)
         })
+    };
+    if (remaining != SELECT_BUDGET
+        || harnesses
+            .iter()
+            .flat_map(|h| &h.agents)
+            .any(|agent| agent.routed_catalogs.is_some()))
+        && oversized(harnesses)
     {
-        harness_select_lists(harnesses).for_each(Vec::clear);
+        for catalog in harnesses
+            .iter_mut()
+            .flat_map(|h| &mut h.agents)
+            .filter_map(|agent| agent.routed_catalogs.as_mut())
+        {
+            catalog.routes.clear();
+        }
+        if remaining != SELECT_BUDGET && oversized(harnesses) {
+            harness_select_lists(harnesses).for_each(Vec::clear);
+        }
     }
 }
 
@@ -2822,6 +2838,58 @@ impl Kernel {
             )
             .await
             .map(ResponseBody::Session)
+    }
+}
+
+#[cfg(test)]
+mod harness_catalog_tests {
+    use super::{
+        HarnessAgentInfo, HarnessInfo, RoutedCatalog, RoutedCatalogs, bound_harness_selects,
+    };
+    use fleet_core::{Capabilities, EndpointId, capabilities::ModelInfo, model::HarnessKind};
+    use fleet_protocol::{Codec, Frame, MAX_FRAME_LEN, Response, ResponseBody};
+
+    #[test]
+    fn routed_models_do_not_overflow_list_harnesses() {
+        let models = vec![ModelInfo::new("shared", "Shared").describe("x".repeat(1024 * 1024))];
+        let mut harnesses = vec![HarnessInfo {
+            kind: HarnessKind::Acp,
+            agents: vec![HarnessAgentInfo {
+                id: "scripted".into(),
+                display_name: "Scripted".into(),
+                unavailable_reason: None,
+                antigravity_preset: None,
+                capabilities: Capabilities::default(),
+                models: models.clone(),
+                effort_levels: vec![],
+                select_options: vec![],
+                routed_catalogs: Some(RoutedCatalogs {
+                    default_endpoint: None,
+                    routes: (0..8)
+                        .map(|_| RoutedCatalog {
+                            endpoint: EndpointId::new(),
+                            models: models.clone(),
+                            reasoning_effort: true,
+                            select_options: vec![],
+                        })
+                        .collect(),
+                }),
+            }],
+            default_agent: None,
+            capabilities: Capabilities::default(),
+            models: vec![],
+            effort_levels: vec![],
+        }];
+
+        bound_harness_selects(&mut harnesses);
+        assert_eq!(harnesses[0].agents[0].models, models);
+        let response = Response::ok(u64::MAX, ResponseBody::Harnesses(harnesses));
+        for codec in [Codec::Json, Codec::MessagePack] {
+            assert!(
+                Frame::encode_message(codec, &response)
+                    .is_ok_and(|frame| frame.payload.len() < MAX_FRAME_LEN)
+            );
+        }
     }
 }
 

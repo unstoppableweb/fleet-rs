@@ -608,6 +608,7 @@ async fn open_session_inner(
         .await;
     }
     let mut gemini_route_generation = None;
+    let endpoint_catalog = endpoint.as_ref().map(|prepared| prepared.catalog.clone());
     let (endpoint, route_notices) = match endpoint {
         None => (None, None),
         Some(prepared) => match env
@@ -691,6 +692,7 @@ async fn open_session_inner(
             .then(|| "Use fleet_get_base_branch to inspect this worktree's tracked and effective base. Set it with fleet_set_base_branch for stacked, phase or feature work on a nondefault base and PRs targeting a nondefault base.".to_owned()),
         endpoint,
         endpoint_id: session.endpoint,
+        endpoint_catalog,
         tools: grant.tools,
         plugin_roots: plugins.roots,
         plugin_fingerprint: plugins.fingerprint,
