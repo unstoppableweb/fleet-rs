@@ -6714,9 +6714,10 @@ A daemon response with `queued: true` does not confirm ACP acceptance.
 Fleet registers the `/compact` prompt before it reports ACP acceptance.
 It reports acceptance only after the writer queue accepts the prompt.
 Writer acceptance does not mean that compaction is complete.
-For agents with either switch, the turn's permission policy applies only
-when exactly one outstanding prompt belongs to the active, uncancelled
-ordinary turn. The actor orders permission responses with prompt replies.
+For agents with either switch, and for every agent that advertises steering and
+does not require a named model, the turn's permission policy applies only when
+exactly one outstanding prompt belongs to the active, uncancelled ordinary turn.
+The actor orders permission responses with prompt replies.
 The guard keeps the prompt ledger locked through the response commit. An
 answer must be claimed before it can commit. A deadline abandons an
 unclaimed answer. A claimed answer returns the decision sent, even if the

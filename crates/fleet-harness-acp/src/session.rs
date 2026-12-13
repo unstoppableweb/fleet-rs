@@ -7062,7 +7062,8 @@ impl Actor {
                     let gate = self.shared.agent.steer_input_gate.lock().take();
                     if let Some((entered, release)) = gate {
                         let _ = entered.send(());
-                        let _ = tokio::time::timeout(Duration::from_secs(2), release).await;
+                        let limit = HANDLE_CALL_BUDGET + Duration::from_secs(2);
+                        let _ = tokio::time::timeout(limit, release).await;
                     }
                 }
                 self.then_flush().await

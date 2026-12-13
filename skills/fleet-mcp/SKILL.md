@@ -528,7 +528,10 @@ one-time allow (Claude, Codex and ACP). Fleet logs daemon-handled allows as
 Questions still go to the person. Claude and Codex cancel requests that have no allow
 option (`permission_auto_cancelled`). For agents other than Antigravity, ACP requests with
 only reject options go to the person (`fleet_session_approve`). For those agents, requests
-that offer only a persistent allow also wait.
+that offer only a persistent allow also wait. While a steer receipt is pending, Fleet
+cancels a permission request in any mode, including `full_access`. Fleet also cancels a
+late permission request from an interrupted turn, and an ambiguous request in the next
+turn while the old prompt stays outstanding.
 Automatic approval belongs to the requesting session: it starts only when that session opens
 or restarts in `full_access`. A lowering, a mode the agent reports below full access, or a
 mode switch that fails or waits turns it off until the next restart, and requests go to the

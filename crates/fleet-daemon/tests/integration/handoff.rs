@@ -1460,17 +1460,33 @@ async fn acp_steer_refusal_keeps_history() {
 
 #[tokio::test]
 async fn acp_steer_input_precedes_next_send() {
-    check_acp_steer_history(false, None, Some(false)).await;
+    check_acp_steer_history(false, None, Some(SteerFollow::Send)).await;
 }
 
 #[tokio::test]
 async fn acp_steer_input_precedes_compaction() {
-    check_acp_steer_history(false, None, Some(true)).await;
+    check_acp_steer_history(false, None, Some(SteerFollow::Compact)).await;
 }
 
-async fn check_acp_steer_history(late: bool, refusal: Option<&str>, follow: Option<bool>) {
+#[tokio::test]
+async fn acp_steer_fails_history_when_input_settlement_times_out() {
+    check_acp_steer_history(false, None, Some(SteerFollow::MissingSettlement)).await;
+}
+
+#[derive(Clone, Copy)]
+enum SteerFollow {
+    Send,
+    Compact,
+    MissingSettlement,
+}
+
+async fn check_acp_steer_history(late: bool, refusal: Option<&str>, follow: Option<SteerFollow>) {
     use fleet_core::source::{MessageSource, SentSource};
-    use tokio::{sync::oneshot::channel, time::timeout};
+    use fleet_harness::spi::HANDLE_CALL_BUDGET;
+    use tokio::{
+        sync::oneshot::channel,
+        time::{timeout, timeout_at},
+    };
 
     let rig = acp_lifecycle_rig(AcpFixtureResume::Steer).await;
     let ctx = RequestCtx::internal();
@@ -1485,7 +1501,9 @@ async fn check_acp_steer_history(late: bool, refusal: Option<&str>, follow: Opti
     let text = if local { "start" } else { "hold for guidance" };
     let input = TurnInput::text(text);
     let turn = sessions.send_turn(&ctx, id, input).await.unwrap();
-    if follow == Some(true) {
+    let compact = matches!(follow, Some(SteerFollow::Compact));
+    let missing_settlement = matches!(follow, Some(SteerFollow::MissingSettlement));
+    if compact {
         let request = fleet_daemon::sessions::CompactRequest {
             instructions: None,
             confirm: false,
@@ -1497,6 +1515,7 @@ async fn check_acp_steer_history(late: bool, refusal: Option<&str>, follow: Opti
     let source = SentSource::of(MessageSource::Gui);
     let input = TurnInput::text("guidance").with_source(source.clone());
     let release = || std::fs::write(rig.cwd.path().join("release-prompt"), []).unwrap();
+    let sent = || std::fs::read_to_string(rig.cwd.path().join("prompt-requests"));
     let ended = |row: &Session| row.last_turn.as_ref().is_some_and(|end| end.turn == turn);
     if late {
         let error = sessions.steer(id, input).await.unwrap_err();
@@ -1508,12 +1527,13 @@ async fn check_acp_steer_history(late: bool, refusal: Option<&str>, follow: Opti
         release();
         rig.wait(id, "original reply", ended).await;
     } else {
+        let proof_deadline = tokio::time::Instant::now() + HANDLE_CALL_BUDGET;
         let (result, ()) = tokio::join!(sessions.steer(id, input), async {
             rig.wait(id, "original reply", ended).await;
-            let Some(compact) = follow else {
+            if follow.is_none() {
                 release();
                 return;
-            };
+            }
             let limit = Duration::from_secs(1);
             let (entered, ack) = channel();
             let (publish, hold) = channel();
@@ -1522,10 +1542,23 @@ async fn check_acp_steer_history(late: bool, refusal: Option<&str>, follow: Opti
             release();
             timeout(limit, ack).await.unwrap().unwrap();
             let check = async {
-                let early = timeout(Duration::from_millis(200), &mut promoted).await;
-                assert!(early.is_err(), "next turn promoted before input settlement");
-                publish.send(()).unwrap();
-                timeout(limit, promoted).await.unwrap().unwrap();
+                if missing_settlement {
+                    assert!(
+                        timeout_at(proof_deadline, &mut promoted).await.is_err(),
+                        "next turn promoted before the steer call budget ended"
+                    );
+                    assert!(
+                        !sent().is_ok_and(|log| log.contains("next prompt")),
+                        "next prompt reached the peer before the steer call budget ended"
+                    );
+                    timeout(limit * 2, promoted).await.unwrap().unwrap();
+                    publish.send(()).unwrap();
+                } else {
+                    let early = timeout(Duration::from_millis(200), &mut promoted).await;
+                    assert!(early.is_err(), "next turn promoted before input settlement");
+                    publish.send(()).unwrap();
+                    timeout(limit, promoted).await.unwrap().unwrap();
+                }
                 go.send(()).unwrap();
             };
             let next = async {
@@ -1542,6 +1575,27 @@ async fn check_acp_steer_history(late: bool, refusal: Option<&str>, follow: Opti
         }
     }
     let store = &rig.kernel.deps.store;
+    if missing_settlement {
+        let failed = store
+            .read(move |conn| {
+                Ok(conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM session_history_pending
+                    WHERE session_id = ?1 AND turn_id = ?2 AND write_failed = ?3)",
+                    rusqlite::params![
+                        id.as_bytes(),
+                        turn.as_bytes(),
+                        fleet_store::HistoryWriteFailure::Transcript as i64
+                    ],
+                    |row| row.get::<_, bool>(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert!(failed, "old checkpoint did not keep its transcript failure");
+        assert!(sent().is_ok_and(|log| log.contains("next prompt")));
+        rig.kernel.shutdown().await;
+        return;
+    }
     let mut ready = false;
     for _ in 0..100 {
         ready = if late {
@@ -1553,8 +1607,7 @@ async fn check_acp_steer_history(late: bool, refusal: Option<&str>, follow: Opti
                 .await
                 .unwrap()
         };
-        let sent = || std::fs::read_to_string(rig.cwd.path().join("prompt-requests"));
-        ready &= follow != Some(true) || sent().is_ok_and(|log| log.contains("/compact"));
+        ready &= !compact || sent().is_ok_and(|log| log.contains("/compact"));
         if ready {
             break;
         }

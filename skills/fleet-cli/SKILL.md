@@ -1002,7 +1002,10 @@ fleet session approve <ses> <req> <option> --effect allow-once   # journal no lo
   events. Claude and Codex cancel requests that have no allow option
   (`permission_auto_cancelled`). For agents other than Antigravity,
   ACP requests with only reject options go to the person (`approve`). For those agents,
-  requests that offer only a persistent allow also wait.
+  requests that offer only a persistent allow also wait. While a steer receipt is
+  pending, Fleet cancels a permission request in any mode, including `full-access`.
+  Fleet also cancels a late permission request from an interrupted turn, and an
+  ambiguous request in the next turn while the old prompt stays outstanding.
   Interruption cancels late permissions; it never grants them. Requests with a
   response already in flight are not answered a second time after a mode switch.
   Questions (including Claude `AskUserQuestion`) still need the person. `accept-edits`
