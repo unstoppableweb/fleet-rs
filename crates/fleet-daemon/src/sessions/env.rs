@@ -482,8 +482,21 @@ pub(super) fn managed_stdio_exit_error() -> ServiceError {
 }
 
 impl Env {
+    pub(super) fn managed_stdio_evidence(&self, id: SessionId) -> std::path::PathBuf {
+        self.deps
+            .paths
+            .run_dir
+            .join("managed-stdio")
+            .join(id.to_string())
+    }
+
     pub(super) fn require_managed_stdio_exit(&self, id: SessionId) -> ServiceResult<()> {
-        if self.unconfirmed_managed_stdio.lock().contains(&id) {
+        if self.unconfirmed_managed_stdio.lock().contains(&id)
+            || (self.index.live(id).is_none()
+                && !crate::mcp_servers::stdio::previous_stdio_exited(
+                    &self.managed_stdio_evidence(id),
+                ))
+        {
             return Err(managed_stdio_exit_error());
         }
         Ok(())
@@ -1061,7 +1074,7 @@ impl Admitted {
     /// while retaining its slot and admission until bookkeeping completes.
     pub(super) fn release_routes(&mut self) {
         if let Some(stdio) = &self.managed_stdio {
-            stdio.cancel.cancel();
+            stdio.revoke_all();
         }
         self.attached.0.clear();
         self.mcp_routes.clear();

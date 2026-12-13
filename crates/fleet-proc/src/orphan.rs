@@ -99,6 +99,12 @@ impl OrphanRecord {
         self.program = program.into();
         self
     }
+
+    /// Checks that this process identity and its process group no longer run.
+    #[must_use]
+    pub fn exit_confirmed(&self) -> bool {
+        matches!(discover(self, &Os), Discovery::Stale)
+    }
 }
 
 fn now_ms() -> u64 {

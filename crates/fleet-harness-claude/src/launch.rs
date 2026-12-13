@@ -270,17 +270,7 @@ pub(crate) fn plan(cfg: &ClaudeConfig, spec: &SessionSpec) -> Result<Launch, Har
     if env
         .iter()
         .any(|(name, value)| value.is_some() && excluded.contains(name))
-        || excluded.iter().any(|name| {
-            matches!(
-                name.as_str(),
-                "ANTHROPIC_API_KEY"
-                    | "ANTHROPIC_AUTH_TOKEN"
-                    | "CLAUDE_CODE_OAUTH_TOKEN"
-                    | "CLAUDE_CONFIG_DIR"
-                    | "PATH"
-                    | "HOME"
-            )
-        })
+        || excluded.iter().any(|name| reserved_exclusion(name))
     {
         return Err(HarnessError::Unavailable(
             "Choose a different environment reference for this managed MCP server.".into(),
@@ -296,6 +286,18 @@ pub(crate) fn plan(cfg: &ClaudeConfig, spec: &SessionSpec) -> Result<Launch, Har
     })
 }
 
+pub(crate) fn reserved_exclusion(name: &str) -> bool {
+    matches!(
+        name,
+        "ANTHROPIC_API_KEY"
+            | "ANTHROPIC_AUTH_TOKEN"
+            | "CLAUDE_CODE_OAUTH_TOKEN"
+            | "CLAUDE_CONFIG_DIR"
+            | "PATH"
+            | "HOME"
+    )
+}
+
 /// The `--mcp-config` JSON for the extra MCP servers, and the environment
 /// variables that carry their secrets.
 ///
@@ -308,7 +310,7 @@ pub(crate) fn plan(cfg: &ClaudeConfig, spec: &SessionSpec) -> Result<Launch, Har
 /// The in-band `fleet` server is registered through `initialize`, not here,
 /// so the name is reserved; a server reusing it, or an earlier server's name,
 /// is skipped with a warning.
-fn mcp_config(servers: &[McpServerSpec]) -> (Option<String>, Vec<(String, String)>) {
+pub(crate) fn mcp_config(servers: &[McpServerSpec]) -> (Option<String>, Vec<(String, String)>) {
     let mut config = Map::new();
     let mut env = Vec::new();
     for (n, server) in servers.iter().enumerate() {

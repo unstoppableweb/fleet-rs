@@ -1910,7 +1910,13 @@ impl Actor {
             admitted.release_routes();
         }
         let managed_reaped = self.reap_managed_stdio().await;
-        if !managed_reaped {
+        if !managed_reaped
+            && self
+                .admitted
+                .as_ref()
+                .and_then(|admitted| admitted.managed_stdio.as_ref())
+                .is_some_and(crate::mcp_servers::stdio::StdioAdmission::has_untracked_exit)
+        {
             self.env.unconfirmed_managed_stdio.lock().insert(self.id);
         }
         let endpoint_result = if let Some(command) = self.endpoint_change.take() {
@@ -3839,6 +3845,7 @@ impl Actor {
         // or an agent. Do not apply changes before a compaction: a change
         // stays pending for the next real turn, and a change that
         // needs a restart (`CallError::Reopen`) cannot refuse it.
+        let mut checked_plugins = None;
         let dispatch_hold = if let Dispatch::Turn {
             interactive_person, ..
         } = dispatch
@@ -3848,7 +3855,10 @@ impl Actor {
                 self.live.handle.confirms_settings(),
                 interactive_person,
             )?;
-            self.settle_plugins().await?;
+            let checked = self.settle_plugins(false, true).await?;
+            if row.harness.kind == HarnessKind::Claude {
+                checked_plugins = Some(checked);
+            }
             self.settle_settings().await?;
             Some(hold)
         } else {
@@ -3902,7 +3912,7 @@ impl Actor {
                     turn,
                     input,
                     provenance,
-                    (&mut restart, guard),
+                    (&mut restart, guard, checked_plugins),
                     additions,
                     dispatch,
                 )
@@ -4181,7 +4191,11 @@ impl Actor {
         turn: TurnId,
         input: TurnInput,
         provenance: Provenance,
-        (restart, guard): (&mut RestartDispatch, Option<crate::reach::SendGuard>),
+        (restart, guard, mut checked_plugins): (
+            &mut RestartDispatch,
+            Option<crate::reach::SendGuard>,
+            Option<u64>,
+        ),
         TurnAdditions {
             riders,
             mut delivery,
@@ -4564,6 +4578,40 @@ impl Actor {
             self.accepted_start = None;
             #[cfg(feature = "test-support")]
             self.env.dispatch_pause.pause(self.id).await;
+            let plugins = Arc::clone(&self.env.deps.plugins);
+            let selection_lock = plugins.selection_lock();
+            let plugin_fence = loop {
+                let Some(generation) = checked_plugins else {
+                    break None;
+                };
+                let catalog = plugins.lock_for_mcp_migration().await;
+                let selection = selection_lock.lock().await;
+                if plugins
+                    .session_selection(self.id)
+                    .await
+                    .is_ok_and(|row| row.map_or(0, |row| row.generation) == generation)
+                {
+                    break Some((catalog, selection));
+                }
+                drop((catalog, selection));
+                match self.settle_plugins(true, committed_input.is_none()).await {
+                    Ok(generation) => checked_plugins = Some(generation),
+                    Err(CallError::Rejected(error)) if committed_input.is_some() => {
+                        self.end_refused_input(turn, error.clone()).await;
+                        return Err(StartFailed {
+                            error: error.not_sent().into(),
+                            outcome: StartOutcome::EndedUnsent,
+                        });
+                    }
+                    Err(error) => {
+                        self.restore_failed_start();
+                        if delegated && let Some(hooks) = self.env.hooks() {
+                            hooks.turn_refused(self.id, turn);
+                        }
+                        return Err(error.into());
+                    }
+                }
+            };
             // Fleet's own record of this input, under the id the harness's
             // user item for it takes: stored when that item appears (the
             // harness took the input), dropped on a refusal.
@@ -4696,6 +4744,7 @@ impl Actor {
                     .await
                 }
             };
+            drop(plugin_fence);
             let error = match result {
                 Ok(()) => {
                     self.accepted_start = Some((turn, self.held_start.take().is_some()));
@@ -4952,12 +5001,12 @@ impl Actor {
     /// before a turn starts (see `sessions::plugins`). `Err(Reopen)` asks the
     /// caller to park and resume the session. Claude refuses the turn when
     /// Fleet cannot determine which managed servers to exclude.
-    async fn settle_plugins(&mut self) -> Result<(), CallError> {
+    async fn settle_plugins(&mut self, force: bool, allow_restart: bool) -> Result<u64, CallError> {
         const MCP_RESTART: &str =
             "Restart this Claude session to apply the configuration change before sending again.";
         let desired = self.live.plugins.desired.load(Ordering::Acquire);
-        if desired == self.live.plugins.applied.load(Ordering::Acquire) {
-            return Ok(());
+        if !force && desired == self.live.plugins.applied.load(Ordering::Acquire) {
+            return Ok(desired);
         }
         let prepared =
             super::plugins::prepare(&self.env, &self.live, &self.caps, self.admitted.as_ref())
@@ -4967,7 +5016,7 @@ impl Actor {
                 let fingerprint = self.live.plugins.fingerprint.lock().clone();
                 super::plugins::mark_applied(&self.live, generation, fingerprint);
                 self.announce_plugins();
-                return Ok(());
+                return Ok(generation);
             }
             super::plugins::Prepared::Skip {
                 generation,
@@ -4980,14 +5029,13 @@ impl Actor {
                     super::plugins::mark_applied(&self.live, generation, fingerprint);
                     self.announce_plugins();
                 }
-                return Ok(());
+                return Ok(generation);
             }
             super::plugins::Prepared::Unreadable {
                 generation,
                 notices,
             } => {
                 self.emit_plugin_notices(generation, notices);
-                self.reap_managed_stdio().await;
                 return Err(ServiceError::conflict(
                     "Fleet could not determine the managed MCP selection for this Claude session.",
                 )
@@ -5005,8 +5053,18 @@ impl Actor {
         self.emit_plugin_notices(generation, notices);
         let pending = claude.needs_restart();
         if pending {
-            let restart = self.can_restart_for_plugins();
-            if (claude.managed || restart) && !self.reap_managed_stdio().await {
+            let restart =
+                allow_restart && !claude.candidate_unusable && self.can_restart_for_plugins();
+            let stdio = self
+                .admitted
+                .as_mut()
+                .and_then(|admitted| admitted.managed_stdio.as_mut());
+            let confirmed = match stdio {
+                Some(stdio) if restart => stdio.reap().await,
+                Some(stdio) => stdio.reap_removed(&claude.removed_stdio, false).await,
+                None => true,
+            };
+            if !confirmed {
                 return Err(super::env::managed_stdio_exit_error().into());
             }
             if restart {
@@ -5015,9 +5073,7 @@ impl Actor {
             if claude.refuse_busy {
                 return Err(ServiceError::conflict(MCP_RESTART).into());
             }
-            if claude.plugin_mcp || claude.exclusions {
-                self.defer_plugins(generation);
-            }
+            self.defer_plugins(generation);
             if claude.managed {
                 self.emit_plugin_notices(generation, [super::plugins::notice(
                     Severity::Info,
@@ -5027,9 +5083,26 @@ impl Actor {
                 )]);
             }
         }
-        let Some(set) = set else {
-            return Ok(());
+        let Some(mut set) = set else {
+            return Ok(generation);
         };
+        let service = Arc::clone(&self.env.deps.plugins);
+        let lease = Arc::clone(&self.live.plugins.lease);
+        let target = crate::plugins::Target::for_kind(HarnessKind::Claude);
+        let previous_roots = claude.publication.as_ref().map(|_| lease.active_roots());
+        if let Some(roots) = claude.publication {
+            if let Ok(roots) = service.publish_plugins(&lease, target, roots).await {
+                set.roots = roots;
+            } else {
+                if let Some(roots) = previous_roots {
+                    let _ = service.publish_plugins(&lease, target, roots).await;
+                }
+                let message = "Could not publish the plugin selection.";
+                let notice = super::plugins::notice(Severity::Warning, "plugins_failed", message);
+                self.emit_plugin_notices(generation, [notice]);
+                return Ok(generation);
+            }
+        }
         let fingerprint = set.fingerprint.clone();
         let roots = set.roots.len();
         let handle = Arc::clone(&self.live.handle);
@@ -5044,6 +5117,11 @@ impl Actor {
             self.drive(async move { handle.apply_plugins(set).await }, CALL_TIMEOUT)
                 .await
         };
+        if applied.is_err()
+            && let Some(roots) = previous_roots
+        {
+            let _ = service.publish_plugins(&lease, target, roots).await;
+        }
         match applied {
             Ok(()) => {
                 self.live
@@ -5060,12 +5138,12 @@ impl Actor {
                     self.emit_plugin_notices(generation, [super::plugins::applied_notice(roots)]);
                     self.announce_plugins();
                 }
-                Ok(())
+                Ok(generation)
             }
             Err(HarnessError::Closed) => Err(CallError::Gone),
             Err(HarnessError::Unsupported(_)) => {
                 // Restart + resume with the new set, if that loses nothing.
-                if self.can_restart_for_plugins() {
+                if allow_restart && !claude.candidate_unusable && self.can_restart_for_plugins() {
                     let is_claude = self.live.row.lock().harness.kind == HarnessKind::Claude;
                     if is_claude && !self.reap_managed_stdio().await {
                         return Err(super::env::managed_stdio_exit_error().into());
@@ -5073,7 +5151,7 @@ impl Actor {
                     Err(CallError::Reopen)
                 } else {
                     self.defer_plugins(generation);
-                    Ok(())
+                    Ok(generation)
                 }
             }
             Err(e) => {
@@ -5086,7 +5164,7 @@ impl Actor {
                         format!("the plugin selection could not be applied: {e}"),
                     )],
                 );
-                Ok(())
+                Ok(generation)
             }
         }
     }

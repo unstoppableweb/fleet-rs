@@ -61,6 +61,7 @@ pub(crate) struct LoadedPlugins {
     /// change in place).
     pub(crate) mcp: Vec<McpServerSpec>,
     pub(crate) fingerprint: String,
+    pub(crate) launch_env_names: BTreeSet<String>,
 }
 
 impl ClaudeSession {
@@ -501,6 +502,16 @@ impl HarnessSession for ClaudeSession {
             Ok(Err(_)) => Err(HarnessError::Closed),
             Err(_) => Err(HarnessError::Timeout("reload_plugins")),
         }
+    }
+
+    fn accepts_managed_mcp_exclusions(&self, names: &[String], servers: &[McpServerSpec]) -> bool {
+        let loaded = self.plugins.lock();
+        let (_, bindings) = crate::launch::mcp_config(servers);
+        !names.iter().any(|name| {
+            crate::launch::reserved_exclusion(name)
+                || loaded.launch_env_names.contains(name)
+                || bindings.iter().any(|(key, _)| key == name)
+        })
     }
 
     fn parkable(&self) -> bool {

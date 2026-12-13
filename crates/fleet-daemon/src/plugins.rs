@@ -1397,6 +1397,18 @@ impl PluginService {
         target: Target,
         selection: &PluginSelection,
     ) -> ServiceResult<Materialized> {
+        let mut materialized = self.prepare_plugins(target, selection).await?;
+        materialized.set.roots = self
+            .publish_plugins(lease, target, std::mem::take(&mut materialized.roots))
+            .await?;
+        Ok(materialized)
+    }
+
+    pub(crate) async fn prepare_plugins(
+        self: &Arc<Self>,
+        target: Target,
+        selection: &PluginSelection,
+    ) -> ServiceResult<Materialized> {
         let catalog: HashMap<CompactString, PluginEntry> = self
             .list()
             .await?
@@ -1404,10 +1416,9 @@ impl PluginService {
             .map(|e| (e.name.clone(), e))
             .collect();
         let service = Arc::clone(self);
-        let lease = Arc::clone(lease);
         let selection = selection.clone();
         tokio::task::spawn_blocking(move || {
-            service.materialize_blocking(&lease, target, &selection, &catalog)
+            service.materialize_blocking(target, &selection, &catalog)
         })
         .await
         .map_err(|e| ServiceError::internal(format!("plugin materialization task failed: {e}")))?
@@ -1415,7 +1426,6 @@ impl PluginService {
 
     fn materialize_blocking(
         &self,
-        lease: &PluginLease,
         target: Target,
         selection: &PluginSelection,
         catalog: &HashMap<CompactString, PluginEntry>,
@@ -1470,13 +1480,68 @@ impl PluginService {
             built.push((name, effective, self.store.root_path(&source)));
         }
 
+        let mut mcp_servers = Vec::new();
+        let mut mcp_sources = BTreeMap::new();
+        for (name, effective, authored) in &built {
+            for server in &effective.mcp_servers {
+                let spec = mcp_spec(name, server, authored, &mut warnings);
+                mcp_sources
+                    .entry(spec.name.clone())
+                    .or_insert_with(|| (name.as_str().into(), server.name.as_str().into()));
+                mcp_servers.push(spec);
+            }
+        }
+        let fingerprint = fingerprint(
+            target,
+            built
+                .iter()
+                .map(|(name, effective, _)| (name.as_str(), effective.plugin.id())),
+            &mcp_servers,
+        );
+        Ok(Materialized {
+            set: PluginSet {
+                fingerprint,
+                roots: Vec::new(),
+                mcp_servers,
+            },
+            roots: built
+                .into_iter()
+                .map(|(name, effective, _)| (name.clone(), effective.plugin))
+                .collect(),
+            warnings,
+            mcp_sources,
+            command_selection: target.command_selection(selection, catalog.values()),
+        })
+    }
+
+    pub(crate) async fn publish_plugins(
+        self: &Arc<Self>,
+        lease: &Arc<PluginLease>,
+        target: Target,
+        roots: Vec<(CompactString, PluginRef)>,
+    ) -> ServiceResult<Vec<PathBuf>> {
+        let service = Arc::clone(self);
+        let lease = Arc::clone(lease);
+        tokio::task::spawn_blocking(move || service.publish_blocking(&lease, target, &roots))
+            .await
+            .map_err(|error| {
+                ServiceError::internal(format!("plugin publication task failed: {error}"))
+            })?
+    }
+
+    fn publish_blocking(
+        &self,
+        lease: &PluginLease,
+        target: Target,
+        built: &[(CompactString, PluginRef)],
+    ) -> ServiceResult<Vec<PathBuf>> {
         let mut state = lease.state.lock();
         // Stubs for links this lease handed out that are now switched off, so
         // a harness that already loaded the path sees an empty plugin.
         let mut stubs: Vec<(String, PluginRef)> = Vec::new();
         if target.links {
             for linked in &state.linked {
-                if !built.iter().any(|(n, _, _)| n.as_str() == linked) {
+                if !built.iter().any(|(name, _)| name.as_str() == linked) {
                     let stub = stub_root(&self.store, target.layout, linked).map_err(|e| {
                         ServiceError::internal(format!("preparing a stub for `{linked}`: {e}"))
                     })?;
@@ -1484,7 +1549,7 @@ impl PluginService {
                 }
             }
         }
-        let mut pins: Vec<PluginRef> = built.iter().map(|(_, e, _)| e.plugin).collect();
+        let mut pins: Vec<PluginRef> = built.iter().map(|(_, root)| *root).collect();
         pins.extend(stubs.iter().map(|(_, s)| *s));
         pins.sort_by_key(PluginRef::id);
         pins.dedup_by_key(|p| p.id());
@@ -1502,18 +1567,14 @@ impl PluginService {
         state.pinned = pins;
 
         let mut roots = Vec::with_capacity(built.len());
-        let mut mcp_servers = Vec::new();
-        for (name, effective, authored) in &built {
-            let direct = self.store.root_path(&effective.plugin);
+        for (name, root) in built {
+            let direct = self.store.root_path(root);
             if target.links {
                 let link = point_link(&self.store, &mut state, lease, name, &direct)?;
                 state.linked.insert(name.to_string());
                 roots.push(link);
             } else {
-                roots.push(direct.clone());
-            }
-            for server in &effective.mcp_servers {
-                mcp_servers.push(mcp_spec(name, server, authored, &mut warnings));
+                roots.push(direct);
             }
         }
         for (name, stub) in &stubs {
@@ -1525,22 +1586,8 @@ impl PluginService {
                 &self.store.root_path(stub),
             )?;
         }
-        drop(state);
-
-        let fingerprint = fingerprint(
-            target,
-            built.iter().map(|(n, e, _)| (n.as_str(), e.plugin.id())),
-            &mcp_servers,
-        );
-        Ok(Materialized {
-            set: PluginSet {
-                fingerprint,
-                roots,
-                mcp_servers,
-            },
-            warnings,
-            command_selection: target.command_selection(selection, catalog.values()),
-        })
+        state.active = built.to_vec();
+        Ok(roots)
     }
 
     /// The effective root of `source` for `layout` without `disabled`.
@@ -1583,11 +1630,15 @@ impl PluginService {
 pub(crate) struct Materialized {
     /// What to hand the harness.
     pub(crate) set: PluginSet,
+    pub(crate) roots: PluginRoots,
     /// Problems worth showing to the user (never secrets).
     pub(crate) warnings: Vec<String>,
+    pub(crate) mcp_sources: BTreeMap<CompactString, (CompactString, CompactString)>,
     /// The Antigravity selection that this report may be shared with.
     pub(crate) command_selection: Option<[u8; 32]>,
 }
+
+pub(crate) type PluginRoots = Vec<(CompactString, PluginRef)>;
 
 /// Points `name`'s link in the lease's farm at `root` (creating the farm
 /// first), returning the link path.
@@ -1622,12 +1673,17 @@ pub(crate) struct PluginLease {
 #[derive(Default)]
 struct LeaseState {
     pinned: Vec<PluginRef>,
+    active: Vec<(CompactString, PluginRef)>,
     farm: Option<LinkFarm>,
     /// Names of the plugins that have a link in the farm.
     linked: BTreeSet<String>,
 }
 
 impl PluginLease {
+    pub(crate) fn active_roots(&self) -> Vec<(CompactString, PluginRef)> {
+        self.state.lock().active.clone()
+    }
+
     /// A lease for `session` with nothing pinned yet.
     pub(crate) fn new(service: &PluginService, session: SessionId) -> Arc<Self> {
         use std::sync::atomic::{AtomicU64, Ordering};

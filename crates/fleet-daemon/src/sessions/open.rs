@@ -858,20 +858,21 @@ async fn open_session_inner(
         .await;
     }
     let managed_open_check = if starts_managed_stdio {
-        spec.ensure_can_open()
+        spec.ensure_can_open().and_then(|()| {
+            (spec.managed_mcp, admitted.managed_stdio) = crate::mcp_servers::stdio::admit_stdio(
+                &env.deps.supervisor,
+                &session.cwd,
+                plugins.managed_stdio,
+                spec.managed_mcp_env_names.as_deref().unwrap_or_default(),
+                &sink,
+                &mut plugins.notices,
+                &env.managed_stdio_evidence(session.id),
+            )?;
+            Ok(())
+        })
     } else {
         Ok(())
     };
-    if starts_managed_stdio && managed_open_check.is_ok() {
-        (spec.managed_mcp, admitted.managed_stdio) = crate::mcp_servers::stdio::admit_stdio(
-            &env.deps.supervisor,
-            &session.cwd,
-            plugins.managed_stdio,
-            spec.managed_mcp_env_names.as_deref().unwrap_or_default(),
-            &sink,
-            &mut plugins.notices,
-        );
-    }
     let reopen_marker = (!is_new
         && handoff.is_none()
         && existing_acp.is_none()

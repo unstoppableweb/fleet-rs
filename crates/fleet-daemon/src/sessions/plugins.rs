@@ -27,13 +27,20 @@
 //! A Claude session restarts before a send when a pending change needs a
 //! restart and the restart is safe. The new MCP configuration applies at that
 //! restart. If the restart is blocked, the change is deferred, the running
-//! configuration stays, and one deferral notice is sent for each change. Two
-//! changes are never deferred: the send is refused if the change removes a
-//! plugin MCP server that the running process still keeps, or alters the HTTP
-//! launch configuration of one that it keeps. The send is also refused if the
-//! managed MCP selection cannot be read, or if the stop of a removed server that
-//! holds a credential cannot be confirmed. A repeated save of an identical
-//! selection changes nothing.
+//! configuration stays, and Fleet reports one deferral notice per generation.
+//! If the restart is blocked, Fleet refuses the send if the change removes a
+//! plugin MCP server that the running process still keeps or alters the HTTP
+//! launch configuration of one that it keeps. Fleet refuses the send if it
+//! cannot read the managed MCP selection or lacks required exit proof.
+//! When Fleet keeps the session running, it requires exit proof for removed or
+//! changed managed stdio servers with configured environment values. When Fleet
+//! restarts the session for a selection change, it requires exit proof for
+//! every managed stdio server it stops. Fleet saves process records for servers
+//! with configured environment values. After a daemon restart, it checks those
+//! records before opening the session. It refuses the send until it can confirm
+//! the required exits. A repeated save of an identical selection changes
+//! nothing. If Fleet cannot publish the plugin selection, it reports the
+//! `plugins_failed` notice, and a send that is otherwise safe continues.
 //!
 //! Nothing here can fail a session. A refused send leaves the session running,
 //! and a selection that cannot be materialized stays pending with a warning
@@ -76,6 +83,10 @@ pub(super) struct PluginState {
     /// Running plugin fingerprint, including managed MCP outside Claude.
     pub(super) fingerprint: Mutex<Option<String>>,
     claude_mcp: ClaudeMcpIdentity,
+    claude_mcp_sources: std::collections::BTreeMap<
+        compact_str::CompactString,
+        (compact_str::CompactString, compact_str::CompactString),
+    >,
     managed_fingerprint: ClaudeMcpIdentity,
     managed_env_names: Vec<String>,
     /// Active managed OAuth identities admitted by the harness. No allocation
@@ -99,6 +110,7 @@ impl PluginState {
             applied: AtomicU64::new(0),
             fingerprint: Mutex::new(None),
             claude_mcp: ClaudeMcpIdentity::new(),
+            claude_mcp_sources: std::collections::BTreeMap::default(),
             managed_fingerprint: ClaudeMcpIdentity::new(),
             managed_env_names: Vec::new(),
             auth_sign_in_ids: Mutex::new(None),
@@ -150,7 +162,7 @@ where
     }
 }
 
-fn materialized_fingerprint(set: &mut PluginSet, claude: bool) -> Option<String> {
+fn materialized_fingerprint(set: &mut PluginSet, claude: bool, has_roots: bool) -> Option<String> {
     if claude {
         let mut names = HashSet::new();
         set.mcp_servers.retain(|server| {
@@ -160,8 +172,7 @@ fn materialized_fingerprint(set: &mut PluginSet, claude: bool) -> Option<String>
         set.mcp_servers
             .sort_unstable_by(|left, right| left.name.cmp(&right.name));
     }
-    (!set.roots.is_empty() || !set.mcp_servers.is_empty())
-        .then(|| std::mem::take(&mut set.fingerprint))
+    (has_roots || !set.mcp_servers.is_empty()).then(|| std::mem::take(&mut set.fingerprint))
 }
 
 /// Combines the plugin snapshot with managed server identity and revisions.
@@ -288,6 +299,7 @@ impl Env {
                 applied: AtomicU64::new(generation),
                 fingerprint: Mutex::new(None),
                 claude_mcp: ClaudeMcpIdentity::new(),
+                claude_mcp_sources: std::collections::BTreeMap::default(),
                 managed_fingerprint: ClaudeMcpIdentity::new(),
                 managed_env_names: Vec::new(),
                 auth_sign_in_ids: Mutex::new(None),
@@ -315,11 +327,17 @@ impl Env {
                 Ok(Materialized {
                     mut set,
                     warnings,
+                    roots,
                     command_selection,
+                    mcp_sources,
                 }) => {
                     out.notices.extend(warning_notices(&warnings));
-                    plugin_fingerprint = materialized_fingerprint(&mut set, claude);
+                    plugin_fingerprint =
+                        materialized_fingerprint(&mut set, claude, !roots.is_empty());
                     out.state.command_selection = command_selection;
+                    if claude {
+                        out.state.claude_mcp_sources = mcp_sources;
+                    }
                     out.state
                         .loads_plugins
                         .store(!set.roots.is_empty(), Ordering::Release);
@@ -552,6 +570,9 @@ impl Env {
 #[derive(Default)]
 pub(super) struct ClaudeChanges {
     pub(super) managed: bool,
+    pub(super) removed_stdio: Vec<compact_str::CompactString>,
+    pub(super) candidate_unusable: bool,
+    pub(super) publication: Option<crate::plugins::PluginRoots>,
     pub(super) plugin_mcp: bool,
     pub(super) exclusions: bool,
     pub(super) refuse_busy: bool,
@@ -631,18 +652,30 @@ pub(super) async fn prepare(
     let mut mcp = Vec::new();
     let mut plugin_fingerprint = None;
     let mut plugin_failed = false;
+    let mut publication = None;
     if caps.plugins {
-        match service
-            .materialize(&live.plugins.lease, target, &record.selection)
-            .await
-        {
+        let prepared = if is_claude {
+            service.prepare_plugins(target, &record.selection).await
+        } else {
+            service
+                .materialize(&live.plugins.lease, target, &record.selection)
+                .await
+        };
+        match prepared {
             Ok(Materialized {
-                mut set, warnings, ..
+                mut set,
+                warnings,
+                roots: prepared_roots,
+                ..
             }) => {
                 notices.extend(warning_notices(&warnings));
-                plugin_fingerprint = materialized_fingerprint(&mut set, is_claude);
+                plugin_fingerprint =
+                    materialized_fingerprint(&mut set, is_claude, !prepared_roots.is_empty());
                 roots = set.roots;
                 mcp = set.mcp_servers;
+                if is_claude {
+                    publication = Some(prepared_roots);
+                }
             }
             Err(e) => {
                 notices.push(notice(
@@ -703,15 +736,51 @@ pub(super) async fn prepare(
     };
     let mut claude = ClaudeChanges::default();
     if is_claude {
-        claude.managed = claude_mcp_identity(&managed.stdio) != live.plugins.managed_fingerprint
+        claude.publication = publication;
+        let running = &live.plugins.managed_fingerprint;
+        let mut wanted = claude_mcp_identity(&managed.stdio);
+        for name in &managed.unresolved_stdio {
+            if let Some(identity) = running.get(name) {
+                wanted.insert(name.clone(), *identity);
+            }
+        }
+        claude.removed_stdio = running
+            .iter()
+            .filter(|(name, identity)| wanted.get(*name) != Some(*identity))
+            .map(|(name, _)| name.clone())
+            .collect();
+        claude.candidate_unusable = plugin_failed
+            || !managed.unresolved_stdio.is_empty()
+            || (!managed.env_names.is_empty()
+                && !live
+                    .handle
+                    .accepts_managed_mcp_exclusions(&managed.env_names, &mcp));
+        claude.managed = wanted != *running
             || admitted
                 .and_then(|admitted| admitted.managed_stdio.as_ref())
-                .is_some_and(|stdio| stdio.cancel.is_cancelled());
+                .is_some_and(crate::mcp_servers::stdio::StdioAdmission::revoked);
         claude.exclusions = managed
             .env_names
             .iter()
             .any(|name| !live.plugins.managed_env_names.contains(name));
-        if !plugin_failed {
+        if plugin_failed {
+            for (plugin, declaration) in live.plugins.claude_mcp_sources.values() {
+                let removed = !record.selection.is_enabled(plugin)
+                    || match service.get(plugin).await {
+                        Ok(entry) => !entry
+                            .inventory
+                            .mcp_servers
+                            .iter()
+                            .any(|server| server.name == *declaration),
+                        Err(error) => error.code == fleet_protocol::error::ErrorCode::NotFound,
+                    };
+                if removed {
+                    claude.plugin_mcp = true;
+                    claude.refuse_busy = true;
+                    break;
+                }
+            }
+        } else {
             let running = &live.plugins.claude_mcp;
             let wanted = claude_mcp_identity(&mcp);
             claude.plugin_mcp = *running != wanted;
@@ -755,6 +824,7 @@ pub(super) async fn prepare(
         Some(fp) => *fp == set.fingerprint,
         None => {
             set.roots.is_empty()
+                && claude.publication.as_ref().is_none_or(Vec::is_empty)
                 && set.mcp_servers.is_empty()
                 && (is_claude || record.selection.mcp_servers.is_empty())
         }
@@ -765,7 +835,7 @@ pub(super) async fn prepare(
         } else {
             Prepared::Skip {
                 generation,
-                mark_applied: true,
+                mark_applied: !claude.candidate_unusable,
                 notices,
             }
         };

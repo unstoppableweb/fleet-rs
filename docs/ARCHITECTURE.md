@@ -4158,6 +4158,7 @@ One SQLite database `$FLEET_HOME/fleet.db`, WAL mode, `synchronous=NORMAL`.
 - Fleet backs up an existing, non-empty store before migrating it to a newer schema. To return to an older daemon, restore a compatible backup.
   An older daemon refuses to open a store with a newer schema. The store does
   not support an in-place downgrade. Restoring a backup may discard all writes after the backup.
+  A database backup does not restore staged upload files.
   Do not change the store's schema version to bypass the check.
 - Backup ownership uses a trusted private namespace, `<db>.fleet-backup-state/`,
   verified as owned by the current user with mode 0700. On macOS, extended ACLs
@@ -10186,7 +10187,7 @@ turn starts, the session actor materializes the stored selection and brings the
 harness up to date (`sessions/plugins.rs`): `HarnessSession::apply_plugins`, or,
 when the harness answers `Unsupported`, park + resume with the new set in the
 `SessionSpec` (restart + resume).
-For a Claude session, Fleet restarts the session before a send when a pending change needs a restart and the restart is safe. Fleet applies the new MCP configuration at that restart. If the restart is blocked, Fleet defers the change, keeps the running configuration, and emits one `plugins_deferred` notice for each change. Fleet refuses the send in only four cases. The change removes a plugin MCP server that the running process still keeps. The change alters the HTTP launch configuration of a plugin MCP server that the process keeps. Fleet cannot read the managed MCP selection. Fleet cannot confirm that it stopped a removed server that holds a credential. A repeated save of an identical selection changes nothing. For other harnesses, if a plugin change needs a restart and the session cannot restart, Fleet keeps the current plugins and emits `plugins_deferred`.
+For a Claude session, Fleet restarts the session before a send when a pending change needs a restart and the restart is safe. Fleet applies the new MCP configuration at that restart. If the restart is blocked, Fleet defers the change, keeps the running configuration, and emits one `plugins_deferred` notice per generation. If the restart is blocked, Fleet refuses the send if the change removes a plugin MCP server that the running process still keeps. It also refuses the send if the change alters the HTTP launch configuration of a plugin MCP server that the process keeps. Fleet refuses the send if it cannot read the managed MCP selection or lacks required exit proof. When Fleet keeps the session running, it requires exit proof for removed or changed managed stdio servers with configured environment values. When Fleet restarts the session for a selection change, it requires exit proof for every managed stdio server it stops. Fleet saves process records for servers with configured environment values. After a daemon restart, it checks those records before opening the session. It refuses the send until it can confirm the required exits. A repeated save of an identical selection changes nothing. If Fleet cannot publish the plugin selection, it reports the `plugins_failed` notice, and a send that is otherwise safe continues. For other harnesses, if a plugin change needs a restart and the session cannot restart, Fleet keeps the current plugins and emits `plugins_deferred`.
 The one thing that does *not* wait for the boundary is the list of skills and
 commands the composer offers (§7): it follows the stored selection at once, so
 a skill switched off disappears from the `/` menu when it is clicked, not when
@@ -10378,18 +10379,17 @@ the project defaults and per-session selection. `fleet project plugins` and
 `fleet session plugins` patch them with `--enable-mcp` and `--disable-mcp`;
 `fleet session new --mcp-server` supplies an independent session override, and
 without it the project default applies. Fleet configures Claude's managed servers separately from plugin MCP servers.
-At a Claude turn boundary, a change to the managed fingerprint revokes the entire managed admission until Fleet restarts the session.
-A Claude session can accept sends with revoked managed MCP routes unavailable.
+If a managed MCP change stays pending at a Claude turn boundary, Fleet revokes the routes for removed or changed managed stdio servers and requests their shutdown.
+Unchanged managed servers stay available. A Claude session can accept sends while the revoked routes are unavailable.
 Fleet applies the pending managed MCP selection at the next session restart.
 Fleet applies compatible skill changes to the running process.
-If a pending change needs a restart, Fleet restarts the Claude session before the send when the restart is safe. If the restart is blocked, Fleet defers the change and keeps the running configuration. Fleet refuses the send if the change removes a plugin MCP server that the running process still keeps, or alters the HTTP launch configuration of one that it keeps. Fleet also refuses the turn and reports the error if it cannot read the managed MCP selection at a Claude turn boundary. It also refuses if it cannot confirm that it stopped a removed server that holds a credential.
+If a pending change needs a restart, Fleet restarts the Claude session before the send when the restart is safe. If the restart is blocked, Fleet defers the change and keeps the running configuration. Fleet reports one deferral notice per generation. If the restart is blocked, Fleet refuses the send if the change removes a plugin MCP server that the running process still keeps, or alters the HTTP launch configuration of one that it keeps. Fleet refuses the send if it cannot read the managed MCP selection or lacks required exit proof. When Fleet keeps the session running, it requires exit proof for removed or changed managed stdio servers with configured environment values. When Fleet restarts the session for a selection change, it requires exit proof for every managed stdio server it stops. Fleet saves process records for servers with configured environment values. After a daemon restart, it checks those records before opening the session. It refuses the send until it can confirm the required exits. If Fleet cannot publish the plugin selection, it reports the `plugins_failed` notice, and a send that is otherwise safe continues.
 Fleet starts each admitted managed stdio server with a minimal safe environment and that server's configured assignments.
 Fleet checks a 60-second deadline for managed stdio calls. Managed servers in a session share capacity for calls and cancellations. A stalled pipe write can delay completion in that session, including cancellation on another server, until the write times out and Fleet closes the connection. Other sessions are unaffected.
 The Claude help probe and sessions that do not select a server keep their existing environment inheritance.
 A process running as the same user may be able to read a server process's environment.
 A successful orderly close confirms that the managed server exited. Fleet returns an error if it cannot confirm exit.
-If the driver fails to open after managed servers start, Fleet does not record an unconfirmed exit.
-After the daemon restarts, Fleet does not remember an unconfirmed managed server exit.
+If the driver fails to open after managed stdio servers start, Fleet still checks the saved process records before the next open.
 After a hard daemon crash, a server that ignores stdin EOF may survive; the orphan registry reports survivors and does not signal saved PIDs.
 For Codex and ACP, the actor appends managed specs to plugin MCP specs at open and at the next-turn boundary. Stdio values
 reach the child environment, while HTTP `none`, bearer and other static headers

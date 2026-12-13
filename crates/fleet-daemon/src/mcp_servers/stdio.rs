@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -7,8 +7,10 @@ use fleet_core::event::EventKind;
 use fleet_harness::managed_mcp::{
     MANAGED_STDIO_UNAVAILABLE, MAX_MANAGED_MCP_LINE, ManagedMcp, ManagedMcpRequest,
 };
-use fleet_harness::{EventSink, McpServerSpec, McpTransport};
-use fleet_proc::{EnvPolicy, ShutdownLadder, SpawnSpec, StdioMode, Supervisor};
+use fleet_harness::{EventSink, HarnessError, McpServerSpec, McpTransport};
+use fleet_proc::{
+    Child, EnvPolicy, OrphanRecord, ShutdownLadder, SpawnSpec, StdioMode, Supervisor,
+};
 use futures::{SinkExt as _, StreamExt as _};
 use serde_json::{Value, json};
 use tokio::io::join;
@@ -47,28 +49,120 @@ fn cancel_call(pending: &mut HashMap<u64, Pending>, wire: u64) -> Option<String>
 
 #[derive(Debug)]
 pub(crate) struct StdioAdmission {
-    pub(crate) cancel: CancellationToken,
-    reaps: Vec<JoinHandle<bool>>,
+    cancel: CancellationToken,
+    servers: Vec<StdioChild>,
+}
+
+#[derive(Debug)]
+struct StdioChild {
+    name: compact_str::CompactString,
+    cancel: CancellationToken,
+    reap: Option<JoinHandle<bool>>,
+    identity: Option<OrphanRecord>,
+    holds_credentials: bool,
     confirmed: bool,
+}
+
+pub(crate) fn previous_stdio_exited(path: &Path) -> bool {
+    let entries = match std::fs::read_dir(path) {
+        Ok(entries) => entries,
+        Err(error) => return error.kind() == std::io::ErrorKind::NotFound,
+    };
+    entries.into_iter().all(|entry| {
+        let Ok(entry) = entry else { return false };
+        let file = entry.path();
+        file.extension().is_none_or(|extension| extension != "json")
+            || std::fs::read(file).is_ok_and(|bytes| {
+                bytes == b"null"
+                    || serde_json::from_slice::<OrphanRecord>(&bytes)
+                        .is_ok_and(|record| record.exit_confirmed())
+            })
+    })
+}
+
+fn write_evidence(path: &Path, bytes: &[u8]) -> Result<(), HarnessError> {
+    crate::server::write_atomic(path, bytes, 0o600)
+        .map_err(|_| HarnessError::Unavailable(MANAGED_STDIO_UNAVAILABLE.into()))
+}
+
+async fn reap_child(
+    child: Child,
+    evidence: Option<PathBuf>,
+    identity: Option<OrphanRecord>,
+) -> bool {
+    let stopped = child.shutdown(ShutdownLadder::default()).await.is_ok();
+    let confirmed = identity
+        .as_ref()
+        .map_or(stopped, OrphanRecord::exit_confirmed);
+    if confirmed && let Some(path) = evidence {
+        let _ = write_evidence(&path, b"null");
+    }
+    confirmed
 }
 
 impl StdioAdmission {
     #[cfg(test)]
     pub(crate) fn with_test_reap(cancel: CancellationToken, reap: JoinHandle<bool>) -> Self {
         Self {
-            cancel,
-            reaps: vec![reap],
-            confirmed: true,
+            cancel: cancel.clone(),
+            servers: vec![StdioChild {
+                name: "test".into(),
+                cancel,
+                reap: Some(reap),
+                identity: None,
+                holds_credentials: true,
+                confirmed: true,
+            }],
         }
     }
 
-    pub(crate) async fn reap(&mut self) -> bool {
+    pub(crate) fn revoke_all(&self) {
         self.cancel.cancel();
-        while let Some(reap) = self.reaps.last_mut() {
-            self.confirmed &= reap.await.unwrap_or(false);
-            self.reaps.pop();
+    }
+
+    pub(crate) fn revoked(&self) -> bool {
+        self.servers
+            .iter()
+            .any(|server| server.cancel.is_cancelled())
+    }
+
+    pub(crate) async fn reap(&mut self) -> bool {
+        self.revoke_all();
+        self.reap_removed(&[], true).await
+    }
+
+    pub(crate) fn has_untracked_exit(&self) -> bool {
+        self.servers
+            .iter()
+            .any(|server| !server.confirmed && server.identity.is_none())
+    }
+
+    pub(crate) async fn reap_removed(
+        &mut self,
+        removed: &[compact_str::CompactString],
+        require_all: bool,
+    ) -> bool {
+        for server in &self.servers {
+            if removed.contains(&server.name) {
+                server.cancel.cancel();
+            }
         }
-        self.confirmed
+        let mut confirmed = true;
+        for server in &mut self.servers {
+            if server.cancel.is_cancelled() {
+                if let Some(reap) = &mut server.reap {
+                    server.confirmed = reap.await.unwrap_or(false);
+                    server.reap = None;
+                } else if !server.confirmed {
+                    server.confirmed = server
+                        .identity
+                        .as_ref()
+                        .is_some_and(OrphanRecord::exit_confirmed);
+                }
+                confirmed &= server.confirmed || !(require_all || server.holds_credentials);
+            }
+        }
+        confirmed
     }
 }
 
@@ -85,9 +179,13 @@ pub(crate) fn admit_stdio(
     excluded: &[String],
     sink: &EventSink,
     notices: &mut Vec<fleet_core::event::Notice>,
-) -> (Option<Arc<ManagedMcp>>, Option<StdioAdmission>) {
+    evidence_dir: &Path,
+) -> Result<(Option<Arc<ManagedMcp>>, Option<StdioAdmission>), HarnessError> {
     let cancel = CancellationToken::new();
-    let mut reaps = Vec::new();
+    let mut admitted = StdioAdmission {
+        cancel: cancel.clone(),
+        servers: Vec::new(),
+    };
     let (notifications, reverse) = mpsc::channel(LIMIT);
     let mut servers = Vec::new();
     for spec in specs {
@@ -97,6 +195,13 @@ pub(crate) fn admit_stdio(
         let policy = excluded
             .iter()
             .fold(EnvPolicy::safe_defaults(), EnvPolicy::remove);
+        let holds_credentials = !env.is_empty();
+        let evidence = holds_credentials.then(|| evidence_dir.join(format!("{}.json", spec.name)));
+        if let Some(path) = &evidence {
+            std::fs::create_dir_all(evidence_dir)
+                .map_err(|_| HarnessError::Unavailable(MANAGED_STDIO_UNAVAILABLE.into()))?;
+            write_evidence(path, b"pending")?;
+        }
         let policy = env
             .into_iter()
             .fold(policy, |policy, (key, value)| policy.set(key, value));
@@ -107,18 +212,45 @@ pub(crate) fn admit_stdio(
             .label("mcp-stdio")
             .stderr(StdioMode::Null);
         let Ok(mut child) = supervisor.spawn(launch) else {
+            if let Some(path) = evidence {
+                write_evidence(&path, b"null")?;
+            }
             notices.push(super::managed_skipped_notice(
                 MANAGED_STDIO_UNAVAILABLE.into(),
             ));
             continue;
         };
+        let identity = evidence
+            .as_ref()
+            .map(|_| OrphanRecord::for_pid(child.pid(), child.pgid(), "managed-stdio"));
+        if let (Some(path), Some(identity)) = (&evidence, &identity)
+            && let Err(error) = write_evidence(
+                path,
+                &serde_json::to_vec(identity).unwrap_or_else(|_| b"pending".to_vec()),
+            )
+        {
+            tokio::spawn(reap_child(
+                child,
+                Some(path.clone()),
+                Some(identity.clone()),
+            ));
+            return Err(error);
+        }
+        let mut admission = StdioChild {
+            name: spec.name.clone(),
+            cancel: cancel.child_token(),
+            reap: None,
+            identity: identity.clone(),
+            holds_credentials,
+            confirmed: true,
+        };
         let (Some(stdout), Some(stdin)) = (child.take_stdout(), child.take_stdin()) else {
             notices.push(super::managed_skipped_notice(
                 MANAGED_STDIO_UNAVAILABLE.into(),
             ));
-            reaps.push(tokio::spawn(async move {
-                child.shutdown(ShutdownLadder::default()).await.is_ok()
-            }));
+            admission.reap = Some(tokio::spawn(reap_child(child, evidence, identity)));
+            admission.cancel.cancel();
+            admitted.servers.push(admission);
             continue;
         };
         let mut pipe = Framed::new(
@@ -129,9 +261,9 @@ pub(crate) fn admit_stdio(
         servers.push((spec.name.clone(), requests));
         let name = spec.name;
         let reverse = notifications.clone();
-        let cancel = cancel.clone();
+        let cancel = admission.cancel.clone();
         let sink = sink.clone();
-        reaps.push(tokio::spawn(async move {
+        admission.reap = Some(tokio::spawn(async move {
             let failed = tokio::select! {
                 biased;
                 () = cancel.cancelled() => false,
@@ -150,9 +282,10 @@ pub(crate) fn admit_stdio(
                     }
                 }
             };
-            let (reaped, ()) = tokio::join!(child.shutdown(ShutdownLadder::default()), announce);
-            reaped.is_ok()
+            let (reaped, ()) = tokio::join!(reap_child(child, evidence, identity), announce);
+            reaped
         }));
+        admitted.servers.push(admission);
     }
     let handle = (!servers.is_empty()).then(|| {
         Arc::new(ManagedMcp {
@@ -161,12 +294,7 @@ pub(crate) fn admit_stdio(
             cancel: cancel.clone(),
         })
     });
-    let admission = (!reaps.is_empty()).then_some(StdioAdmission {
-        cancel,
-        reaps,
-        confirmed: true,
-    });
-    (handle, admission)
+    Ok((handle, (!admitted.servers.is_empty()).then_some(admitted)))
 }
 
 async fn run_stdio<P: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(

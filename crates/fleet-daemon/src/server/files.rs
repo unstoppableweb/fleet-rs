@@ -103,7 +103,7 @@ pub(super) fn remove_socket_file(path: &Path) -> Result<(), ServerError> {
 
 /// Writes `bytes` to `path` atomically (temp file in the same directory,
 /// created with `mode`, then renamed over the target).
-pub(super) fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), ServerError> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), ServerError> {
     let io = |source| ServerError::io("write file", path, source);
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(format!(".{}.tmp", std::process::id()));

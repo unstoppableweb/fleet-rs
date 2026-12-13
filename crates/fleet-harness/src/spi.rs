@@ -1272,6 +1272,15 @@ pub trait HarnessSession: Send + Sync + std::fmt::Debug {
         Err(HarnessError::Unsupported("apply_plugins"))
     }
 
+    /// Whether a restart can apply these managed MCP environment exclusions.
+    fn accepts_managed_mcp_exclusions(
+        &self,
+        _names: &[String],
+        _servers: &[McpServerSpec],
+    ) -> bool {
+        true
+    }
+
     /// Whether the harness answers permission requests automatically by
     /// itself, from the mode it holds (see [`HarnessSession::begin_mode_edit`]).
     /// The daemon then proposes no automatic answers: a request it is shown

@@ -1,6 +1,23 @@
 use super::*;
 use tokio::io::{DuplexStream, duplex};
 
+#[tokio::test]
+async fn managed_stdio_accepts_late_exit_proof() {
+    let supervisor = Supervisor::new();
+    let child = supervisor
+        .spawn(SpawnSpec::new("sleep").args(["30"]))
+        .unwrap();
+    let cancel = CancellationToken::new();
+    let mut admission = StdioAdmission::with_test_reap(cancel, tokio::spawn(async { false }));
+    admission.servers[0].identity =
+        Some(OrphanRecord::for_pid(child.pid(), child.pgid(), "fixture"));
+    let removed = ["test".into()];
+    let before_exit = admission.reap_removed(&removed, false).await;
+    child.shutdown(ShutdownLadder::default()).await.unwrap();
+    assert!(!before_exit);
+    assert!(admission.reap_removed(&removed, false).await);
+}
+
 async fn read(peer: &mut Framed<DuplexStream, LinesCodec>) -> Value {
     serde_json::from_str(&peer.next().await.unwrap().unwrap()).unwrap()
 }

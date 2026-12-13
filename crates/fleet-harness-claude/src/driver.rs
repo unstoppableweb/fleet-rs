@@ -313,6 +313,11 @@ impl HarnessDriver for ClaudeDriver {
             dirs: spec.plugin_roots.iter().cloned().collect(),
             mcp: spec.mcp_servers.clone(),
             fingerprint: spec.plugin_fingerprint.clone().unwrap_or_default(),
+            launch_env_names: launch
+                .env
+                .into_iter()
+                .filter_map(|(name, value)| value.map(|_| name))
+                .collect(),
         };
         let session = Arc::new(ClaudeSession::new(link, cfg.shutdown_budget(), loaded));
         self.live.lock().insert(key, Arc::downgrade(&session));

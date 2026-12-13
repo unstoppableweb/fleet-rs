@@ -56,6 +56,7 @@
 mod conn;
 #[cfg(unix)]
 mod files;
+pub(crate) use files::write_atomic;
 #[cfg(unix)]
 mod handshake;
 #[cfg(unix)]

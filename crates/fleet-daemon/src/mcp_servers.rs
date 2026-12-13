@@ -72,6 +72,7 @@ impl std::fmt::Debug for McpServerService {
 pub struct ManagedMcpSpecs {
     pub(crate) env_names: Vec<String>,
     pub(crate) stdio: Vec<McpServerSpec>,
+    pub(crate) unresolved_stdio: Vec<CompactString>,
     /// Resolved server specs safe to hand to a harness.
     pub specs: Vec<McpServerSpec>,
     /// Catalog revisions for selected, present servers.
@@ -322,6 +323,7 @@ impl McpServerService {
         let mut result = ManagedMcpSpecs {
             env_names: Vec::new(),
             stdio: Vec::new(),
+            unresolved_stdio: Vec::new(),
             specs: Vec::with_capacity(names.len()),
             revisions: Vec::with_capacity(names.len()),
             auth_states: Vec::with_capacity(names.len()),
@@ -357,31 +359,29 @@ impl McpServerService {
                     .push((name.clone(), sign_in_id));
             }
             if claude {
-                result
-                    .env_names
-                    .extend(
-                        entry
-                            .config
-                            .slots()
-                            .into_iter()
-                            .filter_map(|(_, slot)| match slot {
-                                SecretSlot::Ref(reference) => {
-                                    reference.0.strip_prefix("env:").map(str::to_owned)
-                                }
-                                _ => None,
-                            }),
-                    );
                 let message = match entry.config.transport {
                     McpServerTransport::Http { .. } => {
                         "Claude sessions do not use managed HTTP MCP servers."
                     }
                     McpServerTransport::Stdio { .. } => {
-                        if name.as_str() != fleet_harness::tools::FLEET_MCP_SERVER_NAME
-                            && let Ok(spec) = self.spec_for(&entry, None, &mut Vec::new()).await
-                        {
+                        if name.as_str() == fleet_harness::tools::FLEET_MCP_SERVER_NAME {
+                            continue;
+                        }
+                        if let Ok(spec) = self.spec_for(&entry, None, &mut Vec::new()).await {
+                            result
+                                .env_names
+                                .extend(entry.config.slots().into_iter().filter_map(
+                                    |(_, slot)| match slot {
+                                        SecretSlot::Ref(reference) => {
+                                            reference.0.strip_prefix("env:").map(str::to_owned)
+                                        }
+                                        _ => None,
+                                    },
+                                ));
                             result.stdio.push(spec);
                             continue;
                         }
+                        result.unresolved_stdio.push(name.clone());
                         fleet_harness::managed_mcp::MANAGED_STDIO_UNAVAILABLE
                     }
                 };

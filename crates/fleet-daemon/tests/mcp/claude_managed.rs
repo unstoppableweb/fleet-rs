@@ -1,5 +1,6 @@
 #![expect(clippy::unwrap_used, reason = "integration tests: setup must succeed")]
 
+use std::time::Duration;
 use std::{os::unix::fs::PermissionsExt as _, path::PathBuf, process::Command, sync::Arc};
 
 use fleet_core::{
@@ -584,6 +585,264 @@ async fn claude_reopens_when_an_idle_session_adds_managed_stdio() {
     rig.turn(session, "after").await;
     assert_eq!(observed(&cwd, "launch")["registered"], true);
     assert!(!sessions.plugins(session).await.unwrap().pending);
+}
+
+mod scratch {
+    use super::*;
+
+    async fn busy_with_managed_addition() -> (Rig, SessionId, PathBuf, Subscription) {
+        let rig = Rig::new(false).await;
+        rig.stdio("stdio", false).await;
+        let (session, cwd) = rig.open("background", &[NAME]).await;
+        start_background(&rig, session).await;
+        let original = rig
+            .kernel
+            .deps
+            .mcp_servers
+            .get(&NAME.parse().unwrap())
+            .await
+            .unwrap();
+        rig.put("added", original.config.transport, McpAuth::None)
+            .await;
+        rig.kernel
+            .sessions
+            .change_plugins(
+                session,
+                SelectionChange::Patch(PluginPatch {
+                    enable_mcp: vec!["added".into()],
+                    ..PluginPatch::default()
+                }),
+            )
+            .await
+            .unwrap();
+        let sub = rig
+            .kernel
+            .bus()
+            .subscribe(SubscriptionFilter::default(), None)
+            .unwrap();
+        (rig, session, cwd, sub)
+    }
+
+    #[tokio::test]
+    async fn claude_keeps_an_unchanged_stdio_server_when_busy() {
+        let (rig, session, cwd, _) = busy_with_managed_addition().await;
+        rig.turn(session, "after").await;
+        assert_eq!(
+            observed(&cwd, "after")["result"].as_bool(),
+            Some(true),
+            "Adding a server must keep the original route available."
+        );
+    }
+
+    #[tokio::test]
+    async fn claude_checks_a_managed_removal_after_the_dispatch_pause() {
+        let rig = Rig::new(false).await;
+        rig.stdio("stdio", false).await;
+        let (session, cwd) = rig.open("background", &[NAME]).await;
+        start_background(&rig, session).await;
+        let sessions = &rig.kernel.sessions;
+        let (paused, release) = sessions.dispatch_pause().arm(session);
+        let caller = RequestCtx::internal();
+        let turn = sessions.send_turn(&caller, session, TurnInput::text("after"));
+        let update = async {
+            paused.await.unwrap();
+            sessions
+                .change_plugins(
+                    session,
+                    SelectionChange::Patch(PluginPatch {
+                        disable_mcp: vec![NAME.into()],
+                        ..PluginPatch::default()
+                    }),
+                )
+                .await
+                .unwrap();
+            release.send(()).unwrap();
+        };
+        let joined = async { tokio::join!(turn, update) };
+        let (turn, ()) = Box::pin(tokio::time::timeout(Duration::from_secs(10), joined))
+            .await
+            .unwrap();
+        rig.finish_turn(session, turn.unwrap()).await;
+        assert_ne!(
+            observed(&cwd, "after")["result"].as_bool(),
+            Some(true),
+            "The removed route must be unavailable before dispatch."
+        );
+    }
+
+    #[tokio::test]
+    async fn claude_reports_one_deferral_for_a_managed_only_addition() {
+        let (rig, session, _, mut sub) = busy_with_managed_addition().await;
+        for _ in 0..2 {
+            rig.turn(session, "after").await;
+        }
+        assert_eq!(
+            notices_matching(&mut sub, session, |notice| notice.code
+                == "plugins_deferred"),
+            1,
+            "Report exactly one deferral for this generation."
+        );
+    }
+
+    #[tokio::test]
+    async fn claude_keeps_the_idle_process_when_unused_http_exclusions_change() {
+        let rig = Rig::new(false).await;
+        let catalog = &rig.kernel.deps.mcp_servers;
+        let transport = McpServerTransport::Http {
+            url: "https://example.invalid/mcp".into(),
+            headers: Vec::new(),
+        };
+        rig.put("http", transport, McpAuth::None).await;
+        let (session, _) = rig.open("idle", &["http"]).await;
+        rig.turn(session, "before").await;
+        let started = rig.supervisor.spawned_total();
+        let original = catalog.get(&"http".parse().unwrap()).await.unwrap();
+        let mut config = original.config;
+        let McpServerTransport::Http { headers, .. } = &mut config.transport else {
+            unreachable!();
+        };
+        headers.push((
+            "x-test".into(),
+            SecretSlot::Ref(SecretRef("env:HOME".into())),
+        ));
+        catalog.put(config, Some(original.revision)).await.unwrap();
+        let turn = rig
+            .kernel
+            .sessions
+            .send_turn(&RequestCtx::internal(), session, TurnInput::text("after"))
+            .await
+            .expect("An unused HTTP exclusion must not refuse a send.");
+        rig.finish_turn(session, turn).await;
+        assert_eq!(
+            rig.supervisor.spawned_total(),
+            started,
+            "An unused HTTP exclusion must not replace the process."
+        );
+        assert!(
+            !rig.kernel.sessions.plugins(session).await.unwrap().pending,
+            "An unused HTTP exclusion must not leave the selection pending."
+        );
+    }
+
+    #[tokio::test]
+    async fn claude_checks_removed_plugin_mcp_after_an_unrelated_build_fails() {
+        let rig = Rig::new(false).await;
+        add_codeword_plugin(&rig).await;
+        rig.stdio("stdio", false).await;
+        let unrelated = rig.root.path().join("unrelated");
+        std::fs::create_dir_all(unrelated.join(".claude-plugin")).unwrap();
+        std::fs::write(
+            unrelated.join(".claude-plugin/plugin.json"),
+            r#"{"name":"unrelated"}"#,
+        )
+        .unwrap();
+        rig.kernel
+            .deps
+            .plugins
+            .add(PluginSource::Path {
+                path: unrelated,
+                root: None,
+            })
+            .await
+            .unwrap();
+        let (session, cwd) = rig
+            .open_with_plugins("background", &[NAME], &[PLUGIN, "unrelated"])
+            .await;
+        start_background(&rig, session).await;
+        assert_eq!(observed(&cwd, "launch")["native"], true);
+        rig.kernel
+            .sessions
+            .change_plugins(
+                session,
+                SelectionChange::Patch(PluginPatch {
+                    disable: vec![PLUGIN.into()],
+                    ..PluginPatch::default()
+                }),
+            )
+            .await
+            .unwrap();
+        rusqlite::Connection::open(&rig.kernel.deps.paths.db).unwrap().execute(
+            "UPDATE plugins SET data = json_set(data, '$.root', 'bad-fixture-root') WHERE name = 'unrelated'",
+            [],
+        ).unwrap();
+        let error = rig
+            .kernel
+            .sessions
+            .send_turn(&RequestCtx::internal(), session, TurnInput::text("after"))
+            .await
+            .expect_err("A build failure must not hide a removed plugin server.");
+        assert_eq!(error.code, fleet_protocol::error::ErrorCode::Conflict);
+        assert_eq!(error.message, RESTART);
+        assert!(!cwd.join("after").exists());
+    }
+
+    #[tokio::test]
+    async fn claude_defers_without_repointing_the_running_plugin_link() {
+        let rig = Rig::new(false).await;
+        rig.stdio("stdio", false).await;
+        let path = rig.root.path().join("plugin");
+        std::fs::create_dir_all(path.join(".claude-plugin")).unwrap();
+        std::fs::write(
+            path.join(".claude-plugin/plugin.json"),
+            r#"{"name":"fleet-codeword"}"#,
+        )
+        .unwrap();
+        let catalog = &rig.kernel.deps.plugins;
+        catalog
+            .add(PluginSource::Path {
+                path: path.clone(),
+                root: None,
+            })
+            .await
+            .unwrap();
+        let (session, _) = rig
+            .open_with_plugins("background", &[NAME], &[PLUGIN])
+            .await;
+        start_background(&rig, session).await;
+        let store = catalog.store();
+        let farms = std::fs::read_dir(store.base().join("live")).unwrap();
+        let link = farms
+            .flatten()
+            .map(|farm| farm.path().join(PLUGIN))
+            .find(|link| std::fs::read_link(link).is_ok())
+            .unwrap();
+        let before = std::fs::read_link(&link).unwrap();
+        let pins = store.base().join("pins").join(before.file_name().unwrap());
+        std::fs::write(
+            path.join(".mcp.json"),
+            r#"{"api":{"type":"http","url":"https://example.invalid/mcp"}}"#,
+        )
+        .unwrap();
+        let skill = path.join("skills/added");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(
+            skill.join("SKILL.md"),
+            "---\nname: added\ndescription: Test skill\n---\nTest skill.\n",
+        )
+        .unwrap();
+        let (update, change) = catalog.update(PLUGIN).await.unwrap();
+        assert!(update.changed);
+        let owner = format!("session:{session}:");
+        let pin = std::fs::read_dir(&pins)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|entry| std::fs::read_to_string(entry).unwrap().starts_with(&owner))
+            .unwrap();
+        rig.kernel
+            .sessions
+            .plugins_catalog_changed(change.affected_sessions)
+            .await;
+        rig.turn(session, "after").await;
+        assert_eq!(
+            std::fs::read_link(&link).unwrap(),
+            before,
+            "A deferred update must keep the running plugin link."
+        );
+        assert!(
+            pin.is_file(),
+            "A deferred update must keep the session pin."
+        );
+    }
 }
 
 #[tokio::test]

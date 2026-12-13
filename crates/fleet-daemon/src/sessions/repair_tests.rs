@@ -22,6 +22,58 @@ use tokio::sync::oneshot;
 const WAIT: Duration = Duration::from_secs(10);
 
 #[tokio::test]
+async fn managed_stdio_restart_keeps_the_session_blocked_until_exit() {
+    let rig = Rig::new().await;
+    let session = rig.live_session().await;
+    let paths = rig.kernel.deps.paths.as_ref().clone();
+    rig.kernel.shutdown().await;
+    let supervisor = fleet_proc::Supervisor::new();
+    let child = supervisor
+        .spawn(fleet_proc::SpawnSpec::new("sleep").args(["30"]))
+        .unwrap();
+    let identity = fleet_proc::OrphanRecord::for_pid(child.pid(), child.pgid(), "fixture");
+    let evidence = paths
+        .run_dir
+        .join("managed-stdio")
+        .join(session.to_string());
+    std::fs::create_dir_all(&evidence).unwrap();
+    std::fs::write(
+        evidence.join("fixture.json"),
+        serde_json::to_vec(&identity).unwrap(),
+    )
+    .unwrap();
+    let kernel = crate::test_support::open(
+        paths,
+        DaemonConfig::default(),
+        DriverRegistry::new().with(rig.driver.clone()),
+        fleet_proc::Supervisor::new(),
+    )
+    .await
+    .unwrap();
+    let caller = RequestCtx::internal();
+    let opens = rig.driver.fake.resume_refs(session);
+    let result = kernel
+        .sessions
+        .send_turn(&caller, session, TurnInput::text("after restart"))
+        .await;
+    let blocked_opens = rig.driver.fake.resume_refs(session);
+    child
+        .shutdown(fleet_proc::ShutdownLadder::default())
+        .await
+        .unwrap();
+    let error = result.expect_err("The previous process group still runs.");
+    assert_eq!(error.code, ErrorCode::Unavailable);
+    assert_eq!(blocked_opens, opens);
+    kernel
+        .sessions
+        .send_turn(&caller, session, TurnInput::text("after exit"))
+        .await
+        .unwrap();
+    assert_eq!(rig.driver.fake.resume_refs(session).len(), opens.len() + 1);
+    kernel.shutdown().await;
+}
+
+#[tokio::test]
 async fn managed_reap_failure_blocks_send_auth_switch_and_close_retry() {
     use crate::ctx::OpenOrigin;
     use crate::mcp_servers::stdio::StdioAdmission;
@@ -42,7 +94,12 @@ async fn managed_reap_failure_blocks_send_auth_switch_and_close_retry() {
             "The managed stdio MCP server did not confirm exit."
         );
     };
-    for (switch, send) in [(true, false), (false, false), (false, true)] {
+    for (switch, send, at_dispatch) in [
+        (true, false, false),
+        (false, false, false),
+        (false, true, false),
+        (false, true, true),
+    ] {
         let id = SessionId::new();
         let caller = CancellationToken::new();
         let wait = Wait::Until(Instant::now() + WAIT);
@@ -103,11 +160,16 @@ async fn managed_reap_failure_blocks_send_auth_switch_and_close_retry() {
         .await
         .unwrap();
         if send {
-            opened.live.plugins.desired.store(1, Ordering::Release);
             opened.live.background.store(true, Ordering::Release);
-            cancel_for_send.cancel();
+            let pause = if at_dispatch {
+                Some(env.dispatch_pause.arm(id))
+            } else {
+                opened.live.plugins.desired.store(1, Ordering::Release);
+                cancel_for_send.cancel();
+                None
+            };
             let kernel = Arc::clone(&rig.kernel);
-            let request = tokio::spawn(async move {
+            let mut request = tokio::spawn(async move {
                 kernel
                     .sessions
                     .send_turn(
@@ -117,12 +179,38 @@ async fn managed_reap_failure_blocks_send_auth_switch_and_close_retry() {
                     )
                     .await
             });
-            timeout(WAIT, reaping).await.unwrap().unwrap();
+            if let Some((paused, resume)) = pause {
+                timeout(WAIT, paused).await.unwrap().unwrap();
+                let plugins = &env.deps.plugins;
+                let mut record = plugins
+                    .session_selection(id)
+                    .await
+                    .unwrap()
+                    .unwrap_or_default();
+                record.generation += 1;
+                plugins.put_session_selection(id, record).await.unwrap();
+                cancel_for_send.cancel();
+                resume.send(()).unwrap();
+            }
+            tokio::select! {
+                biased;
+                _ = &mut request => panic!("The send returned before teardown completed."),
+                result = timeout(WAIT, reaping) => result.unwrap().unwrap(),
+            }
             release.send(false).unwrap();
-            expect_unconfirmed(timeout(WAIT, request).await.unwrap().unwrap().map(|_| ()));
+            let result = timeout(WAIT, request).await.unwrap().unwrap();
+            let not_sent = result.as_ref().is_err_and(|error| error.not_sent);
+            expect_unconfirmed(result.map(|_| ()));
+            assert!(!at_dispatch || not_sent);
             let row = env.load(id).await.unwrap();
             assert_eq!(row.state, SessionState::Idle);
-            assert!(row.last_turn.is_none());
+            assert_eq!(row.last_turn.is_some(), at_dispatch);
+            let native = env
+                .store()
+                .read(move |conn| fleet_store::turns::last_native_end(conn, id))
+                .await
+                .unwrap();
+            assert!(native.is_none());
             continue;
         }
         let old_endpoint = switch.then(fleet_core::EndpointId::new);
