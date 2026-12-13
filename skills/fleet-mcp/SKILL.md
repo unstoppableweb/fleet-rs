@@ -351,8 +351,8 @@ Create and change things:
   whether the session's configured program now resolves to another program
   file. If it does, the session shows one `harness_install_stale` warning per
   live generation and keeps its process: Fleet does not renew it automatically.
-  Restart or resume the session to use the current install. A missing or
-  unreadable program counts as no change.
+  To use the current install, call `fleet_session_park`, then send a message or
+  call `fleet_session_resume`. A missing or unreadable program counts as no change.
   A load-only ACP adapter must confirm the saved conversation exists before
   loading it. A refusal leaves the saved binding and prior state in place.
   `next` gives the next step for a guarded model choice. Wait for agent confirmation,

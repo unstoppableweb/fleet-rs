@@ -125,7 +125,7 @@ use super::pending::{PendingItems, stretched};
 use super::tabs::RowPatch;
 use super::usage::UsageWatch;
 
-const INSTALL_STALE: &str = "This session still uses the previous Codex install. Restart or resume the session to use the current install.";
+const INSTALL_STALE: &str = "This session still uses the previous Codex install. Park the session, then send a message or resume it to use the current install.";
 pub(super) const MODEL_CHOICE_REQUIRED: &str =
     "Choose a model or reasoning effort again before sending a prompt.";
 use super::{EndedTurn, IngestProvider, IngestStatus, TurnSignalTap, clip_model};
@@ -1556,6 +1556,8 @@ pub(super) struct Actor {
     full_access_restart: bool,
     /// The harness install changed under this process; said once.
     install_warned: bool,
+    /// The turn being started is a person's plain send: check the install.
+    install_check: bool,
     /// The harness's own withdrawal (`HarnessEvent::AutomaticWithdrawn`, or
     /// `automatic_withdrawal`) was handled; it is handled once.
     harness_withdrawal_seen: bool,
@@ -1768,6 +1770,7 @@ impl Actor {
             automatic_withdrawn: !full_access_allowed,
             full_access_restart: false,
             install_warned: false,
+            install_check: false,
             harness_withdrawal_seen: false,
             approval_mode: None,
             interrupted_turn: None,
@@ -3315,27 +3318,6 @@ impl Actor {
                 return Err(error.into());
             }
         }
-        // A person's plain send warns once that the install changed under the
-        // process; the session renews only when it is restarted or resumed.
-        if hands_off
-            && !handoff_pending
-            && !steering
-            && !continuation
-            && !self.install_warned
-            && matches!(provenance, Provenance::Human)
-            && self.live.handle.install_changed().await
-        {
-            self.install_warned = true;
-            self.emitter.emit(EventKind::Notice {
-                notice: Notice {
-                    severity: Severity::Warning,
-                    code: "harness_install_stale".into(),
-                    message: INSTALL_STALE.into(),
-                    limit: None,
-                    compaction: None,
-                },
-            });
-        }
         // The old harness is live, so this is no interrupted apply: a park
         // that failed after marking `applying` leaves no mark behind.
         let marked = {
@@ -3427,6 +3409,10 @@ impl Actor {
                 debug_assert!(additions.delivery.is_none());
                 additions.delivery = Some(super::hooks::PendingTurnClaim::new(claim, cancel));
             }
+            self.install_check = hands_off
+                && !handoff_pending
+                && !continuation
+                && matches!(provenance, Provenance::Human);
             let started = self
                 .start_turn(
                     turn,
@@ -3452,6 +3438,7 @@ impl Actor {
                         CallError::from(failed)
                     }
                 });
+            self.install_check = false;
             started.map(|()| turn)
         };
         if result.is_err()
@@ -3870,6 +3857,25 @@ impl Actor {
             )?;
             self.settle_plugins().await?;
             self.settle_settings().await?;
+            // After the reopen decisions: a reopen starts the current install.
+            if std::mem::take(&mut self.install_check)
+                && !self.install_warned
+                && self.live.handle.install_changed().await
+            {
+                let notice = Notice {
+                    severity: Severity::Warning,
+                    code: "harness_install_stale".into(),
+                    message: INSTALL_STALE.into(),
+                    limit: None,
+                    compaction: None,
+                };
+                match self.emitter.retain_notice(self.env.store(), notice).await {
+                    Ok(()) => self.install_warned = true,
+                    Err(error) => {
+                        tracing::warn!(session = %self.id, %error, "install warning not kept");
+                    }
+                }
+            }
             Some(hold)
         } else {
             // A compaction applies the current model and effort or is refused.

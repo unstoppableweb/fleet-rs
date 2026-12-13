@@ -118,6 +118,7 @@ struct LogInner {
     applies: Vec<ApplyRec>,
     turns: Vec<TurnRec>,
     install: u64,
+    install_checks: usize,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -241,7 +242,9 @@ impl HarnessSession for RecSession {
     }
 
     async fn install_changed(&self) -> bool {
-        self.log.0.lock().install != self.install
+        let mut log = self.log.0.lock();
+        log.install_checks += 1;
+        log.install != self.install
     }
 }
 
@@ -1646,13 +1649,14 @@ async fn a_harness_that_cannot_switch_in_place_is_restarted_and_resumed() {
         ..Options::default()
     })
     .await;
-    // Read the subscription only if an open count is incorrect.
+    // Read the subscription for the install notice, or if an open count is incorrect.
     let mut sub = rig.subscribe();
     rig.add("claude").await;
     let session = rig.create(Some(vec![CODEWORD]), &[]).await;
     rig.turn(session.id).await;
     let opens = rig.log.opens();
     assert_eq!(opens.len(), 1, "{}", opens_report(&opens, &mut sub));
+    rig.log.0.lock().install += 1;
 
     rig.patch(
         session.id,
@@ -1689,6 +1693,8 @@ async fn a_harness_that_cannot_switch_in_place_is_restarted_and_resumed() {
     let info = rig.info(session.id).await;
     assert!(!info.pending, "{info:?}");
     assert_eq!(rig.state(session.id).await, SessionState::Idle);
+    // The reopen starts the current install, so the send gives no install warning.
+    assert_eq!(count_notices(&mut sub, "harness_install_stale"), 0);
     // The turn that triggered the restart ran on the new harness.
     assert_eq!(
         names(&rig.log.turns().last().unwrap().view),
@@ -3264,21 +3270,27 @@ async fn builtin_fleet_skills_are_verbatim_and_off_by_default() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stale_session_warns_once_and_keeps_its_process() {
     let rig = rig().await;
-    let mut sub = rig.subscribe();
     let session = rig.create(None, &[]).await;
     rig.turn(session.id).await;
     rig.log.0.lock().install += 1;
 
+    // No subscriber watches: the warning must stay in the transcript.
     rig.turn(session.id).await;
     rig.turn(session.id).await;
-    let opens = rig.log.opens();
-    assert_eq!(opens.len(), 1, "{}", opens_report(&opens, &mut sub));
-    assert_eq!(
-        rig.log.turns().len(),
-        3,
-        "each message runs on the old process"
-    );
-    assert_eq!(count_notices(&mut sub, "harness_install_stale"), 1);
+    assert_eq!((rig.log.opens().len(), rig.log.turns().len()), (1, 3));
+    let page = fleet_protocol::page::PageRequest::first(100);
+    let items = rig
+        .kernel
+        .sessions
+        .transcript(session.id, page)
+        .await
+        .unwrap()
+        .items;
+    let stale = items.iter().filter(|item| {
+        matches!(&item.body,
+        fleet_core::event::ItemBody::Notice(notice) if notice.code == "harness_install_stale")
+    });
+    assert_eq!(stale.count(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3296,6 +3308,8 @@ async fn an_answer_to_an_idle_question_goes_through_on_a_stale_install() {
     rig.wait_idle(session.id).await;
     let request = sessions.detail(session.id).await.unwrap().pending_approvals[0].id;
     rig.log.0.lock().install += 1;
+    let mut sub = rig.subscribe();
+    let checks = rig.log.0.lock().install_checks;
 
     let answers = vec![Answer {
         question: "1".into(),
@@ -3305,4 +3319,14 @@ async fn an_answer_to_an_idle_question_goes_through_on_a_stale_install() {
     let answered = sessions.respond(session.id, request, decision).await;
     assert!(answered.is_ok(), "{answered:?}");
     assert_eq!((rig.log.opens().len(), rig.log.turns().len()), (1, 2));
+    assert_eq!(
+        rig.log.0.lock().install_checks,
+        checks,
+        "an answer makes no check"
+    );
+    assert_eq!(count_notices(&mut sub, "harness_install_stale"), 0);
+    // A busy send is refused before the check, so retry until the answer's turn ends.
+    let turn = wait::wait_for("a plain send", || async { rig.send(session.id).await.ok() }).await;
+    turn_ended(&rig.kernel, session.id, turn).await;
+    assert_eq!(count_notices(&mut sub, "harness_install_stale"), 1);
 }
