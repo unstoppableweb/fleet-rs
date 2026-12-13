@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use compact_str::CompactString;
 use fleet_core::acp_lifecycle::Fence;
 use fleet_core::attachment::Attachment;
-use fleet_core::capabilities::ModelInfo;
+use fleet_core::capabilities::{ModelInfo, SelectOptionInfo};
 use fleet_core::commands::SessionCommands;
 use fleet_core::endpoint::{AntigravityPreset, EndpointApi};
 use fleet_core::event::{ApprovalRequest, Item};
@@ -1377,6 +1377,9 @@ pub struct HarnessInfo {
 /// One agent of a [`HarnessInfo`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HarnessAgentInfo {
+    /// Additional selects for native sign-in. Empty until learned.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub select_options: Vec<SelectOptionInfo>,
     /// Agent id as used in `HarnessRef::agent`.
     pub id: String,
     /// Name for pickers.
@@ -1405,6 +1408,9 @@ pub struct HarnessAgentInfo {
 /// Endpoint-specific model and effort catalogs for one harness agent.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RoutedCatalogs {
+    /// Whether an unlearned endpoint uses the shared model and effort lists.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shared_models: bool,
     /// What new sessions use if no endpoint is named.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_endpoint: Option<EndpointId>,
@@ -1416,6 +1422,9 @@ pub struct RoutedCatalogs {
 /// What an agent offers when using one endpoint profile.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RoutedCatalog {
+    /// Additional selects learned for this endpoint only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub select_options: Vec<SelectOptionInfo>,
     /// Stable profile id, not a per-session route token.
     pub endpoint: EndpointId,
     /// Models and per-model efforts.

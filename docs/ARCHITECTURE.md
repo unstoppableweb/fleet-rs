@@ -3384,7 +3384,8 @@ that harness is gone or at its usage limit and costs no model call.
   capabilities or offers learned at open; Codex's model list refreshed in the
   background. Drivers report the last two through the harness SPI,
   `HarnessDriver::on_list_changed`, only when the answer really differs; the
-  harness crates know nothing of the daemon), `limits` (`set_limits`, when a
+  harness crates know nothing of the daemon. Endpoint profile changes also
+  invalidate learned routed offers and emit a harnesses event), `limits` (`set_limits`, when a
   stored value was set or forgotten; §9 "Limits"), `mcp_servers` (managed MCP
   catalog changes; §10a), `on_restart` (`set_on_restart`, when the stored
   choice of what a start does with interrupted sessions changed), `canopy`
@@ -7593,6 +7594,7 @@ A process-free daemon config test checks that omitting `telemetry` adds
   native sign-in. Cache model and effort catalogs separately for each endpoint
   profile and for native sign-in. `list_harnesses` returns routed catalogs
   separately. An unknown route never falls back to the native model list.
+  ACP catalogs list only the model and thought level selects.
   The Settings sign-in row uses only native sessions as evidence. Damaged
   routed settings log a warning and disable routing without preventing native
   startup. Native and routed conversations cannot cross homes.

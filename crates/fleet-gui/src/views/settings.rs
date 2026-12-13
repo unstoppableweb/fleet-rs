@@ -651,6 +651,7 @@ mod tests {
         let list = vec![HarnessInfo {
             kind: HarnessKind::Acp,
             agents: vec![HarnessAgentInfo {
+                select_options: Vec::new(),
                 id: ANTIGRAVITY.into(),
                 display_name: label.into(),
                 unavailable_reason: Some("agy executable not found".into()),
