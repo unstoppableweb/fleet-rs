@@ -1774,6 +1774,11 @@ impl Router {
 
     pub(crate) async fn route_prompt_done(&self, id: &str, msg: Inbound) {
         if let Some(route) = self.lookup(id) {
+            if matches!(&msg, Inbound::Cmd(Cmd::SteerReceipt { settlement, .. })
+                if settlement.key.route != route.token)
+            {
+                return;
+            }
             let _ = self.deliver(id, &route, msg).await;
         } else if matches!(msg, Inbound::Cmd(Cmd::SettingApplied(_))) {
             // A model or effort reply for a session that is not open (parked,

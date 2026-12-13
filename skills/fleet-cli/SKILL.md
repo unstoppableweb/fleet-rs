@@ -488,7 +488,13 @@ not apply a deferred permission-mode restart. The CLI returns exit 1 for this
 refusal. Earlier errors keep their existing exit codes, including exit 5 for
 unsupported steering. A raw `/compact` steer to an Antigravity ACP session is refused the same way, before the steering check, so the CLI also returns exit 1.
 
-Fleet refuses live ACP steering even when the agent advertises support. Except for that raw `/compact` refusal, a direct steer returns `Unsupported` (exit 5).
+An ACP steer adds input to a running turn. An acceptance receipt confirms
+that the peer accepted the input into that turn. Model processing is a
+separate event. Fleet submits at most one text-only steer per turn to an
+ACP agent that advertises steering.
+Agents that require a named model, such as the Antigravity preset, still refuse steering.
+If Fleet reports unknown delivery,
+avoid resending the same input until you can confirm the peer refused it.
 
 Claude writes the message
 into its running CLI input: it folds into the next tool boundary or
@@ -928,7 +934,7 @@ fleet session new --harness claude --worktree app/fix-x \
 resumes, and so does a **stopped** one that can resume: the prompt runs as its turn, with any
 delegate reports it missed in front, marked `[delegate update]`; one that cannot resume is
 refused with the reason).
-Claude and Codex support `fleet session steer <ses> -` and `fleet session send <ses> - --steer` during a running turn. Direct steering of a running ACP turn returns `Unsupported` (exit 5), even when the agent advertises steering, except that a raw `/compact` steer to an Antigravity ACP session is refused first and returns exit 1. Wait for the ACP turn to end or interrupt it, then send the message. Separately, the broker can queue eligible peer messages for delivery after the turn ends.
+Claude and Codex support `fleet session steer <ses> -` and `fleet session send <ses> - --steer` during a running turn. An ACP agent that advertises steering support at initialization takes one steer per running turn. Other ACP agents, and the Antigravity preset, return `Unsupported` (exit 5). For them, wait for the ACP turn to end or interrupt it, then send the message. A raw `/compact` steer to an Antigravity ACP session is refused first and returns exit 1. Separately, the broker can queue eligible peer messages for delivery after the turn ends.
 
 Without `--wait`, a held send to a top-level Antigravity session prints an acceptance message, or `status: "held"` and the turn ID in JSON.
 Fleet sends a held message when its turn can start. If the turn cannot start,
@@ -1004,7 +1010,10 @@ fleet session approve <ses> <req> <option> --effect allow-once   # journal no lo
   events. Claude and Codex cancel requests that have no allow option
   (`permission_auto_cancelled`). For agents other than Antigravity,
   ACP requests with only reject options go to the person (`approve`). For those agents,
-  requests that offer only a persistent allow also wait.
+  requests that offer only a persistent allow also wait. While a steer receipt is
+  pending, Fleet cancels a permission request in any mode, including `full-access`.
+  Fleet also cancels a late permission request from an interrupted turn, and an
+  ambiguous request in the next turn while the old prompt stays outstanding.
   Interruption cancels late permissions; it never grants them. Requests with a
   response already in flight are not answered a second time after a mode switch.
   Questions (including Claude `AskUserQuestion`) still need the person. `accept-edits`

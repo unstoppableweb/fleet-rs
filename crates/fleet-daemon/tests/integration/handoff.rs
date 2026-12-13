@@ -112,6 +112,7 @@ struct Log {
     unconfirmed_close: AtomicBool,
     confirmed_history_exit: AtomicBool,
     history_exit_gate: Mutex<Option<HistoryExitGate>>,
+    steer_input_gate: fleet_harness_acp::agents::SteerInputGate,
     report_history_pid: AtomicBool,
     /// A slow close is in progress.
     closing: AtomicBool,
@@ -343,6 +344,7 @@ struct Rig {
 enum AcpFixtureResume {
     Resume,
     ResumeWithFork,
+    Steer,
     LoadOnly,
     Unsupported,
 }
@@ -400,6 +402,17 @@ async fn open_acp_lifecycle_kernel(
                 *'"session/load"'*)
                     : > "$2/load-was-sent"
                     printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;
+                *'"session/prompt"'*'"hold for guidance"'*)
+                    original="$id"
+                    printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"synthetic-acp-%s","update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"compact","description":"Compact"}]}}}\n' "$$" ;;
+                *'"session/prompt"'*'"steer":true'*)
+                    printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$original"
+                    while [ ! -f "$2/release-prompt" ]; do /bin/sleep 0.01; done
+                    if [ -f "$2/refuse-guidance" ]; then
+                        printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"refused","data":{"_meta":{"fleet":{"steerRefused":true,"reason":"late"}}}}}\n' "$id"
+                    else
+                        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","_meta":{"fleet":{"steerAccepted":true}}}}\n' "$id"
+                    fi ;;
                 *'"session/prompt"'*)
                     printf '%s\n' "$line" >> "$2/prompt-requests"
                     : > "$2/prompt-was-sent"
@@ -413,23 +426,27 @@ async fn open_acp_lifecycle_kernel(
         AcpFixtureResume::ResumeWithFork => {
             r#"{"sessionCapabilities":{"resume":{},"close":{},"fork":{}}}"#
         }
+        AcpFixtureResume::Steer => {
+            r#"{"sessionCapabilities":{"resume":{},"close":{},"fork":{}},"_meta":{"fleet":{"steer":true}}}"#
+        }
         AcpFixtureResume::LoadOnly => r#"{"loadSession":true,"sessionCapabilities":{"close":{}}}"#,
         AcpFixtureResume::Unsupported => r#"{"sessionCapabilities":{"close":{}}}"#,
     };
     let supervisor = Supervisor::new();
     let mut known = KnownAgentCaps::default();
     known.resume = !matches!(resume, AcpFixtureResume::Unsupported);
-    let mut config = AcpDriverConfig::new().agent(
-        AcpAgentConfig::new("lifecycle-fixture", "/bin/sh")
-            .args([
-                "-c",
-                script,
-                "lifecycle-fixture",
-                caps,
-                cwd.to_str().unwrap(),
-            ])
-            .known(known),
-    );
+    let mut agent = AcpAgentConfig::new("lifecycle-fixture", "/bin/sh")
+        .args([
+            "-c",
+            script,
+            "lifecycle-fixture",
+            caps,
+            cwd.to_str().unwrap(),
+        ])
+        .known(known);
+    agent.steer_input_gate = Arc::clone(&log.steer_input_gate);
+    agent.compact_by_command = matches!(resume, AcpFixtureResume::Steer);
+    let mut config = AcpDriverConfig::new().agent(agent);
     config.supervisor = Some(supervisor.clone());
     let drivers = DriverRegistry::new()
         .with(Arc::new(Probe {
@@ -1421,6 +1438,185 @@ async fn acp_handoff_return_does_not_take_another_sessions_live_wire_id() {
         rig.kernel.sessions.harness_identities(peer_id).identities,
         peer_processes
     );
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn acp_steer_records_late_acceptance() {
+    check_acp_steer_history(true, None, None).await;
+}
+
+#[tokio::test]
+async fn acp_steer_preserves_closed_history() {
+    check_acp_steer_history(false, None, None).await;
+}
+
+#[tokio::test]
+async fn acp_steer_refusal_keeps_history() {
+    for flag in ["refuse-guidance", "block-prompt"] {
+        check_acp_steer_history(false, Some(flag), None).await;
+    }
+}
+
+#[tokio::test]
+async fn acp_steer_input_precedes_next_send() {
+    check_acp_steer_history(false, None, Some(SteerFollow::Send)).await;
+}
+
+#[tokio::test]
+async fn acp_steer_input_precedes_compaction() {
+    check_acp_steer_history(false, None, Some(SteerFollow::Compact)).await;
+}
+
+#[tokio::test]
+async fn acp_steer_fails_history_when_input_settlement_times_out() {
+    check_acp_steer_history(false, None, Some(SteerFollow::MissingSettlement)).await;
+}
+
+#[derive(Clone, Copy)]
+enum SteerFollow {
+    Send,
+    Compact,
+    MissingSettlement,
+}
+
+async fn check_acp_steer_history(late: bool, refusal: Option<&str>, follow: Option<SteerFollow>) {
+    use fleet_core::source::{MessageSource, SentSource};
+    use fleet_harness::spi::HANDLE_CALL_BUDGET;
+    use tokio::{
+        sync::oneshot::channel,
+        time::{timeout, timeout_at},
+    };
+
+    let rig = acp_lifecycle_rig(AcpFixtureResume::Steer).await;
+    let ctx = RequestCtx::internal();
+    let sessions = &rig.kernel.sessions;
+    let mut request = create_req(rig.cwd.path());
+    request.harness = acp_fixture_harness();
+    let id = sessions.create(&ctx, request).await.unwrap().id;
+    if let Some(flag) = refusal {
+        std::fs::write(rig.cwd.path().join(flag), []).unwrap();
+    }
+    let local = refusal == Some("block-prompt");
+    let text = if local { "start" } else { "hold for guidance" };
+    let input = TurnInput::text(text);
+    let turn = sessions.send_turn(&ctx, id, input).await.unwrap();
+    let compact = matches!(follow, Some(SteerFollow::Compact));
+    let missing_settlement = matches!(follow, Some(SteerFollow::MissingSettlement));
+    if compact {
+        let request = fleet_daemon::sessions::CompactRequest {
+            instructions: None,
+            confirm: false,
+            provenance: fleet_core::event::Provenance::Human,
+            guard: None,
+        };
+        assert!(sessions.compact(id, request).await.unwrap().1);
+    }
+    let source = SentSource::of(MessageSource::Gui);
+    let input = TurnInput::text("guidance").with_source(source.clone());
+    let release = || std::fs::write(rig.cwd.path().join("release-prompt"), []).unwrap();
+    let sent = || std::fs::read_to_string(rig.cwd.path().join("prompt-requests"));
+    let ended = |row: &Session| row.last_turn.as_ref().is_some_and(|end| end.turn == turn);
+    if late {
+        let error = sessions.steer(id, input).await.unwrap_err();
+        assert_eq!(error.code, fleet_protocol::ErrorCode::Timeout);
+        release();
+    } else if local {
+        let result = sessions.steer(id, TurnInput::default()).await;
+        assert!(result.unwrap_err().not_sent);
+        release();
+        rig.wait(id, "original reply", ended).await;
+    } else {
+        let proof_deadline = tokio::time::Instant::now() + HANDLE_CALL_BUDGET;
+        let (result, ()) = tokio::join!(sessions.steer(id, input), async {
+            rig.wait(id, "original reply", ended).await;
+            if follow.is_none() {
+                release();
+                return;
+            }
+            let limit = Duration::from_secs(1);
+            let (entered, ack) = channel();
+            let (publish, hold) = channel();
+            *rig.log.steer_input_gate.lock() = Some((entered, hold));
+            let (mut promoted, go) = sessions.turn_checks_pause().arm(id);
+            release();
+            timeout(limit, ack).await.unwrap().unwrap();
+            let check = async {
+                if missing_settlement {
+                    assert!(
+                        timeout_at(proof_deadline, &mut promoted).await.is_err(),
+                        "next turn promoted before the steer call budget ended"
+                    );
+                    assert!(
+                        !sent().is_ok_and(|log| log.contains("next prompt")),
+                        "next prompt reached the peer before the steer call budget ended"
+                    );
+                    timeout(limit * 2, promoted).await.unwrap().unwrap();
+                    publish.send(()).unwrap();
+                } else {
+                    let early = timeout(Duration::from_millis(200), &mut promoted).await;
+                    assert!(early.is_err(), "next turn promoted before input settlement");
+                    publish.send(()).unwrap();
+                    timeout(limit, promoted).await.unwrap().unwrap();
+                }
+                go.send(()).unwrap();
+            };
+            let next = async {
+                if !compact {
+                    rig.turn(id, "next prompt").await.unwrap();
+                }
+            };
+            tokio::join!(next, check);
+        });
+        if refusal.is_some() {
+            assert!(result.unwrap_err().not_sent);
+        } else {
+            result.unwrap();
+        }
+    }
+    let store = &rig.kernel.deps.store;
+    if missing_settlement {
+        let failed = store
+            .read(move |conn| {
+                Ok(conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM session_history_pending
+                    WHERE session_id = ?1 AND turn_id = ?2 AND write_failed = ?3)",
+                    rusqlite::params![
+                        id.as_bytes(),
+                        turn.as_bytes(),
+                        fleet_store::HistoryWriteFailure::Transcript as i64
+                    ],
+                    |row| row.get::<_, bool>(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert!(failed, "old checkpoint did not keep its transcript failure");
+        assert!(sent().is_ok_and(|log| log.contains("next prompt")));
+        rig.kernel.shutdown().await;
+        return;
+    }
+    let mut ready = false;
+    for _ in 0..100 {
+        ready = if late {
+            rig.items(id).await.iter().any(|item| item.source.as_ref() == Some(&source)
+                && matches!(&item.body, ItemBody::Message { role: Role::User, content } if content == &TurnInput::text("guidance").content))
+        } else {
+            !store
+                .read(move |conn| fleet_store::forks::turn_checkpoint(conn, id, turn))
+                .await
+                .unwrap()
+        };
+        ready &= !compact || sent().is_ok_and(|log| log.contains("/compact"));
+        if ready {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(ready, "expected stored guidance or closed history");
+    if refusal.is_some() {
+        rig.turn(id, "next prompt").await.unwrap();
+    }
     rig.kernel.shutdown().await;
 }
 

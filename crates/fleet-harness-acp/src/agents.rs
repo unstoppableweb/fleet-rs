@@ -14,6 +14,8 @@ use compact_str::CompactString;
 use fleet_core::endpoint::{AntigravityPreset, EndpointApi};
 use fleet_core::model::PermissionMode;
 use fleet_harness::endpoint::{ResolvedAuth, ResolvedEndpoint, claude_env};
+#[cfg(feature = "test-support")]
+use tokio::sync::oneshot::{Receiver, Sender};
 
 /// Pinned npm package of the Claude ACP adapter.
 pub const CLAUDE_ACP_PACKAGE: &str = "@agentclientprotocol/claude-agent-acp";
@@ -228,6 +230,9 @@ pub struct KnownAgentCaps {
     pub system_prompt: bool,
 }
 
+#[cfg(feature = "test-support")]
+pub type SteerInputGate = Arc<parking_lot::Mutex<Option<(Sender<()>, Receiver<()>)>>>;
+
 /// How to launch and talk to one ACP agent.
 #[derive(Clone)]
 #[non_exhaustive]
@@ -271,6 +276,8 @@ pub struct AcpAgentConfig {
     pub mode_edit_planned_gate: Option<Arc<dyn Fn() + Send + Sync>>,
     #[cfg(feature = "test-support")]
     pub prompt_confirmed_gate: Option<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(feature = "test-support")]
+    pub steer_input_gate: SteerInputGate,
     /// Preferred protocol generation.
     pub protocol: AcpProtocol,
     /// `authenticate` method id to use automatically when the agent answers
@@ -378,6 +385,8 @@ impl AcpAgentConfig {
             mode_edit_planned_gate: None,
             #[cfg(feature = "test-support")]
             prompt_confirmed_gate: None,
+            #[cfg(feature = "test-support")]
+            steer_input_gate: Arc::default(),
             protocol: AcpProtocol::V1,
             auth_method: None,
             permission_modes: vec![PermissionMode::Ask],
