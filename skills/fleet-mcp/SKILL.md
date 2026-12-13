@@ -314,9 +314,12 @@ Create and change things:
   The ri preset is experimental. Do not set `[ri].binary` for a routed endpoint yet.
 
   Setting `[ri].binary` adds ri to the configured ACP agents. If a request
-  omits its agent, Fleet uses `[acp].default_agent`. If `[acp].agents` or
-  custom ACP agents are configured and `[acp].default_agent` names an unknown
-  agent, `fleetd` refuses to start. Fleet ignores a default that names the
+  omits its agent, Fleet uses `[acp].default_agent`. If `[acp].default_agent`
+  names an unknown agent, `fleetd` warns and ignores it in two cases: no ACP
+  agent is registered and `[ri].binary` is unset, or `[acp].agents` is unset
+  and no custom ACP agent is configured (the Antigravity preset does not count
+  in the second case). In every other case `fleetd` refuses to start.
+  Fleet ignores a default that names the
   automatically registered Antigravity preset; list Antigravity in `[acp].agents`
   to make it the default. Without an explicit default, Fleet uses the sole
   configured agent, excluding the automatically registered Antigravity preset.

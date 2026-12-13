@@ -7371,7 +7371,7 @@ async fn a_delegate_that_cannot_start_fails_cleanly_and_frees_its_slot() {
     .await;
     assert_eq!(d.status, DelegationStatus::Failed);
     assert!(d.reason.as_deref().unwrap().starts_with("launch_failed"));
-    assert!(d.notified, "the parent already knows from its tool call");
+    rig.reported(root.id, d.child).await;
     let stats = rig.kernel.broker.tree_stats(root.id);
     assert_eq!((stats.running, stats.queued, stats.active), (0, 0, 0));
     assert!(

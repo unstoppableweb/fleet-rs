@@ -882,6 +882,9 @@ impl HarnessDriver for AcpDriver {
             tokio::time::timeout_at(open_deadline, conn.wait_ready())
                 .await
                 .map_err(|_| HarnessError::Timeout("initialize ACP connection"))??;
+            if let Some((_, committed)) = &spec.open_authority {
+                committed.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
             if agent.ri_fleet_home.is_some() {
                 spec.ensure_can_open()?;
             }

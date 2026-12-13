@@ -35,7 +35,7 @@ use super::state::{
 use super::{FollowupDispatch, Inner};
 use crate::ctx::{AdmissionQueue, AdmissionWatch, RequestCtx};
 use crate::endpoints::is_antigravity;
-use crate::error::{ServiceError, ServiceResult};
+use crate::error::{ServiceError, ServiceResult, UnsentCause};
 use crate::reach::SendGuard;
 use crate::sessions::{ChildLaunch, ChildSpec, DelegateRouteChoice, ExpectedCheckout};
 use crate::worktrees::ReuseRequest;
@@ -1267,7 +1267,8 @@ impl Inner {
             (Err(error), None) => {
                 // A tool call still waiting is told directly; otherwise the
                 // parent hears of the failure like of any other end.
-                let waiting = reply.as_ref().is_some_and(|r| !r.is_closed());
+                let waiting = reply.as_ref().is_some_and(|r| !r.is_closed())
+                    && error.unsent_cause != Some(UnsentCause::OpenFailed);
                 let reason = CompactString::from(format!("{}: {}", error.code, error.message));
                 self.settle_and_follow(
                     child,

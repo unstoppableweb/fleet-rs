@@ -4319,11 +4319,16 @@ async fn configured_executable_is_checked_on_open() {
 async fn routed_process_exit_reports_status() {
     let log = tempfile::NamedTempFile::new().unwrap();
     let subscriber = tracing_subscriber::fmt()
-        .with_env_filter("off,fleet_proc::stderr=debug")
+        .with_env_filter("off,fleet_proc::stderr=debug,fleet_harness_acp::connection=debug")
         .with_writer(log.reopen().unwrap())
         .finish();
     let _trace = tracing::subscriber::set_default(subscriber);
-    let (driver, _) = driver(vec![routed_mock("mock")]);
+    let mut old = routed_mock("old");
+    old.min_version = Some((1, 5));
+    let (driver, _) = driver(vec![old, routed_mock("mock")]);
+    let init = open_spec(&driver, routed_spec("old")).await.err().unwrap();
+    let init = init.to_string();
+    assert!(init.contains("1.5") && !init.contains("0.0.1"));
     let (session, mut stream) = open_spec(&driver, routed_spec("mock")).await.unwrap();
     session
         .start_turn(TurnId::new(), TurnInput::text("crashroute"))
@@ -4331,12 +4336,14 @@ async fn routed_process_exit_reports_status() {
         .unwrap();
     let (events, error) = wait_for_exit(&mut stream).await;
     let error = error.expect("crash result");
-    assert!(error.contains("ACP agent"));
+    assert!(error.contains("exited with code 17"));
     assert!(!error.contains("route-token"));
     assert!(!log_text(&log).contains("route-token"));
-    assert!(events.iter().all(|event| {
-        !matches!(event, EventKind::TurnEnded { outcome: TurnOutcome::Failed { message, .. }, .. } if message.contains("route-token"))
-    }));
+    assert!(!log_text(&log).contains("0.0.1"));
+    assert!(
+        matches!(outcome(&events), TurnOutcome::Failed { message, .. }
+        if message.contains("exited with code 17") && !message.contains("route-token"))
+    );
 }
 
 #[tokio::test]

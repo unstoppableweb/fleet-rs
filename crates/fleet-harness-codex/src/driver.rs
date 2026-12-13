@@ -472,6 +472,7 @@ impl HarnessDriver for CodexDriver {
             && matches!(plan.kind, OpenKind::Resume { .. } | OpenKind::Fork { .. })
             && !config.0.contains_key("model_provider");
         if self.cfg.disable_ambient_mcp || native_provider {
+            check_admission(plan.build_check.as_ref())?;
             self.prepare_thread_config(&conn, &plan.cwd, &mut config, native_provider)
                 .await?;
         }

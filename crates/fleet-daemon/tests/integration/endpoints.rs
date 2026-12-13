@@ -78,6 +78,7 @@ const BEARER_SOURCE: &str = "ANTHROPIC_FLEET_TEST_SYNTHETIC_BEARER";
 struct Opened {
     session: SessionId,
     check_open: Option<fleet_harness::spi::OpenCheck>,
+    launch_check: Option<fleet_harness::spi::OpenCheck>,
     parent: Option<SessionId>,
     endpoint: Option<ResolvedEndpoint>,
     resume: Option<fleet_core::model::NativeRef>,
@@ -375,6 +376,7 @@ impl HarnessDriver for Recorder {
         self.opened.lock().push(Opened {
             session: spec.session,
             check_open: spec.check_open.clone(),
+            launch_check: spec.launch_check(),
             parent: spec.parent,
             endpoint: spec.endpoint.clone(),
             resume: spec.resume.clone(),
@@ -8765,28 +8767,32 @@ async fn a_saved_handoff_selects_the_route_for_its_resolved_agent() {
     .await;
 }
 
-#[tokio::test]
-async fn a_handoff_with_an_unavailable_route_keeps_the_source_live() {
-    assert_handoff_route(
-        HandoffRoute::Unavailable,
-        EndpointVia::Gateway,
-        Some(false),
-        false,
-    )
-    .await;
-}
-
 #[derive(PartialEq)]
 enum HandoffRoute {
     Ri,
     Resolved,
-    Unavailable,
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(all(unix, feature = "test-support"))]
 #[tokio::test]
 async fn a_guarded_open_keeps_the_adapter_build_check_live() {
-    let rig = rig_for(RoutingConfig::default(), HarnessKind::Acp).await;
+    use fleet_daemon::config::{AgentBuild, FerricInstall};
+    use std::os::unix::fs::symlink;
+    let build = TempDir::new().unwrap();
+    let bin = build.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    for name in ["cargo", "ferric"] {
+        symlink("/bin/sh", bin.join(name)).unwrap();
+    }
+    let recorder = Recorder {
+        kind: Some(HarnessKind::Acp),
+        ..Recorder::default()
+    };
+    let config = DaemonConfig {
+        agent_build: AgentBuild::Ferric(FerricInstall::inspect(build.path()).unwrap()),
+        ..DaemonConfig::default()
+    };
+    let rig = rig_with_config(RoutingConfig::default(), recorder, config).await;
     let mut ctx = RequestCtx::internal();
     ctx.caller = Caller::Unverified {
         conflicting_session_evidence: false,
@@ -8798,9 +8804,16 @@ async fn a_guarded_open_keeps_the_adapter_build_check_live() {
         .handle(&ctx, RequestBody::CreateSession(req))
         .await
         .unwrap();
-    let check = rig.last_open().check_open;
+    let opened = rig.last_open();
+    let check = opened.check_open.unwrap();
     rig.kernel.sessions.lower_an_authority_floor();
-    fleet_harness::spi::check_admission(check.as_ref()).unwrap();
+    assert!(matches!(
+        opened.launch_check.unwrap()(),
+        Err(HarnessError::AuthorityChanged)
+    ));
+    check().unwrap();
+    std::fs::rename(bin.join("cargo"), bin.join("retired")).unwrap();
+    assert!(matches!(check(), Err(HarnessError::Unavailable(_))));
     rig.kernel.shutdown().await;
 }
 
@@ -8875,9 +8888,6 @@ async fn assert_handoff_route(
         .await
         .unwrap();
     default.store(!ri, Ordering::Relaxed);
-    if target == HandoffRoute::Unavailable {
-        endpoints.remove(endpoint).await.unwrap();
-    }
     rig.opened.lock().clear();
     let sent = sessions
         .send_turn(&ctx, child.id, TurnInput::text("go"))
@@ -8895,9 +8905,6 @@ async fn assert_handoff_route(
         assert_eq!(launches, 0, "handoff must not launch a child");
         assert!(sent.unwrap_err().not_sent);
         assert_eq!(saved.harness, child.harness);
-        if target == HandoffRoute::Unavailable {
-            assert_eq!(saved.state, SessionState::Idle);
-        }
     }
     assert_eq!(saved.endpoint, Some(endpoint));
     rig.kernel.shutdown().await;

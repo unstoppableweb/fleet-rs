@@ -7376,9 +7376,12 @@ repair and that dispatch-block repair cannot clear the native fence.
 
 **ri preset (`ri`).** Setting `[ri].binary` registers the built-in ri
 preset unless a custom agent already uses the `ri` ID. When an ACP request
-omits the agent, Fleet uses `[acp].default_agent`. If `[acp].agents` or
-custom ACP agents are configured and `[acp].default_agent` names an unknown
-agent, `fleetd` refuses to start. Fleet ignores a default that names the
+omits the agent, Fleet uses `[acp].default_agent`. If `[acp].default_agent`
+names an unknown agent, `fleetd` warns and ignores it in two cases: no ACP
+agent is registered and `[ri].binary` is unset, or `[acp].agents` is unset
+and no custom ACP agent is configured (the Antigravity preset does not count
+in the second case). In every other case `fleetd` refuses to start.
+Fleet ignores a default that names the
 automatically registered Antigravity preset; list Antigravity in `[acp].agents`
 to make it the default. Without an explicit default, Fleet uses the sole
 configured agent, excluding the automatically registered Antigravity preset.
@@ -8799,6 +8802,12 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   Queued sends check this rule in their delivery guard. Spawns check before
   launch and guard the child's initial turn after admission and opening; a
   refused first turn stops the child and settles its delegation `failed`.
+  Fleet retries a delegate open when the permission check moves, but only
+  before a launch, a native request or a durable ACP reservation. A
+  permission lowering after ACP initialization, or after a reservation,
+  ends the attempt. For a delegate with a session row, Fleet records
+  `Failed` and gives the parent the reason. The first-turn permission check
+  still applies.
   Mail merged into another turn first passes a cheap synchronous filter
   (recorded process floors only, with no OS probe under the broker lock),
   then travels as separate text blocks with independent queued guards. The

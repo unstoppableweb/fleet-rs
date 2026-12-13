@@ -977,9 +977,9 @@ impl Task {
                         return Ok(());
                     }
                 };
-                match init.and_then(|caps| admit(&agent, caps)) {
+                match init.and_then(|caps| admit(&agent, caps, conn.key.routed)) {
                     Ok(caps) => {
-                        tracing::debug!(agent = %agent_id, ?caps, "ACP agent initialized");
+                        tracing::debug!(agent = %agent_id, caps = ?(!conn.key.routed).then_some(&caps), "ACP agent initialized");
                         let _ = state.send(ConnState::Ready(Arc::new(Up {
                             cx: cx.clone(),
                             caps,
@@ -1232,19 +1232,21 @@ async fn initialize(
 
 /// Applies the agent config to what the agent advertised: the version gate,
 /// the forced HTTP MCP support and the sign-in hint.
-fn admit(agent: &AcpAgentConfig, mut caps: AgentCaps) -> Result<AgentCaps, ConnectError> {
+fn admit(agent: &AcpAgentConfig, caps: AgentCaps, routed: bool) -> Result<AgentCaps, ConnectError> {
     if let Some((major, minor)) = agent.min_version {
         let found = caps.agent_version.as_deref().and_then(major_minor);
         if found.is_none_or(|v| v < (major, minor)) {
+            let reported = caps.agent_version.as_deref().filter(|_| !routed);
             return Err(ConnectError::Launch {
                 program: agent.command.display().to_string(),
                 message: format!(
                     "agent version {} is not supported; fleet needs {major}.{minor} or later",
-                    caps.agent_version.as_deref().unwrap_or("(not reported)")
+                    reported.unwrap_or("(not reported)")
                 ),
             });
         }
     }
+    let mut caps = caps;
     caps.mcp_http |= agent.force_mcp_http;
     caps.login_hint.clone_from(&agent.login_hint);
     Ok(caps)
@@ -2538,12 +2540,12 @@ pub(crate) mod tests {
             ..AgentCaps::default()
         };
 
-        let error = admit(&agent, caps("1.4.99")).expect_err("agy 1.4 must not be admitted");
+        let error = admit(&agent, caps("1.4.99"), false).expect_err("agy 1.4 must not be admitted");
         assert!(matches!(error, ConnectError::Launch { program, message }
             if program == "agy" && message == "agent version 1.4.99 is not supported; fleet needs 1.5 or later"));
         for version in ["1.5.0", "1.5.13"] {
             assert!(
-                admit(&agent, caps(version)).is_ok(),
+                admit(&agent, caps(version), false).is_ok(),
                 "refused agy {version}"
             );
         }
