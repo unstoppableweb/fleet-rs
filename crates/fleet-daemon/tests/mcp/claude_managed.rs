@@ -257,39 +257,101 @@ async fn claude_admissions_isolate_and_close_stdio() {
     assert_eq!(after["result"].as_bool(), Some(true));
 }
 
-#[tokio::test]
-async fn claude_revokes_managed_stdio_before_refusing_reopen() {
-    let rig = Rig::new(false).await;
-    rig.stdio("stdio", false).await;
-    let (session, cwd) = rig.open("background", &[NAME]).await;
-    let sessions = &rig.kernel.sessions;
+fn write_prior_selection(rig: &Rig, session: SessionId, selection: &Value) {
+    rusqlite::Connection::open(&rig.kernel.deps.paths.db)
+        .unwrap()
+        .execute(
+            "INSERT INTO plugin_selections (scope, scope_id, data, updated_at) VALUES ('session', ?1, ?2, 0)
+             ON CONFLICT (scope, scope_id) DO UPDATE SET data = excluded.data",
+            rusqlite::params![session.as_bytes(), selection.to_string()],
+        )
+        .unwrap();
+}
+
+fn prior_selection(generation: u64) -> Value {
+    serde_json::json!({"selection": {"enabled": [], "disabled_skills": [], "mcp_servers": [NAME]}, "generation": generation})
+}
+
+async fn prior_background(rig: &Rig) -> (SessionId, PathBuf) {
+    let cwd = rig.root.path().join("prior");
+    std::fs::create_dir(&cwd).unwrap();
+    let mut data: Value = serde_json::from_str(include_str!("claude_prior_session.json")).unwrap();
+    data["cwd"] = serde_json::to_value(&cwd).unwrap();
+    let row: fleet_core::model::Session = serde_json::from_value(data.clone()).unwrap();
+    {
+        let db = rusqlite::Connection::open(&rig.kernel.deps.paths.db).unwrap();
+        assert_eq!(
+            db.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
+                .unwrap(),
+            35
+        );
+        db.execute(
+            "INSERT INTO sessions (id, root_id, harness, state, data, created_at, last_active_at, tab_order, reopen_generation)
+             VALUES (?1, ?1, 'claude', 'parked', ?2, ?3, ?4, ?5, randomblob(16))",
+            rusqlite::params![row.id.as_bytes(), data.to_string(), row.created_at.as_millis(), row.last_active_at.as_millis(), row.tab_order],
+        ).unwrap();
+    }
+    let session = row.id;
+    write_prior_selection(rig, session, &prior_selection(0));
     rig.turn(session, "background").await;
     wait_for("background task", || async {
-        (!rig
-            .kernel
-            .sessions
-            .get(session)
-            .await
-            .unwrap()
-            .background
-            .is_empty())
-        .then_some(())
+        let row = rig.kernel.sessions.get(session).await.unwrap();
+        (!row.background.is_empty()).then_some(())
     })
     .await;
-    for (index, enable) in [false, true].into_iter().enumerate() {
-        let mut patch = PluginPatch::default();
-        if enable {
-            patch.enable_mcp.push(NAME.into());
-        } else {
-            patch.disable_mcp.push(NAME.into());
-        }
-        sessions
-            .change_plugins(
-                session,
-                fleet_daemon::plugins::SelectionChange::Patch(patch),
-            )
-            .await
-            .unwrap();
+    (session, cwd)
+}
+
+async fn send_after_catalog_edit(rig: &Rig) {
+    let (session, cwd) = prior_background(rig).await;
+    let before = observed(&cwd, "submissions");
+    let catalog = &rig.kernel.deps.mcp_servers;
+    let entry = catalog.get(&NAME.parse().unwrap()).await.unwrap();
+    let mut config = entry.config;
+    config.description = Some("Description edit".into());
+    catalog.put(config, Some(entry.revision)).await.unwrap();
+    rig.turn(session, "after").await;
+    let after = observed(&cwd, "submissions");
+    assert_eq!(after["pid"], before["pid"], "Claude must not restart");
+    assert_eq!(after["count"], 2);
+    assert!(rig.kernel.sessions.plugins(session).await.unwrap().pending);
+}
+
+#[tokio::test]
+async fn claude_sends_after_managed_http_catalog_edit() {
+    let rig = Rig::new(false).await;
+    rig.put(
+        NAME,
+        McpServerTransport::Http {
+            url: "https://example.test/mcp".into(),
+            headers: vec![],
+        },
+        McpAuth::None,
+    )
+    .await;
+    Box::pin(send_after_catalog_edit(&rig)).await;
+}
+
+#[tokio::test]
+async fn claude_sends_after_managed_stdio_description_edit() {
+    let rig = Rig::new(false).await;
+    rig.stdio("stdio", false).await;
+    Box::pin(send_after_catalog_edit(&rig)).await;
+}
+
+#[tokio::test]
+async fn claude_refuses_unreadable_selection_and_revoked_route() {
+    let rig = Rig::new(false).await;
+    rig.stdio("stdio", false).await;
+    let (session, cwd) = Box::pin(prior_background(&rig)).await;
+    let sessions = &rig.kernel.sessions;
+    let selection = prior_selection(1);
+    write_prior_selection(&rig, session, &selection);
+    sessions.plugins_catalog_changed(vec![session]).await;
+    let mut unreadable = selection.clone();
+    unreadable["selection"] = Value::String("unreadable".into());
+    for (index, record) in [&unreadable, &selection].into_iter().enumerate() {
+        write_prior_selection(&rig, session, record);
         let error = sessions
             .send_turn(
                 &RequestCtx::internal(),
@@ -303,6 +365,7 @@ async fn claude_revokes_managed_stdio_before_refusing_reopen() {
             error.message,
             "Restart the Claude session to apply this managed MCP selection."
         );
+        assert_eq!(observed(&cwd, "submissions")["count"], 1);
         let probe = format!("stale-{index}");
         std::fs::write(cwd.join(&probe), "").unwrap();
         let evidence = format!("reply-{probe}");

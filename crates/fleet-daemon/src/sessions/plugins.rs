@@ -667,17 +667,17 @@ pub(super) async fn prepare(
         .and_then(|admitted| admitted.managed_stdio.as_ref())
         .is_some_and(|stdio| stdio.cancel.is_cancelled());
     let managed_changed = harness == HarnessKind::Claude
-        && (managed_revoked
-            || managed_fingerprint(&record.selection.mcp_servers, &managed)
-                != live.plugins.managed_fingerprint);
+        && managed_fingerprint(&record.selection.mcp_servers, &managed)
+            != live.plugins.managed_fingerprint;
     notices.extend(managed.notices);
-    if managed_changed {
+    if harness == HarnessKind::Claude && managed_revoked {
         return Prepared::ManagedRestart {
             known: true,
             notices,
         };
     }
-    if plugin_failed {
+    // Claude keeps its managed configuration until the next open.
+    if managed_changed || plugin_failed {
         return Prepared::Skip {
             generation,
             mark_applied: false,

@@ -10205,8 +10205,8 @@ turn starts, the session actor materializes the stored selection and brings the
 harness up to date (`sessions/plugins.rs`): `HarnessSession::apply_plugins`, or,
 when the harness answers `Unsupported`, park + resume with the new set in the
 `SessionSpec` (restart + resume). A session that is busy with background work
-or cannot resume keeps its old plugins and says so (`plugins_deferred`); any
-failure is a warning notice and a still-pending selection, never a failed turn.
+or cannot resume keeps its old plugins and emits `plugins_deferred`. The
+managed MCP checks for Claude are described below.
 The one thing that does *not* wait for the boundary is the list of skills and
 commands the composer offers (§7): it follows the stored selection at once, so
 a skill switched off disappears from the `/` menu when it is clicked, not when
@@ -10398,8 +10398,10 @@ the project defaults and per-session selection. `fleet project plugins` and
 `fleet session plugins` patch them with `--enable-mcp` and `--disable-mcp`;
 `fleet session new --mcp-server` supplies an independent session override, and
 without it the project default applies. Fleet configures Claude's managed servers separately from plugin MCP servers.
-At a Claude turn boundary, a change to the managed fingerprint revokes the entire managed admission until Fleet restarts the session.
-If Fleet cannot read the stored selection at a Claude turn boundary, it refuses the turn and returns a restart notice.
+After a catalog edit or token refresh, Claude keeps its current managed MCP servers.
+Changes apply when Claude next starts, including after a park.
+If Fleet cannot read the selection, it refuses the send and asks for a restart.
+For revoked admission, Fleet restarts Claude if teardown succeeds and the session can restart. Otherwise Fleet refuses the send.
 Fleet starts each admitted managed stdio server with a minimal safe environment and that server's configured assignments.
 Fleet checks a 60-second deadline for managed stdio calls. Managed servers in a session share capacity for calls and cancellations. A stalled pipe write can delay completion in that session, including cancellation on another server, until the write times out and Fleet closes the connection. Other sessions are unaffected.
 The Claude help probe and sessions that do not select a server keep their existing environment inheritance.
