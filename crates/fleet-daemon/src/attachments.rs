@@ -82,6 +82,9 @@ impl ReferenceScope {
     }
 }
 
+#[cfg(feature = "test-support")]
+type ClaimHook = fn(&Path, bool);
+
 /// The attachments store: one folder per session under the data root.
 #[derive(Debug, Clone)]
 pub struct Attachments {
@@ -91,7 +94,7 @@ pub struct Attachments {
     home: PathBuf,
     creates: std::sync::Arc<KeyedLocks>,
     #[cfg(feature = "test-support")]
-    claim_hook: Option<fn(&Path, bool)>,
+    claim_hook: Arc<parking_lot::RwLock<Option<ClaimHook>>>,
 }
 
 type SweepSnapshot = Vec<(SessionId, (KeyGuard, cleanup::Folder))>;
@@ -189,14 +192,14 @@ impl Attachments {
             home: paths.home.clone(),
             creates: std::sync::Arc::default(),
             #[cfg(feature = "test-support")]
-            claim_hook: None,
+            claim_hook: Arc::default(),
         }
     }
 
     #[cfg(feature = "test-support")]
     #[doc(hidden)]
-    pub fn set_claim_hook(&mut self, hook: fn(&Path, bool)) {
-        self.claim_hook = Some(hook);
+    pub fn set_claim_hook(&self, hook: fn(&Path, bool)) {
+        *self.claim_hook.write() = Some(hook);
     }
 
     /// The folder of `session`'s attachments.
@@ -525,7 +528,7 @@ impl Attachments {
                 #[cfg(feature = "test-support")]
                 let staged = {
                     let mut staged = staged;
-                    staged.claim_hook = self.claim_hook;
+                    staged.claim_hook = *self.claim_hook.read();
                     staged
                 };
                 let source = Arc::new(source);
@@ -616,7 +619,10 @@ impl Attachments {
         let home = self.home.clone();
         tokio::task::spawn_blocking(move || {
             let parent = Directory::session(&home, session).map_err(|e| internal("create the uploads folder", &e))?;
-            parent.fd.try_lock_shared().map_err(|error| ServiceError::conflict(format!("could not lock the uploads folder: {error}")))?;
+            parent.fd.try_lock_shared().map_err(|error| match error {
+                fs::TryLockError::WouldBlock => ServiceError::conflict("staged uploads are in use"),
+                fs::TryLockError::Error(error) => internal("lock the uploads folder", &error),
+            })?;
             let dir = parent.child(STAGED).map_err(|e| internal("create the uploads folder", &e))?;
             let waiting = dir.count().map_err(|e| internal("list the uploads folder", &e))?;
             if waiting >= MAX_STAGED_PER_SESSION {
@@ -729,7 +735,7 @@ impl Attachments {
         #[cfg(feature = "test-support")]
         let root = {
             let mut root = root;
-            root.dir.claim_hook = self.claim_hook;
+            root.dir.claim_hook = *self.claim_hook.read();
             root
         };
         Ok(Arc::new(root))
