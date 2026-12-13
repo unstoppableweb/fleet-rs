@@ -4,7 +4,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::io;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use parking_lot::{Mutex, RwLock};
@@ -131,6 +131,7 @@ pub const DEFAULT_STDERR_TAIL_BYTES: usize = 16 * 1024;
 /// flight (grandchildren may hold the pipe open forever).
 const POST_EXIT_DRAIN: Duration = Duration::from_millis(250);
 const READ_BUF: usize = 4096;
+const EMERGENCY_ADMISSION_WAIT: Duration = Duration::from_millis(50);
 
 /// Supervisor configuration.
 #[derive(Debug, Clone)]
@@ -190,7 +191,8 @@ struct Inner {
     outer_job: Option<Arc<std::os::windows::io::OwnedHandle>>,
     children: Mutex<HashMap<u64, Arc<ChildShared>>>,
     spawned_total: AtomicU64,
-    closing: RwLock<bool>,
+    closing: AtomicBool,
+    admission: RwLock<()>,
     #[cfg(all(test, unix))]
     test_admission: Mutex<Option<crate::tests::SpawnAdmission>>,
 }
@@ -226,7 +228,8 @@ impl Supervisor {
                 outer_job: None,
                 children: Mutex::new(HashMap::new()),
                 spawned_total: AtomicU64::new(0),
-                closing: RwLock::new(false),
+                closing: AtomicBool::new(false),
+                admission: RwLock::new(()),
                 #[cfg(all(test, unix))]
                 test_admission: Mutex::new(None),
             }),
@@ -248,7 +251,8 @@ impl Supervisor {
                 outer_job: Some(outer_job),
                 children: Mutex::new(HashMap::new()),
                 spawned_total: AtomicU64::new(0),
-                closing: RwLock::new(false),
+                closing: AtomicBool::new(false),
+                admission: RwLock::new(()),
             }),
         }
     }
@@ -315,7 +319,7 @@ impl Supervisor {
         removals: Option<&RwLock<BTreeSet<String>>>,
         protected_env: &[&str],
     ) -> Result<Child> {
-        if *self.inner.closing.read() {
+        if self.inner.closing.load(Ordering::Acquire) {
             return Err(ProcError::ShuttingDown);
         }
         let runtime = tokio::runtime::Handle::try_current().map_err(|e| ProcError::Io {
@@ -337,8 +341,8 @@ impl Supervisor {
             .take_if(|test| test.point == crate::tests::SpawnPause::BeforeStart)
             .map(crate::tests::SpawnAdmission::pause);
 
-        let admission = self.inner.closing.read();
-        if *admission {
+        let admission = self.inner.admission.read();
+        if self.inner.closing.load(Ordering::Acquire) {
             return Err(ProcError::ShuttingDown);
         }
         #[cfg(all(test, unix))]
@@ -453,6 +457,11 @@ impl Supervisor {
         .lock()
         .insert(id, Arc::clone(&shared));
         drop(admission);
+        if self.inner.closing.load(Ordering::Acquire)
+            && let Err(error) = shared.kill_tree()
+        {
+            tracing::warn!(pgid, %error, "could not kill process group");
+        }
         deregister.orphan_token = self.inner.config.orphans.as_ref().map(|orphans| {
             #[cfg(all(test, unix))]
             if let Some(test) =
@@ -474,10 +483,20 @@ impl Supervisor {
     }
 
     fn close_and_snapshot(&self) -> Vec<Arc<ChildShared>> {
-        *self.inner.closing.write() = true;
+        self.inner.closing.store(true, Ordering::Release);
+        drop(self.inner.admission.write());
+        self.snapshot()
+    }
+
+    fn snapshot(&self) -> Vec<Arc<ChildShared>> {
         self.inner.children.lock().values().cloned().collect()
     }
 
+    /// Close admission and wait up to 50 ms for admitted launches.
+    /// New spawns fail at once with `ShuttingDown`.
+    /// Kill the process groups in the snapshot and return the number signalled.
+    /// A late registration kills its own tree.
+    /// Graceful stop waits for admitted launches. Emergency stop waits up to 50 ms for them.
     /// Emergency stop: SIGKILL the process group of every live child, right
     /// now, synchronously (no ladder, no awaiting, no allocation beyond a
     /// small list). For a daemon that must exit immediately (second signal)
@@ -485,7 +504,9 @@ impl Supervisor {
     /// new spawns. Returns how many groups were signalled. A child reaped
     /// meanwhile is skipped by its gate.
     pub fn kill_all_now(&self) -> usize {
-        let victims = self.close_and_snapshot();
+        self.inner.closing.store(true, Ordering::Release);
+        drop(self.inner.admission.try_write_for(EMERGENCY_ADMISSION_WAIT));
+        let victims = self.snapshot();
         let mut signalled = 0;
         for victim in victims {
             match victim.kill_tree() {
@@ -677,6 +698,7 @@ mod spawn_tests {
     use std::mem::MaybeUninit;
     use std::process::Command;
     use std::ptr;
+    use std::time::Duration;
 
     use crate::tests::{SpawnPause, pause_spawn};
 
@@ -685,7 +707,7 @@ mod spawn_tests {
         let supervisor = super::Supervisor::new();
         let (resume, spawn) = pause_spawn(&supervisor, SpawnPause::Registration).await;
         let snapshot = tokio::task::spawn_blocking(move || {
-            let ready = supervisor.inner.closing.try_write().is_some();
+            let ready = supervisor.inner.admission.try_write().is_some();
             let before_resume = ready.then(|| supervisor.close_and_snapshot());
             resume.send(()).unwrap();
             before_resume.unwrap_or_else(|| supervisor.close_and_snapshot())
@@ -706,13 +728,51 @@ mod spawn_tests {
             ..crate::SupervisorConfig::default()
         });
         let (resume, spawn) = pause_spawn(&supervisor, SpawnPause::OrphanRecord).await;
-        let ready = supervisor.inner.closing.try_write().is_some();
+        let ready = supervisor.inner.admission.try_write().is_some();
         let snapshot = ready.then(|| supervisor.close_and_snapshot());
         resume.send(()).unwrap();
         let child = spawn.await.unwrap().unwrap();
         let snapshot = snapshot.expect("expected stop snapshot during orphan recording");
         assert_eq!(snapshot.len(), 1);
         assert_eq!(snapshot[0].pid, child.pid());
+    }
+
+    #[tokio::test]
+    async fn emergency_stop_signals_children_while_graceful_stop_waits() {
+        let supervisor = super::Supervisor::new();
+        let (resume, registered) = pause_spawn(&supervisor, SpawnPause::Registration).await;
+        resume.send(()).unwrap();
+        let _registered = registered.await.unwrap().unwrap();
+        let (resume, spawn) = pause_spawn(&supervisor, SpawnPause::Registration).await;
+        let graceful = supervisor.clone();
+        let graceful = tokio::task::spawn_blocking(move || graceful.close_and_snapshot());
+        let deadline = Duration::from_secs(1);
+        let waiting = tokio::time::timeout(deadline, async {
+            while supervisor.inner.admission.try_read().is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        let mut emergency = tokio::task::spawn_blocking(move || supervisor.kill_all_now());
+        let stopped = tokio::time::timeout(deadline, &mut emergency).await;
+        resume.send(()).unwrap();
+        if stopped.is_err() {
+            emergency.await.unwrap();
+        }
+        let child = spawn.await.unwrap().unwrap();
+        graceful.await.unwrap();
+        waiting.unwrap();
+        assert_eq!(
+            stopped.ok().map(Result::unwrap),
+            Some(1),
+            "expected emergency stop before registration"
+        );
+        let gate = &child.shared.gate;
+        assert!(
+            gate.kill_requested
+                .load(std::sync::atomic::Ordering::Relaxed),
+            "expected late child to request a kill"
+        );
     }
 
     #[expect(unsafe_code, reason = "read signal dispositions with sigaction")]
