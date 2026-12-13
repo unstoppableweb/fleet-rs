@@ -1417,6 +1417,13 @@ async fn person_only_methods_refuse_agents_and_unverified_callers_but_not_the_pe
                 "{method}: {}",
                 refused.message
             );
+            if method == "discard_staged_uploads" {
+                assert!(
+                    refused.message.contains("removes unsent staged uploads"),
+                    "{method}: {}",
+                    refused.message
+                );
+            }
         }
         assert!(
             enforce(

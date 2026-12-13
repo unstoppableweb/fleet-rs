@@ -677,23 +677,33 @@ impl Attachments {
                     Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
                     dir => dir?,
                 };
-                dir.fd.try_lock_shared()?;
                 let staged = dir.path.join(STAGED);
-                let mut used = false;
+                let mut uploads = Vec::new();
                 for file in files {
                     match file.path.canonicalize() {
-                        Ok(path) => used |= path.parent() == Some(staged.as_path()),
+                        Ok(path) if path.parent() == Some(staged.as_path()) => {
+                            uploads.push((file.path, Some(path)));
+                        }
                         Err(_)
                             if file.path.starts_with(&staged)
                                 || SourceLocation::resolve(&file.path)
                                     .is_ok_and(|source| source.path().starts_with(&staged)) =>
                         {
-                            return Err(io::ErrorKind::InvalidInput.into());
+                            uploads.push((file.path, None));
                         }
-                        Err(_) => {}
+                        _ => {}
                     }
                 }
-                return Ok(used.then_some(dir.fd));
+                if uploads.is_empty() {
+                    return Ok(None);
+                }
+                dir.fd.try_lock_shared()?;
+                if uploads.into_iter().any(|(path, resolved)| {
+                    resolved.is_none() || path.canonicalize().ok() != resolved
+                }) {
+                    return Err(io::ErrorKind::InvalidInput.into());
+                }
+                return Ok(Some(dir.fd));
             }
             let folder = match store
                 .cleanup_root()
