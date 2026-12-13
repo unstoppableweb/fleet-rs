@@ -885,6 +885,7 @@ mod route_contract {
                         models: vec![ModelInfo::new("native-only", "Native")],
                         effort_levels: Vec::new(),
                         routed_catalogs: Some(RoutedCatalogs {
+                            shared_models: false,
                             default_endpoint,
                             routes: vec![RoutedCatalog {
                                 select_options: Vec::new(),

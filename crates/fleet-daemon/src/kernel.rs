@@ -485,12 +485,13 @@ fn bound_harness_selects(harnesses: &mut [HarnessInfo]) {
             .any(|agent| agent.routed_catalogs.is_some()))
         && oversized(harnesses)
     {
-        for catalog in harnesses
-            .iter_mut()
-            .flat_map(|h| &mut h.agents)
-            .filter_map(|agent| agent.routed_catalogs.as_mut())
-        {
-            catalog.routes.clear();
+        for agent in harnesses.iter_mut().flat_map(|h| &mut h.agents) {
+            if let Some(catalog) = &mut agent.routed_catalogs {
+                catalog.routes.clear();
+                if catalog.default_endpoint.is_none() {
+                    agent.routed_catalogs = None;
+                }
+            }
         }
         if remaining != SELECT_BUDGET && oversized(harnesses) {
             harness_select_lists(harnesses).for_each(Vec::clear);
@@ -1186,6 +1187,7 @@ impl Kernel {
                                 });
                             }
                             Some(RoutedCatalogs {
+                                shared_models: driver.shares_route_models(&agent.id),
                                 default_endpoint,
                                 routes,
                             })
@@ -2864,6 +2866,7 @@ mod harness_catalog_tests {
                 effort_levels: vec![],
                 select_options: vec![],
                 routed_catalogs: Some(RoutedCatalogs {
+                    shared_models: false,
                     default_endpoint: None,
                     routes: (0..8)
                         .map(|_| RoutedCatalog {
@@ -2881,8 +2884,16 @@ mod harness_catalog_tests {
             effort_levels: vec![],
         }];
 
+        let routes = harnesses[0].agents[0].routed_catalogs.take();
+        let native = Response::ok(u64::MAX, ResponseBody::Harnesses(harnesses.clone()));
+        let size = serde_json::to_vec(&native).map_or(0, |bytes| bytes.len());
+        harnesses[0].agents[0].routed_catalogs = routes;
+        harnesses[0].agents[0].models[0]
+            .description
+            .push_str(&"x".repeat(MAX_FRAME_LEN - size - 2));
         bound_harness_selects(&mut harnesses);
-        assert_eq!(harnesses[0].agents[0].models, models);
+        assert_eq!(harnesses[0].agents[0].models[0].id, "shared");
+        assert!(harnesses[0].agents[0].routed_catalogs.is_none());
         let response = Response::ok(u64::MAX, ResponseBody::Harnesses(harnesses));
         for codec in [Codec::Json, Codec::MessagePack] {
             assert!(

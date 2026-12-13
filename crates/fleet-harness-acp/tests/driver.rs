@@ -4037,6 +4037,8 @@ async fn select_catalog_does_not_fall_back_to_native() {
         api: EndpointApi::Gemini,
         ..endpoint("http://127.0.0.1:9/synthetic")
     });
+    let catalog_token = tokio_util::sync::CancellationToken::new();
+    request.endpoint_catalog = Some(catalog_token.clone());
     request
         .env
         .push(("MOCK_SELECT_VALUE".into(), Some("route-only".into())));
@@ -4047,6 +4049,10 @@ async fn select_catalog_does_not_fall_back_to_native() {
     assert_eq!(catalog[0].values[0].id, "route-only");
     assert_eq!(catalog[0].default_value, None);
     assert_eq!(selects(None)[0].values[0].id, "native-only");
+    catalog_token.cancel();
+    assert_eq!(selects(Some(route)).as_slice(), &[]);
+    let caps = driver.capabilities_for_route(Some("mock"), Some(route));
+    assert!(caps.reasoning_effort);
     driver.shutdown().await;
 }
 

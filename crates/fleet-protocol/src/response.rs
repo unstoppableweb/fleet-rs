@@ -1408,6 +1408,9 @@ pub struct HarnessAgentInfo {
 /// Endpoint-specific model and effort catalogs for one harness agent.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RoutedCatalogs {
+    /// Whether an unlearned endpoint uses the shared model and effort lists.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shared_models: bool,
     /// What new sessions use if no endpoint is named.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_endpoint: Option<EndpointId>,

@@ -662,6 +662,11 @@ pub trait HarnessDriver: Send + Sync + 'static {
         None
     }
 
+    /// Whether an unlearned endpoint uses the native model and effort lists.
+    fn shares_route_models(&self, _agent: &str) -> bool {
+        false
+    }
+
     /// Account model facts used to admit a speed selection. Unlike picker
     /// reads, a driver may wait for an expired catalog to refresh (bounded).
     async fn models_for_speed(&self, agent: Option<&str>) -> Vec<ModelInfo> {

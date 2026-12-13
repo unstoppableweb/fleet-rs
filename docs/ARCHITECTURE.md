@@ -3380,7 +3380,8 @@ that harness is gone or at its usage limit and costs no model call.
   capabilities or offers learned at open; Codex's model list refreshed in the
   background. Drivers report the last two through the harness SPI,
   `HarnessDriver::on_list_changed`, only when the answer really differs; the
-  harness crates know nothing of the daemon), `limits` (`set_limits`, when a
+  harness crates know nothing of the daemon. Endpoint profile changes also
+  invalidate learned routed offers and emit a harnesses event), `limits` (`set_limits`, when a
   stored value was set or forgotten; §9 "Limits"), `mcp_servers` (managed MCP
   catalog changes; §10a), `on_restart` (`set_on_restart`, when the stored
   choice of what a start does with interrupted sessions changed), `canopy`

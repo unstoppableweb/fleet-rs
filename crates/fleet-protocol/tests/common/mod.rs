@@ -1539,6 +1539,7 @@ pub(crate) fn all_responses() -> Vec<ResponseBody> {
                     models: Vec::new(),
                     effort_levels: Vec::new(),
                     routed_catalogs: Some(fleet_protocol::response::RoutedCatalogs {
+                        shared_models: false,
                         default_endpoint: Some(gemini_endpoint_id()),
                         routes: vec![fleet_protocol::response::RoutedCatalog {
                             select_options: Vec::new(),

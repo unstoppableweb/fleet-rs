@@ -238,14 +238,12 @@ impl AcpDriver {
         if catalog.is_cancelled() {
             return false;
         }
-        offers.retain(|_, offers| !offers.catalog.is_cancelled());
+        offers.retain(|_, offers| {
+            !offers.catalog.is_cancelled() || !offers.models.is_empty() || offers.effort
+        });
         let mut changed = false;
         if !models.is_empty() || effort {
-            let routed = key.1.is_some();
             let current = offers.entry(key).or_default();
-            if routed {
-                current.catalog = catalog.clone();
-            }
             if !models.is_empty() && (defaults_known || current.models.is_empty()) {
                 changed = current.models != models || current.effort != effort;
                 current.models = models;
@@ -260,6 +258,9 @@ impl AcpDriver {
             && (!selects.is_empty() || offers.contains_key(&key))
         {
             let current = offers.entry(key).or_default();
+            if current.catalog.is_cancelled() {
+                current.selects.clear();
+            }
             current.catalog = catalog;
             if !defaults_known {
                 for option in &mut selects {
@@ -717,7 +718,7 @@ impl HarnessDriver for AcpDriver {
             .offers
             .lock()
             .get(&offer_key(config, endpoint))
-            .is_some_and(|offers| !offers.catalog.is_cancelled() && offers.effort);
+            .is_some_and(|offers| offers.effort);
         caps
     }
 
@@ -736,7 +737,6 @@ impl HarnessDriver for AcpDriver {
         self.offers
             .lock()
             .get(&offer_key(config, endpoint))
-            .filter(|offers| !offers.catalog.is_cancelled())
             .map(|offers| offers.models.clone())
             .unwrap_or_default()
     }
@@ -763,12 +763,22 @@ impl HarnessDriver for AcpDriver {
             .offers
             .lock()
             .iter()
-            .filter(|((id, _), offers)| id == agent && !offers.catalog.is_cancelled())
+            .filter(|((id, _), offers)| {
+                id == agent
+                    && (!offers.catalog.is_cancelled()
+                        || !offers.models.is_empty()
+                        || offers.effort)
+            })
             .filter_map(|((_, endpoint), _)| *endpoint)
             .collect();
         routes.sort_unstable();
         (config.env_from_endpoint == Some(EndpointEnvMapping::Gemini) || !routes.is_empty())
             .then_some(routes)
+    }
+
+    fn shares_route_models(&self, agent: &str) -> bool {
+        self.resolve(Some(agent))
+            .is_ok_and(|config| config.env_from_endpoint != Some(EndpointEnvMapping::Gemini))
     }
 
     /// `session/load` restores the conversation under the agent's saved
