@@ -46,7 +46,7 @@ pub enum ReaperKind {
     #[default]
     Auto,
     /// Always the portable path (`SIGCHLD`-driven on macOS). Named for the
-    /// `tokio::process` path it replaced, which behaved the same way.
+    /// `tokio::process` path it replaced (ignored on Windows).
     Tokio,
 }
 
@@ -65,8 +65,6 @@ impl ReaperKind {
 /// A freshly spawned leader and its pipes.
 pub(crate) struct Spawned {
     pub(crate) pid: u32,
-    #[cfg(windows)]
-    pub(crate) start_time: crate::identity::StartTime,
     /// The only way to signal the child (see [`Gate`]).
     pub(crate) gate: Arc<Gate>,
     pub(crate) leader: Leader,

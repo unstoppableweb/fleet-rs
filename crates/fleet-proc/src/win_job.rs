@@ -4,14 +4,9 @@
 //! `.cmd`/`.bat` batch scripts), spawned suspended via [`std::process::Command`]
 //! with `CREATE_NO_WINDOW` and `CREATE_NEW_PROCESS_GROUP` (synchronizing handle
 //! inheritance on Rust's standard process-creation lock), assigned to an
-//! optional outer Job Object and a per-child Job Object with
+//! optional outer Job Object and an anonymous non-inheritable Job Object with
 //! `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, and only then resumed. Any failure
 //! before resume terminates the suspended process fail-closed.
-//!
-//! When an [`OrphanRegistry`](crate::OrphanRegistry) is configured, the Job
-//! Object is named `Local\fleetd-job-<scope16>-<pid>-<start_time>` so a
-//! restarted daemon can inspect surviving descendants via `OpenJobObjectW`
-//! (`ERROR_FILE_NOT_FOUND` proves the job and all its members are gone).
 //!
 //! Exit notification uses `RegisterWaitForSingleObject` (`WT_EXECUTEONLYONCE`),
 //! which reports exit without polling, and unregisters waits on a dedicated OS
@@ -30,29 +25,25 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock, mpsc};
+use std::sync::{Arc, mpsc};
 
-use sha2::{Digest, Sha256};
+use parking_lot::Mutex;
 use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
 use tokio::sync::Notify;
-use windows_sys::Win32::Foundation::{
-    ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, FILETIME, GetLastError, HANDLE,
-    INVALID_HANDLE_VALUE,
-};
+use windows_sys::Win32::Foundation::{FILETIME, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
 };
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-    JOBOBJECT_BASIC_PROCESS_ID_LIST, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-    JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation, OpenJobObjectW,
-    QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+    SetInformationJobObject, TerminateJobObject,
 };
 use windows_sys::Win32::System::Threading::{
     CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_SUSPENDED, GetExitCodeProcess,
-    GetProcessTimes, INFINITE, OpenThread, RegisterWaitForSingleObject, ResumeThread,
-    THREAD_SUSPEND_RESUME, TerminateProcess, UnregisterWaitEx, WT_EXECUTEINWAITTHREAD,
-    WT_EXECUTEONLYONCE,
+    GetProcessIdOfThread, GetProcessTimes, INFINITE, OpenThread, RegisterWaitForSingleObject,
+    ResumeThread, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SUSPEND_RESUME, TerminateProcess,
+    UnregisterWaitEx, WT_EXECUTEINWAITTHREAD, WT_EXECUTEONLYONCE,
 };
 
 use crate::gate::Gate;
@@ -60,44 +51,19 @@ use crate::identity::StartTime;
 use crate::reaper::{Leader, Spawned};
 use crate::spec::{EnvBase, EnvOp, EnvPolicy, SpawnSpec, StdioMode};
 
-/// Win32 `JOB_OBJECT_QUERY` access right from `winnt.h`.
-const JOB_OBJECT_QUERY: u32 = 0x0004;
-
 /// Owned handle to a Windows Job Object.
 #[derive(Debug)]
 pub(crate) struct JobHandle(OwnedHandle);
 
 impl JobHandle {
-    /// Creates a new Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
-    ///
-    /// When `name` is `Some`, fails closed with [`io::ErrorKind::AlreadyExists`]
-    /// if a job with that name already exists.
-    pub(crate) fn create(name: Option<&str>) -> io::Result<Self> {
-        let wide_name = name.map(encode_wide_nul_str).transpose()?;
-        let name_ptr = wide_name.as_ref().map_or(ptr::null(), Vec::as_ptr);
-
-        // Passing a null security descriptor uses the calling token's default
-        // DACL, and the `Local\` object prefix isolates named jobs to the
-        // current user's logon session.
-        // SAFETY: `name_ptr` is either null or a valid NUL-terminated UTF-16
-        // string for the duration of the call; default security attributes are
-        // requested via a null pointer.
-        let raw = unsafe { CreateJobObjectW(ptr::null(), name_ptr) };
+    pub(crate) fn create() -> io::Result<Self> {
+        // SAFETY: Null attributes/name create an anonymous, non-inheritable job.
+        let raw = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
         if raw.is_null() {
             return Err(io::Error::last_os_error());
         }
-        // Read `GetLastError` immediately before any other call can overwrite it.
-        // SAFETY: `GetLastError` reads thread-local Win32 error state.
-        let last_err = unsafe { GetLastError() };
         // SAFETY: `CreateJobObjectW` returned a fresh non-null owned job handle.
         let handle = unsafe { OwnedHandle::from_raw_handle(raw.cast()) };
-
-        if name.is_some() && last_err == ERROR_ALREADY_EXISTS {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "named job object already exists",
-            ));
-        }
 
         let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
@@ -159,64 +125,12 @@ fn assign_handle_to_job(job: BorrowedHandle<'_>, process: BorrowedHandle<'_>) ->
     Ok(())
 }
 
-/// Deterministic 16-hex-char scope hash derived from an orphan registry path,
-/// used to namespace per-child Job Object names across daemon restarts.
-pub(crate) fn job_scope_hex(path: &Path) -> String {
-    let normalized = normalize_scope_path(path);
-    let digest = Sha256::digest(normalized.as_bytes());
-    let mut prefix = [0u8; 8];
-    prefix.copy_from_slice(&digest[..8]);
-    format!("{:016x}", u64::from_be_bytes(prefix))
-}
-
-fn normalize_scope_path(path: &Path) -> String {
-    let canonical = match (path.parent(), path.file_name()) {
-        (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => {
-            std::fs::canonicalize(parent).map_or_else(|_| path.to_path_buf(), |p| p.join(name))
-        }
-        _ => std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()),
-    };
-    let text = canonical.to_string_lossy();
-    let stripped = text.strip_prefix(r"\\?\UNC\").map_or_else(
-        || text.strip_prefix(r"\\?\").unwrap_or(&text).to_owned(),
-        |rest| format!(r"\\{rest}"),
-    );
-    stripped.to_ascii_lowercase()
-}
-
-/// Canonical named Job Object path for one supervised child.
-pub(crate) fn job_object_name(scope_hex: &str, pgid: u32, start_time: StartTime) -> String {
-    format!(r"Local\fleetd-job-{scope_hex}-{pgid}-{start_time}")
-}
-
-/// Queries live process ids in the named Job Object for `(scope_hex, pgid, start_time)`.
-///
-/// - `Some(vec![])` when `OpenJobObjectW` returns `ERROR_FILE_NOT_FOUND` (the
-///   job and every member process are provably gone).
-/// - `Some(pids)` when the job exists and its complete process list was read.
-/// - `None` when `start_time` is missing or the job could not be queried
-///   completely (fail-closed).
-pub(crate) fn query_named_job_members(
-    scope_hex: &str,
-    pgid: u32,
-    start_time: Option<StartTime>,
-) -> Option<Vec<u32>> {
-    let start_time = start_time?;
-    let name = job_object_name(scope_hex, pgid, start_time);
-    let wide = encode_wide_nul_str(&name).ok()?;
-    // SAFETY: `wide` is a valid NUL-terminated UTF-16 string for this call.
-    let raw = unsafe { OpenJobObjectW(JOB_OBJECT_QUERY, 0, wide.as_ptr()) };
-    if raw.is_null() {
-        // SAFETY: Reads thread-local Win32 error set by `OpenJobObjectW`.
-        let err = unsafe { GetLastError() };
-        return (err == ERROR_FILE_NOT_FOUND).then(Vec::new);
-    }
-    // SAFETY: `OpenJobObjectW` returned a fresh non-null owned job handle.
-    let handle = unsafe { OwnedHandle::from_raw_handle(raw.cast()) };
-    query_job_process_ids(handle.as_raw_handle().cast())
-}
-
+#[cfg(test)]
 fn query_job_process_ids(job: HANDLE) -> Option<Vec<u32>> {
+    use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, GetLastError};
+    use windows_sys::Win32::System::JobObjects::{
+        JOBOBJECT_BASIC_PROCESS_ID_LIST, JobObjectBasicProcessIdList, QueryInformationJobObject,
+    };
     const MAX_CAP: usize = 65_536;
     let header_bytes = offset_of!(JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList);
     let mut cap: usize = 64;
@@ -324,7 +238,6 @@ pub(crate) fn process_creation_time(process: BorrowedHandle<'_>) -> io::Result<S
 /// wrapped for Tokio or registered with the wait thread pool.
 pub(crate) struct WindowsRawChild {
     pid: u32,
-    start_time: StartTime,
     process: OwnedHandle,
     job: Arc<JobHandle>,
     stdin: Option<std::process::ChildStdin>,
@@ -333,7 +246,7 @@ pub(crate) struct WindowsRawChild {
 }
 
 /// Spawns `spec` suspended via [`std::process::Command`], assigns it to any
-/// `outer_job` and a per-child Job Object, captures its creation time, and
+/// `outer_job` and an anonymous per-child Job Object, and
 /// resumes its primary thread.
 ///
 /// Using [`std::process::Command`] synchronizes child stdio handle inheritance
@@ -345,7 +258,6 @@ pub(crate) fn start(
     spec: &SpawnSpec,
     removals: Option<&BTreeSet<String>>,
     protected_env: &[&str],
-    job_scope: Option<&str>,
     outer_job: Option<BorrowedHandle<'_>>,
 ) -> io::Result<WindowsRawChild> {
     let resolved_env = resolve_env(&spec.env, removals, protected_env)?;
@@ -404,12 +316,10 @@ pub(crate) fn start(
         process: Some(raw_process),
     };
 
-    let start_time = process_creation_time(suspended.process_handle()?)?;
     if let Some(outer) = outer_job {
         assign_handle_to_job(outer, suspended.process_handle()?)?;
     }
-    let job_name = job_scope.map(|scope| job_object_name(scope, pid, start_time));
-    let job = Arc::new(JobHandle::create(job_name.as_deref())?);
+    let job = Arc::new(JobHandle::create()?);
     job.assign_process(suspended.process_handle()?)?;
 
     resume_suspended_process(pid)?;
@@ -417,7 +327,6 @@ pub(crate) fn start(
 
     Ok(WindowsRawChild {
         pid,
-        start_time,
         process,
         job,
         stdin: parent_stdin,
@@ -452,14 +361,19 @@ fn resume_suspended_process(pid: u32) -> io::Result<()> {
     while ok != 0 {
         if usize::try_from(entry.dwSize).unwrap_or(0) >= min_size && entry.th32OwnerProcessID == pid
         {
-            // SAFETY: `OpenThread` takes integer access rights and thread id
-            // and returns null or a fresh owned thread handle.
-            let raw_thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID) };
-            if raw_thread.is_null() {
-                return Err(io::Error::last_os_error());
-            }
-            // SAFETY: `raw_thread` is a valid non-null owned thread handle.
-            let thread = unsafe { OwnedHandle::from_raw_handle(raw_thread.cast()) };
+            let flags = THREAD_SUSPEND_RESUME | THREAD_QUERY_LIMITED_INFORMATION;
+            // SAFETY: `OpenThread` returns null or owned handle; `GetProcessIdOfThread` queries it.
+            let Some(thread) = (unsafe {
+                let r = OpenThread(flags, 0, entry.th32ThreadID);
+                (!r.is_null())
+                    .then(|| OwnedHandle::from_raw_handle(r.cast()))
+                    .filter(|t| GetProcessIdOfThread(t.as_raw_handle().cast()) == pid)
+            }) else {
+                entry.dwSize = struct_size;
+                // SAFETY: `snap` and `entry` remain valid for the iteration.
+                ok = unsafe { Thread32Next(snap.as_raw_handle().cast(), &raw mut entry) };
+                continue;
+            };
             // SAFETY: `thread` is a valid thread handle with `THREAD_SUSPEND_RESUME`.
             let prev = unsafe { ResumeThread(thread.as_raw_handle().cast()) };
             if prev == u32::MAX {
@@ -487,7 +401,6 @@ fn resume_suspended_process(pid: u32) -> io::Result<()> {
 pub(crate) fn register(raw: WindowsRawChild) -> io::Result<Spawned> {
     let WindowsRawChild {
         pid,
-        start_time,
         process,
         job,
         stdin,
@@ -522,7 +435,6 @@ pub(crate) fn register(raw: WindowsRawChild) -> io::Result<Spawned> {
 
     Ok(Spawned {
         pid,
-        start_time,
         gate,
         leader: Leader::Windows(leader),
         stdin,
@@ -606,8 +518,8 @@ unsafe impl Sync for WaitHandle {}
 /// completes even when `Drop` runs on the dedicated cleanup thread.
 struct ProcessWait {
     wait_handle: WaitHandle,
-    _signal: Arc<ExitSignal>,
-    _process: Arc<OwnedHandle>,
+    signal: Arc<ExitSignal>,
+    process: Arc<OwnedHandle>,
 }
 
 impl ProcessWait {
@@ -632,9 +544,16 @@ impl ProcessWait {
         }
         Ok(Self {
             wait_handle: WaitHandle(wait_handle),
-            _signal: signal,
-            _process: process,
+            signal,
+            process,
         })
+    }
+}
+
+fn retain_on_unregister_error<S, P>(ok: bool, signal: &Arc<S>, process: &Arc<P>) {
+    if !ok {
+        tracing::warn!(error = %io::Error::last_os_error(), "UnregisterWaitEx failed");
+        std::mem::forget((Arc::clone(signal), Arc::clone(process)));
     }
 }
 
@@ -646,8 +565,9 @@ impl Drop for ProcessWait {
             // until any in-flight `on_process_exit` callback returns; the
             // callback only sets an atomic and notifies waiters, so it cannot
             // deadlock.
-            let _ = unsafe { UnregisterWaitEx(self.wait_handle.0, INVALID_HANDLE_VALUE) };
+            let ok = unsafe { UnregisterWaitEx(self.wait_handle.0, INVALID_HANDLE_VALUE) };
             self.wait_handle.0 = ptr::null_mut();
+            retain_on_unregister_error(ok != 0, &self.signal, &self.process);
         }
     }
 }
@@ -665,30 +585,33 @@ struct WaitCleanupReq {
 /// `Drop` must never block a Tokio async worker thread, and queue depth is
 /// naturally bounded 1:1 by the number of exited children whose wait
 /// unregistration is in flight.
-fn wait_cleanup_sender() -> Option<&'static mpsc::Sender<WaitCleanupReq>> {
-    static SENDER: OnceLock<Option<mpsc::Sender<WaitCleanupReq>>> = OnceLock::new();
-    SENDER
-        .get_or_init(|| {
-            let (tx, rx) = mpsc::channel::<WaitCleanupReq>();
-            let spawned = std::thread::Builder::new()
-                .name("fleet-proc-wait-cleanup".to_owned())
-                .spawn(move || {
-                    while let Ok(req) = rx.recv() {
-                        drop(req.wait);
-                        if let Some(done) = req.done {
-                            let _ = done.send(());
-                        }
-                    }
-                });
-            match spawned {
-                Ok(_) => Some(tx),
-                Err(error) => {
-                    tracing::warn!(%error, "failed to start Windows wait cleanup thread");
-                    None
+fn wait_cleanup_sender() -> Option<mpsc::Sender<WaitCleanupReq>> {
+    static SENDER: Mutex<Option<mpsc::Sender<WaitCleanupReq>>> = Mutex::new(None);
+    get_or_spawn_cleanup(&SENDER, || {
+        let (tx, rx) = mpsc::channel::<WaitCleanupReq>();
+        std::thread::Builder::new()
+            .name("fleet-proc-wait-cleanup".into())
+            .spawn(move || {
+                for req in rx {
+                    drop(req.wait);
+                    let _ = req.done.map(|d| d.send(()));
                 }
-            }
-        })
-        .as_ref()
+            })
+            .map(|_| tx)
+    })
+}
+
+fn get_or_spawn_cleanup<T: Clone>(
+    slot: &Mutex<Option<T>>,
+    spawn: impl FnOnce() -> io::Result<T>,
+) -> Option<T> {
+    let mut g = slot.lock();
+    if g.is_none() {
+        *g = spawn()
+            .inspect_err(|e| tracing::warn!(error = %e, "cleanup thread failed"))
+            .ok();
+    }
+    g.clone()
 }
 
 /// Win32 thread-pool wait callback for child process exit.
@@ -815,25 +738,6 @@ impl Drop for WindowsLeader {
             }
         }
     }
-}
-
-fn encode_wide_nul_str(s: &str) -> io::Result<Vec<u16>> {
-    encode_wide_nul_os(OsStr::new(s))
-}
-
-fn encode_wide_nul_os(s: &OsStr) -> io::Result<Vec<u16>> {
-    let mut out = Vec::with_capacity(s.len() + 1);
-    for unit in s.encode_wide() {
-        if unit == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "string contains embedded NUL",
-            ));
-        }
-        out.push(unit);
-    }
-    out.push(0);
-    Ok(out)
 }
 
 /// Case-insensitive Windows environment key for deduplication.
@@ -1022,7 +926,7 @@ fn resolve_program(
         } else {
             path.to_path_buf()
         };
-        if let Some(found) = find_native_executable_at(&base) {
+        if let Some(found) = find_native_executable_at(&base, true) {
             return finalize_resolved_program(&found);
         }
         if has_batch_executable_at(&base) {
@@ -1045,8 +949,11 @@ fn resolve_program(
         if dir.as_os_str().is_empty() {
             continue;
         }
-        let candidate = dir.join(program);
-        if let Some(found) = find_native_executable_at(&candidate) {
+        let rel = dir.is_relative() && !dir.has_root() && !dir.to_string_lossy().contains(':');
+        let candidate = cwd
+            .filter(|_| rel)
+            .map_or_else(|| dir.join(program), |c| c.join(&dir).join(program));
+        if let Some(found) = find_native_executable_at(&candidate, false) {
             return finalize_resolved_program(&found);
         }
         if has_batch_executable_at(&candidate) {
@@ -1069,7 +976,7 @@ fn finalize_resolved_program(found: &Path) -> io::Result<PathBuf> {
     std::path::absolute(found)
 }
 
-fn find_native_executable_at(candidate: &Path) -> Option<PathBuf> {
+fn find_native_executable_at(candidate: &Path, allow_extensionless: bool) -> Option<PathBuf> {
     if candidate.extension().is_some() {
         if !is_batch_path(candidate) && candidate.is_file() {
             return Some(candidate.to_path_buf());
@@ -1088,7 +995,8 @@ fn find_native_executable_at(candidate: &Path) -> Option<PathBuf> {
             return Some(with_ext);
         }
     }
-    (!is_batch_path(candidate) && candidate.is_file()).then(|| candidate.to_path_buf())
+    (allow_extensionless && !is_batch_path(candidate) && candidate.is_file())
+        .then(|| candidate.to_path_buf())
 }
 
 fn has_batch_executable_at(candidate: &Path) -> bool {
@@ -1228,37 +1136,40 @@ mod tests {
             .expect_err("explicit bare .cmd must fail");
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
 
-        // When PATH has both dir1\shim.cmd and dir2\shim.exe, native .exe wins.
+        // Extensionless POSIX shim in dir1 must not shadow dir2\shim.exe or hide .cmd.
+        std::fs::write(dir1.path().join("shim"), "#!/bin/sh\n").unwrap();
+        let err = resolve_program(OsStr::new("shim"), None, Some(&path_only_batch)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         let path_both = std::env::join_paths([dir1.path(), dir2.path()]).unwrap();
         let found = resolve_program(OsStr::new("shim"), None, Some(&path_both))
             .expect("native .exe on PATH should win over .cmd");
         assert_eq!(found, std::path::absolute(&exe_path).unwrap());
-    }
 
-    #[test]
-    fn job_scope_hex_normalizes_verbatim_prefix_and_case() {
-        let dir = tempfile::tempdir().unwrap();
-        let lower = dir.path().join("children.json");
-        let verbatim = Path::new(&format!(r"\\?\{}", lower.display())).to_path_buf();
-        let upper = Path::new(&lower.to_string_lossy().to_ascii_uppercase()).to_path_buf();
-        let a = job_scope_hex(&lower);
-        let b = job_scope_hex(&verbatim);
-        let c = job_scope_hex(&upper);
-        assert_eq!(a.len(), 16);
-        assert_eq!(a, b);
-        assert_eq!(a, c);
-    }
-
-    #[test]
-    fn duplicate_named_job_fails_closed() {
-        let name = format!(
-            r"Local\fleetd-job-test-dup-{}-{}",
-            std::process::id(),
-            crate::identity::process_start_time(std::process::id()).unwrap_or(0)
+        // Relative PATH resolves against `spec.cwd`, not fleetd's CWD.
+        let rel = dir2.path().join("rel_bin");
+        std::fs::create_dir(&rel).unwrap();
+        let rel_exe = rel.join("tool.exe");
+        std::fs::write(&rel_exe, b"not-executed").unwrap();
+        let (t, p) = (OsStr::new("tool"), Some(OsStr::new("rel_bin")));
+        assert_eq!(
+            resolve_program(t, Some(dir2.path()), p).unwrap(),
+            std::path::absolute(&rel_exe).unwrap()
         );
-        let first = JobHandle::create(Some(&name)).expect("create first named job");
-        let err = JobHandle::create(Some(&name)).expect_err("duplicate name must fail closed");
-        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
-        drop(first);
+        assert_eq!(
+            resolve_program(t, Some(dir1.path()), p).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+    }
+
+    #[test]
+    fn wait_cleanup_retains_state_on_error_and_recovers_sender() {
+        let (sig, tag) = (Arc::new(ExitSignal::new()), Arc::new(1u8));
+        retain_on_unregister_error(false, &sig, &tag);
+        assert_eq!((Arc::strong_count(&sig), Arc::strong_count(&tag)), (2, 2));
+        let slot: Mutex<Option<u32>> = Mutex::new(None);
+        let fail = || Err(io::Error::other("x"));
+        assert_eq!(get_or_spawn_cleanup(&slot, fail), None);
+        assert_eq!(get_or_spawn_cleanup(&slot, || Ok(42)), Some(42));
+        assert_eq!(get_or_spawn_cleanup(&slot, fail), Some(42));
     }
 }

@@ -15,12 +15,12 @@
 //!   ([`Child::stderr_tail`]); a child can never block on a full pipe.
 //! - [`OrphanRegistry`] records `{pid, pgid, start_time}` of live children in
 //!   a file so a restarted daemon can [`sweep`](OrphanRegistry::sweep) groups a
-//!   crashed predecessor left behind, with pid-reuse protection. Groups whose
-//!   leader is already gone are found by enumerating their members.
+//!   crashed predecessor left behind, with pid-reuse protection. Unix
+//!   enumerates group members; Windows fails closed on crash-left records.
 //!
 //! Unix (Linux, macOS) and Windows are supported. On Windows, each child is
 //! spawned suspended via `CreateProcessW` with `CREATE_NO_WINDOW` and assigned
-//! to a per-child Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) before
+//! to an anonymous non-inheritable Job Object (`KILL_ON_JOB_CLOSE`) before
 //! resume. Fleet registers for exit notification with
 //! `RegisterWaitForSingleObject`. Other targets
 //! compile with stubs that return [`ProcError::Unsupported`] for group
@@ -33,7 +33,7 @@
 //! *all* outstanding children, which is O(children) per child exit, so
 //! macOS uses a dedicated kqueue `EVFILT_PROC | NOTE_EXIT` reaper instead
 //! (see [`ReaperKind`] and `docs/perf/scale.md` for the numbers).
-//! `FLEET_PROC_REAPER=tokio` forces tokio everywhere.
+//! `FLEET_PROC_REAPER=tokio` forces tokio on Unix (ignored on Windows).
 //!
 //! This crate is a generic leaf: it knows nothing about agents or sessions.
 //!

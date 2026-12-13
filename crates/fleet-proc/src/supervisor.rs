@@ -97,15 +97,13 @@ fn start_windows_with_retry(
     spec: &SpawnSpec,
     removals: Option<&RwLock<BTreeSet<String>>>,
     protected_env: &[&str],
-    job_scope: Option<&str>,
     outer_job: Option<std::os::windows::io::BorrowedHandle<'_>>,
     backoff: impl FnMut(Duration),
 ) -> Result<(reaper::Spawned, usize)> {
     retry_busy(
         || {
             let names = removals.map(RwLock::read);
-            let child =
-                crate::win_job::start(spec, names.as_deref(), protected_env, job_scope, outer_job)?;
+            let child = crate::win_job::start(spec, names.as_deref(), protected_env, outer_job)?;
             let generation = names.as_ref().map_or(0, |names| names.len());
             drop(names);
             Ok(crate::win_job::register(child).map(|registered| (registered, generation)))
@@ -232,7 +230,8 @@ impl Supervisor {
     }
 
     /// A supervisor with explicit configuration and an outer Windows Job
-    /// Object passed via `PROC_THREAD_ATTRIBUTE_JOB_LIST` on every spawn.
+    /// Object assigned to every spawned child while suspended
+    /// (`CREATE_SUSPENDED` + `AssignProcessToJobObject` + resume).
     #[cfg(windows)]
     #[must_use]
     pub fn with_outer_job(
@@ -360,7 +359,6 @@ impl Supervisor {
         let (
             reaper::Spawned {
                 pid,
-                start_time,
                 gate,
                 leader,
                 stdin,
@@ -370,18 +368,11 @@ impl Supervisor {
             removal_generation,
         ) = {
             use std::os::windows::io::AsHandle;
-            let job_scope = self
-                .inner
-                .config
-                .orphans
-                .as_ref()
-                .map(OrphanRegistry::job_scope);
             let outer_job = self.inner.outer_job.as_deref().map(AsHandle::as_handle);
             start_windows_with_retry(
                 &spec,
                 removals,
                 protected_env,
-                job_scope,
                 outer_job,
                 std::thread::sleep,
             )?
@@ -416,16 +407,11 @@ impl Supervisor {
         // Register before the reaper can possibly finish, so removal can
         // never precede insertion.
         self.inner.children.lock().insert(id, Arc::clone(&shared));
-        if let Some(orphans) = &self.inner.config.orphans {
-            #[cfg(windows)]
-            let record =
-                OrphanRecord::with_start_time(pid, pgid, Some(start_time), label.to_string())
-                    .with_program(spec.program.to_string_lossy());
-            #[cfg(not(windows))]
+        let orphan_token = self.inner.config.orphans.as_ref().map(|orphans| {
             let record = OrphanRecord::for_pid(pid, pgid, label.to_string())
                 .with_program(spec.program.to_string_lossy());
-            orphans.record(record);
-        }
+            orphans.record_tracked(record)
+        });
         tracing::debug!(%label, pid, "spawned child");
 
         runtime.spawn(run_child(
@@ -437,6 +423,7 @@ impl Supervisor {
                 inner: Arc::clone(&self.inner),
                 id,
                 pid,
+                orphan_token,
             },
             label,
         ));
@@ -517,13 +504,14 @@ struct Deregister {
     inner: Arc<Inner>,
     id: u64,
     pid: u32,
+    orphan_token: Option<u64>,
 }
 
 impl Drop for Deregister {
     fn drop(&mut self) {
         self.inner.children.lock().remove(&self.id);
-        if let Some(orphans) = &self.inner.config.orphans {
-            orphans.remove(self.pid);
+        if let (Some(orphans), Some(token)) = (&self.inner.config.orphans, self.orphan_token) {
+            orphans.remove_tracked(self.pid, token);
         }
     }
 }

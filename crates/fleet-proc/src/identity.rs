@@ -186,7 +186,6 @@ fn zombie_from(state: &str, threads: impl FnOnce() -> Option<u32>) -> Option<boo
 /// a process could not be read for a reason other than having exited (so it
 /// might be a member). Callers treat `None` as "unknown", never as "none".
 /// Always `None` on platforms that cannot enumerate.
-#[cfg(not(windows))]
 pub(crate) fn group_members(pgid: u32) -> Option<Vec<u32>> {
     imp::group_members(pgid)
 }
@@ -650,6 +649,10 @@ mod imp {
         Ok(unsafe { OwnedHandle::from_raw_handle(raw.cast()) })
     }
 
+    pub(super) fn group_members(_pgid: u32) -> Option<Vec<u32>> {
+        None
+    }
+
     pub(super) fn start_time(pid: u32) -> Option<u64> {
         let handle = open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION).ok()?;
         crate::win_job::process_creation_time(handle.as_handle()).ok()
@@ -748,7 +751,7 @@ mod imp {
         pub(super) child_start: u64,
     }
 
-    pub(super) fn capture_parent_map() -> Option<std::collections::HashMap<u32, SnapshotEntry>> {
+    fn snapshot_process_edges() -> Option<Vec<(u32, u32)>> {
         // SAFETY: `CreateToolhelp32Snapshot` takes integer flags and returns
         // either `INVALID_HANDLE_VALUE` or a fresh owned snapshot handle.
         let raw_snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
@@ -773,18 +776,37 @@ mod imp {
             // SAFETY: `snap` and `entry` remain valid for the iteration.
             ok = unsafe { Process32NextW(snap.as_raw_handle().cast(), &raw mut entry) };
         }
-        drop(snap);
+        Some(raw_edges)
+    }
 
+    pub(super) fn build_parent_map<H>(
+        mut snap: impl FnMut() -> Option<Vec<(u32, u32)>>,
+        mut pin: impl FnMut(u32) -> Option<(H, u64)>,
+        mut start: impl FnMut(u32) -> Option<u64>,
+    ) -> Option<std::collections::HashMap<u32, SnapshotEntry>> {
+        let pinned: std::collections::HashMap<_, _> = snap()?
+            .into_iter()
+            .filter_map(|(p, _)| Some((p, pin(p)?)))
+            .collect();
+        let raw_edges = snap()?;
         let mut entries = std::collections::HashMap::with_capacity(raw_edges.len());
         for (pid, ppid) in raw_edges {
-            // Fail closed: omit any process whose creation time cannot be
-            // captured at snapshot time so lookups never validate against a
-            // post-capture incarnation.
-            if let Some(child_start) = start_time(pid) {
+            if let Some(&(_, child_start)) = pinned.get(&pid)
+                && start(pid) == Some(child_start)
+            {
                 entries.insert(pid, SnapshotEntry { ppid, child_start });
             }
         }
         Some(entries)
+    }
+
+    pub(super) fn capture_parent_map() -> Option<std::collections::HashMap<u32, SnapshotEntry>> {
+        let pin = |p| {
+            let h = open_process(p, PROCESS_QUERY_LIMITED_INFORMATION).ok()?;
+            let t = crate::win_job::process_creation_time(h.as_handle()).ok()?;
+            Some((h, t))
+        };
+        build_parent_map(snapshot_process_edges, pin, start_time)
     }
 
     pub(super) fn verify_parent(
@@ -1239,5 +1261,23 @@ mod tests {
 
         drop(child.stdin.take());
         child.wait().expect("wait child");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn process_snapshot_rejects_capture_window_pid_reuse() {
+        let mut n = 0usize;
+        let s1 = || {
+            n += 1;
+            Some(vec![(100, 1), (500, if n == 1 { 100 } else { 999 })])
+        };
+        let t30 = |p| Some(if p == 500 { 30 } else { 10 });
+        let map = imp::build_parent_map(s1, |p| Some(((), t30(p)?)), t30).expect("map");
+        let got = map.get(&500).map(|e| (e.ppid, e.child_start));
+        assert_eq!(got, Some((999, 30)));
+        let s2 = || Some(vec![(100, 1), (500, 100)]);
+        let t20 = |p| Some(((), if p == 500 { 20 } else { 10 }));
+        let map2 = imp::build_parent_map(s2, t20, t30).expect("map2");
+        assert!(!map2.contains_key(&500));
     }
 }
