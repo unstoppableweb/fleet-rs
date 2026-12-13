@@ -11,7 +11,7 @@ use fleet_core::acp_lifecycle::{BINDING_CONFLICT, Namespace, NativeKey, NativeSt
 use fleet_core::capabilities::{ModelInfo, UsageReporting};
 use fleet_core::endpoint::EndpointApi;
 use fleet_core::model::{HarnessKind, PermissionMode};
-use fleet_core::{Capabilities, EndpointId, OperationId, Timestamp};
+use fleet_core::{Capabilities, EndpointId, OperationId, SessionId, Timestamp};
 use fleet_harness::acp::{AcpFailure, ForkDiscard};
 use fleet_harness::agent_build::{retired_path_edit, valid_path_entry};
 use fleet_harness::endpoint::{GatewayEnvNames, ResolvedAuth, ResolvedEndpoint};
@@ -20,6 +20,7 @@ use fleet_harness::{
 };
 use fleet_proc::{ShutdownLadder, Supervisor};
 use parking_lot::Mutex;
+use tokio::time::Instant;
 
 use crate::agents::{AcpAgentConfig, EndpointEnvMapping};
 use crate::connection::AgentCaps;
@@ -861,7 +862,7 @@ impl HarnessDriver for AcpDriver {
             }
             let slot = self
                 .pool
-                .acquire_checked(
+                .acquire_with_open_id(
                     Placement {
                         agent,
                         routed: spec.endpoint.is_some(),
@@ -876,12 +877,16 @@ impl HarnessDriver for AcpDriver {
                         .then_some(&sink),
                     },
                     spec.launch_check().as_ref(),
+                    Some(spec.session),
                 )
                 .await?;
             let conn = slot.connection();
-            tokio::time::timeout_at(open_deadline, conn.wait_ready())
+            let started = Instant::now();
+            let ready = tokio::time::timeout_at(open_deadline, conn.wait_ready())
                 .await
-                .map_err(|_| HarnessError::Timeout("initialize ACP connection"))??;
+                .unwrap_or(Err(HarnessError::Timeout("initialize ACP connection")));
+            log_open_step("initialize", spec.session, started, &ready);
+            ready?;
             if let Some((_, committed)) = &spec.open_authority {
                 committed.store(true, std::sync::atomic::Ordering::Relaxed);
             }
@@ -893,14 +898,14 @@ impl HarnessDriver for AcpDriver {
                 break (slot, None, Some(work));
             }
             let connection = Arc::clone(conn);
-            match conn
-                .router
-                .begin_new(
-                    open_deadline,
-                    Some(Arc::new(move || connection.retire_provisional())),
-                )
-                .await
-            {
+            let retire: Arc<dyn Fn() + Send + Sync> =
+                Arc::new(move || connection.retire_provisional());
+            let result = if fork.is_some() {
+                conn.router.begin_fork(open_deadline, Some(retire)).await
+            } else {
+                conn.router.begin_new(open_deadline, Some(retire)).await
+            };
+            match result {
                 Ok(ingress) => break (slot, Some(ingress), None),
                 Err(HarnessError::Busy) => tokio::task::yield_now().await,
                 Err(error) => return Err(error),
@@ -955,6 +960,29 @@ impl HarnessDriver for AcpDriver {
     async fn shutdown(&self) {
         self.pool.shutdown().await;
     }
+}
+
+pub(crate) fn log_open_step<T>(
+    step: &'static str,
+    attempt_id: SessionId,
+    started: Instant,
+    result: &Result<T, HarnessError>,
+) {
+    let outcome = match result {
+        Ok(_) => "ok",
+        Err(HarnessError::Timeout(_)) => "timeout",
+        Err(HarnessError::Closed) => "closed",
+        Err(_) => "error",
+    };
+    tracing::info!(
+        name: "acp_open_step",
+        parent: None,
+        step,
+        elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        outcome,
+        %attempt_id,
+        "acp_open_step"
+    );
 }
 
 fn close_retry_outcome<Reply>(

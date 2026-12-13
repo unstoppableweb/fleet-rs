@@ -2397,6 +2397,53 @@ async fn updates_before_the_new_session_response_are_staged_and_routed() {
     driver.shutdown().await;
 }
 
+#[tokio::test]
+async fn open_emits_three_fixed_step_events() {
+    use tracing::instrument::WithSubscriber as _;
+
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .json()
+        .without_time()
+        .with_writer(log.reopen().unwrap())
+        .finish();
+    let marker = "synthetic-private-input";
+    let (driver, _) = driver(vec![mock("mock").env("MOCK_SYSTEM_PROMPT", "1")]);
+    let mut spec = spec("mock");
+    spec.system_prompt_append = Some(marker.into());
+    let attempt_id = spec.session.to_string();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let opened = open_spec(&driver, spec).with_subscriber(subscriber).await;
+        driver.shutdown().await;
+        opened.unwrap();
+    })
+    .await
+    .expect("open and shutdown finish within ten seconds");
+
+    let log = log_text(&log);
+    let events: Vec<serde_json::Value> = log
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .filter(|event: &serde_json::Value| event["fields"]["message"] == "acp_open_step")
+        .collect();
+    let steps: Vec<_> = events
+        .iter()
+        .map(|event| event["fields"]["step"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        steps,
+        ["spawn", "initialize", "session/new"],
+        "open emits the exact step list"
+    );
+    for event in events {
+        let fields = &event["fields"];
+        assert!(fields["elapsed_ms"].is_u64());
+        assert_eq!(fields["outcome"], "ok");
+        assert_eq!(fields["attempt_id"].as_str(), Some(attempt_id.as_str()));
+    }
+    assert!(!log.contains(marker), "step logs omit the input marker");
+}
+
 /// The next command report, skipping every other event (a test that wants the
 /// events too reads the stream itself).
 async fn next_report(stream: &mut EventStream) -> fleet_core::commands::CommandReport {

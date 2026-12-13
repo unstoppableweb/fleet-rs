@@ -54,6 +54,7 @@ use crate::translate::{MAX_LABEL_BYTES, MAX_TOOLS};
 pub(crate) const STAGE_MAX_UPDATES: usize = 1024;
 /// Most staged bytes across the connection.
 pub(crate) const STAGE_MAX_BYTES: usize = 16 * 1024 * 1024;
+const NEW_GUARD_TIMEOUT: Duration = Duration::from_secs(20);
 /// Capacity of a session's inbox.
 pub(crate) const SESSION_INBOX: usize = 256;
 pub(crate) const MAX_BOUND_IDS: usize = 1024;
@@ -1439,6 +1440,25 @@ impl Router {
         deadline: Instant,
         retire: Option<LossAction>,
     ) -> Result<NewGuard, fleet_harness::HarnessError> {
+        self.begin_provisional(deadline, retire, NEW_GUARD_TIMEOUT)
+            .await
+    }
+
+    pub(crate) async fn begin_fork(
+        self: &Arc<Self>,
+        deadline: Instant,
+        retire: Option<LossAction>,
+    ) -> Result<NewGuard, fleet_harness::HarnessError> {
+        self.begin_provisional(deadline, retire, self.stall_timeout)
+            .await
+    }
+
+    async fn begin_provisional(
+        self: &Arc<Self>,
+        deadline: Instant,
+        retire: Option<LossAction>,
+        guard_timeout: Duration,
+    ) -> Result<NewGuard, fleet_harness::HarnessError> {
         let exclusive =
             tokio::time::timeout_at(deadline, Arc::clone(&self.provisional).lock_owned())
                 .await
@@ -1473,7 +1493,7 @@ impl Router {
         Ok(NewGuard {
             router: Arc::clone(self),
             exclusive: Some(exclusive),
-            deadline: deadline.min(now + self.stall_timeout),
+            deadline: deadline.min(now + guard_timeout),
             retire,
             defer_retirement: None,
             committed: false,
@@ -2671,7 +2691,7 @@ mod tests {
     async fn provisional_cutover_cannot_succeed_after_the_window_expires() {
         let router = router();
         let end = Instant::now() + router.stall_timeout() * 2;
-        let stage = router.begin_new(end, None).await.unwrap();
+        let stage = router.begin_fork(end, None).await.unwrap();
         tokio::time::advance(router.stall_timeout()).await;
         assert!(matches!(
             stage.finish(end).await,

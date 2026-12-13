@@ -33,6 +33,7 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use compact_str::CompactString;
+use fleet_core::SessionId;
 use fleet_core::model::PermissionMode;
 use fleet_harness::endpoint::GatewayEnvBinding;
 use fleet_harness::spi::{OpenCheck, check_admission};
@@ -45,6 +46,7 @@ use tokio::time::Instant;
 
 use crate::agents::AcpAgentConfig;
 use crate::connection::{ConnParams, Connection, OnDead};
+use crate::driver::log_open_step;
 use crate::env::InheritedEnv;
 use crate::session::CONFIRM_BUDGET;
 
@@ -578,6 +580,16 @@ impl Pool {
         placement: Placement<'_>,
         build_check: Option<&OpenCheck>,
     ) -> Result<Slot, HarnessError> {
+        self.acquire_with_open_id(placement, build_check, None)
+            .await
+    }
+
+    pub(crate) async fn acquire_with_open_id(
+        &self,
+        placement: Placement<'_>,
+        build_check: Option<&OpenCheck>,
+        open_id: Option<SessionId>,
+    ) -> Result<Slot, HarnessError> {
         let Placement {
             agent,
             routed,
@@ -719,6 +731,7 @@ impl Pool {
                             before_spawn();
                         }
                         check_admission(build_check)?;
+                        let started = open_id.map(|id| (id, Instant::now()));
                         let conn = Connection::spawn(
                             ConnParams {
                                 id: inner.next_id.fetch_add(1, Ordering::Relaxed),
@@ -733,7 +746,11 @@ impl Pool {
                                 on_dead,
                             },
                             &inner.gateway_env,
-                        )?;
+                        );
+                        if let Some((attempt_id, started)) = started {
+                            log_open_step("spawn", attempt_id, started, &conn);
+                        }
+                        let conn = conn?;
                         conn.reserve_unchecked();
                         state.insert(Arc::clone(&conn));
                         return Ok(Slot::placed(inner, conn, native));
