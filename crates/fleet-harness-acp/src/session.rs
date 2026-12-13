@@ -191,6 +191,13 @@ pub(crate) enum Cmd {
         epoch: Option<AuthorityEpoch>,
         reply: oneshot::Sender<Result<(), HarnessError>>,
     },
+    SteerReceipt {
+        settlement: PromptSettlement,
+        turn: TurnId,
+        content: (Option<ItemId>, Vec<ContentBlock>),
+        outcome: Result<(), HarnessError>,
+        reply: oneshot::Sender<Result<(), HarnessError>>,
+    },
     Compact {
         check: CheckedPrompt,
         prompt: Vec<acp::ContentBlock>,
@@ -975,12 +982,14 @@ impl TurnState {
     fn begin(&mut self, compacting: bool) -> u64 {
         let sequence = self.next_sequence;
         self.next_sequence += 1;
-        self.activate(sequence, compacting);
+        self.activate(TurnId::new(), sequence, compacting);
         sequence
     }
 
-    fn activate(&mut self, sequence: u64, compacting: bool) {
+    fn activate(&mut self, id: TurnId, sequence: u64, compacting: bool) {
         self.active = Some(ActiveTurn {
+            id,
+            steered: false,
             first_sequence: sequence,
             compacting,
             outstanding: 1,
@@ -995,6 +1004,8 @@ impl TurnState {
 }
 
 struct ActiveTurn {
+    id: TurnId,
+    steered: bool,
     first_sequence: u64,
     compacting: bool,
     outstanding: u64,
@@ -1092,14 +1103,40 @@ impl CheckedPrompt {
             let session = &shared.acp_id.0;
             let key = self.key;
             let Some((start, permit)) = pending.start else {
-                #[cfg(test)]
-                return claims.commit_prompt(id, session, key.route, || {
+                let active = turns
+                    .active
+                    .as_mut()
+                    .filter(|active| {
+                        active.first_sequence == key.turn
+                            && !active.cancelled
+                            && !active.compacting
+                            && !active.steered
+                            && key.route == shared.route_token.load(Ordering::Acquire)
+                    })
+                    .ok_or(HarnessError::Busy)?;
+                let original = shared
+                    .prompt_tickets
+                    .lock()
+                    .iter()
+                    .find(|ticket| {
+                        ticket.key.route == key.route
+                            && ticket.key.sequence == key.turn
+                            && *ticket.published.borrow()
+                    })
+                    .map(|ticket| ticket.id.clone())
+                    .ok_or(HarnessError::Busy)?;
+                check_admission(shared.build_check.as_ref())?;
+                shared.conn.prompts.sent(session, key);
+                return claims.commit_prompt(id, session, key.route, Some(&original), || {
+                    AuthorityEpoch::check(pending.epoch.as_ref())?;
+                    if Instant::now() >= pending.deadline {
+                        return Err(HarnessError::Timeout("ACP steer writer"));
+                    }
                     enqueue()?;
+                    active.steered = true;
                     published.send_replace(true);
                     Ok(())
                 });
-                #[cfg(not(test))]
-                return Err(HarnessError::Unsupported("steer"));
             };
             let mut options = shared.options.lock();
             let modes = pending.held.as_ref().map(|_| shared.modes.lock());
@@ -1114,7 +1151,7 @@ impl CheckedPrompt {
             }
             shared.sink.enqueue_turn(pending.turn, || {
                 pending.refused.with_generation(|generation| {
-                    claims.commit_prompt(id, session, key.route, || {
+                    claims.commit_prompt(id, session, key.route, None, || {
                         AuthorityEpoch::check(pending.epoch.as_ref())?;
                         #[cfg(test)]
                         teardown_tests::expire_prompt_at_enqueue();
@@ -1123,7 +1160,7 @@ impl CheckedPrompt {
                         }
                         enqueue()?;
                         let accepted = pending.compact_deadline.as_ref().map(|_| Instant::now());
-                        turns.activate(key.turn, pending.compacting);
+                        turns.activate(pending.turn, key.turn, pending.compacting);
                         *generation = Some(key.turn);
                         if let Cmd::StartTurn { attribution, .. } = &start {
                             options.applied_turn_model =
@@ -1553,16 +1590,13 @@ impl Shared {
         prompt: Vec<acp::ContentBlock>,
         check: Option<CheckedPrompt>,
     ) -> Option<PreparedRequest<acp::PromptResponse, V1>> {
-        let request = PromptRequest::new(self.acp_id.clone(), prompt);
-        #[cfg(test)]
-        let request = if check.is_some() && key.sequence != key.turn {
-            request.meta(serde_json::Map::from_iter([(
+        let mut request = PromptRequest::new(self.acp_id.clone(), prompt);
+        if check.is_some() && key.sequence != key.turn {
+            request = request.meta(serde_json::Map::from_iter([(
                 "fleet".into(),
                 serde_json::json!({"steer":true}),
-            )]))
-        } else {
-            request
-        };
+            )]));
+        }
         let request = self.cx.prepare_request(request);
         if let Some(bridge) = &self.conn.publications {
             let ticket = bridge.track(request.raw_id(), key, check)?;
@@ -2375,10 +2409,7 @@ impl Launch {
             caps: self.caps.clone(),
             native,
             prompted: AtomicBool::new(false),
-            guard: self
-                .conn
-                .prompts
-                .reattachable()
+            guard: (self.conn.prompts.reattachable() || PromptGuard::has_snapshot(resume))
                 .then(|| PromptGuard::new(&self.conn.prompts, resume)),
             prompt_tickets: Mutex::default(),
             pending: OpenRequests::default(),
@@ -3106,6 +3137,8 @@ pub(crate) async fn open(
     // the turn.
     if required {
         live_caps.steer_mid_turn = false;
+    } else if launch.caps.steer {
+        live_caps.steer_mid_turn = true;
     }
     live_caps.account_plan = plan;
     events.insert(1, HarnessEvent::Capabilities(live_caps));
@@ -5386,6 +5419,13 @@ impl AcpSession {
             if turns.busy() {
                 return Err(HarnessError::Busy);
             }
+            if shared
+                .guard
+                .as_ref()
+                .is_some_and(|guard| guard.pending_steer(&shared.acp_id.0, shared.caps.steer))
+            {
+                return Err(HarnessError::Busy);
+            }
             // Serialize the snapshot and prompt enqueue with setting requests.
             // An unresolved change leaves attribution unknown for this whole turn.
             let options = shared.options.lock();
@@ -5465,11 +5505,11 @@ impl AcpSession {
         wait.settle(error).unwrap_or(Err(HarnessError::Closed))
     }
 
-    #[cfg(test)]
-    async fn dispatch_steer(&self, input: TurnInput, turn: TurnId) -> Result<(), HarnessError> {
-        if !self.shared.caps.steer {
-            return Err(HarnessError::Unsupported("steer"));
-        }
+    async fn dispatch_steer(
+        &self,
+        input: TurnInput,
+        epoch: Option<AuthorityEpoch>,
+    ) -> Result<(), HarnessError> {
         let deadline = Instant::now() + HANDLE_CALL_BUDGET;
         self.refuse_steer()?;
         refuse_compact_prompt(&input)?;
@@ -5492,8 +5532,9 @@ impl AcpSession {
             let active = turns
                 .active
                 .as_ref()
-                .filter(|_| turns.prompt.is_none())
+                .filter(|active| !active.steered && turns.prompt.is_none())
                 .ok_or_else(|| HarnessError::Busy.not_dispatched())?;
+            let turn = active.id;
             let key = PromptKey {
                 route: shared.route_token.load(Ordering::Acquire),
                 turn: active.first_sequence,
@@ -5515,10 +5556,33 @@ impl AcpSession {
                 .ok_or_else(|| HarnessError::Busy.not_dispatched())?;
             let id = prepared.raw_id().clone();
             let published = shared.prompt_ack(Some(key));
+            let router = Arc::clone(&shared.conn.router);
+            let process = Arc::clone(&shared.conn.prompts);
+            let session = Arc::clone(&shared.acp_id.0);
             if prepared
                 .on_receiving_result(move |result| async move {
                     if published.is_some_and(|published| *published.borrow()) {
-                        let _ = reply.send(steer_receipt(&result));
+                        let outcome = steer_receipt(&result);
+                        if prompt_transport_lost(&result) {
+                            let _ = reply.send(outcome);
+                        } else {
+                            router
+                                .route_prompt_done(
+                                    &session,
+                                    Inbound::Cmd(Cmd::SteerReceipt {
+                                        settlement: PromptSettlement {
+                                            process,
+                                            session: Arc::clone(&session),
+                                            key,
+                                        },
+                                        turn,
+                                        content: (input.meta.echo(), input.content),
+                                        outcome,
+                                        reply,
+                                    }),
+                                )
+                                .await;
+                        }
                     }
                     Ok(())
                 })
@@ -5531,7 +5595,7 @@ impl AcpSession {
             let pending = PendingPrompt {
                 key,
                 turn,
-                epoch: None,
+                epoch,
                 deadline,
                 compacting: false,
                 cancel: None,
@@ -5560,7 +5624,7 @@ impl AcpSession {
         tokio::time::timeout_at(deadline, peer)
             .await
             .map_err(|_| HarnessError::Timeout("ACP steer receipt; delivery unknown"))?
-            .unwrap_or(Err(HarnessError::Closed))
+            .unwrap_or_else(|_| Err(steer_unknown()))
     }
 }
 
@@ -5691,7 +5755,7 @@ impl HarnessSession for AcpSession {
         epoch: Option<AuthorityEpoch>,
     ) -> Result<(), HarnessError> {
         if self.shared.caps.steer {
-            return Err(HarnessError::Unsupported("steer"));
+            return self.dispatch_steer(input, epoch).await;
         }
         if !self.shared.agent.legacy_steer() {
             return Err(HarnessError::Unsupported("steer"));
@@ -6343,7 +6407,10 @@ fn prompt_transport_lost(result: &PromptResult) -> bool {
     })
 }
 
-#[cfg(test)]
+fn steer_unknown() -> HarnessError {
+    HarnessError::Protocol("ACP steer delivery unknown".into())
+}
+
 fn steer_receipt(result: &PromptResult) -> Result<(), HarnessError> {
     match result {
         Ok(response)
@@ -6370,17 +6437,13 @@ fn steer_receipt(result: &PromptResult) -> Result<(), HarnessError> {
                 Some("not_started") => "The turn had not started when the steer arrived.",
                 Some("cancelled") => "The turn was cancelled.",
                 Some("full") => "The steer queue was full.",
-                _ => return Err(HarnessError::Protocol("ACP steer delivery unknown".into())),
+                _ => return Err(steer_unknown()),
             };
             return Err(HarnessError::Unavailable(message.into()));
         }
         _ => {}
     }
-    if prompt_transport_lost(result) {
-        Err(HarnessError::Closed)
-    } else {
-        Err(HarnessError::Protocol("ACP steer delivery unknown".into()))
-    }
+    Err(steer_unknown())
 }
 
 pub(crate) fn send_tracked_prompt(
@@ -6969,6 +7032,43 @@ impl Actor {
                 reply,
             } => {
                 self.on_steer(first_sequence, prompt, content, echo, epoch.as_ref(), reply);
+                self.then_flush().await
+            }
+            Cmd::SteerReceipt {
+                settlement,
+                turn,
+                content,
+                outcome,
+                reply,
+            } => {
+                if settlement.key.route != self.shared.route_token.load(Ordering::Acquire) {
+                    return Flow::Continue;
+                }
+                drop(settlement);
+                let accepted = outcome.is_ok();
+                let refused = matches!(outcome, Err(HarnessError::Unavailable(_)));
+                let echo = content.0;
+                if accepted {
+                    self.record_prompt(turn, content);
+                }
+                if let Some(echo) = echo
+                    && (accepted || refused)
+                {
+                    self.out.raw.push(HarnessEvent::InputSettled {
+                        echo,
+                        item: accepted.then_some(echo),
+                    });
+                }
+                let _ = reply.send(outcome);
+                #[cfg(feature = "test-support")]
+                if accepted {
+                    let gate = self.shared.agent.steer_input_gate.lock().take();
+                    if let Some((entered, release)) = gate {
+                        let _ = entered.send(());
+                        let limit = HANDLE_CALL_BUDGET + Duration::from_secs(2);
+                        let _ = tokio::time::timeout(limit, release).await;
+                    }
+                }
                 self.then_flush().await
             }
             Cmd::Compact {
@@ -8055,7 +8155,9 @@ impl Actor {
         let (outcome, usage) = match result {
             Ok(response) => (
                 if active.cancelled
-                    && (active.interrupted_on_form || last_sequence != first_sequence)
+                    && (active.steered
+                        || active.interrupted_on_form
+                        || last_sequence != first_sequence)
                 {
                     TurnOutcome::Interrupted
                 } else {
@@ -8194,6 +8296,7 @@ impl Actor {
             self.shared.acp_id.0.as_ref(),
             self.shared.route_token.load(Ordering::Acquire),
             first_sequence,
+            self.shared.caps.steer,
         ) {
             self.local_ends.insert(turn);
         }
@@ -8284,7 +8387,7 @@ impl Actor {
                     Inbound::PermissionRefused(refusal) => {
                         self.account_refusal(refusal);
                     }
-                    msg @ Inbound::PromptDone { .. } => {
+                    msg @ (Inbound::PromptDone { .. } | Inbound::Cmd(Cmd::SteerReceipt { .. })) => {
                         let _ = self.on_inbound(msg, &mut false).await;
                     }
                     Inbound::Cmd(cmd) => match cmd {
@@ -8302,6 +8405,7 @@ impl Actor {
                         }
                         Cmd::StartTurn { .. }
                         | Cmd::Steer { .. }
+                        | Cmd::SteerReceipt { .. }
                         | Cmd::Compact { .. }
                         | Cmd::Respond { .. }
                         | Cmd::Abort { .. }
@@ -8622,6 +8726,12 @@ impl Actor {
             if let Some(mut published) = cancel {
                 let _ = tokio::time::timeout_at(deadline, published.wait_for(|done| *done)).await;
             }
+        }
+        if close_confirmed {
+            self.shared.conn.prompts.close_route(
+                &self.shared.acp_id.0,
+                self.shared.route_token.load(Ordering::Acquire),
+            );
         }
         if let Some(reason) = &error {
             self.shared.fail_claim(reason.clone());
