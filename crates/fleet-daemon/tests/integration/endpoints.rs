@@ -91,6 +91,7 @@ struct Opened {
 
 #[derive(Default)]
 struct Recorder {
+    require_proxy: Arc<AtomicBool>,
     gateway_env: fleet_harness::endpoint::GatewayEnvBinding,
     bearer_probe: Option<Arc<dyn HarnessDriver>>,
     inner: FakeDriver,
@@ -259,6 +260,12 @@ impl HarnessDriver for Recorder {
         match agent? {
             "required" => Some((EndpointApi::Anthropic, None)),
             "required-default" => Some((EndpointApi::Anthropic, Some("cpa-claude"))),
+            "antigravity" if self.require_proxy.load(Ordering::Relaxed) => {
+                Some((EndpointApi::Gemini, Some("cpa-gemini")))
+            }
+            "legacy" if self.require_proxy.load(Ordering::Relaxed) => {
+                Some((EndpointApi::Anthropic, None))
+            }
             _ => None,
         }
     }
@@ -1460,6 +1467,71 @@ async fn required_proxy_route_change_refuses_without_mutation() {
         assert_eq!(current.state, row.state);
         assert_eq!(rig.opened.lock().len(), 1);
     }
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn required_proxy_refuses_same_native_route() {
+    let flag = Arc::new(AtomicBool::new(false));
+    let rig = rig_with_recorder(
+        RoutingConfig::default(),
+        Recorder {
+            kind: Some(HarnessKind::Acp),
+            require_proxy: Arc::clone(&flag),
+            ..Recorder::default()
+        },
+    )
+    .await;
+    let live = create_routed(&rig, "legacy", "").await.unwrap();
+    let cold = create_routed(&rig, "legacy", "").await.unwrap();
+    let sessions = &rig.kernel.sessions;
+    sessions.park(cold.id).await.unwrap();
+    flag.store(true, Ordering::Relaxed);
+    for id in [live.id, cold.id] {
+        let before = sessions.get(id).await.unwrap();
+        assert_eq!(before.native_sign_in, Some(false));
+        assert!(sessions.update_endpoint(id, None).await.is_err());
+        let after = sessions.get(id).await.unwrap();
+        assert_eq!(after.native_sign_in, before.native_sign_in);
+        assert_eq!(after.endpoint, before.endpoint);
+        assert_eq!(after.state, before.state);
+    }
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn required_proxy_refuses_removed_proxy_at_activation() {
+    let rig = rig_for(RoutingConfig::default(), HarnessKind::Acp).await;
+    let stub = Stub::start().await;
+    stub.reply_body(200, r#"{"data":[]}"#, false);
+    let endpoints = &rig.kernel.deps.endpoints;
+    assert!(
+        endpoints
+            .set_account_proxy(&stub.url(), None)
+            .await
+            .unwrap()
+            .check
+            .ok
+    );
+    let row = create_routed(&rig, "required", "cpa-claude").await.unwrap();
+    let sessions = &rig.kernel.sessions;
+    sessions.park(row.id).await.unwrap();
+    rig.opened.lock().clear();
+    let (prepared, release) = sessions.reopen_prepared_pause().arm(row.id);
+    let reopen = rig.call(RequestBody::ResumeSession {
+        id: row.id,
+        scope: StopScope::Session,
+    });
+    tokio::pin!(reopen);
+    tokio::select! {
+        result = &mut reopen => panic!("reopened before the pause: {result:?}"),
+        result = prepared => result.unwrap(),
+    }
+    endpoints.remove_account_proxy().await.unwrap();
+    release.send(()).unwrap();
+    assert!(reopen.await.is_err());
+    assert!(rig.opened.lock().is_empty());
+    assert!(endpoints.route_stats(row.id).is_none());
     rig.kernel.shutdown().await;
 }
 #[tokio::test]
@@ -4960,8 +5032,28 @@ async fn agy_lineage_orders_opt_out_commit_with_an_in_progress_driver_open() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn agy_lineage_waiting_driver_open_uses_the_committed_opt_out() {
-    let rig = agy_lineage_rig(Limits::default(), None).await;
+    agy_waiting_for_opt_out(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn required_proxy_refuses_late_lineage_opt_out() {
+    agy_waiting_for_opt_out(true).await;
+}
+
+async fn agy_waiting_for_opt_out(required: bool) {
+    let stub = Stub::start().await;
+    let flag = Arc::new(AtomicBool::new(false));
+    let rig = agy_lineage_rig_with_requirement(
+        Limits::default(),
+        None,
+        None,
+        agy_lineage_routes(&stub),
+        Arc::clone(&flag),
+    )
+    .await;
     let (root, parent) = routed_lineage_parent(&rig, "Proxy parent").await;
+    flag.store(required, Ordering::Relaxed);
+    let open_count = rig.opened.lock().len();
     let (writing, release_write) = rig.kernel.sessions.endpoint_choice_write_pause().arm(root);
     let update = rig.kernel.sessions.update_endpoint(root, None);
     tokio::pin!(update);
@@ -5007,6 +5099,12 @@ async fn agy_lineage_waiting_driver_open_uses_the_committed_opt_out() {
     release_start.send(()).unwrap();
 
     let (failed, view) = launch.await;
+    if required {
+        assert!(failed, "{view}");
+        assert_eq!(rig.opened.lock().len(), open_count);
+        rig.kernel.shutdown().await;
+        return;
+    }
     assert!(!failed, "{view}");
     let child = lineage_child(&view);
     assert_lineage_native(&rig, child).await;
@@ -5239,12 +5337,23 @@ async fn agy_lineage_rig_with_gates(
     model_gate: Option<Arc<OpenGate>>,
     routes: RoutingConfig,
 ) -> Rig {
+    agy_lineage_rig_with_requirement(limits, open_gate, model_gate, routes, Arc::default()).await
+}
+
+async fn agy_lineage_rig_with_requirement(
+    limits: Limits,
+    open_gate: Option<Arc<OpenGate>>,
+    model_gate: Option<Arc<OpenGate>>,
+    routes: RoutingConfig,
+    require_proxy: Arc<AtomicBool>,
+) -> Rig {
     let home = TempDir::new().unwrap();
     let opened = Arc::new(Mutex::new(Vec::new()));
     let drivers = DriverRegistry::new()
         .with(Arc::new(Recorder {
             kind: Some(HarnessKind::Acp),
             default_antigravity: Arc::new(AtomicBool::new(true)),
+            require_proxy,
             lineage_open_gate: open_gate,
             lineage_model_gate: model_gate,
             opened: Arc::clone(&opened),

@@ -2789,6 +2789,14 @@ impl Actor {
             return;
         }
         if row.endpoint == command.endpoint {
+            if let Err(error) = self
+                .env
+                .validate_required_endpoint(&row, command.endpoint)
+                .await
+            {
+                let _ = command.reply.send(Err(CallError::Rejected(error)));
+                return;
+            }
             // The same route: only the choice may be new (an explicit native
             // one, or a profile picked again on a row from before the
             // field), and it changes nothing the harness runs.

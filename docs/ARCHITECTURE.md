@@ -8151,9 +8151,12 @@ proxy routing. A root session an agent creates uses the same daemon default
 as any other root session. `CreateSession.no_endpoint` (`fleet session new
 --no-endpoint`) opts out of that default for the session and its Antigravity
 descendants. The session records the profile id or no endpoint for native
-sign-in. An ACP preset that requires an account-proxy endpoint refuses to
-open, to change its route and to receive a handoff when the session has a
-direct profile, `--no-endpoint` or no account-proxy default.
+sign-in. An ACP preset that requires an account-proxy endpoint accepts a compatible
+explicit or retained profile without a default. When no profile is selected and
+defaults are allowed, it requires a compatible named default. Direct routes and
+native opt-out are refused. Fleet applies this rule when the session opens, when
+its route changes and when it receives a handoff, and after an ancestor's opt-out
+is resolved.
 At resume, Fleet keeps native sign-in or
 registers a fresh route from the recorded profile (current values). Fleet
 refuses to reopen an older Antigravity delegate with a proxy route that

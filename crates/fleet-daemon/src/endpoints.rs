@@ -320,6 +320,7 @@ pub fn config_profile_id(name: &str) -> EndpointId {
 #[derive(Debug)]
 pub struct Prepared {
     profile: EndpointProfile,
+    required: Option<EndpointApi>,
     /// The profile with real values (credential resolved in direct mode).
     base: ResolvedEndpoint,
 }
@@ -1764,7 +1765,11 @@ impl EndpointService {
             compat: profile.compat.clone(),
             model_override,
         };
-        Ok(Prepared { profile, base })
+        Ok(Prepared {
+            profile,
+            required,
+            base,
+        })
     }
 
     /// Whether profile `id` suits `harness`: its wire API is one `harness`
@@ -1801,7 +1806,26 @@ impl EndpointService {
         session: SessionId,
         parent: Option<SessionId>,
     ) -> ServiceResult<Activated> {
-        let Prepared { profile, base, .. } = prepared;
+        let Prepared {
+            profile,
+            base,
+            required,
+        } = prepared;
+        let _proxy_guard = if let Some(api) = required {
+            let guard = self.proxy_writing.lock().await;
+            if profile.api != api
+                || profile.via != EndpointVia::Gateway
+                || self.connection_of(profile.id).is_none()
+                || self.get_for_use(profile.id).await? != profile
+            {
+                return Err(ServiceError::invalid(
+                    "required account-proxy route changed",
+                ));
+            }
+            Some(guard)
+        } else {
+            None
+        };
         if profile.via == EndpointVia::Direct {
             return Ok(Activated {
                 endpoint: base,
@@ -3826,6 +3850,7 @@ printf '%s:%s:%s\n' "$(kind "${{{client}-absent}}")" "$(kind "${{{management}-ab
             endpoints.activate(
                 Prepared {
                     profile: profile.clone(),
+                    required: None,
                     base: ResolvedEndpoint {
                         name: profile.name.clone(),
                         api: profile.api,

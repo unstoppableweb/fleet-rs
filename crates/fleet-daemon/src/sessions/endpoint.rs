@@ -203,6 +203,7 @@ impl Env {
                 )?;
                 self.require_managed_stdio_exit(id)?;
                 if row.endpoint == endpoint {
+                    self.validate_required_endpoint(&row, endpoint).await?;
                     // The same route: only the choice may be new.
                     let choice = Some(endpoint.is_none());
                     if row.native_sign_in != choice {
@@ -239,6 +240,21 @@ impl Env {
                 Ok(row)
             }
         }
+    }
+
+    pub(super) async fn validate_required_endpoint(
+        &self,
+        row: &Session,
+        endpoint: Option<EndpointId>,
+    ) -> ServiceResult<()> {
+        let driver = self.driver_for(row.harness.kind)?;
+        if driver
+            .required_account_proxy(row.harness.agent.as_deref())
+            .is_some()
+        {
+            self.validate_endpoint(row, endpoint).await?;
+        }
+        Ok(())
     }
 
     /// Resolve credentials before disrupting a live conversation. No default
