@@ -31,6 +31,8 @@ use crate::sys::{self, ChildState, Target};
 pub(crate) struct Gate {
     /// The child's pid while it is unreaped; `None` once closed.
     leader: Mutex<Option<u32>>,
+    #[cfg(all(test, unix))]
+    pub(crate) kill_requested: std::sync::atomic::AtomicBool,
 }
 
 #[cfg(windows)]
@@ -57,6 +59,8 @@ impl Gate {
         {
             Self {
                 leader: Mutex::new(Some(pid)),
+                #[cfg(all(test, unix))]
+                kill_requested: std::sync::atomic::AtomicBool::new(false),
             }
         }
         #[cfg(windows)]
@@ -83,6 +87,11 @@ impl Gate {
     /// closed.
     #[cfg(not(windows))]
     pub(crate) fn signal(&self, sig: Sig) -> Result<()> {
+        #[cfg(all(test, unix))]
+        if matches!(sig, Sig::Kill) {
+            self.kill_requested
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         let mut leader = self.leader.lock();
         send(&mut leader, sig)
     }

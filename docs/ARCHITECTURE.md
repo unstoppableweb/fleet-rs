@@ -3725,6 +3725,9 @@ that harness is gone or at its usage limit and costs no model call.
   which parks every resumable session, running ones included (§3 "Session
   lifecycle").
 - Process teardown model (`fleet-proc`; signals fleet sends to its children).
+  - Both stop paths close spawn admission before taking the child snapshot.
+    Graceful stop waits for admitted launches and reaping. Emergency stop
+    waits up to 50 ms for launches. A late registration kills its own tree.
   - Invariants: no signal after the reap. A group signal goes only to the
     group of an owned, unreaped leader whose group id equals its pid, checked
     under the child's gate lock right before the signal. A single-pid signal
