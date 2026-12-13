@@ -117,6 +117,59 @@ async fn cutover_provider_start_is_fenced_until_its_exact_end() {
 }
 
 #[tokio::test]
+async fn provider_turn_end_wakes_queued_peer_mail() {
+    use super::state::{Caps, Mail};
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let rig = Rig::with_policy(quiet(), None, false).await;
+        enable_cutover(&rig).await;
+        let root = rig
+            .root_with_harness(HarnessKind::Acp, "fake:chunks=1")
+            .await;
+        let peer = rig.root().await;
+        let turn = native_start(&rig, root).await;
+        let inner = rig.inner();
+        let message = "queued peer mail";
+        {
+            let mut state = inner.state.lock();
+            let caps = Caps {
+                mail: 1,
+                ..Caps::UNBOUNDED
+            };
+            let mail = || Mail {
+                from: peer,
+                text: message.into(),
+                authority: None,
+            };
+            state.push_mail(root, mail(), caps).unwrap();
+            let blocked = state.push_mail(root, mail(), caps).unwrap_err();
+            assert_eq!(blocked.code, "capacity_exceeded");
+            inner.interest_changed(&state, root);
+        }
+
+        let (mut wake, _release) = inner.gates.mail_spawned.arm(root);
+        native_end(&rig, root, turn).await;
+        let barrier = rig.kernel.sessions.queue_active_turn_read(root).await;
+        barrier.await.unwrap();
+        assert!(
+            wake.try_recv().is_ok(),
+            "provider turn end did not wake queued peer mail"
+        );
+        wait_for("the queued peer mail arrives", || async {
+            rig.user_texts(root)
+                .await
+                .iter()
+                .any(|text| text.contains(message))
+                .then_some(())
+        })
+        .await;
+        rig.kernel.shutdown().await;
+    })
+    .await
+    .expect("provider turn and mail delivery exceeded the test bound");
+}
+
+#[tokio::test]
 async fn cutover_restart_clears_only_the_provider_turn_with_cessation_proof() {
     use fleet_core::event::{EventKind, Provenance};
     use fleet_store::broker_delivery::{DispatchTransport, TransportProcess, owner_snapshot};
