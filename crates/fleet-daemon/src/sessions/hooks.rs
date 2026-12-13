@@ -121,16 +121,27 @@ pub struct SessionEnd {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TurnDelivery {
     NotAttempted,
-    Sent,
+    Sent(fleet_core::TurnId),
     WriterRefused,
+    Deferred(MailDeferral),
     Refused,
     Ambiguous,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MailDeferral {
+    Busy,
+    Capacity,
+    Opening,
 }
 
 pub(super) type MailReceipt = Arc<parking_lot::Mutex<TurnDelivery>>;
 
 pub trait TurnClaim: Send {
     fn mail_delivery(&mut self, _delivery: TurnDelivery) {}
+    fn has_mail(&self) -> bool {
+        false
+    }
 
     /// The exact slot owned by a broker wake, if this claim supplies it.
     fn reservation(&self) -> Option<crate::broker::ResumeAttempt> {

@@ -119,7 +119,9 @@ mod owned_dispatch;
 use owned_dispatch::OwnedTurn;
 
 use super::env::{Admitted, Env, managed_stdio_exit_error};
-use super::hooks::{MailReceipt, OwnedEnd, SessionEnd, TurnDelivery, TurnEnd, TurnEndSource};
+use super::hooks::{
+    MailDeferral, MailReceipt, OwnedEnd, SessionEnd, TurnDelivery, TurnEnd, TurnEndSource,
+};
 use super::index::{Live, MailboxClose, Phase};
 use super::pending::{PendingItems, stretched};
 use super::tabs::RowPatch;
@@ -3352,7 +3354,6 @@ impl Actor {
         };
         let mut ended_unsent = false;
         let mut known_unsent = true;
-        let queued_mail = additions.mail_receipt.is_some();
         let result = if let Err(error) = explicit_steer_preflight {
             Err(error)
         } else if steering {
@@ -3377,11 +3378,11 @@ impl Actor {
         } else if let Err(error) = self.live.handle.preflight_turn(&input) {
             Err(if continuation || scheduled {
                 ServiceError::from(error).not_sent().into()
-            } else if queued_mail {
-                CallError::from(error)
             } else {
                 match CallError::from(error) {
-                    CallError::Rejected(error) => error.not_sent().into(),
+                    CallError::Rejected(error) if additions.dispatch_fence.is_some() => {
+                        error.not_sent().into()
+                    }
                     other => other,
                 }
             })
@@ -3429,11 +3430,6 @@ impl Actor {
                         && !matches!(failed.error, CallError::Reopen)
                     {
                         failed.error.into_service(self.id).not_sent().into()
-                    } else if !queued_mail
-                        && known_unsent
-                        && matches!(failed.error, CallError::Rejected(_))
-                    {
-                        failed.delivery_error(self.id).into()
                     } else {
                         CallError::from(failed)
                     }
@@ -4643,16 +4639,14 @@ impl Actor {
             if let Some(claim) = &dispatch_claim {
                 claim.set_may_run(true);
             }
+            let has_mail = mail_receipt.is_some()
+                || legacy_claim.as_ref().is_some_and(|claim| claim.has_mail());
             let mut delivery_verdict = |verdict| {
                 if let Some(receipt) = &mail_receipt {
                     *receipt.lock() = verdict;
                 }
                 if let Some(claim) = &mut legacy_claim {
-                    claim.mail_delivery(if verdict == TurnDelivery::WriterRefused {
-                        TurnDelivery::Refused
-                    } else {
-                        verdict
-                    });
+                    claim.mail_delivery(verdict);
                 }
             };
             delivery_verdict(TurnDelivery::Ambiguous);
@@ -4721,7 +4715,6 @@ impl Actor {
             };
             let error = match result {
                 Ok(()) => {
-                    delivery_verdict(TurnDelivery::Sent);
                     self.accepted_start = Some((turn, self.held_start.take().is_some()));
                     if matches!(dispatch, Dispatch::Compact { .. }) && self.held_input.is_some() {
                         Box::pin(self.finish_held_input(false, None)).await;
@@ -4735,6 +4728,7 @@ impl Actor {
                         }
                         tracing::warn!(session = %self.id, %turn, ?error, "could not record ownership verdict for an accepted scheduled turn");
                     }
+                    delivery_verdict(TurnDelivery::Sent(turn));
                     if let Some(claim) = legacy_claim {
                         claim.commit();
                     }
@@ -4764,11 +4758,11 @@ impl Actor {
             let held = self.held_start.is_some();
             let kind = self.live.row.lock().harness.kind;
             let held_acp = held && kind == HarnessKind::Acp;
-            let writer_refused = mail_receipt.is_some()
-                && kind == HarnessKind::Claude
+            let writer_closed = kind == HarnessKind::Claude
                 && matches!(&error, HarnessError::NotDispatched(cause)
                     if matches!(cause.as_ref(), HarnessError::Io(e) if e.kind() == std::io::ErrorKind::BrokenPipe));
-            if writer_refused {
+            let writer_refused = has_mail && writer_closed;
+            if writer_closed {
                 // The handle can close before the actor processes its exit event.
                 self.live.mail_writer_failed.store(true, Ordering::Release);
             }
@@ -4781,16 +4775,19 @@ impl Actor {
                 | HarnessError::Unavailable(_)
                 | HarnessError::LaunchCancelled
                 | HarnessError::AuthorityChanged => StartOutcome::Refused,
-                _ if held && !held_acp => StartOutcome::Refused,
+                _ if held && !held_acp && !has_mail => StartOutcome::Refused,
                 _ => StartOutcome::Ambiguous,
             };
-            if outcome == StartOutcome::Refused {
-                delivery_verdict(if writer_refused {
-                    TurnDelivery::WriterRefused
-                } else {
-                    TurnDelivery::Refused
-                });
-            }
+            let refusal = match &error {
+                _ if writer_refused => TurnDelivery::WriterRefused,
+                HarnessError::Busy => TurnDelivery::Deferred(MailDeferral::Busy),
+                HarnessError::NotDispatched(cause)
+                    if kind == HarnessKind::Acp && matches!(cause.as_ref(), HarnessError::Busy) =>
+                {
+                    TurnDelivery::Deferred(MailDeferral::Capacity)
+                }
+                _ => TurnDelivery::Refused,
+            };
             let held_unknown = held_acp && outcome == StartOutcome::Ambiguous;
             let uncharged_unknown = (!held || held_unknown)
                 && pending
@@ -4806,13 +4803,16 @@ impl Actor {
                 broker_delivery::DispatchVerdict::Unknown
             };
             if held_unknown {
-                self.held_input_notice(turn, "delivery_unknown", "The previous turn's delivery is unknown. It will not be sent again automatically.").await;
-                self.flush_items().await;
+                if !has_mail {
+                    self.held_input_notice(turn, "delivery_unknown", "The previous turn's delivery is unknown. It will not be sent again automatically.").await;
+                    self.flush_items().await;
+                }
                 self.held_start.take();
             }
             self.record_owned_dispatch(turn, verdict).await?;
             if uncharged_unknown || held_unknown {
-                self.emitter.emit(EventKind::Notice {
+                if !has_mail {
+                    self.emitter.emit(EventKind::Notice {
                     notice: Notice {
                         severity: Severity::Warning,
                         code: "delivery_unknown".into(),
@@ -4820,7 +4820,8 @@ impl Actor {
                         limit: None,
                         compaction: None,
                     },
-                });
+                    });
+                }
                 if uncharged_unknown {
                     self.restore_failed_start();
                 }
@@ -4843,6 +4844,7 @@ impl Actor {
                             }
                         )
                         && self.charged_input_unknown()
+                        && !has_mail
                     {
                         let message = self.busy_send().message;
                         self.emitter.emit(EventKind::Notice {
@@ -4893,8 +4895,13 @@ impl Actor {
                     if delegated && let Some(hooks) = self.env.hooks() {
                         hooks.uncharged_turn_released(self.id, turn, true);
                     }
+                    delivery_verdict(refusal);
                     return Err(StartFailed {
-                        error: error.into(),
+                        error: if writer_closed && !has_mail && !scheduled {
+                            CallError::Gone
+                        } else {
+                            error.into()
+                        },
                         outcome: StartOutcome::EndedUnsent,
                     });
                 }
@@ -4910,13 +4917,15 @@ impl Actor {
                         TurnEndSource::MailUnsent,
                     )
                     .await;
-                    return Err(error.into());
-                }
-                if scheduled {
+                } else {
                     self.end_refused_input(turn, error.clone()).await;
+                }
+                if !self.owns_committed_turn(turn) {
+                    delivery_verdict(refusal);
+                }
+                if writer_refused || scheduled {
                     return Err(error.into());
                 }
-                self.end_refused_input(turn, error).await;
                 return Ok(());
             }
             if pending {
@@ -4943,9 +4952,14 @@ impl Actor {
             {
                 hooks.turn_refused(self.id, turn);
             }
+            if outcome == StartOutcome::Refused {
+                delivery_verdict(refusal);
+            }
             return Err(StartFailed {
                 error: if matches!(error, HarnessError::AuthorityChanged) {
                     CallError::Rejected(authority_unsettled().not_sent())
+                } else if writer_closed && !has_mail && !scheduled {
+                    CallError::Gone
                 } else {
                     error.into()
                 },

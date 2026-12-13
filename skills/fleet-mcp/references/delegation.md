@@ -276,12 +276,12 @@ is no tool to change them. Errors name the limit in force.
   are bounded (64 MiB): beyond that `capacity_exceeded` with `retryable: true`.
 - `fleet_send_message` is rate limited per sender (by default a burst of 10, then one per
   3 s). The default queue limit is 16 messages per recipient. A full recipient queue returns `capacity_exceeded` to the sender.
-  Fleet puts a queued peer message back at the front of the queue when the Claude writer refuses the turn before it sends any byte. The session instance that refused does not take the message again. Fleet then checks once more whether the recipient can take the message while it is idle. If that check also refuses, the message stays queued.
-  A wake request that arrives during a send is kept.
-  If the broker takes a message for a send and the send is refused, Fleet removes the message from the queue. A dispatch whose result is unknown also leaves the queue.
+  Fleet puts a queued peer message back at the front of the queue when a proven unsent temporary refusal ends the send, unless Fleet proves that the sender lost its authority. For Claude, Fleet also restores the message if the writer refuses the turn before it sends any byte. In that case, the same session instance does not take the message again. For ACP, Fleet restores the message after a Busy or capacity refusal before the dispatch, and after a proven unsent opening-in-progress or resource-limit error. Fleet then checks once more, at once, whether the recipient can take the message while it is idle. After repeated ACP capacity refusals with no turn end, it checks again after short delays (25 ms, growing to at most 500 ms apart) while the recipient can take idle mail. If a check ends in another temporary refusal, the message stays queued. If a check ends in a permanent refusal, Fleet removes the message.
+  Fleet records a provider turn end that arrives during a send. A wake from new mail alone is not kept as a separate wake request, and it does not make the recipient ready: the next send starts only after the turn end of the accepted turn.
+  If the broker takes a message for a send and the send is refused for a permanent reason, Fleet removes the message from the queue and checks the later messages while the recipient can start a turn. A dispatch whose result is unknown also leaves the queue.
   A queued peer message is removed from the queue when the sender's authority for that exact message is lost, when the recipient stops, or when the daemon restarts (the queue is in memory).
-  A refused rider message, and the messages of a report wait that ends without confirmation, are also removed without a notice to the sender.
-  When delivery cannot be confirmed, the recipient session shows a delivery-unknown notice and the message is not sent again. The sender is not told.
+  A rider message that its own checks refuse, and the messages of a report wait that ends without confirmation, are removed without a notice to the sender. If the carrier of a rider is proven unsent, Fleet returns the riders that their own checks did not refuse to the queue, also after a permanent carrier refusal or when the claim includes a report.
+  When delivery cannot be confirmed, Fleet tries once to show the recipient session a delivery-unknown notice, and the message is not sent again. The sender of a queued message is not told.
 - Notices travel exactly one level up: a parent hears only from its direct delegates, and
   a delegate that has delegates of its own counts as still running until they are done.
 

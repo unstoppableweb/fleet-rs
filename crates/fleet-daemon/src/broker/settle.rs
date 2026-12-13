@@ -413,7 +413,11 @@ impl Inner {
         }
         // This session may itself be waiting for input: notices from its own
         // delegates, or messages from peers.
-        self.wake_idle(ev.session, ev.source != TurnEndSource::MailUnsent);
+        self.wake_idle(
+            ev.session,
+            ev.source != TurnEndSource::MailUnsent,
+            (ev.source == TurnEndSource::Provider).then_some(ev.turn),
+        );
     }
 
     async fn on_cutover_turn_end(self: &Arc<Self>, ev: TurnEnd, stamp: Option<TurnStamp>) {
@@ -448,7 +452,11 @@ impl Inner {
             }
         }
         if !ev.closing {
-            self.wake_idle(child, ev.source != TurnEndSource::MailUnsent);
+            self.wake_idle(
+                child,
+                ev.source != TurnEndSource::MailUnsent,
+                (ev.source == TurnEndSource::Provider).then_some(ev.turn),
+            );
         }
     }
 
@@ -527,6 +535,7 @@ impl Inner {
             run.retries = 0;
         }
         let background = ev.background;
+        let ended = (ev.source == TurnEndSource::Provider).then_some(ev.turn);
         let inner = Arc::clone(self);
         tokio::spawn(async move {
             let operation = Uuid::now_v7();
@@ -620,7 +629,7 @@ impl Inner {
                 (launched, deadline)
             };
             inner.launch(launched);
-            inner.after_idle(child);
+            inner.wake_idle(child, true, ended);
             let Some((deadline, retry)) = deadline.zip(retry_wait) else {
                 return;
             };

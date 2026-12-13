@@ -504,6 +504,12 @@ impl Env {
                             .await;
                         let sent = match sent {
                             Err(CallError::Gone) if queued && plan.mail_receipt.is_some() => {
+                                if let Some(receipt) = &plan.mail_receipt {
+                                    let mut verdict = receipt.lock();
+                                    if *verdict == super::TurnDelivery::NotAttempted {
+                                        *verdict = super::TurnDelivery::Ambiguous;
+                                    }
+                                }
                                 Err(ServiceError::unavailable("peer dispatch verdict lost").into())
                             }
                             Err(CallError::Gone)
@@ -570,7 +576,8 @@ impl Env {
                         Ok(StartTurnOutcome::Held(turn)) => return Ok((turn, true)),
                         Err(CallError::Rejected(e)) => return Err(e),
                         Err(CallError::Busy(e)) | Ok(StartTurnOutcome::RetryAfterUnsentEnd(e))
-                            if plan.scheduled && options.is_none_or(|o| !o.steer) =>
+                            if plan.mail_receipt.is_some()
+                                || (plan.scheduled && options.is_none_or(|o| !o.steer)) =>
                         {
                             return Err(e.unsent(UnsentCause::Busy));
                         }

@@ -51,8 +51,8 @@ use super::{Inner, ResumeAttempt};
 use crate::ctx::{OpenOrigin, RequestCtx};
 use crate::error::{ServiceError, UnsentCause};
 use crate::sessions::{
-    PreparedTurn, REPORT_STEER_BUDGET, ReportSteer, ReportSteerOutcome, TurnClaim, TurnDelivery,
-    TurnFrom, TurnRider,
+    MailDeferral, PreparedTurn, REPORT_STEER_BUDGET, ReportSteer, ReportSteerOutcome, TurnClaim,
+    TurnDelivery, TurnFrom, TurnRider,
 };
 use fleet_protocol::error::ErrorCode;
 
@@ -294,19 +294,31 @@ impl Inner {
 
     /// Called when `session` just became idle: deliver what waits for it.
     pub(super) fn after_idle(self: &Arc<Self>, session: SessionId) {
-        self.wake_idle(session, true);
+        self.wake_idle(session, true, None);
     }
 
-    pub(super) fn wake_idle(self: &Arc<Self>, session: SessionId, wake_mail: bool) {
+    pub(super) fn wake_idle(
+        self: &Arc<Self>,
+        session: SessionId,
+        wake_mail: bool,
+        ended: Option<TurnId>,
+    ) {
         let (notices, mail) = {
             let mut st = self.state.lock();
-            let start_mail = if !wake_mail {
-                false
-            } else if st.mail_in_flight.contains(&session) {
-                st.mail_wake_pending.insert(session);
-                false
-            } else {
-                st.mail.contains_key(&session) && st.mail_in_flight.insert(session)
+            let start_mail = wake_mail && {
+                let queued = st.mail.contains_key(&session);
+                if queued || st.mail_in_flight.contains(&session) {
+                    let readiness = st.mail_readiness.entry(session).or_default();
+                    if let Some(turn) = ended {
+                        readiness.sequence = readiness.sequence.wrapping_add(1);
+                        readiness.ended = Some(turn);
+                        readiness.blocked = false;
+                        readiness.rechecked = false;
+                    }
+                    queued && !readiness.blocked && st.mail_in_flight.insert(session)
+                } else {
+                    false
+                }
             };
             (st.notices.contains_key(&session), start_mail)
         };
@@ -322,14 +334,46 @@ impl Inner {
     fn spawn_mail_check(self: &Arc<Self>, session: SessionId) {
         let inner = Arc::clone(self);
         tokio::spawn(async move {
-            let mut may_recheck = true;
+            let mut delay = Duration::from_millis(25);
             loop {
-                while inner.deliver_mail(session, &mut may_recheck).await {}
-                let mut st = inner.state.lock();
-                if !st.mail_wake_pending.remove(&session) {
-                    st.mail_in_flight.remove(&session);
-                    break;
+                let sequence = inner.state.lock().mail_readiness[&session].sequence;
+                let verdict = inner.deliver_mail(session).await;
+                {
+                    let mut st = inner.state.lock();
+                    let readiness = st.mail_readiness.entry(session).or_default();
+                    let advanced = readiness.sequence != sequence;
+                    match verdict {
+                        Some(TurnDelivery::Sent(turn)) => {
+                            readiness.rechecked = false;
+                            readiness.blocked = readiness.ended != Some(turn);
+                            if !readiness.blocked {
+                                continue;
+                            }
+                        }
+                        Some(TurnDelivery::Deferred(_) | TurnDelivery::WriterRefused)
+                            if !std::mem::replace(&mut readiness.rechecked, true) =>
+                        {
+                            continue;
+                        }
+                        Some(TurnDelivery::Deferred(MailDeferral::Capacity)) => {}
+                        Some(TurnDelivery::Deferred(_)) => readiness.blocked = true,
+                        Some(TurnDelivery::Refused | TurnDelivery::NotAttempted) => {
+                            readiness.rechecked = false;
+                            continue;
+                        }
+                        _ if advanced => continue,
+                        _ => {}
+                    }
+                    if verdict != Some(TurnDelivery::Deferred(MailDeferral::Capacity)) {
+                        st.mail_in_flight.remove(&session);
+                        if !st.mail.contains_key(&session) {
+                            st.mail_readiness.remove(&session);
+                        }
+                        break;
+                    }
                 }
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(Duration::from_millis(500));
             }
         });
     }
@@ -1520,10 +1564,9 @@ impl Inner {
 
     // ---- agent mail ------------------------------------------------------------
 
-    /// Checks idle mail. Continue after a revoked message or for the single recheck.
-    async fn deliver_mail(self: &Arc<Self>, session: SessionId, may_recheck: &mut bool) -> bool {
+    async fn deliver_mail(self: &Arc<Self>, session: SessionId) -> Option<TurnDelivery> {
         if !self.sessions.accepts_idle_mail(session) {
-            return false;
+            return None;
         }
         let mail = {
             let mut st = self.state.lock();
@@ -1531,7 +1574,7 @@ impl Inner {
             self.interest_changed(&st, session);
             mail
         };
-        let Some(mail) = mail else { return false };
+        let mail = mail?;
         let guard = mail
             .authority
             .clone()
@@ -1550,17 +1593,17 @@ impl Inner {
             .await;
         if matches!(
             verdict,
-            TurnDelivery::NotAttempted | TurnDelivery::WriterRefused
+            TurnDelivery::NotAttempted | TurnDelivery::WriterRefused | TurnDelivery::Deferred(_)
         ) && let Some(guard) = guard
             && guard()
                 .await
                 .is_err_and(|error| error.code == ErrorCode::Unauthorized)
         {
-            return true;
+            return Some(TurnDelivery::Refused);
         }
         let mut st = self.state.lock();
-        self.resolve_queued_mail(&mut st, session, vec![mail], verdict)
-            && std::mem::take(may_recheck)
+        self.resolve_queued_mail(&mut st, session, vec![mail], verdict);
+        Some(verdict)
     }
 
     fn resolve_queued_mail(
@@ -1569,8 +1612,11 @@ impl Inner {
         session: SessionId,
         mail: Vec<Mail>,
         verdict: TurnDelivery,
-    ) -> bool {
-        let restored = verdict == TurnDelivery::WriterRefused && !mail.is_empty();
+    ) {
+        let restored = matches!(
+            verdict,
+            TurnDelivery::WriterRefused | TurnDelivery::Deferred(_)
+        ) && !mail.is_empty();
         if restored {
             st.restore_mail(session, mail);
         } else if verdict == TurnDelivery::Ambiguous && !mail.is_empty() {
@@ -1586,7 +1632,6 @@ impl Inner {
             });
         }
         self.interest_changed(st, session);
-        restored
     }
 }
 
@@ -1731,7 +1776,9 @@ impl Claim {
                     inner.arm_notice_locked(&mut st, self.session);
                 }
             }
-            if !delivered && current && self.mail_delivery == TurnDelivery::NotAttempted {
+            if matches!(self.mail_delivery, TurnDelivery::Refused)
+                || (!delivered && self.mail_delivery == TurnDelivery::NotAttempted)
+            {
                 st.restore_mail(self.session, mail);
                 inner.interest_changed(&st, self.session);
             } else {
@@ -1759,6 +1806,12 @@ impl Claim {
 impl TurnClaim for Claim {
     fn mail_delivery(&mut self, delivery: TurnDelivery) {
         self.mail_delivery = delivery;
+    }
+
+    fn has_mail(&self) -> bool {
+        self.mail
+            .iter()
+            .any(|(_, refused)| !refused.load(Ordering::Relaxed))
     }
 
     fn reservation(&self) -> Option<ResumeAttempt> {
@@ -1845,7 +1898,7 @@ impl TurnClaim for Claim {
     }
 
     fn commit(mut self: Box<Self>) {
-        self.mail_delivery = TurnDelivery::Sent;
+        self.mail.clear();
         self.release(ClaimDisposition::Consumed);
     }
 

@@ -123,7 +123,7 @@ use actor::{CallError, Command, ReportSteerCmd, SteerCmd};
 pub(crate) use actor::{REPORT_STEER_BUDGET, ReportSteer, ReportSteerOutcome};
 use env::Env;
 pub(crate) use hooks::OwnedEnd;
-pub use hooks::TurnDelivery;
+pub use hooks::{MailDeferral, TurnDelivery};
 pub use hooks::{
     OpenGrant, PreparedTurn, Reopen, ReopenId, SessionEnd, SessionHooks, SharedHooks, TurnClaim,
     TurnEnd, TurnEndSource, TurnFrom, TurnRider, UsageLimitHit,
@@ -865,7 +865,7 @@ impl SessionManager {
     ) -> TurnDelivery {
         let receipt = hooks::MailReceipt::new(parking_lot::Mutex::new(TurnDelivery::NotAttempted));
         let origin = OpenOrigin::from_turn(&ctx.caller, &provenance);
-        let _ = self
+        let sent = self
             .env
             .send_turn_inner(
                 id,
@@ -880,7 +880,24 @@ impl SessionManager {
                 },
             )
             .await;
-        *receipt.lock()
+        let verdict = *receipt.lock();
+        match (verdict, sent) {
+            (TurnDelivery::NotAttempted, Err(error)) if error.not_sent => {
+                use crate::error::UnsentCause;
+                use fleet_protocol::error::ErrorCode;
+                match (error.unsent_cause, error.code) {
+                    (Some(UnsentCause::Busy), _) => TurnDelivery::Deferred(MailDeferral::Busy),
+                    (Some(UnsentCause::OpeningInProgress), _) => {
+                        TurnDelivery::Deferred(MailDeferral::Opening)
+                    }
+                    (_, ErrorCode::ResourceExhausted) => {
+                        TurnDelivery::Deferred(MailDeferral::Capacity)
+                    }
+                    _ => TurnDelivery::Refused,
+                }
+            }
+            _ => verdict,
+        }
     }
 
     #[expect(clippy::too_many_arguments, reason = "guard, fence and explicit flag")]
@@ -2099,6 +2116,7 @@ impl SessionManager {
             let row = live.row.lock();
             !row.hidden
                 && row.state == SessionState::Idle
+                && live.phase() == index::Phase::Idle
                 && !live.mail_writer_failed.load(Ordering::Acquire)
         })
     }
