@@ -4,7 +4,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::io;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use parking_lot::{Mutex, RwLock};
@@ -157,7 +157,9 @@ struct Inner {
     config: SupervisorConfig,
     children: Mutex<HashMap<u64, Arc<ChildShared>>>,
     spawned_total: AtomicU64,
-    closing: AtomicBool,
+    closing: RwLock<bool>,
+    #[cfg(all(test, unix))]
+    test_admission: Mutex<Option<crate::tests::SpawnAdmission>>,
 }
 
 /// Spawns and tracks child processes. Cheap to clone; share one per daemon.
@@ -189,9 +191,16 @@ impl Supervisor {
                 config,
                 children: Mutex::new(HashMap::new()),
                 spawned_total: AtomicU64::new(0),
-                closing: AtomicBool::new(false),
+                closing: RwLock::new(false),
+                #[cfg(all(test, unix))]
+                test_admission: Mutex::new(None),
             }),
         }
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn set_test_admission(&self, admission: crate::tests::SpawnAdmission) {
+        *self.inner.test_admission.lock() = Some(admission);
     }
 
     /// Children spawned and not yet reaped.
@@ -251,7 +260,7 @@ impl Supervisor {
         removals: Option<&RwLock<BTreeSet<String>>>,
         protected_env: &[&str],
     ) -> Result<Child> {
-        if self.inner.closing.load(Ordering::Acquire) {
+        if *self.inner.closing.read() {
             return Err(ProcError::ShuttingDown);
         }
         let runtime = tokio::runtime::Handle::try_current().map_err(|e| ProcError::Io {
@@ -280,6 +289,23 @@ impl Supervisor {
         configure_unix_spawn(&mut cmd);
         #[cfg(windows)]
         cmd.creation_flags(0x0000_0200); // CREATE_NEW_PROCESS_GROUP
+
+        #[cfg(all(test, unix))]
+        let test_admission = self.inner.test_admission.lock().take();
+        #[cfg(all(test, unix))]
+        let test_start = test_admission.is_some_and(|admission| {
+            admission.pause();
+            true
+        });
+
+        let admission = self.inner.closing.read();
+        if *admission {
+            return Err(ProcError::ShuttingDown);
+        }
+        #[cfg(all(test, unix))]
+        if test_start {
+            return Err(ProcError::Unsupported("test process start"));
+        }
 
         let (
             reaper::Spawned {
@@ -349,11 +375,17 @@ impl Supervisor {
             },
             label,
         ));
+        drop(admission);
         Ok(Child {
             shared,
             stdout,
             removal_generation,
         })
+    }
+
+    fn close_and_snapshot(&self) -> Vec<Arc<ChildShared>> {
+        *self.inner.closing.write() = true;
+        self.inner.children.lock().values().cloned().collect()
     }
 
     /// Emergency stop: SIGKILL the process group of every live child, right
@@ -363,8 +395,7 @@ impl Supervisor {
     /// new spawns. Returns how many groups were signalled. A child reaped
     /// meanwhile is skipped by its gate.
     pub fn kill_all_now(&self) -> usize {
-        self.inner.closing.store(true, Ordering::Release);
-        let victims: Vec<Arc<ChildShared>> = self.inner.children.lock().values().cloned().collect();
+        let victims = self.close_and_snapshot();
         let mut signalled = 0;
         for victim in victims {
             match victim.kill_tree() {
@@ -384,8 +415,7 @@ impl Supervisor {
     /// Stdin pipes the caller took via [`Child::take_stdin`] cannot be closed
     /// from here; those children are stopped by SIGTERM/SIGKILL.
     pub async fn shutdown_all(&self, ladder: ShutdownLadder) -> ShutdownAllReport {
-        self.inner.closing.store(true, Ordering::Release);
-        let victims: Vec<Arc<ChildShared>> = self.inner.children.lock().values().cloned().collect();
+        let victims = self.close_and_snapshot();
         let mut report = ShutdownAllReport {
             total: victims.len(),
             ..ShutdownAllReport::default()

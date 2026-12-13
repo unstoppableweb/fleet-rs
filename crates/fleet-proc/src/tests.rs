@@ -6,6 +6,7 @@
     reason = "test helpers outside #[test] bodies"
 )]
 
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
@@ -491,6 +492,61 @@ async fn kill_all_now_kills_every_group_synchronously_and_refuses_new_spawns() {
     })
     .await;
     assert_eq!(sup.kill_all_now(), 0);
+}
+
+#[derive(Debug)]
+pub(crate) struct SpawnAdmission {
+    arrived: tokio::sync::oneshot::Sender<()>,
+    resume: mpsc::Receiver<()>,
+}
+
+impl SpawnAdmission {
+    pub(crate) fn pause(self) {
+        self.arrived.send(()).unwrap();
+        self.resume.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn graceful_stop_closes_admission_before_start() {
+    assert_stop_closes_admission(false).await;
+}
+
+#[tokio::test]
+async fn emergency_stop_closes_admission_before_start() {
+    assert_stop_closes_admission(true).await;
+}
+
+async fn assert_stop_closes_admission(emergency: bool) {
+    let supervisor = Supervisor::new();
+    let (arrived, reached_admission) = tokio::sync::oneshot::channel();
+    let (resume, suspended) = mpsc::channel();
+    supervisor.set_test_admission(SpawnAdmission {
+        arrived,
+        resume: suspended,
+    });
+    let spawning = supervisor.clone();
+    let spawn = tokio::task::spawn_blocking(move || spawning.spawn(SpawnSpec::new("test-start")));
+    tokio::time::timeout(Duration::from_secs(5), reached_admission)
+        .await
+        .unwrap()
+        .unwrap();
+
+    if emergency {
+        assert_eq!(supervisor.kill_all_now(), 0);
+    } else {
+        let report = supervisor.shutdown_all(quick_ladder()).await;
+        assert_eq!((report.total, report.failed), (0, 0));
+    }
+    resume.send(()).unwrap();
+
+    let result = spawn.await.unwrap();
+    assert!(
+        matches!(result, Err(ProcError::ShuttingDown)),
+        "expected closed admission, got {result:?}"
+    );
+    assert_eq!(supervisor.spawned_total(), 0);
+    assert_eq!(supervisor.live_count(), 0);
 }
 
 // ---- reapers (kqueue on macOS, tokio everywhere) ----------------------------------------
