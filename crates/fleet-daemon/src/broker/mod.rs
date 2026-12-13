@@ -271,6 +271,8 @@ pub(crate) struct Gates {
     pub(crate) send: crate::test_gate::Gate,
     /// Signals when the broker spawns a peer-mail worker.
     pub(crate) mail_spawned: crate::test_gate::Gate,
+    pub(crate) mail_taken: crate::test_gate::Gate,
+    pub(crate) mail_exiting: crate::test_gate::Gate,
     pub(crate) timer_claim: crate::test_gate::Gate,
     pub(crate) timer_wait: crate::test_gate::Gate,
     pub(crate) timer_exited: crate::test_gate::Gate,

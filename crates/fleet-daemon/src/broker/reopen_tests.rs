@@ -170,6 +170,80 @@ async fn provider_turn_end_wakes_queued_peer_mail() {
     .expect("provider turn and mail delivery exceeded the test bound");
 }
 
+fn queue_peer_mail(rig: &Rig, to: SessionId, text: &str) {
+    use super::state::Mail;
+    let mut state = rig.inner().state.lock();
+    state.restore_mail(
+        to,
+        vec![Mail {
+            from: SessionId::new(),
+            text: text.into(),
+            authority: None,
+        }],
+    );
+    rig.inner().interest_changed(&state, to);
+}
+
+async fn mail_step<T>(check: &str, event: impl Future<Output = T>) -> T {
+    let result = tokio::time::timeout(Duration::from_secs(120), event).await;
+    assert!(result.is_ok(), "{check} within the test bound");
+    result.unwrap()
+}
+
+#[tokio::test]
+async fn a_carrier_leaves_mail_behind_an_open_claim() {
+    let rig = Box::pin(mail_step("the mail rig opens", Rig::new())).await;
+    let root = mail_step("the recipient opens", rig.root()).await;
+    let inner = rig.inner();
+    let (taken, _release) = inner.gates.mail_taken.arm(root);
+    queue_peer_mail(&rig, root, "first head");
+    inner.spawn_mail(root);
+    mail_step("the head is claimed", taken).await.unwrap();
+    queue_peer_mail(&rig, root, "second head");
+    Box::pin(mail_step(
+        "the carrier turn ends",
+        rig.person_writes(root, "carrier"),
+    ))
+    .await;
+    let texts = mail_step("the transcript is available", rig.user_texts(root)).await;
+    let has_rider = texts.concat().contains("second head");
+    assert!(!has_rider, "the carrier takes no riders");
+    mail_step("the mail rig shuts down", rig.kernel.shutdown()).await;
+}
+
+#[tokio::test]
+async fn admission_keeps_work_when_the_mail_worker_exits() {
+    let rig = Box::pin(mail_step("the mail rig opens", Rig::new())).await;
+    let (dispatch, mut attempts) = tokio::sync::mpsc::unbounded_channel();
+    *rig.probe.dispatch.lock() = Some(dispatch);
+    let root = rig.root_with("fake:chunks=1,dispatch_gate=1");
+    let root = mail_step("the recipient opens", root).await;
+    let inner = rig.inner();
+    let (exiting, release) = inner.gates.mail_exiting.arm(root);
+    queue_peer_mail(&rig, root, "first head");
+    inner.spawn_mail(root);
+    let first = mail_step("the first head reaches dispatch", attempts.recv()).await;
+    let refused = Err(HarnessError::Unsupported("mail"));
+    first.unwrap().reply.send(refused).unwrap();
+    mail_step("the worker reaches exit", exiting).await.unwrap();
+    let (mut spawned, _signal) = inner.gates.mail_spawned.arm(root);
+    queue_peer_mail(&rig, root, "admitted head");
+    inner.after_idle(root);
+    let early = spawned.try_recv().is_ok();
+    if !early {
+        release.send(()).unwrap();
+    }
+    let next = tokio::time::timeout(Duration::from_secs(10), attempts.recv()).await;
+    let next = next.ok().flatten();
+    let admitted = next.as_ref().is_some_and(|attempt| {
+        matches!(attempt.input.content.as_slice(), [ContentBlock::Text { text }] if text.contains("admitted head"))
+    });
+    assert!(!early, "the worker keeps its claim through exit");
+    assert!(admitted, "the admitted head dispatches after release");
+    next.unwrap().reply.send(Ok(())).unwrap();
+    mail_step("the mail rig shuts down", rig.kernel.shutdown()).await;
+}
+
 #[tokio::test]
 async fn cutover_restart_clears_only_the_provider_turn_with_cessation_proof() {
     use fleet_core::event::{EventKind, Provenance};

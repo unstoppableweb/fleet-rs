@@ -1157,6 +1157,8 @@ pub(crate) struct State {
     pub(super) startup_wakes: Option<HashSet<SessionId>>,
     pub(super) fresh_scans: BTreeMap<SessionId, super::settle::FreshScan>,
     pub(crate) mail: HashMap<SessionId, VecDeque<Mail>>,
+    // The claimed prefix stays in the queue and counts against both caps.
+    mail_claims: HashMap<SessionId, (Life, usize)>,
     /// Parents that cannot take a notice now (see [`Away`]).
     pub(crate) away: HashMap<SessionId, Away>,
     /// The last [`Life`] handed out.
@@ -1948,6 +1950,32 @@ impl State {
 
     // ---- agent mail ----------------------------------------------------------------
 
+    pub(super) fn claim_mail(&mut self, to: SessionId, limit: usize) -> Option<Life> {
+        let count = self.mail.get(&to)?.len().min(limit);
+        if count == 0 || self.mail_claims.contains_key(&to) {
+            return None;
+        }
+        let token = self.new_life();
+        self.mail_claims.insert(to, (token, count));
+        Some(token)
+    }
+
+    pub(super) fn finish_mail(&mut self, to: SessionId, token: Life, keep: bool) -> bool {
+        let Some(&(current, count)) = self.mail_claims.get(&to) else {
+            return false;
+        };
+        if current != token {
+            return false;
+        }
+        self.mail_claims.remove(&to);
+        if !keep {
+            for _ in 0..count {
+                self.pop_mail(to);
+            }
+        }
+        true
+    }
+
     /// Queues `mail` for `to`.
     pub(crate) fn push_mail(
         &mut self,
@@ -1990,6 +2018,7 @@ impl State {
 
     /// Every message waiting for `to`, oldest first.
     pub(crate) fn take_mail(&mut self, to: SessionId) -> Vec<Mail> {
+        self.mail_claims.remove(&to);
         let taken: Vec<Mail> = self.mail.remove(&to).map(Vec::from).unwrap_or_default();
         let bytes: usize = taken.iter().map(|m| m.text.len()).sum();
         self.queued_bytes = self.queued_bytes.saturating_sub(bytes);
@@ -2003,9 +2032,10 @@ impl State {
             return;
         }
         self.queued_bytes += mails.iter().map(|m| m.text.len()).sum::<usize>();
+        let claimed = self.mail_claims.get(&to).map_or(0, |(_, count)| *count);
         let queue = self.mail.entry(to).or_default();
         for mail in mails.into_iter().rev() {
-            queue.push_front(mail);
+            queue.insert(claimed, mail);
         }
     }
 

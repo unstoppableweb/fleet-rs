@@ -2080,7 +2080,7 @@ impl SessionManager {
     pub(crate) fn accepts_idle_mail(&self, id: SessionId) -> bool {
         self.env.index.live(id).is_some_and(|live| {
             let row = live.row.lock();
-            !row.hidden && row.state == SessionState::Idle
+            !row.hidden && row.state == SessionState::Idle && live.phase() == index::Phase::Idle
         })
     }
 
