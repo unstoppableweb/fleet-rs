@@ -86,7 +86,7 @@ creation, independently of `--plugin`.
 
 - A project default only affects **new** sessions; existing sessions are untouched.
 - Fleet stores a session change at once. A running turn continues with its current configuration.
-  Claude managed MCP changes stay pending until restart or park. This includes catalog removal and credential clearing.
+  Claude managed MCP changes stay pending until restart or park. This includes catalog removal, credential clearing, or a per-session disable.
   The CLI and GUI use a general pending label
   until the harness has caught up. The composer's command list
   (`fleet session commands <ses>`) follows the stored selection immediately and
