@@ -4105,10 +4105,21 @@ that harness is gone or at its usage limit and costs no model call.
   files also requires a single hard link (`links == 1`). Tightening an
   existing owned directory updates only that directory's DACL via
   `SetKernelObjectSecurity` without rewriting pre-existing descendants, so
-  callers verify any pre-existing child before trusting it. Directory moves
-  (`move_dir_handle_into`) require an owner-only DACL on `src` and recheck the
-  handle identity after the rename. The move supports a `src` that only its
-  owner changes.
+  callers verify any pre-existing child before trusting it. New private
+  directories keep a metadata-only handle open across the handoff to the
+  shared reopen and recheck `StableFileId` by parent and name. Atomic file
+  publication uses `StagedPrivateFile`: it verifies strict private `dir` and
+  `dst`, creates an async `SHARE_NONE` handle, holds an `RWH` oplock across
+  the `O:{sid}D:P(A;;FR;;;OW)` DACL transition, renames into `dst`, and
+  restores `O:{sid}D:P(A;;FA;;;{sid})`. Private moves
+  (`move_private_dir_into`, `move_private_file_into`) verify strict private
+  `src_parent` and `dst`, verify `src` owner before locking `src` with
+  `O:{sid}D:P(A;;FR;;;OW)` (using async `SHARE_NONE` and an `RWH` oplock for
+  files, `SHARE_NO_DELETE` for directories), verify staging and destination
+  handles, and on post-stage failure rename `src` back first and restore the
+  owner-only DACL only after rename-back succeeds. No daemon code calls
+  `StagedPrivateFile` or the private move helpers: the daemon private writer
+  and the token write do not use them.
 
 ## 5. Persistence (`fleet-store`)
 
