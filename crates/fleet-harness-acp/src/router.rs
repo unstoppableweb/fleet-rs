@@ -1252,10 +1252,11 @@ impl NewGuard {
                 }
                 route.cloned().ok_or_else(provisional_ingress_lost)?
             };
+            let reserve_end = end.min(Instant::now() + self.router.stall_timeout);
             let permit = tokio::select! {
                 biased;
                 () = next.delivery.cancelled() => return Err(provisional_ingress_lost()),
-                permit = tokio::time::timeout_at(end, next.tx.reserve()) => permit,
+                permit = tokio::time::timeout_at(reserve_end, next.tx.reserve()) => permit,
             };
             let Ok(Ok(permit)) = permit else {
                 return Err(HarnessError::Timeout("finish ACP provisional handoff"));
@@ -2663,6 +2664,26 @@ mod tests {
         assert!(matches!(existing.try_recv(), Ok(Inbound::Update(value)) if value == update(8)));
         assert!(matches!(existing.try_recv(), Ok(Inbound::Update(value)) if value == update(10)));
         assert!(router.inner.lock().staged.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_backed_up_inbox_after_a_prompt_reply_keeps_the_stall_limit() {
+        let stall = Duration::from_secs(10);
+        let router = Arc::new(Router::new(stall));
+        let end = Instant::now() + Duration::from_secs(120);
+        let guard = router.begin_new(end, None).await.unwrap();
+        router.route_update("new", update(1)).await;
+        let (tx, mut rx) = mpsc::channel(1);
+        tx.try_send(Inbound::Update(update(0))).unwrap();
+        router.register("new", tx, noop(), noop()).unwrap();
+        let (finished, ()) = tokio::join!(guard.finish(end), async {
+            tokio::time::sleep(stall + Duration::from_secs(1)).await;
+            rx.try_recv().unwrap();
+        });
+        assert!(
+            matches!(finished, Err(fleet_harness::HarnessError::Timeout(_))),
+            "staged inbox wait stops at its stall limit"
+        );
     }
 
     #[tokio::test]

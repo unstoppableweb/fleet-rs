@@ -66,6 +66,40 @@ async fn open_succeeds_when_session_new_replies_after_twelve_seconds() {
     assert!(result.is_ok(), "open succeeds with a 12 s reply");
 }
 
+#[tokio::test(start_paused = true)]
+async fn an_open_that_the_caller_cancels_logs_one_cancelled_step() {
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .json()
+        .with_writer(log.reopen().unwrap())
+        .finish();
+    let _trace = tracing::subscriber::set_default(subscriber);
+    let (conn, mut peer) = connect_prompt_peer(Connection::in_memory(STALL)).await;
+    let tuning = Tuning {
+        new_session_timeout: STALL * 4,
+        compact_timeout: STALL,
+        cancel_grace: STALL,
+        close_timeout: STALL,
+        emit_replay: false,
+    };
+    let spec = SessionSpec::new(SessionId::new(), HarnessKind::Acp, std::env::temp_dir());
+    let (sink, _events) = fleet_harness::sink::channel(8);
+    let open = open_test_session(Slot::in_memory(conn), spec, sink, tuning, None);
+    let (result, request) =
+        Box::pin(async { tokio::join!(tokio::time::timeout(STALL * 2, open), peer.recv()) }).await;
+    assert_eq!(request["method"], "session/new");
+    assert!(result.is_err(), "the caller deadline expires");
+
+    let events: Vec<Value> = std::fs::read_to_string(log.path())
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .filter(|event: &Value| event["fields"]["step"] == "session/new")
+        .collect();
+    assert_eq!(events.len(), 1, "one started New step is logged");
+    assert_eq!(events[0]["fields"]["outcome"], "cancelled");
+}
+
 async fn test_slot(
     pool: &crate::pool::Pool,
     conn: &Connection,

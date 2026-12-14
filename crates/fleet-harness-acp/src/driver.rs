@@ -939,11 +939,11 @@ impl HarnessDriver for AcpDriver {
                 )
                 .await?;
             let conn = slot.connection();
-            let started = Instant::now();
+            let step = OpenStep::new("initialize", spec.session);
             let ready = tokio::time::timeout_at(open_deadline, conn.wait_ready())
                 .await
                 .unwrap_or(Err(HarnessError::Timeout("initialize ACP connection")));
-            log_open_step("initialize", spec.session, started, &ready);
+            step.finish(&ready);
             ready?;
             if let Some((_, committed)) = &spec.open_authority {
                 committed.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1021,27 +1021,45 @@ impl HarnessDriver for AcpDriver {
     }
 }
 
-pub(crate) fn log_open_step<T>(
+pub(crate) struct OpenStep {
     step: &'static str,
     attempt_id: SessionId,
     started: Instant,
-    result: &Result<T, HarnessError>,
-) {
-    let outcome = match result {
-        Ok(_) => "ok",
-        Err(HarnessError::Timeout(_)) => "timeout",
-        Err(HarnessError::Closed) => "closed",
-        Err(_) => "error",
-    };
-    tracing::info!(
-        name: "acp_open_step",
-        parent: None,
-        step,
-        elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-        outcome,
-        %attempt_id,
-        "acp_open_step"
-    );
+    outcome: &'static str,
+}
+
+impl OpenStep {
+    pub(crate) fn new(step: &'static str, attempt_id: SessionId) -> Self {
+        Self {
+            step,
+            attempt_id,
+            started: Instant::now(),
+            outcome: "cancelled",
+        }
+    }
+
+    pub(crate) fn finish<T>(mut self, result: &Result<T, HarnessError>) {
+        self.outcome = match result {
+            Ok(_) => "ok",
+            Err(HarnessError::Timeout(_)) => "timeout",
+            Err(HarnessError::Closed) => "closed",
+            Err(_) => "error",
+        };
+    }
+}
+
+impl Drop for OpenStep {
+    fn drop(&mut self) {
+        tracing::info!(
+            name: "acp_open_step",
+            parent: None,
+            step = self.step,
+            elapsed_ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            outcome = self.outcome,
+            attempt_id = %self.attempt_id,
+            "acp_open_step"
+        );
+    }
 }
 
 fn close_retry_outcome<Reply>(

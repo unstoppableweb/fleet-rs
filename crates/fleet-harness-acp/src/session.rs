@@ -108,7 +108,7 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 
 use crate::agents::{ANTIGRAVITY_ID, AcpAgentConfig};
 use crate::connection::{AgentCaps, CancelTicket, Connection, Cx, FenceTicket, Lost, PromptTicket};
-use crate::driver::{capabilities_for, log_open_step};
+use crate::driver::{OpenStep, capabilities_for};
 use crate::guard::{ProcessPrompts, PromptGuard, PromptKey, PromptSettlement};
 use crate::pool::Slot;
 use crate::question_form::{FormAnswers, FormError};
@@ -2760,7 +2760,7 @@ pub(crate) async fn open(
                     _pin: source.journal.pin_attempt(attempt),
                 })
             });
-            let started = creating.then(Instant::now);
+            let step = creating.then(|| OpenStep::new("session/new", spec.session));
             let result = tokio::time::timeout_at(guard.deadline(), async {
                 guard.confirm_ingress()?;
                 match &origin {
@@ -2797,8 +2797,8 @@ pub(crate) async fn open(
             })
             .await
             .unwrap_or(Err(HarnessError::Timeout("ACP provisional native reply")));
-            if let Some(started) = started {
-                log_open_step("session/new", spec.session, started, &result);
+            if let Some(step) = step {
+                step.finish(&result);
             }
             let (opened, mut slot) = match result {
                 Ok(opened) => opened,
