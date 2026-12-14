@@ -2051,7 +2051,10 @@ impl State {
         taken
     }
 
-    /// Puts the claimed head and riders back in the queue by their own claim token.
+    /// Reinserts messages that were already accepted, in their original order.
+    /// They go behind the prefix of an open claim, or at the front when the caller
+    /// has settled its own claim. The caller checks the claim token. The caps and
+    /// the byte budget do not apply.
     pub(crate) fn restore_mail(&mut self, to: SessionId, mails: Vec<Mail>) {
         if mails.is_empty() {
             return;

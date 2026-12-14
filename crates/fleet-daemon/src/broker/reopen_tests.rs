@@ -518,8 +518,12 @@ async fn the_caps_hold_with_a_worker_claim_and_a_carrier_claim() {
             text: text.into(),
             authority: None,
         };
-        queue_peer_mail(&rig, root, "a");
         let uses_worker = root == worker_root;
+        let claimed = 1 + usize::from(!uses_worker);
+        if !uses_worker {
+            queue_peer_mail(&rig, root, "b");
+        }
+        queue_peer_mail(&rig, root, "a");
         let carrier = (!uses_worker).then(|| prepare_mail_carrier(&rig, root).claim.unwrap());
         let mut worker = uses_worker.then(|| Box::pin(inner.claim_mail_worker(root).1));
         let attempt = match &mut worker {
@@ -527,29 +531,32 @@ async fn the_caps_hold_with_a_worker_claim_and_a_carrier_claim() {
             None => None,
         };
         let count = Caps {
-            mail: 3,
+            mail: claimed + 2,
             ..Caps::UNBOUNDED
         };
         let bytes = Caps {
-            budget: 3,
+            budget: count.mail as u64,
             ..Caps::UNBOUNDED
         };
         {
             let mut st = inner.state.lock();
             st.push_mail(root, mail("c"), caps).unwrap();
-            st.restore_mail(root, vec![mail("b")]);
+            let before = st.mail[&root].iter().map(|mail| mail.text.as_str());
+            assert!(before.eq(["a", "b"][..claimed].iter().copied().chain(["c"])));
+            st.restore_mail(root, vec![mail("x")]);
             for limit in [count, bytes] {
                 let error = st.push_mail(root, mail("x"), limit).err();
                 assert_eq!(error.map(|error| error.code), Some("capacity_exceeded"));
             }
         }
         let queue = mail_queue(&rig, root);
-        assert_eq!(queue, ["a", "b", "c"], "put-back follows the prefix");
+        let expected = [&["a", "b"][..claimed], &["x", "c"]].concat();
+        assert_eq!(queue, expected, "put-back follows the prefix");
         drop(worker);
         if let Some(carrier) = carrier {
             carrier.commit();
         }
-        assert_eq!(mail_queue(&rig, root), ["b", "c"]);
+        assert_eq!(mail_queue(&rig, root), ["x", "c"]);
         inner.state.lock().push_mail(root, mail("x"), caps).unwrap();
         finish_gated_mail(&rig, root, attempt).await;
     }

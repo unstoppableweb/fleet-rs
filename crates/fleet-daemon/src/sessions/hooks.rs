@@ -145,7 +145,9 @@ pub trait TurnClaim: Send {
     /// The turn did not start: hand the held input back.
     fn undo(self: Box<Self>);
     /// The dispatch result is unknown: hand input back without replaying the mail wake.
-    fn restore_after_unknown_dispatch(self: Box<Self>);
+    fn restore_after_unknown_dispatch(self: Box<Self>) {
+        self.undo();
+    }
 }
 
 #[derive(Clone)]
