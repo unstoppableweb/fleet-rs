@@ -50,6 +50,8 @@ pub(crate) mod test_gate;
 pub mod test_support;
 pub mod usage_resume;
 pub mod watch_source;
+#[cfg(windows)]
+pub mod win_fs;
 pub mod worktrees;
 
 pub use config::{DaemonConfig, Paths};
