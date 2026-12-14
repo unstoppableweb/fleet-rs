@@ -4117,7 +4117,9 @@ that harness is gone or at its usage limit and costs no model call.
   `O:{sid}D:P(A;;FR;;;OW)` (using async `SHARE_NONE` and an `RWH` oplock for
   files, `SHARE_NO_DELETE` for directories), verify staging and destination
   handles, and on post-stage failure rename `src` back first and restore the
-  owner-only DACL only after rename-back succeeds.
+  owner-only DACL only after rename-back succeeds. No daemon code calls
+  `StagedPrivateFile` or the private move helpers: the daemon private writer
+  and the token write do not use them.
 
 ## 5. Persistence (`fleet-store`)
 
