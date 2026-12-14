@@ -555,12 +555,11 @@ impl HarnessDriver for FakeDriver {
                             None => policy.remove(name),
                         },
                     );
-                    let program = if cfg!(target_os = "macos") {
-                        "/bin/cat"
-                    } else {
-                        "cat"
-                    };
                     spec.ensure_can_open()?;
+                    #[cfg(target_os = "macos")]
+                    let program = fake_cat(&spec.env)?;
+                    #[cfg(not(target_os = "macos"))]
+                    let program = "cat";
                     Some(
                         supervisor
                             .spawn(
@@ -569,7 +568,7 @@ impl HarnessDriver for FakeDriver {
                                     .label(format!("fake-{}", spec.session)),
                             )
                             .map_err(|e| HarnessError::Launch {
-                                program: program.into(),
+                                program: "cat".into(),
                                 message: e.to_string(),
                             })?,
                     )
@@ -629,6 +628,26 @@ impl HarnessDriver for FakeDriver {
             enqueue,
         }))
     }
+}
+
+#[cfg(target_os = "macos")]
+fn fake_cat(edits: &[(String, Option<String>)]) -> Result<std::path::PathBuf, HarnessError> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let path = match edits.iter().rfind(|(name, _)| name == "PATH") {
+        Some((_, value)) => value.as_ref().map(std::ffi::OsString::from),
+        None => std::env::var_os("PATH"),
+    };
+    path.iter()
+        .flat_map(std::env::split_paths)
+        .filter_map(|dir| std::path::absolute(dir.join("cat")).ok())
+        .find(|path| {
+            path.metadata()
+                .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        })
+        .ok_or_else(|| HarnessError::Launch {
+            program: "cat".into(),
+            message: "not found in the child PATH".into(),
+        })
 }
 
 struct Shared {
