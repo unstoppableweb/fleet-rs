@@ -426,7 +426,7 @@ impl Env {
         request: OpenRequest<'_>,
         options: Option<&SendOptions>,
         mut plan: TurnPlan,
-    ) -> ServiceResult<(TurnId, bool)> {
+    ) -> ServiceResult<(TurnId, bool, super::ActorLife)> {
         let restart_continuation = plan.restart_continuation;
         let continuation = options.is_some() && plan.dispatch_fence.is_some();
         self.check_open().map_err(ServiceError::not_sent)?;
@@ -561,9 +561,10 @@ impl Env {
                         attempts -= 1;
                         continue;
                     }
+                    let life = || live.generation.clone();
                     match sent {
-                        Ok(StartTurnOutcome::Started(turn)) => return Ok((turn, false)),
-                        Ok(StartTurnOutcome::Held(turn)) => return Ok((turn, true)),
+                        Ok(StartTurnOutcome::Started(turn)) => return Ok((turn, false, life())),
+                        Ok(StartTurnOutcome::Held(turn)) => return Ok((turn, true, life())),
                         Err(CallError::Rejected(e)) => return Err(e),
                         Err(CallError::Busy(e)) | Ok(StartTurnOutcome::RetryAfterUnsentEnd(e))
                             if plan.scheduled && options.is_none_or(|o| !o.steer) =>
@@ -721,7 +722,7 @@ impl Env {
                             (options, plan),
                         ))
                         .await
-                        .map(|turn| (turn, false));
+                        .map(|(turn, life)| (turn, false, life));
                     }
                     // Someone claimed it between the lookup and the claim.
                 }
@@ -848,7 +849,7 @@ impl Env {
         provenance: Provenance,
         request: OpenRequest<'_>,
         (options, plan): (Option<&SendOptions>, TurnPlan),
-    ) -> ServiceResult<TurnId> {
+    ) -> ServiceResult<(TurnId, super::ActorLife)> {
         let origin = request.origin;
         let session = self
             .store()
@@ -972,7 +973,7 @@ impl Env {
         provenance: Provenance,
         request: OpenRequest<'_>,
         (mut plan, retry_busy): (TurnPlan, bool),
-    ) -> ServiceResult<TurnId> {
+    ) -> ServiceResult<(TurnId, super::ActorLife)> {
         let id = session.id;
         let applying = plan.hand_off
             || session
@@ -1134,7 +1135,7 @@ impl Env {
             live.seen_by_person();
         }
         drop(reopening);
-        Ok(turn)
+        Ok((turn, live.generation.clone()))
     }
 
     /// Opens the harness of a session that has none (parked, or a stopped one

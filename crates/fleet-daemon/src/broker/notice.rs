@@ -1609,6 +1609,8 @@ impl Inner {
                 }
             };
             let _ = cancel.run_until_cancelled(poll).await;
+            #[cfg(test)]
+            inner.gates.mail_timer_exited.signal(session);
         });
     }
 
@@ -1640,19 +1642,19 @@ impl Inner {
                 Ok(())
             })
         });
-        let actor = self.sessions.mail_actor(session);
         worker.may_send = true;
         let sent = self
             .sessions
-            .send_turn_as_guarded(
+            .send_turn_with_dispatch_fence(
                 &notice_ctx(),
                 session,
                 mail_input(&mail.from, &mail.text),
                 Provenance::Agent { from: mail.from },
                 Some(guard),
+                None,
+                false,
             )
-            .await
-            .map(|_| ());
+            .await;
         let retry = sent
             .as_ref()
             .is_err_and(|e| matches!(classify(e), Delivery::Later | Delivery::Retry));
@@ -1666,7 +1668,8 @@ impl Inner {
             .mail_exiting
             .pause_with(session, sent.as_ref().err().map(|error| error.code))
             .await;
-        if let Some(idle) = worker.finish(retry, actor.filter(|_| sent.is_ok()))
+        let sent_by = sent.as_ref().ok().map(|(_, life)| life.clone());
+        if let Some(idle) = worker.finish(retry, sent_by)
             && (!retry || (idle && sent.as_ref().is_err_and(|error| error.not_sent)))
         {
             self.spawn_mail(session, idle);

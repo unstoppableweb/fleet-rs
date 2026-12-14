@@ -830,7 +830,7 @@ impl SessionManager {
                 },
             )
             .await
-            .map(|(turn, _)| turn);
+            .map(|(turn, ..)| turn);
         (sent, delivery.may_run())
     }
 
@@ -866,6 +866,7 @@ impl SessionManager {
     ) -> ServiceResult<TurnId> {
         self.send_turn_with_dispatch_fence(ctx, id, input, provenance, guard, None, false)
             .await
+            .map(|(turn, _)| turn)
     }
 
     #[expect(clippy::too_many_arguments, reason = "guard, fence and explicit flag")]
@@ -878,7 +879,7 @@ impl SessionManager {
         guard: Option<crate::reach::SendGuard>,
         dispatch_fence: Option<Arc<crate::broker::FollowupDispatch>>,
         explicit: bool,
-    ) -> ServiceResult<TurnId> {
+    ) -> ServiceResult<(TurnId, ActorLife)> {
         let origin = OpenOrigin::from_turn(&ctx.caller, &provenance);
         self.env
             .send_turn_inner(
@@ -896,7 +897,7 @@ impl SessionManager {
                 },
             )
             .await
-            .map(|(turn, _)| turn)
+            .map(|(turn, _, life)| (turn, life))
     }
 
     pub async fn send_turn_with_options(
@@ -943,6 +944,7 @@ impl SessionManager {
                 },
             )
             .await
+            .map(|(turn, held, _)| (turn, held))
     }
 
     pub(crate) async fn send_person_continuation(
@@ -970,7 +972,7 @@ impl SessionManager {
                 },
             )
             .await
-            .map(|(turn, _)| turn)
+            .map(|(turn, ..)| turn)
     }
 
     /// A scheduled send firing: [`SessionManager::send_turn_with_options`]
@@ -1046,7 +1048,7 @@ impl SessionManager {
                 },
             )
             .await
-            .map(|(turn, _)| turn)
+            .map(|(turn, ..)| turn)
     }
 
     /// Pauses a session's next turn start right before its last checks (the
@@ -2079,8 +2081,7 @@ impl SessionManager {
     }
 
     pub(crate) fn mail_actor(&self, id: SessionId) -> Option<ActorLife> {
-        let live = self.env.index.live(id)?;
-        (live.phase() != index::Phase::Closing).then(|| live.generation.clone())
+        Some(self.env.index.live(id)?.generation.clone())
     }
 
     pub(crate) fn mail_timer_ready(&self, id: SessionId, actor: &ActorLife) -> bool {

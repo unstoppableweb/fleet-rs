@@ -9276,9 +9276,9 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     flood of accepted work can hold, which waiting longer cannot.
 
     After a send of queued mail succeeds, a waiting message arms one timer for
-    that actor life. It checks, 250 ms apart, that the actor is idle and the
-    store holds no execution fence, then makes one start attempt and ends. It
-    also ends when the actor life ends, the queue is taken or the daemon stops.
+    that actor life. An active timer takes priority over idle wakes. The timer
+    checks a store snapshot before it claims the next head. The timer treats a
+    success result from the session API as the signal to claim the next head.
   - *Notices* are batched `Limits.notice_quiet` (750 ms) after the latest,
     `notice_cap` (2.5 s) after the first. Idle parent: a turn with
     `Provenance::DelegateNotice{child}`; busy: normally delivered when its turn ends,

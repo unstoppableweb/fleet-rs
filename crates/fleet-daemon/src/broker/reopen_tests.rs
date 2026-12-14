@@ -707,6 +707,7 @@ async fn a_carrier_claim_cancels_the_mail_timer() {
         let (rig, root, mut attempts) = Box::pin(gated_mail_rig()).await;
         let inner = rig.inner();
         let (finished, _signal) = inner.gates.mail_finished.arm(root);
+        let (timer_exited, _signal) = inner.gates.mail_timer_exited.arm(root);
         queue_peer_mail(&rig, root, "!wait");
         inner.spawn_mail(root, false);
         let attempt = retry_dispatch(&mut attempts).await;
@@ -717,20 +718,17 @@ async fn a_carrier_claim_cancels_the_mail_timer() {
             has_mail_timer(&rig, root),
             "a waiting message arms the mail timer"
         );
-        if carrier {
-            let claim = prepare_mail_carrier(&rig, root).claim.unwrap();
-            assert!(
-                !has_mail_timer(&rig, root),
-                "the carrier cancels the mail timer"
-            );
-            claim.restore_after_unknown_dispatch();
+        let claim = if carrier {
+            prepare_mail_carrier(&rig, root).claim
         } else {
             queue_peer_mail(&rig, root, "restored rider");
+            None
+        };
+        let exited = tokio::time::timeout(Duration::from_secs(5), timer_exited).await;
+        assert!(matches!(exited, Ok(Ok(()))), "the mail timer exits");
+        if carrier {
+            claim.unwrap().restore_after_unknown_dispatch();
         }
-        assert!(
-            !has_mail_timer(&rig, root),
-            "restoring mail cancels the mail timer"
-        );
         Box::pin(rig.kernel.shutdown()).await;
     }
 }
@@ -771,12 +769,38 @@ async fn an_empty_mail_queue_releases_broker_interest() {
 
 #[tokio::test]
 async fn queued_mail_moves_after_a_sent_turn_ends_without_a_wake() {
-    Box::pin(mail_moves_without_wake(false)).await;
+    Box::pin(mail_moves_without_wake(false, false)).await;
 }
 
 #[tokio::test]
 async fn the_mail_timer_starts_the_next_head_after_a_sent_turn() {
-    Box::pin(mail_moves_without_wake(true)).await;
+    Box::pin(mail_moves_without_wake(true, false)).await;
+}
+
+#[tokio::test]
+async fn the_mail_timer_starts_on_the_actor_that_sent_the_head() {
+    Box::pin(mail_moves_without_wake(true, true)).await;
+}
+
+#[tokio::test]
+async fn the_mail_timer_keeps_its_actor_during_a_refused_close() {
+    let rig = Box::pin(Rig::new()).await;
+    let refusal = rig.probe.close_refusal.get_or_init(Arc::default);
+    let root = Box::pin(rig.root()).await;
+    let sessions = &rig.kernel.sessions;
+    let actor = sessions.mail_actor(root).unwrap();
+    let (closing, release) = rig.probe.close_without_exit.arm(root);
+    *refusal.lock() = Some(root);
+    let check = async {
+        mail_step("the close starts", closing).await.unwrap();
+        let same = sessions.mail_actor(root).as_ref() == Some(&actor);
+        release.send(()).unwrap();
+        same
+    };
+    let (park, same) = tokio::join!(Box::pin(sessions.park(root)), check);
+    assert!(park.is_err(), "the harness refuses the close");
+    assert!(same, "a closing actor keeps its generation");
+    Box::pin(rig.kernel.shutdown()).await;
 }
 
 fn has_mail_timer(rig: &Rig, root: SessionId) -> bool {
@@ -797,8 +821,15 @@ async fn mail_timer_rig() -> (
     (rig, root, attempts)
 }
 
-async fn mail_moves_without_wake(skip_event: bool) {
+async fn mail_moves_without_wake(skip_event: bool, restart: bool) {
     let (rig, root, mut attempts) = Box::pin(mail_timer_rig()).await;
+    let sessions = &rig.kernel.sessions;
+    let previous = sessions.mail_actor(root);
+    if restart {
+        use fleet_core::Change::{Keep, Set};
+        let settings = sessions.update_settings(root, Set("fake-deep".into()), Keep, None, None);
+        Box::pin(settings).await.unwrap();
+    }
     let inner = rig.inner();
     queue_peer_mail(&rig, root, "!wait");
     inner.spawn_mail(root, false);
@@ -810,6 +841,15 @@ async fn mail_moves_without_wake(skip_event: bool) {
         (state.mail.get(&root)?.front()?.text == "next head").then_some(())
     })
     .await;
+    if restart {
+        let actor = sessions.mail_actor(root);
+        let state = inner.state.lock();
+        let timer_actor = state.mail_waits.get(&root).map(|(life, _)| life);
+        assert!(
+            actor != previous && timer_actor == actor.as_ref(),
+            "the replacement actor owns the mail timer"
+        );
+    }
     let check = if skip_event {
         inner.gates.skip_mail_turn_end.arm(root);
         "the timer starts the next head"
@@ -2492,6 +2532,7 @@ impl HarnessDriver for ControlledFake {
                 interrupt: Arc::clone(&self.interrupt),
                 retry_failures: AtomicUsize::new(retry_failures),
                 close_without_exit,
+                close_pause: Arc::clone(&self.close_without_exit),
                 session,
                 close_refusal,
                 panic_on_park,
@@ -2532,6 +2573,7 @@ struct GatedHarness {
     interrupt: InterruptProbe,
     retry_failures: AtomicUsize,
     close_without_exit: Option<(SessionId, Arc<crate::test_gate::Gate>)>,
+    close_pause: Arc<crate::test_gate::Gate>,
     session: SessionId,
     close_refusal: Option<Arc<Mutex<Option<SessionId>>>>,
     panic_on_park: bool,
@@ -2656,9 +2698,12 @@ impl HarnessSession for GatedHarness {
         &self,
         mode: fleet_harness::CloseMode,
     ) -> Result<fleet_core::model::NativeRef, HarnessError> {
-        if let Some(refusal) = &self.close_refusal
-            && refusal.lock().take_if(|id| *id == self.session).is_some()
-        {
+        let refused = self
+            .close_refusal
+            .as_ref()
+            .is_some_and(|refusal| refusal.lock().take_if(|id| *id == self.session).is_some());
+        if refused {
+            self.close_pause.pause(self.session).await;
             return Err(HarnessError::Unavailable("close not accepted".into()));
         }
         assert!(

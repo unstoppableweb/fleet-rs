@@ -276,6 +276,7 @@ pub(crate) struct Gates {
     pub(crate) mail_taken: crate::test_gate::Gate,
     pub(crate) mail_exiting: crate::test_gate::Gate<Option<fleet_protocol::error::ErrorCode>>,
     pub(crate) mail_finished: crate::test_gate::Gate,
+    pub(crate) mail_timer_exited: crate::test_gate::Gate,
     pub(crate) timer_claim: crate::test_gate::Gate,
     pub(crate) timer_wait: crate::test_gate::Gate,
     pub(crate) timer_exited: crate::test_gate::Gate,
