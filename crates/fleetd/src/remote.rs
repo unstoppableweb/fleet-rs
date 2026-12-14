@@ -1061,7 +1061,7 @@ mod tests {
 
             // A process exit must preserve the final event from its real Shutdown path.
             client.shutdown().await.unwrap();
-            tokio::time::timeout(WAIT, rpc.closed()).await.unwrap();
+            let close_reason = tokio::time::timeout(WAIT, rpc.closed()).await.unwrap();
             assert!(
                 tokio::time::timeout(WAIT, child.wait())
                     .await
@@ -1072,6 +1072,7 @@ mod tests {
             let ended = events
                 .try_recv()
                 .expect("session.ended must precede RPC close and process exit");
+            assert_eq!(close_reason, CloseReason::PeerClosed);
             assert_eq!(
                 ended.get("reason").and_then(Value::as_str),
                 Some("disconnected")

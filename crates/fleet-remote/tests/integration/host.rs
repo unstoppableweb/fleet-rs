@@ -883,6 +883,14 @@ async fn lease_revocation_and_host_stop_send_ended_before_close() {
                 .expect("lease termination must close session within five seconds");
             host.stop().await;
         } else {
+            struct ResetHold;
+            impl Drop for ResetHold {
+                fn drop(&mut self) {
+                    fleet_relay::testing::HOLD_UNTIL_DRAIN.with(|hold| hold.send_replace(false));
+                }
+            }
+            let _reset = ResetHold;
+            fleet_relay::testing::HOLD_UNTIL_DRAIN.with(|hold| hold.send_replace(true));
             host.stop().await;
         }
         tokio::time::timeout(Duration::from_secs(5), rpc.closed())
