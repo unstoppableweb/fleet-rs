@@ -1040,14 +1040,15 @@ pub(crate) async fn queued_run_tool_response_for_test(
     ctx: RequestCtx,
     revoke: bool,
     goodbye: bool,
-) -> Response {
+) -> Result<Response, Box<dyn std::error::Error>> {
+    use fleet_core::event::ApprovalShapes;
     use fleet_protocol::ClientCodec;
 
     const WAIT: Duration = Duration::from_secs(30);
     let caller = ctx.caller.clone();
     let (out, pending) = mpsc::channel(1);
-    let permits = || Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
-    tokio::time::timeout(
+    let permits = || Arc::new(Semaphore::new(1)).try_acquire_owned();
+    Box::pin(tokio::time::timeout(
         WAIT,
         run_request(
             Arc::clone(&kernel),
@@ -1059,9 +1060,9 @@ pub(crate) async fn queued_run_tool_response_for_test(
                 args: serde_json::json!({"scope":"tree"}),
             },
             out,
-            (permits(), permits()),
+            (permits()?, permits()?),
             Understands {
-                shapes: Default::default(),
+                shapes: ApprovalShapes::default(),
                 queued_turn_replies: false,
                 held_turn_replies: false,
                 compact_thread_reply: false,
@@ -1075,25 +1076,19 @@ pub(crate) async fn queued_run_tool_response_for_test(
             None,
             None,
         ),
-    )
-    .await
-    .unwrap();
+    ))
+    .await?;
     assert_eq!(pending.len(), 1);
     if revoke {
-        kernel
-            .sessions
-            .park(*caller.session().unwrap())
-            .await
-            .unwrap();
+        let session = caller.session().ok_or("missing caller session")?;
+        kernel.sessions.park(*session).await?;
     }
 
-    let (sender, receiver) = tokio::net::UnixStream::pair().unwrap();
+    let (sender, receiver) = tokio::net::UnixStream::pair()?;
     let (_, write_half) = sender.into_split();
     let (close, mode) = watch::channel(None);
     if goodbye {
-        close
-            .send(Some(CloseMode::Goodbye(GoodbyeReason::Shutdown)))
-            .unwrap();
+        close.send(Some(CloseMode::Goodbye(GoodbyeReason::Shutdown)))?;
     }
     let codec = fleet_protocol::Codec::MessagePack;
     tokio::time::timeout(
@@ -1113,22 +1108,22 @@ pub(crate) async fn queued_run_tool_response_for_test(
             },
         ),
     )
-    .await
-    .unwrap()
-    .unwrap();
+    .await??;
     let mut wire = FramedRead::new(receiver, ClientCodec::new(codec));
-    let ServerMessage::Response(reply) = wire.next().await.unwrap().unwrap().unwrap() else {
-        panic!("expected a RunTool response");
+    let frame = wire.next().await.ok_or("missing RunTool response")?;
+    let ServerMessage::Response(reply) = frame?? else {
+        return Err("expected a RunTool response".into());
     };
     if goodbye {
+        let frame = wire.next().await.ok_or("missing Goodbye")?;
         assert!(matches!(
-            wire.next().await.unwrap().unwrap().unwrap(),
+            frame??,
             ServerMessage::Goodbye {
                 reason: GoodbyeReason::Shutdown
             },
         ));
     }
-    reply
+    Ok(reply)
 }
 
 #[cfg(test)]

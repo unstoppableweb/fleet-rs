@@ -179,13 +179,14 @@ async fn run_tool_refusal(case: &str) {
         #[cfg(unix)]
         "queued" | "goodbye" | "queued_valid" => {
             let revoke = case != "queued_valid";
-            let reply = crate::server::queued_run_tool_response_for_test(
+            let reply = Box::pin(crate::server::queued_run_tool_response_for_test(
                 Arc::clone(&rig.kernel),
                 both,
                 revoke,
                 case == "goodbye",
-            )
-            .await;
+            ))
+            .await
+            .expect("receive the queued RunTool reply");
             assert_eq!(reply.id, 42);
             if revoke {
                 assert_eq!(reply.result.unwrap_err().code, ErrorCode::Unauthorized);
