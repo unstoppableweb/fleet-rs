@@ -285,6 +285,12 @@ unsafe fn open_rel_raw_checked(
     {
         return Err(err_k(ErrorKind::InvalidInput, "invalid share or kind"));
     }
+    if disp == ChildDisposition::CreateNew && (access & DELETE) == 0 {
+        return Err(err_k(
+            ErrorKind::InvalidInput,
+            "CreateNew requires DELETE access",
+        ));
+    }
     let mut name_w = name.map(validate_component).transpose()?;
     let (n, buf) = match name_w.as_mut() {
         Some(w) => (
@@ -307,8 +313,7 @@ unsafe fn open_rel_raw_checked(
         security_quality_of_service: null_mut(),
     };
     let (mut iosb, mut h, n0): (Iosb, H, H) = ([0; 2], null_mut(), null_mut());
-    let del = u32::from(disp == ChildDisposition::CreateNew) * DELETE;
-    let acc = access | del | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+    let acc = access | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
     let opt = (kind as u32) | 0x0020_0020; // FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT
     let is_dir = kind == ChildKind::Directory;
     let a = if is_dir { 0x10 } else { 0x80 };
@@ -588,12 +593,19 @@ pub fn open_parent_and_leaf_no_follow(path: &Path) -> io::Result<(PinnedParent, 
     Ok((PinnedParent { ancestors }, leaf))
 }
 
-fn retry_sharing<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
-    for ms in [0u64, 1, 2, 4] {
+/// Retries an operation on Windows `ERROR_SHARING_VIOLATION` (32) with short backoff.
+pub fn retry_sharing_with<T>(
+    mut op: impl FnMut() -> io::Result<T>,
+    mut on_retry: impl FnMut(usize),
+) -> io::Result<T> {
+    for (i, ms) in [0u64, 1, 2, 4].into_iter().enumerate() {
         match op() {
-            Err(e) if e.raw_os_error() == Some(32) && ms == 0 => std::thread::yield_now(),
             Err(e) if e.raw_os_error() == Some(32) => {
-                std::thread::sleep(std::time::Duration::from_millis(ms));
+                on_retry(i + 1);
+                match ms {
+                    0 => std::thread::yield_now(),
+                    _ => std::thread::sleep(std::time::Duration::from_millis(ms)),
+                }
             }
             res => return res,
         }
@@ -610,6 +622,14 @@ fn retry_sharing<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
 pub fn walk_existing_prefix_pinned_no_follow(
     path: &Path,
 ) -> io::Result<(Vec<File>, Vec<OsString>)> {
+    walk_existing_prefix_pinned_no_follow_with(path, |_| {})
+}
+
+/// Like [`walk_existing_prefix_pinned_no_follow`], calling `on_retry` on sharing retries.
+pub fn walk_existing_prefix_pinned_no_follow_with(
+    path: &Path,
+    mut on_retry: impl FnMut(usize),
+) -> io::Result<(Vec<File>, Vec<OsString>)> {
     let (root_w, mut parts) = parse_walk_path(path)?;
     if parts.is_empty() {
         return Err(err_k(ErrorKind::InvalidInput, "path has no leaf"));
@@ -624,8 +644,11 @@ pub fn walk_existing_prefix_pinned_no_follow(
     for i in 0..parent_count {
         let spec = (mid, SHARE_NO_DELETE, oe, dk, OBJ_CASE_INSENSITIVE);
         let cur = pinned.last().ok_or_else(|| io::Error::other("no root"))?;
-        // SAFETY: Null security descriptor is always valid for `open_child_raw`.
-        match retry_sharing(|| unsafe { open_child_raw(cur, &parts[i], spec, null_mut()) }) {
+        match retry_sharing_with(
+            // SAFETY: Null security descriptor is always valid for `open_child_raw`.
+            || unsafe { open_child_raw(cur, &parts[i], spec, null_mut()) },
+            &mut on_retry,
+        ) {
             Ok(next) => pinned.push(next),
             Err(e) if e.kind() == ErrorKind::NotFound => {
                 let tail = parts.split_off(i);
@@ -1867,7 +1890,7 @@ mod tests {
         let cr = open_child_no_follow(
             &dst_dir,
             OsStr::new("CON"),
-            FILE_GENERIC_READ,
+            acc,
             SHARE_ALL,
             ChildDisposition::CreateNew,
             ChildKind::File,
@@ -1940,22 +1963,22 @@ mod tests {
     fn pin_open_rollback_reserved_identity_and_lexical_contracts() {
         let (root, out) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let grand = root.path().join("grand");
-        let (anc, leaf) = (grand.join("anc"), grand.join("anc").join("f.txt"));
+        let (anc, leaf) = (grand.join("anc"), grand.join("anc/f.txt"));
         std::fs::create_dir_all(&anc).unwrap();
         std::fs::write(&leaf, b"hi").unwrap();
-        let (rh, r, s) = (
-            open_dir_walk_no_follow(root.path()).unwrap(),
+        let rh = open_dir_walk_no_follow(root.path()).unwrap();
+        let (r, s, oe, cr) = (
             FILE_GENERIC_READ,
             SHARE_ALL,
+            ChildDisposition::OpenExisting,
+            ChildDisposition::CreateNew,
         );
-        let (oe, cr) = (ChildDisposition::OpenExisting, ChildDisposition::CreateNew);
         let (fk, dk, ak) = (ChildKind::File, ChildKind::Directory, ChildKind::Any);
         let (os, sv, inv) = (
             OsStr::new,
             |e: io::Error| assert_eq!(e.raw_os_error(), Some(32)),
             |e: io::Error| assert_eq!(e.kind(), ErrorKind::InvalidInput),
         );
-
         let gdel = open_child_no_follow(&rh, os("grand"), DELETE, s, oe, dk).unwrap();
         sv(open_file_walk_no_follow(&leaf, r, s).unwrap_err());
         sv(open_dir_walk_no_follow(&anc).unwrap_err());
@@ -1969,37 +1992,31 @@ mod tests {
         let pd = open_dir_walk_pinned_no_follow(&anc).unwrap();
         sv(std::fs::rename(&grand, out.path().join("g")).unwrap_err());
         drop(pd);
-
-        for (nm, sh, k) in [("bad-sh.txt", s | 8, fk), ("bad-k.txt", s, ak)] {
-            inv(open_child_no_follow(&rh, os(nm), r, sh, cr, k).unwrap_err());
+        for (nm, a, sh, k) in [
+            ("bad-sh.txt", r | DELETE, s | 8, fk),
+            ("bad-k.txt", r | DELETE, s, ak),
+            ("no-del.txt", r, s, fk),
+        ] {
+            inv(open_child_no_follow(&rh, os(nm), a, sh, cr, k).unwrap_err());
             assert!(!root.path().join(nm).exists());
         }
-
         let fail = |_: &File| Err(io::Error::from(ErrorKind::NotADirectory));
+        let nad = |e: io::Error| assert_eq!(e.kind(), ErrorKind::NotADirectory);
         let try_raw = |nm: &str, acc: u32, d: ChildDisposition| {
             // SAFETY: Null security descriptor is valid for `open_rel_raw_checked`.
             unsafe { open_rel_raw_checked(&rh, Some(os(nm)), (acc, s, d, fk, 0), null_mut(), fail) }
         };
-        assert_eq!(
-            try_raw("rb.txt", r, cr).unwrap_err().kind(),
-            ErrorKind::NotADirectory
-        );
+        nad(try_raw("rb.txt", r | DELETE, cr).unwrap_err());
         assert!(!root.path().join("rb.txt").exists());
         let kp = root.path().join("keep.txt");
         std::fs::write(&kp, b"stay").unwrap();
-        assert_eq!(
-            try_raw("keep.txt", r | DELETE, oe).unwrap_err().kind(),
-            ErrorKind::NotADirectory
-        );
+        nad(try_raw("keep.txt", r | DELETE, oe).unwrap_err());
         assert_eq!(std::fs::read(&kp).unwrap(), b"stay");
         let rok = open_file_walk_no_follow(&kp, r, s).unwrap();
         let rbe = rollback_created_handle(&rok, err_k(ErrorKind::PermissionDenied, "verify"));
-        assert!(
-            rbe.kind() == ErrorKind::PermissionDenied
-                && rbe.to_string().contains("rollback delete failed")
-        );
+        assert!(rbe.to_string().contains("rollback delete failed"));
+        assert_eq!(rbe.kind(), ErrorKind::PermissionDenied);
         drop(rok);
-
         let vw: Vec<u16> = os(&format!(r"\\?\{}\trail.", root.path().display()))
             .encode_wide()
             .chain(Some(0))
@@ -2017,7 +2034,6 @@ mod tests {
         }
         delete_handle(&dh).unwrap();
         drop(dh);
-
         for (v, i) in [(0, 0), (0, 1), (1, 0)] {
             let id = FileIdentity {
                 volume_serial: v,
