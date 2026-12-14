@@ -238,7 +238,6 @@ they wait for its person's next turn. While a queued message is being sent to th
 a turn takes no other queued messages; with none being sent, it takes them all.
 After a queued mail send succeeds, a waiting message can start on a timer with no turn-end wake.
 The timer waits until the same actor is idle and the execution fence is clear, then tries once.
-An open claim of unknown delivery ends at actor exit; its recipient can get `delivery_unknown`.
 
 `fleet_sessions` (session version): `scope` (`project` default, `tree`, `children`),
 `title_contains`, `interrupted` (optional; `true` lists only sessions interrupted by a daemon

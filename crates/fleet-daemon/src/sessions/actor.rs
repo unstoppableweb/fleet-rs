@@ -285,7 +285,6 @@ pub(super) enum ClosePolicy {
 
 /// Start a turn.
 pub(super) struct StartTurnCmd {
-    pub(super) mail_worker: Option<std::sync::Weak<crate::broker::MailWorker>>,
     pub(super) turn: TurnId,
     pub(super) input: TurnInput,
     pub(super) hold_if_busy: bool,
@@ -887,7 +886,6 @@ pub(super) fn initial_prompt_failed(error: &ServiceError) -> Notice {
 
 #[derive(Default)]
 struct TurnAdditions {
-    mail_worker: Option<std::sync::Weak<crate::broker::MailWorker>>,
     riders: Vec<super::TurnRider>,
     delivery: Option<super::hooks::PendingTurnClaim>,
     dispatch_fence: Option<Arc<crate::broker::FollowupDispatch>>,
@@ -1304,10 +1302,6 @@ impl Registration {
     }
 
     fn unregister(&mut self) {
-        self.live.set_phase(Phase::Closing);
-        if let Some(hooks) = self.env.hooks() {
-            hooks.mail_actor_ended(self.live.id, &self.live.generation);
-        }
         let close = self.live.acp_close.lock();
         self.env.index.remove_live(&self.live);
         drop(close);
@@ -2433,7 +2427,6 @@ impl Actor {
             }
             Command::StartTurn(c) => {
                 let StartTurnCmd {
-                    mail_worker,
                     turn,
                     input,
                     hold_if_busy,
@@ -2475,7 +2468,6 @@ impl Actor {
                         (
                             guard,
                             TurnAdditions {
-                                mail_worker,
                                 riders,
                                 delivery,
                                 dispatch_fence,
@@ -3754,7 +3746,6 @@ impl Actor {
             first.provenance,
             (None, guard),
             TurnAdditions {
-                mail_worker: None,
                 riders: first.riders,
                 delivery: first.delivery,
                 dispatch_fence: first.dispatch_fence,
@@ -4223,7 +4214,6 @@ impl Actor {
         provenance: Provenance,
         (restart, guard): (&mut RestartDispatch, Option<crate::reach::SendGuard>),
         TurnAdditions {
-            mail_worker,
             riders,
             mut delivery,
             dispatch_fence,
@@ -4328,21 +4318,6 @@ impl Actor {
         // pass below starts from it.
         let given = input;
         let mut legacy_claim = None;
-        let actor = self.live.generation.clone();
-        let submit_mail = |claim: &Option<Box<dyn super::hooks::TurnClaim>>| {
-            if mail_worker.as_ref().is_none_or(|worker| {
-                worker
-                    .upgrade()
-                    .is_some_and(|worker| worker.mark_submitted(&actor))
-            }) && claim
-                .as_ref()
-                .is_none_or(|claim| claim.mark_mail_submitted(&actor))
-            {
-                Ok(())
-            } else {
-                Err(HarnessError::Unavailable("mail claim expired".into()).not_dispatched())
-            }
-        };
         let mut committed_input: Option<TurnInput> = None;
         let mut reports_committed = false;
         let mut dispatch_claim = None;
@@ -4567,12 +4542,6 @@ impl Actor {
             }
             if let Some(owner) = owner.filter(|_| !self.owns_committed_turn(turn)) {
                 if committed_input.is_none() {
-                    let worker = mail_worker.as_ref().and_then(std::sync::Weak::upgrade);
-                    if mail_worker.is_some() && worker.is_none() {
-                        return Err(ServiceError::conflict("mail claim expired")
-                            .not_sent()
-                            .into());
-                    }
                     if let Err(failed) = self
                         .commit_owned_turn(
                             owner,
@@ -4582,24 +4551,14 @@ impl Actor {
                             dispatch_fence
                                 .as_ref()
                                 .and_then(|fence| fence.retry_cancel.clone()),
-                            worker.as_ref().map(|worker| worker.acceptance_guard()),
                         )
                         .await
                     {
-                        if failed.outcome == StartOutcome::Ambiguous {
-                            if let Some(worker) = worker {
-                                worker.acceptance_unknown();
-                            }
-                            if let Some(claim) = legacy_claim.take() {
-                                claim.commit();
-                            }
-                        }
                         if failed.outcome == StartOutcome::NotSent && handoff.is_some() {
                             self.forget_handoff_sent();
                         }
                         return Err(failed);
                     }
-                    let _ = submit_mail(&legacy_claim);
                     committed_input = Some(input.clone());
                 }
                 self.owned_turn = Some(Box::new(owner));
@@ -4717,10 +4676,8 @@ impl Actor {
                     let routed = self.routed_antigravity_generation().map(|generation| {
                         (Arc::clone(&self.env.deps.endpoints), self.id, generation)
                     });
-                    let claim = &mut legacy_claim;
                     self.drive(
                         async move {
-                            submit_mail(claim)?;
                             if let Some((endpoints, session, generation)) = routed {
                                 let hook = |event: TurnModelEvent<'_>| match event {
                                     TurnModelEvent::Confirmed(selector) => endpoints
@@ -4758,13 +4715,11 @@ impl Actor {
                     instructions,
                     checked_files,
                 } => {
-                    let claim = &mut legacy_claim;
                     self.drive(
                         async move {
                             if checked_files {
                                 handle.confirm_file_mention_support().await?;
                             }
-                            submit_mail(claim)?;
                             handle.compact_checked(turn, instructions, epoch).await
                         },
                         CALL_TIMEOUT,
@@ -7042,7 +6997,6 @@ impl Actor {
             (None, false, false),
             None,
             TurnAdditions {
-                mail_worker: None,
                 riders: prepared.riders,
                 delivery: prepared.claim.map(|claim| {
                     super::hooks::PendingTurnClaim::new(
@@ -11310,9 +11264,6 @@ impl Actor {
         });
         let uncharged_delegate_fenced =
             self.owned_turn.is_some() && self.live.row.lock().parent.is_some();
-        if let Some(hooks) = self.env.hooks() {
-            hooks.mail_actor_ended(self.id, &self.live.generation);
-        }
         if owned.is_none()
             && (report_wait || charged.is_some() || uncharged_delegate_fenced)
             && !confirmed

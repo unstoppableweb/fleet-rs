@@ -75,7 +75,7 @@ pub(crate) const EXPIRED_WAIT_REFUSAL: &str = "the wait expired; start a new del
 #[cfg(test)]
 mod implement_restart_tests;
 mod index;
-pub use index::Generation as ActorLife;
+pub(crate) use index::Generation as ActorLife;
 mod interrupted;
 mod lifecycle;
 mod open;
@@ -864,7 +864,7 @@ impl SessionManager {
         provenance: Provenance,
         guard: Option<crate::reach::SendGuard>,
     ) -> ServiceResult<TurnId> {
-        self.send_turn_with_dispatch_fence(ctx, id, input, provenance, guard, None, false, None)
+        self.send_turn_with_dispatch_fence(ctx, id, input, provenance, guard, None, false)
             .await
     }
 
@@ -878,7 +878,6 @@ impl SessionManager {
         guard: Option<crate::reach::SendGuard>,
         dispatch_fence: Option<Arc<crate::broker::FollowupDispatch>>,
         explicit: bool,
-        mail_worker: Option<std::sync::Weak<crate::broker::MailWorker>>,
     ) -> ServiceResult<TurnId> {
         let origin = OpenOrigin::from_turn(&ctx.caller, &provenance);
         self.env
@@ -891,7 +890,6 @@ impl SessionManager {
                 ops::TurnPlan {
                     guard,
                     dispatch_fence,
-                    mail_worker,
                     explicit,
                     interactive_person: matches!(ctx.caller, crate::ctx::Caller::Person),
                     ..ops::TurnPlan::default()
@@ -1032,7 +1030,6 @@ impl SessionManager {
                     guard,
                     dispatch_fence: None,
                     usage_stop,
-                    mail_worker: None,
                     riders: Vec::new(),
                     delivery: None,
                     restart_continuation: None,
@@ -2081,31 +2078,31 @@ impl SessionManager {
         self.env.open_snapshot(id, tail, include_commands).await
     }
 
-    #[cfg(test)]
-    pub(crate) fn mail_exit_gate(&self) -> &crate::test_gate::Gate {
-        &self.env.before_actor_mailbox_close
-    }
-
-    pub(crate) fn idle_mail_actor(
-        &self,
-        id: SessionId,
-        allow_pending: bool,
-        wait_for_input: bool,
-    ) -> Option<ActorLife> {
-        let live = self.env.index.live(id)?;
-        let input_clear = !wait_for_input || live.idle_without_input();
-        let row = live.row.lock();
-        let phase = live.phase();
-        // An idle row can precede actor readiness. Let wakes use the actor queue.
-        (input_clear
-            && !row.hidden
-            && row.state == SessionState::Idle
-            && (phase == index::Phase::Idle || (allow_pending && phase != index::Phase::Closing)))
-            .then(|| live.generation.clone())
-    }
-
     pub(crate) fn mail_actor(&self, id: SessionId) -> Option<ActorLife> {
-        Some(self.env.index.live(id)?.generation.clone())
+        let live = self.env.index.live(id)?;
+        (live.phase() != index::Phase::Closing).then(|| live.generation.clone())
+    }
+
+    pub(crate) fn mail_timer_ready(&self, id: SessionId, actor: &ActorLife) -> bool {
+        self.env.index.live(id).is_some_and(|live| {
+            if &live.generation != actor || !live.idle_without_input() {
+                return false;
+            }
+            let row = live.row.lock();
+            !row.hidden && row.state == SessionState::Idle && live.phase() == index::Phase::Idle
+        })
+    }
+
+    pub(crate) fn accepts_idle_mail(&self, id: SessionId, allow_pending: bool) -> bool {
+        self.env.index.live(id).is_some_and(|live| {
+            let row = live.row.lock();
+            let phase = live.phase();
+            // An idle row can precede actor readiness. Let wakes use the actor queue.
+            !row.hidden
+                && row.state == SessionState::Idle
+                && (phase == index::Phase::Idle
+                    || (allow_pending && phase != index::Phase::Closing))
+        })
     }
 
     /// Whether any session holds `worktree`'s checkout: queued for

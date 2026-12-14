@@ -118,7 +118,6 @@ mod error;
 mod host;
 mod legacy_recovery;
 mod notice;
-pub(crate) use notice::MailWorker;
 mod persist;
 mod person_send;
 pub(crate) use person_send::PersonSendResponse;
@@ -272,12 +271,11 @@ pub(crate) struct Gates {
     pub(crate) send: crate::test_gate::Gate,
     /// Signals when the broker spawns a peer-mail worker.
     pub(crate) mail_spawned: crate::test_gate::Gate,
-    pub(crate) mail_taken: crate::test_gate::Gate,
-    pub(crate) mail_admitted: crate::test_gate::Gate,
-    pub(crate) mail_exiting: crate::test_gate::Gate<Option<fleet_protocol::error::ErrorCode>>,
-    pub(crate) mail_finished: crate::test_gate::Gate,
     pub(crate) skip_mail_end_wake: crate::test_gate::FailOnce,
     pub(crate) skip_mail_turn_end: crate::test_gate::FailOnce,
+    pub(crate) mail_taken: crate::test_gate::Gate,
+    pub(crate) mail_exiting: crate::test_gate::Gate<Option<fleet_protocol::error::ErrorCode>>,
+    pub(crate) mail_finished: crate::test_gate::Gate,
     pub(crate) timer_claim: crate::test_gate::Gate,
     pub(crate) timer_wait: crate::test_gate::Gate,
     pub(crate) timer_exited: crate::test_gate::Gate,
@@ -431,9 +429,10 @@ impl Inner {
     /// Re-publishes whether the broker holds notices or mail for `session`;
     /// call after changing `notices` or `mail` of that session.
     pub(crate) fn interest_changed(&self, st: &State, session: SessionId) {
-        let mail = st.mail.contains_key(&session) || st.mail_waits.contains_key(&session);
-        self.interest
-            .set(session, mail || st.notices.contains_key(&session));
+        self.interest.set(
+            session,
+            st.notices.contains_key(&session) || st.mail.contains_key(&session),
+        );
     }
 
     /// Tells the live session `id` whether it is waiting for delegates or
@@ -857,12 +856,6 @@ impl SessionHooks for Hooks {
     fn actor_unregistered(&self, session: SessionId, life: (i64, i64)) {
         if let Some(inner) = self.0.upgrade() {
             inner.release_idle_grant(session, life);
-        }
-    }
-
-    fn mail_actor_ended(&self, session: SessionId, life: &crate::sessions::ActorLife) {
-        if let Some(inner) = self.0.upgrade() {
-            inner.end_mail_life(session, life);
         }
     }
 

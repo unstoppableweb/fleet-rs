@@ -614,7 +614,7 @@ impl std::fmt::Debug for Live {
 }
 
 #[derive(Debug, Clone)]
-pub struct Generation(Arc<()>);
+pub(crate) struct Generation(Arc<()>);
 
 impl PartialEq for Generation {
     fn eq(&self, other: &Self) -> bool {

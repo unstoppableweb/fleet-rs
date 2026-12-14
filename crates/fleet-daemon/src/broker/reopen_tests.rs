@@ -702,71 +702,66 @@ async fn a_turn_after_shutdown_opens_no_mail_claim() {
 }
 
 #[tokio::test]
-async fn park_preserves_unsubmitted_worker_mail() {
-    let (rig, root, _) = Box::pin(gated_mail_rig()).await;
-    let inner = rig.inner();
-    let (admitted, release) = inner.gates.mail_admitted.arm(root);
-    queue_peer_mail(&rig, root, "head");
-    inner.spawn_mail(root, false);
-    mail_step("the worker checks its claim", admitted)
-        .await
-        .unwrap();
-    let park = Box::pin(rig.kernel.sessions.park(root));
-    mail_step("the recipient parks", park).await.unwrap();
-    let queue = mail_queue(&rig, root);
-    assert_eq!(queue, ["head"], "park keeps the worker head");
-    assert!(
-        inner.state.lock().mail_claim_token(root).is_none(),
-        "park frees the claim"
-    );
-    drop(release);
-    Box::pin(rig.kernel.shutdown()).await;
-}
-
-#[tokio::test]
-async fn park_preserves_unsubmitted_carrier_mail() {
-    let (rig, root, _) = Box::pin(gated_mail_rig()).await;
-    queue_peer_mail(&rig, root, "second");
-    queue_peer_mail(&rig, root, "first");
-    let claim = prepare_mail_carrier(&rig, root).claim.unwrap();
-    let park = Box::pin(rig.kernel.sessions.park(root));
-    mail_step("the recipient parks", park).await.unwrap();
-    claim.undo();
-    let queue = mail_queue(&rig, root);
-    assert_eq!(queue, ["first", "second"], "park keeps the riders in order");
-    Box::pin(rig.kernel.shutdown()).await;
-}
-
-#[tokio::test]
 async fn a_carrier_claim_cancels_the_mail_timer() {
-    let (rig, root, mut attempts) = Box::pin(gated_mail_rig()).await;
-    let inner = rig.inner();
-    let (finished, _signal) = inner.gates.mail_finished.arm(root);
-    queue_peer_mail(&rig, root, "!wait");
-    inner.spawn_mail(root, false);
-    let attempt = retry_dispatch(&mut attempts).await;
-    queue_peer_mail(&rig, root, "rider");
-    attempt.reply.send(Ok(())).unwrap();
-    mail_step("the worker exits", finished).await.unwrap();
-    let claim = prepare_mail_carrier(&rig, root).claim.unwrap();
-    assert!(
-        !inner.state.lock().mail_waits.contains_key(&root),
-        "the carrier cancels the mail timer"
-    );
-    claim.restore_after_unknown_dispatch();
-    Box::pin(rig.kernel.shutdown()).await;
+    for carrier in [true, false] {
+        let (rig, root, mut attempts) = Box::pin(gated_mail_rig()).await;
+        let inner = rig.inner();
+        let (finished, _signal) = inner.gates.mail_finished.arm(root);
+        queue_peer_mail(&rig, root, "!wait");
+        inner.spawn_mail(root, false);
+        let attempt = retry_dispatch(&mut attempts).await;
+        queue_peer_mail(&rig, root, "rider");
+        attempt.reply.send(Ok(())).unwrap();
+        mail_step("the worker exits", finished).await.unwrap();
+        assert!(
+            has_mail_timer(&rig, root),
+            "a waiting message arms the mail timer"
+        );
+        if carrier {
+            let claim = prepare_mail_carrier(&rig, root).claim.unwrap();
+            assert!(
+                !has_mail_timer(&rig, root),
+                "the carrier cancels the mail timer"
+            );
+            claim.restore_after_unknown_dispatch();
+        } else {
+            queue_peer_mail(&rig, root, "restored rider");
+        }
+        assert!(
+            !has_mail_timer(&rig, root),
+            "restoring mail cancels the mail timer"
+        );
+        Box::pin(rig.kernel.shutdown()).await;
+    }
 }
 
 #[tokio::test]
 async fn an_empty_mail_queue_releases_broker_interest() {
-    let (rig, root, mut attempts) = Box::pin(gated_mail_rig()).await;
+    let (rig, root, mut attempts) = Box::pin(mail_timer_rig()).await;
     let inner = rig.inner();
     let (finished, _signal) = inner.gates.mail_finished.arm(root);
-    queue_peer_mail(&rig, root, "head");
+    queue_peer_mail(&rig, root, "!wait");
     inner.spawn_mail(root, false);
-    let attempt = retry_dispatch(&mut attempts).await;
-    attempt.reply.send(Ok(())).unwrap();
+    let first = retry_dispatch(&mut attempts).await;
+    queue_peer_mail(&rig, root, "!wait");
+    first.reply.send(Ok(())).unwrap();
     mail_step("the worker exits", finished).await.unwrap();
+    assert!(
+        has_mail_timer(&rig, root),
+        "a waiting message arms the mail timer"
+    );
+
+    let (finished, _signal) = inner.gates.mail_finished.arm(root);
+    inner.gates.skip_mail_turn_end.arm(root);
+    let end = rig.end_person_send_turn(root, first.turn);
+    Box::pin(mail_step("the sent turn ends", end)).await;
+    let last = retry_dispatch(&mut attempts).await;
+    last.reply.send(Ok(())).unwrap();
+    mail_step("the worker exits", finished).await.unwrap();
+    assert!(
+        !has_mail_timer(&rig, root),
+        "an empty mail queue clears the timer"
+    );
     assert!(
         !inner.interest.contains(root),
         "an empty mail queue releases broker interest"
@@ -775,65 +770,8 @@ async fn an_empty_mail_queue_releases_broker_interest() {
 }
 
 #[tokio::test]
-async fn park_settles_the_open_mail_claim_before_reopen() {
-    let rig = Box::pin(mail_step("the mail rig opens", Rig::new())).await;
-    let root = mail_step("the recipient opens", rig.root()).await;
-    let inner = rig.inner();
-    let (taken, release) = inner.gates.mail_taken.arm(root);
-    queue_peer_mail(&rig, root, "parked head");
-    inner.spawn_mail(root, false);
-    mail_step("the head is claimed", taken).await.unwrap();
-    let sessions = &rig.kernel.sessions;
-    let (ended, teardown) = sessions.mail_exit_gate().arm(root);
-    let inspect = async {
-        ended.await.unwrap();
-        let free = inner.state.lock().mail_claim_token(root).is_none();
-        assert!(free, "park frees the mail claim before teardown");
-        teardown.send(()).unwrap();
-    };
-    let park = async { tokio::join!(sessions.park(root), inspect).0 };
-    let result = Box::pin(mail_step("the recipient parks", park)).await;
-    result.unwrap();
-    Box::pin(mail_step("the recipient reopens", rig.resume(root))).await;
-    let carrier = rig.person_writes(root, "carrier");
-    Box::pin(mail_step("the carrier turn ends", carrier)).await;
-    let texts = mail_step("the transcript is available", rig.user_texts(root)).await;
-    let restored = texts.concat().contains("parked head");
-    assert!(restored, "park restores the unsent head");
-    release.send(()).unwrap();
-    mail_step("the mail rig shuts down", rig.kernel.shutdown()).await;
-}
-
-#[tokio::test]
 async fn queued_mail_moves_after_a_sent_turn_ends_without_a_wake() {
     Box::pin(mail_moves_without_wake(false)).await;
-}
-
-#[tokio::test]
-async fn a_stale_generation_leaves_the_mail_claim_unchanged() {
-    let rig = Box::pin(mail_step("the mail rig opens", Rig::new())).await;
-    let root = mail_step("the recipient opens", rig.root()).await;
-    let sessions = &rig.kernel.sessions;
-    let stale = sessions.mail_actor(root).unwrap();
-    let park = sessions.park(root);
-    Box::pin(mail_step("the recipient parks", park))
-        .await
-        .unwrap();
-    Box::pin(mail_step("the recipient reopens", rig.resume(root))).await;
-    let inner = rig.inner();
-    let (taken, _release) = inner.gates.mail_taken.arm(root);
-    queue_peer_mail(&rig, root, "current head");
-    inner.spawn_mail(root, false);
-    mail_step("the head is claimed", taken).await.unwrap();
-    let claim = || inner.state.lock().mail_claim_token(root);
-    let current = claim().expect("the replacement has a claim");
-    inner.end_mail_life(root, &stale);
-    let unchanged = claim() == Some(current);
-    assert!(
-        unchanged,
-        "the stale generation leaves the current claim unchanged"
-    );
-    mail_step("the mail rig shuts down", rig.kernel.shutdown()).await;
 }
 
 #[tokio::test]
@@ -841,13 +779,26 @@ async fn the_mail_timer_starts_the_next_head_after_a_sent_turn() {
     Box::pin(mail_moves_without_wake(true)).await;
 }
 
-async fn mail_moves_without_wake(skip_event: bool) {
+fn has_mail_timer(rig: &Rig, root: SessionId) -> bool {
+    rig.inner().state.lock().mail_waits.contains_key(&root)
+}
+
+async fn mail_timer_rig() -> (
+    Rig,
+    SessionId,
+    tokio::sync::mpsc::UnboundedReceiver<DispatchAttempt>,
+) {
     let rig = Box::pin(mail_step("the mail rig opens", Rig::new())).await;
-    let (dispatch, mut attempts) = tokio::sync::mpsc::unbounded_channel();
+    let (dispatch, attempts) = tokio::sync::mpsc::unbounded_channel();
     *rig.probe.dispatch.lock() = Some(dispatch);
     mail_step("cutover starts", enable_cutover(&rig)).await;
     let root = rig.root_with("fake:chunks=1,steer=1,dispatch_gate=1");
     let root = mail_step("the recipient opens", root).await;
+    (rig, root, attempts)
+}
+
+async fn mail_moves_without_wake(skip_event: bool) {
+    let (rig, root, mut attempts) = Box::pin(mail_timer_rig()).await;
     let inner = rig.inner();
     queue_peer_mail(&rig, root, "!wait");
     inner.spawn_mail(root, false);

@@ -1100,15 +1100,13 @@ pub(crate) struct Mail {
     pub(crate) authority: Option<QueuedAuthority>,
 }
 
-pub(super) struct MailClaim {
-    pub(super) token: Life,
+struct MailClaim {
+    token: Life,
     count: usize,
     idle_pending: bool,
-    pub(super) actor: Option<ActorLife>,
-    pub(super) may_send: bool,
 }
 
-pub(super) type MailWait = (ActorLife, Option<tokio_util::sync::DropGuard>);
+pub(super) type MailWait = (ActorLife, tokio_util::sync::DropGuard);
 
 /// Why a delegate is being stopped, recorded before the stop so the
 /// settlement can name it.
@@ -1168,7 +1166,7 @@ pub(crate) struct State {
     pub(super) fresh_scans: BTreeMap<SessionId, super::settle::FreshScan>,
     pub(crate) mail: HashMap<SessionId, VecDeque<Mail>>,
     // The claimed prefix stays in the queue and counts against both caps.
-    pub(super) mail_claims: HashMap<SessionId, MailClaim>,
+    mail_claims: HashMap<SessionId, MailClaim>,
     pub(super) mail_waits: HashMap<SessionId, MailWait>,
     /// Parents that cannot take a notice now (see [`Away`]).
     pub(crate) away: HashMap<SessionId, Away>,
@@ -1961,17 +1959,11 @@ impl State {
 
     // ---- agent mail ----------------------------------------------------------------
 
-    #[cfg(test)]
-    pub(super) fn mail_claim_token(&self, id: SessionId) -> Option<Life> {
-        self.mail_claims.get(&id).map(|claim| claim.token)
-    }
-
     pub(super) fn claim_mail(
         &mut self,
         to: SessionId,
         limit: usize,
         on_idle: bool,
-        actor: Option<ActorLife>,
     ) -> Option<Life> {
         if let Some(claim) = self.mail_claims.get_mut(&to) {
             claim.idle_pending |= on_idle;
@@ -1989,8 +1981,6 @@ impl State {
                 token,
                 count,
                 idle_pending: false,
-                actor,
-                may_send: false,
             },
         );
         Some(token)
@@ -2002,28 +1992,12 @@ impl State {
             .is_some_and(|claim| claim.token == token)
     }
 
-    pub(super) fn mark_mail_submitted(
-        &mut self,
-        to: SessionId,
-        token: Life,
-        actor: &ActorLife,
-    ) -> bool {
-        self.mail_claims.get_mut(&to).is_some_and(|claim| {
-            if claim.token != token || claim.actor.as_ref() != Some(actor) {
-                return false;
-            }
-            claim.may_send = true;
-            true
-        })
-    }
-
     /// Returns the pending idle notice for the claim that settled.
     pub(super) fn finish_mail(&mut self, to: SessionId, token: Life, keep: bool) -> Option<bool> {
         if !self.mail_claim_is_current(to, token) {
             return None;
         }
         let claim = self.mail_claims.remove(&to)?;
-        self.mail_waits.remove(&to);
         if !keep {
             for _ in 0..claim.count {
                 self.pop_mail(to);
@@ -2090,6 +2064,7 @@ impl State {
         if mails.is_empty() {
             return;
         }
+        self.mail_waits.remove(&to);
         self.queued_bytes += mails.iter().map(|m| m.text.len()).sum::<usize>();
         let claimed = self.mail_claims.get(&to).map_or(0, |claim| claim.count);
         let queue = self.mail.entry(to).or_default();

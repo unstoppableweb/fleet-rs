@@ -351,7 +351,6 @@ pub(super) fn check_state(
 /// How [`Env::send_turn_inner`] starts its turn, beyond the input and options.
 #[derive(Default)]
 pub(super) struct TurnPlan {
-    pub(super) mail_worker: Option<std::sync::Weak<crate::broker::MailWorker>>,
     pub(super) hold_if_busy: bool,
     pub(super) interactive_person: bool,
     /// Re-evaluated before every attempt, including a cold resume's first turn.
@@ -489,7 +488,6 @@ impl Env {
                                         dispatch_fence: plan.dispatch_fence.clone(),
                                         riders: plan.riders.clone(),
                                         delivery: plan.delivery.clone(),
-                                        mail_worker: plan.mail_worker.clone(),
                                         cancel: request.caller.clone(),
                                         reply,
                                     }))

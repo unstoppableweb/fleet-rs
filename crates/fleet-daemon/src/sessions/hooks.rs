@@ -118,10 +118,6 @@ pub struct SessionEnd {
 /// Input held back for a session, claimed by [`SessionHooks::prepare_turn`]
 /// until the turn it was prepended to is known to have started or not.
 pub trait TurnClaim: Send {
-    fn mark_mail_submitted(&self, _actor: &super::ActorLife) -> bool {
-        true
-    }
-
     /// The exact slot owned by a broker wake, if this claim supplies it.
     fn reservation(&self) -> Option<crate::broker::ResumeAttempt> {
         None
@@ -495,8 +491,6 @@ pub trait SessionHooks: Send + Sync + 'static {
     }
 
     fn actor_unregistered(&self, _session: SessionId, _writer_life: (i64, i64)) {}
-
-    fn mail_actor_ended(&self, _session: SessionId, _life: &super::ActorLife) {}
 
     /// Whether `session` is a delegate with an active delegation run: a
     /// turn of it that fails is reported to the parent, so the session gets
