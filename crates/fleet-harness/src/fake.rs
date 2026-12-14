@@ -555,16 +555,21 @@ impl HarnessDriver for FakeDriver {
                             None => policy.remove(name),
                         },
                     );
+                    let program = if cfg!(target_os = "macos") {
+                        "/bin/cat"
+                    } else {
+                        "cat"
+                    };
                     spec.ensure_can_open()?;
                     Some(
                         supervisor
                             .spawn(
-                                SpawnSpec::new("cat")
+                                SpawnSpec::new(program)
                                     .env(policy)
                                     .label(format!("fake-{}", spec.session)),
                             )
                             .map_err(|e| HarnessError::Launch {
-                                program: "cat".into(),
+                                program: program.into(),
                                 message: e.to_string(),
                             })?,
                     )
