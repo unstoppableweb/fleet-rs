@@ -4118,13 +4118,13 @@ that harness is gone or at its usage limit and costs no model call.
   files, `SHARE_NO_DELETE` for directories), verify staging and destination
   handles and re-verify `dst` after publish rename, and on post-stage failure
   verify `src_parent`, rename `src` back under its original name, re-verify
-  `src_parent`, and restore the original DACL. A Windows move does not revoke
-  handles opened before the move, so callers reopen without following links
-  and verify again. Callers run `sweep_private_staging_leftovers` at
-  startup to remove leftover `.fleet-stage-*` and `.fleet-move-*` entries. No
-  daemon code calls `StagedPrivateFile`, `sweep_private_staging_leftovers`, or
-  the private move helpers: the daemon private writer and the token write do
-  not use them.
+  `src_parent`, and restore the original DACL. Callers reopen without
+  following links and verify again after a move. Callers run
+  `sweep_private_staging_leftovers` at startup to remove `.fleet-stage-*`
+  files. The sweep leaves `.fleet-backup-*` links and `.fleet-move-*` entries
+  in place. No daemon code calls `StagedPrivateFile`,
+  `sweep_private_staging_leftovers`, or the private move helpers: the daemon
+  private writer and the token write do not use them.
 
 ## 5. Persistence (`fleet-store`)
 

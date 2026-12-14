@@ -279,7 +279,7 @@ unsafe fn open_rel_raw_checked(
     name: Option<&OsStr>,
     (access, share, disp, kind, obj_attrs): (u32, u32, ChildDisposition, ChildKind, u32),
     sd: *mut c_void,
-    sync: bool,
+    mode: u8,
     validate: impl FnOnce(&File) -> io::Result<()>,
 ) -> io::Result<File> {
     if (share & !SHARE_ALL) != 0 || (disp == ChildDisposition::CreateNew && kind == ChildKind::Any)
@@ -314,8 +314,12 @@ unsafe fn open_rel_raw_checked(
         security_quality_of_service: null_mut(),
     };
     let (mut iosb, mut h, n0): (Iosb, H, H) = ([0; 2], null_mut(), null_mut());
-    let acc = access | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
-    let opt = (kind as u32) | 0x0020_0000 | if sync { 0x20 } else { 0 }; // FILE_OPEN_REPARSE_POINT [| FILE_SYNCHRONOUS_IO_NONALERT]
+    let acc = if mode == 2 {
+        access
+    } else {
+        access | FILE_READ_ATTRIBUTES | SYNCHRONIZE
+    };
+    let opt = (kind as u32) | 0x0020_0000 | if mode == 1 { 0x20 } else { 0 }; // FILE_OPEN_REPARSE_POINT [| FILE_SYNCHRONOUS_IO_NONALERT]
     let is_dir = kind == ChildKind::Directory;
     let a = if is_dir { 0x10 } else { 0x80 };
     let (hp, oap, ip, dp) = (&raw mut h, &raw mut oa, &raw mut iosb, disp as u32);
@@ -344,7 +348,7 @@ unsafe fn open_rel_raw(
 ) -> io::Result<File> {
     let check = |f: &File| file_identity(f).and_then(|id| validate_opened_identity(id, spec.3));
     // SAFETY: Caller guarantees `sd` is null or points to a valid security descriptor.
-    unsafe { open_rel_raw_checked(dir, name, spec, sd, true, |f| check(f).map(|_| ())) }
+    unsafe { open_rel_raw_checked(dir, name, spec, sd, 1, |f| check(f).map(|_| ())) }
 }
 
 unsafe fn open_child_raw(
@@ -416,7 +420,18 @@ pub fn open_child_no_follow_raw(
 ) -> io::Result<File> {
     let sp = (a, s, d, k, OBJ_CASE_INSENSITIVE);
     // SAFETY: Null security descriptor is valid for `open_rel_raw_checked`.
-    unsafe { open_rel_raw_checked(dir, Some(name), sp, null_mut(), true, |_| Ok(())) }
+    unsafe { open_rel_raw_checked(dir, Some(name), sp, null_mut(), 1, |_| Ok(())) }
+}
+
+/// Opens a child with exact requested `access` (no implicit attributes/synchronize) and no follow.
+pub fn open_child_no_follow_exact_access(
+    dir: &File,
+    name: &OsStr,
+    (a, s, d, k): (u32, u32, ChildDisposition, ChildKind),
+) -> io::Result<File> {
+    let sp = (a, s, d, k, OBJ_CASE_INSENSITIVE);
+    // SAFETY: Null security descriptor is valid for `open_rel_raw_checked`.
+    unsafe { open_rel_raw_checked(dir, Some(name), sp, null_mut(), 2, |_| Ok(())) }
 }
 
 /// Opens or creates a child for overlapped I/O without following reparse points or identity checks.
@@ -431,7 +446,7 @@ pub unsafe fn open_child_no_follow_sd_async(
 ) -> io::Result<File> {
     let sp = (a, s, d, k, OBJ_CASE_INSENSITIVE);
     // SAFETY: Caller guarantees `sd` is null or points to a valid security descriptor.
-    unsafe { open_rel_raw_checked(dir, Some(name), sp, sd, false, |_| Ok(())) }
+    unsafe { open_rel_raw_checked(dir, Some(name), sp, sd, 0, |_| Ok(())) }
 }
 
 /// Opens a child for metadata and security queries without following reparse points.
@@ -901,12 +916,13 @@ pub fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> io::Re
     Ok(())
 }
 
-/// Renames an open handle (`DELETE`) into `dst_dir` under `dst_name` via
-/// `NtSetInformationFile(FileRenameInformationEx)` with `FileRenameInformation` fallback.
-///
-/// # Errors
-/// Fails on invalid single-component `dst_name` or NT/OS rename errors.
-pub fn rename_handle_to(f: &File, dir: &File, name: &OsStr, replace: bool) -> io::Result<()> {
+fn set_handle_dir_entry(
+    f: &File,
+    dir: &File,
+    name: &OsStr,
+    (flags, cls): (u32, u32),
+    fallback: Option<(u32, u32)>,
+) -> io::Result<()> {
     let w = validate_component(name)?;
     let nb = u32::try_from(w.len() * 2).map_err(|_| err_k(ErrorKind::InvalidInput, "long"))?;
     let tot = (offset_of!(FileRenameInfoHead, file_name) + w.len() * 2)
@@ -918,30 +934,53 @@ pub fn rename_handle_to(f: &File, dir: &File, name: &OsStr, replace: bool) -> io
     let h = f.as_raw_handle();
     // SAFETY: `buf` is aligned to `usize` (>= `FileRenameInfoHead`) and holds `tot` bytes.
     let st = unsafe {
-        (*head).flags = if replace { 3 } else { 0 }; // REPLACE_IF_EXISTS | POSIX_SEMANTICS
+        (*head).flags = flags;
         (*head).root_directory = dir.as_raw_handle();
         (*head).file_name_length = nb;
         let dst = (&raw mut (*head).file_name).cast::<u16>();
         ptr::copy_nonoverlapping(w.as_ptr(), dst, w.len());
-        NtSetInformationFile(h, &raw mut iosb, head.cast(), tot_u32, 65)
+        NtSetInformationFile(h, &raw mut iosb, head.cast(), tot_u32, cls)
     };
     if st >= 0 {
         return Ok(());
     }
+    let Some((fb_flags, fb_cls)) = fallback else {
+        return Err(ntstatus_to_io_error(st));
+    };
     let u = st.cast_unsigned();
     if !matches!(u, 0xC000_0002 | 0xC000_0003 | 0xC000_000D | 0xC000_00BB) {
         return Err(ntstatus_to_io_error(st));
     }
     // SAFETY: `head` stays valid; set leading `BOOLEAN ReplaceIfExists` for legacy rename.
     let fb = unsafe {
-        (*head).flags = u32::from(replace);
-        NtSetInformationFile(h, &raw mut iosb, head.cast(), tot_u32, 10)
+        (*head).flags = fb_flags;
+        NtSetInformationFile(h, &raw mut iosb, head.cast(), tot_u32, fb_cls)
     };
     if fb >= 0 {
         Ok(())
     } else {
         Err(ntstatus_to_io_error(fb))
     }
+}
+
+/// Renames an open handle (`DELETE`) into `dst_dir` under `dst_name` via
+/// `NtSetInformationFile(FileRenameInformationEx)` with `FileRenameInformation` fallback.
+///
+/// # Errors
+/// Fails on invalid single-component `dst_name` or NT/OS rename errors.
+pub fn rename_handle_to(f: &File, dir: &File, name: &OsStr, replace: bool) -> io::Result<()> {
+    set_handle_dir_entry(
+        f,
+        dir,
+        name,
+        (if replace { 3 } else { 0 }, 65),
+        Some((u32::from(replace), 10)),
+    )
+}
+
+/// Creates a handle-relative hard link to `f` inside `dir` under `name` via `FileLinkInformation`.
+pub fn link_handle_to(f: &File, dir: &File, name: &OsStr) -> io::Result<()> {
+    set_handle_dir_entry(f, dir, name, (0, 11), None)
 }
 
 /// Unlinks an open handle (`DELETE`) via `FileDispositionInfoEx` with `FileDispositionInfo` fallback.
@@ -2042,14 +2081,7 @@ mod tests {
         let try_raw = |nm: &str, acc: u32, d: ChildDisposition| {
             // SAFETY: Null security descriptor is valid for `open_rel_raw_checked`.
             unsafe {
-                open_rel_raw_checked(
-                    &rh,
-                    Some(os(nm)),
-                    (acc, s, d, fk, 0),
-                    null_mut(),
-                    true,
-                    fail,
-                )
+                open_rel_raw_checked(&rh, Some(os(nm)), (acc, s, d, fk, 0), null_mut(), 1, fail)
             }
         };
         nad(try_raw("rb.txt", r | DELETE, cr).unwrap_err());
