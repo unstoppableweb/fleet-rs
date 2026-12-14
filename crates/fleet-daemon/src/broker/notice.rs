@@ -1519,7 +1519,7 @@ impl Inner {
 
     fn claim_head(&self, session: SessionId, on_idle: bool) -> Option<(Mail, Life)> {
         let mut st = self.state.lock();
-        if self.closing() || !self.sessions.accepts_idle_mail(session) {
+        if self.closing() || !self.sessions.accepts_idle_mail(session, on_idle) {
             return None;
         }
         let token = st.claim_mail(session, 1, on_idle)?;
@@ -1528,14 +1528,14 @@ impl Inner {
 
     async fn deliver_mail(self: &Arc<Self>, mail: Mail, worker: &mut MailWorker) {
         let session = worker.session;
-        #[cfg(test)]
-        self.gates.mail_taken.pause(session).await;
         let Some(token) = worker.token else {
             return;
         };
         if !self.state.lock().mail_claim_is_current(session, token) {
             return;
         }
+        #[cfg(test)]
+        self.gates.mail_taken.pause(session).await;
         let authority = mail
             .authority
             .clone()

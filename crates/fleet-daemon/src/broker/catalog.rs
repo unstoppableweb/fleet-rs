@@ -277,7 +277,8 @@ for an eligible parked recipient. The `note` gives the error code. The tool retu
 holds nothing if the recipient is stopped, failed, or removed, if authority or launch policy blocks \
 the request, or if the outcome is unknown. A turn your message starts on a \
 top-level session carries your message (and any other agents' messages queued for it), but none of the \
-delegate reports held for that session's person. \
+delegate reports held for that session's person. When a mail claim is already open for the session, \
+the turn takes no other queued messages; it takes them only when it opens its own claim. \
 You cannot message yourself, sessions \
 in other projects, or a session that runs with more autonomy (`permission_mode`) than you. Messages are \
 rate limited per sender. This is for peers; to hand work to a subordinate use `fleet_delegate`.

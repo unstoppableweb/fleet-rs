@@ -291,17 +291,57 @@ async fn a_busy_refusal_delivers_the_mail_when_the_turn_ends_first() {
 }
 
 #[tokio::test]
+async fn a_dispatch_refused_before_it_starts_delivers_queued_mail() {
+    use crate::sessions::Activity;
+
+    let rig = Box::pin(Rig::new()).await;
+    Box::pin(enable_cutover(&rig)).await;
+    let (dispatch, mut attempts) = tokio::sync::mpsc::unbounded_channel();
+    *rig.probe.dispatch.lock() = Some(dispatch);
+    let root = Box::pin(rig.root_with("fake:chunks=1,dispatch_gate=1")).await;
+    let sessions = &rig.kernel.sessions;
+    let ctx = RequestCtx::internal();
+    let start = Box::pin(sessions.send_turn(&ctx, root, TurnInput::text("starter")));
+    let (result, ()) = tokio::join!(start, async {
+        let attempt = mail_step("the starter reaches dispatch", attempts.recv())
+            .await
+            .unwrap();
+        assert_eq!(Box::pin(rig.state(root)).await, SessionState::Idle);
+        assert_eq!(sessions.activity(root), Activity::Busy);
+        queue_peer_mail(&rig, root, "queued mail");
+        rig.inner().after_idle(root);
+        attempt
+            .reply
+            .send(Err(HarnessError::Unsupported("start")))
+            .unwrap();
+    });
+    assert!(result.is_err(), "the starter is refused");
+
+    let mail = tokio::time::timeout(Duration::from_secs(10), attempts.recv())
+        .await
+        .ok()
+        .flatten();
+    assert!(mail.as_ref().is_some_and(|mail| {
+        matches!(mail.input.content.as_slice(), [ContentBlock::Text { text }] if text.ends_with("queued mail"))
+    }), "queued mail reaches dispatch");
+    mail.unwrap().reply.send(Ok(())).unwrap();
+    Box::pin(mail_step("the mail rig shuts down", rig.kernel.shutdown())).await;
+}
+
+#[tokio::test]
 async fn a_stop_and_resume_before_the_worker_runs_sends_nothing() {
     let rig = Box::pin(mail_step("the mail rig opens", Rig::new())).await;
     let (dispatch, mut attempts) = tokio::sync::mpsc::unbounded_channel();
     *rig.probe.dispatch.lock() = Some(dispatch);
     let root = Box::pin(rig.root_with("fake:chunks=1,dispatch_gate=1")).await;
     let inner = rig.inner();
-    let (taken, release) = inner.gates.mail_taken.arm(root);
+    let (checked, release) = inner.gates.mail_taken.arm(root);
     let (finished, _signal) = inner.gates.mail_finished.arm(root);
     queue_peer_mail(&rig, root, "mail before stop");
     inner.after_idle(root);
-    mail_step("the worker took the head", taken).await.unwrap();
+    mail_step("the worker checked its claim", checked)
+        .await
+        .unwrap();
     Box::pin(rig.kernel.sessions.stop(root)).await.unwrap();
     Box::pin(rig.resume(root)).await;
     release.send(()).unwrap();
