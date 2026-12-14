@@ -4105,10 +4105,15 @@ that harness is gone or at its usage limit and costs no model call.
   files also requires a single hard link (`links == 1`). Tightening an
   existing owned directory updates only that directory's DACL via
   `SetKernelObjectSecurity` without rewriting pre-existing descendants, so
-  callers verify any pre-existing child before trusting it. Directory moves
-  (`move_dir_handle_into`) require an owner-only DACL on `src` and recheck the
-  handle identity after the rename. The move supports a `src` that only its
-  owner changes.
+  callers verify any pre-existing child before trusting it. New private
+  directories keep a metadata-only handle open across the handoff to the
+  shared reopen and recheck `StableFileId` by parent and name. Atomic file
+  publication uses `StagedPrivateFile`, holding `O:{sid}D:P(A;;RC;;;OW)`
+  until rename completes and restoring `O:{sid}D:P(A;;FA;;;{sid})` afterward.
+  Private moves (`move_private_dir_into`, `move_private_file_into`) hold
+  `DELETE` and `SHARE_NO_DELETE` on `src`, stage to a random name in `dst`
+  before publishing, and delete `src` on error only when destination-relative
+  checks confirm the source `StableFileId` and a reparse point.
 
 ## 5. Persistence (`fleet-store`)
 

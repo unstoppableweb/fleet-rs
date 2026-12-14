@@ -263,9 +263,9 @@ fn validate_opened_identity(id: FileIdentity, kind: ChildKind) -> io::Result<Sta
     }
 }
 
-/// Deletes a newly created handle after failure, preserving `err.kind()` and surfacing cleanup errors.
+/// Deletes an open handle after an error, preserving `err.kind()` and surfacing cleanup errors.
 #[must_use]
-pub fn rollback_created_handle(file: &File, err: io::Error) -> io::Error {
+pub fn delete_handle_on_error(file: &File, err: io::Error) -> io::Error {
     match delete_handle(file) {
         Ok(()) => err,
         Err(e) => io::Error::new(err.kind(), format!("{err} (rollback delete failed: {e})")),
@@ -330,7 +330,7 @@ unsafe fn open_rel_raw_checked(
     let file = unsafe { File::from_raw_handle(h) };
     match validate(&file) {
         Ok(()) => Ok(file),
-        Err(err) if iosb[1] == FILE_CREATED => Err(rollback_created_handle(&file, err)),
+        Err(err) if iosb[1] == FILE_CREATED => Err(delete_handle_on_error(&file, err)),
         Err(err) => Err(err),
     }
 }
@@ -405,6 +405,19 @@ pub fn open_child_no_follow(
 ) -> io::Result<File> {
     // SAFETY: Null security descriptor is always valid for `open_child_no_follow_sd`.
     unsafe { open_child_no_follow_sd(dir, name, access, share, disp, kind, null_mut()) }
+}
+
+/// Opens a child relative to `dir` for metadata and security queries without following reparse points.
+pub fn open_child_metadata_allow_reparse(dir: &File, name: &OsStr) -> io::Result<File> {
+    let spec = (
+        FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE,
+        SHARE_ALL,
+        ChildDisposition::OpenExisting,
+        ChildKind::Any,
+        OBJ_CASE_INSENSITIVE,
+    );
+    // SAFETY: Null security descriptor is valid for `open_rel_raw_checked`.
+    unsafe { open_rel_raw_checked(dir, Some(name), spec, null_mut(), |_| Ok(())) }
 }
 
 fn is_sep(u: u16) -> bool {
@@ -2013,7 +2026,7 @@ mod tests {
         nad(try_raw("keep.txt", r | DELETE, oe).unwrap_err());
         assert_eq!(std::fs::read(&kp).unwrap(), b"stay");
         let rok = open_file_walk_no_follow(&kp, r, s).unwrap();
-        let rbe = rollback_created_handle(&rok, err_k(ErrorKind::PermissionDenied, "verify"));
+        let rbe = delete_handle_on_error(&rok, err_k(ErrorKind::PermissionDenied, "verify"));
         assert!(rbe.to_string().contains("rollback delete failed"));
         assert_eq!(rbe.kind(), ErrorKind::PermissionDenied);
         drop(rok);
