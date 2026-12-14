@@ -8205,6 +8205,9 @@ Changing the global default does not migrate existing sessions. CLI:
 `fleet endpoint list|add|rm|test`, `fleet session new --endpoint <profile>`,
 `fleet session route <id>`, and `fleet proxy` for the connection.
 
+An ACP preset can require a compatible account-proxy profile or named default at launch.
+Fleet refuses native opt-out, endpoint edits on these presets and handoffs to them.
+
 **Switching an existing session's authentication.** `UpdateSessionEndpoint`
 (`session.endpoint` feature) takes an explicit profile id or `null` for native
 authentication; omission is invalid. CLI: `fleet session set <id> --endpoint

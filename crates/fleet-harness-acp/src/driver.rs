@@ -11,9 +11,10 @@ use fleet_core::acp_lifecycle::{BINDING_CONFLICT, Namespace, NativeKey, NativeSt
 use fleet_core::capabilities::{ModelInfo, SelectOptionInfo, UsageReporting};
 use fleet_core::endpoint::EndpointApi;
 use fleet_core::model::{HarnessKind, PermissionMode};
+use fleet_core::session_credential::{SESSION_CREDENTIAL_ENV, SESSION_HOME_ENV};
 use fleet_core::{Capabilities, EndpointId, OperationId, SessionId, Timestamp};
 use fleet_harness::acp::{AcpFailure, ForkDiscard};
-use fleet_harness::agent_build::{retired_path_edit, valid_path_entry};
+use fleet_harness::agent_build::{reserved_var, retired_path_edit, valid_path_entry};
 use fleet_harness::endpoint::{GatewayEnvNames, ResolvedAuth, ResolvedEndpoint};
 use fleet_harness::{
     AgentInfo, EventSink, HarnessDriver, HarnessError, HarnessSession, ListChanged, SessionSpec,
@@ -308,7 +309,16 @@ impl AcpDriver {
         });
         let agents: HashMap<_, _> = agents
             .into_iter()
-            .map(|agent| (agent.id.clone(), Arc::new(agent)))
+            .map(|mut agent| {
+                let routed = agent.routed.as_deref().unwrap_or(&agent);
+                if agent.required_account_proxy.is_some()
+                    && !valid_proxy_url_mapping(routed, cfg!(windows))
+                    && agent.unavailable_reason.is_none()
+                {
+                    agent.unavailable_reason = Some(REQUIRED_PROXY_URL_MAPPING.into());
+                }
+                (agent.id.clone(), Arc::new(agent))
+            })
             .collect();
         for agent in agents
             .values()
@@ -407,6 +417,7 @@ impl AcpDriver {
             ));
         }
         let _claim = self.lifecycle.created(key)?;
+        let required = agent.required_account_proxy.is_some();
         let agent = endpoint.and(agent.routed.as_ref()).unwrap_or(agent);
         let slot = self
             .pool
@@ -415,7 +426,7 @@ impl AcpDriver {
                     agent,
                     routed: endpoint.is_some(),
                     mode: source.reopen_mode(),
-                    env: launch_env(agent, endpoint, launch.env)?,
+                    env: launch_env(agent, endpoint, launch.env, required)?,
                     inherited: InheritedEnv::resolve(launch.env_inherit, &agent.env_inherit),
                     plugins: None,
                     native: Some(id),
@@ -474,13 +485,51 @@ pub(crate) fn capabilities_for(
     }
 }
 
+const REQUIRED_PROXY_URL_MAPPING: &str = "required proxy needs an endpoint URL mapping";
+
+fn valid_proxy_url_mapping(agent: &AcpAgentConfig, windows: bool) -> bool {
+    match &agent.env_from_endpoint {
+        None => false,
+        Some(EndpointEnvMapping::Vars {
+            base_url,
+            bearer,
+            api_key,
+        }) => {
+            let valid = |name: &str| {
+                let mut bytes = name.bytes();
+                bytes
+                    .next()
+                    .is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_')
+                    && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+                    && {
+                        let folded = windows.then(|| name.to_ascii_uppercase());
+                        let key = folded.as_deref().unwrap_or(name);
+                        !reserved_var(key)
+                            && !matches!(key, SESSION_HOME_ENV | SESSION_CREDENTIAL_ENV)
+                    }
+            };
+            let Some(url) = base_url.as_deref().filter(|name| valid(name)) else {
+                return false;
+            };
+            [bearer, api_key].into_iter().flatten().all(|name| {
+                valid(name) && url != name.as_str() && (!windows || !url.eq_ignore_ascii_case(name))
+            })
+        }
+        Some(_) => true,
+    }
+}
+
 /// The environment edits that distinguish one agent process from another for
-/// this session: endpoint routing first, then the session's own env.
+/// this session. Required routing takes precedence over session edits.
 pub(crate) fn launch_env(
     agent: &AcpAgentConfig,
     endpoint: Option<&ResolvedEndpoint>,
     edits: &[(String, Option<String>)],
+    required: bool,
 ) -> Result<Vec<(String, Option<String>)>, HarnessError> {
+    if required && (endpoint.is_none() || !valid_proxy_url_mapping(agent, cfg!(windows))) {
+        return Err(HarnessError::Unsupported(REQUIRED_PROXY_URL_MAPPING));
+    }
     let mut env = Vec::new();
     let gemini = agent.env_from_endpoint == Some(EndpointEnvMapping::Gemini);
     if !gemini && let Some(endpoint) = endpoint {
@@ -504,6 +553,7 @@ pub(crate) fn launch_env(
             ))?;
         env.extend(mapping.env_edits(endpoint));
     }
+    let route_len = env.len();
     let agent_path = agent.env.iter().find(|(k, _)| k == "PATH").map(|(_, v)| v);
     let ferric_bin = edits
         .iter()
@@ -544,6 +594,9 @@ pub(crate) fn launch_env(
         }
         env.extend(EndpointEnvMapping::Gemini.env_edits(endpoint));
     }
+    if required {
+        env.rotate_left(route_len);
+    }
     Ok(env)
 }
 
@@ -577,7 +630,8 @@ impl HarnessDriver for AcpDriver {
             .acp_journal
             .as_ref()
             .ok_or(HarnessError::Unsupported("ACP native close recovery"))?;
-        let env = launch_env(agent, spec.endpoint.as_ref(), &spec.env)?;
+        let required = configured.required_account_proxy.is_some();
+        let env = launch_env(agent, spec.endpoint.as_ref(), &spec.env, required)?;
         let inherited = InheritedEnv::resolve(&spec.env_inherit, &agent.env_inherit);
         let slot = self
             .pool
@@ -715,6 +769,12 @@ impl HarnessDriver for AcpDriver {
 
     fn kind(&self) -> HarnessKind {
         HarnessKind::Acp
+    }
+
+    fn required_account_proxy(&self, agent: Option<&str>) -> Option<(EndpointApi, Option<&str>)> {
+        let config = self.configured_agent(agent).ok()?;
+        let (api, default) = config.required_account_proxy.as_ref()?;
+        Some((*api, default.as_deref()))
     }
 
     fn capabilities(&self, agent: Option<&str>) -> Capabilities {
@@ -904,7 +964,8 @@ impl HarnessDriver for AcpDriver {
                 });
             }
         }
-        let env = launch_env(agent, spec.endpoint.as_ref(), &spec.env)?;
+        let required = configured.required_account_proxy.is_some();
+        let env = launch_env(agent, spec.endpoint.as_ref(), &spec.env, required)?;
         let inherited = InheritedEnv::resolve(&spec.env_inherit, &agent.env_inherit);
         // `agy` reads plugins per workspace folder set: the folder is
         // prepared first, and one process serves sessions that send the same
@@ -1104,6 +1165,68 @@ fn close_retry_cancellation_does_not_settle() {
         close_retry_outcome(Some(&Ok(())), false),
         Err(AcpFailure { settled: true, .. })
     ));
+}
+
+#[cfg(test)]
+#[test]
+fn required_proxy_child_url_mapping() {
+    let route = ResolvedEndpoint {
+        name: "proxy".into(),
+        api: EndpointApi::Anthropic,
+        base_url: "http://127.0.0.1:1/r/test".into(),
+        auth: ResolvedAuth::Bearer(fleet_harness::endpoint::Secret::new("test-token")),
+        headers: std::collections::BTreeMap::new(),
+        compat: fleet_core::endpoint::EndpointCompat::default(),
+        model_override: None,
+    };
+    let inherited = InheritedEnv::Vars(vec![]);
+    for (url, credential, bearer, unix, windows) in [
+        (" \t", "TOKEN", true, false, false),
+        ("PROXY_URL", "FLEET_BUILD_SLOT_TOKEN", true, false, false),
+        ("PATH", "TOKEN", true, false, false),
+        ("PROXY=URL", "TOKEN", true, false, false),
+        ("PROXY\0URL", "TOKEN", true, false, false),
+        ("FLEET_BUILD_SLOT_URL", "TOKEN", true, false, false),
+        ("PROXY_URL", "proxy_url", true, true, false),
+        ("PROXY_URL", "TOKEN", true, true, true),
+        ("STRAßE", "STRASSE", true, false, false),
+        ("PROXY_URL", "Proxy_Url", false, true, false),
+        ("_proxy_url2", "Token_2", true, true, true),
+    ] {
+        let mut agent =
+            AcpAgentConfig::new("fixture", "unused").endpoint_mapping(EndpointEnvMapping::Vars {
+                base_url: Some(url.into()),
+                bearer: bearer.then(|| credential.into()),
+                api_key: (!bearer).then(|| credential.into()),
+            });
+        agent.required_account_proxy = Some((EndpointApi::Anthropic, None));
+        agent.routed = Some(Arc::new(agent.clone()));
+        agent.env_from_endpoint = None;
+        let driver = AcpDriver::new(AcpDriverConfig::new().agent(agent));
+        let preset = &driver.agents["fixture"];
+        let routed = preset.routed.as_deref().unwrap_or(preset);
+        for (windows, allowed) in [(false, unix), (true, windows)] {
+            let valid = valid_proxy_url_mapping(routed, windows);
+            assert_eq!(valid, allowed, "URL {url:?}, Windows {windows}");
+        }
+        let allowed = if cfg!(windows) { windows } else { unix };
+        let available = preset.unavailable_reason.is_none();
+        assert_eq!(available, allowed, "register {url:?}");
+        let session = [(url.into(), Some("native".into()))];
+        let env = launch_env(routed, Some(&route), &session, true);
+        assert_eq!(env.is_ok(), allowed, "launch {url:?}");
+        if let Ok(env) = env {
+            let mut cmd = tokio::process::Command::new("unused");
+            crate::connection::spawn_spec(routed, &routed.command, &inherited, &env)
+                .env_policy()
+                .apply(&mut cmd);
+            for (key, expected) in [(url, route.base_url.as_str()), (credential, "test-token")] {
+                assert!(cmd.as_std().get_envs().any(|(name, value)| {
+                    name == key && value == Some(std::ffi::OsStr::new(expected))
+                }));
+            }
+        }
+    }
 }
 
 #[cfg(test)]

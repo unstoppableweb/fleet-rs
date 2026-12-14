@@ -263,6 +263,7 @@ pub struct AcpAgentConfig {
     pub env_inherit: Vec<String>,
     /// How a routed endpoint reaches this agent (`None` = not routable).
     pub env_from_endpoint: Option<EndpointEnvMapping>,
+    pub required_account_proxy: Option<(EndpointApi, Option<CompactString>)>,
     pub(crate) routed: Option<Arc<Self>>,
     pub(crate) ri_fleet_home: Option<PathBuf>,
     ri_executable: Option<(PathBuf, (u64, u64))>,
@@ -375,6 +376,7 @@ impl AcpAgentConfig {
             env: Vec::new(),
             env_inherit: Vec::new(),
             env_from_endpoint: None,
+            required_account_proxy: None,
             routed: None,
             ri_fleet_home: None,
             ri_executable: None,

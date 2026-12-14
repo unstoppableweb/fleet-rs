@@ -320,6 +320,7 @@ pub fn config_profile_id(name: &str) -> EndpointId {
 #[derive(Debug)]
 pub struct Prepared {
     profile: EndpointProfile,
+    required: Option<EndpointApi>,
     pub(crate) catalog: tokio_util::sync::CancellationToken,
     /// The profile with real values (credential resolved in direct mode).
     base: ResolvedEndpoint,
@@ -341,6 +342,20 @@ impl Prepared {
     pub fn model_map(&self) -> &BTreeMap<CompactString, CompactString> {
         &self.profile.model_map
     }
+}
+
+#[cfg(feature = "test-support")]
+static BEFORE_PROXY_REGISTER: std::sync::LazyLock<crate::sessions::TestPause> =
+    std::sync::LazyLock::new(crate::sessions::TestPause::default);
+
+#[cfg(feature = "test-support")]
+pub fn pause_before_proxy_register(
+    session: SessionId,
+) -> (
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    BEFORE_PROXY_REGISTER.arm(session)
 }
 
 fn gateway_credential_env(profile: &EndpointProfile) -> Option<&str> {
@@ -801,7 +816,7 @@ pub struct EndpointService {
 }
 
 /// What a profile that belongs to an account-proxy connection needs.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ProxyConnection {
     name: CompactString,
     keep_chat_on_one_account: bool,
@@ -1747,10 +1762,18 @@ impl EndpointService {
         id: EndpointId,
         harness: &HarnessRef,
         model: Option<&str>,
+        required: Option<EndpointApi>,
     ) -> ServiceResult<Prepared> {
         let catalog = self.acp_catalog.lock().clone();
         let profile = self.get_for_use(id).await?;
         check_suits(&profile, harness)?;
+        if let Some(api) = required
+            && (profile.api != api
+                || profile.via != EndpointVia::Gateway
+                || self.connection_of(id).is_none())
+        {
+            return Err(ServiceError::invalid("incompatible account-proxy endpoint"));
+        }
         let auth = match &profile.auth {
             EndpointAuth::None => ResolvedAuth::None,
             EndpointAuth::Bearer { secret } => ResolvedAuth::Bearer(self.resolve(secret).await?),
@@ -1768,6 +1791,7 @@ impl EndpointService {
         };
         Ok(Prepared {
             profile,
+            required,
             catalog,
             base,
         })
@@ -1807,7 +1831,15 @@ impl EndpointService {
         session: SessionId,
         parent: Option<SessionId>,
     ) -> ServiceResult<Activated> {
-        let Prepared { profile, base, .. } = prepared;
+        let Prepared {
+            profile,
+            required,
+            base,
+            ..
+        } = prepared;
+        if required.is_some_and(|api| profile.api != api || profile.via != EndpointVia::Gateway) {
+            return Err(ServiceError::invalid("incompatible account-proxy endpoint"));
+        }
         if profile.via == EndpointVia::Direct {
             return Ok(Activated {
                 endpoint: base,
@@ -1817,7 +1849,8 @@ impl EndpointService {
         }
         // Numbered first: the tracker ties this registration's answers to it.
         let seq = self.table.seq.fetch_add(1, Ordering::Relaxed) + 1;
-        if let Some(proxy) = self.connection_of(profile.id) {
+        let proxy = self.connection_of(profile.id);
+        if let Some(proxy) = &proxy {
             let key = fleet_store::items::account_state_key(session);
             let lookup_key = key.clone();
             let (last, backfill) = self
@@ -1842,16 +1875,33 @@ impl EndpointService {
             self.table.tracker.seed(session, &proxy.name, last, seq);
         }
         let gateway = self.gateway().await?;
-        let (tx, rx) = if self.connection_of(profile.id).is_some() {
+        let (tx, rx) = if proxy.is_some() {
             let (tx, rx) = mpsc::channel(NOTICE_QUEUE);
             (Some(tx), Some(rx))
         } else {
             (None, None)
         };
-        let spec = self.route_spec(&profile, session, parent, seq, tx)?;
+        let spec = self.route_spec(&profile, session, parent, seq, tx, proxy.as_ref())?;
+        #[cfg(feature = "test-support")]
+        BEFORE_PROXY_REGISTER.pause(session).await;
+        // Removal and replacement publish under this same lock.
+        let proxy_guard = (required.is_some() && !self.proxies.contains_key(&profile.id))
+            .then(|| self.proxy.lock());
+        if let Some(state) = &proxy_guard
+            && !state
+                .stored
+                .iter()
+                .flat_map(|conn| &conn.profiles)
+                .any(|(current, connection)| {
+                    current == &profile && Some(connection) == proxy.as_ref()
+                })
+        {
+            return Err(ServiceError::invalid("required proxy changed"));
+        }
         let handle = gateway
             .register(spec)
             .map_err(|e| ServiceError::invalid(format!("gateway route refused: {e}")))?;
+        drop(proxy_guard);
         let endpoint = gateway.resolved_endpoint(&handle, &base);
         self.table.registered.fetch_add(1, Ordering::Relaxed);
         let mut routes = self.table.routes.lock();
@@ -1890,6 +1940,7 @@ impl EndpointService {
         parent: Option<SessionId>,
         seq: u64,
         watch: Option<mpsc::Sender<RouteEvent>>,
+        proxy: Option<&ProxyConnection>,
     ) -> ServiceResult<RouteSpec> {
         let env_name = gateway_credential_env(profile);
         validate_gateway_env_name(env_name)?;
@@ -1953,8 +2004,7 @@ impl EndpointService {
                 }));
             }
         }));
-        let proxy = self.connection_of(profile.id);
-        if let Some(proxy) = &proxy {
+        if let Some(proxy) = proxy {
             spec = spec.broker_profile();
             spec.attribution_headers
                 .push(HeaderName::from_static("x-cpa-version"));
@@ -2206,7 +2256,15 @@ impl EndpointService {
         }
         let gateway = self.gateway().await?;
         let probe = SessionId::new();
-        let spec = self.route_spec(&profile, probe, None, NO_ROUTE_SEQUENCE, None)?;
+        let proxy = self.connection_of(profile.id);
+        let spec = self.route_spec(
+            &profile,
+            probe,
+            None,
+            NO_ROUTE_SEQUENCE,
+            None,
+            proxy.as_ref(),
+        )?;
         let handle = match gateway.register(spec) {
             Ok(h) => h,
             Err(e) => {
@@ -3694,7 +3752,9 @@ printf '%s:%s:%s\n' "$(kind "${{{client}-absent}}")" "$(kind "${{{management}-ab
             secret: SecretRef(format!("env:{NAME}").into()),
         };
         let probe = |profile: &EndpointProfile| {
-            endpoints.route_spec(profile, SessionId::new(), None, NO_ROUTE_SEQUENCE, None)
+            let proxy = endpoints.connection_of(profile.id);
+            let id = SessionId::new();
+            endpoints.route_spec(profile, id, None, NO_ROUTE_SEQUENCE, None, proxy.as_ref())
         };
         probe(&profile).unwrap();
         let direct = endpoints.gateway_env_names.read().contains(NAME);
@@ -3832,6 +3892,7 @@ printf '%s:%s:%s\n' "$(kind "${{{client}-absent}}")" "$(kind "${{{management}-ab
             endpoints.activate(
                 Prepared {
                     profile: profile.clone(),
+                    required: None,
                     catalog: tokio_util::sync::CancellationToken::new(),
                     base: ResolvedEndpoint {
                         name: profile.name.clone(),

@@ -22,6 +22,7 @@ use async_trait::async_trait;
 use compact_str::CompactString;
 use fleet_core::capabilities::{ModelInfo, SelectOptionInfo};
 use fleet_core::commands::CommandSyntax;
+use fleet_core::endpoint::EndpointApi;
 use fleet_core::event::{Decision, ItemBody, Notice, TurnInput};
 use fleet_core::model::{HarnessKind, HarnessRef, NativeRef, PermissionMode, Session};
 use fleet_core::setting_sources::SettingSources;
@@ -586,6 +587,10 @@ pub struct AgentInfo {
 /// Runs one harness family.
 #[async_trait]
 pub trait HarnessDriver: Send + Sync + 'static {
+    fn required_account_proxy(&self, _agent: Option<&str>) -> Option<(EndpointApi, Option<&str>)> {
+        None
+    }
+
     /// Whether this driver uses a durable native-session journal.
     fn uses_acp_journal(&self) -> bool {
         false

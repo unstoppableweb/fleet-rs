@@ -29,6 +29,7 @@ use crate::endpoints::{Prepared, is_antigravity};
 use crate::error::{ServiceError, ServiceResult};
 
 const ROUTE_OPEN_PERMITS: u32 = 65_536;
+pub(super) const REQUIRED_PROXY_UNSUPPORTED: &str = "not supported for this agent yet";
 
 pub(crate) const INHERITED_NATIVE_ENDPOINT: &str =
     "remove `endpoint`: this Antigravity delegate inherits native sign-in";
@@ -197,6 +198,7 @@ impl Env {
                 })?;
                 let mut row = self.load(id).await?;
                 authorize_endpoint_change(
+                    self,
                     &row,
                     endpoint,
                     origin == crate::ctx::OpenOrigin::Person,
@@ -275,6 +277,7 @@ fn route_ordering_unavailable() -> ServiceError {
 }
 
 pub(super) fn authorize_endpoint_change(
+    env: &Env,
     row: &Session,
     endpoint: Option<EndpointId>,
     can_choose_endpoint: bool,
@@ -287,6 +290,14 @@ pub(super) fn authorize_endpoint_change(
             ErrorCode::Unauthorized,
             "only the person can select a different endpoint or clear native sign-in",
         ));
+    }
+    if env
+        .drivers
+        .get(row.harness.kind)
+        .and_then(|driver| driver.required_account_proxy(row.harness.agent.as_deref()))
+        .is_some()
+    {
+        return Err(ServiceError::unsupported(REQUIRED_PROXY_UNSUPPORTED));
     }
     Ok(())
 }
@@ -329,13 +340,24 @@ pub(super) async fn prepare(
     model: Option<&str>,
 ) -> ServiceResult<Option<Prepared>> {
     let endpoints = &env.deps.endpoints;
-    let id = match requested {
-        Some(id) => id,
-        None if opt_out => return Ok(None),
-        None => match endpoints.default_for(harness).await? {
-            Some(id) => id,
-            None => return Ok(None),
-        },
+    let driver = env.driver_for(harness.kind)?;
+    let required = driver.required_account_proxy(harness.agent.as_deref());
+    let id = match (requested, opt_out, required) {
+        (None, false, Some((_, Some(name)))) => endpoints
+            .find_by_name(name)
+            .await?
+            .map(|info| info.profile.id),
+        (None, false, None) => endpoints.default_for(harness).await?,
+        _ => requested,
     };
-    endpoints.prepare(id, harness, model).await.map(Some)
+    match id {
+        Some(id) => endpoints
+            .prepare(id, harness, model, required.map(|(api, _)| api))
+            .await
+            .map(Some),
+        None if required.is_some() => Err(ServiceError::invalid(
+            "this agent requires an account-proxy endpoint",
+        )),
+        None => Ok(None),
+    }
 }

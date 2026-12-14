@@ -344,6 +344,14 @@ impl Env {
                 if harness == row.harness {
                     HandoffEdit::Cancel
                 } else {
+                    if driver
+                        .required_account_proxy(harness.agent.as_deref())
+                        .is_some()
+                    {
+                        return Err(ServiceError::unsupported(
+                            super::endpoint::REQUIRED_PROXY_UNSUPPORTED,
+                        ));
+                    }
                     self.check_harness_launch(&harness, origin)?;
                     if let SessionState::Failed { reason } = &row.state {
                         return Err(ServiceError::conflict(format!(

@@ -484,6 +484,12 @@ async fn open_session_inner(
         if !is_new {
             return Err(endpoint::conflicting_reopen());
         }
+        if driver
+            .required_account_proxy(session.harness.agent.as_deref())
+            .is_some()
+        {
+            return Err(ServiceError::invalid(endpoint::INHERITED_NATIVE_ENDPOINT));
+        }
         session.endpoint = None;
         session.native_sign_in = Some(true);
         route_choice.drop_proxy_settings(&mut session.model, &mut session.reasoning_effort);

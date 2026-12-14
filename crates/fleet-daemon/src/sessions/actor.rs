@@ -2781,6 +2781,7 @@ impl Actor {
             return;
         }
         if let Err(error) = super::endpoint::authorize_endpoint_change(
+            &self.env,
             &row,
             command.endpoint,
             command.origin == OpenOrigin::Person,
