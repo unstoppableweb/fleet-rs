@@ -592,7 +592,7 @@ impl ContentBlock {
     #[must_use]
     pub fn attached(path: &str, attachment: Attachment) -> Self {
         Self::Resource {
-            uri: format!("file://{path}"),
+            uri: crate::file_uri::path_to_literal_uri(path),
             attachment: Some(Box::new(attachment)),
         }
     }
@@ -600,12 +600,12 @@ impl ContentBlock {
     /// The local path and metadata of an attached file, if this block is one
     /// (a `Resource` with `attachment` and a `file://` URI).
     #[must_use]
-    pub fn as_attachment(&self) -> Option<(&str, &Attachment)> {
+    pub fn as_attachment(&self) -> Option<(std::borrow::Cow<'_, str>, &Attachment)> {
         match self {
             Self::Resource {
                 uri,
                 attachment: Some(meta),
-            } => uri.strip_prefix("file://").map(|path| (path, &**meta)),
+            } => crate::file_uri::strip_literal_uri(uri).map(|path| (path, &**meta)),
             _ => None,
         }
     }
@@ -1504,5 +1504,52 @@ mod tests {
             panic!("{body:?}")
         };
         assert_eq!(markdown, None);
+    }
+
+    #[test]
+    fn attached_content_block_round_trips_posix_drive_and_unc_uris() {
+        let meta = Attachment {
+            name: "shot.png".into(),
+            kind: crate::attachment::AttachmentKind::Image,
+            mime: "image/png".into(),
+            size: 42,
+        };
+        let posix = ContentBlock::attached("/tmp/a b/shot.png", meta.clone());
+        assert_eq!(
+            posix.as_attachment().map(|(p, m)| (p.into_owned(), m.size)),
+            Some(("/tmp/a b/shot.png".to_owned(), 42))
+        );
+
+        let drive = ContentBlock::attached(r"\\?\C:\tmp\shot.png", meta.clone());
+        let ContentBlock::Resource { uri: drive_uri, .. } = &drive else {
+            panic!("expected resource");
+        };
+        assert_eq!(drive_uri, "file:///C:/tmp/shot.png");
+
+        let unc = ContentBlock::attached(r"\\?\UNC\srv\share\shot.png", meta);
+        let ContentBlock::Resource { uri: unc_uri, .. } = &unc else {
+            panic!("expected resource");
+        };
+        assert_eq!(unc_uri, "file://srv/share/shot.png");
+
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                drive.as_attachment().map(|(p, _)| p.into_owned()),
+                Some(r"C:\tmp\shot.png".to_owned())
+            );
+            assert_eq!(
+                unc.as_attachment().map(|(p, _)| p.into_owned()),
+                Some(r"\\srv\share\shot.png".to_owned())
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            assert_eq!(
+                drive.as_attachment().map(|(p, _)| p.into_owned()),
+                Some("/C:/tmp/shot.png".to_owned())
+            );
+            assert_eq!(unc.as_attachment(), None);
+        }
     }
 }

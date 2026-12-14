@@ -382,7 +382,8 @@ pub(crate) fn text_of(content: &[ContentBlock]) -> String {
                 uri,
                 attachment: Some(meta),
             } => {
-                let path = uri.strip_prefix("file://").unwrap_or(uri);
+                let path = fleet_core::file_uri::strip_literal_uri(uri);
+                let path = path.as_deref().unwrap_or(uri);
                 let _ = write!(
                     text,
                     "[attachment {} ({}, {}) {path}]",

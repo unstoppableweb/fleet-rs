@@ -636,7 +636,7 @@ fn validate_slot(slot: &SecretSlot) -> Result<(), McpConfigError> {
         && if let Some(key) = s.strip_prefix("env:") {
             env_key(key)
         } else if let Some(path) = s.strip_prefix("file:") {
-            path.starts_with('/') || path.starts_with("~/")
+            crate::file_uri::is_host_secret_file_path(path)
         } else if let Some(rest) = s.strip_prefix("keychain:") {
             rest.split_once('/')
                 .is_some_and(|(a, b)| !a.is_empty() && !b.is_empty() && !rest.contains('\n'))
@@ -1057,5 +1057,26 @@ mod tests {
         let entry: McpServerEntry = serde_json::from_value(old.clone()).unwrap();
         assert_eq!(entry.auth_state, McpAuthState::None);
         assert_eq!(serde_json::to_value(entry).unwrap(), old);
+    }
+
+    #[test]
+    fn secret_file_slot_validation_follows_host_path_rules() {
+        let slot = |raw: &str| SecretSlot::Ref(SecretRef(raw.into()));
+        assert!(validate_slot(&slot("file:~/sub/token")).is_ok());
+        for bad in ["file:~/", "file:~/../x", r"file:~\..\x", "file:C:rel"] {
+            assert!(validate_slot(&slot(bad)).is_err(), "{bad}");
+        }
+        #[cfg(windows)]
+        {
+            assert!(validate_slot(&slot(r"file:C:\secrets\tok")).is_ok());
+            assert!(validate_slot(&slot(r"file:~\sub\tok")).is_ok());
+            assert!(validate_slot(&slot("file:/etc/tok")).is_err());
+            assert!(validate_slot(&slot(r"file:C:\CON")).is_err());
+        }
+        #[cfg(not(windows))]
+        {
+            assert!(validate_slot(&slot("file:/etc/tok")).is_ok());
+            assert!(validate_slot(&slot(r"file:C:\secrets\tok")).is_err());
+        }
     }
 }

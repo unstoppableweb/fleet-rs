@@ -1088,7 +1088,7 @@ fn attachment_pills(content: &[ContentBlock]) -> Option<AnyElement> {
         .filter_map(ContentBlock::as_attachment)
         .enumerate()
         .map(|(n, (path, meta))| {
-            let path = std::path::PathBuf::from(path);
+            let path = std::path::PathBuf::from(path.as_ref());
             let mut pill =
                 AttachmentPill::new(("attached", n), meta.name.to_string(), meta.kind, meta.size);
             if meta.kind == AttachmentKind::Image {

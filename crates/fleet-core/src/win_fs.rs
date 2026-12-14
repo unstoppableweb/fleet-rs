@@ -1239,7 +1239,7 @@ pub fn home_pipe_server_pid(home: &Path) -> Option<u32> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::fs::OpenOptions;
     use std::io::{Read as _, Seek as _, SeekFrom};
     use std::os::windows::fs::OpenOptionsExt as _;
@@ -1271,7 +1271,7 @@ mod tests {
         fn SetKernelObjectSecurity(h: H, info: u32, sd: H) -> i32;
     }
 
-    fn create_ntfs_junction(junction: &Path, target: &Path) -> io::Result<()> {
+    pub(crate) fn create_ntfs_junction(junction: &Path, target: &Path) -> io::Result<()> {
         std::fs::create_dir(junction)?;
         let print = strip_verbatim(&target.canonicalize()?.to_string_lossy());
         let sub = format!(r"\??\{print}");
