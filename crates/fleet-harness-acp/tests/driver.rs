@@ -4530,6 +4530,27 @@ async fn routed_rpc_errors_report_the_failed_operation() {
     driver.shutdown().await;
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn acp_routed_error_text_is_fixed_for_mode_changes() {
+    const MARKER: &str = "http://127.0.0.1:1/v1/mode-marker";
+    let (mut trace, writer) = std::os::unix::net::UnixStream::pair().unwrap();
+    let subscriber = tracing_subscriber::fmt().with_writer(Arc::new(writer));
+    let _trace = tracing::subscriber::set_default(subscriber.finish());
+    let agent = routed_mock("mode").env("MOCK_MODES", "1");
+    let (driver, _) = driver(vec![agent.env("MOCK_SET_MODE_ERROR", MARKER)]);
+    let mut request = routed_spec("mode");
+    request.permission_mode = PermissionMode::Plan;
+    let reply = open_spec(&driver, request).await.unwrap_err().to_string();
+    driver.shutdown().await;
+    trace.set_nonblocking(true).unwrap();
+    let mut log = String::new();
+    let end = std::io::Read::read_to_string(&mut trace, &mut log).unwrap_err();
+    assert_eq!(end.kind(), std::io::ErrorKind::WouldBlock);
+    assert!(!log.contains(MARKER));
+    assert!(!reply.contains(MARKER), "unexpected mode RPC text");
+}
+
 fn routed_mock(id: &str) -> AcpAgentConfig {
     mock(id).endpoint_mapping(EndpointEnvMapping::Vars {
         base_url: None,

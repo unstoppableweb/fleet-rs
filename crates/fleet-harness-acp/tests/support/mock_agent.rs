@@ -643,6 +643,10 @@ async fn main() -> Result<()> {
         .on_receive_request(
             async move |req: SetSessionModeRequest, responder, cx| {
                 log(&format!("set_mode {}", req.mode_id));
+                if let Ok(message) = std::env::var("MOCK_SET_MODE_ERROR") {
+                    return responder
+                        .respond_with_error(agent_client_protocol::Error::new(-32603, message));
+                }
                 if flag("MOCK_SET_MODE_FAILS") {
                     return responder
                         .respond_with_error(agent_client_protocol::Error::internal_error());

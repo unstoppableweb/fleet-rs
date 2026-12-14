@@ -2070,6 +2070,14 @@ fn map_rpc_error(
     {
         return HarnessError::Closed;
     }
+    if caps.routed {
+        let message = crate::connection::routed_rpc_error(method, error.code.into());
+        return if error.code == ErrorCode::AUTH_REQUIRED {
+            HarnessError::Auth(message)
+        } else {
+            HarnessError::Protocol(message)
+        };
+    }
     if error.code == agent_client_protocol::ErrorCode::AUTH_REQUIRED {
         let methods = if caps.auth_methods.is_empty() {
             "none listed".to_owned()
