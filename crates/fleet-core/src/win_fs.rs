@@ -263,7 +263,7 @@ fn validate_opened_identity(id: FileIdentity, kind: ChildKind) -> io::Result<Sta
     }
 }
 
-/// Deletes an open handle after an error, preserving `err.kind()` and surfacing cleanup errors.
+/// Deletes an open handle after an error, preserving `err.kind()` and reporting cleanup errors.
 #[must_use]
 pub fn delete_handle_on_error(file: &File, err: io::Error) -> io::Error {
     match delete_handle(file) {
@@ -408,7 +408,18 @@ pub fn open_child_no_follow(
     unsafe { open_child_no_follow_sd(dir, name, access, share, disp, kind, null_mut()) }
 }
 
-/// Opens or creates a child for overlapped I/O without following reparse points.
+/// Opens or creates a child without following reparse points or post-open identity checks.
+pub fn open_child_no_follow_raw(
+    dir: &File,
+    name: &OsStr,
+    (a, s, d, k): (u32, u32, ChildDisposition, ChildKind),
+) -> io::Result<File> {
+    let sp = (a, s, d, k, OBJ_CASE_INSENSITIVE);
+    // SAFETY: Null security descriptor is valid for `open_rel_raw_checked`.
+    unsafe { open_rel_raw_checked(dir, Some(name), sp, null_mut(), true, |_| Ok(())) }
+}
+
+/// Opens or creates a child for overlapped I/O without following reparse points or identity checks.
 ///
 /// # Safety
 /// `sd` must be null or point to a valid Win32 `SECURITY_DESCRIPTOR` alive for the call.
@@ -419,23 +430,18 @@ pub unsafe fn open_child_no_follow_sd_async(
     sd: *mut c_void,
 ) -> io::Result<File> {
     let sp = (a, s, d, k, OBJ_CASE_INSENSITIVE);
-    let ck = |f: &File| file_identity(f).and_then(|id| validate_opened_identity(id, k));
     // SAFETY: Caller guarantees `sd` is null or points to a valid security descriptor.
-    unsafe { open_rel_raw_checked(dir, Some(name), sp, sd, false, |f| ck(f).map(|_| ())) }
+    unsafe { open_rel_raw_checked(dir, Some(name), sp, sd, false, |_| Ok(())) }
 }
 
 /// Opens a child for metadata and security queries without following reparse points.
 pub fn open_child_metadata_allow_reparse(dir: &File, name: &OsStr) -> io::Result<File> {
     let a = FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE;
-    let sp = (
-        a,
-        SHARE_ALL,
-        ChildDisposition::OpenExisting,
-        ChildKind::Any,
-        OBJ_CASE_INSENSITIVE,
-    );
-    // SAFETY: Null security descriptor is valid for `open_rel_raw_checked`.
-    unsafe { open_rel_raw_checked(dir, Some(name), sp, null_mut(), true, |_| Ok(())) }
+    open_child_no_follow_raw(
+        dir,
+        name,
+        (a, SHARE_ALL, ChildDisposition::OpenExisting, ChildKind::Any),
+    )
 }
 
 fn is_sep(u: u16) -> bool {
