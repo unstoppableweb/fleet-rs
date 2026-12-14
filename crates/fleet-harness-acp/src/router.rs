@@ -54,6 +54,7 @@ use crate::translate::{MAX_LABEL_BYTES, MAX_TOOLS};
 pub(crate) const STAGE_MAX_UPDATES: usize = 1024;
 /// Most staged bytes across the connection.
 pub(crate) const STAGE_MAX_BYTES: usize = 16 * 1024 * 1024;
+const NEW_GUARD_TIMEOUT: Duration = Duration::from_secs(20);
 /// Capacity of a session's inbox.
 pub(crate) const SESSION_INBOX: usize = 256;
 pub(crate) const MAX_BOUND_IDS: usize = 1024;
@@ -1251,15 +1252,19 @@ impl NewGuard {
                 }
                 route.cloned().ok_or_else(provisional_ingress_lost)?
             };
+            let reserve_end = end.min(Instant::now() + self.router.stall_timeout);
             let permit = tokio::select! {
                 biased;
                 () = next.delivery.cancelled() => return Err(provisional_ingress_lost()),
-                permit = tokio::time::timeout_at(end, next.tx.reserve()) => permit,
+                permit = tokio::time::timeout_at(reserve_end, next.tx.reserve()) => permit,
             };
             let Ok(Ok(permit)) = permit else {
                 return Err(HarnessError::Timeout("finish ACP provisional handoff"));
             };
             let mut inner = self.router.inner.lock();
+            if Instant::now() >= reserve_end {
+                return Err(HarnessError::Timeout("finish ACP provisional handoff"));
+            }
             if next.delivery.is_cancelled() {
                 return Err(provisional_ingress_lost());
             }
@@ -1439,6 +1444,25 @@ impl Router {
         deadline: Instant,
         retire: Option<LossAction>,
     ) -> Result<NewGuard, fleet_harness::HarnessError> {
+        self.begin_provisional(deadline, retire, NEW_GUARD_TIMEOUT)
+            .await
+    }
+
+    pub(crate) async fn begin_fork(
+        self: &Arc<Self>,
+        deadline: Instant,
+        retire: Option<LossAction>,
+    ) -> Result<NewGuard, fleet_harness::HarnessError> {
+        self.begin_provisional(deadline, retire, self.stall_timeout)
+            .await
+    }
+
+    async fn begin_provisional(
+        self: &Arc<Self>,
+        deadline: Instant,
+        retire: Option<LossAction>,
+        guard_timeout: Duration,
+    ) -> Result<NewGuard, fleet_harness::HarnessError> {
         let exclusive =
             tokio::time::timeout_at(deadline, Arc::clone(&self.provisional).lock_owned())
                 .await
@@ -1473,7 +1497,7 @@ impl Router {
         Ok(NewGuard {
             router: Arc::clone(self),
             exclusive: Some(exclusive),
-            deadline: deadline.min(now + self.stall_timeout),
+            deadline: deadline.min(now + guard_timeout),
             retire,
             defer_retirement: None,
             committed: false,
@@ -2645,6 +2669,26 @@ mod tests {
         assert!(router.inner.lock().staged.is_none());
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_backed_up_inbox_after_a_prompt_reply_keeps_the_stall_limit() {
+        let stall = Duration::from_secs(10);
+        let router = Arc::new(Router::new(stall));
+        let end = Instant::now() + Duration::from_secs(120);
+        let guard = router.begin_new(end, None).await.unwrap();
+        router.route_update("new", update(1)).await;
+        let (tx, mut rx) = mpsc::channel(1);
+        tx.try_send(Inbound::Update(update(0))).unwrap();
+        router.register("new", tx, noop(), noop()).unwrap();
+        let mut finish = std::pin::pin!(guard.finish(end));
+        assert!(futures::poll!(&mut finish).is_pending());
+        tokio::time::advance(stall + Duration::from_secs(1)).await;
+        rx.try_recv().unwrap();
+        assert!(
+            matches!(finish.await, Err(fleet_harness::HarnessError::Timeout(_))),
+            "handoff refuses a permit that becomes ready after the stall cutoff"
+        );
+    }
+
     #[tokio::test]
     async fn provisional_request_routing_keeps_registered_peers() {
         let router = router();
@@ -2671,7 +2715,7 @@ mod tests {
     async fn provisional_cutover_cannot_succeed_after_the_window_expires() {
         let router = router();
         let end = Instant::now() + router.stall_timeout() * 2;
-        let stage = router.begin_new(end, None).await.unwrap();
+        let stage = router.begin_fork(end, None).await.unwrap();
         tokio::time::advance(router.stall_timeout()).await;
         assert!(matches!(
             stage.finish(end).await,

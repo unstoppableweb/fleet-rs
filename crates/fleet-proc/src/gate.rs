@@ -31,6 +31,8 @@ use crate::sys::{self, ChildState, Target};
 pub(crate) struct Gate {
     /// The child's pid while it is unreaped; `None` once closed.
     leader: Mutex<Option<u32>>,
+    #[cfg(all(test, unix))]
+    pub(crate) kill_requested: std::sync::atomic::AtomicBool,
 }
 
 #[cfg(windows)]
@@ -57,6 +59,8 @@ impl Gate {
         {
             Self {
                 leader: Mutex::new(Some(pid)),
+                #[cfg(all(test, unix))]
+                kill_requested: std::sync::atomic::AtomicBool::new(false),
             }
         }
         #[cfg(windows)]
@@ -83,6 +87,11 @@ impl Gate {
     /// closed.
     #[cfg(not(windows))]
     pub(crate) fn signal(&self, sig: Sig) -> Result<()> {
+        #[cfg(all(test, unix))]
+        if matches!(sig, Sig::Kill) {
+            self.kill_requested
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         let mut leader = self.leader.lock();
         send(&mut leader, sig)
     }
@@ -131,6 +140,15 @@ impl Gate {
         {
             tracing::debug!(pid = state.pid, %error, "job sweep at the leader's exit failed");
         }
+    }
+
+    /// Run an operation under the gate lock while the leader is unreaped.
+    pub(crate) fn while_open<T>(&self, action: impl FnOnce() -> T) -> Option<T> {
+        #[cfg(not(windows))]
+        let guard = self.leader.lock();
+        #[cfg(windows)]
+        let guard = self.state.lock();
+        guard.as_ref().map(|_| action())
     }
 
     /// Whether signals may still pass (the leader is unreaped).

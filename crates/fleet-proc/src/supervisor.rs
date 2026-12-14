@@ -131,6 +131,7 @@ pub const DEFAULT_STDERR_TAIL_BYTES: usize = 16 * 1024;
 /// flight (grandchildren may hold the pipe open forever).
 const POST_EXIT_DRAIN: Duration = Duration::from_millis(250);
 const READ_BUF: usize = 4096;
+const EMERGENCY_ADMISSION_WAIT: Duration = Duration::from_millis(50);
 
 /// Supervisor configuration.
 #[derive(Debug, Clone)]
@@ -191,6 +192,9 @@ struct Inner {
     children: Mutex<HashMap<u64, Arc<ChildShared>>>,
     spawned_total: AtomicU64,
     closing: AtomicBool,
+    admission: RwLock<()>,
+    #[cfg(all(test, unix))]
+    test_admission: Mutex<Option<crate::tests::SpawnAdmission>>,
 }
 
 /// Spawns and tracks child processes. Cheap to clone; share one per daemon.
@@ -225,6 +229,9 @@ impl Supervisor {
                 children: Mutex::new(HashMap::new()),
                 spawned_total: AtomicU64::new(0),
                 closing: AtomicBool::new(false),
+                admission: RwLock::new(()),
+                #[cfg(all(test, unix))]
+                test_admission: Mutex::new(None),
             }),
         }
     }
@@ -245,8 +252,14 @@ impl Supervisor {
                 children: Mutex::new(HashMap::new()),
                 spawned_total: AtomicU64::new(0),
                 closing: AtomicBool::new(false),
+                admission: RwLock::new(()),
             }),
         }
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn set_test_admission(&self, admission: crate::tests::SpawnAdmission) {
+        *self.inner.test_admission.lock() = Some(admission);
     }
 
     /// The configured outer Windows Job Object handle, if any.
@@ -328,6 +341,22 @@ impl Supervisor {
             source,
         })?;
 
+        #[cfg(all(test, unix))]
+        let mut test_admission = self.inner.test_admission.lock().take();
+        #[cfg(all(test, unix))]
+        let test_start = test_admission
+            .take_if(|test| test.point == crate::tests::SpawnPause::BeforeStart)
+            .map(crate::tests::SpawnAdmission::pause);
+
+        let admission = self.inner.admission.read();
+        if self.inner.closing.load(Ordering::Acquire) {
+            return Err(ProcError::ShuttingDown);
+        }
+        #[cfg(all(test, unix))]
+        if test_start.is_some() {
+            return Err(ProcError::Unsupported("test process start"));
+        }
+
         #[cfg(not(windows))]
         let (
             reaper::Spawned {
@@ -339,7 +368,11 @@ impl Supervisor {
                 stderr,
             },
             removal_generation,
-        ) = {
+        ) = 'start: {
+            #[cfg(all(test, unix))]
+            if test_admission.is_some() {
+                break 'start (reaper::spawn_fixture(), 0);
+            }
             let mut cmd = tokio::process::Command::new(&spec.program);
             cmd.args(&spec.args)
                 .stdin(spec.stdin)
@@ -353,14 +386,14 @@ impl Supervisor {
             #[cfg(unix)]
             configure_unix_spawn(&mut cmd);
 
-            start_with_retry(
+            break 'start start_with_retry(
                 &mut cmd,
                 removals,
                 protected_env,
                 reaper::start,
                 |child| reaper::register(child, self.inner.config.reaper),
                 std::thread::sleep,
-            )?
+            )?;
         };
         #[cfg(windows)]
         let (
@@ -413,27 +446,44 @@ impl Supervisor {
 
         // Register before the reaper can possibly finish, so removal can
         // never precede insertion.
-        self.inner.children.lock().insert(id, Arc::clone(&shared));
-        let orphan_token = self.inner.config.orphans.as_ref().map(|orphans| {
-            let record = OrphanRecord::for_pid(pid, pgid, label.to_string())
-                .with_program(spec.program.to_string_lossy());
-            orphans.record_tracked(record)
+        let mut deregister = Deregister {
+            inner: Arc::clone(&self.inner),
+            id,
+            pid,
+            orphan_token: None,
+        };
+        {
+            #[cfg(all(test, unix))]
+            if let Some(test) =
+                test_admission.take_if(|test| test.point == crate::tests::SpawnPause::Registration)
+            {
+                test.pause();
+            }
+            &self.inner.children
+        }
+        .lock()
+        .insert(id, Arc::clone(&shared));
+        drop(admission);
+        if self.inner.closing.load(Ordering::Acquire)
+            && let Err(error) = shared.kill_tree()
+        {
+            tracing::warn!(pgid, %error, "could not kill process group");
+        }
+        deregister.orphan_token = self.inner.config.orphans.as_ref().and_then(|orphans| {
+            #[cfg(all(test, unix))]
+            if let Some(test) =
+                test_admission.take_if(|test| test.point == crate::tests::SpawnPause::OrphanRecord)
+            {
+                test.pause();
+            }
+            shared.gate.while_open(|| {
+                let record = OrphanRecord::for_pid(pid, pgid, label.to_string())
+                    .with_program(spec.program.to_string_lossy());
+                orphans.record_tracked(record)
+            })
         });
-        tracing::debug!(%label, pid, "spawned child");
-
-        runtime.spawn(run_child(
-            leader,
-            stderr,
-            buf,
-            tx,
-            Deregister {
-                inner: Arc::clone(&self.inner),
-                id,
-                pid,
-                orphan_token,
-            },
-            label,
-        ));
+        runtime.spawn(run_child(leader, stderr, buf, tx, deregister, label));
+        tracing::debug!(label = %shared.label, pid, "spawned child");
         Ok(Child {
             shared,
             stdout,
@@ -441,6 +491,21 @@ impl Supervisor {
         })
     }
 
+    fn close_and_snapshot(&self) -> Vec<Arc<ChildShared>> {
+        self.inner.closing.store(true, Ordering::Release);
+        drop(self.inner.admission.write());
+        self.snapshot()
+    }
+
+    fn snapshot(&self) -> Vec<Arc<ChildShared>> {
+        self.inner.children.lock().values().cloned().collect()
+    }
+
+    /// Close admission and wait up to 50 ms for admitted launches.
+    /// New spawns fail at once with `ShuttingDown`.
+    /// Kill the process groups in the snapshot and return the number signalled.
+    /// A late registration kills its own tree.
+    /// Graceful stop waits for admitted launches. Emergency stop waits up to 50 ms for them.
     /// Emergency stop: SIGKILL the process group of every live child, right
     /// now, synchronously (no ladder, no awaiting, no allocation beyond a
     /// small list). For a daemon that must exit immediately (second signal)
@@ -449,7 +514,8 @@ impl Supervisor {
     /// meanwhile is skipped by its gate.
     pub fn kill_all_now(&self) -> usize {
         self.inner.closing.store(true, Ordering::Release);
-        let victims: Vec<Arc<ChildShared>> = self.inner.children.lock().values().cloned().collect();
+        drop(self.inner.admission.try_write_for(EMERGENCY_ADMISSION_WAIT));
+        let victims = self.snapshot();
         let mut signalled = 0;
         for victim in victims {
             match victim.kill_tree() {
@@ -469,8 +535,7 @@ impl Supervisor {
     /// Stdin pipes the caller took via [`Child::take_stdin`] cannot be closed
     /// from here; those children are stopped by SIGTERM/SIGKILL.
     pub async fn shutdown_all(&self, ladder: ShutdownLadder) -> ShutdownAllReport {
-        self.inner.closing.store(true, Ordering::Release);
-        let victims: Vec<Arc<ChildShared>> = self.inner.children.lock().values().cloned().collect();
+        let victims = self.close_and_snapshot();
         let mut report = ShutdownAllReport {
             total: victims.len(),
             ..ShutdownAllReport::default()
@@ -642,6 +707,110 @@ mod spawn_tests {
     use std::mem::MaybeUninit;
     use std::process::Command;
     use std::ptr;
+    use std::time::Duration;
+
+    use crate::tests::{SpawnPause, pause_spawn};
+
+    #[tokio::test]
+    async fn stop_snapshot_includes_an_admitted_child() {
+        let supervisor = super::Supervisor::new();
+        let (resume, spawn) = pause_spawn(&supervisor, SpawnPause::Registration).await;
+        let snapshot = tokio::task::spawn_blocking(move || {
+            let ready = supervisor.inner.admission.try_write().is_some();
+            let before_resume = ready.then(|| supervisor.close_and_snapshot());
+            resume.send(()).unwrap();
+            before_resume.unwrap_or_else(|| supervisor.close_and_snapshot())
+        })
+        .await
+        .unwrap();
+        let child = spawn.await.unwrap().unwrap();
+        assert_eq!(snapshot.len(), 1, "expected one admitted child");
+        assert_eq!(snapshot[0].pid, child.pid());
+    }
+
+    #[tokio::test]
+    async fn stop_snapshot_proceeds_during_orphan_recording() {
+        let dir = tempfile::tempdir().unwrap();
+        let orphans = crate::OrphanRegistry::in_run_dir(dir.path()).unwrap();
+        let supervisor = super::Supervisor::with_config(crate::SupervisorConfig {
+            orphans: Some(orphans),
+            ..crate::SupervisorConfig::default()
+        });
+        let (resume, spawn) = pause_spawn(&supervisor, SpawnPause::OrphanRecord).await;
+        let ready = supervisor.inner.admission.try_write().is_some();
+        let snapshot = ready.then(|| supervisor.close_and_snapshot());
+        resume.send(()).unwrap();
+        let child = spawn.await.unwrap().unwrap();
+        let snapshot = snapshot.expect("expected stop snapshot during orphan recording");
+        assert_eq!(snapshot.len(), 1);
+        assert_eq!(snapshot[0].pid, child.pid());
+    }
+
+    #[tokio::test]
+    async fn closed_child_preserves_current_orphan_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let orphans = crate::OrphanRegistry::in_run_dir(dir.path()).unwrap();
+        let supervisor = super::Supervisor::with_config(crate::SupervisorConfig {
+            orphans: Some(orphans.clone()),
+            ..crate::SupervisorConfig::default()
+        });
+        let (resume, spawn) = pause_spawn(&supervisor, SpawnPause::OrphanRecord).await;
+        let pid = supervisor.children()[0].pid;
+        let current = crate::OrphanRecord {
+            pid,
+            pgid: pid,
+            start_time: Some(20),
+            label: "current".into(),
+            program: "fixture".into(),
+            spawned_at: 20,
+        };
+        orphans.record(current.clone());
+        resume.send(()).unwrap();
+        let _child = spawn.await.unwrap().unwrap();
+        orphans.flush().await;
+        let stored = crate::OrphanRegistry::open(orphans.path())
+            .unwrap()
+            .inherited();
+        assert_eq!(stored, [current], "expected current orphan record");
+    }
+
+    #[tokio::test]
+    async fn emergency_stop_signals_children_while_graceful_stop_waits() {
+        let supervisor = super::Supervisor::new();
+        let (resume, registered) = pause_spawn(&supervisor, SpawnPause::Registration).await;
+        resume.send(()).unwrap();
+        let _registered = registered.await.unwrap().unwrap();
+        let (resume, spawn) = pause_spawn(&supervisor, SpawnPause::Registration).await;
+        let graceful = supervisor.clone();
+        let graceful = tokio::task::spawn_blocking(move || graceful.close_and_snapshot());
+        let deadline = Duration::from_secs(1);
+        let waiting = tokio::time::timeout(deadline, async {
+            while supervisor.inner.admission.try_read().is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        let mut emergency = tokio::task::spawn_blocking(move || supervisor.kill_all_now());
+        let stopped = tokio::time::timeout(deadline, &mut emergency).await;
+        resume.send(()).unwrap();
+        if stopped.is_err() {
+            emergency.await.unwrap();
+        }
+        let child = spawn.await.unwrap().unwrap();
+        graceful.await.unwrap();
+        waiting.unwrap();
+        assert_eq!(
+            stopped.ok().map(Result::unwrap),
+            Some(1),
+            "expected emergency stop before registration"
+        );
+        let gate = &child.shared.gate;
+        assert!(
+            gate.kill_requested
+                .load(std::sync::atomic::Ordering::Relaxed),
+            "expected late child to request a kill"
+        );
+    }
 
     #[expect(unsafe_code, reason = "read signal dispositions with sigaction")]
     fn assert_dispositions(expected: libc::sighandler_t) {

@@ -3725,6 +3725,9 @@ that harness is gone or at its usage limit and costs no model call.
   which parks every resumable session, running ones included (§3 "Session
   lifecycle").
 - Process teardown model (`fleet-proc`; signals fleet sends to its children).
+  - Both stop paths close spawn admission before taking the child snapshot.
+    Graceful stop waits for admitted launches and reaping. Emergency stop
+    waits up to 50 ms for launches. A late registration kills its own tree.
   - Invariants: no signal after the reap. A group signal goes only to the
     group of an owned, unreaped leader whose group id equals its pid, checked
     under the child's gate lock right before the signal. A single-pid signal
@@ -3773,6 +3776,9 @@ that harness is gone or at its usage limit and costs no model call.
     a fork raced past the exit sweep. The restart sweep does not see such a
     member either (it reads only the recorded group); the caller limit below
     lasts only while a recorded process may be alive.
+  - The supervisor samples and records a child's identity while its gate
+    is open. Deregistration removes the record that matches its token.
+    A child that is already reaped gets no record.
   - The restart's orphan sweep (`children.json`) signals nothing. It reads
     each record (identity: pid and start time) and finds it a survivor (the
     leader, or a member of its group that started no earlier, read with the
@@ -4091,6 +4097,11 @@ that harness is gone or at its usage limit and costs no model call.
   the default, off). `daemon_status.counters` gains `canopy.signals_*` and
   `canopy.ingest_*` (§12), omitted at zero.
 - `$FLEET_HOME` and every directory the daemon creates under it are mode 0700.
+  On Windows, strict mode for Fleet-managed private directories and files
+  requires the current `TokenUser` owner and a protected owner-only DACL;
+  non-strict mode for user-created external secret files permits an elevated
+  `TokenOwner` while rejecting any extra writer or access outside the owner,
+  `SYSTEM`, and `Administrators`.
 
 ## 5. Persistence (`fleet-store`)
 
@@ -6555,6 +6566,16 @@ agents) run as `node <bin.js>`; never `npx` at session start. ACP has no
 background-task concept either (fleet advertises no `terminal` capability), so ACP
 sessions never report background work.
 
+A new-session open takes the guard before its `session/new` request and keeps
+it through the setup after the reply and the staged handoff. The guard checks
+use a 20 s deadline inside the 120 s open budget; a fork keeps the route stall
+limit. Until the handoff, other sessions refuse model, mode and effort changes
+and wait up to 4 s to admit prompts, interrupts and actor decisions; a restore
+open waits up to its open deadline. An open logs `acp_open_step` per step:
+`spawn` (a new process), `initialize` and `session/new` (a new session only). An
+`outcome` is `ok`, `timeout`, `closed`, `cancelled` or `error`; `cancelled` is a
+step that the caller drops before it ends.
+
 **Connection and process lifecycle.**
 This table adds pool and stream rules to the accepted **Native session
 lifecycle (ACP)** table and **Ordered permission reply
@@ -7358,7 +7379,7 @@ The store owns the durable intent and outcome described above.
 | Races and restart | Close during Opening revokes readiness and hands off any committed intent without a gap. Fork during Closing waits within its original bound and revalidates the source. Duplicate Park joins; a duplicate fork against the reserved source is refused. Unexpected actor exit uses the same owner-scoped teardown. No runtime claim survives restart: recover under the durable fence before admitting a cold row. |
 | Outcomes | Proved unsent retires only the matching intent and preserves any prior failure. In-budget native success commits with the final row; settled failure permits only an eligible retry; unknown stays fenced. A replacement process's exit proves neither that the parked process exited nor that the native close succeeded. With no close proof, refuse visibly and tell the person how to retry Stop. An eligible retry must still receive its own native confirmation. A stalled writer returns at its deadline with the fence held until bounded reconciliation. A late reply supplies settlement proof only for its own attempt and generation; it never reopens or makes the expired call succeed. |
 | Fork and teardown (#217) | The history guard, separate from the lifecycle claim, requires a quiet ACP source and a copy point equal to the latest durable native point. Otherwise refuse with a retryable conflict. Teardown never waits for a fork open: it invalidates a fork that has not claimed commit. A fork that claimed commit first may reconcile its child from the commit receipt without blocking source teardown, but may publish only while the exact source fork intent is still pending. |
-| Provisional ingress | `acp_new_reservations` durably records the Fleet session, attempt and original route before `session/new`; the source intent records `session/fork` before dispatch. Check the wire guard and claim the returned lifecycle key without waiting. Stage at most 1,024 updates and 16 MiB for the lesser of the route stall timeout and remaining open time. Cut over atomically; never publish, retry or close an orphan by guessing its ID. |
+| Provisional ingress | `acp_new_reservations` durably records the Fleet session, attempt and original route before `session/new`; the source intent records `session/fork` before dispatch. Check the wire guard and claim the returned lifecycle key without waiting. Stage at most 1,024 updates and 16 MiB for the lesser of the guard limit (20 s for `session/new`, the route stall timeout for `session/fork`) and remaining open time; each wait for room in a session inbox during the handoff ends at the route stall timeout. Cut over atomically; never publish, retry or close an orphan by guessing its ID. |
 | Fresh ACP open on an existing row | Reserve the attempt against the exact saved row generation before `session/new`. Keep the old row and binding visible. The first actor write consumes the matching reservation and atomically publishes the checked binding, row and any handoff item. Before that write, failure preserves the old row and binding and releases only this reservation. A stale reopen or handoff loses the generation check without replacing the row or binding. |
 | Direct ACP New with writer ownership | Fence stream turn enqueues before native open. The checked binding inserts the Fleet row and seeds its writer owner. Install the writer life before promotion or a first turn. Broker reports stay in the existing report ledger and deliver once after installation. Claim the current notice batch before reading and account for every unread page, retrying the same cursor on read failure. Ordinary sends remain retryable conflicts while opening; ordinary notices keep their in-memory wait. An interruption before installation leaves a recoverable row and an owner without a life. Fork keeps its staged owner. |
 | Delegated ACP New with writer ownership | The checked-binding transaction uses `MaterializeLaunch` for the row write, with the exact launch admission and no ordinary upsert fallback. Failed materialization leaves no row, releases the open reservation, and uses the broker's failed-launch settlement to return the parent's charge and notify it once. |
