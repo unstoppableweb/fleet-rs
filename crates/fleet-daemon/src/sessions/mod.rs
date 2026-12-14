@@ -2081,10 +2081,11 @@ impl SessionManager {
         self.env.index.live(id).is_some_and(|live| {
             let row = live.row.lock();
             let phase = live.phase();
-            // A busy phase under an idle row is a dispatch; the actor queues sends behind it.
+            // An idle row can precede actor readiness. Let wakes use the actor queue.
             !row.hidden
                 && row.state == SessionState::Idle
-                && (phase == index::Phase::Idle || (allow_pending && phase == index::Phase::Busy))
+                && (phase == index::Phase::Idle
+                    || (allow_pending && phase != index::Phase::Closing))
         })
     }
 

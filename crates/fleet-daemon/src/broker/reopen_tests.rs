@@ -329,6 +329,81 @@ async fn a_dispatch_refused_before_it_starts_delivers_queued_mail() {
 }
 
 #[tokio::test]
+async fn a_wake_recorded_before_a_dispatch_does_not_resend_after_an_ambiguous_timeout() {
+    use fleet_protocol::error::ErrorCode::Timeout;
+    let rig = Box::pin(Rig::new()).await;
+    let (dispatch, mut attempts) = tokio::sync::mpsc::unbounded_channel();
+    *rig.probe.dispatch.lock() = Some(dispatch);
+    let root = Box::pin(rig.root_with("fake:dispatch_gate=1")).await;
+    let inner = rig.inner();
+    let (taken, send) = inner.gates.mail_taken.arm(root);
+    let (exiting, finish) = inner.gates.mail_exiting.arm(root);
+    queue_peer_mail(&rig, root, "queued mail");
+    inner.after_idle(root);
+    mail_step("the head is claimed", taken).await.unwrap();
+    inner.after_idle(root);
+    send.send(()).unwrap();
+
+    let attempt = retry_dispatch(&mut attempts).await;
+    assert!(
+        matches!(attempt.input.content.as_slice(), [ContentBlock::Text { text }] if text.ends_with("queued mail"))
+    );
+    let echo = attempt.input.echo_id();
+    let receipt = HarnessEvent::InputSettled {
+        echo,
+        item: Some(echo),
+    };
+    rig.probe.sink(root).send(receipt).await.unwrap();
+    let accepted =
+        move |db: &rusqlite::Connection| fleet_store::items::input_recorded(db, root, echo);
+    Box::pin(wait_for("the recipient accepts the input", || async {
+        inner.deps.store.read(accepted).await.unwrap().then_some(())
+    }))
+    .await;
+    let timeout = Err(HarnessError::Timeout("dispatch"));
+    attempt.reply.send(timeout).unwrap();
+    let verdict = mail_step("mail verdict", exiting).await.unwrap();
+    assert_eq!(verdict, Some(Timeout));
+
+    let (mut next, _signal) = inner.gates.mail_spawned.arm(root);
+    let (finished, _signal) = inner.gates.mail_finished.arm(root);
+    finish.send(()).unwrap();
+    mail_step("the worker exits", finished).await.unwrap();
+    assert!(next.try_recv().is_err(), "the mail waits for a new wake");
+    assert_eq!(inner.state.lock().mail[&root].len(), 1);
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
+#[tokio::test]
+async fn a_mail_enqueued_during_a_turnless_open_is_delivered() {
+    let (rig, mut attempts) = Box::pin(retry_rig(1)).await;
+    let root = Box::pin(rig.root_with("fake:dispatch_gate=1")).await;
+    let sessions = &rig.kernel.sessions;
+    Box::pin(sessions.stop(root)).await.unwrap();
+    let gate = sessions.starting_gate();
+    let (starting, start) = gate.arm(root);
+    let (mut spawned, _signal) = rig.inner().gates.mail_spawned.arm(root);
+    tokio::join!(Box::pin(rig.resume(root)), async {
+        mail_step("the open starts", starting).await.unwrap();
+        let (written, publish) = gate.arm(root);
+        start.send(()).unwrap();
+        mail_step("the Idle row is visible", written).await.unwrap();
+        assert_eq!(Box::pin(rig.state(root)).await, SessionState::Idle);
+        assert_eq!(sessions.activity(root), crate::sessions::Activity::Settling);
+        queue_peer_mail(&rig, root, "queued mail");
+        rig.inner().after_idle(root);
+        publish.send(()).unwrap();
+    });
+    assert!(spawned.try_recv().is_ok(), "the open admits queued mail");
+    let attempt = retry_dispatch(&mut attempts).await;
+    assert!(
+        matches!(attempt.input.content.as_slice(), [ContentBlock::Text { text }] if text.ends_with("queued mail"))
+    );
+    attempt.reply.send(Ok(())).unwrap();
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
+#[tokio::test]
 async fn a_stop_and_resume_before_the_worker_runs_sends_nothing() {
     let rig = Box::pin(mail_step("the mail rig opens", Rig::new())).await;
     let (dispatch, mut attempts) = tokio::sync::mpsc::unbounded_channel();

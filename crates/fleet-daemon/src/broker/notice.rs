@@ -1580,7 +1580,7 @@ impl Inner {
             .pause_with(session, sent.as_ref().err().map(|error| error.code))
             .await;
         if let Some(idle) = worker.finish(retry)
-            && (idle || !retry)
+            && (!retry || (idle && sent.as_ref().is_err_and(|error| error.not_sent)))
         {
             self.spawn_mail(session, idle);
         }

@@ -11381,6 +11381,10 @@ impl Actor {
             }
             row.clone()
         };
+        #[cfg(test)]
+        if self.state == SessionState::Starting && new == SessionState::Idle {
+            self.env.starting_gate.pause(self.id).await;
+        }
         let previous = std::mem::replace(&mut self.state, new.clone());
         self.sync_phase();
         if matches!(
