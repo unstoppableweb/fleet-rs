@@ -59,10 +59,11 @@ impl super::Broker {
         use catalog::{DELEGATE_OUTPUT, DELEGATES, GET_BASE_BRANCH, SESSION_USAGE, SESSIONS};
         #[cfg(test)]
         if let Some(&caller) = ctx.caller.session() {
-            self.inner.gates.run_tool_admission.pause(caller).await;
             self.inner.gates.run_tool_dispatch.pause(caller).await;
         }
-        let caller = self.inner.sessions.run_tool_caller(ctx)?;
+        let sessions = &self.inner.sessions;
+        let generation = ctx.tool_credential_generation;
+        let caller = sessions.tool_caller(&ctx.caller, generation)?;
         let name = catalog::normalize_name(name);
         if !matches!(
             name,
@@ -78,7 +79,7 @@ impl super::Broker {
             .await;
         #[cfg(test)]
         self.inner.gates.run_tool_response.pause(caller.id).await;
-        self.inner.sessions.run_tool_caller(ctx)?;
+        sessions.tool_caller(&ctx.caller, generation)?;
         Some(tool_output(result))
     }
 }
@@ -93,6 +94,10 @@ impl Inner {
         raw: Value,
         admitted: Option<&Session>,
     ) -> Result<Value, ToolError> {
+        #[cfg(test)]
+        self.gates
+            .run_tool_entries
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if self.closing() {
             return Err(ToolError::shutting_down());
         }

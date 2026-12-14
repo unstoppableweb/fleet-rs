@@ -130,7 +130,7 @@ impl Drop for ColdLowering {
 pub(crate) enum Liveness {
     /// The pid runs, with this start time: the same process.
     Current,
-    /// Proven gone: no such pid, or the pid now names a later process.
+    /// Proven gone: the process exited, or its PID names a later process.
     Gone,
     /// The lookup failed (the platform could not say). Nothing is concluded:
     /// its history is kept, and it is authorized as `plan` meanwhile.
@@ -142,6 +142,16 @@ pub(crate) enum Liveness {
 /// it is `Unknown`, never taken for an exit.
 pub(crate) fn os_liveness(identity: ProcessIdentity) -> Liveness {
     match process_start_time(identity.pid) {
+        #[cfg(target_os = "linux")]
+        Some(start_time) if start_time == identity.start_time => {
+            // An unreaped zombie retains its PID.
+            match fleet_proc::process_is_zombie(identity.pid) {
+                Some(true) => Liveness::Gone,
+                Some(false) => Liveness::Current,
+                None => Liveness::Unknown,
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
         Some(start_time) if start_time == identity.start_time => Liveness::Current,
         Some(_) => Liveness::Gone,
         None => {

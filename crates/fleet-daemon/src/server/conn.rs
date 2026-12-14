@@ -42,7 +42,7 @@ use tracing::Instrument as _;
 use super::handshake::{self, HandshakeError};
 use super::peer::DaemonSession;
 use super::sub::{Forwarder, SubSlot, SubTable, Understands, snapshot_required};
-use super::writer::{CloseMode, Outbound, run_writer};
+use super::writer::{CloseMode, Outbound, RunToolReply, run_writer};
 use super::{ConnGuard, Shared, Stream};
 use crate::bus::SnapshotRequired;
 use crate::ctx::RequestCtx;
@@ -963,11 +963,19 @@ async fn run_request(
         }
         (_, other) => (other, None),
     };
+    let reply = Response { id, result };
+    let message = if matches!(&reply.result, Ok(ResponseBody::ToolResult { .. })) {
+        Outbound::RunTool(Box::new(RunToolReply {
+            reply,
+            caller: ctx.caller.clone(),
+            generation: ctx.tool_credential_generation,
+            sessions: Arc::clone(&kernel.sessions),
+        }))
+    } else {
+        Outbound::response(reply)
+    };
     // The queue closing means the connection is gone; nothing to do.
-    if out
-        .send(Outbound::response(Response { id, result }))
-        .await
-        .is_ok()
+    if out.send(message).await.is_ok()
         && let Some(cancel) = keep_subscription
     {
         let _ = cancel.disarm();
@@ -1024,6 +1032,103 @@ fn downgrade_lifecycle(items: &mut [fleet_core::event::Item]) {
             *item = older;
         }
     }
+}
+
+#[cfg(all(test, unix))]
+pub(crate) async fn queued_run_tool_response_for_test(
+    kernel: Arc<Kernel>,
+    ctx: RequestCtx,
+    revoke: bool,
+    goodbye: bool,
+) -> Response {
+    use fleet_protocol::ClientCodec;
+
+    const WAIT: Duration = Duration::from_secs(30);
+    let caller = ctx.caller.clone();
+    let (out, pending) = mpsc::channel(1);
+    let permits = || Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+    tokio::time::timeout(
+        WAIT,
+        run_request(
+            Arc::clone(&kernel),
+            ctx,
+            caller.clone(),
+            42,
+            RequestBody::RunTool {
+                name: "fleet_sessions".into(),
+                args: serde_json::json!({"scope":"tree"}),
+            },
+            out,
+            (permits(), permits()),
+            Understands {
+                shapes: Default::default(),
+                queued_turn_replies: false,
+                held_turn_replies: false,
+                compact_thread_reply: false,
+                turn_outcomes: false,
+                lifecycle: false,
+                pull_requests: false,
+                scheduled_sends: false,
+                worktree_groups: false,
+                endpoint_api_extensions: true,
+            },
+            None,
+            None,
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(pending.len(), 1);
+    if revoke {
+        kernel
+            .sessions
+            .park(*caller.session().unwrap())
+            .await
+            .unwrap();
+    }
+
+    let (sender, receiver) = tokio::net::UnixStream::pair().unwrap();
+    let (_, write_half) = sender.into_split();
+    let (close, mode) = watch::channel(None);
+    if goodbye {
+        close
+            .send(Some(CloseMode::Goodbye(GoodbyeReason::Shutdown)))
+            .unwrap();
+    }
+    let codec = fleet_protocol::Codec::MessagePack;
+    tokio::time::timeout(
+        WAIT,
+        run_writer(
+            write_half,
+            pending,
+            mode,
+            codec,
+            WAIT,
+            super::writer::AccountOutput {
+                understands: false,
+                labels: None,
+                handoff: false,
+                focused: false,
+                session_labels: false,
+            },
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let mut wire = FramedRead::new(receiver, ClientCodec::new(codec));
+    let ServerMessage::Response(reply) = wire.next().await.unwrap().unwrap().unwrap() else {
+        panic!("expected a RunTool response");
+    };
+    if goodbye {
+        assert!(matches!(
+            wire.next().await.unwrap().unwrap().unwrap(),
+            ServerMessage::Goodbye {
+                reason: GoodbyeReason::Shutdown
+            },
+        ));
+    }
+    reply
 }
 
 #[cfg(test)]

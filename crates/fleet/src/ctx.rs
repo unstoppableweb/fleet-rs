@@ -17,8 +17,12 @@ pub(crate) struct Ctx {
 impl Ctx {
     pub(crate) fn new(cli: &Cli) -> Self {
         let home = cli.home.as_deref().filter(|p| !p.as_os_str().is_empty());
+        let session_home = (home.is_none()
+            && matches!(cli.command, crate::cli::Command::Run { .. }))
+        .then(fleet_core::session_credential::session_homes_from_env)
+        .and_then(|homes| homes.into_iter().next());
         Self {
-            paths: Paths::resolve(home),
+            paths: Paths::resolve(home.or(session_home.as_deref())),
             json: cli.json,
             spawn: SpawnOptions {
                 fleetd_bin: cli.fleetd.clone().filter(|p| !p.as_os_str().is_empty()),

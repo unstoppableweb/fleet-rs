@@ -420,12 +420,13 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
   an active turn (`details.feature` says which; see "Conditional sends and steering").
   Unrelated `Unsupported` errors, including a stopped session that cannot resume or
   unsupported attachments, retain exit 1 even with `--if-state`/`--steer`.
-- Errors are one line on stderr, `fleet: <context>: <daemon message>`, even with
-  `--json`. Nothing machine-readable is printed on stdout for a failure. The one
-  exception is a refused conditional send or steer (exit 4 or 5) under `--json`: stderr
+- Most errors use one line on stderr, `fleet: <context>: <daemon message>`, even with
+  `--json`. For a refused conditional send or steer (exit 4 or 5) under `--json`, stderr
   then carries a JSON error object with `code` `state_mismatch` or `unsupported_feature`,
   and stdout stays empty. Other failures keep their usual text. Busy sends remain
   `Conflict`, exit 1, with commands to steer or wait.
+  With `fleet run tool --json`, Fleet prints broker tool errors as JSON to stdout and returns exit `1`.
+  Request errors, including `Unauthorized`, use stderr even with `--json`.
 - Account sign-in is the person's decision. fleetd refuses `fleet canopy login`,
   `fleet canopy logout`, `fleet canopy open` and `fleet mcp-server login` from an agent
   session (see "Person-only commands"): ask the person to run them; never route around

@@ -93,10 +93,14 @@ async fn run_tool_refusal(case: &str) {
         };
         rig.kernel.handle(ctx, request).await
     };
-    match call(&both, "fleet_sessions").await.unwrap() {
-        ResponseBody::ToolResult { is_error, .. } => assert!(!is_error),
-        _ => panic!("expected tool result"),
-    }
+    let accepted = call(&both, "fleet_sessions").await.unwrap();
+    assert!(matches!(
+        accepted,
+        ResponseBody::ToolResult {
+            is_error: false,
+            ..
+        }
+    ));
     let refuse = async |ctx: &RequestCtx| {
         let error = call(ctx, "fleet_sessions").await.unwrap_err();
         assert_eq!(error.code, ErrorCode::Unauthorized);
@@ -116,14 +120,14 @@ async fn run_tool_refusal(case: &str) {
             let _reopened = credentials.issue(session);
             refuse(&both).await;
         }
-        "reopen" | "reopen_at_dispatch" | "reopen_after_dispatch" | "unbind" | "root_exit" => {
+        "reopen_at_dispatch" | "reopen_after_dispatch" | "unbind" | "root_exit" => {
             let gates = &rig.inner().gates;
             let gate = match case {
-                "reopen" => &gates.run_tool_admission,
                 "reopen_after_dispatch" => &gates.run_tool_response,
                 _ => &gates.run_tool_dispatch,
             };
             let (reached, release) = gate.arm(session);
+            let entries = gates.run_tool_entries.load(Ordering::Relaxed);
             let (result, ()) = tokio::join!(call(&both, "fleet_sessions"), async {
                 tokio::time::timeout(WAIT, reached).await.unwrap().unwrap();
                 match case {
@@ -131,6 +135,15 @@ async fn run_tool_refusal(case: &str) {
                     "root_exit" => {
                         let root = root.as_mut().unwrap();
                         drop(root.stdin.take());
+                        #[cfg(target_os = "linux")]
+                        tokio::time::timeout(WAIT, async {
+                            while fleet_proc::process_is_zombie(pid) != Some(true) {
+                                tokio::time::sleep(Duration::from_millis(5)).await;
+                            }
+                        })
+                        .await
+                        .expect("root must exit before dispatch");
+                        #[cfg(not(target_os = "linux"))]
                         tokio::time::timeout(WAIT, root.wait())
                             .await
                             .unwrap()
@@ -144,11 +157,40 @@ async fn run_tool_refusal(case: &str) {
                 assert_eq!(rig.kernel.sessions.fleet_tools(session), Some(true));
                 release.send(()).unwrap();
             });
+            #[cfg(target_os = "linux")]
+            if let Some(root) = root.as_mut() {
+                tokio::time::timeout(WAIT, root.wait())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            }
+            assert_eq!(
+                gates.run_tool_entries.load(Ordering::Relaxed) - entries,
+                usize::from(case == "reopen_after_dispatch"),
+                "read tool entries for {case}",
+            );
             assert_eq!(result.unwrap_err().code, ErrorCode::Unauthorized);
         }
         "single" => {
             for evidence in [Evidence::Tree, Evidence::Credential] {
                 refuse(&ctx(evidence, Some(session))).await;
+            }
+        }
+        #[cfg(unix)]
+        "queued" | "goodbye" | "queued_valid" => {
+            let revoke = case != "queued_valid";
+            let reply = crate::server::queued_run_tool_response_for_test(
+                Arc::clone(&rig.kernel),
+                both,
+                revoke,
+                case == "goodbye",
+            )
+            .await;
+            assert_eq!(reply.id, 42);
+            if revoke {
+                assert_eq!(reply.result.unwrap_err().code, ErrorCode::Unauthorized);
+            } else {
+                assert_eq!(reply.result.unwrap(), accepted);
             }
         }
         "approval" => {
@@ -192,11 +234,6 @@ async fn run_tool_refuses_stale_authority_after_reopen() {
 }
 
 #[tokio::test]
-async fn run_tool_refuses_reopen_before_broker_admission() {
-    run_tool_refusal("reopen").await;
-}
-
-#[tokio::test]
 async fn run_tool_refuses_reopen_at_dispatch() {
     run_tool_refusal("reopen_at_dispatch").await;
 }
@@ -214,6 +251,24 @@ async fn run_tool_refuses_exited_root_at_dispatch() {
 #[tokio::test]
 async fn run_tool_refuses_reopen_before_response() {
     run_tool_refusal("reopen_after_dispatch").await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn run_tool_refuses_revoked_queued_reply() {
+    run_tool_refusal("queued").await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn run_tool_refuses_revoked_goodbye_reply() {
+    run_tool_refusal("goodbye").await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn run_tool_delivers_valid_queued_reply() {
+    run_tool_refusal("queued_valid").await;
 }
 
 #[tokio::test]

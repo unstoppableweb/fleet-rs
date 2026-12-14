@@ -1656,12 +1656,7 @@ impl Kernel {
             }
             R::RunTool { name, args } => {
                 let result = self.broker.run_read_tool(ctx, &name, args).await;
-                let result = result.ok_or_else(|| {
-                    ServiceError::new(
-                        fleet_protocol::ErrorCode::Unauthorized,
-                        "run tool requires a live local session with a matching credential and process tree",
-                    )
-                })?;
+                let result = result.ok_or_else(ServiceError::run_tool_unauthorized)?;
                 Ok(S::ToolResult {
                     text: result.text,
                     is_error: result.is_error,
