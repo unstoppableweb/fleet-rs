@@ -4110,16 +4110,21 @@ that harness is gone or at its usage limit and costs no model call.
   shared reopen and recheck `StableFileId` by parent and name. Atomic file
   publication uses `StagedPrivateFile`: it verifies strict private `dir` and
   `dst`, creates an async `SHARE_NONE` handle, holds an `RWH` oplock across
-  the `O:{sid}D:P(A;;FR;;;OW)` DACL transition, renames into `dst`, and
-  restores `O:{sid}D:P(A;;FA;;;{sid})`. Private moves
+  the `O:{sid}D:P(A;;FR;;;OW)` DACL transition, renames into `dst`,
+  re-verifies `dst`, and restores `O:{sid}D:P(A;;FA;;;{sid})`. Private moves
   (`move_private_dir_into`, `move_private_file_into`) verify strict private
   `src_parent` and `dst`, verify `src` owner before locking `src` with
   `O:{sid}D:P(A;;FR;;;OW)` (using async `SHARE_NONE` and an `RWH` oplock for
   files, `SHARE_NO_DELETE` for directories), verify staging and destination
-  handles, and on post-stage failure rename `src` back first and restore the
-  owner-only DACL only after rename-back succeeds. No daemon code calls
-  `StagedPrivateFile` or the private move helpers: the daemon private writer
-  and the token write do not use them.
+  handles and re-verify `dst` after publish rename, and on post-stage failure
+  verify `src_parent`, rename `src` back under its original name, re-verify
+  `src_parent`, and restore the original DACL. A Windows move does not revoke
+  handles opened before the move, so callers reopen without following links
+  and verify again. Callers run `sweep_private_staging_leftovers` at
+  startup to remove leftover `.fleet-stage-*` and `.fleet-move-*` entries. No
+  daemon code calls `StagedPrivateFile`, `sweep_private_staging_leftovers`, or
+  the private move helpers: the daemon private writer and the token write do
+  not use them.
 
 ## 5. Persistence (`fleet-store`)
 

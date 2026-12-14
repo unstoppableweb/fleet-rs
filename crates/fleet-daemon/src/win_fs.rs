@@ -1,16 +1,18 @@
 //! Handle-based Windows owner-only protected DACLs, private files/directories,
 //! and verified handle rename/unlink operations for `fleetd`.
 
-use std::ffi::{OsStr, c_void};
+use std::ffi::{OsStr, OsString, c_void};
 use std::fs::File;
 use std::io::{self, ErrorKind};
 use std::mem::{MaybeUninit, offset_of, size_of};
+use std::os::windows::ffi::OsStringExt as _;
 use std::os::windows::io::{
     AsHandle as _, AsRawHandle as _, BorrowedHandle, FromRawHandle as _, OwnedHandle,
 };
 use std::path::Path;
 use std::ptr::{self, null_mut};
 
+use fleet_core::win_fs::FILE_ATTRIBUTE_REPARSE_POINT;
 use fleet_core::win_fs::{
     ChildDisposition, ChildKind, DELETE, DIR_READ_ACCESS, FILE_GENERIC_READ, FILE_READ_ATTRIBUTES,
     FileIdentity, READ_CONTROL, SHARE_ALL, SHARE_NO_DELETE, SYNCHRONIZE, StableFileId,
@@ -47,6 +49,10 @@ fn denied(msg: &'static str) -> io::Error {
 
 fn os_err(code: u32) -> io::Error {
     io::Error::from_raw_os_error(i32::try_from(code).unwrap_or(0))
+}
+
+fn with_step(step: &str, err: &io::Error) -> io::Error {
+    io::Error::new(err.kind(), format!("{step}: {err}"))
 }
 
 struct LocalMem(wf::HLOCAL);
@@ -452,6 +458,7 @@ thread_local! {
     static RETRY_HOOK: std::cell::RefCell<Option<RetryHook>> =
         const { std::cell::RefCell::new(None) };
     static FAIL_HANDOFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FAIL_STAGE_IO: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static MOVE_ORIG_OWNER: std::cell::Cell<ws::PSID> = const { std::cell::Cell::new(null_mut()) };
 }
 
@@ -677,10 +684,29 @@ fn ov_event(off: u64) -> io::Result<(OwnedHandle, Overlapped)> {
     ))
 }
 
-fn check_oplock_cancel(w: u32, c: i32, g: i32, ge: u32) -> io::Result<()> {
-    let ok = w == wf::WAIT_TIMEOUT && c != 0 && g == 0 && ge == wf::ERROR_OPERATION_ABORTED;
-    ok.then_some(())
-        .ok_or_else(|| denied("oplock did not stay unbroken"))
+const OPLOCK_REAP_TIMEOUT_MS: u32 = 5_000;
+
+#[derive(Clone, Copy)]
+struct OplockCancel(u32, u32, bool, u32, bool, i32, u32);
+
+fn check_oplock_cancel(OplockCancel(ws, we, c_ok, ce, to, go, ge): OplockCancel) -> io::Result<()> {
+    match ws {
+        wf::WAIT_OBJECT_0 => return Err(denied("oplock broken")),
+        wf::WAIT_FAILED => return Err(with_step("oplock wait failed", &os_err(we))),
+        wf::WAIT_TIMEOUT => {}
+        _ => return Err(io::Error::other("oplock wait returned unexpected status")),
+    }
+    if to {
+        Err(with_step("oplock cancel failed", &os_err(ce)))
+    } else if go != 0 {
+        Err(denied("oplock broken"))
+    } else if !c_ok {
+        Err(with_step("oplock cancel failed", &os_err(ce)))
+    } else if ge != wf::ERROR_OPERATION_ABORTED {
+        Err(with_step("oplock overlapped result failed", &os_err(ge)))
+    } else {
+        Ok(())
+    }
 }
 
 #[repr(C)]
@@ -724,7 +750,11 @@ impl<'a> Oplock<'a> {
         if ok != 0 || err != wf::ERROR_IO_PENDING {
             // SAFETY: `DeviceIoControl` finished synchronously or failed; no IRP holds `state`.
             unsafe { drop(Box::from_raw(state)) };
-            return Err(denied("oplock not granted"));
+            return Err(if ok != 0 {
+                io::Error::other("oplock arm completed synchronously")
+            } else {
+                with_step("oplock arm failed", &os_err(err))
+            });
         }
         Ok(Self {
             h: file.as_handle(),
@@ -736,7 +766,7 @@ impl<'a> Oplock<'a> {
     fn event(&self) -> wf::HANDLE {
         self.ev.as_raw_handle().cast()
     }
-    fn cancel_reap(&mut self) -> (u32, i32, i32, u32) {
+    fn cancel_reap(&mut self) -> OplockCancel {
         let (fh, ev, state) = (
             self.h.as_raw_handle().cast(),
             self.ev.as_raw_handle().cast(),
@@ -744,34 +774,60 @@ impl<'a> Oplock<'a> {
         );
         self.armed = false;
         self.state = null_mut();
-        let (mut nb, mut ge) = (0u32, 0u32);
+        let mut nb = 0u32;
         // SAFETY: `fh`/`ev` stay valid via `BorrowedHandle`/`OwnedHandle`; `state` is non-null
         // while `armed` was true and `ov` uses `addr_of_mut!` without creating `&mut`.
-        let (ws, co, go, done) = unsafe {
-            let ov = ptr::addr_of_mut!((*state).ov);
+        let (res, done) = unsafe {
+            let (ov, nf, tm) = (
+                ptr::addr_of_mut!((*state).ov),
+                wf::ERROR_NOT_FOUND,
+                OPLOCK_REAP_TIMEOUT_MS,
+            );
             let ws = wth::WaitForSingleObject(ev, 0);
-            let co = CancelIoEx(fh, ov);
-            if co == 0 && wf::GetLastError() != wf::ERROR_NOT_FOUND {
-                let _ = CancelIoEx(fh, null_mut());
-            }
-            let go = GetOverlappedResult(fh, ov, &raw mut nb, 1);
-            if go == 0 {
-                ge = wf::GetLastError();
-            }
-            let done = go != 0
-                || ge == wf::ERROR_OPERATION_ABORTED
-                || wth::WaitForSingleObject(ev, wth::INFINITE) == wf::WAIT_OBJECT_0;
-            (ws, co, go, done)
+            let we = if ws == wf::WAIT_FAILED {
+                wf::GetLastError()
+            } else {
+                0
+            };
+            let co1 = CancelIoEx(fh, ov);
+            let ce1 = if co1 == 0 { wf::GetLastError() } else { 0 };
+            let (co2, ce2) = if co1 == 0 && ce1 != nf {
+                let c = CancelIoEx(fh, null_mut());
+                (c, if c == 0 { wf::GetLastError() } else { 0 })
+            } else {
+                (0, 0)
+            };
+            let c_ok = co1 != 0 || co2 != 0;
+            let ce = match (c_ok, ce1 == nf || ce2 == nf, ce2 != 0) {
+                (true, _, _) => 0,
+                (_, true, _) => nf,
+                (_, _, true) => ce2,
+                _ => ce1,
+            };
+            let (go, ge, to, done) = if c_ok || ce == nf {
+                let go = GetOverlappedResult(fh, ov, &raw mut nb, 1);
+                let ge = if go == 0 { wf::GetLastError() } else { 0 };
+                let ok = go != 0
+                    || ge == wf::ERROR_OPERATION_ABORTED
+                    || wth::WaitForSingleObject(ev, tm) == wf::WAIT_OBJECT_0;
+                (go, ge, !ok, ok)
+            } else if wth::WaitForSingleObject(ev, tm) == wf::WAIT_OBJECT_0 {
+                let go = GetOverlappedResult(fh, ov, &raw mut nb, 0);
+                let ge = if go == 0 { wf::GetLastError() } else { 0 };
+                (go, ge, false, true)
+            } else {
+                (0, 0, true, false)
+            };
+            (OplockCancel(ws, we, c_ok, ce, to, go, ge), done)
         };
         if done {
             // SAFETY: IRP completion or abort wait finished; no kernel pointer to `state` remains.
             unsafe { drop(Box::from_raw(state)) };
         }
-        (ws, co, go, ge)
+        res
     }
     fn release(mut self) -> io::Result<()> {
-        let (w, c, g, ge) = self.cancel_reap();
-        check_oplock_cancel(w, c, g, ge)
+        check_oplock_cancel(self.cancel_reap())
     }
 }
 
@@ -832,6 +888,7 @@ pub struct StagedPrivateFile {
     file: File,
     offset: u64,
     published: bool,
+    failed: bool,
 }
 
 impl StagedPrivateFile {
@@ -873,6 +930,7 @@ impl StagedPrivateFile {
             file,
             offset: 0,
             published: false,
+            failed: false,
         })
     }
     /// Creates a new staged private file inside `dir` with `O:{sid}D:P(A;;FR;;;OW)`.
@@ -885,8 +943,16 @@ impl StagedPrivateFile {
         delete_handle(&self.file)
     }
     /// Flushes staged file data and metadata to disk.
-    pub fn sync_all(&self) -> io::Result<()> {
-        self.file.sync_all()
+    pub fn sync_all(&mut self) -> io::Result<()> {
+        if self.failed {
+            return Err(io::Error::other("staged file write or sync failed"));
+        }
+        #[cfg(test)]
+        if FAIL_STAGE_IO.with(|f| f.replace(false)) {
+            self.failed = true;
+            return Err(io::Error::other("injected staged sync failure"));
+        }
+        self.file.sync_all().inspect_err(|_| self.failed = true)
     }
     fn publish_into_with(
         mut self,
@@ -895,12 +961,20 @@ impl StagedPrivateFile {
         replace: bool,
         before_rename: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<()> {
+        if self.failed {
+            self.published = true;
+            let e = io::Error::other("staged file write or sync failed");
+            return Err(delete_handle_on_error(&self.file, e));
+        }
         let pre = (|| {
             verify_ow_locked_handle(&self.file, false, FILE_GENERIC_READ)?;
             verify_private_handle(dst, true, true)?;
             let final_sd = owner_only_sd(false)?;
             before_rename()?;
-            rename_handle_to(&self.file, dst, name, replace)?;
+            rename_handle_to(&self.file, dst, name, replace)
+                .map_err(|e| with_step("publish rename", &e))?;
+            verify_private_handle(dst, true, true)
+                .map_err(|e| with_step("post-publish dst verify", &e))?;
             Ok(final_sd)
         })();
         self.published = true;
@@ -925,10 +999,13 @@ impl StagedPrivateFile {
 
 impl io::Write for StagedPrivateFile {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.failed {
+            return Err(io::Error::other("staged file write or sync failed"));
+        }
         if buf.is_empty() {
             return Ok(0);
         }
-        let (_ev, mut ov) = ov_event(self.offset)?;
+        let (_ev, mut ov) = ov_event(self.offset).inspect_err(|_| self.failed = true)?;
         let (h, len, mut n) = (
             self.file.as_raw_handle().cast(),
             u32::try_from(buf.len()).unwrap_or(u32::MAX),
@@ -939,17 +1016,24 @@ impl io::Write for StagedPrivateFile {
             if WriteFile(h, buf.as_ptr(), len, null_mut(), &raw mut ov) == 0 {
                 let err = wf::GetLastError();
                 if err != wf::ERROR_IO_PENDING {
+                    self.failed = true;
                     return Err(os_err(err));
                 }
             }
             if GetOverlappedResult(h, &raw const ov, &raw mut n, 1) == 0 {
+                self.failed = true;
                 return Err(io::Error::last_os_error());
             }
+        }
+        if n == 0 {
+            self.failed = true;
+            return Err(io::Error::new(ErrorKind::WriteZero, "staged write zero"));
         }
         self.offset = self
             .offset
             .checked_add(u64::from(n))
-            .ok_or_else(|| io::Error::other("offset overflow"))?;
+            .ok_or_else(|| io::Error::other("offset overflow"))
+            .inspect_err(|_| self.failed = true)?;
         Ok(usize::try_from(n).unwrap_or(0))
     }
     fn flush(&mut self) -> io::Result<()> {
@@ -959,10 +1043,46 @@ impl io::Write for StagedPrivateFile {
 
 impl Drop for StagedPrivateFile {
     fn drop(&mut self) {
-        if !self.published {
-            let _ = delete_handle(&self.file);
+        if !self.published
+            && let Err(err) = delete_handle(&self.file)
+        {
+            tracing::warn!(error = %err, "failed to delete unpublished staged file on drop");
         }
     }
+}
+
+fn handle_leaf_name(file: &File) -> io::Result<OsString> {
+    let off = offset_of!(wfs::FILE_NAME_INFO, FileName);
+    let (h, mut words) = (file.as_raw_handle().cast(), 132usize);
+    for _ in 0..4 {
+        let mut buf = vec![0u32; words];
+        let (p, cap) = (
+            buf.as_mut_ptr().cast(),
+            u32::try_from(words * 4).unwrap_or(0),
+        );
+        // SAFETY: `file` owns a valid handle and `buf` is 4-byte aligned for `FILE_NAME_INFO`.
+        if unsafe { wfs::GetFileInformationByHandleEx(h, wfs::FileNameInfo, p, cap) } == 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(234) {
+                let need = usize::try_from(buf[0]).unwrap_or(0).saturating_add(off);
+                words = need.div_ceil(4).max(words.saturating_mul(2));
+                continue;
+            }
+            return Err(err);
+        }
+        let n = usize::try_from(buf[0]).unwrap_or(usize::MAX);
+        if n == 0 || n & 1 != 0 || off.saturating_add(n) > words * 4 {
+            return Err(io::Error::other("invalid FileNameInfo"));
+        }
+        // SAFETY: `off + n <= words * 4`, `buf` is 4-byte aligned, and `off == 4` is 2-byte aligned.
+        let wide =
+            unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u16>().add(off / 2), n / 2) };
+        let leaf = wide.rsplit(|&u| u == 0x5C).next().filter(|s| !s.is_empty());
+        return leaf
+            .map(OsString::from_wide)
+            .ok_or_else(|| io::Error::other("empty leaf"));
+    }
+    Err(io::Error::other("handle file name grew"))
 }
 
 fn default_post_probe(dst: &File, name: &OsStr) -> io::Result<(File, FileIdentity)> {
@@ -981,19 +1101,28 @@ fn restore_dacl_err(file: &File, sd: ws::PSECURITY_DESCRIPTOR, err: io::Error) -
 fn restore_moved_child(
     src: &File,
     (src_parent, src_name, cur_name, pre_id): (&File, &OsStr, &OsStr, StableFileId),
-    final_sd: &OwnerOnlySd,
+    restore_sd: ws::PSECURITY_DESCRIPTOR,
     err: io::Error,
 ) -> io::Error {
-    match rename_handle_to(src, src_parent, src_name, false) {
-        Ok(()) => restore_dacl_err(src, final_sd.raw_descriptor(), err),
-        Err(re) => io::Error::new(
+    let fmt_keep = |why: &str, name: &OsStr, re: io::Error| {
+        io::Error::new(
             err.kind(),
             format!(
-                "{err} (restore rename failed for {} id={pre_id:?}: {re})",
-                cur_name.to_string_lossy()
+                "{err} ({why} for {} id={pre_id:?}: {re})",
+                name.to_string_lossy()
             ),
-        ),
+        )
+    };
+    if let Err(pe) = verify_private_handle(src_parent, true, true) {
+        return fmt_keep("restore skipped, src_parent not private", cur_name, pe);
     }
+    if let Err(re) = rename_handle_to(src, src_parent, src_name, false) {
+        return fmt_keep("restore rename failed", cur_name, re);
+    }
+    if let Err(pe) = verify_private_handle(src_parent, true, true) {
+        return fmt_keep("restore dacl skipped, src_parent not private", src_name, pe);
+    }
+    restore_dacl_err(src, restore_sd, err)
 }
 
 fn check_moved_id(id: FileIdentity, pre_id: StableFileId, is_dir: bool) -> io::Result<()> {
@@ -1036,21 +1165,23 @@ fn move_private_child_into_with(
             src_parent,
             src_name,
             (acc, SHARE_NO_DELETE, oe, ChildKind::Directory),
-        )?
+        )
     } else {
         let sp = (acc, 0, oe, ChildKind::File);
         // SAFETY: Null security descriptor is always valid for `open_child_no_follow_sd_async`.
-        unsafe { open_child_no_follow_sd_async(src_parent, src_name, sp, null_mut()) }?
-    };
+        unsafe { open_child_no_follow_sd_async(src_parent, src_name, sp, null_mut()) }
+    }
+    .map_err(|e| with_step("open source", &e))?;
     let rel = |o: Option<Oplock<'_>>, e| match o {
         Some(o) => release_oplock_err(o, e),
         None => e,
     };
     let op = (!is_dir).then(|| Oplock::arm(&src)).transpose()?;
-    let (orig_sd, orig_owner, orig_dacl, _orig_guard) = match query_security(&src) {
-        Ok(sec) => sec,
-        Err(err) => return Err(rel(op, err)),
-    };
+    let (orig_sd, orig_owner, orig_dacl, _orig_guard) =
+        match query_security(&src).map_err(|e| with_step("query source security", &e)) {
+            Ok(sec) => sec,
+            Err(err) => return Err(rel(op, err)),
+        };
     #[cfg(test)]
     let orig_owner = {
         let ov = MOVE_ORIG_OWNER.with(|o| o.replace(null_mut()));
@@ -1064,7 +1195,7 @@ fn move_private_child_into_with(
     if let Err(err) = lock_res {
         return Err(rel(op, err));
     }
-    let pre_stage = (|| -> io::Result<(StableFileId, String)> {
+    let pre_stage = (|| -> io::Result<(StableFileId, String, OsString)> {
         if let Some(o) = op {
             o.release()?;
         }
@@ -1077,18 +1208,20 @@ fn move_private_child_into_with(
                 "stable id mismatch",
             ));
         }
+        let orig_name = handle_leaf_name(&src).map_err(|e| with_step("query source name", &e))?;
         let staging_name = format!(".fleet-move-{:032x}", rand::random::<u128>());
         before_stage()?;
-        rename_handle_to(&src, dst, OsStr::new(&staging_name), false)?;
-        Ok((pre_id, staging_name))
+        rename_handle_to(&src, dst, OsStr::new(&staging_name), false)
+            .map_err(|e| with_step("staging rename", &e))?;
+        Ok((pre_id, staging_name, orig_name))
     })();
-    let (pre_id, staging_name) = match pre_stage {
+    let (pre_id, staging_name, orig_name) = match pre_stage {
         Ok(v) => v,
         Err(err) => return Err(restore_dacl_err(&src, orig_sd, err)),
     };
     let staging = OsStr::new(&staging_name);
     let restore = |cur: &OsStr, err: io::Error| {
-        restore_moved_child(&src, (src_parent, src_name, cur, pre_id), &final_sd, err)
+        restore_moved_child(&src, (src_parent, &orig_name, cur, pre_id), orig_sd, err)
     };
     let stage_ok = (|| {
         let staged = open_child_metadata_allow_reparse(dst, staging)?;
@@ -1101,11 +1234,16 @@ fn move_private_child_into_with(
     })();
     if let Err(err) = stage_ok
         .and_then(|()| before_publish(staging))
-        .and_then(|()| rename_handle_to(&src, dst, dst_name, false))
+        .and_then(|()| {
+            rename_handle_to(&src, dst, dst_name, false)
+                .map_err(|e| with_step("publish rename", &e))
+        })
     {
         return Err(restore(staging, err));
     }
     let finish = (|| {
+        verify_private_handle(dst, true, true)
+            .map_err(|e| with_step("post-publish dst verify", &e))?;
         let (published, pub_id) = post_probe(dst, dst_name)?;
         check_moved_id(pub_id, pre_id, is_dir)?;
         verify_ow_locked_handle(&published, is_dir, FILE_GENERIC_READ)?;
@@ -1195,6 +1333,107 @@ pub fn unlink_child_verified(
         ));
     }
     delete_handle(&h)
+}
+
+fn enumerate_dir_children(dir: &File) -> io::Result<Vec<(OsString, u32)>> {
+    use wfs::{FILE_FULL_DIR_INFO as Fdi, GetFileInformationByHandleEx as get_fi};
+    let list_h = reopen_dir_handle_no_follow(dir, wfs::FILE_LIST_DIRECTORY, SHARE_ALL)?;
+    let (h, mut buf, mut out) = (list_h.as_raw_handle().cast(), vec![0u64; 1024], Vec::new());
+    let (bytes, n_off) = (buf.len() * 8, offset_of!(Fdi, FileName));
+    let (cap, mut cls) = (
+        u32::try_from(bytes).unwrap_or(0),
+        wfs::FileFullDirectoryRestartInfo,
+    );
+    loop {
+        // SAFETY: `list_h` owns a valid dir handle; `buf` is 8-byte aligned for `FILE_FULL_DIR_INFO`.
+        if unsafe { get_fi(h, cls, buf.as_mut_ptr().cast(), cap) } == 0 {
+            let err = io::Error::last_os_error();
+            return if err.raw_os_error() == Some(18) {
+                Ok(out)
+            } else {
+                Err(err)
+            };
+        }
+        cls = wfs::FileFullDirectoryInfo;
+        let mut off = 0usize;
+        loop {
+            if off & 7 != 0 || off.saturating_add(size_of::<Fdi>()) > bytes {
+                return Err(io::Error::other("invalid dir entry"));
+            }
+            // SAFETY: `off` is 8-byte aligned and within `buf` bounds for `FILE_FULL_DIR_INFO`.
+            let (next, attrs, nlen) = unsafe {
+                let p = buf.as_ptr().add(off / 8).cast::<Fdi>();
+                (
+                    (*p).NextEntryOffset,
+                    (*p).FileAttributes,
+                    (*p).FileNameLength,
+                )
+            };
+            let (n, start) = (
+                usize::try_from(nlen).unwrap_or(bytes),
+                off.saturating_add(n_off),
+            );
+            if n & 1 != 0 || start.saturating_add(n) > bytes {
+                return Err(io::Error::other("invalid dir entry name"));
+            }
+            // SAFETY: `start + n <= bytes` and `start` is 2-byte aligned (`off % 8 == 0`).
+            let w = unsafe {
+                std::slice::from_raw_parts(buf.as_ptr().cast::<u16>().add(start / 2), n / 2)
+            };
+            if w != [0x2E] && w != [0x2E, 0x2E] {
+                out.push((OsString::from_wide(w), attrs));
+            }
+            if next == 0 {
+                break;
+            }
+            off = usize::try_from(next)
+                .ok()
+                .and_then(|s| off.checked_add(s))
+                .filter(|&v| v < bytes)
+                .ok_or_else(|| io::Error::other("dir entry offset overflow"))?;
+        }
+    }
+}
+
+fn remove_non_reparse_tree(parent: &File, name: &OsStr, depth: usize) -> io::Result<bool> {
+    if depth > 64 {
+        return Err(io::Error::other("sweep directory depth exceeded"));
+    }
+    let (acc, oe, any) = (
+        DELETE | wfs::FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        ChildDisposition::OpenExisting,
+        ChildKind::Any,
+    );
+    let child = open_child_no_follow_raw(parent, name, (acc, SHARE_ALL, oe, any))?;
+    let id = file_identity(&child)?;
+    if id.is_reparse_point() {
+        return Ok(false);
+    }
+    if id.is_dir() {
+        for (cname, attrs) in enumerate_dir_children(&child)? {
+            if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0 {
+                let _ = remove_non_reparse_tree(&child, &cname, depth + 1)?;
+            }
+        }
+    }
+    delete_handle(&child).map(|()| true)
+}
+
+/// Removes leftover `.fleet-stage-*` and `.fleet-move-*` non-reparse entries from private `dir`.
+pub fn sweep_private_staging_leftovers(dir: &File) -> io::Result<usize> {
+    verify_private_handle(dir, true, true)?;
+    let mut removed = 0usize;
+    for (name, attrs) in enumerate_dir_children(dir)? {
+        let b = name.as_encoded_bytes();
+        let hit = b.starts_with(b".fleet-stage-") || b.starts_with(b".fleet-move-");
+        if hit
+            && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0
+            && remove_non_reparse_tree(dir, &name, 0)?
+        {
+            removed += 1;
+        }
+    }
+    Ok(removed)
 }
 
 #[cfg(test)]
@@ -1684,6 +1923,7 @@ mod tests {
             fn drop(&mut self) {
                 RETRY_HOOK.with(|h| *h.borrow_mut() = None);
                 FAIL_HANDOFF.with(|f| f.set(false));
+                FAIL_STAGE_IO.with(|f| f.set(false));
                 MOVE_ORIG_OWNER.with(|o| o.set(null_mut()));
             }
         }
@@ -1743,7 +1983,8 @@ mod tests {
         ck(mvd("sdir", bi(id), &pdir_h, "sx"), K::ResourceBusy);
         pd(mvd("sdir", Some(id), &rh, "sx").unwrap_err());
         let held = open_d(&pdir_h, "sdir", DELETE, SHARE_ALL).unwrap();
-        sv(mvd("sdir", Some(id), &pdir_h, "sdir_moved").unwrap_err());
+        let held_e = mvd("sdir", Some(id), &pdir_h, "sdir_moved").unwrap_err();
+        assert!(held_e.to_string().contains("open source") && held_e.to_string().contains("32"));
         drop(held);
         mvd("sdir", Some(id), &pdir_h, "sdir_moved").unwrap();
         assert!(pdir.join("sdir_moved").is_dir() && !pdir.join("sdir").exists());
@@ -2034,7 +2275,8 @@ mod tests {
             |_| Ok(()),
             apply_protected_dacl,
         );
-        pd(pre_r.unwrap_err());
+        let pre_e = pre_r.unwrap_err();
+        assert!(pre_e.to_string().contains("oplock arm failed"));
         assert!(pre_h.is_some());
         drop(pre_h);
         assert!(!pdir.join("pre_wd.bin").exists());
@@ -2054,7 +2296,9 @@ mod tests {
             },
             apply_protected_dacl,
         );
-        pd(conc_r.unwrap_err());
+        let conc_e = conc_r.unwrap_err();
+        assert!(conc_e.to_string().contains("oplock broken"));
+        pd(conc_e);
         let _ = conc_t.unwrap().join().unwrap();
         assert!(!pdir.join("conc_wd.bin").exists());
         let (pdir_b, ro_b, mut brk_t) = (
@@ -2079,11 +2323,17 @@ mod tests {
         )
         .unwrap_err();
         let _ = brk_t.unwrap().join().unwrap();
-        assert!(brk_e.to_string().contains("oplock release failed"));
+        assert!(
+            brk_e
+                .to_string()
+                .contains("oplock release failed: oplock broken")
+        );
         pd(brk_e);
         assert!(!pdir.join("brk_dacl.bin").exists());
         let sync_f = create_private_file_new_in(&pdir_h, os("sync_op.bin")).unwrap();
-        pd(Oplock::arm(&sync_f).err().unwrap());
+        let sync_e = Oplock::arm(&sync_f).err().unwrap();
+        assert_ne!(sync_e.kind(), K::PermissionDenied);
+        assert!(sync_e.to_string().contains("oplock arm failed"));
         drop(sync_f);
         let (wt, wo, wf_e, ab) = (
             wf::WAIT_TIMEOUT,
@@ -2091,15 +2341,42 @@ mod tests {
             wf::WAIT_FAILED,
             wf::ERROR_OPERATION_ABORTED,
         );
-        check_oplock_cancel(wt, 1, 0, ab).unwrap();
-        for (w, c, g, e) in [
-            (wo, 1, 0, ab),
-            (wf_e, 1, 0, ab),
-            (wt, 0, 0, ab),
-            (wt, 1, 1, 0),
-            (wt, 1, 0, 5),
+        check_oplock_cancel(OplockCancel(wt, 0, true, 0, false, 0, ab)).unwrap();
+        for (oc, k, needle) in [
+            (
+                OplockCancel(wo, 0, true, 0, false, 0, ab),
+                K::PermissionDenied,
+                "oplock broken",
+            ),
+            (
+                OplockCancel(wf_e, 5, true, 0, false, 0, ab),
+                K::PermissionDenied,
+                "oplock wait failed",
+            ),
+            (
+                OplockCancel(wt, 0, false, 5, true, 0, 0),
+                K::PermissionDenied,
+                "oplock cancel failed",
+            ),
+            (
+                OplockCancel(wt, 0, false, 87, false, 0, ab),
+                K::InvalidInput,
+                "oplock cancel failed",
+            ),
+            (
+                OplockCancel(wt, 0, false, 1168, false, 1, 0),
+                K::PermissionDenied,
+                "oplock broken",
+            ),
+            (
+                OplockCancel(wt, 0, true, 0, false, 0, 5),
+                K::PermissionDenied,
+                "oplock overlapped result failed",
+            ),
         ] {
-            pd(check_oplock_cancel(w, c, g, e).unwrap_err());
+            let e = check_oplock_cancel(oc).unwrap_err();
+            assert_eq!(e.kind(), k, "{e}");
+            assert!(e.to_string().contains(needle), "{e}");
         }
         pd(StagedPrivateFile::create_in(&rh, os("untrusted.bin")).unwrap_err());
         assert!(!root.path().join("untrusted.bin").exists());
@@ -2136,6 +2413,7 @@ mod tests {
             file,
             offset: 0,
             published: false,
+            failed: false,
         };
         let us_f = mk_stg(create_private_file_new_in(&pdir_h, os("u.bin")).unwrap());
         pd(us_f.publish_into(&pdir_h, live_f, true).unwrap_err());
@@ -2199,7 +2477,8 @@ mod tests {
         let d5 = |p: &Path, a: u32| assert_eq!(open_rp(p, a).unwrap_err().raw_os_error(), Some(5));
         drop(create_private_file_new_in(&pdir_h, os("mf.bin")).unwrap());
         let mf_wd = nt_open_wd(&pdir_h, os("mf.bin")).unwrap();
-        pd(mvf("mf.bin", None, "mf_d.bin").unwrap_err());
+        let mf_e = mvf("mf.bin", None, "mf_d.bin").unwrap_err();
+        assert!(mf_e.to_string().contains("oplock arm failed"));
         drop(mf_wd);
         verify_private_handle(&of("mf.bin", dacc).unwrap(), false, true).unwrap();
         let (pc2, mut mt, mut lk) = (pdir_h.try_clone().unwrap(), None, false);
@@ -2305,15 +2584,31 @@ mod tests {
             drop(pre_fwa);
             let (pk, nk, ak, ok) = (K::PermissionDenied, K::NotFound, K::AlreadyExists, K::Other);
             let want = (m != 6).then_some([ok, pk, pk, pk, pk, nk, ok, pk, pk, ak, pk][m]);
-            assert_eq!(res.err().map(|e| e.kind()), want);
+            let res_err = res.err();
+            if m == 9 {
+                assert!(
+                    res_err
+                        .as_ref()
+                        .unwrap()
+                        .to_string()
+                        .contains("publish rename")
+                );
+            }
+            assert_eq!(res_err.map(|e| e.kind()), want);
             assert!(no_stg() && pdir.join(&dn).exists() == matches!(m, 6 | 9));
             assert_eq!(pdir.join(sn).exists(), m != 6);
             if matches!(m, 7 | 8) {
+                let rh_rp = open_child_metadata_allow_reparse(&pdir_h, os(sn)).unwrap();
+                let rid = file_identity(&rh_rp).unwrap();
+                assert!(rid.is_dir() && rid.is_reparse_point());
+                drop(rh_rp);
                 fs::remove_dir(pdir.join(sn)).unwrap();
             } else {
                 let target = if m == 6 { dn.as_str() } else { sn };
-                verify_private_handle(&open_d(&pdir_h, target, da, SHARE_ALL).unwrap(), true, true)
-                    .unwrap();
+                let th = open_child_metadata_allow_reparse(&pdir_h, os(target)).unwrap();
+                let tid = file_identity(&th).unwrap();
+                assert!(tid.is_dir() && !tid.is_reparse_point());
+                verify_private_handle(&th, true, true).unwrap();
             }
         }
         for (at_dst, sn) in [(false, "blk_s"), (true, "blk_d")] {
@@ -2351,7 +2646,7 @@ mod tests {
         pd(de);
         let d_no = open_d(&pdir_h, "sdir_moved", DELETE | SYNCHRONIZE, SHARE_ALL).unwrap();
         let rl = (&pdir_h, os("sdir_back"), os("sdir_moved"), sid_of(&d_no));
-        let re = restore_moved_child(&d_no, rl, &sd1, denied("y"));
+        let re = restore_moved_child(&d_no, rl, sd1.raw_descriptor(), denied("y"));
         assert!(re.to_string().contains("dacl restore failed"));
         pd(re);
         assert_eq!(std::fs::read(&sent).unwrap(), b"safe");
@@ -2448,5 +2743,244 @@ mod tests {
         ] {
             pd(verify_owner_sid(sd_owner(sd_from_sddl(sddl).unwrap().0), sc, true).unwrap_err());
         }
+    }
+
+    #[test]
+    fn staging_move_and_sweep_behavior() {
+        use ErrorKind as K;
+        let (os, oe, dk) = (
+            OsStr::new,
+            ChildDisposition::OpenExisting,
+            ChildKind::Directory,
+        );
+        let root = tempfile::tempdir().unwrap();
+        let rh = open_dir_walk_no_follow(root.path()).unwrap();
+        let (pdir, dst_p) = (root.path().join("p"), root.path().join("d"));
+        let (ph, dh) = (
+            create_private_dir(&pdir).unwrap(),
+            create_private_dir(&dst_p).unwrap(),
+        );
+        let (live_p, live_f) = (pdir.join("live.bin"), os("live.bin"));
+        let mut lf = create_private_file_new_in(&ph, live_f).unwrap();
+        lf.write_all(b"keep").unwrap();
+        drop(lf);
+
+        // After a write or sync error, publish_into deletes the staged file and leaves live unchanged.
+        let mut sw = StagedPrivateFile::create_in(&ph, os("wfail.bin")).unwrap();
+        sw.write_all(b"part").unwrap();
+        sw.offset = u64::MAX;
+        assert!(sw.write_all(b"rest").is_err());
+        assert!(sw.publish_into(&ph, live_f, true).is_err());
+        assert!(!pdir.join("wfail.bin").exists() && std::fs::read(&live_p).unwrap() == b"keep");
+
+        let mut ss = StagedPrivateFile::create_in(&ph, os("sfail.bin")).unwrap();
+        ss.write_all(b"part2").unwrap();
+        FAIL_STAGE_IO.with(|f| f.set(true));
+        assert!(ss.sync_all().is_err());
+        assert!(ss.publish_into(&ph, live_f, true).is_err());
+        assert!(!pdir.join("sfail.bin").exists() && std::fs::read(&live_p).unwrap() == b"keep");
+
+        // Unpublished StagedPrivateFile is deleted on drop; step context kept on publish collision.
+        let dm = StagedPrivateFile::create_in(&ph, os("drop_me.bin")).unwrap();
+        assert!(pdir.join("drop_me.bin").exists());
+        drop(dm);
+        assert!(!pdir.join("drop_me.bin").exists());
+        let dup_e = StagedPrivateFile::create_in(&ph, os("dup_s.bin"))
+            .unwrap()
+            .publish_into(&ph, live_f, false)
+            .unwrap_err();
+        assert!(dup_e.kind() == K::AlreadyExists && dup_e.to_string().contains("publish rename"));
+
+        // Rollback after staging keeps the non-canonical strict DACL and the original filename casing.
+        let us = current_user_sid_string().unwrap();
+        let nc = sd_from_sddl(&format!("O:{us}D:P(A;;FA;;;{us})(A;OICIIO;FA;;;{us})")).unwrap();
+        drop(create_private_child_dir(&ph, os("CaseDir")).unwrap());
+        let w = open_child_no_follow(
+            &ph,
+            os("CaseDir"),
+            wfs::WRITE_DAC | DIR_READ_ACCESS,
+            SHARE_ALL,
+            oe,
+            dk,
+        )
+        .unwrap();
+        apply_protected_dacl(w.as_handle(), nc.0).unwrap();
+        verify_private_handle(&w, true, true).unwrap();
+        let nc_before = sd_snapshot(&w);
+        drop(w);
+        let bp_dir = |_: &OsStr| create_private_child_dir(&ph, os("cd_dst")).map(|_| ());
+        let err = move_private_child_into_with(
+            (&ph, os("CASEDIR"), None),
+            (&ph, os("cd_dst")),
+            true,
+            (
+                |_| Ok(()),
+                || Ok(()),
+                file_identity,
+                bp_dir,
+                default_post_probe,
+            ),
+        )
+        .unwrap_err();
+        assert!(err.kind() == K::AlreadyExists && err.to_string().contains("publish rename"));
+        let after_d = open_existing_private_child_dir(&ph, os("CaseDir")).unwrap();
+        assert_eq!(sd_snapshot(&after_d), nc_before);
+        drop(create_private_file_new_in(&ph, os("CaseFile.txt")).unwrap());
+        let bp_file = |_: &OsStr| create_private_file_new_in(&ph, os("cf_dst")).map(|_| ());
+        let fe = move_private_child_into_with(
+            (&ph, os("CASEFILE.TXT"), None),
+            (&ph, os("cf_dst")),
+            false,
+            (
+                |_| Ok(()),
+                || Ok(()),
+                file_identity,
+                bp_file,
+                default_post_probe,
+            ),
+        )
+        .unwrap_err();
+        assert_eq!(fe.kind(), K::AlreadyExists);
+        let names: Vec<_> = std::fs::read_dir(&pdir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert!(
+            names.iter().any(|n| n == os("CaseDir"))
+                && names.iter().any(|n| n == os("CaseFile.txt"))
+        );
+
+        // Post-publish dst DACL change fails closed for staged publish and private move.
+        let wd = sd_from_sddl("D:P(A;OICI;FA;;;WD)").unwrap();
+        let sd_ok = owner_only_sd(true).unwrap();
+        let w_dst = open_child_no_follow(
+            &rh,
+            os("d"),
+            wfs::WRITE_DAC | DIR_READ_ACCESS,
+            SHARE_ALL,
+            oe,
+            dk,
+        )
+        .unwrap();
+        let mut ms = StagedPrivateFile::create_in(&ph, os("ms.bin")).unwrap();
+        ms.write_all(b"sec").unwrap();
+        let mse = ms
+            .publish_into_with(&dh, os("x.bin"), true, || {
+                apply_protected_dacl(w_dst.as_handle(), wd.0)
+            })
+            .unwrap_err();
+        assert!(
+            mse.kind() == K::PermissionDenied
+                && mse.to_string().contains("post-publish dst verify")
+        );
+        assert!(!pdir.join("ms.bin").exists() && !dst_p.join("x.bin").exists());
+        apply_protected_dacl(w_dst.as_handle(), sd_ok.raw_descriptor()).unwrap();
+
+        for (is_dir, nm) in [(true, "md2"), (false, "mf2.bin")] {
+            if is_dir {
+                drop(create_private_child_dir(&ph, os(nm)).unwrap());
+            } else {
+                drop(create_private_file_new_in(&ph, os(nm)).unwrap());
+            }
+            let e = move_private_child_into_with(
+                (&ph, os(nm), None),
+                (&dh, os("mv_x")),
+                is_dir,
+                (
+                    |_| Ok(()),
+                    || Ok(()),
+                    file_identity,
+                    |_| apply_protected_dacl(w_dst.as_handle(), wd.0),
+                    default_post_probe,
+                ),
+            )
+            .unwrap_err();
+            assert!(
+                e.kind() == K::PermissionDenied
+                    && e.to_string().contains("post-publish dst verify")
+            );
+            assert!(pdir.join(nm).exists() && !dst_p.join("mv_x").exists());
+            let h = open_child_metadata_allow_reparse(&ph, os(nm)).unwrap();
+            verify_private_handle(&h, is_dir, true).unwrap();
+            apply_protected_dacl(w_dst.as_handle(), sd_ok.raw_descriptor()).unwrap();
+        }
+
+        // Mutating src_parent DACL before rollback keeps OW(FR) lock and reports name + StableFileId.
+        let ms_p = root.path().join("msrc");
+        let ms_h = create_private_dir(&ms_p).unwrap();
+        let w_src = open_child_no_follow(
+            &rh,
+            os("msrc"),
+            wfs::WRITE_DAC | DIR_READ_ACCESS,
+            SHARE_ALL,
+            oe,
+            dk,
+        )
+        .unwrap();
+        let pre = sid_of(&create_private_child_dir(&ms_h, os("keep_ow")).unwrap());
+        let mut stg_seen = String::new();
+        let rbe = move_private_child_into_with(
+            (&ms_h, os("keep_ow"), Some(pre)),
+            (&dh, os("ow_dst")),
+            true,
+            (
+                |_| Ok(()),
+                || Ok(()),
+                file_identity,
+                |s| {
+                    stg_seen = s.to_string_lossy().into_owned();
+                    apply_protected_dacl(w_src.as_handle(), wd.0)?;
+                    Err(io::Error::other("abort"))
+                },
+                default_post_probe,
+            ),
+        )
+        .unwrap_err();
+        let rbm = rbe.to_string();
+        assert!(
+            rbm.contains("src_parent not private")
+                && rbm.contains(&stg_seen)
+                && rbm.contains(&format!("{pre:?}"))
+        );
+        verify_ow_locked_handle(
+            &open_child_metadata_allow_reparse(&dh, os(&stg_seen)).unwrap(),
+            true,
+            FILE_GENERIC_READ,
+        )
+        .unwrap();
+        apply_protected_dacl(w_src.as_handle(), sd_ok.raw_descriptor()).unwrap();
+
+        // Startup sweep removes OW(FR) .fleet-stage-* and .fleet-move-* leftovers and leaves keep.bin intact.
+        let swp = root.path().join("swp");
+        let sh = create_private_dir(&swp).unwrap();
+        let mut sf = StagedPrivateFile::create_in(&sh, os(".fleet-stage-abcd")).unwrap();
+        sf.published = true;
+        drop(sf);
+        let md = create_private_child_dir(&sh, os(".fleet-move-1234")).unwrap();
+        drop(create_private_file_new_in(&md, os("inner.bin")).unwrap());
+        drop(md);
+        let ow = OwnerOnlySd::from_dacl_body("(A;;FR;;;OW)").unwrap();
+        let mw = open_child_no_follow(
+            &sh,
+            os(".fleet-move-1234"),
+            wfs::WRITE_DAC | DIR_READ_ACCESS,
+            SHARE_ALL,
+            oe,
+            dk,
+        )
+        .unwrap();
+        apply_protected_dacl(mw.as_handle(), ow.raw_descriptor()).unwrap();
+        drop(mw);
+        let mut kf = create_private_file_new_in(&sh, os("keep.bin")).unwrap();
+        kf.write_all(b"ok").unwrap();
+        drop(kf);
+        assert_eq!(
+            sweep_private_staging_leftovers(&rh).unwrap_err().kind(),
+            K::PermissionDenied
+        );
+        assert_eq!(sweep_private_staging_leftovers(&sh).unwrap(), 2);
+        assert_eq!(sweep_private_staging_leftovers(&sh).unwrap(), 0);
+        assert!(!swp.join(".fleet-stage-abcd").exists() && !swp.join(".fleet-move-1234").exists());
+        assert_eq!(std::fs::read(swp.join("keep.bin")).unwrap(), b"ok");
     }
 }
