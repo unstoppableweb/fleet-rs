@@ -1100,6 +1100,12 @@ pub(crate) struct Mail {
     pub(crate) authority: Option<QueuedAuthority>,
 }
 
+struct MailClaim {
+    token: Life,
+    count: usize,
+    idle_pending: bool,
+}
+
 /// Why a delegate is being stopped, recorded before the stop so the
 /// settlement can name it.
 #[derive(Debug, Clone)]
@@ -1158,7 +1164,7 @@ pub(crate) struct State {
     pub(super) fresh_scans: BTreeMap<SessionId, super::settle::FreshScan>,
     pub(crate) mail: HashMap<SessionId, VecDeque<Mail>>,
     // The claimed prefix stays in the queue and counts against both caps.
-    mail_claims: HashMap<SessionId, (Life, usize)>,
+    mail_claims: HashMap<SessionId, MailClaim>,
     /// Parents that cannot take a notice now (see [`Away`]).
     pub(crate) away: HashMap<SessionId, Away>,
     /// The last [`Life`] handed out.
@@ -1950,30 +1956,50 @@ impl State {
 
     // ---- agent mail ----------------------------------------------------------------
 
-    pub(super) fn claim_mail(&mut self, to: SessionId, limit: usize) -> Option<Life> {
+    pub(super) fn claim_mail(
+        &mut self,
+        to: SessionId,
+        limit: usize,
+        on_idle: bool,
+    ) -> Option<Life> {
+        if let Some(claim) = self.mail_claims.get_mut(&to) {
+            claim.idle_pending |= on_idle;
+            return None;
+        }
         let count = self.mail.get(&to)?.len().min(limit);
-        if count == 0 || self.mail_claims.contains_key(&to) {
+        if count == 0 {
             return None;
         }
         let token = self.new_life();
-        self.mail_claims.insert(to, (token, count));
+        self.mail_claims.insert(
+            to,
+            MailClaim {
+                token,
+                count,
+                idle_pending: false,
+            },
+        );
         Some(token)
     }
 
-    pub(super) fn finish_mail(&mut self, to: SessionId, token: Life, keep: bool) -> bool {
-        let Some(&(current, count)) = self.mail_claims.get(&to) else {
-            return false;
-        };
-        if current != token {
-            return false;
+    pub(super) fn mail_claim_is_current(&self, to: SessionId, token: Life) -> bool {
+        self.mail_claims
+            .get(&to)
+            .is_some_and(|claim| claim.token == token)
+    }
+
+    /// Returns the pending idle notice for the claim that settled.
+    pub(super) fn finish_mail(&mut self, to: SessionId, token: Life, keep: bool) -> Option<bool> {
+        if !self.mail_claim_is_current(to, token) {
+            return None;
         }
-        self.mail_claims.remove(&to);
+        let claim = self.mail_claims.remove(&to)?;
         if !keep {
-            for _ in 0..count {
+            for _ in 0..claim.count {
                 self.pop_mail(to);
             }
         }
-        true
+        Some(claim.idle_pending)
     }
 
     /// Queues `mail` for `to`.
@@ -2032,7 +2058,7 @@ impl State {
             return;
         }
         self.queued_bytes += mails.iter().map(|m| m.text.len()).sum::<usize>();
-        let claimed = self.mail_claims.get(&to).map_or(0, |(_, count)| *count);
+        let claimed = self.mail_claims.get(&to).map_or(0, |claim| claim.count);
         let queue = self.mail.entry(to).or_default();
         for mail in mails.into_iter().rev() {
             queue.insert(claimed, mail);

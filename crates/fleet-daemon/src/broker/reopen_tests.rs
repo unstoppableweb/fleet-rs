@@ -197,7 +197,7 @@ async fn a_carrier_leaves_mail_behind_an_open_claim() {
     let inner = rig.inner();
     let (taken, _release) = inner.gates.mail_taken.arm(root);
     queue_peer_mail(&rig, root, "first head");
-    inner.spawn_mail(root);
+    inner.spawn_mail(root, false);
     mail_step("the head is claimed", taken).await.unwrap();
     queue_peer_mail(&rig, root, "second head");
     Box::pin(mail_step(
@@ -221,7 +221,7 @@ async fn admission_keeps_work_when_the_mail_worker_exits() {
     let inner = rig.inner();
     let (exiting, release) = inner.gates.mail_exiting.arm(root);
     queue_peer_mail(&rig, root, "first head");
-    inner.spawn_mail(root);
+    inner.spawn_mail(root, false);
     let first = mail_step("the first head reaches dispatch", attempts.recv()).await;
     let refused = Err(HarnessError::Unsupported("mail"));
     first.unwrap().reply.send(refused).unwrap();
@@ -242,6 +242,109 @@ async fn admission_keeps_work_when_the_mail_worker_exits() {
     assert!(admitted, "the admitted head dispatches after release");
     next.unwrap().reply.send(Ok(())).unwrap();
     mail_step("the mail rig shuts down", rig.kernel.shutdown()).await;
+}
+
+#[tokio::test]
+async fn a_busy_refusal_delivers_the_mail_when_the_turn_ends_first() {
+    let rig = Box::pin(Rig::with_policy(quiet(), None, false)).await;
+    Box::pin(enable_cutover(&rig)).await;
+    let (dispatch, mut attempts) = tokio::sync::mpsc::unbounded_channel();
+    *rig.probe.dispatch.lock() = Some(dispatch);
+    let root =
+        Box::pin(rig.root_with_harness(HarnessKind::Acp, "fake:chunks=1,dispatch_gate=1")).await;
+    let inner = rig.inner();
+    let (taken, send) = inner.gates.mail_taken.arm(root);
+    let (exiting, finish) = inner.gates.mail_exiting.arm(root);
+    queue_peer_mail(&rig, root, "mail head");
+    inner.after_idle(root);
+    mail_step("the worker took the head", taken).await.unwrap();
+    queue_peer_mail(&rig, root, "mail tail");
+    let turn = Box::pin(mail_step(
+        "the competing turn starts",
+        native_start(&rig, root),
+    ))
+    .await;
+    send.send(()).unwrap();
+    let error = mail_step("the first attempt returns", exiting)
+        .await
+        .unwrap();
+    assert_eq!(error, Some(fleet_protocol::error::ErrorCode::Conflict));
+    Box::pin(mail_step(
+        "the competing turn ends",
+        native_end(&rig, root, turn),
+    ))
+    .await;
+    rig.actor_idle(root).await;
+    finish.send(()).unwrap();
+
+    for expected in ["mail head", "mail tail"] {
+        let attempt = tokio::time::timeout(Duration::from_secs(10), attempts.recv())
+            .await
+            .ok()
+            .flatten();
+        assert!(attempt.as_ref().is_some_and(|attempt| {
+            matches!(attempt.input.content.as_slice(), [ContentBlock::Text { text }] if text.ends_with(expected))
+        }), "expected dispatch of {expected}");
+        attempt.unwrap().reply.send(Ok(())).unwrap();
+    }
+    Box::pin(mail_step("the mail rig shuts down", rig.kernel.shutdown())).await;
+}
+
+#[tokio::test]
+async fn a_stop_and_resume_before_the_worker_runs_sends_nothing() {
+    let rig = Box::pin(mail_step("the mail rig opens", Rig::new())).await;
+    let (dispatch, mut attempts) = tokio::sync::mpsc::unbounded_channel();
+    *rig.probe.dispatch.lock() = Some(dispatch);
+    let root = Box::pin(rig.root_with("fake:chunks=1,dispatch_gate=1")).await;
+    let inner = rig.inner();
+    let (taken, release) = inner.gates.mail_taken.arm(root);
+    let (finished, _signal) = inner.gates.mail_finished.arm(root);
+    queue_peer_mail(&rig, root, "mail before stop");
+    inner.after_idle(root);
+    mail_step("the worker took the head", taken).await.unwrap();
+    Box::pin(rig.kernel.sessions.stop(root)).await.unwrap();
+    Box::pin(rig.resume(root)).await;
+    release.send(()).unwrap();
+
+    let dispatched = mail_step("the worker exits or dispatches", async {
+        tokio::select! {
+            biased;
+            attempt = attempts.recv() => attempt.is_some(),
+            result = finished => {
+                result.unwrap();
+                false
+            }
+        }
+    })
+    .await;
+    assert!(!dispatched, "stopped mail reached dispatch");
+    Box::pin(mail_step("the mail rig shuts down", rig.kernel.shutdown())).await;
+}
+
+#[tokio::test]
+async fn a_turn_after_shutdown_opens_no_mail_claim() {
+    use crate::sessions::TurnFrom;
+
+    let rig = Box::pin(mail_step("the mail rig opens", Rig::new())).await;
+    let root = Box::pin(rig.root()).await;
+    queue_peer_mail(&rig, root, "held mail");
+    rig.kernel.deps.shutdown.cancel();
+
+    let prepared = rig.inner().prepare_turn(
+        root,
+        TurnInput::text("carrier"),
+        TurnFrom::Agent { top_level: true },
+        PermissionMode::Ask,
+    );
+    assert!(
+        prepared.claim.is_none(),
+        "the carrier acquired a mail claim"
+    );
+    assert!(
+        matches!(prepared.input.content.as_slice(), [ContentBlock::Text { text }] if text == "carrier")
+    );
+    assert_eq!(rig.inner().state.lock().mail[&root].len(), 1);
+    Box::pin(mail_step("the mail rig shuts down", rig.kernel.shutdown())).await;
 }
 
 #[tokio::test]

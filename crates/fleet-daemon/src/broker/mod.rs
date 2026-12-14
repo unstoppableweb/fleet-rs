@@ -272,7 +272,8 @@ pub(crate) struct Gates {
     /// Signals when the broker spawns a peer-mail worker.
     pub(crate) mail_spawned: crate::test_gate::Gate,
     pub(crate) mail_taken: crate::test_gate::Gate,
-    pub(crate) mail_exiting: crate::test_gate::Gate,
+    pub(crate) mail_exiting: crate::test_gate::Gate<Option<fleet_protocol::error::ErrorCode>>,
+    pub(crate) mail_finished: crate::test_gate::Gate,
     pub(crate) timer_claim: crate::test_gate::Gate,
     pub(crate) timer_wait: crate::test_gate::Gate,
     pub(crate) timer_exited: crate::test_gate::Gate,
@@ -681,7 +682,7 @@ impl SessionHooks for Hooks {
         if let Some(inner) = self.0.upgrade() {
             inner.arm_notice(session);
             if inner.state.lock().mail.contains_key(&session) {
-                inner.spawn_mail(session);
+                inner.spawn_mail(session, true);
             }
             let check = inner.state.lock().runs.get_mut(&session).and_then(|run| {
                 let proof = run.owned_wait?;
