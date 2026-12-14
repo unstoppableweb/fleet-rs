@@ -197,11 +197,11 @@ project   a repository fleet knows (it keeps its own bare mirror)
   out of the default route. If the user records an opt-out on an ancestor
   later, already-running descendants keep their route until they end or the
   user stops them.
-  A preset that requires an account proxy refuses `--no-endpoint`. Fleet also
-  refuses every endpoint selection on a session of that preset, also a stopped
-  one, and handoffs to it.
-  Creating a session of that preset needs a compatible account-proxy profile,
-  through `--endpoint` or the preset's named default.
+  For an ACP agent that requires an account proxy, use `--endpoint` or its
+  named default at creation. A custom agent needs an Anthropic proxy profile.
+  Fleet refuses `--no-endpoint` and all endpoint edits. It refuses handoffs to the
+  agent at queue time and on saved handoffs, without launching the target.
+  If the agent supports only Full Access, omit `--mode` or use `--mode full-access`.
 
   To enable the ri preset, set `[ri].binary` to the absolute path of the ri
   executable and restart `fleetd`. Fleet launches the preset from that path and

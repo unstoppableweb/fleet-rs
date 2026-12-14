@@ -335,6 +335,17 @@ args = ["--acp"]
 
 `fleet harnesses` lists what the daemon can run.
 
+To require Full Access and an Anthropic account proxy, add these lines to
+`[[acp.custom]]`. Use the adapter's variable names. Restart `fleetd`.
+
+```toml
+permission_modes = ["full_access"]
+required_account_proxy = { api = "anthropic", default_profile = "cpa-claude", base_url_env = "AGENT_BASE_URL", bearer_env = "AGENT_BEARER_TOKEN" }
+```
+
+Fleet refuses handoffs to agents that require an account proxy, both at queue
+time and when it reads a saved handoff. Fleet does not launch the target.
+
 To enable the ri preset, set `[ri].binary` to the absolute path of the ri
 executable and restart `fleetd`. Fleet launches the preset from that path and
 passes endpoint credentials only to the configured executable. Select ri

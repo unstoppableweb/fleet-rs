@@ -488,13 +488,26 @@ pub(crate) fn capabilities_for(
 const REQUIRED_PROXY_URL_MAPPING: &str = "required proxy needs an endpoint URL mapping";
 
 fn valid_proxy_url_mapping(agent: &AcpAgentConfig, windows: bool) -> bool {
-    match &agent.env_from_endpoint {
-        None => false,
-        Some(EndpointEnvMapping::Vars {
+    agent
+        .env_from_endpoint
+        .as_ref()
+        .is_some_and(|mapping| valid_proxy_mapping(mapping, windows))
+}
+
+impl EndpointEnvMapping {
+    #[must_use]
+    pub fn valid_for_required_proxy(&self) -> bool {
+        valid_proxy_mapping(self, cfg!(windows))
+    }
+}
+
+fn valid_proxy_mapping(mapping: &EndpointEnvMapping, windows: bool) -> bool {
+    match mapping {
+        EndpointEnvMapping::Vars {
             base_url,
             bearer,
             api_key,
-        }) => {
+        } => {
             let valid = |name: &str| {
                 let mut bytes = name.bytes();
                 bytes
@@ -515,8 +528,20 @@ fn valid_proxy_url_mapping(agent: &AcpAgentConfig, windows: bool) -> bool {
                 valid(name) && url != name.as_str() && (!windows || !url.eq_ignore_ascii_case(name))
             })
         }
-        Some(_) => true,
+        _ => true,
     }
+}
+
+fn check_launch_mode(agent: &AcpAgentConfig, mode: PermissionMode) -> Result<(), HarnessError> {
+    if mode != PermissionMode::FullAccess {
+        if agent.ri_fleet_home.is_some() {
+            return Err(HarnessError::Unsupported("ri requires Full Access"));
+        }
+        if agent.permission_modes.as_slice() == [PermissionMode::FullAccess] {
+            return Err(HarnessError::Unsupported("ACP agent requires Full Access"));
+        }
+    }
+    Ok(())
 }
 
 /// The environment edits that distinguish one agent process from another for
@@ -621,9 +646,7 @@ impl HarnessDriver for AcpDriver {
             return Err(HarnessError::Unavailable(BINDING_CONFLICT.into()));
         }
         let agent = routed.unwrap_or(configured);
-        if agent.ri_fleet_home.is_some() && spec.permission_mode != PermissionMode::FullAccess {
-            return Err(HarnessError::Unsupported("ri requires Full Access"));
-        }
+        check_launch_mode(agent, spec.permission_mode)?;
         let launch = agent.ri_launch(&mut spec.cwd).await?.map(Arc::new);
         let agent = launch.as_ref().unwrap_or(agent);
         let journal = spec
@@ -904,9 +927,7 @@ impl HarnessDriver for AcpDriver {
         let configured = self.resolve(spec.harness.agent.as_deref())?;
         let routed = spec.endpoint.as_ref().and(configured.routed.as_ref());
         let agent = routed.unwrap_or(configured);
-        if agent.ri_fleet_home.is_some() && spec.permission_mode != PermissionMode::FullAccess {
-            return Err(HarnessError::Unsupported("ri requires Full Access"));
-        }
+        check_launch_mode(agent, spec.permission_mode)?;
         let launch = agent.ri_launch(&mut spec.cwd).await?.map(Arc::new);
         let agent = launch.as_ref().unwrap_or(agent);
         let namespace = Namespace {
@@ -1246,6 +1267,19 @@ mod close_retry_tests {
     };
     use serde_json::{Value, json};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    #[tokio::test]
+    async fn full_access_only_agent_rejects_ask_before_launch() {
+        let mut agent = AcpAgentConfig::new("custom", "true");
+        agent.permission_modes = vec![PermissionMode::FullAccess];
+        let sup = Supervisor::new();
+        let driver = AcpDriver::new(AcpDriverConfig::new().agent(agent).supervisor(sup.clone()));
+        let spec = SessionSpec::new(SessionId::new(), HarnessKind::Acp, ".".into());
+        let (sink, _stream) = fleet_harness::sink::channel(8);
+        let result = driver.open(spec, sink).await;
+        assert_eq!(sup.spawned_total(), 0, "Ask starts no child");
+        assert!(matches!(result, Err(HarnessError::Unsupported(_))));
+    }
 
     #[tokio::test]
     async fn ri_refuses_an_ask_mode_cold_close_retry() {

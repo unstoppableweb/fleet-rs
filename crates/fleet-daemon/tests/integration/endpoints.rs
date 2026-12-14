@@ -9149,8 +9149,15 @@ async fn a_saved_handoff_selects_the_route_for_its_resolved_agent() {
     .await;
 }
 
+#[tokio::test]
+async fn saved_handoff_to_a_required_proxy_agent_is_refused() {
+    let target = HandoffRoute::Proxy;
+    assert_handoff_route(target, EndpointVia::Gateway, Some(false), false).await;
+}
+
 #[derive(PartialEq)]
 enum HandoffRoute {
+    Proxy,
     Ri,
     Resolved,
 }
@@ -9210,7 +9217,12 @@ async fn assert_handoff_route(
         ..Recorder::default()
     };
     let default = Arc::clone(&recorder.default_antigravity);
-    let rig = rig_with_recorder(RoutingConfig::default(), recorder).await;
+    let required = Arc::clone(&recorder.require_proxy);
+    let mut routes = RoutingConfig::default();
+    if target == HandoffRoute::Proxy {
+        routes = agy_lineage_routes(&Stub::start().await);
+    }
+    let rig = rig_with_recorder(routes, recorder).await;
     let ri = target == HandoffRoute::Ri;
     let mut route = profile("route", "https://chat.example.test/v1", via);
     route.api = if ri {
@@ -9222,7 +9234,10 @@ async fn assert_handoff_route(
         route.headers.insert("x-test".into(), "fixture".into());
     }
     let endpoints = &rig.kernel.deps.endpoints;
-    let endpoint = endpoints.put(route).await.unwrap().profile.id;
+    let endpoint = match target {
+        HandoffRoute::Proxy => profile_id("cpa-gemini"),
+        _ => endpoints.put(route).await.unwrap().profile.id,
+    };
     let sessions = &rig.kernel.sessions;
     let ctx = RequestCtx::internal();
     let request = || CreateSession {
@@ -9270,6 +9285,7 @@ async fn assert_handoff_route(
         .await
         .unwrap();
     default.store(!ri, Ordering::Relaxed);
+    required.store(target == HandoffRoute::Proxy, Ordering::Relaxed);
     rig.opened.lock().clear();
     let sent = sessions
         .send_turn(&ctx, child.id, TurnInput::text("go"))
