@@ -1025,6 +1025,7 @@ pub(crate) struct OpenStep {
     step: &'static str,
     attempt_id: SessionId,
     started: Instant,
+    elapsed: Option<Duration>,
     outcome: &'static str,
 }
 
@@ -1034,11 +1035,17 @@ impl OpenStep {
             step,
             attempt_id,
             started: Instant::now(),
+            elapsed: None,
             outcome: "cancelled",
         }
     }
 
     pub(crate) fn finish<T>(mut self, result: &Result<T, HarnessError>) {
+        self.record(result);
+    }
+
+    pub(crate) fn record<T>(&mut self, result: &Result<T, HarnessError>) {
+        self.elapsed = Some(self.started.elapsed());
         self.outcome = match result {
             Ok(_) => "ok",
             Err(HarnessError::Timeout(_)) => "timeout",
@@ -1050,11 +1057,12 @@ impl OpenStep {
 
 impl Drop for OpenStep {
     fn drop(&mut self) {
+        let elapsed = self.elapsed.unwrap_or_else(|| self.started.elapsed());
         tracing::info!(
             name: "acp_open_step",
             parent: None,
             step = self.step,
-            elapsed_ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
             outcome = self.outcome,
             attempt_id = %self.attempt_id,
             "acp_open_step"

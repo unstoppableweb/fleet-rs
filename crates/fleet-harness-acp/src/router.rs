@@ -1262,6 +1262,9 @@ impl NewGuard {
                 return Err(HarnessError::Timeout("finish ACP provisional handoff"));
             };
             let mut inner = self.router.inner.lock();
+            if Instant::now() >= reserve_end {
+                return Err(HarnessError::Timeout("finish ACP provisional handoff"));
+            }
             if next.delivery.is_cancelled() {
                 return Err(provisional_ingress_lost());
             }
@@ -2676,13 +2679,13 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(1);
         tx.try_send(Inbound::Update(update(0))).unwrap();
         router.register("new", tx, noop(), noop()).unwrap();
-        let (finished, ()) = tokio::join!(guard.finish(end), async {
-            tokio::time::sleep(stall + Duration::from_secs(1)).await;
-            rx.try_recv().unwrap();
-        });
+        let mut finish = std::pin::pin!(guard.finish(end));
+        assert!(futures::poll!(&mut finish).is_pending());
+        tokio::time::advance(stall + Duration::from_secs(1)).await;
+        rx.try_recv().unwrap();
         assert!(
-            matches!(finished, Err(fleet_harness::HarnessError::Timeout(_))),
-            "staged inbox wait stops at its stall limit"
+            matches!(finish.await, Err(fleet_harness::HarnessError::Timeout(_))),
+            "handoff refuses a permit that becomes ready after the stall cutoff"
         );
     }
 

@@ -18,15 +18,19 @@ const STALL: Duration = Duration::from_secs(1);
 
 #[tokio::test(start_paused = true)]
 async fn open_succeeds_when_session_new_replies_after_twelve_seconds() {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tracing_subscriber::{Layer as _, layer::SubscriberExt as _};
 
-    let (to_agent, agent_in) = tokio::io::duplex(4096);
-    let (from_agent, mut agent_out) = tokio::io::duplex(4096);
-    let (conn, serve) = crate::connection::tests::serve_in_memory(
-        crate::DEFAULT_STALL_TIMEOUT,
-        to_agent,
-        from_agent,
-    );
+    let layer = tracing_subscriber::fmt::layer()
+        .with_writer(|| {
+            let _ = futures::FutureExt::now_or_never(tokio::time::advance(Duration::from_secs(9)));
+            std::io::sink()
+        })
+        .with_filter(tracing_subscriber::filter::filter_fn(|meta| {
+            meta.name() == "acp_open_step"
+        }));
+    let _trace = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer));
+    let (conn, mut peer) =
+        connect_prompt_peer(Connection::in_memory(crate::DEFAULT_STALL_TIMEOUT)).await;
     let tuning = Tuning {
         new_session_timeout: Duration::from_secs(120),
         compact_timeout: STALL,
@@ -37,33 +41,23 @@ async fn open_succeeds_when_session_new_replies_after_twelve_seconds() {
     let spec = SessionSpec::new(SessionId::new(), HarnessKind::Acp, std::env::temp_dir());
     let (sink, _events) = fleet_harness::sink::channel(8);
     let open = open_test_session(Slot::in_memory(conn), spec, sink, tuning, None);
-    let mut lines = BufReader::new(agent_in).lines();
-    let peer = async {
-        let mut read = async || -> Value {
-            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap()
-        };
-        let mut reply = async |request: Value, result: Value| {
-            let frame = json!({"jsonrpc": "2.0", "id": request["id"], "result": result});
-            agent_out
-                .write_all(format!("{frame}\n").as_bytes())
-                .await
-                .unwrap();
-        };
-        reply(read().await, json!({"protocolVersion": 1})).await;
-        let request = read().await;
+    let reply = async {
+        let request = peer.recv().await;
         assert_eq!(request["method"], "session/new");
         tokio::time::sleep(Duration::from_secs(12)).await;
-        reply(request, json!({"sessionId": "synthetic-session"})).await;
+        peer.send(
+            json!({"jsonrpc":"2.0","id":request["id"],"result":{"sessionId":"synthetic-session"}}),
+        )
+        .await;
     };
+    let started = Instant::now();
     let (result, ()) = Box::pin(tokio::time::timeout(Duration::from_secs(25), async {
-        tokio::select! {
-            pair = async { tokio::join!(open, peer) } => pair,
-            _ = serve => panic!("connection stays open through the reply"),
-        }
+        tokio::join!(open, reply)
     }))
     .await
     .expect("open and peer finish within 25 seconds");
     assert!(result.is_ok(), "open succeeds with a 12 s reply");
+    assert!(started.elapsed() >= Duration::from_secs(21));
 }
 
 #[tokio::test(start_paused = true)]

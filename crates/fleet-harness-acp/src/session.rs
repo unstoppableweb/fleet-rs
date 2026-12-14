@@ -2691,6 +2691,8 @@ pub(crate) async fn open(
             generation: ownership.generation,
         })
     };
+    // Log after the ingress guard has dropped, including on cancellation.
+    let mut new_step;
     let mut ingress = None;
 
     // A new session shows the agent's own defaults; a loaded or forked one
@@ -2760,7 +2762,7 @@ pub(crate) async fn open(
                     _pin: source.journal.pin_attempt(attempt),
                 })
             });
-            let step = creating.then(|| OpenStep::new("session/new", spec.session));
+            new_step = creating.then(|| OpenStep::new("session/new", spec.session));
             let result = tokio::time::timeout_at(guard.deadline(), async {
                 guard.confirm_ingress()?;
                 match &origin {
@@ -2797,8 +2799,8 @@ pub(crate) async fn open(
             })
             .await
             .unwrap_or(Err(HarnessError::Timeout("ACP provisional native reply")));
-            if let Some(step) = step {
-                step.finish(&result);
+            if let Some(step) = &mut new_step {
+                step.record(&result);
             }
             let (opened, mut slot) = match result {
                 Ok(opened) => opened,
