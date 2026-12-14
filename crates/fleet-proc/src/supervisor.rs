@@ -469,16 +469,18 @@ impl Supervisor {
         {
             tracing::warn!(pgid, %error, "could not kill process group");
         }
-        deregister.orphan_token = self.inner.config.orphans.as_ref().map(|orphans| {
+        deregister.orphan_token = self.inner.config.orphans.as_ref().and_then(|orphans| {
             #[cfg(all(test, unix))]
             if let Some(test) =
                 test_admission.take_if(|test| test.point == crate::tests::SpawnPause::OrphanRecord)
             {
                 test.pause();
             }
-            let record = OrphanRecord::for_pid(pid, pgid, label.to_string())
-                .with_program(spec.program.to_string_lossy());
-            orphans.record_tracked(record)
+            shared.gate.while_open(|| {
+                let record = OrphanRecord::for_pid(pid, pgid, label.to_string())
+                    .with_program(spec.program.to_string_lossy());
+                orphans.record_tracked(record)
+            })
         });
         runtime.spawn(run_child(leader, stderr, buf, tx, deregister, label));
         tracing::debug!(label = %shared.label, pid, "spawned child");
@@ -742,6 +744,34 @@ mod spawn_tests {
         let snapshot = snapshot.expect("expected stop snapshot during orphan recording");
         assert_eq!(snapshot.len(), 1);
         assert_eq!(snapshot[0].pid, child.pid());
+    }
+
+    #[tokio::test]
+    async fn closed_child_preserves_current_orphan_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let orphans = crate::OrphanRegistry::in_run_dir(dir.path()).unwrap();
+        let supervisor = super::Supervisor::with_config(crate::SupervisorConfig {
+            orphans: Some(orphans.clone()),
+            ..crate::SupervisorConfig::default()
+        });
+        let (resume, spawn) = pause_spawn(&supervisor, SpawnPause::OrphanRecord).await;
+        let pid = supervisor.children()[0].pid;
+        let current = crate::OrphanRecord {
+            pid,
+            pgid: pid,
+            start_time: Some(20),
+            label: "current".into(),
+            program: "fixture".into(),
+            spawned_at: 20,
+        };
+        orphans.record(current.clone());
+        resume.send(()).unwrap();
+        let _child = spawn.await.unwrap().unwrap();
+        orphans.flush().await;
+        let stored = crate::OrphanRegistry::open(orphans.path())
+            .unwrap()
+            .inherited();
+        assert_eq!(stored, [current], "expected current orphan record");
     }
 
     #[tokio::test]

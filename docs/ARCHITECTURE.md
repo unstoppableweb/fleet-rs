@@ -3776,6 +3776,9 @@ that harness is gone or at its usage limit and costs no model call.
     a fork raced past the exit sweep. The restart sweep does not see such a
     member either (it reads only the recorded group); the caller limit below
     lasts only while a recorded process may be alive.
+  - The supervisor samples and records a child's identity while its gate
+    is open. Deregistration removes the record that matches its token.
+    A child that is already reaped gets no record.
   - The restart's orphan sweep (`children.json`) signals nothing. It reads
     each record (identity: pid and start time) and finds it a survivor (the
     leader, or a member of its group that started no earlier, read with the

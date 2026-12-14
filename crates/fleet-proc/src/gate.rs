@@ -142,6 +142,15 @@ impl Gate {
         }
     }
 
+    /// Run an operation under the gate lock while the leader is unreaped.
+    pub(crate) fn while_open<T>(&self, action: impl FnOnce() -> T) -> Option<T> {
+        #[cfg(not(windows))]
+        let guard = self.leader.lock();
+        #[cfg(windows)]
+        let guard = self.state.lock();
+        guard.as_ref().map(|_| action())
+    }
+
     /// Whether signals may still pass (the leader is unreaped).
     #[cfg(test)]
     pub(crate) fn is_open(&self) -> bool {
