@@ -1057,11 +1057,29 @@ mod tests {
             };
             let (paired, ()) = tokio::join!(pairing, decide);
             assert!(paired.unwrap().approved);
-            let (rpc, mut events) = control(&controller, &device).await;
+            let key = Some(device.public_key);
+            let mut raw = controller
+                .connect_raw(device.device_id.clone(), Purpose::Control, key)
+                .await
+                .unwrap();
+            let (forward, inbound) = mpsc::channel(8);
+            let (rpc, mut events) = rpc_session(IncomingSession { inbound, ..raw });
+            tokio::spawn(async move {
+                while let Some(frame) = raw.inbound.recv().await {
+                    if matches!(frame, rpc::Inbound::Closed(_))
+                        || forward.send(frame).await.is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+            ask(&rpc, "session.hello", hello(controller.kind()))
+                .await
+                .unwrap();
 
             // A process exit must preserve the final event from its real Shutdown path.
             client.shutdown().await.unwrap();
-            tokio::time::timeout(WAIT, rpc.closed()).await.unwrap();
+            let close_reason = tokio::time::timeout(WAIT, rpc.closed()).await.unwrap();
             assert!(
                 tokio::time::timeout(WAIT, child.wait())
                     .await
@@ -1072,6 +1090,7 @@ mod tests {
             let ended = events
                 .try_recv()
                 .expect("session.ended must precede RPC close and process exit");
+            assert_eq!(close_reason, CloseReason::PeerClosed);
             assert_eq!(
                 ended.get("reason").and_then(Value::as_str),
                 Some("disconnected")
