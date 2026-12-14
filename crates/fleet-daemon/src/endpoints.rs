@@ -321,6 +321,7 @@ pub fn config_profile_id(name: &str) -> EndpointId {
 pub struct Prepared {
     profile: EndpointProfile,
     required: Option<EndpointApi>,
+    pub(crate) catalog: tokio_util::sync::CancellationToken,
     /// The profile with real values (credential resolved in direct mode).
     base: ResolvedEndpoint,
 }
@@ -797,13 +798,14 @@ pub struct EndpointService {
     proxy: Mutex<account_proxy::ProxyState>,
     /// Serializes stored endpoint writes and account proxy operations.
     proxy_writing: Arc<tokio::sync::Mutex<()>>,
+    acp_catalog: Mutex<tokio_util::sync::CancellationToken>,
     /// How long an account-proxy check waits.
     proxy_timeout: Duration,
     #[cfg_attr(
-        all(not(unix), not(test)),
+        all(not(any(unix, windows)), not(test)),
         expect(
             dead_code,
-            reason = "account labels are only read by the Unix socket writer"
+            reason = "account labels are only read by the local socket/pipe writer"
         )
     )]
     labels: labels::Labels,
@@ -1093,6 +1095,7 @@ impl EndpointService {
             rejected_keys: rejected_keys::RejectedKeys::default(),
             proxy: Mutex::new(proxy),
             proxy_writing: Arc::new(tokio::sync::Mutex::new(())),
+            acp_catalog: Mutex::default(),
             proxy_timeout: routing
                 .proxy_check_timeout
                 .unwrap_or(account_proxy::DEFAULT_CHECK_TIMEOUT),
@@ -1650,8 +1653,14 @@ impl EndpointService {
                 }
                 err => err,
             })?;
-        self.catalogs.announce(fleet_protocol::Catalog::Endpoints);
+        self.endpoint_catalog_changed();
         Ok(self.info(redacted(profile), EndpointSource::Store, false))
+    }
+
+    fn endpoint_catalog_changed(&self) {
+        std::mem::take(&mut *self.acp_catalog.lock()).cancel();
+        self.catalogs.announce(fleet_protocol::Catalog::Endpoints);
+        self.catalogs.announce(fleet_protocol::Catalog::Harnesses);
     }
 
     /// A client that read a profile back (listings carry [`REDACTED_HEADER`]
@@ -1705,7 +1714,7 @@ impl EndpointService {
         self.store
             .write(WriteCmd::DeleteEndpointProfile(id))
             .await?;
-        self.catalogs.announce(fleet_protocol::Catalog::Endpoints);
+        self.endpoint_catalog_changed();
         Ok(())
     }
 
@@ -1755,6 +1764,7 @@ impl EndpointService {
         model: Option<&str>,
         required: Option<EndpointApi>,
     ) -> ServiceResult<Prepared> {
+        let catalog = self.acp_catalog.lock().clone();
         let profile = self.get_for_use(id).await?;
         check_suits(&profile, harness)?;
         if let Some(api) = required
@@ -1782,6 +1792,7 @@ impl EndpointService {
         Ok(Prepared {
             profile,
             required,
+            catalog,
             base,
         })
     }
@@ -1822,8 +1833,9 @@ impl EndpointService {
     ) -> ServiceResult<Activated> {
         let Prepared {
             profile,
-            base,
             required,
+            base,
+            ..
         } = prepared;
         if required.is_some_and(|api| profile.api != api || profile.via != EndpointVia::Gateway) {
             return Err(ServiceError::invalid("incompatible account-proxy endpoint"));
@@ -3881,6 +3893,7 @@ printf '%s:%s:%s\n' "$(kind "${{{client}-absent}}")" "$(kind "${{{management}-ab
                 Prepared {
                     profile: profile.clone(),
                     required: None,
+                    catalog: tokio_util::sync::CancellationToken::new(),
                     base: ResolvedEndpoint {
                         name: profile.name.clone(),
                         api: profile.api,

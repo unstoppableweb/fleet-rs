@@ -56,9 +56,11 @@ pub(super) struct PluginState {
     pub(super) desired: AtomicU64,
     /// Generation the harness runs ([`NEVER`] if none).
     pub(super) applied: AtomicU64,
+    pub(super) evaluated: AtomicU64,
+    managed_at_open: Vec<(compact_str::CompactString, u64)>,
+    managed_pending: AtomicBool,
     /// Fingerprint of the set the harness runs (plugins and managed MCP).
     pub(super) fingerprint: Mutex<Option<String>>,
-    managed_fingerprint: Option<String>,
     /// Active managed OAuth identities admitted by the harness. No allocation
     /// is kept when the selection has no signed-in OAuth servers.
     pub(super) auth_sign_in_ids: Mutex<Option<Vec<(compact_str::CompactString, McpSignInId)>>>,
@@ -78,8 +80,10 @@ impl PluginState {
         Self {
             desired: AtomicU64::new(0),
             applied: AtomicU64::new(0),
+            evaluated: AtomicU64::new(0),
+            managed_at_open: Vec::new(),
+            managed_pending: AtomicBool::new(false),
             fingerprint: Mutex::new(None),
-            managed_fingerprint: None,
             auth_sign_in_ids: Mutex::new(None),
             loads_plugins: AtomicBool::new(false),
             command_selection: None,
@@ -190,19 +194,6 @@ fn combined_fingerprint(
     Some(HEXLOWER.encode(&hasher.finalize()))
 }
 
-fn managed_fingerprint(
-    names: &[compact_str::CompactString],
-    managed: &crate::mcp_servers::ManagedMcpSpecs,
-) -> Option<String> {
-    combined_fingerprint(
-        None,
-        names,
-        &managed.revisions,
-        &managed.auth_states,
-        managed.auth_sign_in_ids.as_deref(),
-    )
-}
-
 /// Fingerprint only whether a usable sign-in exists. Token rotation, scopes,
 /// expiry updates, and transient refresh failures keep the same harness spec.
 fn auth_state_fingerprint(state: &McpAuthState) -> u8 {
@@ -269,8 +260,10 @@ impl Env {
             state: PluginState {
                 desired: AtomicU64::new(generation),
                 applied: AtomicU64::new(generation),
+                evaluated: AtomicU64::new(generation),
+                managed_at_open: Vec::new(),
+                managed_pending: AtomicBool::new(false),
                 fingerprint: Mutex::new(None),
-                managed_fingerprint: None,
                 auth_sign_in_ids: Mutex::new(None),
                 loads_plugins: AtomicBool::new(false),
                 command_selection: None,
@@ -352,17 +345,18 @@ impl Env {
         };
         let mcp_fingerprint = combined_fingerprint(
             plugin_fingerprint,
-            &record.selection.mcp_servers,
+            if claude {
+                &[]
+            } else {
+                &record.selection.mcp_servers
+            },
             &managed.revisions,
             &managed.auth_states,
             managed.auth_sign_in_ids.as_deref(),
         );
-        if claude {
-            out.state.managed_fingerprint =
-                managed_fingerprint(&record.selection.mcp_servers, &managed);
-            if out.managed_env_names.is_some() {
-                out.managed_env_names = Some(managed.env_names);
-            }
+        if claude && out.managed_env_names.is_some() {
+            out.managed_env_names = Some(managed.env_names);
+            out.state.managed_at_open = managed.revisions;
         }
         out.fingerprint.clone_from(&mcp_fingerprint);
         *out.state.fingerprint.lock() = mcp_fingerprint;
@@ -379,6 +373,7 @@ impl Env {
         out.route_guards = managed.route_guards;
         if failed {
             out.state.applied.store(NEVER, Ordering::Release);
+            out.state.evaluated.store(NEVER, Ordering::Release);
         }
         out
     }
@@ -666,12 +661,8 @@ pub(super) async fn prepare(
     let managed_revoked = admitted
         .and_then(|admitted| admitted.managed_stdio.as_ref())
         .is_some_and(|stdio| stdio.cancel.is_cancelled());
-    let managed_changed = harness == HarnessKind::Claude
-        && (managed_revoked
-            || managed_fingerprint(&record.selection.mcp_servers, &managed)
-                != live.plugins.managed_fingerprint);
     notices.extend(managed.notices);
-    if managed_changed {
+    if harness == HarnessKind::Claude && managed_revoked {
         return Prepared::ManagedRestart {
             known: true,
             notices,
@@ -684,11 +675,22 @@ pub(super) async fn prepare(
             notices,
         };
     }
-    let auth_changed = *live.plugins.auth_sign_in_ids.lock() != managed.auth_sign_in_ids;
+    // Claude loads managed MCP at open. Its live switch compares ordinary plugins.
+    let claude = harness == HarnessKind::Claude;
+    live.plugins.managed_pending.store(
+        claude && managed.revisions != live.plugins.managed_at_open,
+        Ordering::Relaxed,
+    );
+    let managed_names: &[_] = if claude {
+        &[]
+    } else {
+        &record.selection.mcp_servers
+    };
+    let auth_changed = !claude && *live.plugins.auth_sign_in_ids.lock() != managed.auth_sign_in_ids;
     mcp.extend(managed.specs);
     let fingerprint = combined_fingerprint(
         plugin_fingerprint,
-        &record.selection.mcp_servers,
+        managed_names,
         &managed.revisions,
         &managed.auth_states,
         managed.auth_sign_in_ids.as_deref(),
@@ -702,11 +704,7 @@ pub(super) async fn prepare(
     let current = live.plugins.fingerprint.lock().clone();
     let same = match &current {
         Some(fp) => *fp == set.fingerprint,
-        None => {
-            set.roots.is_empty()
-                && set.mcp_servers.is_empty()
-                && record.selection.mcp_servers.is_empty()
-        }
+        None => set.roots.is_empty() && set.mcp_servers.is_empty() && managed_names.is_empty(),
     };
     if same && !auth_changed {
         return if notices.is_empty() {
@@ -735,7 +733,10 @@ pub(super) fn mark_applied(
     fingerprint: Option<String>,
 ) {
     *live.plugins.fingerprint.lock() = fingerprint;
-    live.plugins.applied.store(generation, Ordering::Release);
+    if !live.plugins.managed_pending.load(Ordering::Relaxed) {
+        live.plugins.applied.store(generation, Ordering::Release);
+    }
+    live.plugins.evaluated.store(generation, Ordering::Release);
 }
 
 /// The `plugins_applied` notice: the switch happened before this turn.

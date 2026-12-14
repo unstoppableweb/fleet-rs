@@ -3320,7 +3320,7 @@ impl Actor {
             if let Err(error) = self.env.check_harness_launch(&row.harness, origin)
                 && (super::settings::Applied::wanted(&row) != *self.live.settings.lock()
                     || self.live.plugins.desired.load(Ordering::Acquire)
-                        != self.live.plugins.applied.load(Ordering::Acquire)
+                        != self.live.plugins.evaluated.load(Ordering::Acquire)
                     || self.live.process_held_below_floor())
             {
                 return Err(error.into());
@@ -4994,7 +4994,7 @@ impl Actor {
         const MANAGED_RESTART: &str =
             "Restart the Claude session to apply this managed MCP selection.";
         let desired = self.live.plugins.desired.load(Ordering::Acquire);
-        if desired == self.live.plugins.applied.load(Ordering::Acquire) {
+        if desired == self.live.plugins.evaluated.load(Ordering::Acquire) {
             return Ok(());
         }
         let prepared =

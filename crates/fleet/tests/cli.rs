@@ -3873,6 +3873,7 @@ fn watch_shows_catalog_changes_made_by_other_commands() {
     let want: std::collections::BTreeSet<(String, Option<String>)> = [
         ("plugins", None),
         ("endpoints", None),
+        ("harnesses", None),
         ("claude_setting_sources", None),
         ("project_plugins", Some(project_id.clone())),
     ]
@@ -3881,7 +3882,9 @@ fn watch_shows_catalog_changes_made_by_other_commands() {
     .collect();
     let mut seen = std::collections::BTreeSet::new();
     while !want.is_subset(&seen) {
-        let line = next_line(&json_lines);
+        let line = json_lines
+            .recv_timeout(Duration::from_secs(60))
+            .unwrap_or_else(|err| panic!("JSON watch: {err}; catalogs read: {seen:?}"));
         let value: Value = serde_json::from_str(&line).unwrap();
         let body = &value["data"]["body"];
         if body["type"] != "catalog_changed" {
@@ -3897,6 +3900,7 @@ fn watch_shows_catalog_changes_made_by_other_commands() {
     let expected_lines = [
         "catalog changed: plugins (read it again: fleet plugin list)".to_owned(),
         "catalog changed: endpoints (read it again: fleet endpoint list)".to_owned(),
+        "catalog changed: harnesses (read it again: fleet harnesses)".to_owned(),
         "catalog changed: claude_setting_sources (read it again: fleet harnesses show claude)"
             .to_owned(),
         format!(
@@ -3909,7 +3913,10 @@ fn watch_shows_catalog_changes_made_by_other_commands() {
         .iter()
         .all(|line| text.iter().any(|l| l.contains(line.as_str())))
     {
-        text.push(next_line(&text_lines));
+        let line = text_lines
+            .recv_timeout(Duration::from_secs(60))
+            .unwrap_or_else(|err| panic!("human watch: {err}; lines read: {text:?}"));
+        text.push(line);
     }
     let text = text.join("\n");
     for expected in &expected_lines {

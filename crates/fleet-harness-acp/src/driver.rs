@@ -8,7 +8,7 @@ use agent_client_protocol::v1::schema::{CloseSessionRequest, SessionId as AcpSes
 use async_trait::async_trait;
 use compact_str::CompactString;
 use fleet_core::acp_lifecycle::{BINDING_CONFLICT, Namespace, NativeKey, NativeStore};
-use fleet_core::capabilities::{ModelInfo, UsageReporting};
+use fleet_core::capabilities::{ModelInfo, SelectOptionInfo, UsageReporting};
 use fleet_core::endpoint::EndpointApi;
 use fleet_core::model::{HarnessKind, PermissionMode};
 use fleet_core::{Capabilities, EndpointId, OperationId, Timestamp};
@@ -20,6 +20,7 @@ use fleet_harness::{
 };
 use fleet_proc::{ShutdownLadder, Supervisor};
 use parking_lot::Mutex;
+use tokio_util::sync::CancellationToken;
 
 use crate::agents::{AcpAgentConfig, EndpointEnvMapping};
 use crate::connection::AgentCaps;
@@ -202,10 +203,12 @@ impl Changed {
 }
 
 /// What an agent's session said it can choose between.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Debug, Default)]
 struct Offers {
+    catalog: CancellationToken,
     models: Vec<ModelInfo>,
     effort: bool,
+    selects: Vec<SelectOptionInfo>,
 }
 
 fn offer_key(
@@ -221,28 +224,59 @@ impl AcpDriver {
         &self,
         agent: &AcpAgentConfig,
         endpoint: Option<EndpointId>,
+        catalog: CancellationToken,
         advertised: Advertised,
     ) -> bool {
         let Advertised {
             models,
+            selects,
             effort,
             defaults_known,
         } = advertised;
-        if models.is_empty() && !effort {
+        let key = offer_key(agent, endpoint);
+        let mut offers = self.offers.lock();
+        if catalog.is_cancelled() {
             return false;
         }
-        let mut offers = self.offers.lock();
-        let current = offers.entry(offer_key(agent, endpoint)).or_default();
-        if !models.is_empty() && (defaults_known || current.models.is_empty()) {
-            let next = Offers { models, effort };
-            let changed = *current != next;
-            *current = next;
-            changed
-        } else {
-            let changed = effort && !current.effort;
-            current.effort |= effort;
-            changed
+        offers.retain(|_, offers| {
+            !offers.catalog.is_cancelled() || !offers.models.is_empty() || offers.effort
+        });
+        let mut changed = false;
+        if !models.is_empty() || effort {
+            let current = offers.entry(key).or_default();
+            if !models.is_empty() && (defaults_known || current.models.is_empty()) {
+                changed = current.models != models || current.effort != effort;
+                current.models = models;
+                current.effort = effort;
+            } else if effort && !current.effort {
+                current.effort = true;
+                changed = true;
+            }
         }
+        let key = (agent.id.clone(), endpoint);
+        if let Some(mut selects) = selects
+            && (!selects.is_empty() || offers.contains_key(&key))
+        {
+            let current = offers.entry(key).or_default();
+            if current.catalog.is_cancelled() {
+                current.selects.clear();
+            }
+            current.catalog = catalog;
+            if !defaults_known {
+                for option in &mut selects {
+                    option.default_value = current
+                        .selects
+                        .iter()
+                        .find(|old| old.id == option.id)
+                        .and_then(|old| old.default_value.as_ref())
+                        .filter(|default| option.values.iter().any(|value| &value.id == *default))
+                        .cloned();
+                }
+            }
+            changed |= current.selects != selects;
+            current.selects = selects;
+        }
+        changed
     }
 
     /// Creates a driver. Must be called within a Tokio runtime only when
@@ -760,20 +794,44 @@ impl HarnessDriver for AcpDriver {
             .unwrap_or_default()
     }
 
+    fn select_options_for_route(
+        &self,
+        agent: Option<&str>,
+        endpoint: Option<EndpointId>,
+    ) -> Vec<SelectOptionInfo> {
+        let Ok(config) = self.resolve(agent) else {
+            return Vec::new();
+        };
+        self.offers
+            .lock()
+            .get(&(config.id.clone(), endpoint))
+            .filter(|offers| !offers.catalog.is_cancelled())
+            .map(|offers| offers.selects.clone())
+            .unwrap_or_default()
+    }
+
     fn catalog_routes(&self, agent: &str) -> Option<Vec<EndpointId>> {
         let config = self.agents.get(agent)?;
-        if config.env_from_endpoint != Some(EndpointEnvMapping::Gemini) {
-            return None;
-        }
         let mut routes: Vec<_> = self
             .offers
             .lock()
-            .keys()
-            .filter(|(id, _)| id == agent)
-            .filter_map(|(_, endpoint)| *endpoint)
+            .iter()
+            .filter(|((id, _), offers)| {
+                id == agent
+                    && (!offers.catalog.is_cancelled()
+                        || !offers.models.is_empty()
+                        || offers.effort)
+            })
+            .filter_map(|((_, endpoint), _)| *endpoint)
             .collect();
         routes.sort_unstable();
-        Some(routes)
+        (config.env_from_endpoint == Some(EndpointEnvMapping::Gemini) || !routes.is_empty())
+            .then_some(routes)
+    }
+
+    fn shares_route_models(&self, agent: &str) -> bool {
+        self.resolve(Some(agent))
+            .is_ok_and(|config| config.env_from_endpoint != Some(EndpointEnvMapping::Gemini))
     }
 
     /// `session/load` restores the conversation under the agent's saved
@@ -946,6 +1004,7 @@ impl HarnessDriver for AcpDriver {
             on_process(conn.pid());
         }
         let endpoint = spec.endpoint_id;
+        let catalog = spec.endpoint_catalog.clone().unwrap_or_default();
         let result = tokio::time::timeout_at(
             open_deadline,
             session::open(
@@ -975,7 +1034,7 @@ impl HarnessDriver for AcpDriver {
             changed |= before.as_ref() != Some(&caps);
         }
         if let Ok(session) = &result {
-            changed |= self.record_offers(agent, endpoint, session.advertised());
+            changed |= self.record_offers(agent, endpoint, catalog, session.advertised());
         }
         if changed {
             self.changed.notify();

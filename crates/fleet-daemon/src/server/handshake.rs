@@ -13,12 +13,11 @@ use fleet_protocol::{
     ProtocolRange, ServerCodec, ServerMessage, Welcome,
 };
 use futures::StreamExt as _;
-use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio_util::codec::FramedRead;
 
-use super::Shared;
 use super::peer::PeerClass;
 use super::writer::write_message;
+use super::{Shared, StreamReadHalf, StreamWriteHalf};
 use crate::credentials::{ProofCheck, Served};
 use crate::ctx::{Caller, Evidence, ProcessIdentity, RemoteCaller, SessionCaller};
 
@@ -75,7 +74,7 @@ impl HandshakeError {
 
 /// Reads the next client message, mapping every failure to a rejection.
 async fn next_message(
-    reader: &mut FramedRead<OwnedReadHalf, ServerCodec>,
+    reader: &mut FramedRead<StreamReadHalf, ServerCodec>,
     codec: Codec,
 ) -> Result<ClientMessage, HandshakeError> {
     match reader.next().await {
@@ -100,8 +99,8 @@ async fn next_message(
 pub(super) async fn run(
     shared: &Shared,
     peer: PeerClass,
-    reader: &mut FramedRead<OwnedReadHalf, ServerCodec>,
-    writer: &mut OwnedWriteHalf,
+    reader: &mut FramedRead<StreamReadHalf, ServerCodec>,
+    writer: &mut StreamWriteHalf,
     timeout: Duration,
 ) -> Result<Accepted, HandshakeError> {
     tokio::time::timeout(timeout, exchange(shared, peer, reader, writer, timeout))
@@ -112,8 +111,8 @@ pub(super) async fn run(
 async fn exchange(
     shared: &Shared,
     peer: PeerClass,
-    reader: &mut FramedRead<OwnedReadHalf, ServerCodec>,
-    writer: &mut OwnedWriteHalf,
+    reader: &mut FramedRead<StreamReadHalf, ServerCodec>,
+    writer: &mut StreamWriteHalf,
     write_timeout: Duration,
 ) -> Result<Accepted, HandshakeError> {
     // Until the Hello names a codec, answer in the default.
@@ -297,7 +296,7 @@ pub(super) fn caller_of(
 }
 
 /// Best-effort rejection notice.
-pub(super) async fn say_goodbye(writer: &mut OwnedWriteHalf, codec: Codec, reason: GoodbyeReason) {
+pub(super) async fn say_goodbye(writer: &mut StreamWriteHalf, codec: Codec, reason: GoodbyeReason) {
     let msg = ServerMessage::Goodbye { reason };
     if let Err(error) = write_message(writer, codec, &msg, GOODBYE_WRITE).await {
         tracing::debug!(%error, "could not deliver goodbye");
