@@ -6532,8 +6532,12 @@ agents) run as `node <bin.js>`; never `npx` at session start. ACP has no
 background-task concept either (fleet advertises no `terminal` capability), so ACP
 sessions never report background work.
 
-A `session/new` reply has up to 20 s inside the 120 s open budget; a fork keeps
-the route stall limit. An open logs `acp_open_step` for each step it runs:
+A new-session open takes the guard before its `session/new` request and keeps
+it through the setup after the reply and the staged handoff. The guard checks
+use a 20 s deadline inside the 120 s open budget; a fork keeps the route stall
+limit. Until the handoff, other sessions refuse model, mode and effort changes
+and wait up to 4 s to admit prompts, interrupts and actor decisions; a restore
+open waits up to its open deadline. An open logs `acp_open_step` per step:
 `spawn` (a new process), `initialize` and `session/new` (a new session only). An
 `outcome` is `ok`, `timeout`, `closed`, `cancelled` or `error`; `cancelled` is a
 step that the caller drops before it ends.
