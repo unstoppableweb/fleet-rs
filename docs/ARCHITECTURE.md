@@ -3121,6 +3121,7 @@ that harness is gone or at its usage limit and costs no model call.
     The daemon requires a live local session with Fleet tools enabled.
     The peer's process tree and session credential must identify the same session.
     The daemon checks the process binding and the credential generation again when the broker admits the call.
+    Fleet binds a tool call to the calling process. For a pooled root, Fleet does not bind the call to the session of the credential.
     The request cannot select a caller. Native MCP delivery does not change.
   - *Daemons started inside a session* (an agent's test daemon in another
     `FLEET_HOME`) keep the credential they inherited. `FLEET_SESSION_HOME` is

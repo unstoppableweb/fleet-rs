@@ -258,6 +258,8 @@ pub(crate) struct Inner {
 #[derive(Default)]
 pub(crate) struct Gates {
     pub(crate) run_tool_admission: crate::test_gate::Gate,
+    pub(crate) run_tool_dispatch: crate::test_gate::Gate,
+    pub(crate) run_tool_response: crate::test_gate::Gate,
     pub(crate) retry_reopen_checks: std::sync::atomic::AtomicUsize,
     /// A reopen, right after it marked the parent and before it loads.
     pub(crate) load: crate::test_gate::Gate,

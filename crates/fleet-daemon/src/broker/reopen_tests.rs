@@ -60,7 +60,17 @@ async fn run_tool_refusal(case: &str) {
     let rig = Rig::new().await;
     let session = rig.root().await;
     let credentials = &rig.kernel.deps.credentials;
-    let pid = std::process::id();
+    let mut root = (case == "root_exit").then(|| {
+        tokio::process::Command::new("sh")
+            .args(["-c", "read -r ignored"])
+            .stdin(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap()
+    });
+    let pid = root
+        .as_ref()
+        .map_or_else(std::process::id, |child| child.id().unwrap());
     let start_time = fleet_proc::process_start_time(pid).unwrap();
     let identity = ProcessIdentity { pid, start_time };
     let binding = credentials.bind_process(pid, start_time, session, Ask);
@@ -105,12 +115,31 @@ async fn run_tool_refusal(case: &str) {
             let _reopened = credentials.issue(session);
             refuse(&both).await;
         }
-        "reopen" => {
-            let (reached, release) = rig.inner().gates.run_tool_admission.arm(session);
+        "reopen" | "reopen_at_dispatch" | "reopen_after_dispatch" | "unbind" | "root_exit" => {
+            let gates = &rig.inner().gates;
+            let gate = match case {
+                "reopen" => &gates.run_tool_admission,
+                "reopen_after_dispatch" => &gates.run_tool_response,
+                _ => &gates.run_tool_dispatch,
+            };
+            let (reached, release) = gate.arm(session);
             let (result, ()) = tokio::join!(call(&both, "fleet_sessions"), async {
                 tokio::time::timeout(WAIT, reached).await.unwrap().unwrap();
-                rig.kernel.sessions.park(session).await.unwrap();
-                rig.resume(session).await;
+                match case {
+                    "unbind" => drop(binding),
+                    "root_exit" => {
+                        let root = root.as_mut().unwrap();
+                        drop(root.stdin.take());
+                        tokio::time::timeout(WAIT, root.wait())
+                            .await
+                            .unwrap()
+                            .unwrap();
+                    }
+                    _ => {
+                        rig.kernel.sessions.park(session).await.unwrap();
+                        rig.resume(session).await;
+                    }
+                }
                 assert_eq!(rig.kernel.sessions.fleet_tools(session), Some(true));
                 release.send(()).unwrap();
             });
@@ -164,6 +193,26 @@ async fn run_tool_refuses_stale_authority_after_reopen() {
 #[tokio::test]
 async fn run_tool_refuses_reopen_before_broker_admission() {
     run_tool_refusal("reopen").await;
+}
+
+#[tokio::test]
+async fn run_tool_refuses_reopen_at_dispatch() {
+    run_tool_refusal("reopen_at_dispatch").await;
+}
+
+#[tokio::test]
+async fn run_tool_refuses_lost_process_at_dispatch() {
+    run_tool_refusal("unbind").await;
+}
+
+#[tokio::test]
+async fn run_tool_refuses_exited_root_at_dispatch() {
+    run_tool_refusal("root_exit").await;
+}
+
+#[tokio::test]
+async fn run_tool_refuses_reopen_before_response() {
+    run_tool_refusal("reopen_after_dispatch").await;
 }
 
 #[tokio::test]
@@ -2696,6 +2745,7 @@ async fn a_transcript_gap_is_visible_in_progress_and_saved_answers() {
                 offset: None,
                 limit: None,
             },
+            None,
         )
     };
     let progress = read().await.unwrap();
@@ -9571,6 +9621,7 @@ async fn cutover_inspects_exact_overflow_generations_across_split_batches() {
                             "status": "delivery", "limit": 7, "cursor": cursor,
                         }))
                         .unwrap(),
+                        None,
                     )
                     .await
                     .unwrap()
@@ -9624,6 +9675,7 @@ async fn cutover_inspects_exact_overflow_generations_across_split_batches() {
                         offset: None,
                         limit: None,
                     },
+                    None,
                 )
                 .await
                 .unwrap();

@@ -1589,10 +1589,7 @@ impl Kernel {
                 Ok(S::Ok)
             }
             R::RunTool { name, args } => {
-                let credentials = &self.deps.credentials;
-                let caller =
-                    credentials.run_tool_session(&ctx.caller, ctx.tool_credential_generation);
-                let result = self.broker.run_read_tool(caller, &name, args).await;
+                let result = self.broker.run_read_tool(ctx, &name, args).await;
                 let result = result.ok_or_else(|| {
                     ServiceError::new(
                         fleet_protocol::ErrorCode::Unauthorized,

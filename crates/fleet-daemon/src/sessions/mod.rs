@@ -721,6 +721,26 @@ impl SessionManager {
         self.env.index.live(id).map(|live| live.fleet_tools)
     }
 
+    pub(crate) fn run_tool_caller(&self, ctx: &RequestCtx) -> Option<Session> {
+        let id = *ctx.caller.session()?;
+        let generation = ctx.tool_credential_generation?;
+        self.env.index.with_live(id, |live| {
+            if !live.fleet_tools || live.credential_generation != Some(generation) {
+                return None;
+            }
+            let session = live.shown_row();
+            if !session.state.is_live() {
+                return None;
+            }
+            self.env
+                .deps
+                .credentials
+                .run_tool_session(&ctx.caller, Some(generation))?;
+            Some(session)
+        })
+    }
+
+    #[cfg(test)]
     pub(crate) fn run_tool_generation(&self, id: SessionId) -> Option<u64> {
         let live = self.env.index.live(id)?;
         live.credential_generation.filter(|_| live.fleet_tools)

@@ -745,6 +745,17 @@ impl Index {
         }
     }
 
+    pub(super) fn with_live<T>(
+        &self,
+        id: SessionId,
+        use_live: impl FnOnce(&Live) -> Option<T>,
+    ) -> Option<T> {
+        match self.map.read().get(&id) {
+            Some(Slot::Live(live)) => use_live(live),
+            _ => None,
+        }
+    }
+
     /// Reserves `id` for an operation that must be the only one touching it.
     pub(super) fn try_claim(&self, id: SessionId) -> Result<Generation, Slot> {
         use std::collections::hash_map::Entry;

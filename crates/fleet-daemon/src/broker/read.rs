@@ -311,8 +311,9 @@ impl Inner {
         &self,
         caller: SessionId,
         args: DelegatesArgs,
+        admitted: Option<&Session>,
     ) -> Result<Value, ToolError> {
-        let me = self.caller(caller).await?;
+        let me = self.read_caller(caller, admitted).await?;
         let parent = match args.under.as_deref() {
             Some(under) => {
                 let id: SessionId = parse_id(under, "under")?;
@@ -434,8 +435,9 @@ impl Inner {
         &self,
         caller: SessionId,
         args: OutputArgs,
+        admitted: Option<&Session>,
     ) -> Result<Value, ToolError> {
-        let me = self.caller(caller).await?;
+        let me = self.read_caller(caller, admitted).await?;
         let child: SessionId = parse_id(&args.delegate, "delegate")?;
         let live = self
             .state
@@ -565,8 +567,9 @@ impl Inner {
         &self,
         caller: SessionId,
         args: SessionUsageArgs,
+        admitted: Option<&Session>,
     ) -> Result<Value, ToolError> {
-        let me = self.caller(caller).await?;
+        let me = self.read_caller(caller, admitted).await?;
         let id = args
             .session
             .as_deref()
@@ -599,8 +602,9 @@ impl Inner {
         &self,
         caller: SessionId,
         args: SessionsArgs,
+        admitted: Option<&Session>,
     ) -> Result<Value, ToolError> {
-        let me = self.caller(caller).await?;
+        let me = self.read_caller(caller, admitted).await?;
         let scope = args.scope.unwrap_or_default();
         let mut filter = SessionFilter {
             title_contains: args.title_contains.filter(|t| !t.trim().is_empty()),

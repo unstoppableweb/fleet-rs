@@ -57,18 +57,35 @@ fn run_tool_does_not_start_daemon() {
     assert!(fleet.daemon_pid().is_none());
 }
 
-#[test]
-fn run_tool_rejects_oversized_stdin_before_connect() {
+#[tokio::test]
+async fn run_tool_rejects_oversized_stdin_before_eof() {
+    use tokio::io::AsyncWriteExt as _;
+
     let fleet = Fleet::new();
+    let arguments = ["run", "tool", "fleet_sessions", "-"];
     let mut input = vec![b' '; fleet_protocol::MAX_FRAME_LEN];
     input[..2].copy_from_slice(b"{}");
-    for message in ["daemon is not running", "stdin exceeds the limit"] {
-        let output = fleet.output_with_stdin(&["run", "tool", "fleet_sessions", "-"], &input);
-        assert_eq!(output.status.code(), Some(1));
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(stderr.contains(message), "{stderr}");
-        input.push(b' ');
-    }
+    let output = fleet.output_with_stdin(&arguments, &input);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("daemon is not running"));
+    input.push(b' ');
+
+    let mut child = tokio::process::Command::from(fleet.cmd(&arguments))
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let output = tokio::time::timeout(Duration::from_secs(10), async {
+        stdin.write_all(&input).await.unwrap();
+        child.wait_with_output().await.unwrap()
+    })
+    .await
+    .expect("oversized stdin must be refused before EOF");
+    drop(stdin);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("stdin exceeds the limit"));
 }
 
 #[tokio::test]
