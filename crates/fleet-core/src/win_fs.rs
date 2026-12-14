@@ -279,6 +279,7 @@ unsafe fn open_rel_raw_checked(
     name: Option<&OsStr>,
     (access, share, disp, kind, obj_attrs): (u32, u32, ChildDisposition, ChildKind, u32),
     sd: *mut c_void,
+    sync: bool,
     validate: impl FnOnce(&File) -> io::Result<()>,
 ) -> io::Result<File> {
     if (share & !SHARE_ALL) != 0 || (disp == ChildDisposition::CreateNew && kind == ChildKind::Any)
@@ -314,7 +315,7 @@ unsafe fn open_rel_raw_checked(
     };
     let (mut iosb, mut h, n0): (Iosb, H, H) = ([0; 2], null_mut(), null_mut());
     let acc = access | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
-    let opt = (kind as u32) | 0x0020_0020; // FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT
+    let opt = (kind as u32) | 0x0020_0000 | if sync { 0x20 } else { 0 }; // FILE_OPEN_REPARSE_POINT [| FILE_SYNCHRONOUS_IO_NONALERT]
     let is_dir = kind == ChildKind::Directory;
     let a = if is_dir { 0x10 } else { 0x80 };
     let (hp, oap, ip, dp) = (&raw mut h, &raw mut oa, &raw mut iosb, disp as u32);
@@ -343,7 +344,7 @@ unsafe fn open_rel_raw(
 ) -> io::Result<File> {
     let check = |f: &File| file_identity(f).and_then(|id| validate_opened_identity(id, spec.3));
     // SAFETY: Caller guarantees `sd` is null or points to a valid security descriptor.
-    unsafe { open_rel_raw_checked(dir, name, spec, sd, |f| check(f).map(|_| ())) }
+    unsafe { open_rel_raw_checked(dir, name, spec, sd, true, |f| check(f).map(|_| ())) }
 }
 
 unsafe fn open_child_raw(
@@ -407,17 +408,34 @@ pub fn open_child_no_follow(
     unsafe { open_child_no_follow_sd(dir, name, access, share, disp, kind, null_mut()) }
 }
 
-/// Opens a child relative to `dir` for metadata and security queries without following reparse points.
+/// Opens or creates a child for overlapped I/O without following reparse points.
+///
+/// # Safety
+/// `sd` must be null or point to a valid Win32 `SECURITY_DESCRIPTOR` alive for the call.
+pub unsafe fn open_child_no_follow_sd_async(
+    dir: &File,
+    name: &OsStr,
+    (a, s, d, k): (u32, u32, ChildDisposition, ChildKind),
+    sd: *mut c_void,
+) -> io::Result<File> {
+    let sp = (a, s, d, k, OBJ_CASE_INSENSITIVE);
+    let ck = |f: &File| file_identity(f).and_then(|id| validate_opened_identity(id, k));
+    // SAFETY: Caller guarantees `sd` is null or points to a valid security descriptor.
+    unsafe { open_rel_raw_checked(dir, Some(name), sp, sd, false, |f| ck(f).map(|_| ())) }
+}
+
+/// Opens a child for metadata and security queries without following reparse points.
 pub fn open_child_metadata_allow_reparse(dir: &File, name: &OsStr) -> io::Result<File> {
-    let spec = (
-        FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE,
+    let a = FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE;
+    let sp = (
+        a,
         SHARE_ALL,
         ChildDisposition::OpenExisting,
         ChildKind::Any,
         OBJ_CASE_INSENSITIVE,
     );
     // SAFETY: Null security descriptor is valid for `open_rel_raw_checked`.
-    unsafe { open_rel_raw_checked(dir, Some(name), spec, null_mut(), |_| Ok(())) }
+    unsafe { open_rel_raw_checked(dir, Some(name), sp, null_mut(), true, |_| Ok(())) }
 }
 
 fn is_sep(u: u16) -> bool {
@@ -2017,7 +2035,16 @@ mod tests {
         let nad = |e: io::Error| assert_eq!(e.kind(), ErrorKind::NotADirectory);
         let try_raw = |nm: &str, acc: u32, d: ChildDisposition| {
             // SAFETY: Null security descriptor is valid for `open_rel_raw_checked`.
-            unsafe { open_rel_raw_checked(&rh, Some(os(nm)), (acc, s, d, fk, 0), null_mut(), fail) }
+            unsafe {
+                open_rel_raw_checked(
+                    &rh,
+                    Some(os(nm)),
+                    (acc, s, d, fk, 0),
+                    null_mut(),
+                    true,
+                    fail,
+                )
+            }
         };
         nad(try_raw("rb.txt", r | DELETE, cr).unwrap_err());
         assert!(!root.path().join("rb.txt").exists());
