@@ -10209,6 +10209,7 @@ descriptions and object input schemas, tab IDs and titles, and the grants `tools
 and `ui.session_panel`. Extension and tab IDs take up to 20 ASCII bytes. Tool names
 take up to 24. A manifest can declare up to 32 tools and four tabs. Each input
 schema can use up to 16 KiB of compact JSON. The component cap is 16 MiB.
+The manifest cap is 1048576 bytes.
 
 If the member fails validation, Fleet adds one fixed warning to the catalog
 entry and leaves the rest of the plugin usable. The rejected files are excluded
@@ -10337,8 +10338,8 @@ harness config file: the daemon hands them to the harness as
 `SessionSpec.mcp_servers` (`plugin-<plugin>--<server>` keys; `${CLAUDE_PLUGIN_ROOT}`
 is the plugin as authored, i.e. the stored root, so a skill toggle does not look
 like a change of the MCP set; secrets only in memory/env as for every other MCP
-server). The stored (catalog) root is a verbatim copy of the source, MCP files
-included, inside the 0700 data root; harnesses are only ever pointed at
+server). The stored (catalog) root includes MCP files and omits rejected
+extension files. It lives in the 0700 data root. Harnesses load
 effective roots.
 
 Codex's `features.plugins` follows the effective plugin roots, not the applied

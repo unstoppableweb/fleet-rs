@@ -370,6 +370,25 @@ fn identity_projection_copies_and_can_strip_mcp() {
 }
 
 #[test]
+fn harness_projection_excludes_root_extension_entries() {
+    let authored = files(&[
+        (".claude-plugin/plugin.json", r#"{"name":"p"}"#),
+        ("fleet-extension.toml", "api = '0.1'"),
+        ("extension.wasm", "component fixture"),
+        ("assets/extension.wasm", "ordinary asset"),
+    ]);
+    let projected = project(&authored, Layout::Claude, Layout::Claude, &opts()).unwrap();
+    assert!(!projected.contains_key("fleet-extension.toml"));
+    assert!(!projected.contains_key("extension.wasm"));
+    assert_eq!(
+        projected["assets/extension.wasm"],
+        authored["assets/extension.wasm"]
+    );
+    let source = project(&authored, Layout::Source, Layout::Source, &opts()).unwrap();
+    assert_eq!(source, authored);
+}
+
+#[test]
 fn codex_to_claude_round_trips_policy() {
     let codex = project(&source(), Layout::Source, Layout::Codex, &opts()).unwrap();
     let claude = project(&codex, Layout::Codex, Layout::Claude, &opts()).unwrap();

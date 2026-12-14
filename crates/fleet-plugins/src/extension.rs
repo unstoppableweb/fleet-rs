@@ -4,11 +4,13 @@ use std::collections::HashSet;
 
 use serde::Deserialize;
 use serde_json::Value;
+use toml::Value as TomlValue;
 
 use crate::{BUILTIN_PLUGIN_NAME, FileMap};
 
 pub(crate) const MANIFEST: &str = "fleet-extension.toml";
 pub(crate) const COMPONENT: &str = "extension.wasm";
+pub(crate) const MAX_MANIFEST: usize = 1024 * 1024;
 const COMPONENT_HEADER: &[u8] = b"\0asm\x0d\0\x01\0";
 const MAX_COMPONENT: usize = 16 * 1024 * 1024;
 const MAX_SCHEMA: usize = 16 * 1024;
@@ -22,6 +24,10 @@ pub enum ExtensionError {
     UnreadableMember,
     #[error("[member_over_budget]: The extension exceeds the plugin file limits.")]
     MemberOverBudget,
+    #[error(
+        "[manifest_too_large]: The extension manifest is larger than 1048576 bytes and is ignored."
+    )]
+    ManifestTooLarge,
     #[error("[invalid_manifest]: Expected a valid extension manifest.")]
     InvalidManifest,
     #[error("[unsupported_api]: Expected extension API 0.1.")]
@@ -76,7 +82,7 @@ struct Tool {
     name: String,
     #[serde(rename = "description")]
     _description: String,
-    input_schema: Value,
+    input_schema: TomlValue,
 }
 
 #[derive(Deserialize)]
@@ -108,6 +114,9 @@ pub fn validate_extension(files: &FileMap, plugin_name: &str) -> Result<bool, Ex
             Ok(false)
         };
     };
+    if manifest.len() > MAX_MANIFEST {
+        return Err(ExtensionError::ManifestTooLarge);
+    }
     if plugin_name.eq_ignore_ascii_case(BUILTIN_PLUGIN_NAME) {
         return Err(ExtensionError::ReservedExtensionId);
     }
@@ -155,11 +164,15 @@ impl Manifest {
             if !names.insert(&tool.name) {
                 return Err(ExtensionError::DuplicateToolId);
             }
-            if tool.input_schema.get("type").and_then(Value::as_str) != Some("object") {
+            if !schema_is_json(&tool.input_schema) {
                 return Err(ExtensionError::InvalidSchema);
             }
-            let schema = serde_json::to_vec(&tool.input_schema)
+            let schema = serde_json::to_value(&tool.input_schema)
                 .map_err(|_| ExtensionError::InvalidSchema)?;
+            if schema.get("type").and_then(Value::as_str) != Some("object") {
+                return Err(ExtensionError::InvalidSchema);
+            }
+            let schema = serde_json::to_vec(&schema).map_err(|_| ExtensionError::InvalidSchema)?;
             if schema.len() > MAX_SCHEMA {
                 return Err(ExtensionError::SchemaTooLarge);
             }
@@ -177,6 +190,16 @@ impl Manifest {
             }
         }
         Ok(())
+    }
+}
+
+fn schema_is_json(value: &TomlValue) -> bool {
+    match value {
+        TomlValue::Datetime(_) => false,
+        TomlValue::Float(number) => number.is_finite(),
+        TomlValue::Array(values) => values.iter().all(schema_is_json),
+        TomlValue::Table(fields) => fields.values().all(schema_is_json),
+        _ => true,
     }
 }
 

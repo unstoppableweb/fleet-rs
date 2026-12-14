@@ -2511,6 +2511,51 @@ mod tests {
         }
 
         #[test]
+        fn manifest_size_limit_is_inclusive() {
+            let (_tmp, dir, _store) = fixture();
+            std::fs::write(dir.join("extension.wasm"), COMPONENT).unwrap();
+            let header = "api = '0.1'\n";
+            let mut body = format!("{header}{}", " ".repeat(1024 * 1024 - header.len()));
+            manifest(&dir, &body);
+            let (files, problem) = read_catalog_dir(&dir).unwrap();
+            assert!(problem.is_none());
+            assert!(validate_extension(&files, "checklist").unwrap());
+
+            body.push(' ');
+            manifest(&dir, &body);
+            let warning = "[manifest_too_large]: The extension manifest is larger than 1048576 bytes and is ignored.";
+            let (files, problem) = read_catalog_dir(&dir).unwrap();
+            assert_eq!(
+                problem.map(|error| error.to_string()).as_deref(),
+                Some(warning)
+            );
+            assert_omitted(&files);
+            let options = fleet_plugins::ReadDirOptions::default();
+            let full = fleet_plugins::read_dir(&dir, &options).unwrap();
+            assert_eq!(
+                validate_extension(&full, "checklist")
+                    .unwrap_err()
+                    .to_string(),
+                warning
+            );
+        }
+
+        #[test]
+        fn schema_table_checks_use_its_fields() {
+            let (_tmp, dir, _store) = fixture();
+            std::fs::write(dir.join("extension.wasm"), COMPONENT).unwrap();
+            for value in ["nan", "1979-05-27"] {
+                let tool = TOOL.replace(
+                    "type = \"object\"",
+                    &format!("type = 'object', properties = {{ item = {{ default = {value} }} }}"),
+                );
+                manifest(&dir, &format!("api = '0.1'\n{tool}"));
+                let (inspected, root) = preview_blocking(&dir, "checklist").unwrap();
+                assert_refused(&entry_of(&inspected, source(&dir), &root), "invalid_schema");
+            }
+        }
+
+        #[test]
         fn manifest_limits_and_field_types_are_checked() {
             let (_tmp, dir, _store) = fixture();
             let path = dir.join("extension.wasm");

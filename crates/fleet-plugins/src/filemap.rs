@@ -8,7 +8,7 @@ use bytes::Bytes;
 
 use crate::error::{FileMapError, PathError};
 use crate::extension::{
-    COMPONENT, ExtensionError, MANIFEST, is_extension_file, strip_extension_files,
+    COMPONENT, ExtensionError, MANIFEST, MAX_MANIFEST, is_extension_file, strip_extension_files,
 };
 use crate::path::RelPath;
 
@@ -205,11 +205,16 @@ fn read_extension_entry(
         return Err(ExtensionError::UnsafePath);
     }
     let component = name == COMPONENT;
-    read_file(entry, path, name, limits, files, total).map_err(|error| match error {
+    let mut limits = *limits;
+    if !component {
+        limits.max_file_bytes = limits.max_file_bytes.min(MAX_MANIFEST as u64);
+    }
+    read_file(entry, path, name, &limits, files, total).map_err(|error| match error {
         FileMapError::FileTooLarge { .. } if component => ExtensionError::ComponentTooLarge,
-        FileMapError::FileTooLarge { .. }
-        | FileMapError::PluginTooLarge { .. }
-        | FileMapError::TooManyFiles { .. } => ExtensionError::MemberOverBudget,
+        FileMapError::FileTooLarge { .. } => ExtensionError::ManifestTooLarge,
+        FileMapError::PluginTooLarge { .. } | FileMapError::TooManyFiles { .. } => {
+            ExtensionError::MemberOverBudget
+        }
         FileMapError::NotRegular(_) | FileMapError::Path(_) => ExtensionError::UnsafePath,
         _ => ExtensionError::UnreadableMember,
     })

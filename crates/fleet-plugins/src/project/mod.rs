@@ -10,13 +10,14 @@ mod common;
 mod from_source;
 
 use crate::error::ProjectionError;
+use crate::extension::strip_extension_files;
 use crate::filemap::FileMap;
 use crate::layout::Layout;
 use crate::mcp::strip_mcp;
 use crate::source::SourceDefaults;
 
 /// Bump when any projection rule changes output; part of [`projection_key`].
-pub const PROJECTION_VERSION: u32 = 1;
+pub const PROJECTION_VERSION: u32 = 2;
 
 /// What to do with MCP declarations while projecting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -78,7 +79,7 @@ pub fn project(
     to: Layout,
     opts: &ProjectOptions,
 ) -> Result<FileMap, ProjectionError> {
-    let out = match (from, to) {
+    let mut out = match (from, to) {
         (a, b) if a == b => plugin.clone(),
         (Layout::Source, Layout::Claude) => from_source::to_claude(plugin, opts)?,
         (Layout::Source, Layout::Codex) => from_source::to_codex(plugin, opts)?,
@@ -99,6 +100,9 @@ pub fn project(
             });
         }
     };
+    if to != Layout::Source {
+        strip_extension_files(&mut out);
+    }
     // The generators already omit MCP when asked; this also covers identity
     // and Codex -> Claude, and is a no-op otherwise.
     if opts.mcp == McpPolicy::Strip && (from == to || to == Layout::Claude && from == Layout::Codex)
