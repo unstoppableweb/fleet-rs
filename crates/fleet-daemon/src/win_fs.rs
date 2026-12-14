@@ -538,7 +538,8 @@ pub fn create_private_child_dir(parent: &File, name: &OsStr) -> io::Result<File>
     create_private_child_dir_checked(parent, name, true, |d| verify_private_handle(d, true, true))
 }
 
-// Verified directories are kept if a later step fails; cleanup applies only to failed creation.
+// A directory that passed its own verification is kept when a later step fails; cleanup
+// applies only to a new directory that fails its own exclusive verification.
 fn create_private_dir_with(
     path: &Path,
     leaf_op: impl FnOnce(&File, &OsStr) -> io::Result<File>,
@@ -1239,30 +1240,36 @@ mod tests {
         for u in sw.into_iter().chain(Some(0)).chain(pw).chain(Some(0)) {
             rb.extend_from_slice(&u.to_le_bytes());
         }
-        let set_junc = |p: &Path, acc: u32| -> File {
+        let set_rp = |p: &Path, acc: u32, buf: &[u8]| -> File {
             let (jw, mut ret, n0) = (encode_wide_nul(p.as_os_str()).unwrap(), 0u32, null_mut());
-            let (rlen, f, io) = (u32::try_from(rb.len()).unwrap(), 0x0220_0000, 0x0009_00A4);
-            // SAFETY: `jw` is NUL-terminated UTF-16 and `rb` is a valid mount-point buffer.
+            let (rlen, f, io) = (u32::try_from(buf.len()).unwrap(), 0x0220_0000, 0x0009_00A4);
+            // SAFETY: `jw` is NUL-terminated UTF-16 and `buf` is a valid reparse-point buffer.
             unsafe {
                 let r = wfs::CreateFileW(jw.as_ptr(), acc, SHARE_ALL, null_mut(), 3, f, n0);
                 assert_ne!(r, wf::INVALID_HANDLE_VALUE);
-                let ok = DeviceIoControl(r, io, rb.as_ptr(), rlen, n0, 0, &raw mut ret, n0);
+                let ok = DeviceIoControl(r, io, buf.as_ptr(), rlen, n0, 0, &raw mut ret, n0);
                 assert_ne!(ok, 0);
                 File::from_raw_handle(r.cast())
             }
         };
-        let jh = set_junc(&junc, wf::GENERIC_WRITE | dacc);
-        pd(replace_handle_into(&jh, &pdir_h, os("live.bin"), true).unwrap_err());
+        let jh = set_rp(&junc, wf::GENERIC_WRITE | dacc, &rb);
         pd(move_dir_handle_into(&jh, &pdir_h, os("junc_mv")).unwrap_err());
-        assert_eq!(std::fs::read(&live_p).unwrap(), b"keep");
         drop(jh);
         std::fs::remove_dir(&junc).unwrap();
+        let (frp, mut fb) = (pdir.join("frp.bin"), [0x42u8; 24]);
+        fb[1..8].fill(0);
+        std::fs::write(&frp, b"rp").unwrap();
+        let fh = set_rp(&frp, wf::GENERIC_WRITE | dacc, &fb);
+        assert!(file_identity(&fh).is_ok_and(|i| i.is_reparse_point() && !i.is_dir()));
+        pd(replace_handle_into(&fh, &pdir_h, live_f, true).unwrap_err());
+        assert_eq!(std::fs::read(&live_p).unwrap(), b"keep");
+        drop(fh);
         let sent = outside.path().join("sent.txt");
         std::fs::write(&sent, b"safe").unwrap();
         drop(create_private_child_dir(&pdir_h, os("moving")).unwrap());
         let rh_mv = open_d(&pdir_h, "moving", dacc, SHARE_NO_DELETE).unwrap();
         let mkj = || {
-            drop(set_junc(&pdir.join("moving"), wfs::FILE_WRITE_ATTRIBUTES));
+            let _ = set_rp(&pdir.join("moving"), wfs::FILE_WRITE_ATTRIBUTES, &rb);
             Ok(())
         };
         let jmv = move_dir_handle_into_with(&rh_mv, &pdir_h, os("moving_dst"), mkj, file_identity);
