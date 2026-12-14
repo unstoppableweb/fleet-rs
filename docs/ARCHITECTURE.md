@@ -3117,8 +3117,11 @@ that harness is gone or at its usage limit and costs no model call.
       them there. An entry goes only when its leader is provably gone or
       replaced, so the record is bounded by the terminals still open. An
       unparsable line is kept. A record that exists but cannot be read is
-      left alone, and until it can be read again no peer outside fleetd's
-      tree passes for the person (logged as an error).
+      left alone and limits outside authority. A Unix daemon that shares a
+      session adds an unknown-leader line when the start time is unavailable.
+      If the record is unreadable, it writes `run/shared-session.unknown`.
+      The line or marker keeps outside callers Uncertain until cleared. A
+      shared daemon stops startup when the record write fails.
     - **Outside:** the walk reached init, the peer's session leader is alive,
       and the peer's start time did not change during the walk.
     - **Uncertain:** anything else. A failed lookup, a peer that exited, a

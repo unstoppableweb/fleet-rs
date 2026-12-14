@@ -342,6 +342,10 @@ fn print_status(status: &DaemonStatus, home: &str) -> std::io::Result<()> {
             format!("warning: callers sharing {sessions} are treated as unverified")
         };
         out::line(&warning)?;
+        #[cfg(unix)]
+        if shared.unknown {
+            out::line("warning: also remove $FLEET_HOME/run/shared-session.unknown if present")?;
+        }
     }
     for line in leftover_lines(status, home, &jiff::tz::TimeZone::system()) {
         out::line(&line)?;
