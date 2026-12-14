@@ -708,7 +708,8 @@ task's text) and the new harness reads how much of each kind. The result shows `
 or `{session, cancel_handoff: true}` (alone) drops it. Not with `speed` or
 `permission_mode`. If the new harness does not open, the message is refused and the
 session stays on its harness; the transcript records each handoff (`harness_transition`).
-A handoff into an ACP preset that requires an account proxy is refused with `Unsupported`, also with `force`.
+A handoff into an ACP preset that requires an account proxy is refused with `Unsupported`,
+also with `force`; a `force` from a caller that may not force gets `Unauthorized` first.
 An unresolved source checkpoint can postpone the handoff. The send uses the
 current harness and the session posts a `handoff_checkpoint_pending` notice,
 whether or not it had to reopen. After Fleet confirms the old process exited,

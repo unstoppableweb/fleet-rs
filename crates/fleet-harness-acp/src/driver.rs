@@ -11,9 +11,10 @@ use fleet_core::acp_lifecycle::{BINDING_CONFLICT, Namespace, NativeKey, NativeSt
 use fleet_core::capabilities::{ModelInfo, SelectOptionInfo, UsageReporting};
 use fleet_core::endpoint::EndpointApi;
 use fleet_core::model::{HarnessKind, PermissionMode};
+use fleet_core::session_credential::{SESSION_CREDENTIAL_ENV, SESSION_HOME_ENV};
 use fleet_core::{Capabilities, EndpointId, OperationId, Timestamp};
 use fleet_harness::acp::{AcpFailure, ForkDiscard};
-use fleet_harness::agent_build::{OLD_SLOT_PREFIX, retired_path_edit, valid_path_entry};
+use fleet_harness::agent_build::{reserved_var, retired_path_edit, valid_path_entry};
 use fleet_harness::endpoint::{GatewayEnvNames, ResolvedAuth, ResolvedEndpoint};
 use fleet_harness::{
     AgentInfo, EventSink, HarnessDriver, HarnessError, HarnessSession, ListChanged, SessionSpec,
@@ -493,19 +494,25 @@ fn valid_proxy_url_mapping(agent: &AcpAgentConfig, windows: bool) -> bool {
             bearer,
             api_key,
         }) => {
-            let Some(url) = base_url.as_deref() else {
+            let valid = |name: &str| {
+                let mut bytes = name.bytes();
+                bytes
+                    .next()
+                    .is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_')
+                    && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+                    && {
+                        let folded = windows.then(|| name.to_ascii_uppercase());
+                        let key = folded.as_deref().unwrap_or(name);
+                        !reserved_var(key)
+                            && !matches!(key, SESSION_HOME_ENV | SESSION_CREDENTIAL_ENV)
+                    }
+            };
+            let Some(url) = base_url.as_deref().filter(|name| valid(name)) else {
                 return false;
             };
-            // Windows deduplicates environment keys using Unicode uppercase.
-            let folded = windows.then(|| url.to_uppercase());
-            let key = folded.as_deref().unwrap_or(url);
-            !url.trim().is_empty()
-                && !url.contains(['=', '\0'])
-                && !key.starts_with(OLD_SLOT_PREFIX)
-                && [bearer, api_key]
-                    .into_iter()
-                    .flatten()
-                    .all(|name| key != name.as_str() && (!windows || key != name.to_uppercase()))
+            [bearer, api_key].into_iter().flatten().all(|name| {
+                valid(name) && url != name.as_str() && (!windows || !url.eq_ignore_ascii_case(name))
+            })
         }
         Some(_) => true,
     }
@@ -1121,13 +1128,16 @@ fn required_proxy_child_url_mapping() {
     let inherited = InheritedEnv::Vars(vec![]);
     for (url, credential, bearer, unix, windows) in [
         (" \t", "TOKEN", true, false, false),
+        ("PROXY_URL", "FLEET_BUILD_SLOT_TOKEN", true, false, false),
+        ("PATH", "TOKEN", true, false, false),
         ("PROXY=URL", "TOKEN", true, false, false),
         ("PROXY\0URL", "TOKEN", true, false, false),
         ("FLEET_BUILD_SLOT_URL", "TOKEN", true, false, false),
         ("PROXY_URL", "proxy_url", true, true, false),
         ("PROXY_URL", "TOKEN", true, true, true),
-        ("STRAßE", "STRASSE", true, true, false),
+        ("STRAßE", "STRASSE", true, false, false),
         ("PROXY_URL", "Proxy_Url", false, true, false),
+        ("_proxy_url2", "Token_2", true, true, true),
     ] {
         let mut agent =
             AcpAgentConfig::new("fixture", "unused").endpoint_mapping(EndpointEnvMapping::Vars {
@@ -1156,9 +1166,11 @@ fn required_proxy_child_url_mapping() {
             crate::connection::spawn_spec(routed, &routed.command, &inherited, &env)
                 .env_policy()
                 .apply(&mut cmd);
-            assert!(cmd.as_std().get_envs().any(|(name, value)| {
-                name == url && value == Some(std::ffi::OsStr::new(&route.base_url))
-            }));
+            for (key, expected) in [(url, route.base_url.as_str()), (credential, "test-token")] {
+                assert!(cmd.as_std().get_envs().any(|(name, value)| {
+                    name == key && value == Some(std::ffi::OsStr::new(expected))
+                }));
+            }
         }
     }
 }
